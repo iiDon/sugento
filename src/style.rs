@@ -20,6 +20,8 @@ pub const RED: Color = Color::from_rgb(1.0, 0.42, 0.341);
 pub const ORANGE: Color = Color::from_rgb(0.961, 0.647, 0.141);
 pub const GREEN: Color = Color::from_rgb(0.239, 0.863, 0.518);
 pub const VIOLET: Color = Color::from_rgb(0.545, 0.486, 0.965);
+/// The colour used for agents that run on Claude Code.
+pub const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
 
 pub fn theme() -> Theme {
     Theme::custom(
@@ -69,8 +71,16 @@ pub fn panel(fill: Color, outline: Color, radius: f32) -> impl Fn(&Theme) -> con
 }
 
 /// A board card. Cards that need the user get a red tint, as in the reference.
-pub fn card(column: Column, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// `glow` (1 down to 0) lights up a card that just appeared or changed
+/// column; `pulse` (0 to 1 and back) makes a card breathe while its agent works.
+pub fn card(
+    column: Column,
+    selected: bool,
+    glow: f32,
+    pulse: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
+        let accent = column_color(column);
         let alert = column == Column::NeedsYou;
         let mut fill = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
             CARD_HOVER
@@ -78,19 +88,26 @@ pub fn card(column: Column, selected: bool) -> impl Fn(&Theme, button::Status) -
             CARD
         };
         if alert {
-            fill = mix(fill, RED, 0.08);
+            fill = mix(fill, RED, 0.10);
         }
-        let outline = if selected {
+        fill = mix(fill, accent, 0.14 * glow);
+        let base = if selected {
             VIOLET
         } else if alert {
-            RED.scale_alpha(0.55)
+            mix(LINE, RED, 0.6)
         } else {
             LINE
         };
+        let outline = mix(base, accent, glow.max(0.45 * pulse));
         button::Style {
             background: Some(Background::Color(fill)),
             text_color: TEXT,
             border: border(outline, if selected { 1.5 } else { 1.0 }, 12.0),
+            shadow: iced::Shadow {
+                color: accent.scale_alpha(0.5 * glow + 0.18 * pulse),
+                offset: iced::Vector::ZERO,
+                blur_radius: 8.0 + 22.0 * glow.max(0.5 * pulse),
+            },
             ..button::Style::default()
         }
     }

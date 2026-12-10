@@ -35,6 +35,8 @@ Sugento gives that job to agents too:
 - **Live map.** See the orchestrator, every lead, and messages travelling between them.
 - **Planning and issue management.** The orchestrator plans; leads create, link and close GitHub issues, and every pull request closes its issue.
 - **A board per repo.** Cards move by themselves through *Building*, *Checking*, *Your call* and *Ready to ship*. Show one repo as a big board, or up to three side by side.
+- **A board that feels alive.** When a lead starts a worker, a spark runs from the orchestrator through the lead and drops onto the board, where the new card lights up. Working cards breathe; cards glow when they change column.
+- **Streaming chat.** Answers appear word by word, with the steps the agent takes (files it reads, commands it runs) listed as it goes.
 - **Card details.** Click any card for its issue, pull request, checks, worker and latest activity.
 - **Boards you can trust.** Card state comes from GitHub (checks, reviews, conflicts), not from what an agent claims.
 - **Self-healing pull requests.** When CI fails or a reviewer asks for changes, the worker is told and fixes it, up to three tries before it asks you.

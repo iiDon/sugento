@@ -35,7 +35,9 @@ pub struct TurnRequest {
 pub enum RunEvent {
     /// The tool's session id; the next turn passes it back to continue the chat.
     Session(String),
-    /// Text the agent wrote.
+    /// A few words of a message that is still being written.
+    Delta(String),
+    /// A finished piece of text the agent wrote.
     Text(String),
     /// A short line about what the agent is doing, such as "Editing main.rs".
     Tool(String),
@@ -157,7 +159,13 @@ async fn start(request: &TurnRequest) -> Result<Running, String> {
 
 fn claude_command(request: &TurnRequest) -> Command {
     let mut command = Command::new("claude");
-    command.args(["-p", "--output-format", "stream-json", "--verbose"]);
+    command.args([
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ]);
     if !request.model.is_empty() {
         command.args(["--model", &request.model]);
     }
@@ -255,6 +263,7 @@ fn read_gemini(value: &Value, running: &mut Running) {
                 && let Some(piece) = text_of(&["content", "text"])
             {
                 running.partial.push_str(&piece);
+                running.pending.push_back(RunEvent::Delta(piece));
             }
         }
         "tool_use" => {
@@ -336,6 +345,15 @@ fn read_claude(value: &Value, running: &mut Running) {
                     }
                     _ => {}
                 }
+            }
+        }
+        // Words arriving while the message is still being written.
+        "stream_event" => {
+            let event = &value["event"];
+            if event["type"].as_str() == Some("content_block_delta")
+                && let Some(piece) = event["delta"]["text"].as_str()
+            {
+                running.pending.push_back(RunEvent::Delta(piece.to_owned()));
             }
         }
         "result" => {
@@ -446,6 +464,7 @@ mod tests {
             .collect(),
         );
         assert!(events.iter().any(|e| matches!(e, RunEvent::Session(_))));
+        assert!(events.iter().any(|e| matches!(e, RunEvent::Delta(_))));
         assert!(
             events
                 .iter()

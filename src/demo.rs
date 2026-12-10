@@ -47,9 +47,18 @@ pub fn state() -> State {
         Who::User,
         "Add gift cards: buy one on the web, redeem it in the mobile app.",
     );
+    chief.push(Who::Tool, "Reading web/src/checkout/Cart.tsx");
+    chief.push(Who::Tool, "Reading api/routes/orders.py");
+    chief.push(Who::Tool, "Running gh issue list --label gift-cards");
     chief.push(
         Who::Agent,
-        "On it. The API needs a gift-card model and two endpoints, the web needs a purchase page, and mobile needs a redeem screen. I have briefed all three leads.",
+        "**Plan**
+
+- **api**: a gift-card model and two endpoints
+- **web**: a purchase page at `/gift-cards`
+- **mobile**: a redeem screen
+
+I have briefed all three leads. They are opening the GitHub issues now.",
     );
     chief.push(Who::From("lead:api".into()), "Gift-card endpoints are merged. Web and mobile can build on POST /gift-cards and POST /gift-cards/redeem.");
     chief.push(

@@ -79,6 +79,8 @@ pub enum Who {
     /// A message that came from another agent (its address).
     From(String),
     System,
+    /// One step the agent took, such as "Editing main.rs".
+    Tool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -119,6 +121,9 @@ pub struct Agent {
     pub activity: String,
     #[serde(skip)]
     pub turn_text: String,
+    /// The message being written right now, shown while it streams in.
+    #[serde(skip)]
+    pub live: String,
 }
 
 impl Agent {
@@ -139,6 +144,7 @@ impl Agent {
             busy: false,
             activity: String::new(),
             turn_text: String::new(),
+            live: String::new(),
         }
     }
 

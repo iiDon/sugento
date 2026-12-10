@@ -30,11 +30,17 @@ use runner::{RunEvent, TurnRequest};
 /// How long the dot on a map line travels.
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
-const TICK: Duration = Duration::from_millis(40);
+const TICK: Duration = Duration::from_millis(33);
+/// How long the "a worker is born" effect on the map lasts.
+const BIRTH: Duration = Duration::from_millis(1700);
+/// Seconds into that effect at which the new card lands on the board.
+const LAND: f32 = 1.3;
+/// How long a card stays lit after it appears or changes column.
+const GLOW: Duration = Duration::from_millis(3200);
 /// How long the card popup takes to slide in.
 const POPUP: Duration = Duration::from_millis(220);
 /// GitHub is asked for pull request news every 30 seconds.
-const POLL_EVERY_TICKS: u64 = 750;
+const POLL_EVERY_TICKS: u64 = 900;
 /// The window icon: 64 by 64 pixels, four bytes each.
 const ICON: &[u8] = include_bytes!("../assets/logo/icon-64.rgba");
 
@@ -60,6 +66,15 @@ pub struct Pulse {
     lead: AgentId,
     /// True when the message goes from the orchestrator down to the lead.
     down: bool,
+    at: Instant,
+}
+
+/// A worker being started: a spark runs from the orchestrator through the
+/// lead and drops onto the board, where the new card appears.
+pub struct Birth {
+    project: usize,
+    lead: AgentId,
+    card: u64,
     at: Instant,
 }
 
@@ -163,6 +178,15 @@ pub struct App {
     popup: Option<(u64, Instant)>,
     ticks: u64,
     pulses: Vec<Pulse>,
+    births: Vec<Birth>,
+    /// The column every card was in at the last look, to notice moves.
+    seen: HashMap<(usize, u64), Column>,
+    watched: bool,
+    /// When a card last appeared or changed column.
+    moved: HashMap<(usize, u64), Instant>,
+    started: Instant,
+    demo_step: u64,
+    demo_cards: std::collections::VecDeque<u64>,
     /// Lets the Stop button end a running turn.
     handles: HashMap<(usize, AgentId), iced::task::Handle>,
     /// `--demo`: sample data, nothing runs and nothing is saved.
@@ -196,6 +220,13 @@ impl App {
             popup: None,
             ticks: 0,
             pulses: Vec::new(),
+            births: Vec::new(),
+            seen: HashMap::new(),
+            watched: false,
+            moved: HashMap::new(),
+            started: Instant::now(),
+            demo_step: 0,
+            demo_cards: std::collections::VecDeque::new(),
             handles: HashMap::new(),
             demo,
         };
@@ -291,6 +322,162 @@ impl App {
         Some((card, 1.0 - (1.0 - t).powi(3)))
     }
 
+    /// Seconds since the app started; drives smooth, never-ending motion.
+    pub fn clock(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    /// How lit a card is: 1 right after it appeared or changed column, then
+    /// down to 0.
+    pub fn glow(&self, card: u64) -> f32 {
+        let Some(current) = self.state.current else {
+            return 0.0;
+        };
+        self.moved
+            .get(&(current, card))
+            .map(|at| (1.0 - at.elapsed().as_secs_f32() / GLOW.as_secs_f32()).max(0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// How far a new card has come onto the board (0 to 1). A card stays
+    /// hidden until its spark has landed.
+    pub fn reveal(&self, card: u64) -> f32 {
+        let current = self.state.current;
+        self.births
+            .iter()
+            .find(|b| Some(b.project) == current && b.card == card)
+            .map(|b| ((b.at.elapsed().as_secs_f32() - LAND) / 0.35).clamp(0.0, 1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// The running "worker is born" effects of one lead, each from 0 to 1.
+    pub fn births(&self, lead: AgentId) -> Vec<f32> {
+        let current = self.state.current;
+        self.births
+            .iter()
+            .filter(|b| Some(b.project) == current && b.lead == lead)
+            .map(|b| (b.at.elapsed().as_secs_f32() / BIRTH.as_secs_f32()).min(1.0))
+            .collect()
+    }
+
+    /// Notices cards that are new or changed column, so they can light up.
+    fn watch_cards(&mut self) {
+        for (pi, project) in self.state.projects.iter().enumerate() {
+            for card in &project.cards {
+                let before = self.seen.insert((pi, card.id), card.column);
+                if self.watched && before != Some(card.column) {
+                    self.moved.insert((pi, card.id), Instant::now());
+                }
+            }
+        }
+        self.watched = true;
+        self.moved.retain(|_, at| at.elapsed() < GLOW);
+    }
+
+    /// Keeps the demo alive: messages travel, labels change, and now and
+    /// then a new worker is born.
+    fn demo_tick(&mut self) {
+        const DOING: [&str; 6] = [
+            "Editing checkout.tsx",
+            "Running npm test",
+            "Reading the API client",
+            "Writing a migration",
+            "Fixing a type error",
+            "Pushing the branch",
+        ];
+        const TITLES: [&str; 5] = [
+            "Email the gift card receipt",
+            "Gift card balance endpoint",
+            "Apply gift card at checkout",
+            "Show expiry date on the card",
+            "Refund to a gift card",
+        ];
+        let Some(project) = self.state.projects.get_mut(0) else {
+            return;
+        };
+        if self.ticks.is_multiple_of(75) {
+            let turn = (self.ticks / 75) as usize;
+            let working = project
+                .cards
+                .iter_mut()
+                .filter(|c| c.column == Column::Working);
+            for (index, card) in working.enumerate() {
+                card.label = DOING[(turn + index * 2) % DOING.len()].to_owned();
+            }
+        }
+        if self.ticks % 150 != 60 {
+            return;
+        }
+        self.demo_step += 1;
+        let step = self.demo_step as usize;
+        let repo = (step / 3) % project.repos.len().max(1);
+        let Some(lead) = project.lead_of(repo).map(|a| (a.id, a.name.clone())) else {
+            return;
+        };
+        if step % 3 != 1 {
+            self.pulses.push(Pulse {
+                project: 0,
+                lead: lead.0,
+                down: step % 3 == 0,
+                at: Instant::now(),
+            });
+            return;
+        }
+        if self.demo_cards.len() >= 2
+            && let Some(old) = self.demo_cards.pop_front()
+        {
+            let worker = project.cards.iter().find(|c| c.id == old).map(|c| c.worker);
+            project.cards.retain(|c| c.id != old);
+            project.agents.retain(|a| Some(a.id) != worker);
+        }
+        let title = TITLES[(step / 3) % TITLES.len()];
+        let card_id = project.next();
+        let worker_id = project.next();
+        let spec = project
+            .worker_specs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| project.chief_spec.clone());
+        let mut worker = Agent::new(
+            worker_id,
+            format!("worker:{card_id}"),
+            Role::Worker {
+                repo,
+                card: card_id,
+            },
+            spec,
+            PathBuf::new(),
+        );
+        worker.busy = true;
+        worker.push(Who::From(lead.1), title);
+        project.agents.push(worker);
+        project.cards.push(Card {
+            id: card_id,
+            repo,
+            title: title.to_owned(),
+            branch: model::slug(title),
+            worktree: PathBuf::new(),
+            worker: worker_id,
+            issue: Some(card_id + 200),
+            pr: None,
+            column: Column::Working,
+            label: "Setting up".to_owned(),
+            updated: model::now(),
+            needs_user: false,
+            needs_label: String::new(),
+            done: false,
+            last_alert: String::new(),
+            fix_attempts: 0,
+        });
+        self.demo_cards.push_back(card_id);
+        self.births.push(Birth {
+            project: 0,
+            lead: lead.0,
+            card: card_id,
+            at: Instant::now(),
+        });
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         // The demo only shows the screen: picking things works, nothing else.
         if self.demo
@@ -314,6 +501,11 @@ impl App {
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
+                self.births.retain(|birth| birth.at.elapsed() < BIRTH);
+                if self.demo {
+                    self.demo_tick();
+                }
+                self.watch_cards();
                 if self.ticks.is_multiple_of(POLL_EVERY_TICKS) && !self.demo {
                     return self.poll_all();
                 }
@@ -785,7 +977,12 @@ impl App {
                 agent.primed = true;
                 Task::none()
             }
+            RunEvent::Delta(piece) => {
+                agent.live.push_str(&piece);
+                Task::none()
+            }
             RunEvent::Text(text) => {
+                agent.live.clear();
                 agent.turn_text.push_str(&text);
                 agent.turn_text.push('\n');
                 let clean = actions::strip(&text);
@@ -797,12 +994,15 @@ impl App {
                 Task::none()
             }
             RunEvent::Tool(line) => {
+                agent.live.clear();
+                agent.push(Who::Tool, line.clone());
                 agent.activity = line;
                 project.refresh_cards();
                 Task::none()
             }
             RunEvent::Finished { error } => {
                 agent.busy = false;
+                agent.live.clear();
                 agent.activity.clear();
                 let text = std::mem::take(&mut agent.turn_text);
                 let role = agent.role.clone();
@@ -904,6 +1104,14 @@ impl App {
                     tasks.push(spawn_worker(
                         project, pi, from, repo, title, task, branch, model, issue,
                     ));
+                    if let Some(card) = self.state.projects[pi].cards.last() {
+                        self.births.push(Birth {
+                            project: pi,
+                            lead: from,
+                            card: card.id,
+                            at: Instant::now(),
+                        });
+                    }
                 }
             }
         }

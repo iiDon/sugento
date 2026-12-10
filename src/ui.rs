@@ -8,13 +8,18 @@ use iced::widget::{
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
 use crate::icons::{Icon, icon, logo};
+use crate::map::Spinner;
 use crate::map::{self, Flow, MapView, Mood, Node};
+use crate::model::Provider;
 use crate::model::{Agent, Card, Column as Lane, Entry, Project, Role, Who, ago};
+use crate::style::CLAUDE;
 use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, panel, solid,
 };
 use crate::{App, Form, Message, Settings};
+use iced::widget::text::Span;
+use iced::widget::{rich_text, span};
 
 /// Every pane starts with a bar of this height, so their lines meet.
 const BAR: f32 = 64.0;
@@ -22,7 +27,6 @@ const SIDEBAR: f32 = 232.0;
 const CHAT: f32 = 372.0;
 const PAD: f32 = 20.0;
 const GAP: f32 = 20.0;
-const LANE_GAP: f32 = 12.0;
 /// A board narrower than this shows its four lanes two by two.
 const WIDE_BOARD: f32 = 780.0;
 const MIN_BOARD: f32 = 380.0;
@@ -109,15 +113,6 @@ fn bar<'a>(content: impl Into<El<'a>>) -> El<'a> {
         .padding([0.0, PAD])
         .align_y(Center)
         .into()
-}
-
-fn lane_icon(lane: Lane) -> Icon {
-    match lane {
-        Lane::Working => Icon::Code,
-        Lane::InReview => Icon::Eye,
-        Lane::NeedsYou => Icon::User,
-        Lane::Ready => Icon::CheckCircle,
-    }
 }
 
 // --------------------------------------------------------------- sidebar
@@ -211,6 +206,17 @@ fn shown_repos(app: &App, project: &Project) -> Vec<usize> {
     }
 }
 
+/// How wide one lane of a board is, and whether all four fit in one row.
+fn lane_size(board_width: f32) -> (f32, bool) {
+    let wide = board_width >= WIDE_BOARD;
+    let per_row = if wide { 4.0 } else { 2.0 };
+    // Two pixels for the frame and one for each line between lanes.
+    (
+        ((board_width - 2.0 - (per_row - 1.0)) / per_row).floor(),
+        wide,
+    )
+}
+
 fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let count = |lane: Lane| project.cards.iter().filter(|c| c.column == lane).count();
     let running = project.agents.iter().filter(|a| a.busy).count();
@@ -242,7 +248,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .map(|&repo| board(app, project, repo, board_width, shown.len() > 1)),
         )
         .spacing(GAP);
-        let mut content = column![map_canvas(app, project, &shown, width)].spacing(14);
+        let mut content = column![map_canvas(app, project, &shown, width, board_width)].spacing(14);
         if project.repos.len() > 1 {
             content = content.push(switcher(app, project, width));
         }
@@ -261,7 +267,13 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .into()
 }
 
-fn map_canvas<'a>(app: &'a App, project: &'a Project, shown: &[usize], width: f32) -> El<'a> {
+fn map_canvas<'a>(
+    app: &'a App,
+    project: &'a Project,
+    shown: &[usize],
+    width: f32,
+    board_width: f32,
+) -> El<'a> {
     let mood = |agent: &Agent| {
         if agent.needs_user {
             Mood::NeedsUser
@@ -277,25 +289,34 @@ fn map_canvas<'a>(app: &'a App, project: &'a Project, shown: &[usize], width: f3
         Mood::Idle => "idle",
     };
     let repo_count = project.repos.len().max(1) as f32;
+    let (lane_width, _) = lane_size(board_width);
     let mut leads = Vec::new();
     let mut flows = Vec::new();
     for (index, repo) in project.repos.iter().enumerate() {
         let Some(agent) = project.lead_of(index) else {
             continue;
         };
+        let x = width * (index as f32 + 0.5) / repo_count;
+        // New workers drop onto the Building lane of this repo's board.
+        let drop_x = match shown.iter().position(|&repo| repo == index) {
+            Some(place) => place as f32 * (board_width + GAP) + lane_width / 2.0,
+            None => x,
+        };
         let workers = project.cards.iter().filter(|c| c.repo == index).count();
         leads.push(Node {
             id: agent.id,
-            x: width * (index as f32 + 0.5) / repo_count,
+            x,
             title: repo.name.clone(),
             subtitle: format!("{workers} tasks  ·  {}", state_word(agent)),
             mood: mood(agent),
             selected: app.selected == Some(agent.id),
             dim: !shown.contains(&index),
+            drop_x,
         });
         flows.push(Flow {
             pulse: app.pulse(agent.id),
             stream: agent.busy,
+            births: app.births(agent.id),
         });
     }
     let chief = project.chief().map(|agent| Node {
@@ -306,6 +327,7 @@ fn map_canvas<'a>(app: &'a App, project: &'a Project, shown: &[usize], width: f3
         mood: mood(agent),
         selected: app.selected == Some(agent.id),
         dim: false,
+        drop_x: width / 2.0,
     });
     canvas(MapView {
         chief,
@@ -351,6 +373,7 @@ fn switcher<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> {
     container(tray).center_x(width).into()
 }
 
+/// One repo's board: four lanes in one frame with thin lines between them.
 fn board<'a>(
     app: &'a App,
     project: &'a Project,
@@ -358,50 +381,86 @@ fn board<'a>(
     board_width: f32,
     titled: bool,
 ) -> El<'a> {
-    let wide = board_width >= WIDE_BOARD;
-    let per_row = if wide { 4.0 } else { 2.0 };
-    let lane_width = (board_width - (per_row - 1.0) * LANE_GAP) / per_row;
+    let (lane_width, wide) = lane_size(board_width);
     let lane_view = |lane: Lane| -> El<'a> {
         let cards: Vec<&Card> = project
             .cards
             .iter()
-            .filter(|c| c.repo == repo && c.column == lane)
+            .filter(|c| c.repo == repo && c.column == lane && app.reveal(c.id) > 0.0)
             .collect();
         let tint = column_color(lane);
-        let head = row![
-            icon(lane_icon(lane), 15.0, tint),
-            text(lane.title()).size(13).font(bold()),
-            space::horizontal(),
-            text(cards.len().to_string()).size(12).color(MUTED),
-        ]
-        .spacing(8)
+        let head = container(
+            row![
+                dot(tint),
+                text(lane.title()).size(13).font(bold()),
+                space::horizontal(),
+                text(cards.len().to_string()).size(12).color(MUTED),
+            ]
+            .spacing(10)
+            .align_y(Center),
+        )
+        .height(44)
+        .padding([0, 16])
         .align_y(Center);
-        let mut list = column![head].spacing(10);
+        let mut list = Column::new().spacing(10).padding(12);
         if cards.is_empty() {
-            list = list.push(text(lane.hint()).size(12).color(MUTED.scale_alpha(0.55)));
+            list = list.push(
+                container(text(lane.hint()).size(12).color(MUTED.scale_alpha(0.5))).padding([6, 4]),
+            );
         }
         for item in cards {
-            list = list.push(card_view(app, item));
+            list = list.push(card_view(app, project, item));
         }
-        container(list)
-            .width(lane_width)
-            .padding(12)
-            .style(panel(LANE, LANE, 14.0))
-            .into()
+        column![head, hline(), list].width(lane_width).into()
     };
+    // An invisible post that keeps short boards from looking squashed.
+    let post = |height: f32| Space::new().width(0).height(height);
+    // The lines between lanes stretch to the tallest lane, so every row and
+    // frame here must take its height from its content.
     let lanes: El<'a> = if wide {
-        Row::with_children(Lane::ALL.iter().map(|&lane| lane_view(lane)))
-            .spacing(LANE_GAP)
-            .into()
+        row![
+            lane_view(Lane::Working),
+            vline(),
+            lane_view(Lane::InReview),
+            vline(),
+            lane_view(Lane::NeedsYou),
+            vline(),
+            lane_view(Lane::Ready),
+            post(440.0),
+        ]
+        .height(Length::Shrink)
+        .into()
     } else {
         column![
-            row![lane_view(Lane::Working), lane_view(Lane::InReview)].spacing(LANE_GAP),
-            row![lane_view(Lane::NeedsYou), lane_view(Lane::Ready)].spacing(LANE_GAP),
+            row![
+                lane_view(Lane::Working),
+                vline(),
+                lane_view(Lane::InReview),
+                post(240.0)
+            ]
+            .height(Length::Shrink),
+            hline(),
+            row![
+                lane_view(Lane::NeedsYou),
+                vline(),
+                lane_view(Lane::Ready),
+                post(240.0)
+            ]
+            .height(Length::Shrink),
         ]
-        .spacing(LANE_GAP)
+        .height(Length::Shrink)
         .into()
     };
-    let mut content = Column::new().spacing(10).width(board_width);
+    let frame = container(lanes)
+        .width(board_width)
+        .height(Length::Shrink)
+        .padding(1)
+        .clip(true)
+        .style(panel(LANE, LINE, 14.0));
+    let mut content = Column::new()
+        .spacing(10)
+        .width(board_width)
+        .height(Length::Shrink);
     if titled && let Some(info) = project.repos.get(repo) {
         let total = project.cards.iter().filter(|c| c.repo == repo).count();
         content = content.push(
@@ -414,7 +473,7 @@ fn board<'a>(
             .align_y(Center),
         );
     }
-    content.push(lanes).into()
+    content.push(frame).into()
 }
 
 /// One line with an icon, used on cards and in the popup.
@@ -425,15 +484,67 @@ fn fact<'a>(which: Icon, label: String, color: Color) -> El<'a> {
         .into()
 }
 
-fn card_view<'a>(app: &'a App, item: &'a Card) -> El<'a> {
-    let accent = column_color(item.column);
-    let mut facts = row![fact(Icon::Branch, item.branch.clone(), MUTED)].spacing(12);
-    if let Some(pr) = &item.pr {
-        facts = facts.push(fact(Icon::PullRequest, format!("#{}", pr.number), TEXT));
+fn spinner<'a>(app: &App, color: Color) -> El<'a> {
+    canvas(Spinner {
+        phase: app.phase,
+        color,
+    })
+    .width(14)
+    .height(14)
+    .into()
+}
+
+/// The colour of the tool an agent runs on.
+fn tool_color(agent: Option<&Agent>) -> Color {
+    match agent.map(|a| &a.spec.provider) {
+        Some(Provider::Claude) => CLAUDE,
+        Some(Provider::Codex) => TEXT,
+        Some(Provider::Gemini) => BLUE,
+        None => MUTED,
     }
-    let mut foot = row![text(&item.label).size(12).color(accent).width(Fill)]
-        .spacing(8)
-        .align_y(Center);
+}
+
+fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
+    let accent = column_color(item.column);
+    let working = item.column == Lane::Working;
+    let tool = tool_color(project.agent(item.worker));
+    let avatar = container(icon(Icon::Cpu, 15.0, tool))
+        .center_x(28)
+        .center_y(28)
+        .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 8.0));
+    let mut top = column![
+        row![avatar, text(&item.title).size(14).font(bold()).width(Fill)].spacing(10),
+        fact(Icon::Branch, item.branch.clone(), MUTED),
+    ]
+    .spacing(9);
+    let mut numbers = Row::new().spacing(8).align_y(Center);
+    if let Some(pr) = &item.pr {
+        numbers = numbers
+            .push(icon(Icon::PullRequest, 15.0, accent))
+            .push(text(format!("#{}", pr.number)).size(14).font(bold()));
+    }
+    numbers = numbers.push(space::horizontal());
+    if let Some(issue) = item.issue {
+        numbers = numbers.push(fact(Icon::Alert, format!("#{issue}"), MUTED));
+    }
+    if item.pr.is_some() || item.issue.is_some() {
+        top = top.push(numbers);
+    }
+
+    let mut foot = Row::new().spacing(8).align_y(Center);
+    if working {
+        foot = foot.push(spinner(app, accent));
+    }
+    foot = foot.push(
+        container(
+            text(&item.label)
+                .size(12)
+                .color(accent)
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Fill)
+        .clip(true),
+    );
     if item.column == Lane::Ready && item.pr.is_some() {
         foot = foot.push(
             button(labeled(Icon::Merge, "Merge", Color::BLACK))
@@ -444,18 +555,44 @@ fn card_view<'a>(app: &'a App, item: &'a Card) -> El<'a> {
     } else {
         foot = foot.push(text(ago(item.updated)).size(12).color(MUTED));
     }
+    let divider = if item.column == Lane::NeedsYou {
+        mix(LINE, RED, 0.35)
+    } else {
+        LINE
+    };
     let body = column![
-        text(&item.title).size(14).font(bold()),
-        facts,
-        hline(),
-        foot
-    ]
-    .spacing(9);
-    button(body)
+        container(top).padding(12),
+        rule::horizontal(1).style(move |theme| rule::Style {
+            color: divider,
+            ..line(theme)
+        }),
+        container(foot).padding([8, 12]).height(42).align_y(Center),
+    ];
+
+    // A working card breathes; a card that just arrived or moved is lit.
+    let pulse = if working {
+        (app.clock() * 2.2 + item.id as f32).sin() * 0.5 + 0.5
+    } else {
+        0.0
+    };
+    let reveal = app.reveal(item.id);
+    let glow = app.glow(item.id) * reveal;
+    let face = button(body)
         .width(Fill)
-        .padding(12)
-        .style(card(item.column, app.selected == Some(item.worker)))
-        .on_press(Message::OpenCard(item.id))
+        .padding(0)
+        .style(card(
+            item.column,
+            app.selected == Some(item.worker),
+            glow,
+            pulse,
+        ))
+        .on_press(Message::OpenCard(item.id));
+    // A new card slides up into its place.
+    container(face)
+        .padding(Padding {
+            top: (1.0 - reveal) * 18.0,
+            ..Padding::ZERO
+        })
         .into()
 }
 
@@ -604,6 +741,208 @@ fn card_popup<'a>(project: &'a Project, item: &'a Card, progress: f32) -> El<'a>
 
 // ------------------------------------------------------------------ chat
 
+/// Three dots that light up one after the other.
+fn typing<'a>(app: &App, color: Color) -> El<'a> {
+    Row::with_children((0..3).map(|step| {
+        let wave = ((app.clock() * 5.0 - step as f32 * 0.9).sin() * 0.5 + 0.5).powi(2);
+        let tint = color.scale_alpha(0.25 + 0.75 * wave);
+        container(Space::new().width(6).height(6))
+            .style(panel(tint, tint, 3.0))
+            .into()
+    }))
+    .spacing(4)
+    .align_y(Center)
+    .into()
+}
+
+/// One line of text where `**bold**` and `` `code` `` are shown as such.
+fn inline<'a>(source: &str, size: f32, color: Color) -> El<'a> {
+    let mut spans: Vec<Span<'a, (), iced::Font>> = Vec::new();
+    for (index, part) in source.split("**").enumerate() {
+        for (inner, piece) in part.split('`').enumerate() {
+            if piece.is_empty() {
+                continue;
+            }
+            let mut item = span(piece.to_owned()).color(color);
+            if inner % 2 == 1 {
+                item = item
+                    .font(iced::Font::MONOSPACE)
+                    .color(mix(VIOLET, TEXT, 0.45));
+            } else if index % 2 == 1 {
+                item = item.font(bold()).color(TEXT);
+            }
+            spans.push(item);
+        }
+    }
+    rich_text(spans).size(size).into()
+}
+
+/// An agent's message: headings, lists, bold and code look the part.
+fn rich<'a>(source: &str) -> El<'a> {
+    let code_box = |lines: Vec<String>| -> El<'a> {
+        container(
+            text(lines.join("\n"))
+                .size(12)
+                .font(iced::Font::MONOSPACE)
+                .color(mix(VIOLET, TEXT, 0.6)),
+        )
+        .width(Fill)
+        .padding(10)
+        .style(panel(BG, LINE, 8.0))
+        .into()
+    };
+    let mut block = Column::new().spacing(6);
+    let mut code: Option<Vec<String>> = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            match code.take() {
+                Some(lines) => block = block.push(code_box(lines)),
+                None => code = Some(Vec::new()),
+            }
+            continue;
+        }
+        if let Some(lines) = &mut code {
+            lines.push(line.to_owned());
+            continue;
+        }
+        if trimmed.is_empty() {
+            block = block.push(Space::new().height(2));
+        } else if trimmed.starts_with('#') {
+            let title = trimmed.trim_start_matches('#').trim().replace("**", "");
+            block = block.push(text(title).size(14).font(bold()));
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            block = block
+                .push(row![text("•").size(13).color(VIOLET), inline(rest, 13.0, TEXT)].spacing(8));
+        } else {
+            block = block.push(inline(trimmed, 13.0, TEXT));
+        }
+    }
+    if let Some(lines) = code {
+        block = block.push(code_box(lines));
+    }
+    block.into()
+}
+
+/// The icon for one step an agent took.
+fn step_icon(line: &str) -> Icon {
+    match line.split(' ').next().unwrap_or_default() {
+        "Editing" | "Writing" => Icon::Code,
+        "Reading" | "Searching" => Icon::Eye,
+        "Running" => Icon::Cpu,
+        _ => Icon::Settings,
+    }
+}
+
+/// The steps an agent took in a row, as one compact list.
+fn steps<'a>(app: &App, entries: &'a [Entry], running: bool) -> El<'a> {
+    const SHOWN: usize = 5;
+    let hidden = entries.len().saturating_sub(SHOWN);
+    let mut list = Column::new().spacing(7);
+    if hidden > 0 {
+        list = list.push(
+            text(format!("{hidden} earlier steps"))
+                .size(11)
+                .color(MUTED.scale_alpha(0.7)),
+        );
+    }
+    let last = entries.len() - hidden - 1;
+    for (index, entry) in entries[hidden..].iter().enumerate() {
+        let active = running && index == last;
+        let lead: El<'a> = if active {
+            spinner(app, BLUE)
+        } else {
+            icon(step_icon(&entry.text), 13.0, MUTED)
+        };
+        list = list.push(
+            row![
+                lead,
+                text(&entry.text)
+                    .size(12)
+                    .font(iced::Font::MONOSPACE)
+                    .color(if active { TEXT } else { MUTED })
+            ]
+            .spacing(9)
+            .align_y(Center),
+        );
+    }
+    container(list)
+        .width(Fill)
+        .padding([10, 12])
+        .style(panel(BG, LINE, 10.0))
+        .into()
+}
+
+/// A small name line above a message.
+fn byline<'a>(which: Icon, name: String, color: Color) -> El<'a> {
+    row![
+        icon(which, 13.0, color),
+        text(name).size(11).font(bold()).color(color)
+    ]
+    .spacing(6)
+    .align_y(Center)
+    .into()
+}
+
+/// One message in the chat.
+fn message_view<'a>(entry: &'a Entry, speaker: &str) -> El<'a> {
+    match &entry.who {
+        Who::User => row![
+            space::horizontal(),
+            container(
+                text(&entry.text)
+                    .size(13)
+                    .color(TEXT)
+                    .shaping(text::Shaping::Advanced)
+            )
+            .max_width(290)
+            .padding([9, 13])
+            .style(panel(
+                mix(CARD, VIOLET, 0.30),
+                VIOLET.scale_alpha(0.5),
+                14.0
+            )),
+        ]
+        .into(),
+        Who::Agent => column![
+            byline(Icon::Cpu, speaker.to_owned(), GREEN),
+            rich(&entry.text)
+        ]
+        .spacing(6)
+        .into(),
+        Who::From(from) => container(
+            column![
+                byline(Icon::Chat, format!("{from} reports"), BLUE),
+                rich(&entry.text)
+            ]
+            .spacing(6),
+        )
+        .width(Fill)
+        .padding(12)
+        .style(panel(mix(LANE, BLUE, 0.06), BLUE.scale_alpha(0.28), 12.0))
+        .into(),
+        Who::System => container(
+            row![
+                icon(Icon::Alert, 13.0, ORANGE),
+                inline(&entry.text, 12.0, MUTED)
+            ]
+            .spacing(8),
+        )
+        .width(Fill)
+        .padding([8, 12])
+        .style(panel(
+            mix(LANE, ORANGE, 0.05),
+            ORANGE.scale_alpha(0.22),
+            10.0,
+        ))
+        .into(),
+        Who::Tool => fact(step_icon(&entry.text), entry.text.clone(), MUTED),
+    }
+}
+
 fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let chief_id = project.chief().map(|a| a.id);
     let Some(agent) = app.selected.and_then(|id| project.agent(id)) else {
@@ -618,15 +957,22 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .style(panel(PANEL, PANEL, 0.0))
         .into();
     };
-    let (title, hint) = match &agent.role {
+    let is_chief = agent.role == Role::Chief;
+    let (title, speaker, hint) = match &agent.role {
         Role::Chief => (
+            "Orchestrator".to_owned(),
             "Orchestrator".to_owned(),
             "Tell the orchestrator what to build…",
         ),
         Role::Lead { repo } => {
-            let name = project.repos.get(*repo).map(|r| r.name.as_str());
+            let name = project
+                .repos
+                .get(*repo)
+                .map(|r| r.name.as_str())
+                .unwrap_or_default();
             (
-                format!("Team lead · {}", name.unwrap_or_default()),
+                format!("Team lead · {name}"),
+                format!("Lead of {name}"),
                 "Message this team lead…",
             )
         }
@@ -637,25 +983,52 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .find(|c| c.id == *card)
                 .map(|c| c.title.clone())
                 .unwrap_or_else(|| "Worker".to_owned()),
+            "Worker".to_owned(),
             "Message this worker…",
         ),
     };
+    let tool = tool_color(Some(agent));
     let mut head = Row::new().spacing(10).align_y(Center);
-    if Some(agent.id) != chief_id
-        && let Some(chief) = chief_id
-    {
+    if !is_chief && let Some(chief) = chief_id {
         head = head.push(icon_button(Icon::Back, Message::SelectAgent(chief)));
-    } else {
-        head = head.push(icon(Icon::Chat, 18.0, VIOLET));
     }
+    head = head.push(
+        container(icon(Icon::Cpu, 17.0, tool))
+            .center_x(34)
+            .center_y(34)
+            .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 10.0)),
+    );
+    let state: El<'a> = if agent.busy {
+        row![typing(app, BLUE), text("working").size(12).color(BLUE)]
+            .spacing(7)
+            .align_y(Center)
+            .into()
+    } else if agent.needs_user {
+        row![
+            icon(Icon::User, 13.0, ORANGE),
+            text("waiting for you").size(12).color(ORANGE)
+        ]
+        .spacing(7)
+        .align_y(Center)
+        .into()
+    } else {
+        row![dot(GREEN), text("ready").size(12).color(MUTED)]
+            .spacing(7)
+            .align_y(Center)
+            .into()
+    };
     head = head.push(
         column![
             text(title).size(15).font(bold()),
-            text(format!("{}  ·  {}", agent.name, agent.spec.label()))
-                .size(12)
-                .color(MUTED),
+            row![
+                text(agent.spec.label()).size(12).color(MUTED),
+                text("·").size(12).color(MUTED),
+                state
+            ]
+            .spacing(7)
+            .align_y(Center),
         ]
-        .spacing(2)
+        .spacing(3)
         .width(Fill),
     );
     if agent.busy {
@@ -667,38 +1040,88 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         );
     }
 
-    let skip = agent.transcript.len().saturating_sub(80);
-    let mut log = Column::new().spacing(10).padding(PAD);
-    if agent.transcript.is_empty() {
-        let help = if agent.role == Role::Chief {
-            "This is your one chat. Say what you want in plain words, for example:\n\n\"Add gift cards: buy one on the web, redeem it in the mobile app.\"\n\nThe orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests."
+    let skip = agent.transcript.len().saturating_sub(120);
+    let entries = &agent.transcript[skip..];
+    // What the agent is writing right now, without its action block.
+    let live = agent
+        .live
+        .split("```sugento")
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let mut log = Column::new().spacing(14).padding(PAD);
+    if entries.is_empty() {
+        let help = if is_chief {
+            "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests."
         } else {
             "No messages yet. Write below to talk to this agent directly."
         };
-        log = log.push(text(help).size(13).color(MUTED));
+        log = log.push(
+            column![
+                icon(Icon::Chat, 22.0, VIOLET),
+                text(help).size(13).color(MUTED)
+            ]
+            .spacing(12),
+        );
     }
-    for entry in &agent.transcript[skip..] {
-        log = log.push(entry_view(entry, 4000));
+    let mut index = 0;
+    while index < entries.len() {
+        if entries[index].who == Who::Tool {
+            let from = index;
+            while index < entries.len() && entries[index].who == Who::Tool {
+                index += 1;
+            }
+            let running = agent.busy && index == entries.len() && live.is_empty();
+            log = log.push(steps(app, &entries[from..index], running));
+        } else {
+            log = log.push(message_view(&entries[index], &speaker));
+            index += 1;
+        }
     }
     if agent.busy {
-        let doing = if agent.activity.is_empty() {
-            "Thinking…".to_owned()
+        if !live.is_empty() {
+            log =
+                log.push(column![byline(Icon::Cpu, speaker.clone(), GREEN), rich(live)].spacing(6));
+        }
+        let doing = if !live.is_empty() {
+            "Writing".to_owned()
+        } else if agent.activity.is_empty() {
+            "Thinking".to_owned()
         } else {
-            format!("{}…", agent.activity)
+            agent.activity.clone()
         };
         log = log.push(
-            row![dot(BLUE), text(doing).size(12).color(BLUE)]
-                .spacing(8)
+            row![typing(app, BLUE), text(doing).size(12).color(BLUE)]
+                .spacing(9)
                 .align_y(Center),
         );
     } else if !agent.inbox.is_empty() {
         log = log.push(
-            text("Queued, waiting for a free slot…")
-                .size(12)
-                .color(MUTED),
+            row![
+                icon(Icon::Clock, 13.0, MUTED),
+                text("Queued, waiting for a free slot")
+                    .size(12)
+                    .color(MUTED)
+            ]
+            .spacing(8)
+            .align_y(Center),
         );
     }
 
+    // One-click starters, so an empty box is never a dead end.
+    let starters: &[&str] = if is_chief {
+        &["What needs me?", "Status report", "Plan a feature: "]
+    } else {
+        &["What are you doing?", "What is blocking you?"]
+    };
+    let chips = Row::with_children(starters.iter().map(|&label| {
+        button(text(label.trim_end_matches(": ")).size(12))
+            .padding([5, 10])
+            .style(ghost(true))
+            .on_press(Message::Input(label.to_owned()))
+            .into()
+    }))
+    .spacing(6);
     let composer = row![
         text_input(hint, &app.input)
             .on_input(Message::Input)
@@ -715,13 +1138,21 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     ]
     .spacing(8)
     .align_y(Center);
+    let foot = column![
+        chips,
+        composer,
+        text("Enter sends. Click a lead or a card to talk to that agent instead.")
+            .size(11)
+            .color(MUTED.scale_alpha(0.7)),
+    ]
+    .spacing(10);
 
     let content = column![
         bar(head),
         hline(),
         scrollable(log).height(Fill).width(Fill).anchor_bottom(),
         hline(),
-        container(composer).padding(14),
+        container(foot).padding(14),
     ];
     container(content)
         .width(CHAT)
@@ -730,13 +1161,15 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .into()
 }
 
-/// One message. Long ones are cut to `limit` characters.
+/// One message in a small space, such as the card popup. Long ones are cut
+/// to `limit` characters.
 fn entry_view(entry: &Entry, limit: usize) -> El<'_> {
     let (name, color, fill) = match &entry.who {
         Who::User => ("You".to_owned(), VIOLET, mix(CARD, VIOLET, 0.16)),
         Who::Agent => ("Agent".to_owned(), GREEN, CARD),
         Who::From(from) => (format!("from {from}"), BLUE, LANE),
         Who::System => ("App".to_owned(), ORANGE, LANE),
+        Who::Tool => return fact(step_icon(&entry.text), entry.text.clone(), MUTED),
     };
     let shown: String = if entry.text.chars().count() > limit {
         let cut: String = entry.text.chars().take(limit).collect();
