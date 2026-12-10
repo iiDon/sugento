@@ -219,8 +219,26 @@ impl canvas::Program<Message> for MapView {
                 }
             }
         }
+        // Workers being started right now: all of them for the
+        // orchestrator, and each lead's own.
+        let all: Vec<f32> = self
+            .flows
+            .iter()
+            .flat_map(|flow| flow.births.iter().copied())
+            .collect();
+        let mut lead_at = 0;
         for (node, center, radius, is_chief) in self.spots() {
-            draw_node(&mut frame, node, center, radius, is_chief, self.time);
+            let births: &[f32] = if is_chief {
+                &all
+            } else {
+                lead_at += 1;
+                self.flows
+                    .get(lead_at - 1)
+                    .map_or(&[], |flow| flow.births.as_slice())
+            };
+            draw_node(
+                &mut frame, node, center, radius, is_chief, self.time, births,
+            );
         }
         vec![frame.into_geometry()]
     }
@@ -254,22 +272,6 @@ fn halo(frame: &mut Frame, center: Point, radius: f32, color: Color, strength: f
     }
 }
 
-/// A fill that goes from a light top-left to a dark bottom-right, so a node
-/// looks like a lit sphere instead of a flat disc.
-fn sphere(center: Point, radius: f32, accent: Color, fade: f32) -> canvas::Fill {
-    let shade = canvas::gradient::Linear::new(
-        Point::new(center.x - radius, center.y - radius),
-        Point::new(center.x + radius, center.y + radius),
-    )
-    .add_stop(0.0, mix(BG, accent, 0.62).scale_alpha(fade))
-    .add_stop(0.55, mix(BG, accent, 0.26).scale_alpha(fade))
-    .add_stop(1.0, mix(BG, accent, 0.08).scale_alpha(fade));
-    canvas::Fill {
-        style: canvas::Style::Gradient(canvas::Gradient::Linear(shade)),
-        ..canvas::Fill::default()
-    }
-}
-
 fn arc(frame: &mut Frame, center: Point, radius: f32, start: f32, sweep: f32, color: Color) {
     let path = Path::new(|builder| {
         builder.arc(canvas::path::Arc {
@@ -285,6 +287,50 @@ fn arc(frame: &mut Frame, center: Point, radius: f32, start: f32, sweep: f32, co
             .with_color(color)
             .with_width(2.5)
             .with_line_cap(canvas::LineCap::Round),
+    );
+}
+
+/// How big an orbiting dot is while a worker is being started (`p` from 0
+/// to 1): it leaves at `leave`, and a new one pops back at the end.
+fn spent(p: f32, leave: f32) -> f32 {
+    if p < leave {
+        1.0
+    } else if p < leave + 0.08 {
+        1.0 - (p - leave) / 0.08
+    } else if p < 0.78 {
+        0.0
+    } else {
+        // Grows back with a little overshoot.
+        let t = (p - 0.78) / 0.22;
+        t * (1.0 + 0.6 * (1.0 - t))
+    }
+}
+
+/// A glowing dot on its way round a node, with a short tail.
+fn orbit_dot(frame: &mut Frame, center: Point, orbit: f32, angle: f32, color: Color, size: f32) {
+    if size <= 0.01 {
+        return;
+    }
+    let at = |angle: f32| {
+        Point::new(
+            center.x + angle.cos() * orbit,
+            center.y + angle.sin() * orbit,
+        )
+    };
+    for tail in 1..4 {
+        let k = 1.0 - tail as f32 / 4.0;
+        frame.fill(
+            &Path::circle(at(angle - tail as f32 * 0.13), 2.2 * k * size),
+            color.scale_alpha(0.45 * k * size.min(1.0)),
+        );
+    }
+    frame.fill(
+        &Path::circle(at(angle), 5.5 * size),
+        color.scale_alpha(0.2 * size.min(1.0)),
+    );
+    frame.fill(
+        &Path::circle(at(angle), 2.7 * size),
+        color.scale_alpha(size.min(1.0)),
     );
 }
 
@@ -314,6 +360,7 @@ fn draw_node(
     radius: f32,
     is_chief: bool,
     time: f32,
+    births: &[f32],
 ) {
     use std::f32::consts::TAU;
     let fade = if node.dim { 0.4 } else { 1.0 };
@@ -338,48 +385,34 @@ fn draw_node(
 
     // A solid base first, so the lines never show through the node.
     if is_chief {
+        // The core: a dark disc with a bright rim.
         frame.fill(&Path::circle(center, radius), BG);
-        frame.fill(
-            &Path::circle(center, radius),
-            sphere(center, radius, accent, fade),
-        );
+        frame.fill(&Path::circle(center, radius), mix(BG, accent, 0.2 * fade));
         frame.stroke(
             &Path::circle(center, radius),
             Stroke::default()
                 .with_color(accent.scale_alpha(fade))
-                .with_width(2.0),
+                .with_width(1.6),
         );
-        // A thin orbit with two arcs and a satellite that go round.
+        // Dots loop round the core, like the sparks new workers are made
+        // of. Starting a worker spends one; a new one grows back after.
         frame.stroke(
             &Path::circle(center, orbit),
             Stroke::default()
-                .with_color(accent.scale_alpha(0.16 * fade))
+                .with_color(accent.scale_alpha(0.12 * fade))
                 .with_width(1.0),
         );
-        arc(
-            frame,
-            center,
-            orbit,
-            spin,
-            0.9,
-            accent.scale_alpha(0.9 * fade),
-        );
-        arc(
-            frame,
-            center,
-            orbit,
-            spin + TAU / 2.0,
-            0.9,
-            accent.scale_alpha(0.45 * fade),
-        );
-        let moon = Point::new(
-            center.x + (-spin * 0.7).cos() * (orbit + 7.0),
-            center.y + (-spin * 0.7).sin() * (orbit + 7.0),
-        );
-        frame.fill(
-            &Path::circle(moon, 2.6),
-            mix(accent, Color::WHITE, 0.5).scale_alpha(fade),
-        );
+        for place in 0..6 {
+            let size = births.get(place).map_or(1.0, |&p| spent(p, 0.0));
+            orbit_dot(
+                frame,
+                center,
+                orbit,
+                spin + place as f32 * TAU / 6.0,
+                mix(accent, Color::WHITE, 0.25),
+                size * fade,
+            );
+        }
         // The Sugento mark inside: two points joined by an S-shaped route.
         let ink = Color::WHITE.scale_alpha(0.95 * fade);
         let (top, bottom) = (
@@ -406,7 +439,7 @@ fn draw_node(
     } else {
         let shape = hexagon(center, radius + 2.0);
         frame.fill(&shape, BG);
-        frame.fill(&shape, sphere(center, radius + 2.0, accent, fade));
+        frame.fill(&shape, mix(BG, accent, 0.18 * fade));
         frame.stroke(
             &shape,
             Stroke::default()
@@ -424,16 +457,30 @@ fn draw_node(
             &Path::circle(center, 3.4 + breath),
             mix(accent, Color::WHITE, 0.45).scale_alpha(fade),
         );
-        // One moon per task goes round the lead, coloured by its column.
-        let count = node.moons.len().min(10);
-        for (place, color) in node.moons.iter().take(count).enumerate() {
-            let angle = spin * 0.8 + place as f32 / count as f32 * TAU;
-            let at = Point::new(
-                center.x + angle.cos() * orbit,
-                center.y + angle.sin() * orbit,
+        // Dots loop round the lead: one per task, in the colour of its
+        // column, and spare ones in the lead's own colour so there are
+        // always at least four. A new worker takes a spare one with it.
+        let tasks = node.moons.len().min(12);
+        let count = tasks.max(4);
+        frame.stroke(
+            &Path::circle(center, orbit),
+            Stroke::default()
+                .with_color(accent.scale_alpha(0.12 * fade))
+                .with_width(1.0),
+        );
+        for place in 0..count {
+            let color = node.moons.get(place).copied().unwrap_or(accent);
+            // Spare dots sit at the end; births spend them from the back.
+            let from_back = count - 1 - place;
+            let size = births.get(from_back).map_or(1.0, |&p| spent(p, 0.3));
+            orbit_dot(
+                frame,
+                center,
+                orbit,
+                spin * 0.6 + place as f32 / count as f32 * TAU,
+                color,
+                size * fade,
             );
-            frame.fill(&Path::circle(at, 4.4), color.scale_alpha(0.22 * fade));
-            frame.fill(&Path::circle(at, 2.5), color.scale_alpha(fade));
         }
         if busy {
             arc(
@@ -457,11 +504,11 @@ fn draw_node(
         );
     }
 
-    // The name, and under it two small chips: what it is doing, and its
-    // model or number of tasks.
-    let left = center.x + orbit + if is_chief { 16.0 } else { 14.0 };
+    // The name, and under it one line in a fixed-width font: a status
+    // dot, what the agent is doing, and its model or number of tasks.
+    let left = center.x + orbit + if is_chief { 20.0 } else { 16.0 };
     let title_size = if is_chief { 17.0 } else { 14.0 };
-    let top = center.y - (title_size + 26.0) / 2.0;
+    let top = center.y - (title_size + 22.0) / 2.0;
     frame.fill_text(canvas::Text {
         content: node.title.clone(),
         position: Point::new(left, top),
@@ -475,50 +522,37 @@ fn draw_node(
         Mood::Busy => BLUE,
         Mood::Idle => GREEN,
     };
-    let row = top + title_size + 8.0;
-    let mut x = left;
-    for (label, color, with_dot) in [
-        (&node.state, status_color, true),
-        (&node.info, MUTED, false),
-    ] {
-        if label.is_empty() {
-            continue;
-        }
-        let lead_in = if with_dot { 17.0 } else { 8.0 };
-        let wide = lead_in + label.chars().count() as f32 * 6.1 + 8.0;
-        let chip =
-            Path::rounded_rectangle(Point::new(x, row), iced::Size::new(wide, 18.0), 9.0.into());
-        frame.fill(&chip, mix(BG, color, 0.16).scale_alpha(fade));
-        frame.stroke(
-            &chip,
-            Stroke::default()
-                .with_color(color.scale_alpha(0.35 * fade))
-                .with_width(1.0),
-        );
-        if with_dot {
-            // The dot beats while the agent works.
-            let beat = if node.mood == Mood::Busy {
-                (time * 5.0).sin() * 0.5 + 0.5
-            } else {
-                0.0
-            };
-            frame.fill(
-                &Path::circle(Point::new(x + 9.0, row + 9.0), 3.0 + 2.5 * beat),
-                color.scale_alpha(0.25 * fade),
-            );
-            frame.fill(
-                &Path::circle(Point::new(x + 9.0, row + 9.0), 3.0),
-                color.scale_alpha(fade),
-            );
-        }
+    let row = top + title_size + 9.0;
+    // The dot beats while the agent works.
+    let beat = if busy {
+        (time * 5.0).sin() * 0.5 + 0.5
+    } else {
+        0.0
+    };
+    let dot = Point::new(left + 4.0, row + 7.0);
+    frame.fill(
+        &Path::circle(dot, 3.2 + 2.5 * beat),
+        status_color.scale_alpha(0.25 * fade),
+    );
+    frame.fill(&Path::circle(dot, 3.2), status_color.scale_alpha(fade));
+    frame.fill_text(canvas::Text {
+        content: node.state.clone(),
+        position: Point::new(left + 14.0, row),
+        color: mix(status_color, TEXT, 0.25).scale_alpha(fade),
+        size: 12.0.into(),
+        font: iced::Font::MONOSPACE,
+        ..canvas::Text::default()
+    });
+    if !node.info.is_empty() {
+        let after = left + 14.0 + node.state.chars().count() as f32 * 7.25;
         frame.fill_text(canvas::Text {
-            content: label.clone(),
-            position: Point::new(x + lead_in, row + 2.5),
-            color: mix(color, TEXT, 0.35).scale_alpha(fade),
-            size: 11.0.into(),
+            content: format!(" / {}", node.info),
+            position: Point::new(after, row),
+            color: MUTED.scale_alpha(fade),
+            size: 12.0.into(),
+            font: iced::Font::MONOSPACE,
             ..canvas::Text::default()
         });
-        x += wide + 6.0;
     }
 }
 

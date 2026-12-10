@@ -92,7 +92,8 @@ For a larger request, also create one parent issue that lists the task issues as
    Worker models you may pick: {}. Use the cheapest one that can do the task.\n\
 4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can `tell` it more.\n\
 5. Keep the issues true: comment on an issue when plans change (`gh issue comment`), and close issues that are no longer needed. A merged pull request that says `Closes #N` closes its issue by itself.\n\
-6. Report to `chief` when a request is finished or blocked, with the issue numbers. The human may also talk to you directly (`[from user]`); your normal reply text is what they read.\n",
+6. Workers of other repos may ask you about this repo (what an endpoint returns, where the API docs are, a data shape). Look at the code, then answer that worker directly with `tell`, short and exact, with file paths. Do not start work for such a question.
+\n7. Report to `chief` when a request is finished or blocked, with the issue numbers. The human may also talk to you directly (`[from user]`); your normal reply text is what they read.\n",
         repo_info.name,
         project.name,
         repo_info.path.display(),
@@ -128,6 +129,31 @@ fn worker(project: &Project, repo: usize, card: u64) -> String {
         .filter(|a| matches!(a.role, Role::Worker { card: c, .. } if c != card))
         .map(|a| format!("`{}`", a.name))
         .collect();
+    // The leads of the other repos, who know their own code best.
+    let other_leads: Vec<String> = project
+        .agents
+        .iter()
+        .filter_map(|a| match a.role {
+            Role::Lead { repo: r } if r != repo => Some(format!(
+                "`{}` (repo `{}`)",
+                a.name,
+                project
+                    .repos
+                    .get(r)
+                    .map(|x| x.name.as_str())
+                    .unwrap_or_default()
+            )),
+            _ => None,
+        })
+        .collect();
+    let ask_leads = if other_leads.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "If you need a fact about another repo (what an endpoint returns, its API docs, a data shape, a name), ask that repo's team lead directly with `tell`: {}. Ask one exact question, say which task you are on, and keep working on what you can; the answer comes back as a message. Never guess another repo's API.\n",
+            other_leads.join(", ")
+        )
+    };
     format!(
         "## Your role: worker in the repo `{repo_name}`\n\
 You are in your own git worktree, already on the branch `{branch}`. Stay inside this folder. You report to `{lead}`.\n\
@@ -137,6 +163,7 @@ Do exactly the one task you are given:\n\
 3. Open a pull request with `gh pr create` (clear title and a short body). If your task names an issue, put `Closes #N` in the body so merging closes the issue.\n\
 4. Finish with: {{\"do\":\"done\",\"summary\":\"what you changed, in two lines\"}}\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {}.\n\
+{ask_leads}\
 If you are blocked on a decision only a human can make, use `ask_user` and stop.\n\
 Extra action for you:\n\
 - {{\"do\":\"done\",\"summary\":\"...\"}}  your task is finished and the pull request is open\n",

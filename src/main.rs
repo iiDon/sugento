@@ -49,6 +49,42 @@ const GLOW: Duration = Duration::from_millis(3200);
 /// be dragged a little past them but never far away.
 pub const SLACK: (f32, f32) = (320.0, 160.0);
 
+/// Paints the window's title bar in the app's own dark colour (Windows 11;
+/// older systems ignore it).
+#[cfg(windows)]
+fn tint_title_bar(window: &dyn iced::window::Window) {
+    use raw_window_handle::RawWindowHandle;
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            window: isize,
+            attribute: u32,
+            value: *const u32,
+            size: u32,
+        ) -> i32;
+    }
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(win) = handle.as_raw() {
+        // Border, bar and title text, each as 0x00BBGGRR.
+        for (attribute, color) in [
+            (34u32, 0x0032_241Eu32),
+            (35, 0x0014_0E0B),
+            (36, 0x00C8_BEB4),
+        ] {
+            // SAFETY: the handle is this app's live window, and the value
+            // is a 4-byte colour, as the call expects.
+            unsafe {
+                DwmSetWindowAttribute(win.hwnd.get(), attribute, &color, 4);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn tint_title_bar(_window: &dyn iced::window::Window) {}
+
 /// The board view's resting place: the boards in the window, the empty
 /// room out of sight.
 fn home() -> iced::widget::scrollable::AbsoluteOffset {
@@ -285,6 +321,10 @@ pub enum Message {
     IssueTab(bool),
     /// Fold or unfold an issue's sub-issues.
     ToggleIssue(usize, u64),
+    /// Show a tool's models in a model picker (picker, tool).
+    ModelTool(usize, usize),
+    /// The model search changed.
+    ModelSearch(String),
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -355,6 +395,12 @@ pub struct App {
     /// The board zoom at which every board fits the window, as worked out
     /// the last time the boards were drawn.
     pub fit: std::cell::Cell<f32>,
+    /// When the last screen frame of a slide was drawn.
+    last_frame: Instant,
+    /// The tool each model picker shows (0: orchestrator, 1: workers).
+    pub model_tool: [Option<usize>; 2],
+    /// The words typed into the model search.
+    pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
     pub cancel_ask: Option<u64>,
     pub page: Page,
@@ -442,6 +488,9 @@ impl App {
             grabbed: None,
             ctrl: false,
             fit: std::cell::Cell::new(1.0),
+            last_frame: Instant::now(),
+            model_tool: [None, None],
+            model_search: String::new(),
             cancel_ask: None,
             page: Page::Board,
             issues: HashMap::new(),
@@ -589,7 +638,7 @@ impl App {
             .into_iter()
             .flatten()
             .any(|opened| opened.elapsed() < POPUP + Duration::from_millis(60));
-        let frames = if sliding {
+        let frames = if sliding || self.sliding() {
             iced::window::frames().map(|_| Message::Frame)
         } else {
             Subscription::none()
@@ -667,6 +716,34 @@ impl App {
         let open = self.settings.replace(settings);
         self.save_settings();
         self.settings = open;
+    }
+
+    /// True while a side pane or the repo list is still sliding.
+    fn sliding(&self) -> bool {
+        let goals = [
+            (self.panes[0], self.state.sidebar_open),
+            (self.panes[1], self.state.chat_open),
+            (self.tree, self.tree_open),
+        ];
+        goals
+            .into_iter()
+            .any(|(now, open)| (now - if open { 1.0 } else { 0.0 }).abs() > 0.001)
+    }
+
+    /// Moves the side panes and the repo list towards open or shut by
+    /// `seconds` of time. A full slide takes about a fifth of a second.
+    fn slide(&mut self, seconds: f32) {
+        // While frames drive the slide, the slower tick stays out of it.
+        let step = seconds / 0.2;
+        let goal = if self.tree_open { 1.0 } else { 0.0 };
+        self.tree += (goal - self.tree).clamp(-step, step);
+        for (pane, open) in [self.state.sidebar_open, self.state.chat_open]
+            .into_iter()
+            .enumerate()
+        {
+            let goal = if open { 1.0 } else { 0.0 };
+            self.panes[pane] += (goal - self.panes[pane]).clamp(-step, step);
+        }
     }
 
     /// Seconds since the app started; drives smooth, never-ending motion.
@@ -1064,6 +1141,8 @@ impl App {
                     | Message::BoardScrolled(_)
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
+                    | Message::ModelTool(..)
+                    | Message::ModelSearch(_)
                     | Message::IssueFilter(_)
                     | Message::IssueTab(_)
                     | Message::ToggleIssue(..)
@@ -1091,16 +1170,8 @@ impl App {
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 self.births.retain(|birth| birth.at.elapsed() < BIRTH);
-                let goal = if self.tree_open { 1.0 } else { 0.0 };
-                self.tree += (goal - self.tree).clamp(-0.14, 0.14);
-                // Side panes slide open and shut.
-                for (pane, open) in [self.state.sidebar_open, self.state.chat_open]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let goal = if open { 1.0 } else { 0.0 };
-                    let step = (goal - self.panes[pane]).clamp(-0.12, 0.12);
-                    self.panes[pane] += step;
+                if !self.sliding() {
+                    self.last_frame = Instant::now();
                 }
                 if self.demo {
                     self.demo_tick();
@@ -1112,6 +1183,12 @@ impl App {
                     }
                 }
                 self.watch_cards();
+                if self.ticks == 2 {
+                    // Colour the window's title bar like the app.
+                    return iced::window::latest()
+                        .and_then(|id| iced::window::run(id, tint_title_bar))
+                        .map(|()| Message::Frame);
+                }
                 let key = Some((
                     self.state.current,
                     self.focus,
@@ -1327,7 +1404,25 @@ impl App {
                 self.tree_open = !self.tree_open;
                 Task::none()
             }
-            Message::Frame => Task::none(),
+            Message::Frame => {
+                // Between ticks, move sliding things by the real time that
+                // passed, so they glide on every screen frame.
+                let passed = self.last_frame.elapsed().as_secs_f32().min(0.05);
+                self.last_frame = Instant::now();
+                self.slide(passed);
+                Task::none()
+            }
+            Message::ModelTool(which, tool) => {
+                if let Some(slot) = self.model_tool.get_mut(which) {
+                    *slot = Some(tool);
+                }
+                self.model_search.clear();
+                Task::none()
+            }
+            Message::ModelSearch(words) => {
+                self.model_search = words;
+                Task::none()
+            }
             Message::IssueFilter(words) => {
                 self.issue_filter = words;
                 Task::none()

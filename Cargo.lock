@@ -3313,10 +3313,11 @@ dependencies = [
 
 [[package]]
 name = "sugento"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "dirs",
  "iced",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
