@@ -172,17 +172,85 @@ pub async fn pr_talk(repo: PathBuf, number: u64) -> Result<Vec<(String, String)>
 }
 
 /// One GitHub issue, as the Plan and issues page shows it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Issue {
     pub number: u64,
     pub title: String,
     pub open: bool,
     pub labels: Vec<String>,
     pub url: String,
+    /// The issue this one is a sub-issue of.
+    pub parent: Option<u64>,
+    /// Sub-issues: how many there are, and how many are closed.
+    pub sub_total: u32,
+    pub sub_done: u32,
+    /// Pull requests that close this issue.
+    pub prs: Vec<u64>,
 }
 
-/// The newest issues of a repo, open and closed.
+const ISSUES_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){issues(first:100,after:$after,orderBy:{field:CREATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor}nodes{number title state url labels(first:4){nodes{name}}parent{number}subIssuesSummary{total completed}closedByPullRequestsReferences(first:4){nodes{number}}}}}}";
+
+/// The issues of a repo, open and closed, newest first, with their
+/// sub-issue progress and linked pull requests. Falls back to a plain list
+/// when the richer question fails.
 pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..4 {
+        let query = format!("query={ISSUES_QUERY}");
+        let cursor = after.as_ref().map(|c| format!("after={c}"));
+        let mut args = vec![
+            "api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "name={repo}",
+            "-f",
+            &query,
+        ];
+        if let Some(cursor) = &cursor {
+            args.extend(["-f", cursor.as_str()]);
+        }
+        let text = match run("gh", &repo, &args).await {
+            Ok(text) => text,
+            Err(_) if all.is_empty() => return list_issues_plain(repo).await,
+            Err(_) => break,
+        };
+        let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        let issues = &value["data"]["repository"]["issues"];
+        let names = |list: &Value, key: &str| -> Vec<Value> {
+            list[key]["nodes"].as_array().cloned().unwrap_or_default()
+        };
+        for item in issues["nodes"].as_array().into_iter().flatten() {
+            all.push(Issue {
+                number: item["number"].as_u64().unwrap_or_default(),
+                title: item["title"].as_str().unwrap_or_default().to_owned(),
+                open: item["state"].as_str() == Some("OPEN"),
+                labels: names(item, "labels")
+                    .iter()
+                    .filter_map(|label| label["name"].as_str().map(str::to_owned))
+                    .collect(),
+                url: item["url"].as_str().unwrap_or_default().to_owned(),
+                parent: item["parent"]["number"].as_u64(),
+                sub_total: item["subIssuesSummary"]["total"].as_u64().unwrap_or(0) as u32,
+                sub_done: item["subIssuesSummary"]["completed"].as_u64().unwrap_or(0) as u32,
+                prs: names(item, "closedByPullRequestsReferences")
+                    .iter()
+                    .filter_map(|pr| pr["number"].as_u64())
+                    .collect(),
+            });
+        }
+        if issues["pageInfo"]["hasNextPage"].as_bool() != Some(true) {
+            break;
+        }
+        after = issues["pageInfo"]["endCursor"].as_str().map(str::to_owned);
+    }
+    Ok(all)
+}
+
+/// The newest issues of a repo without sub-issue facts.
+async fn list_issues_plain(repo: PathBuf) -> Result<Vec<Issue>, String> {
     let text = run(
         "gh",
         &repo,
@@ -192,7 +260,7 @@ pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
             "--state",
             "all",
             "--limit",
-            "60",
+            "100",
             "--json",
             "number,title,state,labels,url",
         ],
@@ -214,6 +282,7 @@ pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
                 .filter_map(|label| label["name"].as_str().map(str::to_owned))
                 .collect(),
             url: item["url"].as_str().unwrap_or_default().to_owned(),
+            ..Issue::default()
         })
         .collect())
 }

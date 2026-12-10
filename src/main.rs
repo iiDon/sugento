@@ -45,6 +45,19 @@ pub const SHRINK: f32 = 0.3;
 /// How long a card stays lit after it appears or changes column.
 const GLOW: Duration = Duration::from_millis(3200);
 /// How long the card popup takes to slide in.
+/// Empty room around the boards (sideways, up and down), so the view can
+/// be dragged a little past them but never far away.
+pub const SLACK: (f32, f32) = (320.0, 160.0);
+
+/// The board view's resting place: the boards in the window, the empty
+/// room out of sight.
+fn home() -> iced::widget::scrollable::AbsoluteOffset {
+    iced::widget::scrollable::AbsoluteOffset {
+        x: SLACK.0,
+        y: SLACK.1,
+    }
+}
+
 const POPUP: Duration = Duration::from_millis(260);
 /// GitHub is asked for pull request news every 30 seconds.
 const POLL_EVERY_TICKS: u64 = 900;
@@ -266,6 +279,12 @@ pub enum Message {
     ToggleTree,
     /// A screen frame passed while something slides; only redraws.
     Frame,
+    /// The issue filter changed.
+    IssueFilter(String),
+    /// Show the open (false) or the closed (true) issues.
+    IssueTab(bool),
+    /// Fold or unfold an issue's sub-issues.
+    ToggleIssue(usize, u64),
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -343,6 +362,12 @@ pub struct App {
     pub issues: HashMap<usize, Vec<github::Issue>>,
     /// True while issues are being fetched.
     pub issues_loading: bool,
+    /// The words typed into the issue filter.
+    pub issue_filter: String,
+    /// True to list closed issues instead of open ones.
+    pub issues_closed: bool,
+    /// Issues whose sub-issues are unfolded: (repo, number).
+    pub issues_open: std::collections::HashSet<(usize, u64)>,
     /// False when the open project's list of repos is folded away.
     pub tree_open: bool,
     /// How far that list is unfolded (0 to 1), while it slides.
@@ -353,6 +378,9 @@ pub struct App {
     panes: [f32; 2],
     /// Where the board area is scrolled to, kept so zooming does not scroll.
     board_at: iced::widget::scrollable::AbsoluteOffset,
+    /// What the middle showed at the last tick; when it changes, the board
+    /// view goes back to its resting place.
+    view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool)>,
     /// The column every card was in at the last look, to notice moves.
     seen: HashMap<(usize, u64), Column>,
     /// Repo and title of every card on the boards, so a card that is taken
@@ -418,11 +446,15 @@ impl App {
             page: Page::Board,
             issues: HashMap::new(),
             issues_loading: false,
+            issue_filter: String::new(),
+            issues_closed: false,
+            issues_open: std::collections::HashSet::new(),
             tree_open: true,
             tree: 1.0,
             lane_at: HashMap::new(),
             panes: [1.0, 1.0],
             board_at: iced::widget::scrollable::AbsoluteOffset::default(),
+            view_key: None,
             seen: HashMap::new(),
             faces: HashMap::new(),
             watched: false,
@@ -1032,6 +1064,9 @@ impl App {
                     | Message::BoardScrolled(_)
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
+                    | Message::IssueFilter(_)
+                    | Message::IssueTab(_)
+                    | Message::ToggleIssue(..)
                     | Message::Frame
                     | Message::ToggleTree
                     | Message::OpenAgent(_)
@@ -1077,6 +1112,18 @@ impl App {
                     }
                 }
                 self.watch_cards();
+                let key = Some((
+                    self.state.current,
+                    self.focus,
+                    self.page == Page::Board,
+                    self.settings.is_some(),
+                    self.form.is_some(),
+                ));
+                if key != self.view_key {
+                    self.view_key = key;
+                    self.board_at = home();
+                    return iced::widget::operation::scroll_to(BOARD, home());
+                }
                 if self.ticks.is_multiple_of(POLL_EVERY_TICKS) && !self.demo {
                     return self.poll_all();
                 }
@@ -1165,10 +1212,7 @@ impl App {
             Message::FitBoard => {
                 self.state.board_zoom = self.fit.get();
                 self.save();
-                iced::widget::operation::scroll_to(
-                    BOARD,
-                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                )
+                iced::widget::operation::scroll_to(BOARD, home())
             }
             Message::ShowPage(page) => {
                 self.page = page;
@@ -1180,7 +1224,8 @@ impl App {
                     return Task::none();
                 };
                 if self.demo {
-                    // Sample issues, made from the sample cards.
+                    // Sample issues: one epic per repo, with the sample
+                    // cards as its sub-issues.
                     let mut all: HashMap<usize, Vec<github::Issue>> = HashMap::new();
                     for card in &project.cards {
                         let Some(number) = card.issue else { continue };
@@ -1189,16 +1234,41 @@ impl App {
                             title: card.title.clone(),
                             open: !card.merged,
                             labels: vec!["gift-cards".to_owned()],
-                            url: String::new(),
+                            parent: Some(80 + card.repo as u64),
+                            prs: card.pr.iter().map(|pr| pr.number).collect(),
+                            ..github::Issue::default()
                         });
                     }
                     for (repo, list) in &mut all {
+                        let parent = Some(80 + *repo as u64);
                         list.push(github::Issue {
                             number: 90 + *repo as u64,
                             title: "Set up the gift card feature flag".to_owned(),
                             open: false,
                             labels: vec!["gift-cards".to_owned()],
-                            url: String::new(),
+                            parent,
+                            prs: vec![300 + *repo as u64],
+                            ..github::Issue::default()
+                        });
+                        let total = list.len() as u32;
+                        let done = list.iter().filter(|issue| !issue.open).count() as u32;
+                        list.push(github::Issue {
+                            number: 80 + *repo as u64,
+                            title: "Epic: Gift cards".to_owned(),
+                            open: true,
+                            labels: vec!["epic".to_owned()],
+                            sub_total: total,
+                            sub_done: done,
+                            ..github::Issue::default()
+                        });
+                        list.push(github::Issue {
+                            number: 70 + *repo as u64,
+                            title: "Epic: Sign-in and session".to_owned(),
+                            open: false,
+                            labels: vec!["epic".to_owned()],
+                            sub_total: 6,
+                            sub_done: 6,
+                            ..github::Issue::default()
                         });
                     }
                     self.issues = all;
@@ -1258,6 +1328,20 @@ impl App {
                 Task::none()
             }
             Message::Frame => Task::none(),
+            Message::IssueFilter(words) => {
+                self.issue_filter = words;
+                Task::none()
+            }
+            Message::IssueTab(closed) => {
+                self.issues_closed = closed;
+                Task::none()
+            }
+            Message::ToggleIssue(repo, number) => {
+                if !self.issues_open.remove(&(repo, number)) {
+                    self.issues_open.insert((repo, number));
+                }
+                Task::none()
+            }
             Message::TogglePane(side) => {
                 match side {
                     Side::Left => self.state.sidebar_open = !self.state.sidebar_open,

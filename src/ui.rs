@@ -1094,16 +1094,25 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let effects = canvas(sparks(app, project, &shown, width, board_width, lane_h))
             .width(Fill)
             .height(Fill);
-        scrollable(container(stack![content, effects]).padding(PAD))
-            .id(BOARD)
-            .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
-            .direction(scrollable::Direction::Both {
-                vertical: scrollable::Scrollbar::new(),
-                horizontal: scrollable::Scrollbar::new(),
-            })
-            .width(Fill)
-            .height(Fill)
-            .into()
+        // Boards narrower than the window sit in its middle. Around them is
+        // some empty room, so the view can be dragged freely, but not far.
+        let spare = ((size.width - 2.0 * PAD - z(width)) / 2.0).max(0.0);
+        let (slack_x, slack_y) = crate::SLACK;
+        scrollable(container(stack![content, effects]).padding(Padding {
+            top: PAD + slack_y,
+            bottom: PAD + slack_y,
+            left: PAD + slack_x + spare,
+            right: PAD + slack_x + spare,
+        }))
+        .id(BOARD)
+        .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
+        .direction(scrollable::Direction::Both {
+            vertical: scrollable::Scrollbar::new().width(4).scroller_width(4),
+            horizontal: scrollable::Scrollbar::new().width(4).scroller_width(4),
+        })
+        .width(Fill)
+        .height(Fill)
+        .into()
     });
     let body: El<'a> = if app.page == Page::Plan {
         plan_view(app, project)
@@ -1161,108 +1170,312 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     .padding(18)
     .style(panel(mix(PANEL, VIOLET, 0.05), VIOLET.scale_alpha(0.3), 14.0));
 
-    let mut repos = Row::new().spacing(GAP);
-    for (index, repo) in project.repos.iter().enumerate() {
-        let issues: &[crate::github::Issue] =
-            app.issues.get(&index).map(Vec::as_slice).unwrap_or(&[]);
-        let open = issues.iter().filter(|issue| issue.open).count();
-        let mut list = Column::new().spacing(4);
-        if issues.is_empty() {
-            list = list.push(
-                text(if app.issues_loading {
-                    "Loading from GitHub…"
-                } else {
-                    "No issues yet."
-                })
-                .size(12)
-                .color(MUTED),
-            );
-        }
-        // Open issues first, newest on top.
-        let mut sorted: Vec<&crate::github::Issue> = issues.iter().collect();
-        sorted.sort_by(|a, b| b.open.cmp(&a.open).then(b.number.cmp(&a.number)));
-        for issue in sorted {
-            // The card working on this issue, if any, says where it stands.
+    // A table like the one on GitHub: filter, open or closed, and for each
+    // issue its status, linked pull requests and sub-issue progress.
+    let everything: Vec<&crate::github::Issue> = app.issues.values().flatten().collect();
+    let open_count = everything.iter().filter(|issue| issue.open).count();
+    let closed_count = everything.len() - open_count;
+    let tab = |label: String, which: Icon, closed: bool| {
+        button(
+            row![icon(which, 14.0, TEXT), text(label).size(13).color(TEXT)]
+                .spacing(7)
+                .align_y(Center),
+        )
+        .padding([6, 12])
+        .style(nav(app.issues_closed == closed))
+        .on_press(Message::IssueTab(closed))
+    };
+    let tools = row![
+        container(
+            row![
+                icon(Icon::Eye, 14.0, MUTED),
+                text_input("Filter by title, number or label", &app.issue_filter)
+                    .on_input(Message::IssueFilter)
+                    .padding(4)
+                    .size(13)
+                    .style(|theme, status| {
+                        let mut look = input(theme, status);
+                        look.background = iced::Background::Color(Color::TRANSPARENT);
+                        look.border = iced::Border::default();
+                        look
+                    }),
+            ]
+            .spacing(8)
+            .align_y(Center)
+        )
+        .width(Fill)
+        .padding([4, 12])
+        .style(panel(BG, LINE, 10.0)),
+        container(
+            row![
+                tab(format!("{open_count} Open"), Icon::Alert, false),
+                tab(format!("{closed_count} Closed"), Icon::CheckCircle, true),
+            ]
+            .spacing(4)
+        )
+        .padding(3)
+        .style(panel(PANEL, LINE, 12.0)),
+    ]
+    .spacing(12)
+    .align_y(Center);
+
+    const STATUS_W: f32 = 140.0;
+    const PRS_W: f32 = 130.0;
+    const PROGRESS_W: f32 = 210.0;
+    const LABEL_W: f32 = 120.0;
+    let cell = |label: &'a str, width: Length| {
+        container(text(label).size(11).font(bold()).color(MUTED)).width(width)
+    };
+    let header = container(
+        row![
+            cell("Title", Fill),
+            cell("Status", Length::Fixed(STATUS_W)),
+            cell("Linked pull requests", Length::Fixed(PRS_W)),
+            cell("Sub-issues progress", Length::Fixed(PROGRESS_W)),
+            cell("Label", Length::Fixed(LABEL_W)),
+        ]
+        .spacing(12),
+    )
+    .padding([9, 14])
+    .style(panel(
+        mix(PANEL, Color::WHITE, 0.05),
+        Color::TRANSPARENT,
+        0.0,
+    ));
+
+    let words = app.issue_filter.trim().to_lowercase();
+    let matches = |issue: &crate::github::Issue| {
+        words.is_empty()
+            || issue.title.to_lowercase().contains(&words)
+            || format!("#{}", issue.number).contains(&words)
+            || issue
+                .labels
+                .iter()
+                .any(|l| l.to_lowercase().contains(&words))
+    };
+    // One line of the table. `depth` is 1 for a sub-issue.
+    let line =
+        |index: usize, issue: &'a crate::github::Issue, depth: usize, place: usize| -> El<'a> {
             let card = project
                 .cards
                 .iter()
                 .find(|c| c.repo == index && c.issue == Some(issue.number));
-            let state: El<'a> = match (card, issue.open) {
+            let status: El<'a> = match (card, issue.open) {
+                (_, false) => pill("Done".to_owned(), VIOLET),
                 (Some(card), true) => {
                     pill(project.lane_title(card.column), column_color(card.column))
                 }
-                (_, false) => pill("Done".to_owned(), VIOLET),
-                (None, true) => pill("Not started".to_owned(), MUTED),
+                (None, true) if issue.sub_done > 0 => pill("In progress".to_owned(), ORANGE),
+                (None, true) => pill("Todo".to_owned(), GREEN),
             };
-            let mut line = row![
+            let unfolded = app.issues_open.contains(&(index, issue.number));
+            let fold: El<'a> = if issue.sub_total > 0 && depth == 0 {
+                button(icon(
+                    if unfolded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    13.0,
+                    TEXT,
+                ))
+                .padding([3, 4])
+                .style(nav(false))
+                .on_press(Message::ToggleIssue(index, issue.number))
+                .into()
+            } else {
+                Space::new().width(21).into()
+            };
+            let prs: El<'a> = if issue.prs.is_empty() {
+                text("").into()
+            } else {
+                row![
+                    icon(Icon::Merge, 13.0, if issue.open { GREEN } else { VIOLET }),
+                    text(
+                        issue
+                            .prs
+                            .iter()
+                            .map(|n| format!("#{n}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                    .size(12)
+                    .color(TEXT)
+                    .wrapping(text::Wrapping::None)
+                ]
+                .spacing(6)
+                .align_y(Center)
+                .into()
+            };
+            let progress: El<'a> = if issue.sub_total == 0 {
+                text("").into()
+            } else {
+                // One small block per sub-issue, like on GitHub.
+                let blocks = issue.sub_total.min(12) as usize;
+                let lit = (issue.sub_done as f32 / issue.sub_total as f32 * blocks as f32).round()
+                    as usize;
+                let wide = (84.0 - (blocks as f32 - 1.0) * 2.0) / blocks as f32;
+                let bar = Row::with_children((0..blocks).map(|at| {
+                    let ink = if at < lit {
+                        VIOLET
+                    } else {
+                        VIOLET.scale_alpha(0.22)
+                    };
+                    container(Space::new().width(wide).height(6))
+                        .style(panel(ink, ink, 2.0))
+                        .into()
+                }))
+                .spacing(2);
+                row![
+                    container(
+                        text(format!("{} / {}", issue.sub_done, issue.sub_total))
+                            .size(12)
+                            .color(TEXT)
+                    )
+                    .width(50)
+                    .align_x(iced::alignment::Horizontal::Right),
+                    bar,
+                    text(format!("{}%", issue.sub_done * 100 / issue.sub_total))
+                        .size(12)
+                        .color(MUTED),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .into()
+            };
+            let label: El<'a> = match issue.labels.first() {
+                Some(name) => pill(name.clone(), BLUE),
+                None => text("").into(),
+            };
+            let title = row![
+                container(
+                    text(if depth == 0 {
+                        place.to_string()
+                    } else {
+                        String::new()
+                    })
+                    .size(11)
+                    .color(MUTED)
+                )
+                .width(26),
+                Space::new().width(depth as f32 * 22.0),
+                fold,
                 icon(
                     if issue.open {
                         Icon::Alert
                     } else {
                         Icon::CheckCircle
                     },
-                    14.0,
+                    15.0,
                     if issue.open { GREEN } else { VIOLET }
                 ),
-                text(format!("#{}", issue.number)).size(12).color(MUTED),
-                container(
-                    text(&issue.title)
-                        .size(13)
-                        .color(if issue.open { TEXT } else { MUTED })
-                        .wrapping(text::Wrapping::None)
-                )
-                .width(Fill)
-                .clip(true),
+                text(&issue.title)
+                    .size(13)
+                    .color(TEXT)
+                    .wrapping(text::Wrapping::None),
+                text(format!("#{}", issue.number)).size(13).color(MUTED),
             ]
             .spacing(8)
             .align_y(Center);
-            if let Some(label) = issue.labels.first() {
-                line = line.push(pill(label.clone(), BLUE));
-            }
-            line = line.push(state);
             let action = match card {
                 Some(card) => Some(Message::OpenCard(card.id)),
                 None if issue.url.is_empty() => None,
                 None => Some(Message::Open(issue.url.clone())),
             };
-            list = list.push(
-                button(line)
-                    .width(Fill)
-                    .padding([8, 10])
-                    .style(nav(false))
-                    .on_press_maybe(action),
-            );
-        }
-        repos = repos.push(
-            container(
-                column![
+            button(
+                row![
+                    container(title).width(Fill).clip(true),
+                    container(status).width(STATUS_W),
+                    container(prs).width(PRS_W).clip(true),
+                    container(progress).width(PROGRESS_W),
+                    container(label).width(LABEL_W).clip(true),
+                ]
+                .spacing(12)
+                .align_y(Center),
+            )
+            .width(Fill)
+            .padding([7, 14])
+            .style(nav(false))
+            .on_press_maybe(action)
+            .into()
+        };
+
+    let mut table = column![header].spacing(0);
+    let many = project.repos.len() > 1;
+    for (index, repo) in project.repos.iter().enumerate() {
+        let issues: &[crate::github::Issue] =
+            app.issues.get(&index).map(Vec::as_slice).unwrap_or(&[]);
+        if many {
+            table = table.push(hline()).push(
+                container(
                     row![
-                        icon(Icon::Folder, 14.0, MUTED),
-                        text(&repo.name).size(15).font(bold()),
-                        space::horizontal(),
-                        pill(format!("{open} open"), GREEN),
-                        pill(format!("{} done", issues.len() - open), VIOLET),
+                        icon(Icon::Folder, 13.0, MUTED),
+                        text(&repo.name).size(13).font(bold()),
                     ]
                     .spacing(8)
                     .align_y(Center),
-                    hline(),
-                    list,
-                ]
-                .spacing(10),
-            )
-            .width(Fill)
-            .padding(14)
-            .style(panel(mix(PANEL, Color::WHITE, 0.03), LINE, 14.0)),
-        );
+                )
+                .width(Fill)
+                .padding([8, 14])
+                .style(panel(mix(PANEL, VIOLET, 0.06), Color::TRANSPARENT, 0.0)),
+            );
+        }
+        let known = |number: u64| issues.iter().any(|issue| issue.number == number);
+        // Top lines: issues that are not a sub-issue of a listed one.
+        let mut top: Vec<&crate::github::Issue> = issues
+            .iter()
+            .filter(|issue| !issue.parent.is_some_and(known))
+            .filter(|issue| issue.open != app.issues_closed)
+            .filter(|issue| {
+                matches(issue)
+                    || issues
+                        .iter()
+                        .any(|child| child.parent == Some(issue.number) && matches(child))
+            })
+            .collect();
+        // Epics first, then the newest.
+        top.sort_by(|a, b| {
+            (b.sub_total > 0)
+                .cmp(&(a.sub_total > 0))
+                .then(b.number.cmp(&a.number))
+        });
+        if top.is_empty() {
+            table = table.push(hline()).push(
+                container(
+                    text(if app.issues_loading {
+                        "Loading from GitHub…"
+                    } else {
+                        "Nothing here."
+                    })
+                    .size(12)
+                    .color(MUTED),
+                )
+                .padding([12, 14]),
+            );
+        }
+        for (place, issue) in top.into_iter().enumerate() {
+            table = table.push(hline()).push(line(index, issue, 0, place + 1));
+            if app.issues_open.contains(&(index, issue.number)) {
+                let mut children: Vec<&crate::github::Issue> = issues
+                    .iter()
+                    .filter(|child| child.parent == Some(issue.number))
+                    .collect();
+                children.sort_by(|a, b| b.open.cmp(&a.open).then(a.number.cmp(&b.number)));
+                for child in children {
+                    table = table.push(hline()).push(line(index, child, 1, 0));
+                }
+            }
+        }
     }
-    scrollable(
-        column![plan_box, section("ISSUES ON GITHUB"), repos]
-            .spacing(16)
-            .padding(PAD),
-    )
-    .width(Fill)
-    .height(Fill)
-    .into()
+    let table = container(table)
+        .width(Fill)
+        .padding(1)
+        .clip(true)
+        .style(panel(mix(PANEL, Color::WHITE, 0.02), LINE, 12.0));
+    scrollable(column![plan_box, tools, table].spacing(14).padding(PAD))
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
 fn map_canvas<'a>(
