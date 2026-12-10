@@ -15,7 +15,7 @@ Talk to one orchestrator per project. It writes the plan, keeps it on GitHub as 
 
 [Download](https://github.com/iiDon/sugento/releases/latest) · [Website](https://iidon.github.io/sugento/) · [How it works](#how-it-works) · [Contributing](CONTRIBUTING.md)
 
-<img src="docs/screenshot.png" alt="Sugento showing the orchestrator, three repo leads and their boards" width="100%">
+<img src="docs/hero.gif" alt="Sugento at work: the orchestrator, three repo leads and cards moving across their boards" width="100%">
 
 </div>
 

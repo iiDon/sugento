@@ -444,7 +444,6 @@ pub struct App {
     moved: HashMap<(usize, u64), Instant>,
     started: Instant,
     demo_step: u64,
-    demo_cards: std::collections::VecDeque<u64>,
     /// Lets the Stop button end a running turn.
     handles: HashMap<(usize, AgentId), iced::task::Handle>,
     /// `--demo`: sample data, nothing runs and nothing is saved.
@@ -518,7 +517,6 @@ impl App {
             moved: HashMap::new(),
             started: Instant::now(),
             demo_step: 0,
-            demo_cards: std::collections::VecDeque::new(),
             handles: HashMap::new(),
             demo,
         };
@@ -1040,136 +1038,286 @@ impl App {
         self.moved.retain(|_, at| at.elapsed() < GLOW);
     }
 
-    /// Keeps the demo alive: messages travel, labels change, and now and
-    /// then a new worker is born.
+    /// Keeps the demo alive, like a big team at work: several times a
+    /// second a worker is born, a task opens its pull request, checks turn
+    /// green or red, a fix starts, or a task is merged.
     fn demo_tick(&mut self) {
-        const DOING: [&str; 6] = [
+        const DOING: [&str; 10] = [
             "Editing checkout.tsx",
             "Running npm test",
             "Reading the API client",
             "Writing a migration",
             "Fixing a type error",
             "Pushing the branch",
+            "Searching the code",
+            "Writing tests",
+            "Running the linter",
+            "Reading the issue",
         ];
-        const TITLES: [&str; 5] = [
-            "Email the gift card receipt",
-            "Gift card balance endpoint",
-            "Apply gift card at checkout",
-            "Show expiry date on the card",
-            "Refund to a gift card",
+        const VERBS: [&str; 10] = [
+            "Add",
+            "Fix",
+            "Speed up",
+            "Refactor",
+            "Test",
+            "Redesign",
+            "Cache",
+            "Validate",
+            "Translate",
+            "Log",
         ];
+        const THINGS: [&str; 12] = [
+            "gift card balance",
+            "checkout totals",
+            "the redeem endpoint",
+            "expiry reminders",
+            "the receipt email",
+            "refund to gift card",
+            "QR code scanner",
+            "the orders list",
+            "push notifications",
+            "the sign-in screen",
+            "currency rounding",
+            "the admin report",
+        ];
+        /// About this many tasks are on the boards at once.
+        const CROWD: usize = 42;
         let Some(project) = self.state.projects.get_mut(0) else {
             return;
         };
-        if self.ticks.is_multiple_of(75) {
-            let turn = (self.ticks / 75) as usize;
-            let working = project
+        // A simple dice: the same demo every time, but it looks random.
+        let mut seed = self.ticks.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66D;
+        let mut roll = |sides: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize % sides.max(1)
+        };
+        // What the workers say they are doing keeps changing.
+        if self.ticks.is_multiple_of(12) {
+            let working: Vec<&mut Card> = project
                 .cards
                 .iter_mut()
-                .filter(|c| c.column == Column::Working);
-            for (index, card) in working.enumerate() {
-                card.label = DOING[(turn + index * 2) % DOING.len()].to_owned();
+                .filter(|c| c.column == Column::Working)
+                .collect();
+            let many = working.len();
+            for (index, card) in working.into_iter().enumerate() {
+                if roll(many.max(3)) < 3 || index == roll(many) {
+                    card.label = DOING[roll(DOING.len())].to_owned();
+                }
+            }
+            // Checks tick up on pull requests that are being checked.
+            for card in project
+                .cards
+                .iter_mut()
+                .filter(|c| c.column == Column::InReview)
+            {
+                if let Some(pr) = &mut card.pr
+                    && pr.checks_passed < pr.checks_total
+                    && card.label.ends_with("passed")
+                {
+                    pr.checks_passed = (pr.checks_passed + 1 + roll(4) as u32).min(pr.checks_total);
+                    card.label = format!("{}/{} passed", pr.checks_passed, pr.checks_total);
+                }
             }
         }
-        if self.ticks % 150 != 60 {
+        // Messages travel between the orchestrator and the leads.
+        if self.ticks.is_multiple_of(20) {
+            let repo = roll(project.repos.len());
+            if let Some(lead) = project.lead_of(repo) {
+                self.pulses.push(Pulse {
+                    project: 0,
+                    lead: lead.id,
+                    down: roll(2) == 0,
+                    at: Instant::now(),
+                });
+            }
+        }
+        if !self.ticks.is_multiple_of(9) {
             return;
         }
         self.demo_step += 1;
-        let step = self.demo_step as usize;
-        let repo = (step / 3) % project.repos.len().max(1);
-        let Some(lead) = project.lead_of(repo).map(|a| (a.id, a.name.clone())) else {
-            return;
+        // Merged tasks leave the board a moment after their celebration.
+        let now = model::now();
+        project.cards.retain(|c| !c.merged || now < c.updated + 3);
+        let count = |cards: &[Card], column: Column| {
+            cards
+                .iter()
+                .filter(|c| c.column == column && !c.merged && !c.needs_user)
+                .count()
         };
-        if step % 3 == 2 {
-            // A pull request turns green, then goes back to checking, so
-            // the demo also shows cards moving between columns.
-            let mover = project
-                .cards
-                .iter_mut()
-                .find(|c| c.pr.is_some() && matches!(c.column, Column::InReview | Column::Ready));
-            if let Some(card) = mover {
-                let ready = card.column == Column::InReview;
-                card.column = if ready {
-                    Column::Ready
-                } else {
-                    Column::InReview
+        let active = project.cards.iter().filter(|c| !c.merged).count();
+        let ready = count(&project.cards, Column::Ready);
+        // Pick what happens now. A full board merges more, an empty one
+        // starts more workers.
+        let pick = roll(12);
+        let event = match pick {
+            // No more workers once the boards are full: move one on instead.
+            0..=2 if active >= CROWD => 1,
+            0..=2 => 0,
+            3..=5 => 1,
+            6 | 7 => 2,
+            8 => 3,
+            9 => 5,
+            _ if ready == 0 => 2,
+            _ => 4,
+        };
+        // Too many waiting to ship: merge one.
+        let event = if ready > 6 { 4 } else { event };
+        // The task that has waited longest in a column, if it has been
+        // there for at least `age` seconds. Work takes time: nothing moves
+        // on right after it arrived, and the oldest goes first.
+        let any = |cards: &mut Vec<Card>, column: Column, age: u64| -> Option<usize> {
+            cards
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.column == column && !c.merged && !c.needs_user && now >= c.updated + age
+                })
+                // Checks must have finished before a pull request moves.
+                .filter(|(_, c)| {
+                    column != Column::InReview
+                        || c.pr
+                            .as_ref()
+                            .is_none_or(|pr| pr.checks_passed >= pr.checks_total)
+                })
+                .min_by_key(|(_, c)| (c.updated, c.id))
+                .map(|(index, _)| index)
+        };
+        match event {
+            // A pull request opens: the task goes to checking.
+            1 => {
+                if let Some(index) = any(&mut project.cards, Column::Working, 9) {
+                    let card = &mut project.cards[index];
+                    let total = 12 + (card.id % 5) as u32 * 8;
+                    card.pr = Some(model::PrInfo {
+                        number: card.id + 300,
+                        branch: card.branch.clone(),
+                        state: "OPEN".to_owned(),
+                        review: String::new(),
+                        mergeable: "MERGEABLE".to_owned(),
+                        checks_total: total,
+                        checks_passed: 0,
+                        checks_failed: 0,
+                    });
+                    card.column = Column::InReview;
+                    card.label = format!("0/{total} passed");
+                    card.updated = now;
+                }
+            }
+            // Checks are green: ready to ship.
+            2 => {
+                if let Some(index) = any(&mut project.cards, Column::InReview, 5) {
+                    let card = &mut project.cards[index];
+                    if let Some(pr) = &mut card.pr {
+                        pr.checks_passed = pr.checks_total;
+                        pr.checks_failed = 0;
+                        pr.review = "APPROVED".to_owned();
+                    }
+                    card.column = Column::Ready;
+                    card.label = "Mergeable".to_owned();
+                    card.updated = now;
+                }
+            }
+            // Something went wrong: the task needs a look.
+            3 => {
+                if count(&project.cards, Column::NeedsYou) < 6
+                    && let Some(index) = any(&mut project.cards, Column::InReview, 5)
+                {
+                    let card = &mut project.cards[index];
+                    let what =
+                        ["CI failing", "Changes requested", "Merge conflict"][card.id as usize % 3];
+                    if let Some(pr) = &mut card.pr {
+                        pr.checks_failed = u32::from(what == "CI failing") * 2;
+                        if what == "Changes requested" {
+                            pr.review = "CHANGES_REQUESTED".to_owned();
+                        }
+                    }
+                    card.column = Column::NeedsYou;
+                    card.label = what.to_owned();
+                    card.updated = now;
+                }
+            }
+            // The worker picks the problem up again.
+            5 => {
+                if let Some(index) = any(&mut project.cards, Column::NeedsYou, 7) {
+                    let card = &mut project.cards[index];
+                    card.column = Column::Working;
+                    card.label = "Fixing it".to_owned();
+                    card.updated = now;
+                }
+            }
+            // A task is merged: it ships with a little celebration.
+            4 => {
+                if let Some(index) = any(&mut project.cards, Column::Ready, 4) {
+                    let card = &mut project.cards[index];
+                    let worker = card.worker;
+                    card.merged = true;
+                    card.column = Column::Shipped;
+                    card.label = "Merged".to_owned();
+                    card.updated = now;
+                    project.agents.retain(|a| a.id != worker);
+                }
+            }
+            // A new worker is born.
+            _ => {
+                let repo = roll(project.repos.len());
+                let Some(lead) = project.lead_of(repo).map(|a| (a.id, a.name.clone())) else {
+                    return;
                 };
-                card.label = if ready { "Mergeable" } else { "Checks running" }.to_owned();
-                card.updated = model::now();
+                let title = format!(
+                    "{} {}",
+                    VERBS[roll(VERBS.len())],
+                    THINGS[roll(THINGS.len())]
+                );
+                let card_id = project.next();
+                let worker_id = project.next();
+                let specs = &project.worker_specs;
+                let spec = if specs.is_empty() {
+                    project.chief_spec.clone()
+                } else {
+                    specs[roll(specs.len())].clone()
+                };
+                let mut worker = Agent::new(
+                    worker_id,
+                    format!("worker:{card_id}"),
+                    Role::Worker {
+                        repo,
+                        card: card_id,
+                    },
+                    spec,
+                    PathBuf::new(),
+                );
+                worker.busy = true;
+                worker.push(Who::From(lead.1), &title);
+                project.agents.push(worker);
+                project.cards.push(Card {
+                    id: card_id,
+                    repo,
+                    branch: model::slug(&title),
+                    title,
+                    worktree: PathBuf::new(),
+                    worker: worker_id,
+                    issue: Some(card_id + 200),
+                    pr: None,
+                    column: Column::Working,
+                    label: "Setting up".to_owned(),
+                    updated: now,
+                    needs_user: false,
+                    needs_label: String::new(),
+                    done: false,
+                    last_alert: String::new(),
+                    fix_attempts: 0,
+                    merged: false,
+                });
+                self.births.push(Birth {
+                    project: 0,
+                    lead: lead.0,
+                    card: card_id,
+                    at: Instant::now(),
+                });
             }
         }
-        if step % 3 != 1 {
-            self.pulses.push(Pulse {
-                project: 0,
-                lead: lead.0,
-                down: step.is_multiple_of(3),
-                at: Instant::now(),
-            });
-            return;
-        }
-        if self.demo_cards.len() >= 2
-            && let Some(old) = self.demo_cards.pop_front()
-        {
-            // The oldest sample task gets merged: it ships with a little
-            // celebration, and the one merged before it is cleared away.
-            project.cards.retain(|c| !c.merged);
-            let mut worker = None;
-            if let Some(card) = project.cards.iter_mut().find(|c| c.id == old) {
-                worker = Some(card.worker);
-                card.merged = true;
-                card.column = Column::Shipped;
-                card.label = "Merged".to_owned();
-                card.updated = model::now();
-            }
-            project.agents.retain(|a| Some(a.id) != worker);
-        }
-        let title = TITLES[(step / 3) % TITLES.len()];
-        let card_id = project.next();
-        let worker_id = project.next();
-        let spec = project
-            .worker_specs
-            .first()
-            .cloned()
-            .unwrap_or_else(|| project.chief_spec.clone());
-        let mut worker = Agent::new(
-            worker_id,
-            format!("worker:{card_id}"),
-            Role::Worker {
-                repo,
-                card: card_id,
-            },
-            spec,
-            PathBuf::new(),
-        );
-        worker.busy = true;
-        worker.push(Who::From(lead.1), title);
-        project.agents.push(worker);
-        project.cards.push(Card {
-            id: card_id,
-            repo,
-            title: title.to_owned(),
-            branch: model::slug(title),
-            worktree: PathBuf::new(),
-            worker: worker_id,
-            issue: Some(card_id + 200),
-            pr: None,
-            column: Column::Working,
-            label: "Setting up".to_owned(),
-            updated: model::now(),
-            needs_user: false,
-            needs_label: String::new(),
-            done: false,
-            last_alert: String::new(),
-            fix_attempts: 0,
-            merged: false,
-        });
-        self.demo_cards.push_back(card_id);
-        self.births.push(Birth {
-            project: 0,
-            lead: lead.0,
-            card: card_id,
-            at: Instant::now(),
-        });
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -2233,7 +2381,6 @@ impl App {
         self.moved.clear();
         self.watched = false;
         self.demo_step = 0;
-        self.demo_cards.clear();
         if self
             .state
             .current

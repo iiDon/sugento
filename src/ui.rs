@@ -1050,9 +1050,30 @@ fn sparks(
     }
 }
 
-fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
+/// The top bar of a project: its name, the two pages, the counts, the repo
+/// buttons and the tools. `width` is the room it has.
+fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> {
     let count = |lane: Lane| project.cards.iter().filter(|c| c.column == lane).count();
     let running = project.agents.iter().filter(|a| a.busy).count();
+    // A narrow window drops the repo buttons first and then the counts,
+    // so nothing in the bar is ever squashed.
+    let repos_width = if project.repos.len() < 2 {
+        0.0
+    } else {
+        150.0
+            + project
+                .repos
+                .iter()
+                .map(|repo| 50.0 + repo.name.chars().count() as f32 * 8.0)
+                .sum::<f32>()
+    };
+    let fixed = 640.0 + project.name.chars().count() as f32 * 10.0;
+    let repos: El<'a> = if width >= fixed + repos_width {
+        switcher(app, project)
+    } else {
+        Space::new().width(0).height(0).into()
+    };
+    let show_stats = width >= fixed + repos_width + 330.0;
     let mut stats = row![pill(
         format!(
             "{running} {} running",
@@ -1067,7 +1088,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     if count(Lane::Ready) > 0 {
         stats = stats.push(pill(format!("{} ready to ship", count(Lane::Ready)), GREEN));
     }
-    let header = bar(row![
+    bar(row![
         icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
         text(&project.name).size(17).font(bold()),
         // Two pages: the boards, or the plan with every issue.
@@ -1086,9 +1107,9 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         )
         .padding(3)
         .style(panel(PANEL, LINE, 12.0)),
-        stats,
+        if show_stats { stats } else { row![] },
         space::horizontal(),
-        switcher(app, project),
+        repos,
         // Show or hide the map with the orchestrator and team leads.
         button(center(icon(
             Icon::Eye,
@@ -1106,8 +1127,14 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
     ]
     .spacing(14)
-    .align_y(Center));
+    .align_y(Center))
+}
 
+fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
+    let header = container(iced::widget::responsive(move |size| {
+        project_header(app, project, size.width)
+    }))
+    .height(BAR);
     let body = iced::widget::responsive(move |size| {
         // Zoomed in, the same window holds less; zoomed out, more.
         let width = ((size.width - 2.0 * PAD) / z(1.0)).max(MIN_BOARD);
@@ -2020,6 +2047,16 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 let height = item_height(app, id, &item);
                 list = match item {
                     Item::Card(card) => list.push(card_view(app, project, card)),
+                    // A merged card has no celebration here: it shrinks
+                    // away in green.
+                    Item::Gone(title, t, Left::Shipped) => list.push(gone_view(
+                        title,
+                        t,
+                        Left::Removed,
+                        GREEN,
+                        height,
+                        lane_width - 24.0,
+                    )),
                     Item::Gone(title, t, how) => {
                         list.push(gone_view(title, t, how, tint, height, lane_width - 24.0))
                     }

@@ -242,8 +242,34 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             fix_attempts: 3,
         });
     }
+    // Two more projects for the sidebar, each with its own repos and a
+    // few tasks of the first one.
+    let side = |name: &str, repos: [&str; 2], keep: usize| {
+        let mut other = project.clone();
+        other.name = name.to_owned();
+        other.repos.truncate(2);
+        for (repo, name) in other.repos.iter_mut().zip(repos) {
+            repo.name = name.to_owned();
+        }
+        other.cards.retain(|card| card.repo < 2);
+        other.cards.truncate(keep);
+        let workers: Vec<_> = other.cards.iter().map(|card| card.worker).collect();
+        other.agents.retain(|agent| match agent.role {
+            Role::Chief => true,
+            Role::Lead { repo } => repo < 2,
+            Role::Worker { .. } => workers.contains(&agent.id),
+        });
+        for agent in &mut other.agents {
+            if let Role::Lead { repo } = agent.role {
+                agent.name = format!("lead:{}", repos[repo]);
+            }
+        }
+        other
+    };
+    let second = side("Northwind Bank", ["ledger", "portal"], 5);
+    let third = side("Pixel Studio", ["editor", "render"], 3);
     State {
-        projects: vec![project],
+        projects: vec![project, second, third],
         current: Some(0),
         scale: 1.0,
         ..State::default()
