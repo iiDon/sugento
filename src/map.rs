@@ -261,24 +261,6 @@ impl canvas::Program<Message> for MapView {
     }
 }
 
-fn arc(frame: &mut Frame, center: Point, radius: f32, start: f32, sweep: f32, color: Color) {
-    let path = Path::new(|builder| {
-        builder.arc(canvas::path::Arc {
-            center,
-            radius,
-            start_angle: iced::Radians(start),
-            end_angle: iced::Radians(start + sweep),
-        });
-    });
-    frame.stroke(
-        &path,
-        Stroke::default()
-            .with_color(color)
-            .with_width(2.5)
-            .with_line_cap(canvas::LineCap::Round),
-    );
-}
-
 /// How big an orbiting dot is while a worker is being started (`p` from 0
 /// to 1): it leaves at `leave`, and a new one pops back at the end.
 fn spent(p: f32, leave: f32) -> f32 {
@@ -300,42 +282,16 @@ fn orbit_dot(frame: &mut Frame, center: Point, orbit: f32, angle: f32, color: Co
     if size <= 0.01 {
         return;
     }
-    // A crisp little capsule that follows the track: no glow, no tail.
-    let long = 0.2 * size.min(1.0);
-    let path = Path::new(|builder| {
-        builder.arc(canvas::path::Arc {
-            center,
-            radius: orbit,
-            start_angle: iced::Radians(angle - long / 2.0),
-            end_angle: iced::Radians(angle + long / 2.0),
-        });
-    });
-    frame.stroke(
-        &path,
-        Stroke::default()
-            .with_color(color.scale_alpha(size.min(1.0)))
-            .with_width(3.4 * size)
-            .with_line_cap(canvas::LineCap::Round),
+    // A crisp round dot with a dark rim, so it sits cleanly on the track.
+    let at = Point::new(
+        center.x + angle.cos() * orbit,
+        center.y + angle.sin() * orbit,
     );
-}
-
-/// A six-sided shape with a point at the top.
-fn hexagon(center: Point, radius: f32) -> Path {
-    Path::new(|builder| {
-        for corner in 0..6 {
-            let angle = corner as f32 / 6.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-            let at = Point::new(
-                center.x + angle.cos() * radius,
-                center.y + angle.sin() * radius,
-            );
-            if corner == 0 {
-                builder.move_to(at);
-            } else {
-                builder.line_to(at);
-            }
-        }
-        builder.close();
-    })
+    frame.fill(&Path::circle(at, 4.6 * size), BG);
+    frame.fill(
+        &Path::circle(at, 2.9 * size),
+        color.scale_alpha(size.min(1.0)),
+    );
 }
 
 fn draw_node(
@@ -360,57 +316,117 @@ fn draw_node(
     let orbit = radius + if is_chief { 11.0 } else { 9.0 };
     let spin = time * if busy { 2.6 } else { 0.5 };
 
-    // No glow behind the node; a picked one gets a thin ring instead.
-    if node.selected {
+    // The orbit: a thin track, a soft sweep that goes round like a
+    // loader (faster while the agent works), and dots that sit on it.
+    frame.stroke(
+        &Path::circle(center, orbit),
+        Stroke::default()
+            .with_color(TEXT.scale_alpha(0.08 * fade))
+            .with_width(1.0),
+    );
+    let (slices, sweep) = (18, if busy { 2.4 } else { 1.3 });
+    for slice in 0..slices {
+        // From the faint tail (0) to the bright head (1).
+        let k = slice as f32 / slices as f32;
+        let from = spin + k * sweep;
+        let piece = Path::new(|builder| {
+            builder.arc(canvas::path::Arc {
+                center,
+                radius: orbit,
+                start_angle: iced::Radians(from),
+                end_angle: iced::Radians(from + sweep / slices as f32 + 0.02),
+            });
+        });
         frame.stroke(
-            &Path::circle(center, orbit + 8.0),
+            &piece,
             Stroke::default()
-                .with_color(accent.scale_alpha(0.35 * fade))
-                .with_width(1.0),
+                .with_color(accent.scale_alpha(k * k * 0.9 * fade))
+                .with_width(2.0),
+        );
+    }
+    // The orchestrator carries six dots. A lead carries one per task, in
+    // the colour of its column, and spare ones so there are at least four.
+    // Starting a worker spends a dot; a new one grows back.
+    let count = if is_chief {
+        6
+    } else {
+        node.moons.len().clamp(4, 12)
+    };
+    for place in 0..count {
+        let (color, size) = if is_chief {
+            (
+                mix(accent, Color::WHITE, 0.35),
+                births.get(place).map_or(1.0, |&p| spent(p, 0.0)),
+            )
+        } else {
+            (
+                node.moons
+                    .get(place)
+                    .copied()
+                    .unwrap_or(mix(BG, accent, 0.55)),
+                births
+                    .get(count - 1 - place)
+                    .map_or(1.0, |&p| spent(p, 0.3)),
+            )
+        };
+        orbit_dot(
+            frame,
+            center,
+            orbit,
+            -spin * 0.3 + place as f32 / count as f32 * TAU,
+            color,
+            size * fade,
         );
     }
 
-    // A solid base first, so the lines never show through the node.
+    // The node itself: a rounded tile like an app icon, filled with the
+    // agent's colour from light at the top to deep at the bottom.
+    let half = radius * 0.9;
+    let tile = |grow: f32, down: f32| {
+        Path::rounded_rectangle(
+            Point::new(center.x - half - grow, center.y - half - grow + down),
+            iced::Size::new(2.0 * (half + grow), 2.0 * (half + grow)),
+            (half * 0.56 + grow).into(),
+        )
+    };
+    if node.selected {
+        frame.stroke(
+            &tile(4.0, 0.0),
+            Stroke::default()
+                .with_color(accent.scale_alpha(0.8 * fade))
+                .with_width(1.5),
+        );
+    }
+    frame.fill(&tile(0.0, 3.0), Color::BLACK.scale_alpha(0.4 * fade));
+    frame.fill(&tile(0.0, 0.0), BG);
+    frame.fill(
+        &tile(0.0, 0.0),
+        canvas::gradient::Linear::new(
+            Point::new(center.x - half, center.y - half),
+            Point::new(center.x + half, center.y + half),
+        )
+        .add_stop(0.0, mix(accent, Color::WHITE, 0.3).scale_alpha(fade))
+        .add_stop(1.0, mix(accent, BG, 0.45).scale_alpha(fade)),
+    );
+    // A thin light edge, as if lit from above.
+    frame.stroke(
+        &tile(-0.5, 0.0),
+        Stroke::default()
+            .with_color(Color::WHITE.scale_alpha(0.22 * fade))
+            .with_width(1.0),
+    );
+    let ink = Color::WHITE.scale_alpha(0.96 * fade);
     if is_chief {
-        // The core: a dark disc with a bright rim.
-        frame.fill(&Path::circle(center, radius), BG);
-        frame.fill(&Path::circle(center, radius), mix(BG, accent, 0.2 * fade));
-        frame.stroke(
-            &Path::circle(center, radius),
-            Stroke::default()
-                .with_color(accent.scale_alpha(fade))
-                .with_width(1.6),
-        );
-        // Dots loop round the core, like the sparks new workers are made
-        // of. Starting a worker spends one; a new one grows back after.
-        frame.stroke(
-            &Path::circle(center, orbit),
-            Stroke::default()
-                .with_color(accent.scale_alpha(0.12 * fade))
-                .with_width(1.0),
-        );
-        for place in 0..6 {
-            let size = births.get(place).map_or(1.0, |&p| spent(p, 0.0));
-            orbit_dot(
-                frame,
-                center,
-                orbit,
-                spin + place as f32 * TAU / 6.0,
-                mix(accent, Color::WHITE, 0.25),
-                size * fade,
-            );
-        }
-        // The Sugento mark inside: two points joined by an S-shaped route.
-        let ink = Color::WHITE.scale_alpha(0.95 * fade);
+        // The Sugento mark: two points joined by an S-shaped route.
         let (top, bottom) = (
-            Point::new(center.x + 7.0, center.y - 10.0),
-            Point::new(center.x - 7.0, center.y + 10.0),
+            Point::new(center.x + 6.5, center.y - 9.5),
+            Point::new(center.x - 6.5, center.y + 9.5),
         );
         let route = Path::new(|builder| {
             builder.move_to(top);
             builder.bezier_curve_to(
-                Point::new(center.x - 16.0, center.y - 10.0),
-                Point::new(center.x + 16.0, center.y + 10.0),
+                Point::new(center.x - 15.0, center.y - 9.5),
+                Point::new(center.x + 15.0, center.y + 9.5),
                 bottom,
             );
         });
@@ -421,60 +437,39 @@ fn draw_node(
                 .with_width(2.6)
                 .with_line_cap(canvas::LineCap::Round),
         );
-        frame.fill(&Path::circle(top, 3.2), ink);
-        frame.fill(&Path::circle(bottom, 3.2), ink);
+        frame.fill(&Path::circle(top, 3.1), ink);
+        frame.fill(&Path::circle(bottom, 3.1), ink);
     } else {
-        let shape = hexagon(center, radius + 2.0);
-        frame.fill(&shape, BG);
-        frame.fill(&shape, mix(BG, accent, 0.18 * fade));
-        frame.stroke(
-            &shape,
-            Stroke::default()
-                .with_color(accent.scale_alpha(fade))
-                .with_width(2.0)
-                .with_line_join(canvas::LineJoin::Round),
-        );
-        // A plain dot in the middle; it beats while the lead works.
-        frame.fill(
-            &Path::circle(center, 3.2 + if busy { breath * 1.4 } else { 0.0 }),
-            accent.scale_alpha(fade),
-        );
-        // Dots loop round the lead: one per task, in the colour of its
-        // column, and spare ones in the lead's own colour so there are
-        // always at least four. A new worker takes a spare one with it.
-        let tasks = node.moons.len().min(12);
-        let count = tasks.max(4);
-        frame.stroke(
-            &Path::circle(center, orbit),
-            Stroke::default()
-                .with_color(accent.scale_alpha(0.12 * fade))
-                .with_width(1.0),
-        );
-        for place in 0..count {
-            let color = node.moons.get(place).copied().unwrap_or(accent);
-            // Spare dots sit at the end; births spend them from the back.
-            let from_back = count - 1 - place;
-            let size = births.get(from_back).map_or(1.0, |&p| spent(p, 0.3));
-            orbit_dot(
-                frame,
-                center,
-                orbit,
-                spin * 0.6 + place as f32 / count as f32 * TAU,
-                color,
-                size * fade,
-            );
-        }
-        if busy {
-            arc(
-                frame,
-                center,
-                orbit + 6.0,
-                -spin,
-                1.3,
-                BLUE.scale_alpha(fade),
-            );
-        }
+        // The repo's first letter, like an avatar.
+        let letter: String = node
+            .title
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default();
+        frame.fill_text(canvas::Text {
+            content: letter,
+            position: center,
+            color: ink,
+            size: 16.0.into(),
+            font: bold(),
+            align_x: iced::alignment::Horizontal::Center.into(),
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
     }
+    // A status badge on the corner, as chat apps show who is online.
+    let status = match node.mood {
+        Mood::NeedsUser => ORANGE,
+        Mood::Busy => BLUE,
+        Mood::Idle => GREEN,
+    };
+    let badge = Point::new(center.x + half - 2.0, center.y + half - 2.0);
+    frame.fill(&Path::circle(badge, 6.5), BG);
+    frame.fill(
+        &Path::circle(badge, 4.2 + if busy { breath * 0.8 } else { 0.0 }),
+        status.scale_alpha(fade),
+    );
     if node.mood == Mood::NeedsUser {
         // A ring that grows and fades: this agent is waiting for you.
         let beat = (time * 0.9).fract();
