@@ -35,12 +35,12 @@ Sugento gives that job to agents too:
 - **Live map.** See the orchestrator, every lead, and messages travelling between them.
 - **Planning and issue management.** The orchestrator plans; leads create, link and close GitHub issues, and every pull request closes its issue.
 - **A board per repo.** Cards move by themselves through *Building*, *Checking*, *Your call* and *Ready to ship*. Show one repo as a big board, or up to three side by side.
-- **A board that feels alive.** When a lead starts a worker, a spark runs from the orchestrator through the lead, flies into the board and opens up into the new card right where it lands. A card that changes column flies over and opens in its new place; a card that leaves fades out. Dots on the map are real messages: blue for an order going down, green for a report coming up.
+- **A board that feels alive.** When a lead starts a worker, a spark runs from the orchestrator through the lead, flies into the board and opens up into the new card right where it lands. A card that changes column flies over and opens in its new place; a card that leaves shrinks away. When a pull request is merged, its card celebrates with a check mark and confetti. Columns keep their height; the cards scroll inside. Dots on the map are real messages: blue for an order going down, green for a report coming up.
 - **Streaming chat.** Answers appear word by word, with the steps the agent takes (files it reads, commands it runs) listed as it goes.
 - **Card details.** Click any card for its repo, branch, issue, pull request, checks, worker and the task text. Every row is a link: it opens the right GitHub page, copies the branch, or starts a chat with the worker. Esc closes it.
 - **Your own columns.** Rename, reorder and hide board columns in Settings, and switch on a *Shipped* column that keeps the last merged cards.
 - **A limit per team lead.** Give each repo its own number of workers (say 5 for web, 2 for api), or leave it open and let the lead decide.
-- **Make it yours.** Drag the borders of the side panels to resize them, hold the middle mouse button to drag the board around, and zoom with Ctrl + mouse wheel. Each card shows the model doing the work.
+- **Make it yours.** Drag the borders of the side panels to resize them, hide either side panel, hold the middle mouse button to drag the board around, zoom the board with Ctrl + mouse wheel and the whole app with Ctrl + plus or minus. Each card shows the model doing the work.
 - **Tidy by itself.** When a pull request is merged, its card leaves the board and the worker's folder is removed.
 - **Boards you can trust.** Card state comes from GitHub (checks, reviews, conflicts), not from what an agent claims.
 - **Self-healing pull requests.** When CI fails or a reviewer asks for changes, the worker is told and fixes it, up to three tries before it asks you.

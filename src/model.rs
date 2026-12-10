@@ -160,7 +160,7 @@ impl Agent {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Column {
     Working,
     NeedsYou,
@@ -480,6 +480,15 @@ pub struct State {
     /// Width of the project list on the left.
     #[serde(default = "default_sidebar")]
     pub sidebar: f32,
+    /// Zoom of the map and the boards only.
+    #[serde(default = "default_scale")]
+    pub board_zoom: f32,
+    /// False when the project list on the left is tucked away.
+    #[serde(default = "yes")]
+    pub sidebar_open: bool,
+    /// False when the chat on the right is tucked away.
+    #[serde(default = "yes")]
+    pub chat_open: bool,
     /// Width of the chat on the right.
     #[serde(default = "default_chat")]
     pub chat: f32,
@@ -499,6 +508,9 @@ impl Default for State {
             projects: Vec::new(),
             current: None,
             scale: 1.0,
+            board_zoom: 1.0,
+            sidebar_open: true,
+            chat_open: true,
             sidebar: default_sidebar(),
             chat: default_chat(),
         }

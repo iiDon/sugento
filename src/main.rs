@@ -111,7 +111,7 @@ pub struct Ghost {
 }
 
 /// How long a leaving card's outline takes to fade.
-const GHOST: Duration = Duration::from_millis(1250);
+const GHOST: Duration = Duration::from_millis(1500);
 /// Seconds a card takes to slide into a new column.
 const ARRIVE: f32 = 0.5;
 
@@ -220,8 +220,15 @@ pub enum Message {
     Mouse(iced::mouse::Event),
     /// Ctrl was pressed or let go.
     Ctrl(bool),
-    /// The mouse wheel turned by this many lines. With Ctrl held it zooms.
+    /// The mouse wheel turned by this many lines. With Ctrl held it zooms
+    /// the map and the boards.
     Wheel(f32),
+    /// The cards of one column (repo, column) were scrolled this far down.
+    LaneScrolled(usize, Column, f32),
+    /// Show or tuck away a side pane.
+    TogglePane(Side),
+    /// The board area was scrolled to here.
+    BoardScrolled(iced::widget::scrollable::AbsoluteOffset),
     /// A side pane's border was grabbed.
     Grab(Side),
     /// Put a text on the clipboard.
@@ -274,6 +281,12 @@ pub struct App {
     panning: bool,
     grabbed: Option<Side>,
     ctrl: bool,
+    /// How far each column's cards are scrolled down.
+    lane_at: HashMap<(usize, Column), f32>,
+    /// How far open the left and right panes are (0 to 1), while they slide.
+    panes: [f32; 2],
+    /// Where the board area is scrolled to, kept so zooming does not scroll.
+    board_at: iced::widget::scrollable::AbsoluteOffset,
     /// The column every card was in at the last look, to notice moves.
     seen: HashMap<(usize, u64), Column>,
     /// Repo and title of every card on the boards, so a card that is taken
@@ -330,6 +343,9 @@ impl App {
             panning: false,
             grabbed: None,
             ctrl: false,
+            lane_at: HashMap::new(),
+            panes: [1.0, 1.0],
+            board_at: iced::widget::scrollable::AbsoluteOffset::default(),
             seen: HashMap::new(),
             faces: HashMap::new(),
             watched: false,
@@ -429,6 +445,16 @@ impl App {
                 | iced::mouse::Event::ButtonPressed(iced::mouse::Button::Middle)
                 | iced::mouse::Event::ButtonReleased(_)),
             ) => Some(Message::Mouse(event)),
+            // Ctrl with + or - makes the whole app bigger or smaller.
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Character(key),
+                modifiers,
+                ..
+            }) if modifiers.control() => match key.as_str() {
+                "+" | "=" => Some(Message::Zoom(1)),
+                "-" => Some(Message::Zoom(-1)),
+                _ => None,
+            },
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::Ctrl(mods.control()))
             }
@@ -517,6 +543,17 @@ impl App {
             .collect()
     }
 
+    /// How far the cards of a column are scrolled down.
+    pub fn lane_offset(&self, repo: usize, column: Column) -> f32 {
+        self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
+    }
+
+    /// How far open a side pane is, from 0 (hidden) to 1, eased.
+    pub fn pane(&self, side: Side) -> f32 {
+        let t = self.panes[if side == Side::Left { 0 } else { 1 }];
+        t * t * (3.0 - 2.0 * t)
+    }
+
     /// How far a card has slid into the column it just moved to (0 to 1).
     pub fn arrive(&self, card: u64) -> f32 {
         let Some(current) = self.state.current else {
@@ -531,7 +568,11 @@ impl App {
     /// Cards that just left this column of this repo: id, the time that
     /// decides its place, title, seconds since it left, and whether it is
     /// on its way to another column.
-    pub fn ghosts(&self, repo: usize, column: Column) -> Vec<(u64, u64, String, f32, bool)> {
+    pub fn ghosts(
+        &self,
+        repo: usize,
+        column: Column,
+    ) -> Vec<(u64, u64, String, f32, Option<Column>)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -542,7 +583,7 @@ impl App {
                     g.updated,
                     g.title.clone(),
                     g.at.elapsed().as_secs_f32(),
-                    g.to.is_some(),
+                    g.to,
                 )
             })
             .collect()
@@ -599,6 +640,10 @@ impl App {
             .filter(|g| Some(g.project) == current)
             .filter_map(|g| {
                 let t = g.at.elapsed().as_secs_f32();
+                // A shipped card celebrates in its place instead of flying.
+                if g.to == Some(Column::Shipped) {
+                    return None;
+                }
                 Some((
                     g.repo,
                     g.column,
@@ -607,6 +652,24 @@ impl App {
                     ((t - SHRINK) / HOP).clamp(0.0, 1.0),
                     ((t - SHRINK - HOP) / ARRIVE).clamp(0.0, 1.0),
                 ))
+            })
+            .collect()
+    }
+
+    /// Cards that were just merged: repo, the column they were in, the card
+    /// and how far the celebration has come (0 to 1).
+    pub fn cheers(&self) -> Vec<(usize, Column, u64, f32)> {
+        let current = self.state.current;
+        self.ghosts
+            .iter()
+            .filter(|g| Some(g.project) == current && g.to == Some(Column::Shipped))
+            .map(|g| {
+                (
+                    g.repo,
+                    g.column,
+                    g.card,
+                    (g.at.elapsed().as_secs_f32() / 1.3).min(1.0),
+                )
             })
             .collect()
     }
@@ -753,8 +816,17 @@ impl App {
         if self.demo_cards.len() >= 2
             && let Some(old) = self.demo_cards.pop_front()
         {
-            let worker = project.cards.iter().find(|c| c.id == old).map(|c| c.worker);
-            project.cards.retain(|c| c.id != old);
+            // The oldest sample task gets merged: it ships with a little
+            // celebration, and the one merged before it is cleared away.
+            project.cards.retain(|c| !c.merged);
+            let mut worker = None;
+            if let Some(card) = project.cards.iter_mut().find(|c| c.id == old) {
+                worker = Some(card.worker);
+                card.merged = true;
+                card.column = Column::Shipped;
+                card.label = "Merged".to_owned();
+                card.updated = model::now();
+            }
             project.agents.retain(|a| Some(a.id) != worker);
         }
         let title = TITLES[(step / 3) % TITLES.len()];
@@ -824,6 +896,10 @@ impl App {
                     | Message::Mouse(_)
                     | Message::Ctrl(_)
                     | Message::Wheel(_)
+                    | Message::BoardScrolled(_)
+                    | Message::LaneScrolled(..)
+                    | Message::TogglePane(_)
+                    | Message::Zoom(_)
                     | Message::Grab(_)
                     | Message::Copy(_)
                     | Message::SelectProject(_)
@@ -839,6 +915,15 @@ impl App {
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 self.births.retain(|birth| birth.at.elapsed() < BIRTH);
+                // Side panes slide open and shut.
+                for (pane, open) in [self.state.sidebar_open, self.state.chat_open]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let goal = if open { 1.0 } else { 0.0 };
+                    let step = (goal - self.panes[pane]).clamp(-0.12, 0.12);
+                    self.panes[pane] += step;
+                }
                 if self.demo {
                     self.demo_tick();
                 }
@@ -883,14 +968,32 @@ impl App {
                 Task::none()
             }
             Message::Wheel(lines) => {
-                // Ctrl + wheel makes everything bigger or smaller.
+                // Ctrl + wheel makes the map and the boards bigger or
+                // smaller. The wheel also scrolled the area, so put it back.
                 if self.ctrl && lines != 0.0 {
-                    let step = if lines > 0.0 { 5 } else { -5 };
-                    let percent = (self.state.scale * 100.0).round() as i32 + step;
-                    self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
-                    if !self.demo {
-                        self.save();
-                    }
+                    let step = if lines > 0.0 { 10 } else { -10 };
+                    let percent = (self.state.board_zoom * 100.0).round() as i32 + step;
+                    self.state.board_zoom = percent.clamp(50, 200) as f32 / 100.0;
+                    self.save();
+                    return iced::widget::operation::scroll_to(BOARD, self.board_at);
+                }
+                Task::none()
+            }
+            Message::LaneScrolled(repo, column, at) => {
+                self.lane_at.insert((repo, column), at);
+                Task::none()
+            }
+            Message::TogglePane(side) => {
+                match side {
+                    Side::Left => self.state.sidebar_open = !self.state.sidebar_open,
+                    Side::Right => self.state.chat_open = !self.state.chat_open,
+                }
+                self.save();
+                Task::none()
+            }
+            Message::BoardScrolled(at) => {
+                if !self.ctrl {
+                    self.board_at = at;
                 }
                 Task::none()
             }

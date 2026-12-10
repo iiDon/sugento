@@ -54,6 +54,8 @@ pub struct MapView {
     pub flows: Vec<Flow>,
     /// Seconds since the app started, for motion that never repeats.
     pub time: f32,
+    /// Everything is drawn this many times bigger.
+    pub zoom: f32,
 }
 
 impl MapView {
@@ -87,7 +89,8 @@ impl canvas::Program<Message> for MapView {
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
         if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
-            let id = self.hit(cursor.position_in(bounds)?)?;
+            let at = cursor.position_in(bounds)?;
+            let id = self.hit(Point::new(at.x / self.zoom, at.y / self.zoom))?;
             return Some(canvas::Action::publish(Message::SelectAgent(id)).and_capture());
         }
         None
@@ -102,6 +105,7 @@ impl canvas::Program<Message> for MapView {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        frame.scale(self.zoom);
         if let Some(chief) = &self.chief {
             let center = Point::new(chief.x, CHIEF_Y);
             let from = Point::new(chief.x, CHIEF_Y + CHIEF_R);
@@ -124,7 +128,7 @@ impl canvas::Program<Message> for MapView {
                 );
                 // The short line from the lead down to its board.
                 let down_from = Point::new(lead.x, LEAD_Y + LEAD_R);
-                let down_to = Point::new(lead.drop_x, bounds.height);
+                let down_to = Point::new(lead.drop_x, HEIGHT);
                 let d1 = Point::new(down_from.x, down_from.y + 22.0);
                 let d2 = Point::new(down_to.x, down_to.y - 24.0);
                 if !lead.dim {
@@ -608,9 +612,22 @@ pub struct Spark {
     pub color: Color,
 }
 
+/// A merged task celebrating in its place.
+pub struct Cheer {
+    /// The card's place.
+    pub slot: Rectangle,
+    /// How far the celebration has come (0 to 1).
+    pub t: f32,
+}
+
 /// Lies on top of the map and the boards. Draws the sparks that fly into the
-/// boards and open up into cards, like a unit appearing in a game.
-pub struct Sparks(pub Vec<Spark>);
+/// boards and open up into cards, like a unit appearing in a game, and the
+/// celebration when a task is merged.
+pub struct Sparks {
+    pub sparks: Vec<Spark>,
+    pub cheers: Vec<Cheer>,
+    pub zoom: f32,
+}
 
 impl canvas::Program<Message> for Sparks {
     type State = ();
@@ -624,11 +641,105 @@ impl canvas::Program<Message> for Sparks {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        for spark in &self.0 {
+        frame.scale(self.zoom);
+        for spark in &self.sparks {
             draw_spark(&mut frame, spark);
+        }
+        for cheer in &self.cheers {
+            draw_cheer(&mut frame, cheer);
         }
         vec![frame.into_geometry()]
     }
+}
+
+/// Task done: the card turns green, a check mark pops, a ring spreads and
+/// confetti flies up and falls.
+fn draw_cheer(frame: &mut Frame, cheer: &Cheer) {
+    let t = cheer.t;
+    if t <= 0.0 || t >= 1.0 {
+        return;
+    }
+    let slot = cheer.slot;
+    let left = 1.0 - t;
+    let center = Point::new(slot.x + slot.width / 2.0, slot.y + slot.height / 2.0);
+    let shape = Path::rounded_rectangle(
+        Point::new(slot.x, slot.y),
+        iced::Size::new(slot.width, slot.height),
+        12.0.into(),
+    );
+    frame.fill(&shape, GREEN.scale_alpha(0.22 * left));
+    frame.stroke(
+        &shape,
+        Stroke::default()
+            .with_color(GREEN.scale_alpha(left))
+            .with_width(1.0 + 2.0 * left),
+    );
+    // Two rings spread out.
+    let out = 1.0 - left.powi(3);
+    for (reach, alpha) in [(110.0, 0.8), (70.0, 0.45)] {
+        frame.stroke(
+            &Path::circle(center, 18.0 + reach * out),
+            Stroke::default()
+                .with_color(GREEN.scale_alpha(alpha * left * left))
+                .with_width(2.5),
+        );
+    }
+    // Confetti: up and out first, then gravity pulls it down.
+    let colors = [GREEN, VIOLET, BLUE, ORANGE, Color::WHITE];
+    for bit in 0..34 {
+        let seed = bit as f32;
+        let angle = -std::f32::consts::FRAC_PI_2 + ((seed * 0.618).fract() - 0.5) * 2.6;
+        let speed = 150.0 + (seed * 37.0) % 170.0;
+        let at = Point::new(
+            center.x + angle.cos() * speed * t,
+            center.y + angle.sin() * speed * t + 330.0 * t * t,
+        );
+        let color = colors[bit % colors.len()];
+        let size = 2.2 + (bit % 3) as f32;
+        let turn = seed + t * (6.0 + (bit % 4) as f32 * 3.0);
+        // A small strip that tumbles: drawn as a short thick line.
+        let tip = Point::new(
+            at.x + turn.cos() * size * 1.6,
+            at.y + turn.sin() * size * 1.6,
+        );
+        let tail = Point::new(
+            at.x - turn.cos() * size * 1.6,
+            at.y - turn.sin() * size * 1.6,
+        );
+        frame.stroke(
+            &Path::line(tail, tip),
+            Stroke::default()
+                .with_color(color.scale_alpha(left.powf(0.6)))
+                .with_width(size),
+        );
+    }
+    // The check mark pops: a little too big first, then it settles.
+    let pop = if t < 0.16 {
+        t / 0.16 * 1.25
+    } else if t < 0.3 {
+        1.25 - (t - 0.16) / 0.14 * 0.25
+    } else {
+        1.0
+    };
+    let seen = ((1.0 - t) / 0.25).min(1.0);
+    frame.fill(
+        &Path::circle(center, 34.0 * pop),
+        GREEN.scale_alpha(0.22 * seen),
+    );
+    frame.fill(&Path::circle(center, 24.0 * pop), GREEN.scale_alpha(seen));
+    let mark = Path::new(|builder| {
+        builder.move_to(Point::new(center.x - 10.0 * pop, center.y + 1.0 * pop));
+        builder.line_to(Point::new(center.x - 3.0 * pop, center.y + 8.0 * pop));
+        builder.line_to(Point::new(center.x + 11.0 * pop, center.y - 7.0 * pop));
+    });
+    frame.stroke(
+        &mark,
+        Stroke::default()
+            .with_color(BG.scale_alpha(seen))
+            .with_width(4.5 * pop)
+            .with_line_cap(canvas::LineCap::Round)
+            .with_line_join(canvas::LineJoin::Round),
+    );
 }
 
 fn draw_spark(frame: &mut Frame, spark: &Spark) {

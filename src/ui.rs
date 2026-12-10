@@ -9,7 +9,7 @@ use iced::{Center, Color, Element, Fill, Length, Padding};
 
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
-use crate::map::{self, Flow, MapView, Mood, Node, Spark, Sparks};
+use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::model::{Agent, Card, Column as Lane, Entry, Project, Role, Who, ago};
 use crate::model::{LaneSetup, Provider};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
@@ -34,15 +34,48 @@ const MAX_BOARDS: usize = 3;
 
 type El<'a> = Element<'a, Message>;
 
+thread_local! {
+    /// How much bigger the map and the boards are drawn than normal.
+    static ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// A size on the map or a board, made bigger or smaller by the board zoom.
+fn z(size: f32) -> f32 {
+    size * ZOOM.with(|zoom| zoom.get())
+}
+
 pub fn view(app: &App) -> El<'_> {
-    let mut layout = row![sidebar(app), grip(Side::Left)].height(Fill);
+    ZOOM.with(|zoom| zoom.set(app.state.board_zoom));
+    // The side panes slide away when hidden. Outside a project's own page
+    // the project list always shows, since its button to bring it back
+    // lives on that page.
+    let on_board = app.form.is_none() && app.settings.is_none() && app.project().is_some();
+    let left = if on_board { app.pane(Side::Left) } else { 1.0 };
+    let right = app.pane(Side::Right);
+    let mut layout = Row::new().height(Fill);
+    if left > 0.01 {
+        layout = layout
+            .push(
+                container(sidebar(app))
+                    .width(app.state.sidebar * left)
+                    .clip(true),
+            )
+            .push(grip(Side::Left));
+    }
     layout = match (&app.form, &app.settings, app.project()) {
         (Some(form), _, _) => layout.push(form_view(app, form)),
         (None, Some(settings), Some(project)) => layout.push(settings_view(app, settings, project)),
-        (None, _, Some(project)) => layout
-            .push(project_view(app, project))
-            .push(grip(Side::Right))
-            .push(chat(app, project)),
+        (None, _, Some(project)) => {
+            layout = layout.push(project_view(app, project));
+            if right > 0.01 {
+                layout = layout.push(grip(Side::Right)).push(
+                    container(chat(app, project))
+                        .width(app.state.chat * right)
+                        .clip(true),
+                );
+            }
+            layout
+        }
         (None, _, None) => layout.push(welcome(app)),
     };
     let base: El<'_> = container(layout)
@@ -451,15 +484,30 @@ fn lead_x(project: &Project, shown: &[usize], index: usize, width: f32, board_wi
 
 /// Every card is this tall, so the place of each one is known and sparks
 /// can fly exactly from and to it.
-const CARD_H: f32 = 164.0;
+const CARD_H: f32 = 128.0;
+/// Lanes do not grow wider than this; wider cards only waste room.
+const MAX_LANE: f32 = 330.0;
+/// Lanes are at least this tall.
+const MIN_LANE_H: f32 = 320.0;
 /// Height of the hint in a lane without cards.
 const HINT_H: f32 = 28.0;
+
+/// How a card left its lane.
+#[derive(Clone, Copy, PartialEq)]
+enum Left {
+    /// To another lane: it shrinks into a spark and flies there.
+    Moved,
+    /// Merged: it celebrates in its place.
+    Shipped,
+    /// Taken off the board: it shrinks away.
+    Removed,
+}
 
 /// Something in a lane: a card, or the place a card just left.
 enum Item<'a> {
     Card(&'a Card),
-    /// Title, seconds since it left, and whether it flies to another lane.
-    Gone(String, f32, bool),
+    /// Title, seconds since it left, and how it left.
+    Gone(String, f32, Left),
 }
 
 /// What a lane shows, top to bottom, each with its id. The newest arrival
@@ -476,8 +524,13 @@ fn lane_items<'a>(
         .filter(|c| c.repo == repo && c.column == lane && app.reveal(c.id) > 0.0)
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
-    for (id, updated, title, t, moving) in app.ghosts(repo, lane) {
-        all.push((updated, id, Item::Gone(title, t, moving)));
+    for (id, updated, title, t, to) in app.ghosts(repo, lane) {
+        let how = match to {
+            Some(Lane::Shipped) => Left::Shipped,
+            Some(_) => Left::Moved,
+            None => Left::Removed,
+        };
+        all.push((updated, id, Item::Gone(title, t, how)));
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     all.into_iter().map(|(_, id, item)| (id, item)).collect()
@@ -494,28 +547,17 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
         Item::Card(_) => opened(app, id) * CARD_H,
         // The place stays open while the card shrinks and its spark
         // leaves, then closes.
-        Item::Gone(_, t, _) => {
-            let close = ((t - SHRINK - 0.15) / 0.45).clamp(0.0, 1.0);
+        Item::Gone(_, t, how) => {
+            // A merged card keeps its place while it celebrates.
+            let wait = if *how == Left::Shipped {
+                0.95
+            } else {
+                SHRINK + 0.15
+            };
+            let close = ((t - wait) / 0.45).clamp(0.0, 1.0);
             CARD_H * (1.0 - close * close * (3.0 - 2.0 * close))
         }
     }
-}
-
-/// The height of a lane's list of cards, with its padding.
-fn list_height(app: &App, items: &[(u64, Item)]) -> f32 {
-    if items.is_empty() {
-        return 24.0 + HINT_H;
-    }
-    let cards: f32 = items
-        .iter()
-        .map(|(id, item)| item_height(app, *id, item))
-        .sum();
-    24.0 + cards + 10.0 * (items.len() - 1) as f32
-}
-
-/// The invisible post that keeps short boards from looking squashed.
-fn post_height(per_row: usize, lanes: usize) -> f32 {
-    if per_row >= lanes { 440.0 } else { 240.0 }
 }
 
 /// Where a card sits, measured from the top-left corner of the map. `card`
@@ -525,6 +567,7 @@ fn slot_of(
     project: &Project,
     shown: &[usize],
     board_width: f32,
+    lane_h: f32,
     repo: usize,
     lane: Lane,
     card: Option<u64>,
@@ -538,15 +581,8 @@ fn slot_of(
     let (lane_width, per_row) = lane_size(board_width, lanes.len());
     let place = shown.iter().position(|&r| r == repo)? as f32;
     let at = lanes.iter().position(|l| *l == lane)?;
-    // Rows of lanes above this one push it down.
-    let mut y = map::HEIGHT + 1.0;
-    for row in lanes.chunks(per_row).take(at / per_row) {
-        let tallest = row
-            .iter()
-            .map(|l| 45.0 + list_height(app, &lane_items(app, project, repo, *l)))
-            .fold(post_height(per_row, lanes.len()), f32::max);
-        y += tallest + 1.0;
-    }
+    // Every row of lanes is equally tall.
+    let top = map::HEIGHT + 1.0 + (at / per_row) as f32 * (lane_h + 1.0);
     let items = lane_items(app, project, repo, lane);
     let index = match card {
         Some(id) => items.iter().position(|(other, _)| *other == id)?,
@@ -556,20 +592,40 @@ fn slot_of(
         .iter()
         .map(|(id, item)| item_height(app, *id, item) + 10.0)
         .sum();
+    let y = top + 45.0 + 12.0 + above - app.lane_offset(repo, lane);
+    // Not when the place is scrolled out of the lane's window.
+    if y + CARD_H / 2.0 < top + 45.0 || y + CARD_H / 2.0 > top + lane_h {
+        return None;
+    }
     Some(iced::Rectangle {
         x: place * (board_width + GAP) + 1.0 + (at % per_row) as f32 * (lane_width + 1.0) + 12.0,
-        y: y + 45.0 + 12.0 + above,
+        y,
         width: lane_width - 24.0,
         height: CARD_H,
     })
 }
 
 /// The sparks that are flying into and across the boards right now.
-fn sparks(app: &App, project: &Project, shown: &[usize], width: f32, board_width: f32) -> Sparks {
+fn sparks(
+    app: &App,
+    project: &Project,
+    shown: &[usize],
+    width: f32,
+    board_width: f32,
+    lane_h: f32,
+) -> Sparks {
     let mut all = Vec::new();
     for (repo, fly, open) in app.dives() {
-        let Some(slot) = slot_of(app, project, shown, board_width, repo, Lane::Working, None)
-        else {
+        let Some(slot) = slot_of(
+            app,
+            project,
+            shown,
+            board_width,
+            lane_h,
+            repo,
+            Lane::Working,
+            None,
+        ) else {
             continue;
         };
         let x = lead_x(project, shown, repo, width, board_width);
@@ -583,8 +639,26 @@ fn sparks(app: &App, project: &Project, shown: &[usize], width: f32, board_width
         });
     }
     for (repo, from, to, card, fly, open) in app.hops() {
-        let start = slot_of(app, project, shown, board_width, repo, from, Some(card));
-        let slot = slot_of(app, project, shown, board_width, repo, to, Some(card));
+        let start = slot_of(
+            app,
+            project,
+            shown,
+            board_width,
+            lane_h,
+            repo,
+            from,
+            Some(card),
+        );
+        let slot = slot_of(
+            app,
+            project,
+            shown,
+            board_width,
+            lane_h,
+            repo,
+            to,
+            Some(card),
+        );
         let (Some(start), Some(slot)) = (start, slot) else {
             continue;
         };
@@ -597,7 +671,26 @@ fn sparks(app: &App, project: &Project, shown: &[usize], width: f32, board_width
             color: column_color(to),
         });
     }
-    Sparks(all)
+    let mut cheers = Vec::new();
+    for (repo, from, card, t) in app.cheers() {
+        if let Some(slot) = slot_of(
+            app,
+            project,
+            shown,
+            board_width,
+            lane_h,
+            repo,
+            from,
+            Some(card),
+        ) {
+            cheers.push(Cheer { slot, t });
+        }
+    }
+    Sparks {
+        sparks: all,
+        cheers,
+        zoom: z(1.0),
+    }
 }
 
 fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
@@ -618,35 +711,59 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         stats = stats.push(pill(format!("{} ready to ship", count(Lane::Ready)), GREEN));
     }
     let header = bar(row![
+        icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
         text(&project.name).size(17).font(bold()),
         stats,
         space::horizontal(),
         switcher(app, project),
         icon_button(Icon::Refresh, Message::PollGithub),
         icon_button(Icon::Settings, Message::OpenSettings),
+        icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
     ]
     .spacing(14)
     .align_y(Center));
 
     let body = iced::widget::responsive(move |size| {
-        let width = (size.width - 2.0 * PAD).max(MIN_BOARD);
+        // Zoomed in, the same window holds less; zoomed out, more.
+        let width = ((size.width - 2.0 * PAD) / z(1.0)).max(MIN_BOARD);
         let shown = shown_repos(app, project);
         let boards_count = shown.len().max(1) as f32;
         let board_width = ((width - (boards_count - 1.0) * GAP) / boards_count).max(MIN_BOARD);
+        // With all lanes in one row, a board stops growing once its lanes
+        // are wide enough.
+        let lanes = project
+            .lanes
+            .iter()
+            .filter(|lane| lane.shown)
+            .count()
+            .max(1);
+        let (_, per_row) = lane_size(board_width, lanes);
+        let board_width = if per_row == lanes {
+            board_width.min(lanes as f32 * (MAX_LANE + 1.0) + 1.0)
+        } else {
+            board_width
+        };
+        let width = boards_count * board_width + (boards_count - 1.0) * GAP;
+        // Lanes share the room that is left under the map, so the cards
+        // scroll inside their lane and the lanes stay put.
+        let rows = lanes.div_ceil(per_row) as f32;
+        let room = size.height / z(1.0) - 2.0 * PAD - map::HEIGHT - 6.0;
+        let lane_h = ((room - (rows - 1.0)) / rows).floor().max(MIN_LANE_H);
         let boards = Row::with_children(
             shown
                 .iter()
-                .map(|&repo| board(app, project, repo, board_width)),
+                .map(|&repo| board(app, project, repo, board_width, lane_h)),
         )
-        .spacing(GAP);
+        .spacing(z(GAP));
         // The map sits right on top of the boards, so each lead's line
         // runs straight into the frame of its own board.
         let content = column![map_canvas(app, project, &shown, width, board_width), boards];
-        let effects = canvas(sparks(app, project, &shown, width, board_width))
+        let effects = canvas(sparks(app, project, &shown, width, board_width, lane_h))
             .width(Fill)
             .height(Fill);
         scrollable(container(stack![content, effects]).padding(PAD))
             .id(BOARD)
+            .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
             .direction(scrollable::Direction::Both {
                 vertical: scrollable::Scrollbar::new(),
                 horizontal: scrollable::Scrollbar::new(),
@@ -732,9 +849,10 @@ fn map_canvas<'a>(
         leads,
         flows,
         time: app.clock(),
+        zoom: z(1.0),
     })
-    .width(Length::Fixed(width))
-    .height(Length::Fixed(map::HEIGHT))
+    .width(Length::Fixed(z(width)))
+    .height(Length::Fixed(z(map::HEIGHT)))
     .into()
 }
 
@@ -777,7 +895,13 @@ fn switcher<'a>(app: &'a App, project: &'a Project) -> El<'a> {
 }
 
 /// One repo's board: four lanes in one frame with thin lines between them.
-fn board<'a>(app: &'a App, project: &'a Project, repo: usize, board_width: f32) -> El<'a> {
+fn board<'a>(
+    app: &'a App,
+    project: &'a Project,
+    repo: usize,
+    board_width: f32,
+    lane_h: f32,
+) -> El<'a> {
     // The board lights up when a new worker lands on it.
     let lit = project
         .lead_of(repo)
@@ -799,48 +923,65 @@ fn board<'a>(app: &'a App, project: &'a Project, repo: usize, board_width: f32) 
             .max(if lane == Lane::Working { lit } else { 0.0 });
         let head = container(
             row![
-                dot(mix(tint, Color::WHITE, flash)),
+                // A dot with a soft ring in the column's colour.
+                container(
+                    container(Space::new().width(z(8.0)).height(z(8.0))).style(panel(
+                        mix(tint, Color::WHITE, flash),
+                        mix(tint, Color::WHITE, flash),
+                        4.0
+                    ))
+                )
+                .center_x(z(18.0))
+                .center_y(z(18.0))
+                .style(panel(
+                    tint.scale_alpha(0.16 + 0.3 * flash),
+                    tint.scale_alpha(0.45),
+                    9.0
+                )),
                 text(&setup.title)
-                    .size(13)
+                    .size(z(13.0))
                     .font(bold())
                     .color(mix(TEXT, tint, flash)),
                 space::horizontal(),
                 container(
                     text(count.to_string())
-                        .size(12)
-                        .color(mix(MUTED, tint, flash))
+                        .size(z(12.0))
+                        .font(bold())
+                        .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
                 )
-                .padding([1, 7])
+                .padding([z(1.0), z(7.0)])
                 .style(panel(
-                    tint.scale_alpha(0.22 * flash),
-                    tint.scale_alpha(0.8 * flash),
+                    tint.scale_alpha(0.10 + 0.22 * flash),
+                    tint.scale_alpha(0.25 + 0.6 * flash),
                     8.0
                 )),
             ]
-            .spacing(10)
+            .spacing(z(10.0))
             .align_y(Center),
         )
         .width(Fill)
-        .height(44)
-        .padding([0, 16])
+        .height(z(44.0))
+        .padding([z(0.0), z(16.0)])
         .align_y(Center)
+        // The title bar has its own colour: the panel with a wash of the
+        // column's colour.
         .style(panel(
-            tint.scale_alpha(0.14 * flash),
+            mix(PANEL, tint, 0.09 + 0.16 * flash),
             Color::TRANSPARENT,
             0.0,
         ));
-        let mut list = Column::new().spacing(10).padding(12);
+        let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
         if items.is_empty() {
             list = list.push(
                 container(
                     text(lane.hint())
-                        .size(12)
+                        .size(z(12.0))
                         .color(MUTED.scale_alpha(0.5))
                         .wrapping(text::Wrapping::None),
                 )
                 .width(Fill)
-                .height(HINT_H)
-                .padding([6, 4])
+                .height(z(HINT_H))
+                .padding([z(6.0), z(4.0)])
                 .clip(true),
             );
         }
@@ -850,25 +991,31 @@ fn board<'a>(app: &'a App, project: &'a Project, repo: usize, board_width: f32) 
                 Item::Card(card) => list = list.push(card_view(app, project, card)),
                 // A card that left: it shrinks into a spark right where it
                 // was. A moving one then flies off; a removed one fades.
-                Item::Gone(title, t, moving) => {
-                    let k = (t / SHRINK).min(1.0);
-                    let k = k * k * (3.0 - 2.0 * k);
-                    let fade = if moving {
-                        if t < SHRINK { 1.0 } else { 0.0 }
+                Item::Gone(title, t, how) => {
+                    let k = if how == Left::Shipped {
+                        0.0
                     } else {
-                        (1.0 - (t - SHRINK) / 0.3).clamp(0.0, 1.0)
+                        (t / SHRINK).min(1.0)
                     };
-                    let wide = lane_width - 24.0;
+                    let k = k * k * (3.0 - 2.0 * k);
+                    let fade = match how {
+                        Left::Moved if t < SHRINK => 1.0,
+                        Left::Moved => 0.0,
+                        Left::Removed => (1.0 - (t - SHRINK) / 0.3).clamp(0.0, 1.0),
+                        Left::Shipped => (1.0 - t / 1.1).clamp(0.0, 1.0),
+                    };
+                    let tint = if how == Left::Shipped { GREEN } else { tint };
+                    let wide = z(lane_width - 24.0);
                     let shape = container(
                         text(title)
-                            .size(14)
+                            .size(z(14.0))
                             .font(bold())
                             .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0)))
                             .wrapping(text::Wrapping::None),
                     )
                     .width(Fill)
                     .height(Fill)
-                    .padding(12.0 * (1.0 - k))
+                    .padding(z(12.0) * (1.0 - k))
                     .clip(true)
                     .style(panel(
                         mix(CARD, mix(tint, Color::WHITE, 0.5), k).scale_alpha(fade),
@@ -878,37 +1025,49 @@ fn board<'a>(app: &'a App, project: &'a Project, repo: usize, board_width: f32) 
                     list = list.push(
                         container(shape)
                             .width(Fill)
-                            .height(Length::Fixed(height))
-                            .padding([((height / 2.0 - 6.0) * k).max(0.0), (wide / 2.0 - 6.0) * k])
+                            .height(Length::Fixed(z(height)))
+                            .padding([
+                                ((z(height) / 2.0 - z(6.0)) * k).max(0.0),
+                                (wide / 2.0 - z(6.0)) * k,
+                            ])
                             .clip(true),
                     );
                 }
             }
         }
-        column![head, hline(), list].width(lane_width).into()
+        // The cards scroll inside the lane; the lane itself stays put.
+        let cards = scrollable(list)
+            .width(Fill)
+            .height(Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .on_scroll(move |view| {
+                Message::LaneScrolled(repo, lane, view.absolute_offset().y / z(1.0))
+            });
+        column![head, hline(), cards]
+            .width(z(lane_width))
+            .height(Fill)
+            .into()
     };
-    // The lines between lanes stretch to the tallest lane, so every row and
-    // frame here must take its height from its content. An invisible post
-    // keeps short boards from looking squashed.
-    let post = post_height(per_row, shown.len());
     let mut lanes = Column::new().height(Length::Shrink);
     for (at, group) in shown.chunks(per_row).enumerate() {
         if at > 0 {
             lanes = lanes.push(hline());
         }
-        let mut line = Row::new().height(Length::Shrink);
+        let mut line = Row::new().height(z(lane_h));
         for (place, setup) in group.iter().enumerate() {
             if place > 0 {
                 line = line.push(vline());
             }
             line = line.push(lane_view(setup));
         }
-        lanes = lanes.push(line.push(Space::new().width(0).height(post)));
+        lanes = lanes.push(line);
     }
     container(lanes)
-        .width(board_width)
+        .width(z(board_width))
         .height(Length::Shrink)
-        .padding(1)
+        .padding(z(1.0))
         .clip(true)
         .style(move |_| container::Style {
             background: Some(iced::Background::Color(LANE)),
@@ -948,11 +1107,11 @@ fn spinner<'a>(app: &App, color: Color) -> El<'a> {
 /// A small tag with the model an agent runs on, such as `claude:haiku`.
 fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
     let Some(agent) = agent else {
-        return Space::new().width(0).height(0).into();
+        return Space::new().width(z(0.0)).height(z(0.0)).into();
     };
     let tint = tool_color(Some(agent));
-    container(text(agent.spec.label()).size(11).color(tint))
-        .padding([2, 7])
+    container(text(agent.spec.label()).size(z(11.0)).color(tint))
+        .padding([z(2.0), z(7.0)])
         .style(panel(tint.scale_alpha(0.10), tint.scale_alpha(0.28), 6.0))
         .into()
 }
@@ -971,71 +1130,126 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let accent = column_color(item.column);
     let working = item.column == Lane::Working;
     let tool = tool_color(project.agent(item.worker));
-    let avatar = container(icon(Icon::Cpu, 15.0, tool))
-        .center_x(28)
-        .center_y(28)
+    let avatar = container(icon(Icon::Cpu, z(15.0), tool))
+        .center_x(z(28.0))
+        .center_y(z(28.0))
         .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 8.0));
-    let mut top = column![
+    let top = column![
         // Room for two lines of title, so every card is the same height.
-        container(row![avatar, text(&item.title).size(14).font(bold()).width(Fill)].spacing(10))
-            .height(38)
-            .clip(true),
+        container(
+            row![
+                avatar,
+                text(&item.title).size(z(14.0)).font(bold()).width(Fill)
+            ]
+            .spacing(z(10.0))
+        )
+        .height(z(38.0))
+        .clip(true),
         // The branch on the left; the model doing the work on the right.
         row![
             container(
                 row![
-                    icon(Icon::Branch, 13.0, MUTED),
+                    icon(Icon::Branch, z(13.0), MUTED),
                     text(&item.branch)
-                        .size(12)
+                        .size(z(12.0))
                         .color(MUTED)
                         .wrapping(text::Wrapping::None)
                 ]
-                .spacing(6)
+                .spacing(z(6.0))
                 .align_y(Center)
             )
             .width(Fill)
             .clip(true),
             model_tag(project.agent(item.worker)),
         ]
-        .spacing(8)
+        .spacing(z(8.0))
         .align_y(Center),
     ]
-    .spacing(9);
-    let mut numbers = Row::new().spacing(8).align_y(Center);
+    .spacing(z(9.0));
+    // The pull request and the issue sit in the bottom line.
+    let mut numbers = Row::new().spacing(z(8.0)).align_y(Center);
     if let Some(pr) = &item.pr {
-        numbers = numbers
-            .push(icon(Icon::PullRequest, 15.0, accent))
-            .push(text(format!("#{}", pr.number)).size(14).font(bold()));
+        numbers = numbers.push(
+            row![
+                icon(Icon::PullRequest, z(13.0), accent),
+                text(format!("#{}", pr.number)).size(z(12.0)).font(bold())
+            ]
+            .spacing(z(4.0))
+            .align_y(Center),
+        );
     }
-    numbers = numbers.push(space::horizontal());
     if let Some(issue) = item.issue {
-        numbers = numbers.push(fact(Icon::Alert, format!("#{issue}"), MUTED));
+        numbers = numbers.push(
+            row![
+                icon(Icon::Alert, z(13.0), MUTED),
+                text(format!("#{issue}")).size(z(12.0)).color(MUTED)
+            ]
+            .spacing(z(4.0))
+            .align_y(Center),
+        );
     }
-    top = top.push(container(numbers).height(20).align_y(Center));
 
-    let mut foot = Row::new().spacing(8).align_y(Center);
-    if working {
-        foot = foot.push(spinner(app, accent));
+    // Who has the ball? A spinner means the agents are still on it, so the
+    // user knows nobody is waiting for them.
+    let lead_busy = project.lead_of(item.repo).is_some_and(|lead| lead.busy);
+    let worker_busy = project.agent(item.worker).is_some_and(|a| a.busy);
+    let ready = item.column == Lane::Ready;
+    let reviewing = ready && (lead_busy || worker_busy);
+    let label: String = if reviewing {
+        "Lead is reviewing".to_owned()
+    } else if ready {
+        "All green · your merge".to_owned()
+    } else {
+        item.label.clone()
+    };
+    let mut foot = Row::new().spacing(z(8.0)).align_y(Center);
+    if working || reviewing || item.column == Lane::InReview {
+        foot = foot.push(
+            canvas(Spinner {
+                phase: app.phase,
+                color: accent,
+            })
+            .width(z(14.0))
+            .height(z(14.0)),
+        );
     }
     foot = foot.push(
         container(
-            text(&item.label)
-                .size(12)
+            text(label)
+                .size(z(12.0))
                 .color(accent)
                 .wrapping(text::Wrapping::None),
         )
         .width(Fill)
         .clip(true),
     );
+    foot = foot.push(numbers);
     if item.column == Lane::Ready && item.pr.is_some() {
         foot = foot.push(
-            button(labeled(Icon::Merge, "Merge", Color::BLACK))
-                .padding([5, 10])
-                .style(solid(GREEN))
-                .on_press(Message::Merge(item.id)),
+            button({
+                let ink = if reviewing { MUTED } else { Color::BLACK };
+                row![icon(Icon::Merge, z(15.0), ink), text("Merge").size(z(13.0))]
+                    .spacing(z(8.0))
+                    .align_y(Center)
+            })
+            .padding([z(5.0), z(10.0)])
+            .style(move |theme, status| {
+                if reviewing {
+                    ghost(true)(theme, status)
+                } else {
+                    solid(GREEN)(theme, status)
+                }
+            })
+            .on_press(Message::Merge(item.id)),
         );
-    } else {
-        foot = foot.push(text(ago(item.updated)).size(12).color(MUTED));
+    } else if item.pr.is_none() && item.issue.is_none() {
+        // Room for the time only when there are no numbers to show.
+        foot = foot.push(
+            text(ago(item.updated))
+                .size(z(12.0))
+                .color(MUTED)
+                .wrapping(text::Wrapping::None),
+        );
     }
     let divider = if item.column == Lane::NeedsYou {
         mix(LINE, RED, 0.35)
@@ -1043,12 +1257,15 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         LINE
     };
     let body = column![
-        container(top).padding(12).height(Fill).clip(true),
+        container(top).padding(z(12.0)).height(Fill).clip(true),
         rule::horizontal(1).style(move |theme| rule::Style {
             color: divider,
             ..line(theme)
         }),
-        container(foot).padding([8, 12]).height(42).align_y(Center),
+        container(foot)
+            .padding([z(8.0), z(12.0)])
+            .height(z(36.0))
+            .align_y(Center),
     ];
 
     // A working card breathes; a card that just arrived or moved is lit.
@@ -1061,8 +1278,8 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let glow = app.glow(item.id) * reveal;
     let face = button(body)
         .width(Fill)
-        .height(CARD_H)
-        .padding(0)
+        .height(z(CARD_H))
+        .padding(z(0.0))
         .style(card(
             item.column,
             app.selected == Some(item.worker),
@@ -1074,7 +1291,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let open = opened(app, item.id);
     if open < 1.0 {
         container(face)
-            .height(Length::Fixed(open * CARD_H))
+            .height(Length::Fixed(z(open * CARD_H)))
             .clip(true)
             .into()
     } else {
