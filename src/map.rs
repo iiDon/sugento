@@ -4,7 +4,7 @@
 //! and the spark drops onto the board where the new card appears.
 
 use iced::widget::canvas::{self, Frame, Path, Stroke};
-use iced::{Color, Point, Rectangle, Renderer, Theme, mouse};
+use iced::{Color, Point, Rectangle, Renderer, Theme, Vector, mouse};
 
 use crate::Message;
 use crate::model::AgentId;
@@ -312,7 +312,6 @@ fn draw_node(
         (Mood::Idle, false) => GREEN,
     };
     let busy = node.mood == Mood::Busy;
-    let breath = (time * 1.6).sin() * 0.5 + 0.5;
     let orbit = radius + if is_chief { 11.0 } else { 9.0 };
     let spin = time * if busy { 2.6 } else { 0.5 };
 
@@ -379,40 +378,64 @@ fn draw_node(
         );
     }
 
-    // The node itself: a rounded tile like an app icon, filled with the
-    // agent's colour from light at the top to deep at the bottom.
-    let half = radius * 0.9;
-    let tile = |grow: f32, down: f32| {
-        Path::rounded_rectangle(
-            Point::new(center.x - half - grow, center.y - half - grow + down),
-            iced::Size::new(2.0 * (half + grow), 2.0 * (half + grow)),
-            (half * 0.56 + grow).into(),
-        )
+    // The node itself: a living orb. Three colours flow across it and the
+    // flow turns slowly (faster while the agent works); a darker edge and
+    // a soft shine give it depth.
+    let r = radius * 0.94;
+    let disc = Path::circle(center, r);
+    let rgb = Color::from_rgb;
+    let (first, second, third) = match (node.mood, is_chief) {
+        (Mood::NeedsUser, _) => (rgb(1.0, 0.78, 0.25), ORANGE, rgb(0.95, 0.33, 0.36)),
+        (Mood::Busy, _) => (rgb(0.35, 0.85, 1.0), BLUE, VIOLET),
+        (Mood::Idle, true) => (rgb(0.45, 0.72, 1.0), VIOLET, rgb(0.95, 0.47, 0.78)),
+        (Mood::Idle, false) => (rgb(0.62, 0.93, 0.42), GREEN, rgb(0.16, 0.74, 0.78)),
     };
     if node.selected {
         frame.stroke(
-            &tile(4.0, 0.0),
+            &Path::circle(center, r + 4.0),
             Stroke::default()
                 .with_color(accent.scale_alpha(0.8 * fade))
                 .with_width(1.5),
         );
     }
-    frame.fill(&tile(0.0, 3.0), Color::BLACK.scale_alpha(0.4 * fade));
-    frame.fill(&tile(0.0, 0.0), BG);
     frame.fill(
-        &tile(0.0, 0.0),
-        canvas::gradient::Linear::new(
-            Point::new(center.x - half, center.y - half),
-            Point::new(center.x + half, center.y + half),
-        )
-        .add_stop(0.0, mix(accent, Color::WHITE, 0.3).scale_alpha(fade))
-        .add_stop(1.0, mix(accent, BG, 0.45).scale_alpha(fade)),
+        &Path::circle(Point::new(center.x, center.y + 3.0), r),
+        Color::BLACK.scale_alpha(0.4 * fade),
     );
-    // A thin light edge, as if lit from above.
+    frame.fill(&disc, BG);
+    let turn = time * if busy { 1.5 } else { 0.4 };
+    let reach = Vector::new(turn.cos() * r, turn.sin() * r);
+    frame.fill(
+        &disc,
+        canvas::gradient::Linear::new(center - reach, center + reach)
+            .add_stop(0.0, first.scale_alpha(fade))
+            .add_stop(0.5, second.scale_alpha(fade))
+            .add_stop(1.0, third.scale_alpha(fade)),
+    );
+    // Darker towards the edge, like a ball.
+    for ring in 0..7 {
+        let k = 1.0 - ring as f32 / 7.0;
+        frame.stroke(
+            &Path::circle(center, r - 0.6 - ring as f32 * 1.1),
+            Stroke::default()
+                .with_color(Color::BLACK.scale_alpha(0.2 * k * k * fade))
+                .with_width(1.3),
+        );
+    }
+    // A soft shine up and to the left, and a thin bright rim.
+    let shine = Point::new(center.x - r * 0.3, center.y - r * 0.36);
+    frame.fill(
+        &Path::circle(shine, r * 0.42),
+        Color::WHITE.scale_alpha(0.13 * fade),
+    );
+    frame.fill(
+        &Path::circle(shine, r * 0.2),
+        Color::WHITE.scale_alpha(0.16 * fade),
+    );
     frame.stroke(
-        &tile(-0.5, 0.0),
+        &disc,
         Stroke::default()
-            .with_color(Color::WHITE.scale_alpha(0.22 * fade))
+            .with_color(Color::WHITE.scale_alpha(0.3 * fade))
             .with_width(1.0),
     );
     let ink = Color::WHITE.scale_alpha(0.96 * fade);
@@ -458,18 +481,6 @@ fn draw_node(
             ..canvas::Text::default()
         });
     }
-    // A status badge on the corner, as chat apps show who is online.
-    let status = match node.mood {
-        Mood::NeedsUser => ORANGE,
-        Mood::Busy => BLUE,
-        Mood::Idle => GREEN,
-    };
-    let badge = Point::new(center.x + half - 2.0, center.y + half - 2.0);
-    frame.fill(&Path::circle(badge, 6.5), BG);
-    frame.fill(
-        &Path::circle(badge, 4.2 + if busy { breath * 0.8 } else { 0.0 }),
-        status.scale_alpha(fade),
-    );
     if node.mood == Mood::NeedsUser {
         // A ring that grows and fades: this agent is waiting for you.
         let beat = (time * 0.9).fract();
