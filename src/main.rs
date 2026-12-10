@@ -39,7 +39,9 @@ const LAND: f32 = 1.45;
 /// Seconds after its start that a new worker's spark leaves its lead.
 const DIVE: f32 = 0.78;
 /// Seconds a moving card's spark flies before the card opens.
-const HOP: f32 = 0.3;
+const HOP: f32 = 0.35;
+/// Seconds a moving card takes to shrink into a spark before it flies.
+pub const SHRINK: f32 = 0.3;
 /// How long a card stays lit after it appears or changes column.
 const GLOW: Duration = Duration::from_millis(3200);
 /// How long the card popup takes to slide in.
@@ -100,14 +102,18 @@ pub struct Ghost {
     column: Column,
     /// The column it went to; `None` when the card was taken off the board.
     to: Option<Column>,
+    card: u64,
+    /// When the card last changed before it left, which decides its place
+    /// in the old column.
+    updated: u64,
     title: String,
     at: Instant,
 }
 
 /// How long a leaving card's outline takes to fade.
-const GHOST: Duration = Duration::from_millis(850);
+const GHOST: Duration = Duration::from_millis(1250);
 /// Seconds a card takes to slide into a new column.
-const ARRIVE: f32 = 0.55;
+const ARRIVE: f32 = 0.5;
 
 /// The new-project form.
 pub struct Form {
@@ -272,7 +278,7 @@ pub struct App {
     seen: HashMap<(usize, u64), Column>,
     /// Repo and title of every card on the boards, so a card that is taken
     /// away can still fade out where it was.
-    faces: HashMap<(usize, u64), (usize, String)>,
+    faces: HashMap<(usize, u64), (usize, String, u64)>,
     watched: bool,
     /// When a card last appeared or changed column.
     moved: HashMap<(usize, u64), Instant>,
@@ -518,20 +524,26 @@ impl App {
         };
         self.moved
             .get(&(current, card))
-            .map(|at| ((at.elapsed().as_secs_f32() - HOP) / ARRIVE).clamp(0.0, 1.0))
+            .map(|at| ((at.elapsed().as_secs_f32() - SHRINK - HOP) / ARRIVE).clamp(0.0, 1.0))
             .unwrap_or(1.0)
     }
 
-    /// Cards that just left this column of this repo: their titles and how
-    /// far each has faded (0 to 1).
-    pub fn ghosts(&self, repo: usize, column: Column) -> Vec<(String, f32)> {
+    /// Cards that just left this column of this repo: id, the time that
+    /// decides its place, title, seconds since it left, and whether it is
+    /// on its way to another column.
+    pub fn ghosts(&self, repo: usize, column: Column) -> Vec<(u64, u64, String, f32, bool)> {
         let current = self.state.current;
         self.ghosts
             .iter()
             .filter(|g| Some(g.project) == current && g.repo == repo && g.column == column)
             .map(|g| {
-                let t = g.at.elapsed().as_secs_f32() / GHOST.as_secs_f32();
-                (g.title.clone(), t.min(1.0))
+                (
+                    g.card,
+                    g.updated,
+                    g.title.clone(),
+                    g.at.elapsed().as_secs_f32(),
+                    g.to.is_some(),
+                )
             })
             .collect()
     }
@@ -578,9 +590,9 @@ impl App {
             .collect()
     }
 
-    /// Cards on their way to another column: repo, from, to, how far the
-    /// spark has flown and how far the card has opened (0 to 1).
-    pub fn hops(&self) -> Vec<(usize, Column, Column, f32, f32)> {
+    /// Cards on their way to another column: repo, from, to, the card, how
+    /// far the spark has flown and how far the card has opened (0 to 1).
+    pub fn hops(&self) -> Vec<(usize, Column, Column, u64, f32, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -591,8 +603,9 @@ impl App {
                     g.repo,
                     g.column,
                     g.to?,
-                    (t / HOP).min(1.0),
-                    ((t - HOP) / ARRIVE).clamp(0.0, 1.0),
+                    g.card,
+                    ((t - SHRINK) / HOP).clamp(0.0, 1.0),
+                    ((t - SHRINK - HOP) / ARRIVE).clamp(0.0, 1.0),
                 ))
             })
             .collect()
@@ -611,38 +624,39 @@ impl App {
 
     /// Notices cards that are new or changed column, so they can light up.
     fn watch_cards(&mut self) {
+        let mut live = std::collections::HashSet::new();
         for (pi, project) in self.state.projects.iter().enumerate() {
             for card in &project.cards {
-                let before = self.seen.insert((pi, card.id), card.column);
+                let key = (pi, card.id);
+                live.insert(key);
+                let before = self.seen.insert(key, card.column);
                 if self.watched && before != Some(card.column) {
-                    self.moved.insert((pi, card.id), Instant::now());
+                    self.moved.insert(key, Instant::now());
                 }
                 if self.watched
                     && let Some(old) = before
                     && old != card.column
                 {
+                    // The card shrinks into a spark in its old place.
+                    let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
                     self.ghosts.push(Ghost {
                         project: pi,
                         repo: card.repo,
                         column: old,
                         to: Some(card.column),
+                        card: card.id,
+                        updated,
                         title: card.title.clone(),
                         at: Instant::now(),
                     });
                 }
+                self.faces
+                    .insert(key, (card.repo, card.title.clone(), card.updated));
             }
         }
         self.watched = true;
-        // Cards that are gone (merged, removed) fade out instead of vanishing.
-        let mut live = std::collections::HashSet::new();
-        for (pi, project) in self.state.projects.iter().enumerate() {
-            for card in &project.cards {
-                live.insert((pi, card.id));
-                self.faces
-                    .entry((pi, card.id))
-                    .or_insert_with(|| (card.repo, card.title.clone()));
-            }
-        }
+        // Cards that are gone (merged, removed) shrink away instead of
+        // vanishing.
         let gone: Vec<(usize, u64)> = self
             .seen
             .keys()
@@ -652,12 +666,14 @@ impl App {
         for key in gone {
             let column = self.seen.remove(&key);
             let face = self.faces.remove(&key);
-            if let (Some(column), Some((repo, title))) = (column, face) {
+            if let (Some(column), Some((repo, title, updated))) = (column, face) {
                 self.ghosts.push(Ghost {
                     project: key.0,
                     repo,
                     column,
                     to: None,
+                    card: key.1,
+                    updated,
                     title,
                     at: Instant::now(),
                 });

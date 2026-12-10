@@ -18,7 +18,7 @@ use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, panel, solid,
 };
-use crate::{App, BOARD, Form, Message, Settings, Side};
+use crate::{App, BOARD, Form, Message, SHRINK, Settings, Side};
 use iced::widget::text::Span;
 use iced::widget::{rich_text, span};
 
@@ -449,33 +449,127 @@ fn lead_x(project: &Project, shown: &[usize], index: usize, width: f32, board_wi
     }
 }
 
-/// How tall the opening of a card is drawn; real cards are a bit shorter.
-const CARD_OPEN: f32 = 132.0;
+/// Every card is this tall, so the place of each one is known and sparks
+/// can fly exactly from and to it.
+const CARD_H: f32 = 164.0;
+/// Height of the hint in a lane without cards.
+const HINT_H: f32 = 28.0;
 
-/// The sparks that are flying into the boards right now.
-fn sparks(app: &App, project: &Project, shown: &[usize], width: f32, board_width: f32) -> Sparks {
+/// Something in a lane: a card, or the place a card just left.
+enum Item<'a> {
+    Card(&'a Card),
+    /// Title, seconds since it left, and whether it flies to another lane.
+    Gone(String, f32, bool),
+}
+
+/// What a lane shows, top to bottom, each with its id. The newest arrival
+/// is on top.
+fn lane_items<'a>(
+    app: &App,
+    project: &'a Project,
+    repo: usize,
+    lane: Lane,
+) -> Vec<(u64, Item<'a>)> {
+    let mut all: Vec<(u64, u64, Item<'a>)> = project
+        .cards
+        .iter()
+        .filter(|c| c.repo == repo && c.column == lane && app.reveal(c.id) > 0.0)
+        .map(|c| (c.updated, c.id, Item::Card(c)))
+        .collect();
+    for (id, updated, title, t, moving) in app.ghosts(repo, lane) {
+        all.push((updated, id, Item::Gone(title, t, moving)));
+    }
+    all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    all.into_iter().map(|(_, id, item)| (id, item)).collect()
+}
+
+/// How far a card has opened in its place (0 to 1).
+fn opened(app: &App, card: u64) -> f32 {
+    app.reveal(card).min(app.arrive(card))
+}
+
+/// How tall a lane item is right now.
+fn item_height(app: &App, id: u64, item: &Item) -> f32 {
+    match item {
+        Item::Card(_) => opened(app, id) * CARD_H,
+        // The place stays open while the card shrinks and its spark
+        // leaves, then closes.
+        Item::Gone(_, t, _) => {
+            let close = ((t - SHRINK - 0.15) / 0.45).clamp(0.0, 1.0);
+            CARD_H * (1.0 - close * close * (3.0 - 2.0 * close))
+        }
+    }
+}
+
+/// The height of a lane's list of cards, with its padding.
+fn list_height(app: &App, items: &[(u64, Item)]) -> f32 {
+    if items.is_empty() {
+        return 24.0 + HINT_H;
+    }
+    let cards: f32 = items
+        .iter()
+        .map(|(id, item)| item_height(app, *id, item))
+        .sum();
+    24.0 + cards + 10.0 * (items.len() - 1) as f32
+}
+
+/// The invisible post that keeps short boards from looking squashed.
+fn post_height(per_row: usize, lanes: usize) -> f32 {
+    if per_row >= lanes { 440.0 } else { 240.0 }
+}
+
+/// Where a card sits, measured from the top-left corner of the map. `card`
+/// is its id; `None` means the top place of the lane.
+fn slot_of(
+    app: &App,
+    project: &Project,
+    shown: &[usize],
+    board_width: f32,
+    repo: usize,
+    lane: Lane,
+    card: Option<u64>,
+) -> Option<iced::Rectangle> {
     let lanes: Vec<Lane> = project
         .lanes
         .iter()
-        .filter(|lane| lane.shown)
-        .map(|lane| lane.column)
+        .filter(|l| l.shown)
+        .map(|l| l.column)
         .collect();
     let (lane_width, per_row) = lane_size(board_width, lanes.len());
-    // The place of the first card in a lane. Only known for the first row
-    // of lanes, because the rows below start wherever the first one ends.
-    let slot = |repo: usize, lane: Lane| -> Option<iced::Rectangle> {
-        let place = shown.iter().position(|&r| r == repo)? as f32;
-        let at = lanes.iter().position(|l| *l == lane)?;
-        (at < per_row).then(|| iced::Rectangle {
-            x: place * (board_width + GAP) + 1.0 + at as f32 * (lane_width + 1.0) + 12.0,
-            y: map::HEIGHT + 58.0,
-            width: lane_width - 24.0,
-            height: CARD_OPEN,
-        })
+    let place = shown.iter().position(|&r| r == repo)? as f32;
+    let at = lanes.iter().position(|l| *l == lane)?;
+    // Rows of lanes above this one push it down.
+    let mut y = map::HEIGHT + 1.0;
+    for row in lanes.chunks(per_row).take(at / per_row) {
+        let tallest = row
+            .iter()
+            .map(|l| 45.0 + list_height(app, &lane_items(app, project, repo, *l)))
+            .fold(post_height(per_row, lanes.len()), f32::max);
+        y += tallest + 1.0;
+    }
+    let items = lane_items(app, project, repo, lane);
+    let index = match card {
+        Some(id) => items.iter().position(|(other, _)| *other == id)?,
+        None => 0,
     };
+    let above: f32 = items[..index]
+        .iter()
+        .map(|(id, item)| item_height(app, *id, item) + 10.0)
+        .sum();
+    Some(iced::Rectangle {
+        x: place * (board_width + GAP) + 1.0 + (at % per_row) as f32 * (lane_width + 1.0) + 12.0,
+        y: y + 45.0 + 12.0 + above,
+        width: lane_width - 24.0,
+        height: CARD_H,
+    })
+}
+
+/// The sparks that are flying into and across the boards right now.
+fn sparks(app: &App, project: &Project, shown: &[usize], width: f32, board_width: f32) -> Sparks {
     let mut all = Vec::new();
     for (repo, fly, open) in app.dives() {
-        let Some(slot) = slot(repo, Lane::Working) else {
+        let Some(slot) = slot_of(app, project, shown, board_width, repo, Lane::Working, None)
+        else {
             continue;
         };
         let x = lead_x(project, shown, repo, width, board_width);
@@ -488,12 +582,14 @@ fn sparks(app: &App, project: &Project, shown: &[usize], width: f32, board_width
             color: VIOLET,
         });
     }
-    for (repo, from, to, fly, open) in app.hops() {
-        let (Some(start), Some(slot)) = (slot(repo, from), slot(repo, to)) else {
+    for (repo, from, to, card, fly, open) in app.hops() {
+        let start = slot_of(app, project, shown, board_width, repo, from, Some(card));
+        let slot = slot_of(app, project, shown, board_width, repo, to, Some(card));
+        let (Some(start), Some(slot)) = (start, slot) else {
             continue;
         };
         all.push(Spark {
-            from: iced::Point::new(start.x + start.width / 2.0, map::HEIGHT + 23.0),
+            from: iced::Point::new(start.x + start.width / 2.0, start.y + CARD_H / 2.0),
             plug: None,
             slot,
             fly,
@@ -691,13 +787,11 @@ fn board<'a>(app: &'a App, project: &'a Project, repo: usize, board_width: f32) 
     let (lane_width, per_row) = lane_size(board_width, shown.len());
     let lane_view = |setup: &'a LaneSetup| -> El<'a> {
         let lane = setup.column;
-        // The newest arrival is on top, so cards always appear in one place.
-        let mut cards: Vec<&Card> = project
-            .cards
+        let items = lane_items(app, project, repo, lane);
+        let count = items
             .iter()
-            .filter(|c| c.repo == repo && c.column == lane && app.reveal(c.id) > 0.0)
-            .collect();
-        cards.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+            .filter(|(_, item)| matches!(item, Item::Card(_)))
+            .count();
         let tint = column_color(lane);
         // The title lights up when a card arrives in this column.
         let flash = app
@@ -712,7 +806,7 @@ fn board<'a>(app: &'a App, project: &'a Project, repo: usize, board_width: f32) 
                     .color(mix(TEXT, tint, flash)),
                 space::horizontal(),
                 container(
-                    text(cards.len().to_string())
+                    text(count.to_string())
                         .size(12)
                         .color(mix(MUTED, tint, flash))
                 )
@@ -736,42 +830,67 @@ fn board<'a>(app: &'a App, project: &'a Project, repo: usize, board_width: f32) 
             0.0,
         ));
         let mut list = Column::new().spacing(10).padding(12);
-        if cards.is_empty() {
-            list = list.push(
-                container(text(lane.hint()).size(12).color(MUTED.scale_alpha(0.5))).padding([6, 4]),
-            );
-        }
-        for item in cards {
-            list = list.push(card_view(app, project, item));
-        }
-        // A card that just left this lane: its outline shrinks and fades.
-        for (title, gone) in app.ghosts(repo, lane) {
-            let left = 1.0 - gone;
+        if items.is_empty() {
             list = list.push(
                 container(
-                    text(title)
-                        .size(13)
-                        .font(bold())
-                        .color(MUTED.scale_alpha(0.9 * left))
+                    text(lane.hint())
+                        .size(12)
+                        .color(MUTED.scale_alpha(0.5))
                         .wrapping(text::Wrapping::None),
                 )
                 .width(Fill)
-                .height(Length::Fixed(1.0 + 62.0 * left * left))
-                .padding([12.0 * left, 12.0])
-                .clip(true)
-                .style(panel(
-                    tint.scale_alpha(0.12 * left),
-                    tint.scale_alpha(0.7 * left),
-                    12.0,
-                )),
+                .height(HINT_H)
+                .padding([6, 4])
+                .clip(true),
             );
+        }
+        for (id, item) in items {
+            let height = item_height(app, id, &item);
+            match item {
+                Item::Card(card) => list = list.push(card_view(app, project, card)),
+                // A card that left: it shrinks into a spark right where it
+                // was. A moving one then flies off; a removed one fades.
+                Item::Gone(title, t, moving) => {
+                    let k = (t / SHRINK).min(1.0);
+                    let k = k * k * (3.0 - 2.0 * k);
+                    let fade = if moving {
+                        if t < SHRINK { 1.0 } else { 0.0 }
+                    } else {
+                        (1.0 - (t - SHRINK) / 0.3).clamp(0.0, 1.0)
+                    };
+                    let wide = lane_width - 24.0;
+                    let shape = container(
+                        text(title)
+                            .size(14)
+                            .font(bold())
+                            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0)))
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .padding(12.0 * (1.0 - k))
+                    .clip(true)
+                    .style(panel(
+                        mix(CARD, mix(tint, Color::WHITE, 0.5), k).scale_alpha(fade),
+                        tint.scale_alpha(fade),
+                        12.0 - 6.0 * k,
+                    ));
+                    list = list.push(
+                        container(shape)
+                            .width(Fill)
+                            .height(Length::Fixed(height))
+                            .padding([((height / 2.0 - 6.0) * k).max(0.0), (wide / 2.0 - 6.0) * k])
+                            .clip(true),
+                    );
+                }
+            }
         }
         column![head, hline(), list].width(lane_width).into()
     };
     // The lines between lanes stretch to the tallest lane, so every row and
     // frame here must take its height from its content. An invisible post
     // keeps short boards from looking squashed.
-    let post = if per_row >= shown.len() { 440.0 } else { 240.0 };
+    let post = post_height(per_row, shown.len());
     let mut lanes = Column::new().height(Length::Shrink);
     for (at, group) in shown.chunks(per_row).enumerate() {
         if at > 0 {
@@ -857,7 +976,10 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         .center_y(28)
         .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 8.0));
     let mut top = column![
-        row![avatar, text(&item.title).size(14).font(bold()).width(Fill)].spacing(10),
+        // Room for two lines of title, so every card is the same height.
+        container(row![avatar, text(&item.title).size(14).font(bold()).width(Fill)].spacing(10))
+            .height(38)
+            .clip(true),
         // The branch on the left; the model doing the work on the right.
         row![
             container(
@@ -889,9 +1011,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if let Some(issue) = item.issue {
         numbers = numbers.push(fact(Icon::Alert, format!("#{issue}"), MUTED));
     }
-    if item.pr.is_some() || item.issue.is_some() {
-        top = top.push(numbers);
-    }
+    top = top.push(container(numbers).height(20).align_y(Center));
 
     let mut foot = Row::new().spacing(8).align_y(Center);
     if working {
@@ -923,7 +1043,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         LINE
     };
     let body = column![
-        container(top).padding(12),
+        container(top).padding(12).height(Fill).clip(true),
         rule::horizontal(1).style(move |theme| rule::Style {
             color: divider,
             ..line(theme)
@@ -941,6 +1061,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let glow = app.glow(item.id) * reveal;
     let face = button(body)
         .width(Fill)
+        .height(CARD_H)
         .padding(0)
         .style(card(
             item.column,
@@ -950,10 +1071,10 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         ))
         .on_press(Message::OpenCard(item.id));
     // A new card, or one that changed column, opens up in its place.
-    let open = reveal.min(app.arrive(item.id));
+    let open = opened(app, item.id);
     if open < 1.0 {
         container(face)
-            .max_height(open * CARD_OPEN)
+            .height(Length::Fixed(open * CARD_H))
             .clip(true)
             .into()
     } else {

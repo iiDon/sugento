@@ -689,7 +689,7 @@ fn draw_spark(frame: &mut Frame, spark: &Spark) {
         // opens downward into the card.
         let wide = 1.0 - (1.0 - (open / 0.3).min(1.0)).powi(3);
         let half = (slot.width / 2.0 * wide).max(4.0);
-        let depth = (open * slot.height).min(slot.height * 0.86).max(5.0);
+        let depth = (open * slot.height).max(5.0);
         let shape = Path::rounded_rectangle(
             Point::new(target.x - half, slot.y),
             iced::Size::new(half * 2.0, depth),
