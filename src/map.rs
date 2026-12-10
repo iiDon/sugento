@@ -300,26 +300,22 @@ fn orbit_dot(frame: &mut Frame, center: Point, orbit: f32, angle: f32, color: Co
     if size <= 0.01 {
         return;
     }
-    let at = |angle: f32| {
-        Point::new(
-            center.x + angle.cos() * orbit,
-            center.y + angle.sin() * orbit,
-        )
-    };
-    for tail in 1..4 {
-        let k = 1.0 - tail as f32 / 4.0;
-        frame.fill(
-            &Path::circle(at(angle - tail as f32 * 0.13), 2.2 * k * size),
-            color.scale_alpha(0.45 * k * size.min(1.0)),
-        );
-    }
-    frame.fill(
-        &Path::circle(at(angle), 5.5 * size),
-        color.scale_alpha(0.2 * size.min(1.0)),
-    );
-    frame.fill(
-        &Path::circle(at(angle), 2.7 * size),
-        color.scale_alpha(size.min(1.0)),
+    // A crisp little capsule that follows the track: no glow, no tail.
+    let long = 0.2 * size.min(1.0);
+    let path = Path::new(|builder| {
+        builder.arc(canvas::path::Arc {
+            center,
+            radius: orbit,
+            start_angle: iced::Radians(angle - long / 2.0),
+            end_angle: iced::Radians(angle + long / 2.0),
+        });
+    });
+    frame.stroke(
+        &path,
+        Stroke::default()
+            .with_color(color.scale_alpha(size.min(1.0)))
+            .with_width(3.4 * size)
+            .with_line_cap(canvas::LineCap::Round),
     );
 }
 
@@ -438,15 +434,10 @@ fn draw_node(
                 .with_width(2.0)
                 .with_line_join(canvas::LineJoin::Round),
         );
-        frame.stroke(
-            &hexagon(center, radius - 6.0),
-            Stroke::default()
-                .with_color(accent.scale_alpha(0.35 * fade))
-                .with_width(1.0),
-        );
+        // A plain dot in the middle; it beats while the lead works.
         frame.fill(
-            &Path::circle(center, 3.4 + breath),
-            mix(accent, Color::WHITE, 0.45).scale_alpha(fade),
+            &Path::circle(center, 3.2 + if busy { breath * 1.4 } else { 0.0 }),
+            accent.scale_alpha(fade),
         );
         // Dots loop round the lead: one per task, in the colour of its
         // column, and spare ones in the lead's own colour so there are

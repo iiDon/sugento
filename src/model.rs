@@ -493,6 +493,14 @@ pub struct State {
     /// False when the chat on the right is tucked away.
     #[serde(default = "yes")]
     pub chat_open: bool,
+    /// True to read the tools' sign-in files and show how full each
+    /// subscription is.
+    #[serde(default = "yes")]
+    pub show_usage: bool,
+    /// False to hide the map with the orchestrator and team leads and
+    /// show only the boards.
+    #[serde(default = "yes")]
+    pub show_map: bool,
     /// Width of the chat on the right.
     #[serde(default = "default_chat")]
     pub chat: f32,
@@ -515,6 +523,8 @@ impl Default for State {
             board_zoom: 1.0,
             sidebar_open: true,
             chat_open: true,
+            show_usage: true,
+            show_map: true,
             sidebar: default_sidebar(),
             chat: default_chat(),
         }

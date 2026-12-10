@@ -340,6 +340,89 @@ fn hline<'a>() -> El<'a> {
     rule::horizontal(1).style(line).into()
 }
 
+/// How full each subscription is: one bar per limit, and when it resets.
+fn usage_card<'a>(app: &'a App) -> El<'a> {
+    let mut list = column![
+        row![
+            icon(Icon::Clock, 12.0, MUTED),
+            text("PLAN USAGE").size(10).font(bold()).color(MUTED)
+        ]
+        .spacing(6)
+        .align_y(Center)
+    ]
+    .spacing(9);
+    let now = crate::model::now();
+    for usage in &app.usage {
+        let tint = if usage.tool == "Claude" { CLAUDE } else { TEXT };
+        let mut head = row![
+            dot(tint),
+            text(usage.tool).size(12).font(bold()).width(Fill)
+        ]
+        .spacing(8)
+        .align_y(Center);
+        if !usage.plan.is_empty() {
+            head = head.push(text(&usage.plan).size(10).color(MUTED));
+        }
+        list = list.push(head);
+        if let Some(note) = &usage.note {
+            list = list.push(text(note).size(11).color(ORANGE));
+        }
+        for meter in &usage.meters {
+            let full = meter.percent.clamp(0.0, 100.0);
+            let ink = if full >= 90.0 {
+                RED
+            } else if full >= 70.0 {
+                ORANGE
+            } else {
+                GREEN
+            };
+            let lit = (full.round() as u16).max(1);
+            let bar = row![
+                container(Space::new().height(5))
+                    .width(Length::FillPortion(lit))
+                    .style(panel(ink, ink, 3.0)),
+                container(Space::new().height(5))
+                    .width(Length::FillPortion((100 - lit.min(100)).max(1)))
+                    .style(panel(LINE, LINE, 3.0)),
+            ]
+            .spacing(2);
+            // "2h 10m", "3d 4h" or "12m" until the limit is empty again.
+            let left = meter.resets.map(|at| {
+                let minutes = at.saturating_sub(now) / 60;
+                match minutes {
+                    0..=59 => format!("{minutes}m"),
+                    60..=1439 => format!("{}h {}m", minutes / 60, minutes % 60),
+                    _ => format!("{}d {}h", minutes / 1440, minutes % 1440 / 60),
+                }
+            });
+            list = list.push(
+                column![
+                    row![
+                        text(&meter.label).size(11).color(MUTED).width(Fill),
+                        text(format!("{}%", full.round()))
+                            .size(11)
+                            .font(bold())
+                            .color(ink),
+                    ],
+                    bar,
+                    text(match left {
+                        Some(left) => format!("resets in {left}"),
+                        None => String::new(),
+                    })
+                    .size(10)
+                    .color(MUTED.scale_alpha(0.7)),
+                ]
+                .spacing(4),
+            );
+        }
+    }
+    container(list)
+        .width(Fill)
+        .padding(12)
+        .style(panel(BG.scale_alpha(0.45), LINE.scale_alpha(0.6), 12.0))
+        .into()
+}
+
 /// The border of a side pane. Drag it to make the pane wider or narrower.
 fn grip<'a>(side: Side) -> El<'a> {
     mouse_area(
@@ -595,6 +678,9 @@ fn sidebar(app: &App) -> El<'_> {
     );
 
     let mut foot = Column::new().spacing(10);
+    if !app.usage.is_empty() {
+        foot = foot.push(usage_card(app));
+    }
     if app.is_demo() {
         foot = foot.push(
             container(
@@ -1001,6 +1087,17 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         stats,
         space::horizontal(),
         switcher(app, project),
+        // Show or hide the map with the orchestrator and team leads.
+        button(center(icon(
+            Icon::Eye,
+            16.0,
+            if app.state.show_map { VIOLET } else { MUTED }
+        )))
+        .width(32)
+        .height(32)
+        .padding(0)
+        .style(ghost(true))
+        .on_press(Message::ToggleMap),
         icon_button(Icon::Fit, Message::FitBoard),
         icon_button(Icon::Refresh, Message::PollGithub),
         icon_button(Icon::Settings, Message::OpenSettings),
@@ -1060,7 +1157,9 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // Lanes share the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
         let rows = lanes.div_ceil(per_row) as f32;
-        let room = size.height / z(1.0) - 2.0 * PAD - map::HEIGHT - 6.0;
+        // With the map hidden, the lanes get its room too.
+        let map_room = if app.state.show_map { map::HEIGHT } else { 0.0 };
+        let room = size.height / z(1.0) - 2.0 * PAD - map_room - 6.0;
         let lane_h = ((room - (rows - 1.0)) / rows).floor().max(MIN_LANE_H);
         let boards = Row::with_children(
             shown
@@ -3336,6 +3435,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             switch(project.full_access, Message::ToggleAccess),
         )],
         _ => column![
+            setting(
+                "Subscription usage",
+                "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
+                switch(app.state.show_usage, Message::ToggleUsage),
+            ),
             setting(
                 "Zoom",
                 "Makes the whole app smaller or bigger. Also: Ctrl with plus or minus.",

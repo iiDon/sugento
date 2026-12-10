@@ -17,6 +17,7 @@ mod setup;
 mod store;
 mod style;
 mod ui;
+mod usage;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -87,16 +88,14 @@ fn tint_title_bar(_window: &dyn iced::window::Window) {}
 
 /// The board view's resting place: the boards in the window, the empty
 /// room out of sight.
-fn home() -> iced::widget::scrollable::AbsoluteOffset {
+fn home(skip: f32) -> iced::widget::scrollable::AbsoluteOffset {
     iced::widget::scrollable::AbsoluteOffset {
         x: SLACK.0,
-        y: SLACK.1,
+        y: SLACK.1 + skip,
     }
 }
 
 const POPUP: Duration = Duration::from_millis(260);
-/// GitHub is asked for pull request news every 30 seconds.
-const POLL_EVERY_TICKS: u64 = 900;
 /// The window icon: 64 by 64 pixels, four bytes each.
 const ICON: &[u8] = include_bytes!("../assets/logo/icon-64.rgba");
 
@@ -325,6 +324,12 @@ pub enum Message {
     ModelTool(usize, usize),
     /// The model search changed.
     ModelSearch(String),
+    /// The subscriptions' usage was read.
+    Usage(Vec<usage::ToolUsage>),
+    /// Turn reading the subscriptions' usage on or off.
+    ToggleUsage,
+    /// Show or hide the map with the orchestrator and team leads.
+    ToggleMap,
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -395,6 +400,8 @@ pub struct App {
     /// The board zoom at which every board fits the window, as worked out
     /// the last time the boards were drawn.
     pub fit: std::cell::Cell<f32>,
+    /// How full each subscription is, as last read.
+    pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
     last_frame: Instant,
     /// The tool each model picker shows (0: orchestrator, 1: workers).
@@ -488,6 +495,7 @@ impl App {
             grabbed: None,
             ctrl: false,
             fit: std::cell::Cell::new(1.0),
+            usage: Vec::new(),
             last_frame: Instant::now(),
             model_tool: [None, None],
             model_search: String::new(),
@@ -524,6 +532,9 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
+        }
+        if demo && std::env::args().any(|arg| arg == "--nomap") {
+            app.state.show_map = false;
         }
         if demo && std::env::args().any(|arg| arg == "--plan") {
             let _ = app.update(Message::ShowPage(Page::Plan));
@@ -579,6 +590,25 @@ impl App {
             for tool in &mut app.tools {
                 tool.state = setup::ToolState::Ready("ready".to_owned());
             }
+            let meter = |label: &str, percent: f32, hours: u64| usage::Meter {
+                label: label.to_owned(),
+                percent,
+                resets: Some(model::now() + hours * 3600 + 600),
+            };
+            app.usage = vec![
+                usage::ToolUsage {
+                    tool: "Claude",
+                    plan: "max".to_owned(),
+                    meters: vec![meter("5 hours", 62.0, 2), meter("Week", 34.0, 96)],
+                    note: None,
+                },
+                usage::ToolUsage {
+                    tool: "Codex",
+                    plan: "plus".to_owned(),
+                    meters: vec![meter("5 hours", 18.0, 4), meter("Week", 71.0, 50)],
+                    note: None,
+                },
+            ];
             Task::none()
         } else {
             Task::perform(setup::check_all(), Message::ToolsChecked)
@@ -716,6 +746,35 @@ impl App {
         let open = self.settings.replace(settings);
         self.save_settings();
         self.settings = open;
+    }
+
+    /// How many ticks pass between two looks at GitHub. While something
+    /// is happening (an agent works, or a pull request is being checked)
+    /// that is every 5 seconds, otherwise every 20. With many repos it
+    /// slows down, so all repos together stay far below GitHub's limit of
+    /// 5,000 questions an hour.
+    fn poll_ticks(&self) -> u64 {
+        let repos: usize = self.state.projects.iter().map(|p| p.repos.len()).sum();
+        let lively = self.state.projects.iter().any(|project| {
+            project.agents.iter().any(|agent| agent.busy)
+                || project
+                    .cards
+                    .iter()
+                    .any(|card| card.pr.is_some() && !card.merged)
+        });
+        let seconds = if lively { 5.0 } else { 20.0_f32 }.max(repos as f32 * 2.5);
+        (seconds / TICK.as_secs_f32()).round() as u64
+    }
+
+    /// Where the board view rests. With the map hidden, it rests just
+    /// below the map, so only the boards are in sight; the sparks of new
+    /// workers still fly in from above.
+    fn home(&self) -> iced::widget::scrollable::AbsoluteOffset {
+        home(if self.state.show_map {
+            0.0
+        } else {
+            map::HEIGHT * self.state.board_zoom
+        })
     }
 
     /// True while a side pane or the repo list is still sliding.
@@ -1141,6 +1200,7 @@ impl App {
                     | Message::BoardScrolled(_)
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
+                    | Message::ToggleMap
                     | Message::ModelTool(..)
                     | Message::ModelSearch(_)
                     | Message::IssueFilter(_)
@@ -1198,10 +1258,15 @@ impl App {
                 ));
                 if key != self.view_key {
                     self.view_key = key;
-                    self.board_at = home();
-                    return iced::widget::operation::scroll_to(BOARD, home());
+                    self.board_at = self.home();
+                    return iced::widget::operation::scroll_to(BOARD, self.home());
                 }
-                if self.ticks.is_multiple_of(POLL_EVERY_TICKS) && !self.demo {
+                // Read the subscriptions' usage soon after the start, and
+                // then every five minutes.
+                if self.ticks % 9000 == 45 && !self.demo && self.state.show_usage {
+                    return Task::perform(usage::fetch(), Message::Usage);
+                }
+                if self.ticks.is_multiple_of(self.poll_ticks()) && !self.demo {
                     return self.poll_all();
                 }
                 Task::none()
@@ -1289,7 +1354,7 @@ impl App {
             Message::FitBoard => {
                 self.state.board_zoom = self.fit.get();
                 self.save();
-                iced::widget::operation::scroll_to(BOARD, home())
+                iced::widget::operation::scroll_to(BOARD, self.home())
             }
             Message::ShowPage(page) => {
                 self.page = page;
@@ -1403,6 +1468,26 @@ impl App {
             Message::ToggleTree => {
                 self.tree_open = !self.tree_open;
                 Task::none()
+            }
+            Message::Usage(usage) => {
+                self.usage = usage;
+                Task::none()
+            }
+            Message::ToggleUsage => {
+                self.state.show_usage = !self.state.show_usage;
+                self.save();
+                if self.state.show_usage {
+                    Task::perform(usage::fetch(), Message::Usage)
+                } else {
+                    self.usage.clear();
+                    Task::none()
+                }
+            }
+            Message::ToggleMap => {
+                self.state.show_map = !self.state.show_map;
+                self.save();
+                self.board_at = self.home();
+                iced::widget::operation::scroll_to(BOARD, self.home())
             }
             Message::Frame => {
                 // Between ticks, move sliding things by the real time that
