@@ -403,66 +403,83 @@ fn draw_node(
         Color::BLACK.scale_alpha(0.4 * fade),
     );
     frame.fill(&disc, BG);
-    let turn = time * if busy { 1.5 } else { 0.4 };
-    let reach = Vector::new(turn.cos() * r, turn.sin() * r);
-    frame.fill(
-        &disc,
-        canvas::gradient::Linear::new(center - reach, center + reach)
-            .add_stop(0.0, first.scale_alpha(fade))
-            .add_stop(0.5, second.scale_alpha(fade))
-            .add_stop(1.0, third.scale_alpha(fade)),
-    );
-    // Darker towards the edge, like a ball.
-    for ring in 0..7 {
-        let k = 1.0 - ring as f32 / 7.0;
-        frame.stroke(
-            &Path::circle(center, r - 0.6 - ring as f32 * 1.1),
-            Stroke::default()
-                .with_color(Color::BLACK.scale_alpha(0.2 * k * k * fade))
-                .with_width(1.3),
-        );
-    }
-    // A soft shine up and to the left, and a thin bright rim.
-    let shine = Point::new(center.x - r * 0.3, center.y - r * 0.36);
-    frame.fill(
-        &Path::circle(shine, r * 0.42),
-        Color::WHITE.scale_alpha(0.13 * fade),
-    );
-    frame.fill(
-        &Path::circle(shine, r * 0.2),
-        Color::WHITE.scale_alpha(0.16 * fade),
-    );
-    frame.stroke(
-        &disc,
-        Stroke::default()
-            .with_color(Color::WHITE.scale_alpha(0.3 * fade))
-            .with_width(1.0),
-    );
-    let ink = Color::WHITE.scale_alpha(0.96 * fade);
     if is_chief {
-        // The Sugento mark: two points joined by an S-shaped route.
-        let (top, bottom) = (
-            Point::new(center.x + 6.5, center.y - 9.5),
-            Point::new(center.x - 6.5, center.y + 9.5),
+        // The orchestrator is the Sugento logo in a circle: a dark disc,
+        // a ring in the colour of its state, and the mark itself drawn
+        // from the same shapes as the logo file.
+        frame.fill(&disc, mix(BG, accent, 0.14 * fade));
+        frame.stroke(
+            &Path::circle(center, r - 1.0),
+            Stroke::default()
+                .with_color(accent.scale_alpha(fade))
+                .with_width(2.0),
         );
+        // The logo is drawn on a 256 grid; `k` shrinks it to fit.
+        let k = r * 1.12 / 164.0;
+        let at =
+            |x: f32, y: f32| Point::new(center.x + (x - 128.0) * k, center.y + (y - 128.0) * k);
+        let ink = Color::from_rgb8(0x8B, 0x7C, 0xF6).scale_alpha(fade);
+        let pi = std::f32::consts::PI;
         let route = Path::new(|builder| {
-            builder.move_to(top);
-            builder.bezier_curve_to(
-                Point::new(center.x - 15.0, center.y - 9.5),
-                Point::new(center.x + 15.0, center.y + 9.5),
-                bottom,
-            );
+            builder.arc(canvas::path::Arc {
+                center: at(128.0, 88.0),
+                radius: 40.0 * k,
+                start_angle: iced::Radians(-pi / 6.0),
+                end_angle: iced::Radians(-pi * 1.5),
+            });
+            builder.arc(canvas::path::Arc {
+                center: at(128.0, 168.0),
+                radius: 40.0 * k,
+                start_angle: iced::Radians(-pi / 2.0),
+                end_angle: iced::Radians(pi * 5.0 / 6.0),
+            });
         });
         frame.stroke(
             &route,
             Stroke::default()
                 .with_color(ink)
-                .with_width(2.6)
+                .with_width(24.0 * k)
                 .with_line_cap(canvas::LineCap::Round),
         );
-        frame.fill(&Path::circle(top, 3.1), ink);
-        frame.fill(&Path::circle(bottom, 3.1), ink);
+        frame.fill(&Path::circle(at(162.64, 68.0), 22.0 * k), ink);
+        frame.fill(&Path::circle(at(93.36, 188.0), 22.0 * k), ink);
     } else {
+        let turn = time * if busy { 1.5 } else { 0.4 };
+        let reach = Vector::new(turn.cos() * r, turn.sin() * r);
+        frame.fill(
+            &disc,
+            canvas::gradient::Linear::new(center - reach, center + reach)
+                .add_stop(0.0, first.scale_alpha(fade))
+                .add_stop(0.5, second.scale_alpha(fade))
+                .add_stop(1.0, third.scale_alpha(fade)),
+        );
+        // Darker towards the edge, like a ball.
+        for ring in 0..7 {
+            let k = 1.0 - ring as f32 / 7.0;
+            frame.stroke(
+                &Path::circle(center, r - 0.6 - ring as f32 * 1.1),
+                Stroke::default()
+                    .with_color(Color::BLACK.scale_alpha(0.2 * k * k * fade))
+                    .with_width(1.3),
+            );
+        }
+        // A soft shine up and to the left, and a thin bright rim.
+        let shine = Point::new(center.x - r * 0.3, center.y - r * 0.36);
+        frame.fill(
+            &Path::circle(shine, r * 0.42),
+            Color::WHITE.scale_alpha(0.13 * fade),
+        );
+        frame.fill(
+            &Path::circle(shine, r * 0.2),
+            Color::WHITE.scale_alpha(0.16 * fade),
+        );
+        frame.stroke(
+            &disc,
+            Stroke::default()
+                .with_color(Color::WHITE.scale_alpha(0.3 * fade))
+                .with_width(1.0),
+        );
+        let ink = Color::WHITE.scale_alpha(0.96 * fade);
         // The repo's first letter, like an avatar.
         let letter: String = node
             .title

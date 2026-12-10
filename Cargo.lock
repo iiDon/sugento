@@ -3313,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "sugento"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "dirs",
  "iced",
