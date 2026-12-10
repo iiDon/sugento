@@ -278,7 +278,14 @@ fn lane_size(board_width: f32) -> (f32, bool) {
 fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let count = |lane: Lane| project.cards.iter().filter(|c| c.column == lane).count();
     let running = project.agents.iter().filter(|a| a.busy).count();
-    let mut stats = row![pill(format!("{running} agents running"), BLUE)].spacing(8);
+    let mut stats = row![pill(
+        format!(
+            "{running} {} running",
+            if running == 1 { "agent" } else { "agents" }
+        ),
+        BLUE
+    )]
+    .spacing(8);
     if count(Lane::NeedsYou) > 0 {
         stats = stats.push(pill(format!("{} your call", count(Lane::NeedsYou)), RED));
     }

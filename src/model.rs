@@ -383,12 +383,18 @@ impl Project {
             } else if let Some(pr) = &card.pr {
                 let (column, label, _) = pr.placement();
                 (column, label)
+            } else if card.done && now().saturating_sub(card.updated) < PR_GRACE {
+                // The worker just finished; GitHub is asked for its pull
+                // request in a moment, so do not raise an alarm yet.
+                (Column::InReview, "Looking for the pull request".to_owned())
             } else if card.done {
                 (Column::NeedsYou, "Finished without a PR".to_owned())
             } else {
                 (Column::NeedsYou, "Stopped early".to_owned())
             };
-            if column != card.column {
+            // Waiting for the pull request must not restart its own clock.
+            let waiting = column == Column::InReview && card.pr.is_none();
+            if column != card.column && !(waiting && card.column == Column::InReview) {
                 card.updated = now();
             }
             card.column = column;
@@ -415,6 +421,9 @@ impl Default for State {
         }
     }
 }
+
+/// Seconds a finished card may wait for its pull request to show up.
+const PR_GRACE: u64 = 60;
 
 pub fn now() -> u64 {
     SystemTime::now()

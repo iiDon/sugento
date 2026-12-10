@@ -572,6 +572,12 @@ impl App {
                 if self.demo {
                     self.demo_tick();
                 }
+                // Some card states depend on time passing, so look again now and then.
+                if self.ticks.is_multiple_of(60) && !self.demo {
+                    for project in &mut self.state.projects {
+                        project.refresh_cards();
+                    }
+                }
                 self.watch_cards();
                 if self.ticks.is_multiple_of(POLL_EVERY_TICKS) && !self.demo {
                     return self.poll_all();
