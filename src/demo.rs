@@ -1,0 +1,223 @@
+//! Sample data for `sugento --demo`: shows the app with a busy team, without
+//! starting any agent or touching saved data. Used for screenshots.
+
+use std::path::PathBuf;
+
+use crate::model::{
+    Agent, Card, Column, ModelSpec, PrInfo, Project, Provider, Repo, Role, State, Who, now,
+};
+
+fn spec(model: &str) -> ModelSpec {
+    ModelSpec {
+        provider: Provider::Claude,
+        model: model.to_owned(),
+    }
+}
+
+pub fn state() -> State {
+    let repos = ["web", "api", "mobile"];
+    let mut project = Project {
+        name: "Acme Store".to_owned(),
+        repos: repos
+            .iter()
+            .map(|name| Repo {
+                name: (*name).to_owned(),
+                path: PathBuf::from(format!("C:/code/acme/{name}")),
+            })
+            .collect(),
+        agents: Vec::new(),
+        cards: Vec::new(),
+        chief_spec: spec("fable"),
+        worker_specs: vec![spec("haiku"), spec("sonnet")],
+        full_access: false,
+        next_id: 0,
+    };
+
+    let id = project.next();
+    let mut chief = Agent::new(
+        id,
+        "chief".into(),
+        Role::Chief,
+        spec("fable"),
+        PathBuf::new(),
+    );
+    chief.push(
+        Who::User,
+        "Add gift cards: buy one on the web, redeem it in the mobile app.",
+    );
+    chief.push(
+        Who::Agent,
+        "On it. The API needs a gift-card model and two endpoints, the web needs a purchase page, and mobile needs a redeem screen. I have briefed all three leads.",
+    );
+    chief.push(Who::From("lead:api".into()), "Gift-card endpoints are merged. Web and mobile can build on POST /gift-cards and POST /gift-cards/redeem.");
+    chief.push(
+        Who::Agent,
+        "API is done and merged. Web has one pull request ready for you to merge and one waiting on a design choice. Mobile is still building.",
+    );
+    project.agents.push(chief);
+    for (index, name) in repos.iter().enumerate() {
+        let id = project.next();
+        let mut lead = Agent::new(
+            id,
+            format!("lead:{name}"),
+            Role::Lead { repo: index },
+            spec("fable"),
+            PathBuf::new(),
+        );
+        lead.busy = index == 2;
+        project.agents.push(lead);
+    }
+
+    // (repo, title, branch, column, label, pr, minutes ago, model)
+    let cards: [(usize, &str, &str, Column, &str, u64, u64, &str); 9] = [
+        (
+            0,
+            "Gift card purchase page",
+            "gift-card-purchase",
+            Column::Ready,
+            "Mergeable",
+            326,
+            180,
+            "sonnet",
+        ),
+        (
+            0,
+            "Pick final card artwork layout",
+            "gift-card-artwork",
+            Column::NeedsYou,
+            "Input needed",
+            322,
+            2,
+            "haiku",
+        ),
+        (
+            0,
+            "Show balance in the header",
+            "header-balance",
+            Column::Working,
+            "Editing Header.tsx",
+            0,
+            14,
+            "haiku",
+        ),
+        (
+            0,
+            "Checkout accepts gift cards",
+            "checkout-gift-card",
+            Column::InReview,
+            "17/44 passed",
+            415,
+            18,
+            "sonnet",
+        ),
+        (
+            1,
+            "Rate-limit the redeem endpoint",
+            "redeem-rate-limit",
+            Column::NeedsYou,
+            "CI failing",
+            320,
+            11,
+            "haiku",
+        ),
+        (
+            1,
+            "Gift card expiry job",
+            "gift-card-expiry",
+            Column::InReview,
+            "Awaiting review",
+            324,
+            60,
+            "haiku",
+        ),
+        (
+            2,
+            "Redeem screen",
+            "redeem-screen",
+            Column::Working,
+            "Running npm test",
+            0,
+            18,
+            "sonnet",
+        ),
+        (
+            2,
+            "Scan gift card QR code",
+            "scan-qr",
+            Column::Working,
+            "Reading Camera.kt",
+            0,
+            60,
+            "haiku",
+        ),
+        (
+            2,
+            "Balance widget",
+            "balance-widget",
+            Column::NeedsYou,
+            "Changes requested",
+            331,
+            22,
+            "haiku",
+        ),
+    ];
+    for (repo, title, branch, column, label, pr, minutes, model) in cards {
+        let card_id = project.next();
+        let worker_id = project.next();
+        let mut worker = Agent::new(
+            worker_id,
+            format!("worker:{card_id}"),
+            Role::Worker {
+                repo,
+                card: card_id,
+            },
+            spec(model),
+            PathBuf::new(),
+        );
+        worker.busy = column == Column::Working;
+        worker.activity = label.to_owned();
+        project.agents.push(worker);
+        let failing = label == "CI failing";
+        project.cards.push(Card {
+            id: card_id,
+            repo,
+            title: title.to_owned(),
+            branch: branch.to_owned(),
+            worktree: PathBuf::new(),
+            worker: worker_id,
+            pr: (pr > 0).then(|| PrInfo {
+                number: pr,
+                branch: branch.to_owned(),
+                state: "OPEN".to_owned(),
+                review: match label {
+                    "Changes requested" => "CHANGES_REQUESTED",
+                    "Awaiting review" => "REVIEW_REQUIRED",
+                    _ => "",
+                }
+                .to_owned(),
+                mergeable: "MERGEABLE".to_owned(),
+                checks_total: if label.ends_with("passed") { 44 } else { 12 },
+                checks_passed: if label.ends_with("passed") {
+                    17
+                } else if failing {
+                    11
+                } else {
+                    12
+                },
+                checks_failed: u32::from(failing),
+            }),
+            column,
+            label: label.to_owned(),
+            updated: now().saturating_sub(minutes * 60),
+            needs_user: label == "Input needed",
+            needs_label: label.to_owned(),
+            done: false,
+            last_alert: String::new(),
+            fix_attempts: 3,
+        });
+    }
+    State {
+        projects: vec![project],
+        current: Some(0),
+    }
+}

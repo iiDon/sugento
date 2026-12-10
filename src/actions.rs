@@ -1,0 +1,106 @@
+//! How agents ask the app to do things.
+//!
+//! An agent ends its reply with a fenced block named `sugento` that holds a JSON
+//! list of actions. The app reads the block and carries the actions out.
+
+use serde::Deserialize;
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Action {
+    /// Send a message to another agent by address.
+    Tell { to: String, text: String },
+    /// Leads only: start a worker on one task.
+    Spawn {
+        title: String,
+        task: String,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    /// Send an important report to whoever the agent reports to.
+    Report { text: String },
+    /// A decision only the human can make.
+    AskUser { text: String },
+    /// Workers only: the task is finished.
+    Done {
+        #[serde(default)]
+        summary: String,
+    },
+}
+
+const OPEN: &str = "```sugento";
+const CLOSE: &str = "```";
+
+/// Splits a reply into the text for people and the JSON blocks.
+fn split(text: &str) -> (String, Vec<String>) {
+    let mut clean = String::new();
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        clean.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len()..];
+        match after.find(CLOSE) {
+            Some(end) => {
+                blocks.push(after[..end].trim().to_owned());
+                rest = &after[end + CLOSE.len()..];
+            }
+            None => {
+                // The block was never closed; still try to read it.
+                blocks.push(after.trim().to_owned());
+                rest = "";
+            }
+        }
+    }
+    clean.push_str(rest);
+    (clean.trim().to_owned(), blocks)
+}
+
+/// The reply without its action blocks.
+pub fn strip(text: &str) -> String {
+    split(text).0
+}
+
+/// All actions in a reply, plus a note for each block that could not be read.
+pub fn parse(text: &str) -> (Vec<Action>, Vec<String>) {
+    let mut actions = Vec::new();
+    let mut errors = Vec::new();
+    for block in split(text).1 {
+        if block.is_empty() {
+            continue;
+        }
+        if let Ok(list) = serde_json::from_str::<Vec<Action>>(&block) {
+            actions.extend(list);
+        } else {
+            match serde_json::from_str::<Action>(&block) {
+                Ok(one) => actions.push(one),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+    }
+    (actions, errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_list_and_strips_it() {
+        let reply = "Plan ready.\n```sugento\n[{\"do\":\"tell\",\"to\":\"lead:web\",\"text\":\"hi\"},{\"do\":\"done\"}]\n```\n";
+        let (actions, errors) = parse(reply);
+        assert!(errors.is_empty());
+        assert_eq!(actions.len(), 2);
+        assert_eq!(strip(reply), "Plan ready.");
+    }
+
+    #[test]
+    fn reads_a_single_object_and_reports_bad_json() {
+        let (actions, _) = parse("```sugento\n{\"do\":\"report\",\"text\":\"x\"}\n```");
+        assert_eq!(actions, vec![Action::Report { text: "x".into() }]);
+        let (actions, errors) = parse("```sugento\n[oops]\n```");
+        assert!(actions.is_empty());
+        assert_eq!(errors.len(), 1);
+    }
+}

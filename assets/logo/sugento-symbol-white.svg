@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img">
+  <title>Sugento</title>
+  <g id="symbol">
+    <path d="M162.64 68A40 40 0 1 0 128 128A40 40 0 1 1 93.36 188" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round"/>
+    <circle cx="162.64" cy="68" r="22" fill="#FFFFFF"/>
+    <circle cx="93.36" cy="188" r="22" fill="#FFFFFF"/>
+  </g>
+</svg>

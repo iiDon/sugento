@@ -1,0 +1,144 @@
+<div align="center">
+
+<img src="assets/logo/sugento-app-icon.svg" width="96" alt="Sugento logo">
+
+# Sugento
+
+**One chat. A whole team of coding agents.**
+
+Talk to one orchestrator per project. It runs a team lead for every repo, and each lead runs workers that open pull requests, all on the AI subscriptions you already pay for.
+
+[![Release](https://img.shields.io/github/v/release/iiDon/sugento?color=8B7CF6)](https://github.com/iiDon/sugento/releases)
+[![CI](https://github.com/iiDon/sugento/actions/workflows/ci.yml/badge.svg)](https://github.com/iiDon/sugento/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8B7CF6)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20iced-8B7CF6)](https://iced.rs)
+
+[Download](https://github.com/iiDon/sugento/releases/latest) · [Website](https://iidon.github.io/sugento/) · [How it works](#how-it-works) · [Contributing](CONTRIBUTING.md)
+
+<img src="docs/screenshot.png" alt="Sugento showing the orchestrator, three repo leads and their boards" width="100%">
+
+</div>
+
+## Why Sugento
+
+Coding agents are good at one task in one repo. Real products are many tasks across several repos, and someone has to plan, split, hand out, check and report. Today that someone is you, with ten terminal tabs open.
+
+Sugento gives that job to agents too:
+
+- **You talk to one agent.** The orchestrator understands the whole project and decides which repo does what.
+- **Every repo has a team lead.** It plans the work, creates GitHub issues and splits them into small tasks.
+- **Workers do the tasks.** Each one gets its own branch and git worktree, opens a pull request, and reports back.
+- **Reports flow up, only when they matter.** Workers report to their lead, leads report to the orchestrator, and the orchestrator tells you what you need to know.
+
+## Features
+
+- **Live map.** See the orchestrator, every lead, and messages travelling between them.
+- **A board per repo.** Cards move by themselves through *Working*, *Needs you*, *In review* and *Ready to merge*.
+- **Boards you can trust.** Card state comes from GitHub (checks, reviews, conflicts), not from what an agent claims.
+- **Self-healing pull requests.** When CI fails or a reviewer asks for changes, the worker is told and fixes it, up to three tries before it asks you.
+- **Agents talk to each other.** A web worker can ask the API worker for the endpoint it needs.
+- **Uses your subscriptions.** Sugento drives the official command-line tools you are already signed in to. It never sees a password or an API key.
+- **Mix models.** Put your best model on planning and cheaper models on the tasks.
+- **Chat with anyone.** Click the orchestrator, a lead or any card to read its history and write to it.
+- **Native and fast.** One small Rust binary. No browser engine, no account, no server.
+
+### Supported agents
+
+| Tool | Status |
+| --- | --- |
+| Claude Code | Supported |
+| Codex CLI | Supported |
+| Gemini CLI | Planned |
+
+## Install
+
+**Windows:** download the latest zip from [Releases](https://github.com/iiDon/sugento/releases/latest), unzip it and run `sugento.exe`.
+
+**macOS and Linux:** build from source (see below). These builds are not tested yet.
+
+You also need:
+
+- [Git](https://git-scm.com) and the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`
+- At least one agent tool, signed in: [Claude Code](https://claude.com/claude-code) or [Codex CLI](https://github.com/openai/codex)
+
+## Quick start
+
+1. Open Sugento and click **New project**.
+2. Pick one or more repo folders. That is all you need; the defaults handle the rest.
+3. Tell the orchestrator what you want, for example: *"Add gift cards: buy one on the web, redeem it in the mobile app."*
+4. Watch the boards. Answer cards in **Needs you**, and press **Merge** on cards in **Ready to merge**.
+
+Want to see it first? Run `sugento --demo` to open the app with sample data. Nothing runs and nothing is saved.
+
+## How it works
+
+```
+                 You
+                  │  one chat
+            Orchestrator            best model, plans across repos
+        ┌─────────┼─────────┐
+     Lead: web  Lead: api  Lead: mobile    best model, plans one repo, creates issues
+      │  │        │           │  │
+   workers      workers     workers        cheaper models, one task = one branch = one PR
+```
+
+Each agent turn is one run of the official command-line tool (`claude -p` or `codex exec`) in the right folder. An agent acts by ending its reply with a small JSON block:
+
+````
+```sugento
+[{"do":"spawn","title":"Redeem screen","task":"…","branch":"redeem-screen","model":"claude:haiku"},
+ {"do":"report","text":"API endpoints are merged."}]
+```
+````
+
+| Action | Who | What it does |
+| --- | --- | --- |
+| `tell` | everyone | Sends a message to any agent by address (`chief`, `lead:web`, `worker:7`) |
+| `report` | leads, workers | Sends an important report one level up |
+| `spawn` | leads | Starts a worker on a new branch and worktree, and adds a card |
+| `ask_user` | everyone | Moves the card to *Needs you* and waits for your answer |
+| `done` | workers | Marks the task finished once the pull request is open |
+
+Every 30 seconds Sugento asks GitHub for the state of each pull request and moves the cards to match.
+
+## Advanced settings
+
+Hidden by default, one click away in the new-project form:
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| Orchestrator and lead model | `claude:fable` | Written as `tool:model`, for example `codex` or `claude:opus` |
+| Worker models | `claude:haiku, claude:sonnet` | Leads pick one per task; the first is the default |
+| Full access | Off | Off: agents may read and edit files and run `git` and `gh`. On: agents may run any command without asking, which they need to run your tests |
+
+Up to five agents run at the same time, to protect your usage limits.
+
+## Build from source
+
+```
+git clone https://github.com/iiDon/sugento
+cd sugento
+cargo run --release
+```
+
+Needs [Rust](https://rustup.rs) 1.88 or newer. Run the tests with `cargo test`.
+
+## Roadmap
+
+- Gemini CLI support
+- Custom board columns
+- Clean up worktrees after merge
+- Other issue trackers besides GitHub
+- Signed installers for Windows, macOS and Linux
+
+## Contributing
+
+Bug reports and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first. To report a security problem, see [SECURITY.md](SECURITY.md).
+
+## A note on subscriptions
+
+Sugento runs the official tools on your own machine with your own sign-in, the same as running them in a terminal. Check each provider's terms to be sure your plan allows this kind of automated use.
+
+## License
+
+[MIT](LICENSE)

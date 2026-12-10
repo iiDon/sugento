@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 128" width="400" height="128" role="img">
+  <title>Sugento</title>
+  <g transform="scale(0.5)"><g id="symbol">
+    <path d="M162.64 68A40 40 0 1 0 128 128A40 40 0 1 1 93.36 188" fill="none" stroke="#8B7CF6" stroke-width="24" stroke-linecap="round"/>
+    <circle cx="162.64" cy="68" r="22" fill="#0B0E14"/>
+    <circle cx="93.36" cy="188" r="22" fill="#8B7CF6"/>
+  </g></g>
+  <text x="132" y="86" font-family="Inter,Segoe UI,Helvetica,Arial,sans-serif" font-size="64" font-weight="700" letter-spacing="-2" fill="#0B0E14">Sugento</text>
+</svg>

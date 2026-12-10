@@ -1,0 +1,31 @@
+[package]
+name = "sugento"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop app that runs a team of coding agents: one orchestrator, a lead per repo, and workers."
+license = "MIT"
+repository = "https://github.com/iiDon/sugento"
+
+[dependencies]
+iced = { version = "=0.14.0", features = ["tokio", "canvas", "advanced-shaping"] }
+tokio = { version = "1", features = ["process", "io-util", "time", "rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Native "pick a folder" dialog.
+rfd = "0.15"
+dirs = "6"
+
+[build-dependencies]
+# Puts the app icon into the Windows executable.
+winresource = { version = "0.1", default-features = false }
+
+# Optimize the libraries so the UI is smooth in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

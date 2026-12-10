@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sugento · One chat. A whole team of coding agents.</title>
+<meta name="description" content="Sugento is a desktop app that runs a team of coding agents: one orchestrator, a team lead per repo, and workers that open pull requests. It uses the AI subscriptions you already have.">
+<meta property="og:title" content="Sugento">
+<meta property="og:description" content="One chat. A whole team of coding agents.">
+<meta property="og:image" content="https://iidon.github.io/sugento/screenshot.png">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+:root{--bg:#0b0e14;--panel:#10141c;--card:#161b26;--line:#252c3b;--text:#eaedf3;--muted:#8b95a8;--violet:#8b7cf6;--blue:#5aa2ff;--green:#3ddc84;--orange:#f5a524;--red:#ff6b57}
+*{box-sizing:border-box;margin:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font:16px/1.6 Inter,"Segoe UI",system-ui,-apple-system,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:1160px;margin:0 auto;padding:0 24px}
+nav{position:sticky;top:0;z-index:10;backdrop-filter:blur(14px);background:rgba(11,14,20,.72);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;gap:28px;height:64px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px}
+.brand img{width:30px;height:30px}
+nav .links{margin-left:auto;display:flex;gap:24px;color:var(--muted);font-size:14px}
+nav .links a:hover{color:var(--text)}
+.btn{display:inline-flex;align-items:center;gap:9px;padding:12px 20px;border-radius:10px;font-weight:600;font-size:15px;border:1px solid var(--line);background:var(--card);transition:transform .15s,background .15s,box-shadow .15s}
+.btn:hover{transform:translateY(-1px);background:#1c2230}
+.btn.primary{background:var(--violet);border-color:var(--violet);color:#0b0e14;box-shadow:0 8px 30px rgba(139,124,246,.35)}
+.btn.primary:hover{background:#9d90f8;box-shadow:0 10px 40px rgba(139,124,246,.5)}
+.btn.small{padding:8px 14px;font-size:14px}
+header{position:relative;padding:96px 0 0;text-align:center}
+.glow{position:absolute;inset:-200px 0 auto 0;height:760px;pointer-events:none;background:radial-gradient(600px 320px at 50% 30%,rgba(139,124,246,.28),transparent 70%),radial-gradient(500px 300px at 72% 45%,rgba(90,162,255,.16),transparent 70%);animation:breathe 9s ease-in-out infinite}
+@keyframes breathe{50%{opacity:.65;transform:scale(1.06)}}
+.pill{display:inline-flex;gap:8px;align-items:center;padding:6px 14px;border:1px solid var(--line);border-radius:999px;color:var(--muted);font-size:13px;background:var(--panel)}
+.pill i{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 rgba(61,220,132,.6);animation:ping 2s infinite}
+@keyframes ping{to{box-shadow:0 0 0 9px rgba(61,220,132,0)}}
+h1{font-size:clamp(40px,7vw,76px);line-height:1.04;letter-spacing:-.035em;margin:26px auto 20px;max-width:900px}
+h1 span{background:linear-gradient(100deg,#fff 10%,var(--violet) 55%,var(--blue));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{color:var(--muted);font-size:clamp(17px,2.1vw,20px);max-width:660px;margin:0 auto 34px}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.note{color:var(--muted);font-size:13px;margin-top:14px}
+.stage{position:relative;margin:70px auto 0;max-width:1120px;perspective:1800px}
+.shot{border-radius:14px;border:1px solid var(--line);overflow:hidden;box-shadow:0 60px 140px rgba(0,0,0,.65),0 0 0 1px rgba(139,124,246,.12),0 0 120px rgba(139,124,246,.18);transform:rotateX(16deg) translateY(40px) scale(.96);opacity:0;animation:rise 1.3s .15s cubic-bezier(.2,.8,.2,1) forwards,float 8s 1.6s ease-in-out infinite}
+.shot img{display:block;width:100%;height:auto}
+@keyframes rise{to{transform:rotateX(0) translateY(0) scale(1);opacity:1}}
+@keyframes float{50%{transform:translateY(-10px)}}
+.chip{position:absolute;padding:9px 14px;border-radius:10px;border:1px solid var(--line);background:rgba(22,27,38,.92);backdrop-filter:blur(8px);font-size:13px;font-weight:600;display:flex;gap:8px;align-items:center;box-shadow:0 14px 40px rgba(0,0,0,.5);opacity:0;animation:pop .6s forwards,float 7s ease-in-out infinite}
+.chip b{width:8px;height:8px;border-radius:50%}
+.chip.a{left:-18px;top:34%;animation-delay:1.5s,2.1s}.chip.a b{background:var(--blue)}
+.chip.b{right:-14px;top:18%;animation-delay:1.9s,2.5s}.chip.b b{background:var(--green)}
+.chip.c{right:6%;bottom:-16px;animation-delay:2.3s,2.9s}.chip.c b{background:var(--red)}
+@keyframes pop{from{opacity:0;transform:translateY(12px) scale(.94)}to{opacity:1;transform:none}}
+section{padding:110px 0}
+h2{font-size:clamp(28px,4vw,42px);letter-spacing:-.025em;line-height:1.15;text-align:center;margin-bottom:14px}
+.sub{color:var(--muted);text-align:center;max-width:640px;margin:0 auto 54px}
+.team{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:26px 10px 14px}
+.team svg{width:100%;height:auto;display:block}
+.team text{font-family:inherit}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.f{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:26px;transition:border-color .2s,transform .2s}
+.f:hover{border-color:rgba(139,124,246,.55);transform:translateY(-3px)}
+.f .dot{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;margin-bottom:16px;background:rgba(139,124,246,.14)}
+.f .dot i{width:10px;height:10px;border-radius:50%}
+.f h3{font-size:17px;margin-bottom:7px}
+.f p{color:var(--muted);font-size:15px}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;counter-reset:s}
+.step{border:1px solid var(--line);border-radius:16px;padding:26px;background:linear-gradient(180deg,var(--panel),transparent)}
+.step:before{counter-increment:s;content:"0" counter(s);font-weight:700;color:var(--violet);font-size:14px;letter-spacing:.08em}
+.step h3{margin:10px 0 6px;font-size:18px}
+.step p{color:var(--muted);font-size:15px}
+.dl{text-align:center;border:1px solid var(--line);border-radius:22px;padding:64px 24px;background:radial-gradient(500px 220px at 50% 0,rgba(139,124,246,.22),transparent 70%),var(--panel)}
+.dl .cta{margin-top:28px}
+.need{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:26px}
+.need a{font-size:13px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:6px 13px}
+.need a:hover{color:var(--text);border-color:var(--muted)}
+code{font:14px ui-monospace,Consolas,monospace;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:2px 8px}
+footer{border-top:1px solid var(--line);padding:30px 0;color:var(--muted);font-size:14px}
+footer .wrap{display:flex;gap:20px;flex-wrap:wrap;align-items:center}
+footer .r{margin-left:auto;display:flex;gap:20px}
+.reveal{opacity:0;transform:translateY(22px);transition:opacity .7s,transform .7s}
+.reveal.in{opacity:1;transform:none}
+@media(max-width:860px){.grid,.steps{grid-template-columns:1fr}nav .links a:not(.btn){display:none}.chip{display:none}section{padding:72px 0}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.shot,.chip,.reveal{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <a class="brand" href="#"><img src="icon.svg" alt="">Sugento</a>
+  <div class="links">
+    <a href="#how">How it works</a><a href="#features">Features</a>
+    <a href="https://github.com/iiDon/sugento">GitHub</a>
+    <a class="btn small primary" href="#download">Download</a>
+  </div>
+</div></nav>
+
+<header>
+  <div class="glow"></div>
+  <div class="wrap">
+    <span class="pill"><i></i>Open source · Works with Claude Code and Codex</span>
+    <h1>One chat.<br><span>A whole team of coding agents.</span></h1>
+    <p class="lead">Tell one orchestrator what you want. It runs a team lead for every repo, and the leads run workers that open pull requests, on the AI subscriptions you already have.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/sugento-windows-x64.zip">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.5 4.4v7.1H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7.1L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>
+        Download for Windows</a>
+      <a class="btn" href="https://github.com/iiDon/sugento">View on GitHub</a>
+    </div>
+    <p class="note">Free and open source. macOS and Linux: build from source.</p>
+    <div class="stage">
+      <div class="shot"><img src="screenshot.png" alt="Sugento: the orchestrator on top, a team lead for each repo, and a live board under each lead" width="2040" height="1070"></div>
+      <div class="chip a"><b></b>worker:7 · Editing Header.tsx</div>
+      <div class="chip b"><b></b>#326 ready to merge</div>
+      <div class="chip c"><b></b>lead:api needs you</div>
+    </div>
+  </div>
+</header>
+
+<section id="how"><div class="wrap">
+  <h2 class="reveal">You manage one agent.<br>It manages the rest.</h2>
+  <p class="sub reveal">Work goes down the tree. Only the reports that matter come back up.</p>
+  <div class="team reveal">
+    <svg viewBox="0 0 1000 400" role="img" aria-label="You talk to the orchestrator, which talks to team leads, which run workers">
+      <defs>
+        <path id="p1" d="M500 96C500 150 200 130 200 186"/><path id="p2" d="M500 96V186"/><path id="p3" d="M500 96C500 150 800 130 800 186"/>
+        <path id="w1" d="M200 222C200 270 120 262 120 304"/><path id="w2" d="M200 222C200 270 280 262 280 304"/>
+        <path id="w3" d="M500 222V304"/>
+        <path id="w4" d="M800 222C800 270 720 262 720 304"/><path id="w5" d="M800 222C800 270 880 262 880 304"/>
+      </defs>
+      <g fill="none" stroke="#252c3b" stroke-width="2">
+        <use href="#p1"/><use href="#p2"/><use href="#p3"/><use href="#w1"/><use href="#w2"/><use href="#w3"/><use href="#w4"/><use href="#w5"/>
+      </g>
+      <g fill="#5aa2ff">
+        <circle r="5"><animateMotion dur="2.6s" repeatCount="indefinite"><mpath href="#p1"/></animateMotion></circle>
+        <circle r="5"><animateMotion dur="2.6s" begin="0.9s" repeatCount="indefinite"><mpath href="#p3"/></animateMotion></circle>
+        <circle r="4"><animateMotion dur="2.2s" begin="1.3s" repeatCount="indefinite"><mpath href="#w1"/></animateMotion></circle>
+        <circle r="4"><animateMotion dur="2.2s" begin="0.4s" repeatCount="indefinite"><mpath href="#w3"/></animateMotion></circle>
+        <circle r="4"><animateMotion dur="2.2s" begin="1.8s" repeatCount="indefinite"><mpath href="#w5"/></animateMotion></circle>
+      </g>
+      <g fill="#3ddc84">
+        <circle r="5"><animateMotion dur="3s" begin="1.5s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" calcMode="linear"><mpath href="#p2"/></animateMotion></circle>
+        <circle r="4"><animateMotion dur="2.6s" begin="0.7s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" calcMode="linear"><mpath href="#w2"/></animateMotion></circle>
+        <circle r="4"><animateMotion dur="2.6s" begin="2s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" calcMode="linear"><mpath href="#w4"/></animateMotion></circle>
+      </g>
+      <g>
+        <circle cx="500" cy="62" r="34" fill="#1b1f33" stroke="#8b7cf6" stroke-width="2.5"/><circle cx="500" cy="62" r="9" fill="#8b7cf6"/>
+        <text x="548" y="58" fill="#eaedf3" font-size="18" font-weight="700">Orchestrator</text>
+        <text x="548" y="80" fill="#8b95a8" font-size="13">your best model · the only one you talk to</text>
+      </g>
+      <g font-size="15" font-weight="700" fill="#eaedf3">
+        <circle cx="200" cy="204" r="20" fill="#13251f" stroke="#3ddc84" stroke-width="2"/><text x="230" y="209">lead: web</text>
+        <circle cx="500" cy="204" r="20" fill="#13251f" stroke="#3ddc84" stroke-width="2"/><text x="530" y="209">lead: api</text>
+        <circle cx="800" cy="204" r="20" fill="#13251f" stroke="#3ddc84" stroke-width="2"/><text x="830" y="209">lead: mobile</text>
+      </g>
+      <g font-size="12" fill="#8b95a8" text-anchor="middle">
+        <g fill="#161b26" stroke="#252c3b"><rect x="70" y="306" width="100" height="44" rx="10"/><rect x="230" y="306" width="100" height="44" rx="10"/><rect x="450" y="306" width="100" height="44" rx="10"/><rect x="670" y="306" width="100" height="44" rx="10"/><rect x="830" y="306" width="100" height="44" rx="10"/></g>
+        <text x="120" y="333">worker · PR</text><text x="280" y="333">worker · PR</text><text x="500" y="333">worker · PR</text><text x="720" y="333">worker · PR</text><text x="880" y="333">worker · PR</text>
+        <text x="500" y="386">blue: work going down · green: reports coming up</text>
+      </g>
+    </svg>
+  </div>
+</div></section>
+
+<section id="features" style="padding-top:0"><div class="wrap">
+  <h2 class="reveal">Built for people who ship with agents</h2>
+  <p class="sub reveal">Simple when you open it. Everything advanced is one click away.</p>
+  <div class="grid">
+    <div class="f reveal"><div class="dot"><i style="background:var(--violet)"></i></div><h3>One chat per project</h3><p>Describe the feature once. The orchestrator decides which repo does what and briefs each lead.</p></div>
+    <div class="f reveal"><div class="dot"><i style="background:var(--blue)"></i></div><h3>A live board per repo</h3><p>Cards move by themselves: Working, Needs you, In review, Ready to merge.</p></div>
+    <div class="f reveal"><div class="dot"><i style="background:var(--green)"></i></div><h3>Boards you can trust</h3><p>Card state comes from GitHub checks and reviews, not from what an agent says.</p></div>
+    <div class="f reveal"><div class="dot"><i style="background:var(--orange)"></i></div><h3>Pull requests that fix themselves</h3><p>CI failed or changes requested? The worker is told and fixes it before asking you.</p></div>
+    <div class="f reveal"><div class="dot"><i style="background:var(--red)"></i></div><h3>Your subscriptions, your machine</h3><p>Sugento drives the official tools you are signed in to. It never sees a password or key.</p></div>
+    <div class="f reveal"><div class="dot"><i style="background:var(--violet)"></i></div><h3>Best model plans, cheap models build</h3><p>Put your strongest model on planning and faster, cheaper ones on the tasks.</p></div>
+  </div>
+</div></section>
+
+<section style="padding-top:0"><div class="wrap">
+  <h2 class="reveal">Running in a minute</h2>
+  <p class="sub reveal">No account. No server. No setup file.</p>
+  <div class="steps">
+    <div class="step reveal"><h3>Pick your repos</h3><p>Click New project and choose one or more folders. Each gets a team lead and a board.</p></div>
+    <div class="step reveal"><h3>Say what you want</h3><p>Write to the orchestrator in plain words. It plans, creates issues and starts workers.</p></div>
+    <div class="step reveal"><h3>Answer and merge</h3><p>Reply to cards in Needs you. Press Merge on the ones that are ready.</p></div>
+  </div>
+</div></section>
+
+<section id="download" style="padding-top:0"><div class="wrap">
+  <div class="dl reveal">
+    <h2>Get Sugento</h2>
+    <p class="sub" style="margin-bottom:0">Free, open source, MIT licensed. Try it with sample data first: <code>sugento --demo</code></p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/sugento-windows-x64.zip">Download for Windows</a>
+      <a class="btn" href="https://github.com/iiDon/sugento#build-from-source">Build from source</a>
+    </div>
+    <div class="need">
+      <span class="note" style="margin:0;align-self:center">You also need:</span>
+      <a href="https://git-scm.com">Git</a><a href="https://cli.github.com">GitHub CLI</a><a href="https://claude.com/claude-code">Claude Code</a><a href="https://github.com/openai/codex">or Codex CLI</a>
+    </div>
+  </div>
+</div></section>
+
+<footer><div class="wrap">
+  <a class="brand" href="#" style="font-size:15px"><img src="icon.svg" alt="" style="width:22px;height:22px">Sugento</a>
+  <span>MIT licensed. Not affiliated with Anthropic or OpenAI.</span>
+  <div class="r"><a href="https://github.com/iiDon/sugento">GitHub</a><a href="https://github.com/iiDon/sugento/releases">Releases</a><a href="https://github.com/iiDon/sugento/issues">Issues</a></div>
+</div></footer>
+<script>
+const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.12});
+document.querySelectorAll('.reveal').forEach((el,i)=>{el.style.transitionDelay=(i%3)*80+'ms';io.observe(el)});
+</script>
+</body>
+</html>

@@ -1,0 +1,138 @@
+//! The role instructions each agent gets on its first turn.
+
+use crate::model::{Agent, Project, Role};
+
+const PROTOCOL: &str = r#"
+## How to act
+The app reads your reply. To make something happen, END your reply with ONE fenced block named `sugento` that holds a JSON list of actions:
+
+```sugento
+[{"do":"tell","to":"lead:web","text":"Add the login page. Report when the PR is open."}]
+```
+
+Actions:
+- {"do":"tell","to":"<address>","text":"..."}  send a message to any agent
+- {"do":"report","text":"..."}  send an important report to the one you report to
+- {"do":"ask_user","text":"..."}  a decision only the human can make
+
+Rules:
+- Messages reach you as `[from <address>] text`.
+- Keep messages short and concrete. Every message costs tokens.
+- Never send a message only to say thanks or "got it".
+- No block when there is nothing to do. Then your turn simply ends.
+- Report only what matters: finished work, blockers, decisions, risks.
+"#;
+
+pub fn preamble(project: &Project, agent: &Agent) -> String {
+    let role = match &agent.role {
+        Role::Chief => chief(project),
+        Role::Lead { repo } => lead(project, *repo),
+        Role::Worker { repo, card } => worker(project, *repo, *card),
+    };
+    format!(
+        "You are one agent in a team of AI coding agents run by a desktop app called Sugento.\nYour address is `{}`.\n\n{role}\n{PROTOCOL}\n---\n",
+        agent.name
+    )
+}
+
+fn chief(project: &Project) -> String {
+    let mut repos = String::new();
+    for (index, repo) in project.repos.iter().enumerate() {
+        let lead = project
+            .lead_of(index)
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        repos.push_str(&format!(
+            "- `{}` at {} : team lead `{lead}`\n",
+            repo.name,
+            repo.path.display()
+        ));
+    }
+    format!(
+        "## Your role: orchestrator of the project \"{}\"\n\
+The human talks to you (`[from user]`). Your normal reply text is what the human reads, so answer them there in plain, short language.\n\
+You do not write code. You decide which repo each piece of work belongs to and hand it to that repo's team lead with `tell`. \
+When work spans repos, tell each lead its part and what the other repos will provide.\n\
+Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\n\
+Repos:\n{repos}",
+        project.name
+    )
+}
+
+fn lead(project: &Project, repo: usize) -> String {
+    let Some(repo_info) = project.repos.get(repo) else {
+        return String::new();
+    };
+    let models: Vec<String> = project.worker_specs.iter().map(|s| s.label()).collect();
+    let others: Vec<String> = project
+        .agents
+        .iter()
+        .filter(|a| matches!(a.role, Role::Lead { repo: r } if r != repo))
+        .map(|a| format!("`{}`", a.name))
+        .collect();
+    format!(
+        "## Your role: team lead of the repo `{}` in the project \"{}\"\n\
+You are in the repo folder {}. You report to `chief`. Other leads: {}.\n\
+You plan and manage; you do not write the code yourself. For each request:\n\
+1. Read the code you need to understand the request.\n\
+2. Create GitHub issues for the work with `gh issue create` (GitHub only).\n\
+3. Split the work into small tasks that can each be one pull request, and start one worker per task:\n\
+   {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"full instructions, files to touch, the issue number, what done looks like\",\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
+   Each worker gets its own git worktree and branch, so workers never overwrite each other. Do not give two workers the same files.\n\
+   Worker models you may pick: {}. Use the cheapest one that can do the task.\n\
+4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can `tell` it more.\n\
+5. Report to `chief` when a request is finished or blocked. The human may also talk to you directly (`[from user]`); your normal reply text is what they read.\n",
+        repo_info.name,
+        project.name,
+        repo_info.path.display(),
+        if others.is_empty() {
+            "none".to_owned()
+        } else {
+            others.join(", ")
+        },
+        models.first().cloned().unwrap_or_default(),
+        models.join(", "),
+    )
+}
+
+fn worker(project: &Project, repo: usize, card: u64) -> String {
+    let repo_name = project
+        .repos
+        .get(repo)
+        .map(|r| r.name.clone())
+        .unwrap_or_default();
+    let lead = project
+        .lead_of(repo)
+        .map(|a| a.name.clone())
+        .unwrap_or_default();
+    let branch = project
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .map(|c| c.branch.clone())
+        .unwrap_or_default();
+    let peers: Vec<String> = project
+        .agents
+        .iter()
+        .filter(|a| matches!(a.role, Role::Worker { card: c, .. } if c != card))
+        .map(|a| format!("`{}`", a.name))
+        .collect();
+    format!(
+        "## Your role: worker in the repo `{repo_name}`\n\
+You are in your own git worktree, already on the branch `{branch}`. Stay inside this folder. You report to `{lead}`.\n\
+Do exactly the one task you are given:\n\
+1. Make the change. Keep it small and focused. Run the project's tests or checks if they exist.\n\
+2. Commit, then `git push -u origin {branch}`.\n\
+3. Open a pull request with `gh pr create` (clear title and a short body; mention the issue number if you were given one).\n\
+4. Finish with: {{\"do\":\"done\",\"summary\":\"what you changed, in two lines\"}}\n\
+If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {}.\n\
+If you are blocked on a decision only a human can make, use `ask_user` and stop.\n\
+Extra action for you:\n\
+- {{\"do\":\"done\",\"summary\":\"...\"}}  your task is finished and the pull request is open\n",
+        if peers.is_empty() {
+            "none".to_owned()
+        } else {
+            peers.join(", ")
+        },
+    )
+}

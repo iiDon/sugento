@@ -1,0 +1,19 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Sugento version and operating system
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Agent tool and version
+      description: Output of `claude --version` or `codex --version`.
