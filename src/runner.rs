@@ -331,3 +331,41 @@ fn short(text: &str, max: usize) -> String {
         format!("{cut}…")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::futures::StreamExt;
+
+    /// Talks to the real Claude Code tool, so it is skipped by default.
+    /// Run it with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "uses the real claude tool and a few tokens"]
+    fn a_real_turn_gives_a_session_text_and_a_clean_finish() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let events: Vec<RunEvent> = runtime.block_on(
+            run(TurnRequest {
+                provider: Provider::Claude,
+                model: "haiku".to_owned(),
+                cwd: std::env::temp_dir(),
+                session: None,
+                prompt: "Reply with exactly: pong".to_owned(),
+                full_access: false,
+            })
+            .collect(),
+        );
+        assert!(events.iter().any(|e| matches!(e, RunEvent::Session(_))));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Text(t) if t.contains("pong")))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+    }
+}

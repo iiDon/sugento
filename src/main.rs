@@ -225,7 +225,7 @@ impl App {
                 self.phase = (self.phase + 0.025) % 1.0;
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
-                if self.ticks % POLL_EVERY_TICKS == 0 && !self.demo {
+                if self.ticks.is_multiple_of(POLL_EVERY_TICKS) && !self.demo {
                     return self.poll_all();
                 }
                 Task::none()
