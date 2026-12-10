@@ -13,7 +13,7 @@ Talk to one orchestrator per project. It writes the plan, keeps it on GitHub as 
 [![License: MIT](https://img.shields.io/badge/license-MIT-8B7CF6)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20iced-8B7CF6)](https://iced.rs)
 
-[Download](https://github.com/iiDon/sugento/releases/latest) · [Website](https://sugento.dev/) · [How it works](#how-it-works) · [Contributing](CONTRIBUTING.md)
+[Download](https://sugento.dev/#download) · [Website](https://sugento.dev/) · [How it works](#how-it-works) · [Contributing](CONTRIBUTING.md)
 
 <img src="docs/hero.gif" alt="Sugento at work: the orchestrator, three repo leads and cards moving across their boards" width="100%">
 
@@ -71,7 +71,7 @@ Sugento gives that job to agents too:
 
 ## Install
 
-**Windows:** download the latest zip from [Releases](https://github.com/iiDon/sugento/releases/latest), unzip it and run `sugento.exe`.
+**Windows, macOS, Linux:** get the installer for your system from [sugento.dev](https://sugento.dev/#download) or from [Releases](https://github.com/iiDon/sugento/releases/latest).
 
 **macOS and Linux:** build from source (see below). These builds are not tested yet.
 

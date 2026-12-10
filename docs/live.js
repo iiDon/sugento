@@ -548,9 +548,14 @@
   // ------------------------------------------------------------------ frame
   let scale = 1, pixels = 0;
   function resize() {
-    scale = root.clientWidth / W;
-    lv.style.transform = `scale(${scale})`;
-    const k = ZOOM * scale * Math.min(3, window.devicePixelRatio || 1);
+    // A phone is too narrow for the whole window. It gets a close look at
+    // the orchestrator and the middle team instead, big enough to read.
+    const phone = root.clientWidth < 640, wide = phone ? 392 : W, tall = phone ? 560 : H;
+    const left = phone ? PAD + WIDTH / 2 * ZOOM - wide / 2 : 0;
+    root.style.aspectRatio = `${wide}/${tall}`;
+    scale = root.clientWidth / wide;
+    lv.style.transform = `scale(${scale}) translate(${-left}px,0)`;
+    const k = ZOOM * scale * Math.min(phone ? 2 : 3, window.devicePixelRatio || 1);
     if (k !== pixels) { pixels = k; canvas.width = Math.ceil(WIDTH * k); canvas.height = Math.ceil(FULL_H * k); }
   }
   function frame() {

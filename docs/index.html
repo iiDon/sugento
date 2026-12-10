@@ -3,11 +3,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sugento · Focus on your work, not on your tools</title>
-<meta name="description" content="Sugento is a desktop app that runs a team of coding agents: one orchestrator, a team lead per repo, and workers that open pull requests. It uses the AI subscriptions you already have.">
-<meta property="og:title" content="Sugento">
-<meta property="og:description" content="Focus on your work, not on your tools. One chat runs a whole team of coding agents.">
-<meta property="og:image" content="https://sugento.dev/hero.png">
+<title>Sugento: run a team of AI coding agents from one chat</title>
+<meta name="description" content="Free, open source desktop app for agentic development. One chat runs an orchestrator, a team lead per repo and workers that open pull requests, using your Claude Code, Codex or Gemini CLI. For Windows, macOS and Linux.">
+<meta name="keywords" content="AI coding agents, multi-agent orchestration, Claude Code, Codex CLI, Gemini CLI, agent orchestrator, git worktrees, pull requests, agentic development, desktop app">
+<meta name="author" content="Sugento">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<link rel="canonical" href="https://sugento.dev/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Sugento">
+<meta property="og:url" content="https://sugento.dev/">
+<meta property="og:title" content="Sugento: run a team of AI coding agents from one chat">
+<meta property="og:description" content="Focus on your work, not on your tools. An orchestrator plans, a team lead per repo hands out tasks, workers open the pull requests. Free and open source.">
+<meta property="og:image" content="https://sugento.dev/og.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Sugento: focus on your work, not on your tools. The app shows a team of coding agents and their task boards.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Sugento: run a team of AI coding agents from one chat">
+<meta name="twitter:description" content="An orchestrator plans, a team lead per repo hands out tasks, workers open the pull requests. Free and open source.">
+<meta name="twitter:image" content="https://sugento.dev/og.jpg">
+<link rel="apple-touch-icon" href="icon-512.png">
+<script type="application/ld+json">[{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Sugento","url":"https://sugento.dev/","image":"https://sugento.dev/og.jpg","description":"Desktop app that runs a team of AI coding agents from one chat: an orchestrator, a team lead per repo, and workers that open pull requests. Works with Claude Code, Codex and Gemini CLI.","applicationCategory":"DeveloperApplication","operatingSystem":"Windows, macOS, Linux","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"downloadUrl":"https://sugento.dev/#download","sameAs":["https://github.com/iiDon/sugento"]},{"@context":"https://schema.org","@type":"WebSite","name":"Sugento","url":"https://sugento.dev/"},{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"What is Sugento?","acceptedAnswer":{"@type":"Answer","text":"Sugento is a free, open source desktop app that runs a team of AI coding agents from one chat. An orchestrator plans the work, a team lead per repository hands out the tasks, and workers write the code and open pull requests on GitHub."}},{"@type":"Question","name":"Does Sugento need its own API key or account?","acceptedAnswer":{"@type":"Answer","text":"No. It runs the Claude Code, Codex or Gemini command-line tools that you are already signed in to. Sugento itself has no account and no server."}},{"@type":"Question","name":"Where does my code go?","acceptedAnswer":{"@type":"Answer","text":"Nowhere new. Everything runs on your computer. Each worker gets its own copy of the repo (a git worktree) so workers never step on each other, and the result is a normal pull request on GitHub."}},{"@type":"Question","name":"Can agents merge things without me?","acceptedAnswer":{"@type":"Answer","text":"No. Workers open pull requests and fix them when checks fail. Merging is your click, and anything that needs a decision waits in the Your call column."}},{"@type":"Question","name":"Can I try it without running any agent?","acceptedAnswer":{"@type":"Answer","text":"Yes. Press Try the demo on the first screen, or start it with sugento --demo. It shows a busy team with sample data and saves nothing."}},{"@type":"Question","name":"Which systems does it run on?","acceptedAnswer":{"@type":"Answer","text":"Windows, macOS (Apple and Intel chips) and Linux. The Windows version updates itself on one click."}},{"@type":"Question","name":"Is it free?","acceptedAnswer":{"@type":"Answer","text":"Yes. Sugento is free and MIT licensed. You only pay for the AI subscriptions you already use."}}]}]</script>
 <meta name="theme-color" content="#0b0e14">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <style>
@@ -48,6 +65,9 @@ h1{position:relative;font-size:clamp(40px,7vw,78px);line-height:1.03;letter-spac
 h1 span{background:linear-gradient(100deg,#fff 5%,var(--violet) 50%,var(--blue) 95%);-webkit-background-clip:text;background-clip:text;color:transparent}
 .lead{position:relative;color:var(--muted);font-size:clamp(17px,2.1vw,20px);max-width:660px;margin:0 auto 34px}
 .cta{position:relative;display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.cta .btn{min-width:236px;justify-content:center}
+nav .links .gh{display:grid;place-items:center;width:34px;height:34px;border-radius:9px;color:var(--muted)}
+nav .links .gh:hover{color:var(--text);background:var(--card)}
 .note{position:relative;color:var(--muted);font-size:13px;margin-top:14px}
 
 /* the app window mockup */
@@ -92,14 +112,20 @@ h2{font-size:clamp(28px,4vw,44px);letter-spacing:-.03em;line-height:1.12;text-al
 
 
 /* questions */
-.faq{max-width:780px;margin:0 auto;display:grid;gap:10px}
-details{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:0 22px}
-details[open]{border-color:#333c52}
-summary{cursor:pointer;list-style:none;padding:18px 0;font-weight:600;display:flex;justify-content:space-between;gap:16px}
-summary::-webkit-details-marker{display:none}
-summary:after{content:"+";color:var(--muted);font-size:20px;line-height:1;transition:transform .2s}
-details[open] summary:after{transform:rotate(45deg)}
-details p{color:var(--muted);padding:0 0 20px;font-size:15px}
+.faq{max-width:780px;margin:0 auto;border:1px solid var(--line);border-radius:18px;background:var(--panel);overflow:hidden}
+.qa+.qa{border-top:1px solid var(--line)}
+.qa h3{font:inherit;margin:0}
+.qa button{all:unset;box-sizing:border-box;width:100%;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:16px;padding:20px 24px;font-weight:600;font-size:16px;transition:background .2s;-webkit-tap-highlight-color:transparent}
+.qa button:hover{background:rgba(255,255,255,.025)}
+.qa button:focus-visible{outline:2px solid var(--violet);outline-offset:-2px;border-radius:12px}
+.qa .chev{flex:none;width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--card);border:1px solid var(--line);color:var(--muted);transition:transform .38s cubic-bezier(.2,.8,.2,1),color .2s,border-color .2s}
+.qa.open .chev{transform:rotate(180deg);color:var(--violet);border-color:rgba(139,124,246,.45)}
+.qa .a{display:grid;grid-template-rows:0fr;transition:grid-template-rows .38s cubic-bezier(.2,.8,.2,1)}
+.qa.open .a{grid-template-rows:1fr}
+.qa .a>div{overflow:hidden;min-height:0}
+.qa .a p{color:var(--muted);padding:0 64px 22px 24px;font-size:15px;opacity:0;transform:translateY(-4px);transition:opacity .3s,transform .38s}
+.qa.open .a p{opacity:1;transform:none}
+.qa code,.dl code{font:13px ui-monospace,Consolas,monospace;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
 
 /* download */
 .dl{position:relative;text-align:center;border:1px solid var(--line);border-radius:24px;padding:72px 24px;background:radial-gradient(560px 240px at 50% 0,rgba(139,124,246,.26),transparent 70%),var(--panel);overflow:hidden}
@@ -109,7 +135,7 @@ details p{color:var(--muted);padding:0 0 20px;font-size:15px}
 .need a{font-size:13px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:6px 13px}
 .need a:hover{color:var(--text);border-color:var(--muted)}
 code{font:14px ui-monospace,Consolas,monospace;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:2px 8px}
-.steps3{list-style:none;counter-reset:s;margin:26px auto 0;padding:0;max-width:560px;text-align:left;display:grid;gap:10px;color:var(--muted);font-size:14.5px}.steps3 li{counter-increment:s;display:grid;grid-template-columns:26px 1fr;gap:10px;align-items:start}.steps3 li::before{content:counter(s);width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;color:#c9c2ff;background:rgba(139,124,246,.16);border:1px solid rgba(139,124,246,.4)}.steps3 b{color:var(--text)}
+.steps3{list-style:none;counter-reset:s;margin:26px auto 0;padding:0;max-width:560px;text-align:left;display:grid;gap:10px;color:var(--muted);font-size:14.5px}.steps3[hidden]{display:none}.others{margin-top:18px;color:var(--muted);font-size:13.5px;display:flex;gap:6px 16px;justify-content:center;flex-wrap:wrap}.others a{color:#b9b1ff;text-decoration:underline;text-decoration-color:rgba(139,124,246,.4);text-underline-offset:3px}.others a:hover{color:#fff}.team .small{display:none}.steps3 li{counter-increment:s;display:grid;grid-template-columns:26px 1fr;gap:10px;align-items:start}.steps3 li::before{content:counter(s);width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;color:#c9c2ff;background:rgba(139,124,246,.16);border:1px solid rgba(139,124,246,.4)}.steps3 b{color:var(--text)}
 #soon{position:fixed;left:50%;bottom:28px;translate:-50% 20px;padding:11px 18px;border-radius:12px;background:var(--card);border:1px solid #333c52;font-weight:600;font-size:14px;box-shadow:0 16px 50px rgba(0,0,0,.6);opacity:0;pointer-events:none;transition:.25s;z-index:30}
 #soon.on{opacity:1;translate:-50% 0}
 footer{border-top:1px solid var(--line);padding:30px 0;color:var(--muted);font-size:14px}
@@ -118,7 +144,31 @@ footer .r{margin-left:auto;display:flex;gap:20px}
 footer a:hover{color:var(--text)}
 .reveal{opacity:0;transform:translateY(22px);transition:opacity .7s,transform .7s}
 .reveal.in{opacity:1;transform:none}
-@media(max-width:900px){.bento{grid-template-columns:1fr}.f,.f.wide,.f.half{grid-column:auto}nav .links a:not(.btn){display:none}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.window,.reveal{opacity:1;transform:none}}
+@media(max-width:900px){.bento{grid-template-columns:1fr}.f,.f.wide,.f.half{grid-column:auto}nav .links a:not(.btn):not(.gh){display:none}nav .links{gap:12px}}
+@media(max-width:640px){
+  .wrap{padding:0 18px}
+  header{padding-top:44px}
+  .pill{font-size:12px;padding:5px 12px}
+  h1{font-size:clamp(29px,9.3vw,44px);margin:20px auto 14px;letter-spacing:-.035em}
+  .lead{font-size:16px;margin-bottom:24px}
+  .cta{flex-direction:column;align-items:center;gap:10px}
+  .cta .btn{width:100%;max-width:360px;padding:14px 20px}
+  .note{font-size:12.5px}
+  .stage{margin-top:36px;width:calc(100vw - 24px)}
+  .window{border-radius:14px;box-shadow:0 30px 80px rgba(0,0,0,.7),0 0 0 1px #2a3144,0 0 70px rgba(139,124,246,.22)}
+  .window .top{height:32px}
+  section{padding:72px 0}
+  h2{font-size:28px}
+  .sub{font-size:15.5px;margin-bottom:32px}
+  .team{padding:22px 8px 10px;border-radius:16px}.team .big{display:none}.team .small{display:block}
+  .bento{gap:12px}.f{padding:22px;border-radius:16px}.f .pic{margin:18px -22px -22px}
+  .qa button{padding:18px;font-size:15.5px}.qa .a p{padding:0 18px 20px}
+  .dl{padding:44px 18px 36px;border-radius:20px}.dl .cta{margin-top:22px}
+  .steps3{font-size:14px}
+  footer .wrap{flex-direction:column;align-items:flex-start;gap:12px}footer .r{margin-left:0}
+  #soon{width:max-content;max-width:calc(100vw - 32px);text-align:center}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.window,.reveal{opacity:1;transform:none}}
 </style>
 </head>
 <body>
@@ -126,7 +176,7 @@ footer a:hover{color:var(--text)}
   <a class="brand" href="#"><img src="icon.svg" alt="">Sugento</a>
   <div class="links">
     <a href="#how">How it works</a><a href="#features">Features</a><a href="#faq">Questions</a>
-    <a href="https://github.com/iiDon/sugento">GitHub</a>
+    <a class="gh" href="https://github.com/iiDon/sugento" target="_blank" rel="noopener" aria-label="Sugento on GitHub" title="GitHub"><svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.6 9.6 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2z"/></svg></a>
     <a class="btn small primary" href="#download">Download</a>
   </div>
 </div></nav>
@@ -138,14 +188,14 @@ footer a:hover{color:var(--text)}
     <h1>Focus on your work,<br><span>not on your tools.</span></h1>
     <p class="lead">One chat runs a whole team of coding agents. Say what you want; an orchestrator plans it, a team lead per repo hands out the tasks, and workers open the pull requests.</p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/sugento-windows-x64.zip" data-get>
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.5 4.4v7.1H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7.1L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>
-        Download for Windows</a>
-      <a class="btn" href="https://github.com/iiDon/sugento">
+      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/Sugento-Setup-x64.exe" data-get>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>
+        <span class="lbl">Download for Windows</span></a>
+      <a class="btn" href="https://github.com/iiDon/sugento" target="_blank" rel="noopener">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.6 9.6 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2z"/></svg>
         View on GitHub</a>
     </div>
-    <p class="note">Free and open source, for Windows. macOS and Linux: build from source.</p>
+    <p class="note">Free and open source. For Windows, macOS and Linux.</p>
     <div class="stage">
       <div class="window" id="window">
         <div class="top"><i></i><i></i><i></i><span><img src="icon.svg" alt="">Sugento</span></div>
@@ -156,11 +206,12 @@ footer a:hover{color:var(--text)}
   </div>
 </header>
 
+<main>
 <section id="how"><div class="wrap">
   <h2 class="reveal">You manage one agent.<br>It manages the rest.</h2>
   <p class="sub reveal">Work goes down the tree. Only the reports that matter come back up.</p>
   <div class="team reveal">
-    <svg viewBox="0 0 1000 400" role="img" aria-label="You talk to the orchestrator, which talks to team leads, which run workers">
+    <svg class="big" viewBox="0 0 1000 400" role="img" aria-label="You talk to the orchestrator, which talks to team leads, which run workers">
       <defs>
         <path id="p1" d="M500 96C500 150 200 130 200 186"/><path id="p2" d="M500 96V186"/><path id="p3" d="M500 96C500 150 800 130 800 186"/>
         <path id="w1" d="M200 222C200 270 120 262 120 304"/><path id="w2" d="M200 222C200 270 280 262 280 304"/>
@@ -199,6 +250,34 @@ footer a:hover{color:var(--text)}
         <g fill="#161b26" stroke="#252c3b"><rect x="70" y="306" width="100" height="44" rx="10"/><rect x="230" y="306" width="100" height="44" rx="10"/><rect x="450" y="306" width="100" height="44" rx="10"/><rect x="670" y="306" width="100" height="44" rx="10"/><rect x="830" y="306" width="100" height="44" rx="10"/></g>
         <text x="120" y="333">worker · PR</text><text x="280" y="333">worker · PR</text><text x="500" y="333">worker · PR</text><text x="720" y="333">worker · PR</text><text x="880" y="333">worker · PR</text>
         <text x="500" y="386">blue: work going down · green: reports coming up</text>
+      </g>
+    </svg>
+    <svg class="small" viewBox="0 0 360 384" role="img" aria-label="You talk to the orchestrator, which talks to team leads, which run workers">
+      <defs>
+        <path id="m1" d="M180 132C180 160 60 150 60 180"/><path id="m2" d="M180 132V180"/><path id="m3" d="M180 132C180 160 300 150 300 180"/>
+        <path id="n1" d="M60 246V288"/><path id="n2" d="M180 246V288"/><path id="n3" d="M300 246V288"/>
+      </defs>
+      <g fill="none" stroke="#252c3b" stroke-width="2"><use href="#m1"/><use href="#m2"/><use href="#m3"/><use href="#n1"/><use href="#n2"/><use href="#n3"/></g>
+      <g fill="#5aa2ff">
+        <circle r="4.5"><animateMotion dur="2.4s" repeatCount="indefinite"><mpath href="#m1"/></animateMotion></circle>
+        <circle r="4.5"><animateMotion dur="2.4s" begin="0.9s" repeatCount="indefinite"><mpath href="#m3"/></animateMotion></circle>
+        <circle r="4"><animateMotion dur="1.8s" begin="0.4s" repeatCount="indefinite"><mpath href="#n2"/></animateMotion></circle>
+      </g>
+      <g fill="#3ddc84">
+        <circle r="4.5"><animateMotion dur="2.8s" begin="1.5s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" calcMode="linear"><mpath href="#m2"/></animateMotion></circle>
+        <circle r="4"><animateMotion dur="2s" begin="0.7s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" calcMode="linear"><mpath href="#n1"/></animateMotion></circle>
+        <circle r="4"><animateMotion dur="2s" begin="1.6s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" calcMode="linear"><mpath href="#n3"/></animateMotion></circle>
+      </g>
+      <circle cx="180" cy="44" r="30" fill="#17172b" stroke="#8b7cf6" stroke-width="2.5"/>
+      <g transform="translate(180 44) scale(.18) translate(-128 -128)"><path d="M162.64 68A40 40 0 1 0 128 128A40 40 0 1 1 93.36 188" fill="none" stroke="#8B7CF6" stroke-width="24" stroke-linecap="round"/><circle cx="162.64" cy="68" r="22" fill="#8B7CF6"/><circle cx="93.36" cy="188" r="22" fill="#8B7CF6"/></g>
+      <g text-anchor="middle">
+        <text x="180" y="100" fill="#eaedf3" font-size="17" font-weight="700">Orchestrator</text>
+        <text x="180" y="120" fill="#8b95a8" font-size="12.5">the only one you talk to</text>
+        <circle cx="60" cy="198" r="18" fill="url(#g1)"/><circle cx="180" cy="198" r="18" fill="url(#g1)"/><circle cx="300" cy="198" r="18" fill="url(#g2)"/>
+        <g font-size="14" font-weight="700" fill="#eaedf3"><text x="60" y="238">lead: web</text><text x="180" y="238">lead: api</text><text x="300" y="238">lead: mobile</text></g>
+        <g fill="#161b26" stroke="#252c3b"><rect x="14" y="290" width="92" height="40" rx="10"/><rect x="134" y="290" width="92" height="40" rx="10"/><rect x="254" y="290" width="92" height="40" rx="10"/></g>
+        <g font-size="12.5" fill="#8b95a8"><text x="60" y="315">worker · PR</text><text x="180" y="315">worker · PR</text><text x="300" y="315">worker · PR</text>
+        <text x="180" y="368" font-size="12">blue: work going down · green: reports up</text></g>
       </g>
     </svg>
   </div>
@@ -248,13 +327,15 @@ footer a:hover{color:var(--text)}
 </div></section>
 
 <section id="faq" style="padding-top:0"><div class="wrap">
-  <h2 class="reveal" style="margin-bottom:40px">Good to know</h2>
+  <h2 class="reveal" style="margin-bottom:40px">Questions and answers</h2>
   <div class="faq reveal">
-    <details><summary>Does Sugento need its own API key or account?</summary><p>No. It runs the Claude Code, Codex or Gemini command-line tools that you are already signed in to. Sugento itself has no account and no server.</p></details>
-    <details><summary>Where does my code go?</summary><p>Nowhere new. Everything runs on your computer. Each worker gets its own copy of the repo (a git worktree) so workers never step on each other, and the result is a normal pull request on GitHub.</p></details>
-    <details><summary>Can agents merge things without me?</summary><p>No. Workers open pull requests and fix them when checks fail. Merging is your click, and anything that needs a decision waits in the Your call column.</p></details>
-    <details><summary>Can I try it without running any agent?</summary><p>Yes. Start it with <code>sugento --demo</code>, or press Try the demo on the first screen. It shows a busy team with sample data and saves nothing.</p></details>
-    <details><summary>Which systems does it run on?</summary><p>There is a ready download for Windows. On macOS and Linux you can build it from source with Rust.</p></details>
+    <div class="qa open"><h3><button type="button" aria-expanded="true" aria-controls="a0"><span>What is Sugento?</span><i class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></i></button></h3><div class="a" id="a0" role="region"><div><p>Sugento is a free, open source desktop app that runs a team of AI coding agents from one chat. An orchestrator plans the work, a team lead per repository hands out the tasks, and workers write the code and open pull requests on GitHub.</p></div></div></div>
+    <div class="qa"><h3><button type="button" aria-expanded="false" aria-controls="a1"><span>Does Sugento need its own API key or account?</span><i class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></i></button></h3><div class="a" id="a1" role="region"><div><p>No. It runs the Claude Code, Codex or Gemini command-line tools that you are already signed in to. Sugento itself has no account and no server.</p></div></div></div>
+    <div class="qa"><h3><button type="button" aria-expanded="false" aria-controls="a2"><span>Where does my code go?</span><i class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></i></button></h3><div class="a" id="a2" role="region"><div><p>Nowhere new. Everything runs on your computer. Each worker gets its own copy of the repo (a git worktree) so workers never step on each other, and the result is a normal pull request on GitHub.</p></div></div></div>
+    <div class="qa"><h3><button type="button" aria-expanded="false" aria-controls="a3"><span>Can agents merge things without me?</span><i class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></i></button></h3><div class="a" id="a3" role="region"><div><p>No. Workers open pull requests and fix them when checks fail. Merging is your click, and anything that needs a decision waits in the Your call column.</p></div></div></div>
+    <div class="qa"><h3><button type="button" aria-expanded="false" aria-controls="a4"><span>Can I try it without running any agent?</span><i class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></i></button></h3><div class="a" id="a4" role="region"><div><p>Yes. Press Try the demo on the first screen, or start it with <code>sugento --demo</code>. It shows a busy team with sample data and saves nothing.</p></div></div></div>
+    <div class="qa"><h3><button type="button" aria-expanded="false" aria-controls="a5"><span>Which systems does it run on?</span><i class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></i></button></h3><div class="a" id="a5" role="region"><div><p>Windows, macOS (Apple and Intel chips) and Linux. The Windows version updates itself on one click.</p></div></div></div>
+    <div class="qa"><h3><button type="button" aria-expanded="false" aria-controls="a6"><span>Is it free?</span><i class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></i></button></h3><div class="a" id="a6" role="region"><div><p>Yes. Sugento is free and MIT licensed. You only pay for the AI subscriptions you already use.</p></div></div></div>
   </div>
 </div></section>
 
@@ -262,40 +343,67 @@ footer a:hover{color:var(--text)}
   <div class="dl reveal">
     <img class="mark" src="icon.svg" alt="">
     <h2>Get Sugento</h2>
-    <p class="sub" style="margin-bottom:0">No account, no server, no setup file. Try it with sample data first: <code>sugento --demo</code></p>
+    <p class="sub" style="margin-bottom:0">No account, no server. Not sure yet? Press <b style="color:var(--text)">Try the demo</b> on the first screen to see a busy team with sample data.</p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/sugento-windows-x64.zip" data-get>Download for Windows</a>
-      <a class="btn" href="https://github.com/iiDon/sugento#build-from-source">Build from source</a>
+      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/Sugento-Setup-x64.exe" data-get><span class="lbl">Download for Windows</span></a>
+      <a class="btn" href="https://github.com/iiDon/sugento#build-from-source" target="_blank" rel="noopener">Build from source</a>
     </div>
-    <ol class="steps3">
-      <li><b>Download</b> the zip and unpack it anywhere.</li>
-      <li><b>Open</b> <code>sugento.exe</code>. If Windows shows "Windows protected your PC", click <b>More info</b>, then <b>Run anyway</b>.</li>
-      <li><b>Updates</b> come by themselves: the app tells you and installs them on one click.</li>
+    <p class="others">All downloads:
+      <a href="https://github.com/iiDon/sugento/releases/latest/download/Sugento-Setup-x64.exe">Windows</a>
+      <a href="https://github.com/iiDon/sugento/releases/latest/download/Sugento-macos-arm64.dmg">macOS, Apple chip</a>
+      <a href="https://github.com/iiDon/sugento/releases/latest/download/Sugento-macos-x64.dmg">macOS, Intel</a>
+      <a href="https://github.com/iiDon/sugento/releases/latest/download/Sugento-linux-x86_64.AppImage">Linux AppImage</a>
+      <a href="https://github.com/iiDon/sugento/releases/latest/download/sugento-linux-amd64.deb">Linux .deb</a>
+    </p>
+    <ol class="steps3" data-for="win">
+      <li><span><b>Open</b> the downloaded <code>Sugento-Setup-x64.exe</code>. It installs in a few seconds and adds Sugento to the Start menu.</span></li>
+      <li><span>If Windows shows "Windows protected your PC", click <b>More info</b>, then <b>Run anyway</b>.</span></li>
+      <li><span><b>Updates</b> come by themselves: the app tells you and installs them on one click.</span></li>
+    </ol>
+    <ol class="steps3" data-for="mac" hidden>
+      <li><span><b>Open</b> the downloaded <code>.dmg</code> and drag Sugento into Applications.</span></li>
+      <li><span>The first time, macOS may refuse to open it. Go to <b>System Settings → Privacy &amp; Security</b> and click <b>Open Anyway</b>.</span></li>
+      <li><span>For a new version, download it again and replace the old one.</span></li>
+    </ol>
+    <ol class="steps3" data-for="linux" hidden>
+      <li><span><b>AppImage:</b> make the file executable (<code>chmod +x</code>), then open it.</span></li>
+      <li><span><b>Debian or Ubuntu:</b> install the <code>.deb</code> instead and find Sugento in the app menu.</span></li>
+      <li><span>For a new version, download it again and replace the old one.</span></li>
     </ol>
     <div class="need">
       <span class="note" style="margin:0;align-self:center">You also need:</span>
-      <a href="https://git-scm.com">Git</a><a href="https://cli.github.com">GitHub CLI</a><a href="https://claude.com/claude-code">Claude Code</a><a href="https://github.com/openai/codex">Codex CLI</a><a href="https://github.com/google-gemini/gemini-cli">or Gemini CLI</a>
+      <a href="https://git-scm.com" target="_blank" rel="noopener">Git</a><a href="https://cli.github.com" target="_blank" rel="noopener">GitHub CLI</a><a href="https://claude.com/claude-code" target="_blank" rel="noopener">Claude Code</a><a href="https://github.com/openai/codex" target="_blank" rel="noopener">Codex CLI</a><a href="https://github.com/google-gemini/gemini-cli" target="_blank" rel="noopener">or Gemini CLI</a>
     </div>
   </div>
 </div></section>
 
-<div id="soon" role="status">Your download has started. Unpack the zip and open sugento.exe</div>
+</main>
+<div id="soon" role="status">Your download has started. Open the file to install.</div>
 <footer><div class="wrap">
   <a class="brand" href="#" style="font-size:15px"><img src="icon.svg" alt="" style="width:22px;height:22px">Sugento</a>
   <span>MIT licensed. Not affiliated with Anthropic, OpenAI or Google.</span>
-  <div class="r"><a href="https://github.com/iiDon/sugento">GitHub</a><a href="https://github.com/iiDon/sugento/releases">Releases</a><a href="https://github.com/iiDon/sugento/issues">Issues</a></div>
+  <div class="r"><a href="https://github.com/iiDon/sugento" target="_blank" rel="noopener">GitHub</a><a href="https://github.com/iiDon/sugento/releases" target="_blank" rel="noopener">Releases</a><a href="https://github.com/iiDon/sugento/issues" target="_blank" rel="noopener">Issues</a></div>
 </div></footer>
 <script>
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.1});
 document.querySelectorAll('.reveal').forEach((el,i)=>{el.style.transitionDelay=(i%3)*80+'ms';io.observe(el)});
-// The app window starts tilted back and stands up as the page scrolls.
-const win=document.getElementById('window'),nav=document.getElementById('nav');
-const onScroll=()=>{const y=scrollY;nav.classList.toggle('stuck',y>8);win.style.setProperty('--tilt',Math.max(0,1-y/420).toFixed(3))};
+const nav=document.getElementById('nav');
+const onScroll=()=>nav.classList.toggle('stuck',scrollY>8);
 addEventListener('scroll',onScroll,{passive:true});onScroll();
 // A soft light follows the pointer over the feature cards.
 document.querySelectorAll('.f').forEach(f=>f.addEventListener('pointermove',e=>{const r=f.getBoundingClientRect();f.style.setProperty('--mx',e.clientX-r.left+'px');f.style.setProperty('--my',e.clientY-r.top+'px')}));
-// Downloads are not open yet: the buttons only say so.
-document.querySelectorAll('[data-get]').forEach(a=>a.addEventListener('click',()=>{const t=document.getElementById('soon');t.classList.add('on');clearTimeout(t.t);t.t=setTimeout(()=>t.classList.remove('on'),6000)}));
+// One question open at a time.
+document.querySelectorAll('.qa button').forEach(b=>b.addEventListener('click',()=>{const q=b.closest('.qa'),was=q.classList.contains('open');document.querySelectorAll('.qa.open').forEach(o=>{o.classList.remove('open');o.querySelector('button').setAttribute('aria-expanded','false')});if(!was){q.classList.add('open');b.setAttribute('aria-expanded','true')}}));
+// The Download buttons offer the file for the visitor's own system.
+(()=>{const R='https://github.com/iiDon/sugento/releases/latest/download/',F={win:['Windows','Sugento-Setup-x64.exe'],mac:['macOS','Sugento-macos-arm64.dmg'],linux:['Linux','Sugento-linux-x86_64.AppImage']};
+const ua=navigator.userAgent,phone=/Android|iPhone|iPad|iPod/i.test(ua)||(/Mac/i.test(ua)&&navigator.maxTouchPoints>1);
+const os=/Mac/i.test(ua)?'mac':/Linux|X11|CrOS/i.test(ua)?'linux':'win',gets=[...document.querySelectorAll('[data-get]')];
+const set=file=>gets.forEach(a=>{a.href=R+file;a.querySelector('.lbl').textContent='Download for '+F[os][0]});
+if(phone){const a=gets[0];a.href='#download';a.querySelector('.lbl').textContent='Download for desktop';a.removeAttribute('data-get')}
+else{set(F[os][1]);document.querySelectorAll('.steps3').forEach(l=>l.hidden=l.dataset.for!==os);
+if(os==='mac'&&navigator.userAgentData&&navigator.userAgentData.getHighEntropyValues)navigator.userAgentData.getHighEntropyValues(['architecture']).then(v=>{if(v.architecture==='x86')set('Sugento-macos-x64.dmg')}).catch(()=>{})}
+const toast=()=>{const t=document.getElementById('soon');t.classList.add('on');clearTimeout(t.t);t.t=setTimeout(()=>t.classList.remove('on'),6000)};
+document.querySelectorAll('[data-get],.others a').forEach(a=>a.addEventListener('click',toast))})();
 </script>
 <script src="live.js" defer></script>
 <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "487c4fc3746445968d960bfb33c11a1c"}'></script><!-- End Cloudflare Web Analytics -->
