@@ -766,15 +766,9 @@ impl App {
         (seconds / TICK.as_secs_f32()).round() as u64
     }
 
-    /// Where the board view rests. With the map hidden, it rests just
-    /// below the map, so only the boards are in sight; the sparks of new
-    /// workers still fly in from above.
+    /// Where the board view rests.
     fn home(&self) -> iced::widget::scrollable::AbsoluteOffset {
-        home(if self.state.show_map {
-            0.0
-        } else {
-            map::HEIGHT * self.state.board_zoom
-        })
+        home(0.0)
     }
 
     /// True while a side pane or the repo list is still sliding.

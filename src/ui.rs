@@ -1157,9 +1157,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // Lanes share the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
         let rows = lanes.div_ceil(per_row) as f32;
-        // With the map hidden, the lanes get its room too.
-        let map_room = if app.state.show_map { map::HEIGHT } else { 0.0 };
-        let room = size.height / z(1.0) - 2.0 * PAD - map_room - 6.0;
+        let room = size.height / z(1.0) - 2.0 * PAD - map::HEIGHT - 6.0;
         let lane_h = ((room - (rows - 1.0)) / rows).floor().max(MIN_LANE_H);
         let boards = Row::with_children(
             shown
@@ -1195,6 +1193,8 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     });
     let body: El<'a> = if app.page == Page::Plan {
         plan_view(app, project)
+    } else if !app.state.show_map {
+        plain_board(app, project)
     } else {
         body.into()
     };
@@ -1891,6 +1891,97 @@ fn board<'a>(
             ..container::Style::default()
         })
         .into()
+}
+
+/// The board without the map: one plain column per lane across the whole
+/// window, holding the cards of every repo that is shown. Cards still open
+/// when they arrive and close their place when they leave.
+fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
+    let repos = shown_repos(app, project);
+    let mut lanes = Row::new().width(Fill).height(Fill);
+    for (place, setup) in project.lanes.iter().filter(|lane| lane.shown).enumerate() {
+        let lane = setup.column;
+        let tint = column_color(lane);
+        // Every shown repo's cards in this lane, newest on top.
+        let mut items: Vec<(u64, u64, Item<'a>)> = Vec::new();
+        for &repo in &repos {
+            for (id, item) in lane_items(app, project, repo, lane) {
+                let updated = match &item {
+                    Item::Card(card) => card.updated,
+                    Item::Gone(..) => u64::MAX,
+                };
+                items.push((updated, id, item));
+            }
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let count = items
+            .iter()
+            .filter(|(_, _, item)| matches!(item, Item::Card(_)))
+            .count();
+        let flash = repos
+            .iter()
+            .map(|&repo| app.lane_flash(repo, lane))
+            .fold(0.0, f32::max);
+        let head = container(
+            row![
+                container(Space::new().width(z(8.0)).height(z(8.0))).style(panel(
+                    mix(tint, Color::WHITE, flash),
+                    mix(tint, Color::WHITE, flash),
+                    4.0
+                )),
+                text(&setup.title)
+                    .size(z(14.0))
+                    .font(bold())
+                    .color(mix(TEXT, tint, flash)),
+                space::horizontal(),
+                text(count.to_string()).size(z(13.0)).color(MUTED),
+            ]
+            .spacing(z(12.0))
+            .align_y(Center),
+        )
+        .width(Fill)
+        .height(z(48.0))
+        .padding([z(0.0), z(18.0)])
+        .align_y(Center);
+        let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
+        if items.is_empty() {
+            list = list.push(
+                container(
+                    text(lane.hint())
+                        .size(z(12.0))
+                        .color(MUTED.scale_alpha(0.6)),
+                )
+                .center_x(Fill)
+                .padding([z(28.0), z(8.0)]),
+            );
+        }
+        for (_, id, item) in items {
+            list = match item {
+                Item::Card(card) => list.push(card_view(app, project, card)),
+                // The place of a card that left stays open, then closes.
+                Item::Gone(..) => {
+                    let height = item_height(app, id, &item);
+                    list.push(Space::new().height(z(height)))
+                }
+            };
+        }
+        let cards =
+            scrollable(list)
+                .width(Fill)
+                .height(Fill)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ));
+        if place > 0 {
+            lanes = lanes.push(vline());
+        }
+        lanes = lanes.push(
+            column![head, hline(), cards]
+                .width(Length::FillPortion(1))
+                .height(Fill),
+        );
+    }
+    lanes.into()
 }
 
 /// One line with an icon, used on cards and in the popup.

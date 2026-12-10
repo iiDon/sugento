@@ -45,7 +45,7 @@ Sugento gives that job to agents too:
 - **Cancel a task.** The worker stops, the team lead checks it is safe, and the orchestrator tells you the result.
 - **Workers ask across repos.** A web worker can ask the API repo's team lead what an endpoint returns, instead of guessing.
 - **Plan usage.** The sidebar shows how full your Claude and Codex limits are and when they reset (can be turned off).
-- **Boards only.** Hide the map with one click to give the boards the whole window.
+- **Plain board.** One click swaps the map for a simple board: one column per lane across the whole window, with the cards of every repo.
 - **Answer on the card.** When an agent needs your OK, its question shows on the card with Allow, Deny and Reply buttons.
 - **Settings in pages.** Project, Team, Board, Permissions and App, with models you pick by clicking.
 - **A limit per team lead.** Give each repo its own number of workers (say 5 for web, 2 for api), or leave it open and let the lead decide.
