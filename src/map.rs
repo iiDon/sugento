@@ -261,17 +261,6 @@ impl canvas::Program<Message> for MapView {
     }
 }
 
-/// A soft glow: rings that get fainter the further out they are.
-fn halo(frame: &mut Frame, center: Point, radius: f32, color: Color, strength: f32) {
-    for ring in 0..6 {
-        let out = ring as f32;
-        frame.fill(
-            &Path::circle(center, radius + 4.0 + out * 4.5),
-            color.scale_alpha(strength * (0.085 - out * 0.013)),
-        );
-    }
-}
-
 fn arc(frame: &mut Frame, center: Point, radius: f32, start: f32, sweep: f32, color: Color) {
     let path = Path::new(|builder| {
         builder.arc(canvas::path::Arc {
@@ -375,13 +364,15 @@ fn draw_node(
     let orbit = radius + if is_chief { 11.0 } else { 9.0 };
     let spin = time * if busy { 2.6 } else { 0.5 };
 
-    // Glow behind everything, stronger when picked or busy.
-    let strength = fade
-        * (0.75
-            + 0.45 * breath
-            + if node.selected { 0.9 } else { 0.0 }
-            + if busy { 0.5 } else { 0.0 });
-    halo(frame, center, radius, accent, strength);
+    // No glow behind the node; a picked one gets a thin ring instead.
+    if node.selected {
+        frame.stroke(
+            &Path::circle(center, orbit + 8.0),
+            Stroke::default()
+                .with_color(accent.scale_alpha(0.35 * fade))
+                .with_width(1.0),
+        );
+    }
 
     // A solid base first, so the lines never show through the node.
     if is_chief {
