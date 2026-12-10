@@ -212,6 +212,10 @@ pub enum Message {
     /// Mouse moves and buttons anywhere in the window: for dragging the
     /// board with the middle button and for resizing the side panes.
     Mouse(iced::mouse::Event),
+    /// Ctrl was pressed or let go.
+    Ctrl(bool),
+    /// The mouse wheel turned by this many lines. With Ctrl held it zooms.
+    Wheel(f32),
     /// A side pane's border was grabbed.
     Grab(Side),
     /// Put a text on the clipboard.
@@ -263,6 +267,7 @@ pub struct App {
     /// The middle mouse button is down: moving the mouse moves the board.
     panning: bool,
     grabbed: Option<Side>,
+    ctrl: bool,
     /// The column every card was in at the last look, to notice moves.
     seen: HashMap<(usize, u64), Column>,
     /// Repo and title of every card on the boards, so a card that is taken
@@ -318,6 +323,7 @@ impl App {
             cursor: None,
             panning: false,
             grabbed: None,
+            ctrl: false,
             seen: HashMap::new(),
             faces: HashMap::new(),
             watched: false,
@@ -417,6 +423,15 @@ impl App {
                 | iced::mouse::Event::ButtonPressed(iced::mouse::Button::Middle)
                 | iced::mouse::Event::ButtonReleased(_)),
             ) => Some(Message::Mouse(event)),
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
+                Some(Message::Ctrl(mods.control()))
+            }
+            iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
+                Some(Message::Wheel(match delta {
+                    iced::mouse::ScrollDelta::Lines { y, .. } => y,
+                    iced::mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
+                }))
+            }
             _ => None,
         });
         Subscription::batch([iced::time::every(TICK).map(|_| Message::Tick), escape])
@@ -791,6 +806,8 @@ impl App {
                     | Message::CloseSettings
                     | Message::ExitDemo
                     | Message::Mouse(_)
+                    | Message::Ctrl(_)
+                    | Message::Wheel(_)
                     | Message::Grab(_)
                     | Message::Copy(_)
                     | Message::SelectProject(_)
@@ -843,6 +860,22 @@ impl App {
             }
             Message::ClosePopup => {
                 self.popup = None;
+                Task::none()
+            }
+            Message::Ctrl(held) => {
+                self.ctrl = held;
+                Task::none()
+            }
+            Message::Wheel(lines) => {
+                // Ctrl + wheel makes everything bigger or smaller.
+                if self.ctrl && lines != 0.0 {
+                    let step = if lines > 0.0 { 5 } else { -5 };
+                    let percent = (self.state.scale * 100.0).round() as i32 + step;
+                    self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
+                    if !self.demo {
+                        self.save();
+                    }
+                }
                 Task::none()
             }
             Message::Grab(side) => {
@@ -996,7 +1029,7 @@ impl App {
             Message::LanesReset => self.edit_project(|p| p.lanes = model::default_lanes()),
             Message::Zoom(step) => {
                 let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
-                self.state.scale = percent.clamp(70, 150) as f32 / 100.0;
+                self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
                 self.save();
                 Task::none()
             }

@@ -40,7 +40,7 @@ Sugento gives that job to agents too:
 - **Card details.** Click any card for its repo, branch, issue, pull request, checks, worker and the task text. Every row is a link: it opens the right GitHub page, copies the branch, or starts a chat with the worker. Esc closes it.
 - **Your own columns.** Rename, reorder and hide board columns in Settings, and switch on a *Shipped* column that keeps the last merged cards.
 - **A limit per team lead.** Give each repo its own number of workers (say 5 for web, 2 for api), or leave it open and let the lead decide.
-- **Make it yours.** Drag the borders of the side panels to resize them, and hold the middle mouse button to drag the board around. Each card shows the model doing the work.
+- **Make it yours.** Drag the borders of the side panels to resize them, hold the middle mouse button to drag the board around, and zoom with Ctrl + mouse wheel. Each card shows the model doing the work.
 - **Tidy by itself.** When a pull request is merged, its card leaves the board and the worker's folder is removed.
 - **Boards you can trust.** Card state comes from GitHub (checks, reviews, conflicts), not from what an agent claims.
 - **Self-healing pull requests.** When CI fails or a reviewer asks for changes, the worker is told and fixes it, up to three tries before it asks you.
