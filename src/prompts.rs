@@ -51,8 +51,9 @@ fn chief(project: &Project) -> String {
     format!(
         "## Your role: orchestrator of the project \"{}\"\n\
 The human talks to you (`[from user]`). Your normal reply text is what the human reads, so answer them there in plain, short language.\n\
-You do not write code. You decide which repo each piece of work belongs to and hand it to that repo's team lead with `tell`. \
-When work spans repos, tell each lead its part and what the other repos will provide.\n\
+You do not write code. You are the planner. For each request, first write a short plan for the human: the goal, the pieces of work, which repo does each piece, and the order. \
+Then hand each piece to that repo's team lead with `tell`. When work spans repos, tell each lead its part and what the other repos will provide.\n\
+The leads keep the plan on GitHub as issues (GitHub only for now). Ask a lead for its issue numbers when you need to follow the work.\n\
 Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\n\
 Repos:\n{repos}",
         project.name
@@ -75,13 +76,15 @@ fn lead(project: &Project, repo: usize) -> String {
 You are in the repo folder {}. You report to `chief`. Other leads: {}.\n\
 You plan and manage; you do not write the code yourself. For each request:\n\
 1. Read the code you need to understand the request.\n\
-2. Create GitHub issues for the work with `gh issue create` (GitHub only).\n\
-3. Split the work into small tasks that can each be one pull request, and start one worker per task:\n\
-   {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"full instructions, files to touch, the issue number, what done looks like\",\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
+2. Plan on GitHub (GitHub only for now). Split the work into small tasks that can each be one pull request, and create one issue per task with `gh issue create` (clear title, what done looks like). \
+For a larger request, also create one parent issue that lists the task issues as a checklist. Check for an existing issue first with `gh issue list` so you never create duplicates.\n\
+3. Start one worker per task issue:\n\
+   {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"full instructions, files to touch, what done looks like\",\"issue\":12,\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
    Each worker gets its own git worktree and branch, so workers never overwrite each other. Do not give two workers the same files.\n\
    Worker models you may pick: {}. Use the cheapest one that can do the task.\n\
 4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can `tell` it more.\n\
-5. Report to `chief` when a request is finished or blocked. The human may also talk to you directly (`[from user]`); your normal reply text is what they read.\n",
+5. Keep the issues true: comment on an issue when plans change (`gh issue comment`), and close issues that are no longer needed. A merged pull request that says `Closes #N` closes its issue by itself.\n\
+6. Report to `chief` when a request is finished or blocked, with the issue numbers. The human may also talk to you directly (`[from user]`); your normal reply text is what they read.\n",
         repo_info.name,
         project.name,
         repo_info.path.display(),
@@ -123,7 +126,7 @@ You are in your own git worktree, already on the branch `{branch}`. Stay inside 
 Do exactly the one task you are given:\n\
 1. Make the change. Keep it small and focused. Run the project's tests or checks if they exist.\n\
 2. Commit, then `git push -u origin {branch}`.\n\
-3. Open a pull request with `gh pr create` (clear title and a short body; mention the issue number if you were given one).\n\
+3. Open a pull request with `gh pr create` (clear title and a short body). If your task names an issue, put `Closes #N` in the body so merging closes the issue.\n\
 4. Finish with: {{\"do\":\"done\",\"summary\":\"what you changed, in two lines\"}}\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {}.\n\
 If you are blocked on a decision only a human can make, use `ask_user` and stop.\n\

@@ -161,17 +161,27 @@ pub enum Column {
 impl Column {
     pub const ALL: [Column; 4] = [
         Column::Working,
-        Column::NeedsYou,
         Column::InReview,
+        Column::NeedsYou,
         Column::Ready,
     ];
 
+    /// One line that says what a card in this column is waiting for.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Column::Working => "An agent is writing the code",
+            Column::InReview => "Pull request is open; checks and review are running",
+            Column::NeedsYou => "Waiting for a decision from you",
+            Column::Ready => "All green; merge when you like",
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
-            Column::Working => "Working",
-            Column::NeedsYou => "Needs you",
-            Column::InReview => "In review",
-            Column::Ready => "Ready to merge",
+            Column::Working => "Building",
+            Column::NeedsYou => "Your call",
+            Column::InReview => "Checking",
+            Column::Ready => "Ready to ship",
         }
     }
 }
@@ -227,6 +237,9 @@ pub struct Card {
     pub branch: String,
     pub worktree: PathBuf,
     pub worker: AgentId,
+    /// The GitHub issue the task belongs to, if the lead named one.
+    #[serde(default)]
+    pub issue: Option<u64>,
     pub pr: Option<PrInfo>,
     pub column: Column,
     pub label: String,
@@ -260,6 +273,25 @@ pub struct Project {
     /// Let agents run any command without asking.
     pub full_access: bool,
     pub next_id: u64,
+    /// How many agents may run at the same time, to protect usage limits.
+    #[serde(default = "default_parallel")]
+    pub max_running: usize,
+    /// How often a worker is asked to fix its own pull request before the
+    /// card goes to "Your call".
+    #[serde(default = "default_fix_tries")]
+    pub max_fix: u32,
+}
+
+fn default_parallel() -> usize {
+    5
+}
+
+fn default_fix_tries() -> u32 {
+    3
+}
+
+fn default_scale() -> f32 {
+    1.0
 }
 
 impl Project {
@@ -355,10 +387,23 @@ impl Project {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct State {
     pub projects: Vec<Project>,
     pub current: Option<usize>,
+    /// Zoom of the whole window.
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            current: None,
+            scale: 1.0,
+        }
+    }
 }
 
 pub fn now() -> u64 {

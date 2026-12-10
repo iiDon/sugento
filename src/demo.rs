@@ -31,6 +31,8 @@ pub fn state() -> State {
         worker_specs: vec![spec("haiku"), spec("sonnet")],
         full_access: false,
         next_id: 0,
+        max_running: 5,
+        max_fix: 3,
     };
 
     let id = project.next();
@@ -185,6 +187,7 @@ pub fn state() -> State {
             branch: branch.to_owned(),
             worktree: PathBuf::new(),
             worker: worker_id,
+            issue: Some(100 + card_id),
             pr: (pr > 0).then(|| PrInfo {
                 number: pr,
                 branch: branch.to_owned(),
@@ -219,5 +222,6 @@ pub fn state() -> State {
     State {
         projects: vec![project],
         current: Some(0),
+        scale: 1.0,
     }
 }

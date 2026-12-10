@@ -8,6 +8,8 @@ use crate::model::Column;
 
 pub const BG: Color = Color::from_rgb(0.043, 0.055, 0.078);
 pub const PANEL: Color = Color::from_rgb(0.063, 0.078, 0.110);
+/// The background of one board lane.
+pub const LANE: Color = Color::from_rgb(0.055, 0.070, 0.100);
 pub const CARD: Color = Color::from_rgb(0.086, 0.106, 0.149);
 pub const CARD_HOVER: Color = Color::from_rgb(0.110, 0.133, 0.184);
 pub const LINE: Color = Color::from_rgb(0.145, 0.173, 0.231);
@@ -139,4 +141,35 @@ pub fn mix(a: Color, b: Color, amount: f32) -> Color {
         a.b + (b.b - a.b) * amount,
         a.a,
     )
+}
+
+/// A thin separator line in the app's line colour.
+pub fn line(_: &Theme) -> iced::widget::rule::Style {
+    iced::widget::rule::Style {
+        color: LINE,
+        radius: 0.0.into(),
+        fill_mode: iced::widget::rule::FillMode::Full,
+        snap: true,
+    }
+}
+
+/// A text field that matches the dark panels.
+pub fn input(
+    _: &Theme,
+    status: iced::widget::text_input::Status,
+) -> iced::widget::text_input::Style {
+    use iced::widget::text_input::Status;
+    let outline = match status {
+        Status::Focused { .. } => VIOLET,
+        Status::Hovered => MUTED.scale_alpha(0.6),
+        _ => LINE,
+    };
+    iced::widget::text_input::Style {
+        background: Background::Color(BG),
+        border: border(outline, 1.0, 10.0),
+        icon: MUTED,
+        placeholder: MUTED.scale_alpha(0.7),
+        value: TEXT,
+        selection: VIOLET.scale_alpha(0.35),
+    }
 }

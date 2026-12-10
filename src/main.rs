@@ -8,6 +8,7 @@
 mod actions;
 mod demo;
 mod github;
+mod icons;
 mod map;
 mod model;
 mod prompts;
@@ -26,15 +27,14 @@ use actions::Action;
 use model::{Agent, AgentId, Card, Column, ModelSpec, PrInfo, Project, Repo, Role, State, Who};
 use runner::{RunEvent, TurnRequest};
 
-/// How many agents may run at the same time, to protect usage limits.
-const MAX_RUNNING: usize = 5;
 /// How long the dot on a map line travels.
 const PULSE: Duration = Duration::from_millis(1400);
-const TICK: Duration = Duration::from_millis(100);
+/// The screen is redrawn this often, which is what makes the map move.
+const TICK: Duration = Duration::from_millis(40);
+/// How long the card popup takes to slide in.
+const POPUP: Duration = Duration::from_millis(220);
 /// GitHub is asked for pull request news every 30 seconds.
-const POLL_EVERY_TICKS: u64 = 300;
-/// How often the app asks a worker to fix the same pull request by itself.
-const MAX_FIX_ATTEMPTS: u32 = 3;
+const POLL_EVERY_TICKS: u64 = 750;
 /// The window icon: 64 by 64 pixels, four bytes each.
 const ICON: &[u8] = include_bytes!("../assets/logo/icon-64.rgba");
 
@@ -89,9 +89,39 @@ impl Default for Form {
     }
 }
 
+/// The text fields of the settings page, until the user saves them.
+pub struct Settings {
+    pub name: String,
+    pub chief: String,
+    pub workers: String,
+    pub error: Option<String>,
+    pub saved: bool,
+    /// The delete button was pressed once; the next press deletes.
+    pub confirm_delete: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// Show one repo's board big (`Some`) or all boards (`None`).
+    Focus(Option<usize>),
+    OpenCard(u64),
+    ClosePopup,
+    /// Open the chat with an agent and close any popup.
+    ChatWith(AgentId),
+    OpenSettings,
+    CloseSettings,
+    SetName(String),
+    SetChief(String),
+    SetWorkers(String),
+    SaveSettings,
+    ToggleAccess,
+    Parallel(i32),
+    FixTries(i32),
+    Zoom(i32),
+    AddRepo,
+    RepoAdded(Option<PathBuf>),
+    DeleteProject,
     SelectProject(usize),
     NewProject,
     FormName(String),
@@ -128,6 +158,9 @@ pub struct App {
     pub input: String,
     pub phase: f32,
     pub notice: Option<String>,
+    pub focus: Option<usize>,
+    pub settings: Option<Settings>,
+    popup: Option<(u64, Instant)>,
     ticks: u64,
     pulses: Vec<Pulse>,
     /// Lets the Stop button end a running turn.
@@ -158,12 +191,26 @@ impl App {
             input: String::new(),
             phase: 0.0,
             notice: None,
+            focus: None,
+            settings: None,
+            popup: None,
             ticks: 0,
             pulses: Vec::new(),
             handles: HashMap::new(),
             demo,
         };
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
+        // For screenshots of the demo: `--popup` opens a card, `--solo` one board.
+        if demo && std::env::args().any(|arg| arg == "--popup") {
+            let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
+            app.popup = card.map(|id| (id, Instant::now()));
+        }
+        if demo && std::env::args().any(|arg| arg == "--solo") {
+            app.focus = Some(0);
+        }
+        if demo && std::env::args().any(|arg| arg == "--settings") {
+            let _ = app.update(Message::OpenSettings);
+        }
         (app, Task::none())
     }
 
@@ -172,8 +219,8 @@ impl App {
         std::env::var("SUGENTO_SCALE")
             .ok()
             .and_then(|raw| raw.parse::<f32>().ok())
-            .filter(|scale| (0.5..=2.0).contains(scale))
-            .unwrap_or(1.0)
+            .unwrap_or(self.state.scale)
+            .clamp(0.6, 1.6)
     }
 
     fn theme(&self) -> Theme {
@@ -198,8 +245,10 @@ impl App {
         self.state.projects.get(self.state.current?)
     }
 
-    /// Where the travelling dot on a lead's line is, if one is on its way.
-    pub fn pulse(&self, lead: AgentId) -> Option<f32> {
+    /// The travelling dot on a lead's line, if a message is on its way:
+    /// its position from the orchestrator (0) to the lead (1), and whether
+    /// it goes down.
+    pub fn pulse(&self, lead: AgentId) -> Option<(f32, bool)> {
         let current = self.state.current?;
         let pulse = self
             .pulses
@@ -207,7 +256,15 @@ impl App {
             .rev()
             .find(|p| p.project == current && p.lead == lead)?;
         let t = (pulse.at.elapsed().as_secs_f32() / PULSE.as_secs_f32()).min(1.0);
-        Some(if pulse.down { t } else { 1.0 - t })
+        Some((if pulse.down { t } else { 1.0 - t }, pulse.down))
+    }
+
+    /// The open card popup and how far its slide-in has come (0 to 1).
+    pub fn popup(&self) -> Option<(u64, f32)> {
+        let (card, opened) = self.popup?;
+        let t = (opened.elapsed().as_secs_f32() / POPUP.as_secs_f32()).min(1.0);
+        // Ease out: fast at first, then it settles.
+        Some((card, 1.0 - (1.0 - t).powi(3)))
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -215,14 +272,22 @@ impl App {
         if self.demo
             && !matches!(
                 message,
-                Message::Tick | Message::SelectAgent(_) | Message::Input(_)
+                Message::Tick
+                    | Message::SelectAgent(_)
+                    | Message::Input(_)
+                    | Message::Focus(_)
+                    | Message::OpenCard(_)
+                    | Message::ClosePopup
+                    | Message::ChatWith(_)
+                    | Message::OpenSettings
+                    | Message::CloseSettings
             )
         {
             return Task::none();
         }
         match message {
             Message::Tick => {
-                self.phase = (self.phase + 0.025) % 1.0;
+                self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 if self.ticks.is_multiple_of(POLL_EVERY_TICKS) && !self.demo {
@@ -230,16 +295,98 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Focus(repo) => {
+                self.focus = repo;
+                Task::none()
+            }
+            Message::OpenCard(card) => {
+                self.popup = Some((card, Instant::now()));
+                Task::none()
+            }
+            Message::ClosePopup => {
+                self.popup = None;
+                Task::none()
+            }
+            Message::ChatWith(id) => {
+                self.popup = None;
+                self.selected = Some(id);
+                Task::none()
+            }
+            Message::OpenSettings => {
+                self.form = None;
+                self.settings = self.project().map(|project| Settings {
+                    name: project.name.clone(),
+                    chief: project.chief_spec.label(),
+                    workers: project
+                        .worker_specs
+                        .iter()
+                        .map(ModelSpec::label)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    error: None,
+                    saved: false,
+                    confirm_delete: false,
+                });
+                Task::none()
+            }
+            Message::CloseSettings => {
+                self.settings = None;
+                Task::none()
+            }
+            Message::SetName(value) => self.edit_settings(|s| s.name = value),
+            Message::SetChief(value) => self.edit_settings(|s| s.chief = value),
+            Message::SetWorkers(value) => self.edit_settings(|s| s.workers = value),
+            Message::SaveSettings => {
+                self.save_settings();
+                Task::none()
+            }
+            Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
+            Message::Parallel(step) => self.edit_project(|p| {
+                p.max_running = (p.max_running as i32 + step).clamp(1, 12) as usize;
+            }),
+            Message::FixTries(step) => self.edit_project(|p| {
+                p.max_fix = (p.max_fix as i32 + step).clamp(0, 10) as u32;
+            }),
+            Message::Zoom(step) => {
+                let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
+                self.state.scale = percent.clamp(70, 150) as f32 / 100.0;
+                self.save();
+                Task::none()
+            }
+            Message::AddRepo => Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Pick a repo folder")
+                        .pick_folder()
+                        .await
+                        .map(|folder| folder.path().to_path_buf())
+                },
+                Message::RepoAdded,
+            ),
+            Message::RepoAdded(path) => {
+                if let Some(path) = path {
+                    self.add_repo(path);
+                }
+                Task::none()
+            }
+            Message::DeleteProject => {
+                self.delete_project();
+                Task::none()
+            }
             Message::SelectProject(index) => {
                 if index < self.state.projects.len() {
                     self.state.current = Some(index);
                     self.form = None;
+                    self.settings = None;
+                    self.focus = None;
+                    self.popup = None;
                     self.selected = self.project().and_then(Project::chief).map(|a| a.id);
                     self.save();
                 }
                 Task::none()
             }
             Message::NewProject => {
+                self.settings = None;
                 self.form = Some(Form::default());
                 Task::none()
             }
@@ -334,10 +481,158 @@ impl App {
                 let Some(pi) = self.state.current else {
                     return Task::none();
                 };
+                self.popup = None;
                 self.remove_card(pi, card_id);
                 self.after_change(pi)
             }
         }
+    }
+
+    fn edit_settings(&mut self, change: impl FnOnce(&mut Settings)) -> Task<Message> {
+        if let Some(settings) = &mut self.settings {
+            change(settings);
+            settings.saved = false;
+            settings.confirm_delete = false;
+        }
+        Task::none()
+    }
+
+    /// Changes a setting of the current project and saves at once.
+    fn edit_project(&mut self, change: impl FnOnce(&mut Project)) -> Task<Message> {
+        if let Some(project) = self
+            .state
+            .current
+            .and_then(|pi| self.state.projects.get_mut(pi))
+        {
+            change(project);
+        }
+        self.save();
+        Task::none()
+    }
+
+    /// Applies the name and model fields of the settings page.
+    fn save_settings(&mut self) {
+        let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
+            return;
+        };
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        let name = settings.name.trim();
+        let chief = ModelSpec::parse(&settings.chief);
+        let workers: Vec<ModelSpec> = settings
+            .workers
+            .split(',')
+            .filter_map(ModelSpec::parse)
+            .collect();
+        let (Some(chief), false, false) = (chief, name.is_empty(), workers.is_empty()) else {
+            settings.error = Some(
+                "Need a name, an orchestrator model like claude:fable, and at least one worker model."
+                    .to_owned(),
+            );
+            return;
+        };
+        project.name = name.to_owned();
+        project.worker_specs = workers;
+        for agent in project
+            .agents
+            .iter_mut()
+            .filter(|a| !matches!(a.role, Role::Worker { .. }))
+        {
+            // A chat cannot move between tools, so a new tool starts fresh.
+            if agent.spec.provider != chief.provider {
+                agent.session = None;
+                agent.primed = false;
+            }
+            agent.spec = chief.clone();
+        }
+        project.chief_spec = chief;
+        settings.error = None;
+        settings.saved = true;
+        self.save();
+    }
+
+    /// Adds a repo, with its own team lead, to the current project.
+    fn add_repo(&mut self, path: PathBuf) {
+        let Some(project) = self
+            .state
+            .current
+            .and_then(|pi| self.state.projects.get_mut(pi))
+        else {
+            return;
+        };
+        let problem = if !path.join(".git").exists() {
+            Some("That folder is not a git repo (no .git inside).")
+        } else if project.repos.iter().any(|r| r.path == path) {
+            Some("That repo is already in the project.")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            if let Some(settings) = &mut self.settings {
+                settings.error = Some(problem.to_owned());
+            }
+            return;
+        }
+        let folder = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "repo".to_owned());
+        let mut name = model::slug(&folder).replace('/', "-");
+        if project.repos.iter().any(|r| r.name == name) {
+            name = format!("{name}-{}", project.repos.len() + 1);
+        }
+        let index = project.repos.len();
+        let id = project.next();
+        let lead = format!("lead:{name}");
+        project.agents.push(Agent::new(
+            id,
+            lead.clone(),
+            Role::Lead { repo: index },
+            project.chief_spec.clone(),
+            path.clone(),
+        ));
+        project.repos.push(Repo {
+            name: name.clone(),
+            path,
+        });
+        if let Some(chief) = project.chief().map(|a| a.id) {
+            agent_note(
+                project,
+                chief,
+                &format!("A repo was added to the project: `{name}`, team lead `{lead}`."),
+            );
+        }
+        if let Some(settings) = &mut self.settings {
+            settings.error = None;
+        }
+        self.save();
+    }
+
+    /// Removes the current project from the app. Files on disk are not touched.
+    fn delete_project(&mut self) {
+        let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
+            return;
+        };
+        if !self.handles.is_empty() {
+            settings.error = Some("Stop the running agents first.".to_owned());
+            return;
+        }
+        if !settings.confirm_delete {
+            settings.confirm_delete = true;
+            return;
+        }
+        self.state.projects.remove(pi);
+        self.state.current = if self.state.projects.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.settings = None;
+        self.focus = None;
+        self.pulses.clear();
+        self.selected = self.project().and_then(Project::chief).map(|a| a.id);
+        self.save();
     }
 
     fn edit_form(&mut self, change: impl FnOnce(&mut Form)) -> Task<Message> {
@@ -408,7 +703,7 @@ impl App {
         let mut running = project.agents.iter().filter(|a| a.busy).count();
         let mut tasks = Vec::new();
         for index in 0..project.agents.len() {
-            if running >= MAX_RUNNING {
+            if running >= project.max_running {
                 break;
             }
             let agent = &project.agents[index];
@@ -576,13 +871,14 @@ impl App {
                     task,
                     branch,
                     model,
+                    issue,
                 } => {
                     let Role::Lead { repo } = role else {
                         agent_note(project, from, "Only team leads can start workers.");
                         continue;
                     };
                     tasks.push(spawn_worker(
-                        project, pi, from, repo, title, task, branch, model,
+                        project, pi, from, repo, title, task, branch, model, issue,
                     ));
                 }
             }
@@ -687,6 +983,7 @@ impl App {
         };
         let mut merged = Vec::new();
         let mut alerts = Vec::new();
+        let max_fix = project.max_fix;
         for card in project.cards.iter_mut().filter(|c| c.repo == repo) {
             let newest = prs
                 .iter()
@@ -703,7 +1000,7 @@ impl App {
             let (_, label, fixable) = pr.placement();
             if !fixable {
                 card.last_alert.clear();
-            } else if card.last_alert != label && card.fix_attempts < MAX_FIX_ATTEMPTS {
+            } else if card.last_alert != label && card.fix_attempts < max_fix {
                 card.last_alert = label.clone();
                 card.fix_attempts += 1;
                 alerts.push((card.worker, pr.number, label));
@@ -819,6 +1116,8 @@ fn build_project(form: &Form) -> Result<Project, String> {
         worker_specs,
         full_access: form.full_access,
         next_id: 0,
+        max_running: 5,
+        max_fix: 3,
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
@@ -874,6 +1173,7 @@ fn spawn_worker(
     task: String,
     branch: Option<String>,
     model: Option<String>,
+    issue: Option<u64>,
 ) -> Task<Message> {
     let Some(repo_info) = project.repos.get(repo).cloned() else {
         return Task::none();
@@ -919,9 +1219,12 @@ fn spawn_worker(
         worktree.clone(),
     );
     worker.ready = false;
-    worker
-        .inbox
-        .push_back(format!("[from {lead_name}] Your task: {title}\n\n{task}"));
+    worker.inbox.push_back(match issue {
+        Some(number) => {
+            format!("[from {lead_name}] Your task (issue #{number}): {title}\n\n{task}")
+        }
+        None => format!("[from {lead_name}] Your task: {title}\n\n{task}"),
+    });
     worker.push(Who::From(lead_name), format!("{title}\n\n{task}"));
     project.agents.push(worker);
     project.cards.push(Card {
@@ -931,6 +1234,7 @@ fn spawn_worker(
         branch: branch.clone(),
         worktree: worktree.clone(),
         worker: worker_id,
+        issue,
         pr: None,
         column: Column::Working,
         label: "Setting up".to_owned(),

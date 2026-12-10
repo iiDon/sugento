@@ -18,6 +18,9 @@ pub enum Action {
         branch: Option<String>,
         #[serde(default)]
         model: Option<String>,
+        /// The GitHub issue this task belongs to.
+        #[serde(default)]
+        issue: Option<u64>,
     },
     /// Send an important report to whoever the agent reports to.
     Report { text: String },

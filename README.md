@@ -6,7 +6,7 @@
 
 **One chat. A whole team of coding agents.**
 
-Talk to one orchestrator per project. It runs a team lead for every repo, and each lead runs workers that open pull requests, all on the AI subscriptions you already pay for.
+Talk to one orchestrator per project. It writes the plan, keeps it on GitHub as issues, and runs a team lead for every repo with workers that open the pull requests. All on the AI subscriptions you already pay for.
 
 [![Release](https://img.shields.io/github/v/release/iiDon/sugento?color=8B7CF6)](https://github.com/iiDon/sugento/releases)
 [![CI](https://github.com/iiDon/sugento/actions/workflows/ci.yml/badge.svg)](https://github.com/iiDon/sugento/actions/workflows/ci.yml)
@@ -25,21 +25,24 @@ Coding agents are good at one task in one repo. Real products are many tasks acr
 
 Sugento gives that job to agents too:
 
-- **You talk to one agent.** The orchestrator understands the whole project and decides which repo does what.
-- **Every repo has a team lead.** It plans the work, creates GitHub issues and splits them into small tasks.
+- **You talk to one agent.** The orchestrator understands the whole project, writes the plan, and decides which repo does what.
+- **The plan lives on GitHub.** Every repo has a team lead that turns its part of the plan into GitHub issues, one per task, and keeps them up to date.
 - **Workers do the tasks.** Each one gets its own branch and git worktree, opens a pull request, and reports back.
 - **Reports flow up, only when they matter.** Workers report to their lead, leads report to the orchestrator, and the orchestrator tells you what you need to know.
 
 ## Features
 
 - **Live map.** See the orchestrator, every lead, and messages travelling between them.
-- **A board per repo.** Cards move by themselves through *Working*, *Needs you*, *In review* and *Ready to merge*.
+- **Planning and issue management.** The orchestrator plans; leads create, link and close GitHub issues, and every pull request closes its issue.
+- **A board per repo.** Cards move by themselves through *Building*, *Checking*, *Your call* and *Ready to ship*. Show one repo as a big board, or up to three side by side.
+- **Card details.** Click any card for its issue, pull request, checks, worker and latest activity.
 - **Boards you can trust.** Card state comes from GitHub (checks, reviews, conflicts), not from what an agent claims.
 - **Self-healing pull requests.** When CI fails or a reviewer asks for changes, the worker is told and fixes it, up to three tries before it asks you.
 - **Agents talk to each other.** A web worker can ask the API worker for the endpoint it needs.
 - **Uses your subscriptions.** Sugento drives the official command-line tools you are already signed in to. It never sees a password or an API key.
 - **Mix models.** Put your best model on planning and cheaper models on the tasks.
-- **Chat with anyone.** Click the orchestrator, a lead or any card to read its history and write to it.
+- **Chat with anyone.** The chat on the right is the orchestrator. Click a lead on the map, or a card, to talk to that agent instead.
+- **Settings for everything.** Models, how many agents run at once, self-fix tries, permissions, zoom, and adding repos later.
 - **Native and fast.** One small Rust binary. No browser engine, no account, no server.
 
 ### Supported agents
@@ -66,7 +69,7 @@ You also need:
 1. Open Sugento and click **New project**.
 2. Pick one or more repo folders. That is all you need; the defaults handle the rest.
 3. Tell the orchestrator what you want, for example: *"Add gift cards: buy one on the web, redeem it in the mobile app."*
-4. Watch the boards. Answer cards in **Needs you**, and press **Merge** on cards in **Ready to merge**.
+4. Watch the boards. Answer cards in **Your call**, and press **Merge** on cards in **Ready to ship**.
 
 Want to see it first? Run `sugento --demo` to open the app with sample data. Nothing runs and nothing is saved.
 
@@ -86,7 +89,7 @@ Each agent turn is one run of the official command-line tool (`claude -p` or `co
 
 ````
 ```sugento
-[{"do":"spawn","title":"Redeem screen","task":"…","branch":"redeem-screen","model":"claude:haiku"},
+[{"do":"spawn","title":"Redeem screen","task":"…","issue":12,"branch":"redeem-screen","model":"claude:haiku"},
  {"do":"report","text":"API endpoints are merged."}]
 ```
 ````
@@ -95,23 +98,36 @@ Each agent turn is one run of the official command-line tool (`claude -p` or `co
 | --- | --- | --- |
 | `tell` | everyone | Sends a message to any agent by address (`chief`, `lead:web`, `worker:7`) |
 | `report` | leads, workers | Sends an important report one level up |
-| `spawn` | leads | Starts a worker on a new branch and worktree, and adds a card |
-| `ask_user` | everyone | Moves the card to *Needs you* and waits for your answer |
+| `spawn` | leads | Starts a worker on a new branch and worktree for one issue, and adds a card |
+| `ask_user` | everyone | Moves the card to *Your call* and waits for your answer |
 | `done` | workers | Marks the task finished once the pull request is open |
 
 Every 30 seconds Sugento asks GitHub for the state of each pull request and moves the cards to match.
 
-## Advanced settings
+### The four columns
 
-Hidden by default, one click away in the new-project form:
+| Column | A card is here when |
+| --- | --- |
+| Building | An agent is writing the code |
+| Checking | The pull request is open; checks and review are running |
+| Your call | It needs a decision from you: a question, a closed pull request, or a problem the worker could not fix by itself |
+| Ready to ship | Everything is green; press Merge |
+
+<img src="docs/card-details.png" alt="Card details popup" width="100%">
+
+## Settings
+
+The first run needs no setup. Everything else is in **Settings**, one click away:
 
 | Setting | Default | Notes |
 | --- | --- | --- |
 | Orchestrator and lead model | `claude:fable` | Written as `tool:model`, for example `codex` or `claude:opus` |
 | Worker models | `claude:haiku, claude:sonnet` | Leads pick one per task; the first is the default |
+| Agents at the same time | 5 | Lower is gentler on your usage limits |
+| Self-fix tries | 3 | How often a worker fixes its own pull request before the card becomes your call |
 | Full access | Off | Off: agents may read and edit files and run `git` and `gh`. On: agents may run any command without asking, which they need to run your tests |
-
-Up to five agents run at the same time, to protect your usage limits.
+| Zoom | 100% | Fit more boards on screen |
+| Repos | | Add a repo to a project at any time |
 
 ## Build from source
 
@@ -127,6 +143,7 @@ Needs [Rust](https://rustup.rs) 1.88 or newer. Run the tests with `cargo test`.
 
 - Gemini CLI support
 - Custom board columns
+- Open the pull request and issue in the browser from a card
 - Clean up worktrees after merge
 - Other issue trackers besides GitHub
 - Signed installers for Windows, macOS and Linux
