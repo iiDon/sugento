@@ -1913,7 +1913,7 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     .padding(z(12.0) * (1.0 - k))
     .clip(true)
     .style(panel(
-        mix(CARD, mix(tint, Color::WHITE, 0.5), k).scale_alpha(fade),
+        mix(crate::style::TASK, mix(tint, Color::WHITE, 0.5), k).scale_alpha(fade),
         tint.scale_alpha(fade),
         12.0 - 6.0 * k,
     ));
@@ -2299,9 +2299,9 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         );
     }
     let divider = if item.column == Lane::NeedsYou {
-        mix(LINE, RED, 0.35)
+        mix(crate::style::TASK_LINE, RED, 0.35)
     } else {
-        LINE
+        crate::style::TASK_LINE
     };
     // An agent that waits for the user shows its question on the card,
     // with buttons to answer on the spot.

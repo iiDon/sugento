@@ -12,6 +12,11 @@ pub const PANEL: Color = Color::from_rgb(0.063, 0.078, 0.110);
 pub const LANE: Color = Color::from_rgb(0.055, 0.070, 0.100);
 pub const CARD: Color = Color::from_rgb(0.086, 0.106, 0.149);
 pub const CARD_HOVER: Color = Color::from_rgb(0.110, 0.133, 0.184);
+/// A task card on a board: a flat, neutral dark grey.
+pub const TASK: Color = Color::from_rgb(0.112, 0.114, 0.122);
+pub const TASK_HOVER: Color = Color::from_rgb(0.140, 0.142, 0.152);
+/// The thin edge of a task card.
+pub const TASK_LINE: Color = Color::from_rgb(0.185, 0.188, 0.204);
 pub const LINE: Color = Color::from_rgb(0.145, 0.173, 0.231);
 pub const TEXT: Color = Color::from_rgb(0.918, 0.929, 0.953);
 pub const MUTED: Color = Color::from_rgb(0.545, 0.584, 0.659);
@@ -84,26 +89,26 @@ pub fn card(
         let accent = column_color(column);
         let alert = column == Column::NeedsYou;
         let mut fill = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            CARD_HOVER
+            TASK_HOVER
         } else {
-            CARD
+            TASK
         };
         if alert {
-            fill = mix(fill, RED, 0.10);
+            fill = mix(fill, RED, 0.13);
         }
         fill = mix(fill, accent, 0.14 * glow);
         let base = if selected {
             VIOLET
         } else if alert {
-            mix(LINE, RED, 0.6)
+            mix(TASK_LINE, RED, 0.55)
         } else {
-            LINE
+            TASK_LINE
         };
         let outline = mix(base, accent, glow.max(0.45 * pulse));
         button::Style {
             background: Some(Background::Color(fill)),
             text_color: TEXT,
-            border: border(outline, if selected { 1.5 } else { 1.0 + glow }, 12.0),
+            border: border(outline, if selected { 1.5 } else { 1.0 + glow }, 14.0),
             shadow: iced::Shadow {
                 color: accent.scale_alpha(0.5 * glow + 0.18 * pulse),
                 offset: iced::Vector::ZERO,
