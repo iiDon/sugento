@@ -193,6 +193,13 @@ I have briefed all three leads. They are opening the GitHub issues now.",
         );
         worker.busy = column == Column::Working;
         worker.activity = label.to_owned();
+        if label == "Input needed" {
+            worker.needs_user = true;
+            worker.push(
+                Who::Agent,
+                "Needs you: Two layouts fit the design. May I use the wide one and delete the old image files?",
+            );
+        }
         project.agents.push(worker);
         let failing = label == "CI failing";
         project.cards.push(Card {

@@ -35,6 +35,7 @@ pub enum Icon {
     ChevronRight,
     PanelLeft,
     PanelRight,
+    Fit,
 }
 
 macro_rules! icon_svg {
@@ -52,6 +53,9 @@ fn source(icon: Icon) -> &'static str {
         Icon::Plus => icon_svg!(r#"<path d="M12 5v14M5 12h14"/>"#),
         Icon::Up => icon_svg!(r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#),
         Icon::Down => icon_svg!(r#"<path d="M12 5v14M6 13l6 6 6-6"/>"#),
+        Icon::Fit => icon_svg!(
+            r#"<path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/>"#
+        ),
         Icon::PanelLeft => {
             icon_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>"#)
         }

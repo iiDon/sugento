@@ -111,7 +111,7 @@ pub struct Ghost {
 }
 
 /// How long a leaving card's outline takes to fade.
-const GHOST: Duration = Duration::from_millis(1500);
+const GHOST: Duration = Duration::from_millis(1750);
 /// Seconds a card takes to slide into a new column.
 const ARRIVE: f32 = 0.5;
 
@@ -162,6 +162,8 @@ pub struct Settings {
     pub saved: bool,
     /// The delete button was pressed once; the next press deletes.
     pub confirm_delete: bool,
+    /// Which page of the settings is open.
+    pub page: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +175,8 @@ pub enum Message {
     ClosePopup,
     /// Open the chat with an agent and close any popup.
     ChatWith(AgentId),
+    /// Answer an agent that is waiting for the user, straight from its card.
+    Answer(AgentId, String),
     OpenSettings,
     CloseSettings,
     SetName(String),
@@ -225,6 +229,14 @@ pub enum Message {
     Wheel(f32),
     /// The cards of one column (repo, column) were scrolled this far down.
     LaneScrolled(usize, Column, f32),
+    /// Open a page of the settings.
+    SettingsPage(usize),
+    /// Pick the model of the orchestrator and leads; saved at once.
+    PickChief(String),
+    /// Add or drop a worker model; saved at once.
+    ToggleWorker(String),
+    /// Zoom the boards so that all of them fit in the window.
+    FitBoard,
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -281,6 +293,13 @@ pub struct App {
     panning: bool,
     grabbed: Option<Side>,
     ctrl: bool,
+    /// The board zoom at which every board fits the window, as worked out
+    /// the last time the boards were drawn.
+    pub fit: std::cell::Cell<f32>,
+    /// False when the open project's list of repos is folded away.
+    pub tree_open: bool,
+    /// How far that list is unfolded (0 to 1), while it slides.
+    pub tree: f32,
     /// How far each column's cards are scrolled down.
     lane_at: HashMap<(usize, Column), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
@@ -343,6 +362,9 @@ impl App {
             panning: false,
             grabbed: None,
             ctrl: false,
+            fit: std::cell::Cell::new(1.0),
+            tree_open: true,
+            tree: 1.0,
             lane_at: HashMap::new(),
             panes: [1.0, 1.0],
             board_at: iced::widget::scrollable::AbsoluteOffset::default(),
@@ -668,7 +690,7 @@ impl App {
                     g.repo,
                     g.column,
                     g.card,
-                    (g.at.elapsed().as_secs_f32() / 1.3).min(1.0),
+                    (g.at.elapsed().as_secs_f32() / 1.6).min(1.0),
                 )
             })
             .collect()
@@ -892,6 +914,7 @@ impl App {
                     | Message::ChatWith(_)
                     | Message::OpenSettings
                     | Message::CloseSettings
+                    | Message::SettingsPage(_)
                     | Message::ExitDemo
                     | Message::Mouse(_)
                     | Message::Ctrl(_)
@@ -899,6 +922,7 @@ impl App {
                     | Message::BoardScrolled(_)
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
+                    | Message::FitBoard
                     | Message::Zoom(_)
                     | Message::Grab(_)
                     | Message::Copy(_)
@@ -915,6 +939,8 @@ impl App {
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 self.births.retain(|birth| birth.at.elapsed() < BIRTH);
+                let goal = if self.tree_open { 1.0 } else { 0.0 };
+                self.tree += (goal - self.tree).clamp(-0.14, 0.14);
                 // Side panes slide open and shut.
                 for (pane, open) in [self.state.sidebar_open, self.state.chat_open]
                     .into_iter()
@@ -982,6 +1008,14 @@ impl App {
             Message::LaneScrolled(repo, column, at) => {
                 self.lane_at.insert((repo, column), at);
                 Task::none()
+            }
+            Message::FitBoard => {
+                self.state.board_zoom = self.fit.get();
+                self.save();
+                iced::widget::operation::scroll_to(
+                    BOARD,
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                )
             }
             Message::TogglePane(side) => {
                 match side {
@@ -1095,6 +1129,7 @@ impl App {
                     error: None,
                     saved: false,
                     confirm_delete: false,
+                    page: 0,
                 });
                 Task::none()
             }
@@ -1103,6 +1138,40 @@ impl App {
                 Task::none()
             }
             Message::SetName(value) => self.edit_settings(|s| s.name = value),
+            Message::SettingsPage(page) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.page = page;
+                }
+                Task::none()
+            }
+            Message::PickChief(spec) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.chief = spec;
+                }
+                self.save_settings();
+                Task::none()
+            }
+            Message::ToggleWorker(spec) => {
+                if let Some(settings) = &mut self.settings {
+                    let mut picked: Vec<String> = settings
+                        .workers
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if let Some(at) = picked.iter().position(|s| *s == spec) {
+                        // The team always keeps at least one worker model.
+                        if picked.len() > 1 {
+                            picked.remove(at);
+                        }
+                    } else {
+                        picked.push(spec);
+                    }
+                    settings.workers = picked.join(", ");
+                }
+                self.save_settings();
+                Task::none()
+            }
             Message::SetChief(value) => self.edit_settings(|s| s.chief = value),
             Message::SetWorkers(value) => self.edit_settings(|s| s.workers = value),
             Message::SaveSettings => {
@@ -1181,6 +1250,16 @@ impl App {
             }
             Message::SelectProject(index) => {
                 if index < self.state.projects.len() {
+                    // A click on the project that is already open, showing
+                    // all its boards, folds or unfolds its list of repos.
+                    let same = self.state.current == Some(index)
+                        && self.form.is_none()
+                        && self.settings.is_none();
+                    if same && self.focus.is_none() {
+                        self.tree_open = !self.tree_open;
+                    } else {
+                        self.tree_open = true;
+                    }
                     self.state.current = Some(index);
                     self.form = None;
                     self.settings = None;
@@ -1320,6 +1399,7 @@ impl App {
                 Task::none()
             }
             Message::Send => self.send(),
+            Message::Answer(id, text) => self.answer(id, &text),
             Message::Stop(id) => {
                 let Some(pi) = self.state.current else {
                     return Task::none();
@@ -1624,15 +1704,23 @@ impl App {
     }
 
     /// The user wrote to the picked agent.
+    /// Sends what is typed in the chat box to the agent that is open there.
     fn send(&mut self) -> Task<Message> {
         let text = self.input.trim().to_owned();
-        let (Some(pi), Some(id)) = (self.state.current, self.selected) else {
+        match self.selected {
+            Some(id) if !text.is_empty() => {
+                self.input.clear();
+                self.answer(id, &text)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Gives an agent a message from the user and lets it carry on.
+    fn answer(&mut self, id: AgentId, text: &str) -> Task<Message> {
+        let Some(pi) = self.state.current else {
             return Task::none();
         };
-        if text.is_empty() {
-            return Task::none();
-        }
-        self.input.clear();
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
@@ -1642,7 +1730,7 @@ impl App {
             card.needs_user = false;
             card.fix_attempts = 0;
         }
-        project.deliver(id, "user", &text);
+        project.deliver(id, "user", text);
         self.after_change(pi)
     }
 

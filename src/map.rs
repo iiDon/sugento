@@ -27,7 +27,10 @@ pub struct Node {
     pub id: AgentId,
     pub x: f32,
     pub title: String,
-    pub subtitle: String,
+    /// What the agent is doing, in a word: shown as a coloured chip.
+    pub state: String,
+    /// A second, grey chip: the model, or how many tasks.
+    pub info: String,
     pub mood: Mood,
     pub selected: bool,
     /// Drawn fainter: the repo's board is not on screen right now.
@@ -448,9 +451,11 @@ fn draw_node(
         );
     }
 
+    // The name, and under it two small chips: what it is doing, and its
+    // model or number of tasks.
     let left = center.x + orbit + if is_chief { 16.0 } else { 14.0 };
-    let (title_size, gap) = if is_chief { (17.0, 21.0) } else { (14.0, 18.0) };
-    let top = center.y - (title_size + 14.0) / 2.0 - 2.0;
+    let title_size = if is_chief { 17.0 } else { 14.0 };
+    let top = center.y - (title_size + 26.0) / 2.0;
     frame.fill_text(canvas::Text {
         content: node.title.clone(),
         position: Point::new(left, top),
@@ -462,15 +467,53 @@ fn draw_node(
     let status_color: Color = match node.mood {
         Mood::NeedsUser => ORANGE,
         Mood::Busy => BLUE,
-        Mood::Idle => MUTED,
+        Mood::Idle => GREEN,
     };
-    frame.fill_text(canvas::Text {
-        content: node.subtitle.clone(),
-        position: Point::new(left, top + gap),
-        color: status_color.scale_alpha(fade),
-        size: 12.0.into(),
-        ..canvas::Text::default()
-    });
+    let row = top + title_size + 8.0;
+    let mut x = left;
+    for (label, color, with_dot) in [
+        (&node.state, status_color, true),
+        (&node.info, MUTED, false),
+    ] {
+        if label.is_empty() {
+            continue;
+        }
+        let lead_in = if with_dot { 17.0 } else { 8.0 };
+        let wide = lead_in + label.chars().count() as f32 * 6.1 + 8.0;
+        let chip =
+            Path::rounded_rectangle(Point::new(x, row), iced::Size::new(wide, 18.0), 9.0.into());
+        frame.fill(&chip, mix(BG, color, 0.16).scale_alpha(fade));
+        frame.stroke(
+            &chip,
+            Stroke::default()
+                .with_color(color.scale_alpha(0.35 * fade))
+                .with_width(1.0),
+        );
+        if with_dot {
+            // The dot beats while the agent works.
+            let beat = if node.mood == Mood::Busy {
+                (time * 5.0).sin() * 0.5 + 0.5
+            } else {
+                0.0
+            };
+            frame.fill(
+                &Path::circle(Point::new(x + 9.0, row + 9.0), 3.0 + 2.5 * beat),
+                color.scale_alpha(0.25 * fade),
+            );
+            frame.fill(
+                &Path::circle(Point::new(x + 9.0, row + 9.0), 3.0),
+                color.scale_alpha(fade),
+            );
+        }
+        frame.fill_text(canvas::Text {
+            content: label.clone(),
+            position: Point::new(x + lead_in, row + 2.5),
+            color: mix(color, TEXT, 0.35).scale_alpha(fade),
+            size: 11.0.into(),
+            ..canvas::Text::default()
+        });
+        x += wide + 6.0;
+    }
 }
 
 /// A worker is born. `p` goes from 0 to 1:
@@ -618,6 +661,8 @@ pub struct Cheer {
     pub slot: Rectangle,
     /// How far the celebration has come (0 to 1).
     pub t: f32,
+    /// The team lead the finished work reports to.
+    pub lead: Point,
 }
 
 /// Lies on top of the map and the boards. Draws the sparks that fly into the
@@ -652,94 +697,201 @@ impl canvas::Program<Message> for Sparks {
     }
 }
 
-/// Task done: the card turns green, a check mark pops, a ring spreads and
-/// confetti flies up and falls.
+/// Draws the first `length` pixels of a line through `points`.
+fn trail(points: &[Point], length: f32) -> Path {
+    Path::new(|builder| {
+        let mut left = length;
+        let Some(first) = points.first() else {
+            return;
+        };
+        builder.move_to(*first);
+        for pair in points.windows(2) {
+            let step = pair[0].distance(pair[1]);
+            if step >= left {
+                let k = if step > 0.0 { left / step } else { 0.0 };
+                builder.line_to(Point::new(
+                    pair[0].x + (pair[1].x - pair[0].x) * k,
+                    pair[0].y + (pair[1].y - pair[0].y) * k,
+                ));
+                return;
+            }
+            builder.line_to(pair[1]);
+            left -= step;
+        }
+    })
+}
+
+/// Half of a rounded box's outline: from the middle of the top edge round
+/// one side to the middle of the bottom edge. `side` is 1 for the right
+/// half and -1 for the left.
+fn half_outline(slot: Rectangle, side: f32) -> Vec<Point> {
+    let r = 12.0;
+    let mid = slot.x + slot.width / 2.0;
+    let edge = mid + side * slot.width / 2.0;
+    let (top, bottom) = (slot.y, slot.y + slot.height);
+    let mut points = vec![Point::new(mid, top), Point::new(edge - side * r, top)];
+    for step in 1..=6 {
+        let angle = step as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
+        points.push(Point::new(
+            edge - side * r + side * r * angle.sin(),
+            top + r - r * angle.cos(),
+        ));
+    }
+    points.push(Point::new(edge, bottom - r));
+    for step in 1..=6 {
+        let angle = step as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
+        points.push(Point::new(
+            edge - side * r + side * r * angle.cos(),
+            bottom - r + r * angle.sin(),
+        ));
+    }
+    points.push(Point::new(mid, bottom));
+    points
+}
+
+/// Task done. A green line runs round the card from the top, a ring and a
+/// check mark draw themselves, and then the finished work rises as a green
+/// spark to its team lead.
 fn draw_cheer(frame: &mut Frame, cheer: &Cheer) {
     let t = cheer.t;
     if t <= 0.0 || t >= 1.0 {
         return;
     }
+    let part = |from: f32, to: f32| ((t - from) / (to - from)).clamp(0.0, 1.0);
+    let ease = |k: f32| 1.0 - (1.0 - k).powi(3);
     let slot = cheer.slot;
-    let left = 1.0 - t;
     let center = Point::new(slot.x + slot.width / 2.0, slot.y + slot.height / 2.0);
+    let bright = mix(GREEN, Color::WHITE, 0.45);
+    // Everything on the card fades while the spark leaves.
+    let leave = part(0.7, 1.0);
+    let seen = (1.0 - leave * 2.2).max(0.0);
+
+    // 1. The card fills softly with green and its outline lights up.
+    let around = ease(part(0.0, 0.3));
     let shape = Path::rounded_rectangle(
         Point::new(slot.x, slot.y),
         iced::Size::new(slot.width, slot.height),
         12.0.into(),
     );
-    frame.fill(&shape, GREEN.scale_alpha(0.22 * left));
-    frame.stroke(
-        &shape,
-        Stroke::default()
-            .with_color(GREEN.scale_alpha(left))
-            .with_width(1.0 + 2.0 * left),
-    );
-    // Two rings spread out.
-    let out = 1.0 - left.powi(3);
-    for (reach, alpha) in [(110.0, 0.8), (70.0, 0.45)] {
-        frame.stroke(
-            &Path::circle(center, 18.0 + reach * out),
-            Stroke::default()
-                .with_color(GREEN.scale_alpha(alpha * left * left))
-                .with_width(2.5),
-        );
-    }
-    // Confetti: up and out first, then gravity pulls it down.
-    let colors = [GREEN, VIOLET, BLUE, ORANGE, Color::WHITE];
-    for bit in 0..34 {
-        let seed = bit as f32;
-        let angle = -std::f32::consts::FRAC_PI_2 + ((seed * 0.618).fract() - 0.5) * 2.6;
-        let speed = 150.0 + (seed * 37.0) % 170.0;
-        let at = Point::new(
-            center.x + angle.cos() * speed * t,
-            center.y + angle.sin() * speed * t + 330.0 * t * t,
-        );
-        let color = colors[bit % colors.len()];
-        let size = 2.2 + (bit % 3) as f32;
-        let turn = seed + t * (6.0 + (bit % 4) as f32 * 3.0);
-        // A small strip that tumbles: drawn as a short thick line.
-        let tip = Point::new(
-            at.x + turn.cos() * size * 1.6,
-            at.y + turn.sin() * size * 1.6,
-        );
-        let tail = Point::new(
-            at.x - turn.cos() * size * 1.6,
-            at.y - turn.sin() * size * 1.6,
-        );
-        frame.stroke(
-            &Path::line(tail, tip),
-            Stroke::default()
-                .with_color(color.scale_alpha(left.powf(0.6)))
-                .with_width(size),
-        );
-    }
-    // The check mark pops: a little too big first, then it settles.
-    let pop = if t < 0.16 {
-        t / 0.16 * 1.25
-    } else if t < 0.3 {
-        1.25 - (t - 0.16) / 0.14 * 0.25
-    } else {
-        1.0
-    };
-    let seen = ((1.0 - t) / 0.25).min(1.0);
     frame.fill(
-        &Path::circle(center, 34.0 * pop),
-        GREEN.scale_alpha(0.22 * seen),
+        &shape,
+        mix(BG, GREEN, 0.16).scale_alpha(0.92 * around * seen),
     );
-    frame.fill(&Path::circle(center, 24.0 * pop), GREEN.scale_alpha(seen));
-    let mark = Path::new(|builder| {
-        builder.move_to(Point::new(center.x - 10.0 * pop, center.y + 1.0 * pop));
-        builder.line_to(Point::new(center.x - 3.0 * pop, center.y + 8.0 * pop));
-        builder.line_to(Point::new(center.x + 11.0 * pop, center.y - 7.0 * pop));
-    });
-    frame.stroke(
-        &mark,
-        Stroke::default()
-            .with_color(BG.scale_alpha(seen))
-            .with_width(4.5 * pop)
-            .with_line_cap(canvas::LineCap::Round)
-            .with_line_join(canvas::LineJoin::Round),
-    );
+    let reach = (slot.width + slot.height) * around;
+    for side in [1.0, -1.0] {
+        let line = trail(&half_outline(slot, side), reach);
+        frame.stroke(
+            &line,
+            Stroke::default()
+                .with_color(GREEN.scale_alpha(0.25 * seen))
+                .with_width(6.0)
+                .with_line_cap(canvas::LineCap::Round),
+        );
+        frame.stroke(
+            &line,
+            Stroke::default()
+                .with_color(bright.scale_alpha(seen))
+                .with_width(2.0)
+                .with_line_cap(canvas::LineCap::Round),
+        );
+    }
+
+    // 2. A ring draws itself, then the check mark inside it.
+    let ring = ease(part(0.16, 0.46));
+    if ring > 0.0 && seen > 0.0 {
+        frame.fill(
+            &Path::circle(center, 30.0),
+            GREEN.scale_alpha(0.10 * ring * seen),
+        );
+        let circle = Path::new(|builder| {
+            builder.arc(canvas::path::Arc {
+                center,
+                radius: 22.0,
+                start_angle: iced::Radians(-std::f32::consts::FRAC_PI_2),
+                end_angle: iced::Radians(
+                    -std::f32::consts::FRAC_PI_2 + ring * std::f32::consts::TAU,
+                ),
+            });
+        });
+        frame.stroke(
+            &circle,
+            Stroke::default()
+                .with_color(bright.scale_alpha(seen))
+                .with_width(3.0)
+                .with_line_cap(canvas::LineCap::Round),
+        );
+    }
+    let tick = ease(part(0.4, 0.6));
+    if tick > 0.0 && seen > 0.0 {
+        let mark = [
+            Point::new(center.x - 9.5, center.y + 0.5),
+            Point::new(center.x - 3.0, center.y + 7.5),
+            Point::new(center.x + 10.5, center.y - 7.0),
+        ];
+        frame.stroke(
+            &trail(&mark, 30.0 * tick),
+            Stroke::default()
+                .with_color(Color::WHITE.scale_alpha(seen))
+                .with_width(3.5)
+                .with_line_cap(canvas::LineCap::Round)
+                .with_line_join(canvas::LineJoin::Round),
+        );
+    }
+    // A few small stars twinkle once the check is there.
+    let twinkle = part(0.5, 0.78);
+    if twinkle > 0.0 && twinkle < 1.0 {
+        let size = (twinkle * std::f32::consts::PI).sin();
+        for (dx, dy, big) in [
+            (-0.34, -0.26, 6.0),
+            (0.36, -0.2, 4.5),
+            (0.3, 0.28, 5.5),
+            (-0.3, 0.26, 4.0),
+        ] {
+            let at = Point::new(center.x + dx * slot.width, center.y + dy * slot.height);
+            let arm = big * size;
+            let star = Path::new(|builder| {
+                builder.move_to(Point::new(at.x, at.y - arm));
+                builder.quadratic_curve_to(at, Point::new(at.x + arm, at.y));
+                builder.quadratic_curve_to(at, Point::new(at.x, at.y + arm));
+                builder.quadratic_curve_to(at, Point::new(at.x - arm, at.y));
+                builder.quadratic_curve_to(at, Point::new(at.x, at.y - arm));
+            });
+            frame.fill(&star, bright.scale_alpha(size));
+        }
+    }
+
+    // 3. The finished work rises to its team lead as a green spark.
+    if leave > 0.0 {
+        let c1 = Point::new(center.x, center.y - 90.0);
+        let c2 = Point::new(cheer.lead.x, cheer.lead.y + 120.0);
+        let at = leave * leave * (3.0 - 2.0 * leave);
+        for tail in (1..14).rev() {
+            let behind = at - tail as f32 * 0.02;
+            if behind < 0.0 {
+                continue;
+            }
+            let fade = 1.0 - tail as f32 / 14.0;
+            frame.fill(
+                &Path::circle(bezier(center, c1, c2, cheer.lead, behind), 1.2 + 4.4 * fade),
+                GREEN.scale_alpha(fade * fade * 0.85),
+            );
+        }
+        let head = bezier(center, c1, c2, cheer.lead, at);
+        frame.fill(&Path::circle(head, 18.0), GREEN.scale_alpha(0.12));
+        frame.fill(&Path::circle(head, 11.0), GREEN.scale_alpha(0.25));
+        frame.fill(&Path::circle(head, 5.0), bright);
+        frame.fill(&Path::circle(head, 2.3), Color::WHITE);
+        // The lead lights up as it arrives.
+        let arrive = part(0.9, 1.0);
+        if arrive > 0.0 {
+            frame.stroke(
+                &Path::circle(cheer.lead, LEAD_R + 6.0 + 18.0 * arrive),
+                Stroke::default()
+                    .with_color(GREEN.scale_alpha(0.9 * (1.0 - arrive * 0.5)))
+                    .with_width(2.5),
+            );
+        }
+    }
 }
 
 fn draw_spark(frame: &mut Frame, spark: &Spark) {

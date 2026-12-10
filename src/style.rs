@@ -152,6 +152,36 @@ pub fn ghost(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
+/// A row in the project list: lights up under the mouse, and is tinted
+/// when it is the one that is open.
+pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let fill = match (active, hover) {
+            (true, true) => VIOLET.scale_alpha(0.24),
+            (true, false) => VIOLET.scale_alpha(0.16),
+            (false, true) => Color::WHITE.scale_alpha(0.07),
+            (false, false) => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(fill)),
+            text_color: if active || hover { TEXT } else { MUTED },
+            border: border(
+                if active {
+                    VIOLET.scale_alpha(0.45)
+                } else if hover {
+                    Color::WHITE.scale_alpha(0.08)
+                } else {
+                    Color::TRANSPARENT
+                },
+                1.0,
+                9.0,
+            ),
+            ..button::Style::default()
+        }
+    }
+}
+
 pub fn mix(a: Color, b: Color, amount: f32) -> Color {
     Color::from_rgba(
         a.r + (b.r - a.r) * amount,

@@ -16,7 +16,7 @@ use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::style::CLAUDE;
 use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
-    column_color, ghost, input, line, mix, panel, solid,
+    column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::{App, BOARD, Form, Message, SHRINK, Settings, Side};
 use iced::widget::text::Span;
@@ -28,7 +28,7 @@ const PAD: f32 = 20.0;
 const GAP: f32 = 20.0;
 /// A board narrower than this shows its four lanes two by two.
 const WIDE_BOARD: f32 = 780.0;
-const MIN_BOARD: f32 = 380.0;
+const MIN_BOARD: f32 = 500.0;
 /// "All" shows at most this many boards side by side.
 const MAX_BOARDS: usize = 3;
 
@@ -234,7 +234,7 @@ fn sidebar(app: &App) -> El<'_> {
             item = item.push(pill(waiting.to_string(), ORANGE));
         }
         if many {
-            let arrow = if active {
+            let arrow = if active && app.tree_open {
                 Icon::ChevronDown
             } else {
                 Icon::ChevronRight
@@ -244,9 +244,10 @@ fn sidebar(app: &App) -> El<'_> {
         let head = button(item)
             .width(Fill)
             .padding([8, 8])
-            .style(ghost(whole))
+            .style(nav(whole))
             .on_press(Message::SelectProject(index));
-        if !(active && many) {
+        let unfolded = app.tree * app.tree * (3.0 - 2.0 * app.tree);
+        if !(active && many) || unfolded < 0.01 {
             list = list.push(head);
             continue;
         }
@@ -272,14 +273,21 @@ fn sidebar(app: &App) -> El<'_> {
                 None => MUTED,
             };
             let mut line = row![
-                dot(state),
+                // A short twig from the tree line to the row.
+                container(rule::horizontal(1).style(line)).width(10),
+                container(dot(state)).center_x(16).center_y(16).style(panel(
+                    state.scale_alpha(0.16),
+                    state.scale_alpha(0.4),
+                    8.0
+                )),
                 text(&repo.name)
                     .size(13)
+                    .font(if picked { bold() } else { iced::Font::DEFAULT })
                     .color(if picked { TEXT } else { MUTED })
                     .width(Fill)
                     .wrapping(text::Wrapping::None)
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Center);
             if asks > 0 {
                 line = line.push(pill(asks.to_string(), RED));
@@ -292,8 +300,13 @@ fn sidebar(app: &App) -> El<'_> {
             branches = branches.push(
                 button(line)
                     .width(Fill)
-                    .padding([7, 10])
-                    .style(ghost(picked))
+                    .padding(Padding {
+                        top: 7.0,
+                        bottom: 7.0,
+                        left: 0.0,
+                        right: 10.0,
+                    })
+                    .style(nav(picked))
                     .on_press(Message::SelectRepo(index, place)),
             );
         }
@@ -303,12 +316,18 @@ fn sidebar(app: &App) -> El<'_> {
                 .height(Length::Fixed(project.repos.len() as f32 * 35.0 - 6.0)),
             branches
         ]
-        .spacing(8)
+        .spacing(0)
         .height(Length::Shrink)
         .padding(Padding {
             left: 22.0,
+            right: 6.0,
             ..Padding::ZERO
         });
+        // The list of repos slides open and shut.
+        let full = project.repos.len() as f32 * 35.0;
+        let tree = container(tree)
+            .height(Length::Fixed(full * unfolded))
+            .clip(true);
         list = list.push(
             container(column![head, tree].spacing(4))
                 .padding(Padding {
@@ -550,7 +569,7 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
         Item::Gone(_, t, how) => {
             // A merged card keeps its place while it celebrates.
             let wait = if *how == Left::Shipped {
-                0.95
+                1.25
             } else {
                 SHRINK + 0.15
             };
@@ -683,7 +702,12 @@ fn sparks(
             from,
             Some(card),
         ) {
-            cheers.push(Cheer { slot, t });
+            let x = lead_x(project, shown, repo, width, board_width);
+            cheers.push(Cheer {
+                slot,
+                t,
+                lead: iced::Point::new(x, map::LEAD_Y),
+            });
         }
     }
     Sparks {
@@ -716,6 +740,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         stats,
         space::horizontal(),
         switcher(app, project),
+        icon_button(Icon::Fit, Message::FitBoard),
         icon_button(Icon::Refresh, Message::PollGithub),
         icon_button(Icon::Settings, Message::OpenSettings),
         icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
@@ -728,6 +753,19 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let width = ((size.width - 2.0 * PAD) / z(1.0)).max(MIN_BOARD);
         let shown = shown_repos(app, project);
         let boards_count = shown.len().max(1) as f32;
+        // Remember the zoom at which every board would fit side by side
+        // and in height, for the Fit button.
+        let needed = boards_count * MIN_BOARD + (boards_count - 1.0) * GAP;
+        let rows = if project.lanes.iter().filter(|lane| lane.shown).count() > 2 {
+            2.0
+        } else {
+            1.0
+        };
+        let tall = map::HEIGHT + rows * MIN_LANE_H + 8.0;
+        let fit = ((size.width - 2.0 * PAD) / needed)
+            .min((size.height - 2.0 * PAD) / tall)
+            .clamp(0.5, 1.0);
+        app.fit.set((fit * 20.0).floor() / 20.0);
         let board_width = ((width - (boards_count - 1.0) * GAP) / boards_count).max(MIN_BOARD);
         // With all lanes in one row, a board stops growing once its lanes
         // are wide enough.
@@ -821,7 +859,8 @@ fn map_canvas<'a>(
             id: agent.id,
             x,
             title: repo.name.clone(),
-            subtitle: format!("{workers} tasks  ·  {}", state_word(agent)),
+            state: state_word(agent).to_owned(),
+            info: format!("{workers} {}", if workers == 1 { "task" } else { "tasks" }),
             mood: mood(agent),
             selected: app.selected == Some(agent.id),
             dim: !shown.contains(&index),
@@ -837,7 +876,8 @@ fn map_canvas<'a>(
         id: agent.id,
         x: width / 2.0,
         title: "Orchestrator".to_owned(),
-        subtitle: format!("{}  ·  {}", agent.spec.label(), state_word(agent)),
+        state: state_word(agent).to_owned(),
+        info: agent.spec.label(),
         mood: mood(agent),
         selected: app.selected == Some(agent.id),
         dim: false,
@@ -1002,7 +1042,8 @@ fn board<'a>(
                         Left::Moved if t < SHRINK => 1.0,
                         Left::Moved => 0.0,
                         Left::Removed => (1.0 - (t - SHRINK) / 0.3).clamp(0.0, 1.0),
-                        Left::Shipped => (1.0 - t / 1.1).clamp(0.0, 1.0),
+                        // The celebration is drawn on top; the place only stays open.
+                        Left::Shipped => 0.0,
                     };
                     let tint = if how == Left::Shipped { GREEN } else { tint };
                     let wide = z(lane_width - 24.0);
@@ -1070,7 +1111,8 @@ fn board<'a>(
         .padding(z(1.0))
         .clip(true)
         .style(move |_| container::Style {
-            background: Some(iced::Background::Color(LANE)),
+            // A shade lighter than the area around the boards.
+            background: Some(iced::Background::Color(mix(PANEL, Color::WHITE, 0.03))),
             border: iced::Border {
                 color: mix(LINE, VIOLET, lit),
                 width: 1.0 + lit,
@@ -1198,7 +1240,8 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let label: String = if reviewing {
         "Lead is reviewing".to_owned()
     } else if ready {
-        "All green · your merge".to_owned()
+        // The Merge button says it all; the room goes to the numbers.
+        String::new()
     } else {
         item.label.clone()
     };
@@ -1228,11 +1271,17 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         foot = foot.push(
             button({
                 let ink = if reviewing { MUTED } else { Color::BLACK };
-                row![icon(Icon::Merge, z(15.0), ink), text("Merge").size(z(13.0))]
-                    .spacing(z(8.0))
-                    .align_y(Center)
+                row![
+                    icon(Icon::Merge, z(13.0), ink),
+                    text("Merge")
+                        .size(z(12.0))
+                        .font(bold())
+                        .wrapping(text::Wrapping::None)
+                ]
+                .spacing(z(6.0))
+                .align_y(Center)
             })
-            .padding([z(5.0), z(10.0)])
+            .padding([z(3.0), z(9.0)])
             .style(move |theme, status| {
                 if reviewing {
                     ghost(true)(theme, status)
@@ -1256,6 +1305,91 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         LINE
     };
+    // An agent that waits for the user shows its question on the card,
+    // with buttons to answer on the spot.
+    let asking = project
+        .agent(item.worker)
+        .filter(|agent| item.needs_user && agent.needs_user);
+    let (top, foot) = match asking {
+        None => (top, foot),
+        Some(agent) => {
+            let question = agent
+                .transcript
+                .iter()
+                .rev()
+                .find_map(|entry| entry.text.strip_prefix("Needs you: "))
+                .unwrap_or("This worker needs your answer.");
+            let reply = |label: &'a str, tint: Color, message: Message| {
+                button(
+                    text(label)
+                        .size(z(12.0))
+                        .font(bold())
+                        .color(tint)
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding([z(4.0), z(10.0)])
+                .style(move |_, status| button::Style {
+                    background: Some(iced::Background::Color(tint.scale_alpha(
+                        if matches!(status, button::Status::Hovered) {
+                            0.3
+                        } else {
+                            0.14
+                        },
+                    ))),
+                    border: iced::Border {
+                        color: tint.scale_alpha(0.5),
+                        width: 1.0,
+                        radius: 7.0.into(),
+                    },
+                    ..button::Style::default()
+                })
+                .on_press(message)
+            };
+            let top = column![
+                container(
+                    row![
+                        icon(Icon::Alert, z(15.0), ORANGE),
+                        text(&item.title).size(z(13.0)).font(bold()).width(Fill)
+                    ]
+                    .spacing(z(8.0))
+                )
+                .height(z(18.0))
+                .clip(true),
+                container(text(question).size(z(12.0)).color(ORANGE))
+                    .height(z(34.0))
+                    .clip(true),
+            ]
+            .spacing(z(8.0));
+            let foot = row![
+                reply(
+                    "Allow",
+                    GREEN,
+                    Message::Answer(agent.id, "Yes, go ahead.".to_owned())
+                ),
+                reply(
+                    "Deny",
+                    RED,
+                    Message::Answer(
+                        agent.id,
+                        "No, do not do that. Find another way, or stop and report.".to_owned()
+                    )
+                ),
+                space::horizontal(),
+                // Icons only, so all four fit on a narrow card.
+                button(icon(Icon::Open, z(13.0), MUTED))
+                    .padding([z(4.0), z(7.0)])
+                    .style(ghost(true))
+                    .on_press(Message::OpenCard(item.id)),
+                button(icon(Icon::Chat, z(13.0), TEXT))
+                    .padding([z(4.0), z(7.0)])
+                    .style(ghost(true))
+                    .on_press(Message::ChatWith(agent.id)),
+            ]
+            .spacing(z(6.0))
+            .align_y(Center);
+            (top, foot)
+        }
+    };
     let body = column![
         container(top).padding(z(12.0)).height(Fill).clip(true),
         rule::horizontal(1).style(move |theme| rule::Style {
@@ -1263,7 +1397,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             ..line(theme)
         }),
         container(foot)
-            .padding([z(8.0), z(12.0)])
+            .padding([z(4.0), z(12.0)])
             .height(z(36.0))
             .align_y(Center),
     ];
@@ -2179,86 +2313,211 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     } else {
         "Remove project"
     };
-    let content = column![
-        section("PROJECT"),
-        field(
-            "Name",
-            "",
-            text_field("My product", &settings.name, Message::SetName)
+    let chief_chips = Row::with_children(CHIEFS.iter().map(|&(label, spec)| {
+        model_chip(
+            app,
+            label,
+            spec,
+            settings.chief.trim() == spec,
+            Message::PickChief(spec.to_owned()),
+        )
+    }))
+    .spacing(6)
+    .wrap();
+    let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
+    let worker_chips = Row::with_children(WORKERS.iter().map(|&(label, spec)| {
+        model_chip(
+            app,
+            label,
+            spec,
+            picked.contains(&spec),
+            Message::ToggleWorker(spec.to_owned()),
+        )
+    }))
+    .spacing(6)
+    .wrap();
+
+    // One page at a time; the list on the left moves between them.
+    const PAGES: [(Icon, &str, &str); 5] = [
+        (
+            Icon::Folder,
+            "Project",
+            "Name, repos and how many workers each repo may run.",
         ),
-        field(
-            "Repos",
-            "Each repo has its own team lead and board. On the right: how many workers that lead may run at the same time. Go below 1 to let the lead decide.",
-            repos.into()
+        (
+            Icon::Cpu,
+            "Team",
+            "Which models plan and which do the tasks.",
         ),
-        section("BOARD"),
-        field(
+        (Icon::Grid, "Board", "The columns of your boards."),
+        (
+            Icon::CheckCircle,
+            "Permissions",
+            "What agents may do on your computer.",
+        ),
+        (Icon::Settings, "App", "How Sugento itself looks."),
+    ];
+    let page = settings.page.min(PAGES.len() - 1);
+    let mut nav = Column::new().spacing(4).width(210);
+    for (index, (mark, name, _)) in PAGES.iter().enumerate() {
+        let on = index == page;
+        nav = nav.push(
+            button(labeled(*mark, name, if on { VIOLET } else { MUTED }))
+                .width(Fill)
+                .padding([10, 12])
+                .style(ghost(on))
+                .on_press(Message::SettingsPage(index)),
+        );
+    }
+
+    let body: Column<'a, Message> = match page {
+        0 => column![
+            field(
+                "Name",
+                "",
+                row![
+                    text_field("My product", &settings.name, Message::SetName),
+                    button(text("Save").size(13).font(bold()))
+                        .padding([8, 18])
+                        .style(solid(VIOLET))
+                        .on_press(Message::SaveSettings)
+                ]
+                .spacing(8)
+                .align_y(Center)
+                .into()
+            ),
+            field(
+                "Repos",
+                "Each repo has its own team lead and board. On the right: how many workers that lead may run at the same time. Go below 1 to let the lead decide.",
+                repos.into()
+            ),
+            setting(
+                "Agents at the same time, whole project",
+                "The top limit for all repos together, the orchestrator and leads included. A lower number is gentler on your usage limits.",
+                stepper(project.max_running.to_string(), Message::Parallel),
+            ),
+            setting(
+                "Remove this project",
+                "Removes it from Sugento only. Your repos, branches and pull requests are not touched.",
+                button(labeled(Icon::Trash, delete_label, Color::BLACK))
+                    .padding([8, 14])
+                    .style(solid(RED))
+                    .on_press(Message::DeleteProject)
+                    .into(),
+            ),
+        ],
+        1 => column![
+            field(
+                "Orchestrator and team leads",
+                "Your best model: it plans and manages. Click one to pick it.",
+                chief_chips.into(),
+            ),
+            field(
+                "Workers",
+                "Models for the tasks. Click to add or drop one; leads pick one per task. They can come from other tools than the orchestrator.",
+                worker_chips.into(),
+            ),
+            field(
+                "Something else",
+                "Type any model as tool:model, such as claude:opus or gemini:pro. Several workers are separated by commas.",
+                column![
+                    text_field("claude:fable", &settings.chief, Message::SetChief),
+                    text_field(
+                        "claude:haiku, claude:sonnet",
+                        &settings.workers,
+                        Message::SetWorkers
+                    ),
+                    save_row,
+                ]
+                .spacing(8)
+                .into(),
+            ),
+            setting(
+                "Self-fix tries",
+                "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
+                stepper(project.max_fix.to_string(), Message::FixTries),
+            ),
+        ],
+        2 => column![field(
             "Columns",
             "Rename them, change their order with the arrows, and hide the ones you do not need. Shipped keeps the last merged cards of each repo.",
             lanes.into()
-        ),
-        section("MODELS"),
-        field(
-            "Orchestrator and team leads",
-            "Your best model: it plans and manages. Written as tool:model, such as claude:fable or codex.",
-            text_field("claude:fable", &settings.chief, Message::SetChief),
-        ),
-        field(
-            "Workers",
-            "Models for the tasks, separated by commas. They can come from other tools: codex, gemini:flash, claude:haiku. Leads pick one per task; the first is the default.",
-            text_field("claude:haiku, claude:sonnet", &settings.workers, Message::SetWorkers),
-        ),
-        save_row,
-        section("BEHAVIOUR"),
-        setting(
-            "Agents at the same time, whole project",
-            "The top limit for all repos together, the orchestrator and leads included. A lower number is gentler on your usage limits.",
-            stepper(project.max_running.to_string(), Message::Parallel),
-        ),
-        setting(
-            "Self-fix tries",
-            "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
-            stepper(project.max_fix.to_string(), Message::FixTries),
-        ),
-        setting(
+        )],
+        3 => column![setting(
             "Full access",
             "Off: agents may read and edit files and run git and gh. On: they may run any command, which they need to run your tests.",
             switch(project.full_access, Message::ToggleAccess),
-        ),
-        section("APP"),
-        setting(
-            "Zoom",
-            "Makes everything smaller or bigger, to fit more boards on screen.",
-            stepper(
-                format!("{}%", (app.state.scale * 100.0).round()),
-                Message::Zoom
+        )],
+        _ => column![
+            setting(
+                "Zoom",
+                "Makes the whole app smaller or bigger. Also: Ctrl with plus or minus.",
+                stepper(
+                    format!("{}%", (app.state.scale * 100.0).round()),
+                    Message::Zoom
+                ),
             ),
-        ),
-        section("DANGER"),
-        setting(
-            "Remove this project",
-            "Removes it from Sugento only. Your repos, branches and pull requests are not touched.",
-            button(labeled(Icon::Trash, delete_label, Color::BLACK))
-                .padding([8, 14])
-                .style(solid(RED))
-                .on_press(Message::DeleteProject)
-                .into(),
-        ),
+            setting(
+                "Board zoom",
+                "Makes only the map and the boards smaller or bigger. Hold Ctrl and turn the mouse wheel over the board.",
+                text(format!("{}%", (app.state.board_zoom * 100.0).round()))
+                    .size(14)
+                    .font(bold())
+                    .into(),
+            ),
+        ],
+    };
+    let mut content = column![
+        column![
+            text(PAGES[page].1).size(22).font(bold()),
+            text(PAGES[page].2).size(13).color(MUTED)
+        ]
+        .spacing(4),
     ]
-    .spacing(16)
+    .spacing(18)
     .max_width(720);
+    if page != 1 {
+        if settings.saved {
+            content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
+        }
+        if let Some(error) = &settings.error {
+            content = content.push(text(error).size(12).color(RED));
+        }
+    }
+    let content = content.push(body.spacing(16));
 
     column![
         header,
         hline(),
-        scrollable(container(content).padding(28).width(Fill))
-            .width(Fill)
-            .height(Fill)
+        row![
+            container(nav).padding(16).height(Fill),
+            vline(),
+            scrollable(container(content).padding(28).width(Fill))
+                .width(Fill)
+                .height(Fill)
+        ]
+        .height(Fill)
     ]
     .width(Fill)
     .height(Fill)
     .into()
 }
+
+/// Models offered for the orchestrator and leads: label, then tool:model.
+const CHIEFS: [(&str, &str); 5] = [
+    ("Claude Fable", "claude:fable"),
+    ("Claude Opus", "claude:opus"),
+    ("Claude Sonnet", "claude:sonnet"),
+    ("Codex", "codex"),
+    ("Gemini Pro", "gemini:pro"),
+];
+/// Models offered for workers.
+const WORKERS: [(&str, &str); 4] = [
+    ("Claude Haiku", "claude:haiku"),
+    ("Claude Sonnet", "claude:sonnet"),
+    ("Codex", "codex"),
+    ("Gemini Flash", "gemini:flash"),
+];
 
 /// The four numbered steps at the top of the setup.
 fn wizard_steps<'a>(current: usize) -> El<'a> {
@@ -2488,19 +2747,6 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             ));
         }
         2 => {
-            const CHIEFS: [(&str, &str); 5] = [
-                ("Claude Fable", "claude:fable"),
-                ("Claude Opus", "claude:opus"),
-                ("Claude Sonnet", "claude:sonnet"),
-                ("Codex", "codex"),
-                ("Gemini Pro", "gemini:pro"),
-            ];
-            const WORKERS: [(&str, &str); 4] = [
-                ("Claude Haiku", "claude:haiku"),
-                ("Claude Sonnet", "claude:sonnet"),
-                ("Codex", "codex"),
-                ("Gemini Flash", "gemini:flash"),
-            ];
             content = content.push(title(
                 "Build your team",
                 "Your smartest model plans and manages. Cheaper, faster models do the tasks. They can come from different tools.",
