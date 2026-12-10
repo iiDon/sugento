@@ -45,7 +45,7 @@ pub const SHRINK: f32 = 0.3;
 /// How long a card stays lit after it appears or changes column.
 const GLOW: Duration = Duration::from_millis(3200);
 /// How long the card popup takes to slide in.
-const POPUP: Duration = Duration::from_millis(220);
+const POPUP: Duration = Duration::from_millis(260);
 /// GitHub is asked for pull request news every 30 seconds.
 const POLL_EVERY_TICKS: u64 = 900;
 /// The window icon: 64 by 64 pixels, four bytes each.
@@ -264,6 +264,8 @@ pub enum Message {
     QuickWorker(String),
     /// Fold or unfold the open project's list of repos.
     ToggleTree,
+    /// A screen frame passed while something slides; only redraws.
+    Frame,
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -549,7 +551,22 @@ impl App {
             }
             _ => None,
         });
-        Subscription::batch([iced::time::every(TICK).map(|_| Message::Tick), escape])
+        // While a popup slides in, redraw on every screen frame so it
+        // moves smoothly instead of in steps.
+        let sliding = [self.popup.map(|p| p.1), self.agent_popup.map(|p| p.1)]
+            .into_iter()
+            .flatten()
+            .any(|opened| opened.elapsed() < POPUP + Duration::from_millis(60));
+        let frames = if sliding {
+            iced::window::frames().map(|_| Message::Frame)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([
+            iced::time::every(TICK).map(|_| Message::Tick),
+            escape,
+            frames,
+        ])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1015,6 +1032,7 @@ impl App {
                     | Message::BoardScrolled(_)
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
+                    | Message::Frame
                     | Message::ToggleTree
                     | Message::OpenAgent(_)
                     | Message::ShowPage(_)
@@ -1239,6 +1257,7 @@ impl App {
                 self.tree_open = !self.tree_open;
                 Task::none()
             }
+            Message::Frame => Task::none(),
             Message::TogglePane(side) => {
                 match side {
                     Side::Left => self.state.sidebar_open = !self.state.sidebar_open,
@@ -1610,6 +1629,8 @@ impl App {
             }
             Message::SelectAgent(id) => {
                 self.selected = Some(id);
+                // Bring the chat into view if it was tucked away.
+                self.state.chat_open = true;
                 Task::none()
             }
             Message::Input(value) => {

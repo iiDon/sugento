@@ -336,7 +336,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
         ]
         .spacing(16),
     )
-    .width(600.0 + 20.0 * progress)
+    .width(620)
     .max_height(720)
     .padding(24)
     .style(panel(PANEL, mix(LINE, tint, 0.4), 18.0));
@@ -346,8 +346,11 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     };
     let shade = Color::from_rgba(0.0, 0.0, 0.0, 0.62 * progress);
     opaque(
-        mouse_area(center(container(opaque(sheet)).padding(rise)).style(panel(shade, shade, 0.0)))
-            .on_press(Message::ClosePopup),
+        mouse_area(
+            center(container(opaque(sheet)).padding(rise).center_y(Fill))
+                .style(panel(shade, shade, 0.0)),
+        )
+        .on_press(Message::ClosePopup),
     )
 }
 
@@ -2217,7 +2220,7 @@ fn card_popup<'a>(
         ]
         .spacing(16),
     )
-    .width(560.0 + 20.0 * progress)
+    .width(580)
     .max_height(720)
     .padding(24)
     .style(panel(PANEL, mix(LINE, accent, 0.35), 18.0));
@@ -2230,8 +2233,11 @@ fn card_popup<'a>(
     };
     let shade = Color::from_rgba(0.0, 0.0, 0.0, 0.62 * progress);
     opaque(
-        mouse_area(center(container(opaque(sheet)).padding(rise)).style(panel(shade, shade, 0.0)))
-            .on_press(Message::ClosePopup),
+        mouse_area(
+            center(container(opaque(sheet)).padding(rise).center_y(Fill))
+                .style(panel(shade, shade, 0.0)),
+        )
+        .on_press(Message::ClosePopup),
     )
 }
 

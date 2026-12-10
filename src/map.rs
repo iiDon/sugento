@@ -91,10 +91,16 @@ impl canvas::Program<Message> for MapView {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
+        // Left click opens the chat; right click opens the manage popup.
+        if let iced::Event::Mouse(mouse::Event::ButtonPressed(button)) = event {
             let at = cursor.position_in(bounds)?;
             let id = self.hit(Point::new(at.x / self.zoom, at.y / self.zoom))?;
-            return Some(canvas::Action::publish(Message::OpenAgent(id)).and_capture());
+            let message = match button {
+                mouse::Button::Left => Message::SelectAgent(id),
+                mouse::Button::Right => Message::OpenAgent(id),
+                _ => return None,
+            };
+            return Some(canvas::Action::publish(message).and_capture());
         }
         None
     }
