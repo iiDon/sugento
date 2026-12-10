@@ -1,6 +1,6 @@
 [package]
 name = "sugento"
-version = "0.10.8"
+version = "0.10.9"
 edition = "2024"
 description = "Desktop app that runs a team of coding agents: one orchestrator, a lead per repo, and workers."
 license = "MIT"

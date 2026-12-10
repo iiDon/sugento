@@ -1166,6 +1166,42 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     if count(Lane::Ready) > 0 {
         stats = stats.push(pill(format!("{} ready to ship", count(Lane::Ready)), GREEN));
     }
+    // A newer version is out: one click on this installs it. It shows
+    // even when the project list, with its update card, is closed.
+    let update: El<'a> = match &app.update {
+        Some(release) if !release.zip.is_empty() => tip(
+            button(center(icon(
+                Icon::Down,
+                16.0,
+                if app.updating { MUTED } else { GREEN },
+            )))
+            .width(32)
+            .height(32)
+            .padding(0)
+            .style(|_, status| button::Style {
+                background: Some(iced::Background::Color(GREEN.scale_alpha(
+                    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                        0.3
+                    } else {
+                        0.14
+                    },
+                ))),
+                border: iced::Border {
+                    color: GREEN.scale_alpha(0.55),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..button::Style::default()
+            })
+            .on_press_maybe((!app.updating).then_some(Message::UpdateNow)),
+            if app.updating {
+                "Updating…"
+            } else {
+                "A new version is out: update and restart"
+            },
+        ),
+        _ => Space::new().width(0).height(0).into(),
+    };
     bar(row![
         tip(
             icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
@@ -1191,6 +1227,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         if show_stats { stats } else { row![] },
         space::horizontal(),
         repos,
+        update,
         // Show or hide the map with the orchestrator and team leads.
         tip(
             button(center(icon(
@@ -3768,6 +3805,51 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             switch(project.full_access, Message::ToggleAccess),
         )],
         _ => column![
+            setting(
+                "Updates",
+                concat!(
+                    "You have Sugento ",
+                    env!("CARGO_PKG_VERSION"),
+                    ". The app looks for a new version when it starts and every six hours, and installs it on one click."
+                ),
+                {
+                    let (note, tint) = if let Some(error) = &app.update_error {
+                        (error.clone(), ORANGE)
+                    } else if let Some(release) = &app.update {
+                        (format!("Version {} is out", release.version), GREEN)
+                    } else if app.checking {
+                        ("Checking…".to_owned(), MUTED)
+                    } else if app.checked {
+                        ("You have the latest version".to_owned(), GREEN)
+                    } else {
+                        (String::new(), MUTED)
+                    };
+                    let action: El<'a> = match &app.update {
+                        Some(release) if !release.zip.is_empty() => button(
+                            text(if app.updating {
+                                "Updating…"
+                            } else {
+                                "Update and restart"
+                            })
+                            .size(13)
+                            .font(bold()),
+                        )
+                        .padding([7, 12])
+                        .style(solid(VIOLET))
+                        .on_press_maybe((!app.updating).then_some(Message::UpdateNow))
+                        .into(),
+                        _ => button(text("Check now").size(13))
+                            .padding([7, 12])
+                            .style(ghost(true))
+                            .on_press_maybe((!app.checking).then_some(Message::CheckUpdate))
+                            .into(),
+                    };
+                    row![text(note).size(12).color(tint), action]
+                        .spacing(12)
+                        .align_y(Center)
+                        .into()
+                },
+            ),
             setting(
                 "Subscription usage",
                 "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",

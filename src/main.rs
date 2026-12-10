@@ -339,6 +339,8 @@ pub enum Message {
     ModelSearch(String),
     /// The look for a newer release came back.
     UpdateFound(Option<update::Release>),
+    /// Look for a newer release now.
+    CheckUpdate,
     /// Download the newer release and switch to it.
     UpdateNow,
     /// The update finished, or says why it could not.
@@ -425,6 +427,10 @@ pub struct App {
     pub update: Option<update::Release>,
     /// True while the update downloads.
     pub updating: bool,
+    /// True while a look for a newer release is on its way.
+    pub checking: bool,
+    /// True once a look for a newer release came back.
+    pub checked: bool,
     /// Why the last update did not work.
     pub update_error: Option<String>,
     /// How full each subscription is, as last read.
@@ -524,6 +530,8 @@ impl App {
             usage: Vec::new(),
             update: None,
             updating: false,
+            checking: false,
+            checked: false,
             update_error: None,
             last_frame: Instant::now(),
             model_tool: [None, None],
@@ -1382,6 +1390,7 @@ impl App {
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
                     | Message::ToggleMap
+                    | Message::UpdateFound(_)
                     | Message::Resized
                     | Message::ModelTool(..)
                     | Message::ModelSearch(_)
@@ -1453,7 +1462,9 @@ impl App {
                 }
                 // Look for a newer release soon after the start, and then
                 // every six hours.
-                if self.ticks % 650_000 == 90 && !self.demo {
+                if self.ticks % 650_000 == 90
+                    && (!self.demo || std::env::var_os("SUGENTO_UPDATE_TEST").is_some())
+                {
                     return Task::perform(
                         async {
                             tokio::task::spawn_blocking(update::check)
@@ -1672,7 +1683,25 @@ impl App {
                 self.tree_open = !self.tree_open;
                 Task::none()
             }
+            Message::CheckUpdate => {
+                if self.checking {
+                    return Task::none();
+                }
+                self.checking = true;
+                self.checked = false;
+                Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(update::check)
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    Message::UpdateFound,
+                )
+            }
             Message::UpdateFound(release) => {
+                self.checking = false;
+                self.checked = true;
                 self.update = release;
                 Task::none()
             }
