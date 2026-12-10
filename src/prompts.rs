@@ -26,9 +26,10 @@ Rules:
 pub fn preamble(project: &Project, agent: &Agent) -> String {
     let role = match &agent.role {
         Role::Chief => chief(project),
-        Role::Lead { repo } => lead(project, *repo),
+        Role::Lead { repo } => format!("{}{}", lead(project, *repo), worker_limit(project, *repo)),
         Role::Worker { repo, card } => worker(project, *repo, *card),
     };
+    let role = role.to_string();
     // Found in a real run: without this, agents try to run tests, get
     // blocked, and spend a turn finding out.
     let access = if project.full_access {
@@ -145,4 +146,22 @@ Extra action for you:\n\
             peers.join(", ")
         },
     )
+}
+
+/// Tells a team lead how many workers it may run at the same time.
+fn worker_limit(project: &Project, repo: usize) -> String {
+    match project.repos.get(repo).map_or(0, |r| r.max_workers) {
+        0 => "
+## How many workers
+There is no fixed number. Decide yourself how many workers the work needs; do not start more than are useful.
+".to_owned(),
+        1 => "
+## How many workers
+The user allows 1 worker at a time in this repo. Plan the tasks one after another; a task you start while another runs will wait.
+".to_owned(),
+        n => format!("
+## How many workers
+The user allows at most {n} workers at the same time in this repo. Tasks you start beyond that wait until a worker is free.
+"),
+    }
 }

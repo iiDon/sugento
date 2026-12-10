@@ -27,6 +27,12 @@ pub enum Icon {
     Back,
     Cpu,
     Merge,
+    Up,
+    Down,
+    Open,
+    Copy,
+    ChevronDown,
+    ChevronRight,
 }
 
 macro_rules! icon_svg {
@@ -42,6 +48,14 @@ macro_rules! icon_svg {
 fn source(icon: Icon) -> &'static str {
     match icon {
         Icon::Plus => icon_svg!(r#"<path d="M12 5v14M5 12h14"/>"#),
+        Icon::Up => icon_svg!(r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#),
+        Icon::Down => icon_svg!(r#"<path d="M12 5v14M6 13l6 6 6-6"/>"#),
+        Icon::ChevronDown => icon_svg!(r#"<path d="m6 9 6 6 6-6"/>"#),
+        Icon::ChevronRight => icon_svg!(r#"<path d="m9 6 6 6-6 6"/>"#),
+        Icon::Open => icon_svg!(r#"<path d="M7 17 17 7M9 7h8v8"/>"#),
+        Icon::Copy => icon_svg!(
+            r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a1 1 0 0 1 1-1h9"/>"#
+        ),
         Icon::Minus => icon_svg!(r#"<path d="M5 12h14"/>"#),
         Icon::Close => icon_svg!(r#"<path d="M6 6l12 12M18 6L6 18"/>"#),
         Icon::Send => icon_svg!(r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#),

@@ -50,6 +50,7 @@ pub fn column_color(column: Column) -> Color {
         Column::NeedsYou => RED,
         Column::InReview => ORANGE,
         Column::Ready => GREEN,
+        Column::Shipped => VIOLET,
     }
 }
 
@@ -102,7 +103,7 @@ pub fn card(
         button::Style {
             background: Some(Background::Color(fill)),
             text_color: TEXT,
-            border: border(outline, if selected { 1.5 } else { 1.0 }, 12.0),
+            border: border(outline, if selected { 1.5 } else { 1.0 + glow }, 12.0),
             shadow: iced::Shadow {
                 color: accent.scale_alpha(0.5 * glow + 0.18 * pulse),
                 offset: iced::Vector::ZERO,

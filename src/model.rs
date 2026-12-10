@@ -166,6 +166,8 @@ pub enum Column {
     NeedsYou,
     InReview,
     Ready,
+    /// Merged work, kept for a while. Hidden unless the user shows it.
+    Shipped,
 }
 
 impl Column {
@@ -183,6 +185,7 @@ impl Column {
             Column::InReview => "Pull request is open; checks and review are running",
             Column::NeedsYou => "Waiting for a decision from you",
             Column::Ready => "All green; merge when you like",
+            Column::Shipped => "Merged pull requests show up here",
         }
     }
 
@@ -192,6 +195,7 @@ impl Column {
             Column::NeedsYou => "Your call",
             Column::InReview => "Checking",
             Column::Ready => "Ready to ship",
+            Column::Shipped => "Shipped",
         }
     }
 }
@@ -262,12 +266,19 @@ pub struct Card {
     /// The last problem we already told the worker about, so we tell it once.
     pub last_alert: String,
     pub fix_attempts: u32,
+    /// The pull request was merged. The card stays for the Shipped column.
+    #[serde(default)]
+    pub merged: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Repo {
     pub name: String,
     pub path: PathBuf,
+    /// Most workers this repo's team lead may have working at the same
+    /// time. 0 means no fixed number: the lead decides.
+    #[serde(default)]
+    pub max_workers: usize,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -290,6 +301,32 @@ pub struct Project {
     /// card goes to "Your call".
     #[serde(default = "default_fix_tries")]
     pub max_fix: u32,
+    /// The board's columns: their order, names, and which are shown.
+    #[serde(default = "default_lanes")]
+    pub lanes: Vec<LaneSetup>,
+}
+
+/// One column of the board, as the user set it up.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LaneSetup {
+    pub column: Column,
+    pub title: String,
+    pub shown: bool,
+}
+
+pub fn default_lanes() -> Vec<LaneSetup> {
+    let lane = |column: Column, shown| LaneSetup {
+        column,
+        title: column.title().to_owned(),
+        shown,
+    };
+    vec![
+        lane(Column::Working, true),
+        lane(Column::InReview, true),
+        lane(Column::NeedsYou, true),
+        lane(Column::Ready, true),
+        lane(Column::Shipped, false),
+    ]
 }
 
 fn default_parallel() -> usize {
@@ -364,13 +401,43 @@ impl Project {
         }
     }
 
+    /// The name the user gave a column.
+    pub fn lane_title(&self, column: Column) -> String {
+        self.lanes
+            .iter()
+            .find(|lane| lane.column == column)
+            .map(|lane| lane.title.clone())
+            .unwrap_or_else(|| column.title().to_owned())
+    }
+
+    /// Makes sure every column is in the setup once, so data saved by an
+    /// older version keeps working.
+    pub fn ensure_lanes(&mut self) {
+        let mut seen = Vec::new();
+        self.lanes.retain(|lane| {
+            let first = !seen.contains(&lane.column);
+            seen.push(lane.column);
+            first
+        });
+        for lane in default_lanes() {
+            if !self.lanes.iter().any(|l| l.column == lane.column) {
+                self.lanes.push(lane);
+            }
+        }
+        if !self.lanes.iter().any(|lane| lane.shown) {
+            self.lanes[0].shown = true;
+        }
+    }
+
     /// Works out the column and footer text of every card.
     pub fn refresh_cards(&mut self) {
         let agents = &self.agents;
         for card in &mut self.cards {
             let worker = agents.iter().find(|a| a.id == card.worker);
             let busy = worker.is_some_and(|a| a.busy || !a.inbox.is_empty());
-            let (column, label) = if card.needs_user {
+            let (column, label) = if card.merged {
+                (Column::Shipped, "Merged".to_owned())
+            } else if card.needs_user {
                 (Column::NeedsYou, card.needs_label.clone())
             } else if busy {
                 let activity = worker.map(|a| a.activity.clone()).unwrap_or_default();
@@ -410,6 +477,20 @@ pub struct State {
     /// Zoom of the whole window.
     #[serde(default = "default_scale")]
     pub scale: f32,
+    /// Width of the project list on the left.
+    #[serde(default = "default_sidebar")]
+    pub sidebar: f32,
+    /// Width of the chat on the right.
+    #[serde(default = "default_chat")]
+    pub chat: f32,
+}
+
+fn default_sidebar() -> f32 {
+    232.0
+}
+
+fn default_chat() -> f32 {
+    372.0
 }
 
 impl Default for State {
@@ -418,6 +499,8 @@ impl Default for State {
             projects: Vec::new(),
             current: None,
             scale: 1.0,
+            sidebar: default_sidebar(),
+            chat: default_chat(),
         }
     }
 }
@@ -461,5 +544,39 @@ pub fn slug(raw: &str) -> String {
         "task".to_owned()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_column_setup_is_repaired() {
+        let mut lanes = default_lanes();
+        lanes.remove(4);
+        lanes.push(lanes[0].clone());
+        for lane in &mut lanes {
+            lane.shown = false;
+        }
+        lanes[1].title = "QA".to_owned();
+        let mut project = Project {
+            name: "p".to_owned(),
+            repos: Vec::new(),
+            agents: Vec::new(),
+            cards: Vec::new(),
+            chief_spec: ModelSpec::parse("claude:fable").unwrap(),
+            worker_specs: Vec::new(),
+            full_access: false,
+            next_id: 0,
+            max_running: 5,
+            max_fix: 3,
+            lanes,
+        };
+        project.ensure_lanes();
+        assert_eq!(project.lanes.len(), 5);
+        assert!(project.lanes.iter().any(|lane| lane.shown));
+        assert_eq!(project.lane_title(Column::InReview), "QA");
+        assert_eq!(project.lane_title(Column::Shipped), "Shipped");
     }
 }

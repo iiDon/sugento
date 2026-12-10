@@ -23,6 +23,11 @@ pub fn state() -> State {
             .map(|name| Repo {
                 name: (*name).to_owned(),
                 path: PathBuf::from(format!("C:/code/acme/{name}")),
+                max_workers: match *name {
+                    "web" => 5,
+                    "api" => 3,
+                    _ => 0,
+                },
             })
             .collect(),
         agents: Vec::new(),
@@ -33,6 +38,7 @@ pub fn state() -> State {
         next_id: 0,
         max_running: 5,
         max_fix: 3,
+        lanes: crate::model::default_lanes(),
     };
 
     let id = project.next();
@@ -197,6 +203,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             worktree: PathBuf::new(),
             worker: worker_id,
             issue: Some(100 + card_id),
+            merged: false,
             pr: (pr > 0).then(|| PrInfo {
                 number: pr,
                 branch: branch.to_owned(),
@@ -232,5 +239,6 @@ I have briefed all three leads. They are opening the GitHub issues now.",
         projects: vec![project],
         current: Some(0),
         scale: 1.0,
+        ..State::default()
     }
 }

@@ -33,9 +33,13 @@ const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
 /// How long the "a worker is born" effect on the map lasts.
-const BIRTH: Duration = Duration::from_millis(1700);
+const BIRTH: Duration = Duration::from_millis(2500);
 /// Seconds into that effect at which the new card lands on the board.
-const LAND: f32 = 1.3;
+const LAND: f32 = 1.45;
+/// Seconds after its start that a new worker's spark leaves its lead.
+const DIVE: f32 = 0.78;
+/// Seconds a moving card's spark flies before the card opens.
+const HOP: f32 = 0.3;
 /// How long a card stays lit after it appears or changes column.
 const GLOW: Duration = Duration::from_millis(3200);
 /// How long the card popup takes to slide in.
@@ -78,6 +82,32 @@ pub struct Birth {
     card: u64,
     at: Instant,
 }
+
+/// The border of a side pane, which can be dragged to resize the pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// The name of the scrolling area that holds the map and the boards.
+pub const BOARD: &str = "board";
+
+/// A card that just left a column: its outline fades away there.
+pub struct Ghost {
+    project: usize,
+    repo: usize,
+    column: Column,
+    /// The column it went to; `None` when the card was taken off the board.
+    to: Option<Column>,
+    title: String,
+    at: Instant,
+}
+
+/// How long a leaving card's outline takes to fade.
+const GHOST: Duration = Duration::from_millis(850);
+/// Seconds a card takes to slide into a new column.
+const ARRIVE: f32 = 0.55;
 
 /// The new-project form.
 pub struct Form {
@@ -145,12 +175,16 @@ pub enum Message {
     SaveSettings,
     ToggleAccess,
     Parallel(i32),
+    /// Change how many workers one repo's lead may run at once.
+    RepoWorkers(usize, i32),
     FixTries(i32),
     Zoom(i32),
     AddRepo,
     RepoAdded(Option<PathBuf>),
     DeleteProject,
     SelectProject(usize),
+    /// Open a project and show only one of its repos.
+    SelectRepo(usize, usize),
     NewProject,
     FormName(String),
     FormRepo(usize, String),
@@ -175,6 +209,18 @@ pub enum Message {
     ExitDemo,
     /// The Esc key: closes whatever is open on top.
     Escape,
+    /// Mouse moves and buttons anywhere in the window: for dragging the
+    /// board with the middle button and for resizing the side panes.
+    Mouse(iced::mouse::Event),
+    /// A side pane's border was grabbed.
+    Grab(Side),
+    /// Put a text on the clipboard.
+    Copy(String),
+    LaneTitle(usize, String),
+    /// Move a column one place left (-1) or right (1).
+    LaneMove(usize, i32),
+    LaneToggle(usize),
+    LanesReset,
     /// Open a web page in the user's browser.
     Open(String),
     SelectAgent(AgentId),
@@ -211,8 +257,17 @@ pub struct App {
     ticks: u64,
     pulses: Vec<Pulse>,
     births: Vec<Birth>,
+    ghosts: Vec<Ghost>,
+    /// Where the pointer was last seen.
+    cursor: Option<iced::Point>,
+    /// The middle mouse button is down: moving the mouse moves the board.
+    panning: bool,
+    grabbed: Option<Side>,
     /// The column every card was in at the last look, to notice moves.
     seen: HashMap<(usize, u64), Column>,
+    /// Repo and title of every card on the boards, so a card that is taken
+    /// away can still fade out where it was.
+    faces: HashMap<(usize, u64), (usize, String)>,
     watched: bool,
     /// When a card last appeared or changed column.
     moved: HashMap<(usize, u64), Instant>,
@@ -240,6 +295,9 @@ impl App {
                 project.refresh_cards();
             }
         }
+        for project in &mut state.projects {
+            project.ensure_lanes();
+        }
         let mut app = Self {
             state,
             form: None,
@@ -256,7 +314,12 @@ impl App {
             ticks: 0,
             pulses: Vec::new(),
             births: Vec::new(),
+            ghosts: Vec::new(),
+            cursor: None,
+            panning: false,
+            grabbed: None,
             seen: HashMap::new(),
+            faces: HashMap::new(),
             watched: false,
             moved: HashMap::new(),
             started: Instant::now(),
@@ -269,7 +332,9 @@ impl App {
         // For screenshots of the demo: `--popup` opens a card, `--solo` one board.
         if demo && std::env::args().any(|arg| arg == "--popup") {
             let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
-            app.popup = card.map(|id| (id, Instant::now()));
+            if let Some(id) = card {
+                let _ = app.update(Message::OpenCard(id));
+            }
         }
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
@@ -346,6 +411,12 @@ impl App {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 ..
             }) => Some(Message::Escape),
+            iced::Event::Mouse(
+                event @ (iced::mouse::Event::CursorMoved { .. }
+                | iced::mouse::Event::CursorLeft
+                | iced::mouse::Event::ButtonPressed(iced::mouse::Button::Middle)
+                | iced::mouse::Event::ButtonReleased(_)),
+            ) => Some(Message::Mouse(event)),
             _ => None,
         });
         Subscription::batch([iced::time::every(TICK).map(|_| Message::Tick), escape])
@@ -411,7 +482,7 @@ impl App {
         self.births
             .iter()
             .find(|b| Some(b.project) == current && b.card == card)
-            .map(|b| ((b.at.elapsed().as_secs_f32() - LAND) / 0.35).clamp(0.0, 1.0))
+            .map(|b| ((b.at.elapsed().as_secs_f32() - LAND) / 0.5).clamp(0.0, 1.0))
             .unwrap_or(1.0)
     }
 
@@ -425,6 +496,104 @@ impl App {
             .collect()
     }
 
+    /// How far a card has slid into the column it just moved to (0 to 1).
+    pub fn arrive(&self, card: u64) -> f32 {
+        let Some(current) = self.state.current else {
+            return 1.0;
+        };
+        self.moved
+            .get(&(current, card))
+            .map(|at| ((at.elapsed().as_secs_f32() - HOP) / ARRIVE).clamp(0.0, 1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Cards that just left this column of this repo: their titles and how
+    /// far each has faded (0 to 1).
+    pub fn ghosts(&self, repo: usize, column: Column) -> Vec<(String, f32)> {
+        let current = self.state.current;
+        self.ghosts
+            .iter()
+            .filter(|g| Some(g.project) == current && g.repo == repo && g.column == column)
+            .map(|g| {
+                let t = g.at.elapsed().as_secs_f32() / GHOST.as_secs_f32();
+                (g.title.clone(), t.min(1.0))
+            })
+            .collect()
+    }
+
+    /// How brightly a lead's board is lit by a worker landing on it (1 down
+    /// to 0).
+    pub fn landing(&self, lead: AgentId) -> f32 {
+        let current = self.state.current;
+        self.births
+            .iter()
+            .filter(|b| Some(b.project) == current && b.lead == lead)
+            .map(|b| {
+                let t = b.at.elapsed().as_secs_f32();
+                if t < LAND - 0.25 {
+                    0.0
+                } else if t < LAND {
+                    (t - (LAND - 0.25)) / 0.25
+                } else {
+                    (1.0 - (t - LAND) / 0.9).max(0.0)
+                }
+            })
+            .fold(0.0, f32::max)
+    }
+
+    /// New workers on their way to the board: the repo each belongs to, how
+    /// far its spark has flown and how far its card has opened (0 to 1).
+    pub fn dives(&self) -> Vec<(usize, f32, f32)> {
+        let Some(project) = self.project() else {
+            return Vec::new();
+        };
+        let current = self.state.current;
+        self.births
+            .iter()
+            .filter(|b| Some(b.project) == current)
+            .filter_map(|b| {
+                let repo = project.cards.iter().find(|c| c.id == b.card)?.repo;
+                let t = b.at.elapsed().as_secs_f32();
+                Some((
+                    repo,
+                    ((t - DIVE) / (LAND - DIVE)).clamp(0.0, 1.0),
+                    ((t - LAND) / 0.5).clamp(0.0, 1.0),
+                ))
+            })
+            .collect()
+    }
+
+    /// Cards on their way to another column: repo, from, to, how far the
+    /// spark has flown and how far the card has opened (0 to 1).
+    pub fn hops(&self) -> Vec<(usize, Column, Column, f32, f32)> {
+        let current = self.state.current;
+        self.ghosts
+            .iter()
+            .filter(|g| Some(g.project) == current)
+            .filter_map(|g| {
+                let t = g.at.elapsed().as_secs_f32();
+                Some((
+                    g.repo,
+                    g.column,
+                    g.to?,
+                    (t / HOP).min(1.0),
+                    ((t - HOP) / ARRIVE).clamp(0.0, 1.0),
+                ))
+            })
+            .collect()
+    }
+
+    /// How brightly a column's title is lit because a card just arrived
+    /// there (1 down to 0).
+    pub fn lane_flash(&self, repo: usize, column: Column) -> f32 {
+        let current = self.state.current;
+        self.ghosts
+            .iter()
+            .filter(|g| Some(g.project) == current && g.repo == repo && g.to == Some(column))
+            .map(|g| 1.0 - (g.at.elapsed().as_secs_f32() / GHOST.as_secs_f32()).min(1.0))
+            .fold(0.0, f32::max)
+    }
+
     /// Notices cards that are new or changed column, so they can light up.
     fn watch_cards(&mut self) {
         for (pi, project) in self.state.projects.iter().enumerate() {
@@ -433,9 +602,53 @@ impl App {
                 if self.watched && before != Some(card.column) {
                     self.moved.insert((pi, card.id), Instant::now());
                 }
+                if self.watched
+                    && let Some(old) = before
+                    && old != card.column
+                {
+                    self.ghosts.push(Ghost {
+                        project: pi,
+                        repo: card.repo,
+                        column: old,
+                        to: Some(card.column),
+                        title: card.title.clone(),
+                        at: Instant::now(),
+                    });
+                }
             }
         }
         self.watched = true;
+        // Cards that are gone (merged, removed) fade out instead of vanishing.
+        let mut live = std::collections::HashSet::new();
+        for (pi, project) in self.state.projects.iter().enumerate() {
+            for card in &project.cards {
+                live.insert((pi, card.id));
+                self.faces
+                    .entry((pi, card.id))
+                    .or_insert_with(|| (card.repo, card.title.clone()));
+            }
+        }
+        let gone: Vec<(usize, u64)> = self
+            .seen
+            .keys()
+            .filter(|key| !live.contains(key))
+            .copied()
+            .collect();
+        for key in gone {
+            let column = self.seen.remove(&key);
+            let face = self.faces.remove(&key);
+            if let (Some(column), Some((repo, title))) = (column, face) {
+                self.ghosts.push(Ghost {
+                    project: key.0,
+                    repo,
+                    column,
+                    to: None,
+                    title,
+                    at: Instant::now(),
+                });
+            }
+        }
+        self.ghosts.retain(|ghost| ghost.at.elapsed() < GHOST);
         self.moved.retain(|_, at| at.elapsed() < GLOW);
     }
 
@@ -479,6 +692,24 @@ impl App {
         let Some(lead) = project.lead_of(repo).map(|a| (a.id, a.name.clone())) else {
             return;
         };
+        if step % 3 == 2 {
+            // A pull request turns green, then goes back to checking, so
+            // the demo also shows cards moving between columns.
+            let mover = project
+                .cards
+                .iter_mut()
+                .find(|c| c.pr.is_some() && matches!(c.column, Column::InReview | Column::Ready));
+            if let Some(card) = mover {
+                let ready = card.column == Column::InReview;
+                card.column = if ready {
+                    Column::Ready
+                } else {
+                    Column::InReview
+                };
+                card.label = if ready { "Mergeable" } else { "Checks running" }.to_owned();
+                card.updated = model::now();
+            }
+        }
         if step % 3 != 1 {
             self.pulses.push(Pulse {
                 project: 0,
@@ -533,6 +764,7 @@ impl App {
             done: false,
             last_alert: String::new(),
             fix_attempts: 0,
+            merged: false,
         });
         self.demo_cards.push_back(card_id);
         self.births.push(Birth {
@@ -558,6 +790,11 @@ impl App {
                     | Message::OpenSettings
                     | Message::CloseSettings
                     | Message::ExitDemo
+                    | Message::Mouse(_)
+                    | Message::Grab(_)
+                    | Message::Copy(_)
+                    | Message::SelectProject(_)
+                    | Message::SelectRepo(_, _)
                     | Message::Escape
             )
         {
@@ -593,6 +830,10 @@ impl App {
                 self.popup_github = self.project().and_then(|project| {
                     let item = project.cards.iter().find(|c| c.id == card)?;
                     let repo = project.repos.get(item.repo)?;
+                    if self.demo {
+                        // The sample repos are not real; show what links look like.
+                        return Some(format!("acme/{}", repo.name));
+                    }
                     match setup::inspect(&repo.path.display().to_string()) {
                         setup::RepoCheck::Good(name) => Some(name),
                         _ => None,
@@ -602,6 +843,54 @@ impl App {
             }
             Message::ClosePopup => {
                 self.popup = None;
+                Task::none()
+            }
+            Message::Grab(side) => {
+                self.grabbed = Some(side);
+                Task::none()
+            }
+            Message::Copy(text) => {
+                self.notice = Some("Copied.".to_owned());
+                iced::clipboard::write(text)
+            }
+            Message::Mouse(event) => {
+                use iced::mouse::{Button, Event};
+                match event {
+                    Event::ButtonPressed(Button::Middle) => self.panning = true,
+                    Event::ButtonReleased(Button::Middle) => self.panning = false,
+                    Event::ButtonReleased(Button::Left) => {
+                        if self.grabbed.take().is_some() {
+                            self.save();
+                        }
+                    }
+                    Event::CursorLeft => {
+                        self.panning = false;
+                        self.cursor = None;
+                    }
+                    Event::CursorMoved { position } => {
+                        let Some(last) = self.cursor.replace(position) else {
+                            return Task::none();
+                        };
+                        let (dx, dy) = (position.x - last.x, position.y - last.y);
+                        match self.grabbed {
+                            Some(Side::Left) => {
+                                self.state.sidebar = (self.state.sidebar + dx).clamp(190.0, 440.0);
+                            }
+                            Some(Side::Right) => {
+                                self.state.chat = (self.state.chat - dx).clamp(300.0, 720.0);
+                            }
+                            None => {}
+                        }
+                        if self.panning {
+                            // Dragging pulls the board along with the hand.
+                            return iced::widget::operation::scroll_by(
+                                BOARD,
+                                iced::widget::scrollable::AbsoluteOffset { x: -dx, y: -dy },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 Task::none()
             }
             Message::Escape => {
@@ -670,11 +959,41 @@ impl App {
             }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
             Message::Parallel(step) => self.edit_project(|p| {
-                p.max_running = (p.max_running as i32 + step).clamp(1, 12) as usize;
+                p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
+            }),
+            Message::RepoWorkers(index, step) => self.edit_project(|p| {
+                if let Some(repo) = p.repos.get_mut(index) {
+                    repo.max_workers = (repo.max_workers as i32 + step).clamp(0, 20) as usize;
+                }
             }),
             Message::FixTries(step) => self.edit_project(|p| {
                 p.max_fix = (p.max_fix as i32 + step).clamp(0, 10) as u32;
             }),
+            Message::LaneTitle(index, title) => self.edit_project(|p| {
+                if let Some(lane) = p.lanes.get_mut(index) {
+                    lane.title = title;
+                }
+            }),
+            Message::LaneMove(index, step) => self.edit_project(|p| {
+                let target = index as i32 + step;
+                if index < p.lanes.len() && (0..p.lanes.len() as i32).contains(&target) {
+                    p.lanes.swap(index, target as usize);
+                }
+            }),
+            Message::LaneToggle(index) => self.edit_project(|p| {
+                // The board always keeps at least one column.
+                let others = p
+                    .lanes
+                    .iter()
+                    .enumerate()
+                    .any(|(at, lane)| at != index && lane.shown);
+                if let Some(lane) = p.lanes.get_mut(index)
+                    && (others || !lane.shown)
+                {
+                    lane.shown = !lane.shown;
+                }
+            }),
+            Message::LanesReset => self.edit_project(|p| p.lanes = model::default_lanes()),
             Message::Zoom(step) => {
                 let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
                 self.state.scale = percent.clamp(70, 150) as f32 / 100.0;
@@ -699,6 +1018,13 @@ impl App {
             }
             Message::DeleteProject => {
                 self.delete_project();
+                Task::none()
+            }
+            Message::SelectRepo(index, repo) => {
+                let _ = self.update(Message::SelectProject(index));
+                if self.state.current == Some(index) {
+                    self.focus = Some(repo);
+                }
                 Task::none()
             }
             Message::SelectProject(index) => {
@@ -991,6 +1317,7 @@ impl App {
         project.repos.push(Repo {
             name: name.clone(),
             path,
+            max_workers: 0,
         });
         if let Some(chief) = project.chief().map(|a| a.id) {
             agent_note(
@@ -1103,6 +1430,7 @@ impl App {
         self.input.clear();
         self.pulses.clear();
         self.births.clear();
+        self.ghosts.clear();
         self.seen.clear();
         self.moved.clear();
         self.watched = false;
@@ -1189,6 +1517,21 @@ impl App {
             let agent = &project.agents[index];
             if agent.busy || !agent.ready || agent.inbox.is_empty() {
                 continue;
+            }
+            // A worker waits while its repo already has as many workers
+            // running as the user allows there.
+            if let Role::Worker { repo, .. } = agent.role {
+                let limit = project.repos.get(repo).map_or(0, |r| r.max_workers);
+                let busy = project
+                    .agents
+                    .iter()
+                    .filter(|a| {
+                        a.busy && matches!(a.role, Role::Worker { repo: r, .. } if r == repo)
+                    })
+                    .count();
+                if limit > 0 && busy >= limit {
+                    continue;
+                }
             }
             let mut prompt = if agent.primed {
                 String::new()
@@ -1480,7 +1823,11 @@ impl App {
         let mut merged = Vec::new();
         let mut alerts = Vec::new();
         let max_fix = project.max_fix;
-        for card in project.cards.iter_mut().filter(|c| c.repo == repo) {
+        for card in project
+            .cards
+            .iter_mut()
+            .filter(|c| c.repo == repo && !c.merged)
+        {
             let newest = prs
                 .iter()
                 .filter(|pr| pr.branch == card.branch)
@@ -1519,7 +1866,7 @@ impl App {
             if let Some((repo, worktree)) = folders {
                 tasks.push(Task::future(github::remove_worktree(repo, worktree)).discard());
             }
-            self.remove_card(pi, card_id);
+            self.ship_card(pi, card_id);
         }
         self.notice = None;
         tasks.push(self.after_change(pi));
@@ -1548,6 +1895,38 @@ impl App {
                 })
             }
             None => Task::none(),
+        }
+    }
+
+    /// A card's pull request was merged: its worker is done, and the card
+    /// moves to the Shipped column. Only the newest few per repo are kept.
+    fn ship_card(&mut self, pi: usize, card_id: u64) {
+        const KEPT: usize = 8;
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        let Some(card) = project.cards.iter_mut().find(|c| c.id == card_id) else {
+            return;
+        };
+        card.merged = true;
+        card.needs_user = false;
+        card.updated = model::now();
+        let (worker, repo) = (card.worker, card.repo);
+        project.agents.retain(|a| a.id != worker);
+        let mut shipped: Vec<(u64, u64)> = project
+            .cards
+            .iter()
+            .filter(|c| c.merged && c.repo == repo)
+            .map(|c| (c.updated, c.id))
+            .collect();
+        shipped.sort();
+        let old: Vec<u64> = shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
+        project.cards.retain(|c| !old.contains(&c.id));
+        if let Some(handle) = self.handles.remove(&(pi, worker)) {
+            handle.abort();
+        }
+        if self.selected == Some(worker) && self.state.current == Some(pi) {
+            self.selected = self.state.projects[pi].chief().map(|a| a.id);
         }
     }
 
@@ -1598,6 +1977,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         repos.push(Repo {
             name: repo_name,
             path,
+            max_workers: 0,
         });
     }
     if repos.is_empty() {
@@ -1625,6 +2005,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         next_id: 0,
         max_running: 5,
         max_fix: 3,
+        lanes: model::default_lanes(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
@@ -1751,6 +2132,7 @@ fn spawn_worker(
         done: false,
         last_alert: String::new(),
         fix_attempts: 0,
+        merged: false,
     });
     agent_note(
         project,
