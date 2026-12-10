@@ -330,6 +330,8 @@ pub enum Message {
     ToggleUsage,
     /// Show or hide the map with the orchestrator and team leads.
     ToggleMap,
+    /// The window got a new size.
+    Resized,
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -531,6 +533,9 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
         }
+        if demo && std::env::args().any(|arg| arg == "--nosidebar") {
+            app.state.sidebar_open = false;
+        }
         if demo && std::env::args().any(|arg| arg == "--nochat") {
             app.state.chat_open = false;
         }
@@ -652,6 +657,9 @@ impl App {
                 "-" => Some(Message::Zoom(-1)),
                 _ => None,
             },
+            // A new window size: the board view goes back to its resting
+            // place, so the boards stay where they belong.
+            iced::Event::Window(iced::window::Event::Resized(_)) => Some(Message::Resized),
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::Ctrl(mods.control()))
             }
@@ -1346,6 +1354,7 @@ impl App {
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
                     | Message::ToggleMap
+                    | Message::Resized
                     | Message::ModelTool(..)
                     | Message::ModelSearch(_)
                     | Message::IssueFilter(_)
@@ -1401,6 +1410,14 @@ impl App {
                     self.settings.is_some(),
                     self.form.is_some(),
                 ));
+                // `--demo --fit` presses the Fit button by itself once the
+                // window has settled (used for recordings).
+                if self.demo
+                    && (self.ticks == 60 || self.ticks == 270)
+                    && std::env::args().any(|arg| arg == "--fit")
+                {
+                    return self.update(Message::FitBoard);
+                }
                 if key != self.view_key {
                     self.view_key = key;
                     self.board_at = self.home();
@@ -1627,6 +1644,10 @@ impl App {
                     self.usage.clear();
                     Task::none()
                 }
+            }
+            Message::Resized => {
+                self.board_at = self.home();
+                iced::widget::operation::scroll_to(BOARD, self.home())
             }
             Message::ToggleMap => {
                 self.state.show_map = !self.state.show_map;

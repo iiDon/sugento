@@ -447,6 +447,19 @@ fn dot<'a>(color: Color) -> El<'a> {
 }
 
 /// A square button that shows only an icon.
+/// Shows a small label under a control while the pointer rests on it.
+fn tip<'a>(control: impl Into<El<'a>>, label: &'a str) -> El<'a> {
+    iced::widget::tooltip(
+        control,
+        container(text(label).size(12).color(TEXT))
+            .padding([5, 9])
+            .style(panel(CARD, LINE, 8.0)),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .into()
+}
+
 fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
     button(center(icon(which, 16.0, MUTED)))
         .width(32)
@@ -1089,7 +1102,10 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         stats = stats.push(pill(format!("{} ready to ship", count(Lane::Ready)), GREEN));
     }
     bar(row![
-        icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
+        tip(
+            icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
+            "Show or hide the projects"
+        ),
         text(&project.name).size(17).font(bold()),
         // Two pages: the boards, or the plan with every issue.
         container(
@@ -1111,20 +1127,39 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         space::horizontal(),
         repos,
         // Show or hide the map with the orchestrator and team leads.
-        button(center(icon(
-            Icon::Eye,
-            16.0,
-            if app.state.show_map { VIOLET } else { MUTED }
-        )))
-        .width(32)
-        .height(32)
-        .padding(0)
-        .style(ghost(true))
-        .on_press(Message::ToggleMap),
-        icon_button(Icon::Fit, Message::FitBoard),
-        icon_button(Icon::Refresh, Message::PollGithub),
-        icon_button(Icon::Settings, Message::OpenSettings),
-        icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
+        tip(
+            button(center(icon(
+                Icon::Eye,
+                16.0,
+                if app.state.show_map { VIOLET } else { MUTED }
+            )))
+            .width(32)
+            .height(32)
+            .padding(0)
+            .style(ghost(true))
+            .on_press(Message::ToggleMap),
+            if app.state.show_map {
+                "Hide the team map: plain board"
+            } else {
+                "Show the team map"
+            }
+        ),
+        tip(
+            icon_button(Icon::Fit, Message::FitBoard),
+            "Fit the boards in the window"
+        ),
+        tip(
+            icon_button(Icon::Refresh, Message::PollGithub),
+            "Check GitHub now"
+        ),
+        tip(
+            icon_button(Icon::Settings, Message::OpenSettings),
+            "Project settings"
+        ),
+        tip(
+            icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
+            "Show or hide the chat"
+        ),
     ]
     .spacing(14)
     .align_y(Center))
