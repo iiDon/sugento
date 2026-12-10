@@ -100,7 +100,31 @@ const POPUP: Duration = Duration::from_millis(260);
 /// The window icon: 64 by 64 pixels, four bytes each.
 const ICON: &[u8] = include_bytes!("../assets/logo/icon-64.rgba");
 
+/// On a Mac or Linux, an app started from the dock or the app menu gets a
+/// short list of program folders, without the ones where git, gh and the
+/// coding tools usually live. This asks the user's own shell for its list.
+#[cfg(unix)]
+fn fix_path() {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+    let found = std::process::Command::new(shell)
+        .args(["-ilc", "printf '%s' \"$PATH\""])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Ok(output) = found
+        && output.status.success()
+        && let Ok(path) = String::from_utf8(output.stdout)
+        && let Some(path) = path.lines().last()
+        && path.contains('/')
+    {
+        // Safe: nothing else runs yet; this is the first thing `main` does.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
 fn main() -> iced::Result {
+    #[cfg(unix)]
+    fix_path();
     update::tidy();
     // `sugento --self-update` updates without opening the window.
     if std::env::args().any(|arg| arg == "--self-update") {

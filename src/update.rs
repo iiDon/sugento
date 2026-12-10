@@ -1,7 +1,7 @@
 //! Finds out if a newer Sugento was released, and installs it on one click.
 //!
 //! The check asks GitHub for the latest release of the project. It sends
-//! nothing about the user. Installing downloads the release's own zip,
+//! nothing about the user. Installing downloads the program file of the release,
 //! swaps the program file and starts the new one.
 
 use std::path::{Path, PathBuf};
@@ -13,15 +13,15 @@ use serde_json::Value;
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/iiDon/sugento/releases/latest";
 /// Where a person can get a release by hand.
-pub const PAGE: &str = "https://github.com/iiDon/sugento/releases/latest";
-/// The file of a release that holds the Windows program.
-const ASSET: &str = "sugento-windows-x64.zip";
+pub const PAGE: &str = "https://sugento.dev/#download";
+/// The file of a release that is the Windows program itself.
+const ASSET: &str = "sugento-windows-x64.exe";
 
 /// A release that is newer than this program.
 #[derive(Debug, Clone)]
 pub struct Release {
     pub version: String,
-    /// The zip to download; empty when the release has none for this system.
+    /// The file to download; empty when the release has none for this system.
     pub zip: String,
 }
 
@@ -114,27 +114,20 @@ pub fn install(release: &Release, restart: bool) -> Result<(), String> {
     let folder = std::env::temp_dir().join("sugento-update");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).map_err(fail("Could not make a folder"))?;
-    let zip = folder.join(ASSET);
+    let fresh = folder.join("sugento.exe");
     let done = quiet("curl")
         .args(["-sfL", "--max-time", "300", "-o"])
-        .arg(&zip)
+        .arg(&fresh)
         .arg(&release.zip)
         .status()
         .map_err(fail("Could not start the download"))?;
-    if !done.success() {
+    // A real program file is several megabytes; anything tiny is an error
+    // page, not the app.
+    let size = std::fs::metadata(&fresh)
+        .map(|file| file.len())
+        .unwrap_or(0);
+    if !done.success() || size < 1_000_000 {
         return Err("The download failed. Check the connection and try again.".to_owned());
-    }
-    // Windows comes with a `tar` that opens zip files.
-    let done = quiet("tar")
-        .arg("-xf")
-        .arg(&zip)
-        .arg("-C")
-        .arg(&folder)
-        .status()
-        .map_err(fail("Could not unpack the download"))?;
-    let fresh = folder.join("sugento.exe");
-    if !done.success() || !fresh.exists() {
-        return Err("The download could not be unpacked.".to_owned());
     }
     // A running program cannot be overwritten on Windows, but it can be
     // renamed. So the old file steps aside and the new one takes its name.

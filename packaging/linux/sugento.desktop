@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sugento
+Comment=One chat runs a whole team of coding agents
+Exec=sugento
+Icon=sugento
+Terminal=false
+Categories=Development;

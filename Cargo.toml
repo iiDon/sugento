@@ -1,10 +1,20 @@
 [package]
 name = "sugento"
-version = "0.10.9"
+version = "0.10.10"
 edition = "2024"
 description = "Desktop app that runs a team of coding agents: one orchestrator, a lead per repo, and workers."
 license = "MIT"
 repository = "https://github.com/iiDon/sugento"
+
+# The Linux package (`cargo deb`).
+[package.metadata.deb]
+maintainer = "Sugento <hello@sugento.dev>"
+section = "devel"
+assets = [
+    ["target/release/sugento", "usr/bin/", "755"],
+    ["packaging/linux/sugento.desktop", "usr/share/applications/", "644"],
+    ["assets/logo/sugento-app-icon-512.png", "usr/share/icons/hicolor/512x512/apps/sugento.png", "644"],
+]
 
 [dependencies]
 iced = { version = "=0.14.0", features = ["tokio", "canvas", "svg", "advanced-shaping"] }

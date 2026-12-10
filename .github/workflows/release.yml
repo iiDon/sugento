@@ -1,0 +1,125 @@
+# Builds the downloads for every system and publishes them as a release.
+# Starts when a tag such as v0.10.10 is pushed. "Run workflow" by hand only
+# builds, to try the packaging without publishing anything.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory dist, zip | Out-Null
+          # The plain program: the app's own updater downloads this one.
+          Copy-Item target/release/sugento.exe dist/sugento-windows-x64.exe
+          # The zip that versions up to 0.10.9 update from.
+          Copy-Item target/release/sugento.exe zip/sugento.exe
+          Copy-Item LICENSE zip/LICENSE.txt
+          Compress-Archive -Path zip/sugento.exe, zip/LICENSE.txt -DestinationPath dist/sugento-windows-x64.zip
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=$version" "/O$PWD\dist" packaging\windows\sugento.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          app=dmg/Sugento.app
+          mkdir -p $app/Contents/MacOS $app/Contents/Resources dist
+          cp target/${{ matrix.target }}/release/sugento $app/Contents/MacOS/sugento
+          sed "s/VERSION/$version/g" packaging/macos/Info.plist > $app/Contents/Info.plist
+          mkdir Sugento.iconset
+          for size in 16 32 128 256; do
+            sips -z $size $size assets/logo/sugento-app-icon-512.png --out Sugento.iconset/icon_${size}x${size}.png >/dev/null
+            sips -z $((size * 2)) $((size * 2)) assets/logo/sugento-app-icon-512.png --out Sugento.iconset/icon_${size}x${size}@2x.png >/dev/null
+          done
+          cp assets/logo/sugento-app-icon-512.png Sugento.iconset/icon_512x512.png
+          iconutil -c icns Sugento.iconset -o $app/Contents/Resources/Sugento.icns
+          # Not signed by Apple: a local signature, which Apple chips need
+          # to start the program at all.
+          codesign --force --deep -s - $app
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname Sugento -srcfolder dmg -ov -format UDZO dist/Sugento-macos-${{ matrix.arch }}.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    # An older Ubuntu, so the program also starts on older systems.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Package
+        run: |
+          mkdir dist
+          cargo install cargo-deb --locked
+          cargo deb --no-build --output dist/sugento-linux-amd64.deb
+          cp assets/logo/sugento-app-icon-512.png sugento.png
+          curl -sSLO https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+          ./linuxdeploy-x86_64.AppImage --appimage-extract-and-run --appdir AppDir \
+            -e target/release/sugento -d packaging/linux/sugento.desktop -i sugento.png --output appimage
+          mv Sugento*.AppImage dist/Sugento-linux-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: git fetch --tags --force
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Sugento ${GITHUB_REF_NAME#v}" --notes-from-tag --verify-tag
