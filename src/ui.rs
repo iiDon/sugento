@@ -100,11 +100,13 @@ pub fn view(app: &App) -> El<'_> {
         let project = app.project()?;
         Some(agent_popup(app, project, project.agent(id)?, progress))
     });
-    match (popup, manage) {
-        (Some(popup), _) => stack![base, popup].into(),
-        (None, Some(manage)) => stack![base, manage].into(),
-        (None, None) => base,
+    // Always the same outer shape, with or without a popup on top, so the
+    // board keeps its place when a popup opens or closes.
+    let mut layers = iced::widget::Stack::new().push(base);
+    if let Some(top) = popup.or(manage) {
+        layers = layers.push(top);
     }
+    layers.into()
 }
 
 /// The popup of the orchestrator or a team lead: its settings, and what it
