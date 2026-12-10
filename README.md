@@ -13,7 +13,7 @@ Talk to one orchestrator per project. It writes the plan, keeps it on GitHub as 
 [![License: MIT](https://img.shields.io/badge/license-MIT-8B7CF6)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20iced-8B7CF6)](https://iced.rs)
 
-[Download](https://github.com/iiDon/sugento/releases/latest) · [Website](https://iidon.github.io/sugento/) · [How it works](#how-it-works) · [Contributing](CONTRIBUTING.md)
+[Download](https://github.com/iiDon/sugento/releases/latest) · [Website](https://sugento.dev/) · [How it works](#how-it-works) · [Contributing](CONTRIBUTING.md)
 
 <img src="docs/hero.gif" alt="Sugento at work: the orchestrator, three repo leads and cards moving across their boards" width="100%">
 
