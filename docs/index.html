@@ -109,6 +109,7 @@ details p{color:var(--muted);padding:0 0 20px;font-size:15px}
 .need a{font-size:13px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:6px 13px}
 .need a:hover{color:var(--text);border-color:var(--muted)}
 code{font:14px ui-monospace,Consolas,monospace;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:2px 8px}
+.steps3{list-style:none;counter-reset:s;margin:26px auto 0;padding:0;max-width:560px;text-align:left;display:grid;gap:10px;color:var(--muted);font-size:14.5px}.steps3 li{counter-increment:s;display:grid;grid-template-columns:26px 1fr;gap:10px;align-items:start}.steps3 li::before{content:counter(s);width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;color:#c9c2ff;background:rgba(139,124,246,.16);border:1px solid rgba(139,124,246,.4)}.steps3 b{color:var(--text)}
 #soon{position:fixed;left:50%;bottom:28px;translate:-50% 20px;padding:11px 18px;border-radius:12px;background:var(--card);border:1px solid #333c52;font-weight:600;font-size:14px;box-shadow:0 16px 50px rgba(0,0,0,.6);opacity:0;pointer-events:none;transition:.25s;z-index:30}
 #soon.on{opacity:1;translate:-50% 0}
 footer{border-top:1px solid var(--line);padding:30px 0;color:var(--muted);font-size:14px}
@@ -137,7 +138,7 @@ footer a:hover{color:var(--text)}
     <h1>Focus on your work,<br><span>not on your tools.</span></h1>
     <p class="lead">One chat runs a whole team of coding agents. Say what you want; an orchestrator plans it, a team lead per repo hands out the tasks, and workers open the pull requests.</p>
     <div class="cta">
-      <a class="btn primary" href="#download" data-soon>
+      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/sugento-windows-x64.zip" data-get>
         <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.5 4.4v7.1H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7.1L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>
         Download for Windows</a>
       <a class="btn" href="https://github.com/iiDon/sugento">
@@ -263,9 +264,14 @@ footer a:hover{color:var(--text)}
     <h2>Get Sugento</h2>
     <p class="sub" style="margin-bottom:0">No account, no server, no setup file. Try it with sample data first: <code>sugento --demo</code></p>
     <div class="cta">
-      <a class="btn primary" href="#download" data-soon>Download for Windows</a>
+      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/sugento-windows-x64.zip" data-get>Download for Windows</a>
       <a class="btn" href="https://github.com/iiDon/sugento#build-from-source">Build from source</a>
     </div>
+    <ol class="steps3">
+      <li><b>Download</b> the zip and unpack it anywhere.</li>
+      <li><b>Open</b> <code>sugento.exe</code>. If Windows shows "Windows protected your PC", click <b>More info</b>, then <b>Run anyway</b>.</li>
+      <li><b>Updates</b> come by themselves: the app tells you and installs them on one click.</li>
+    </ol>
     <div class="need">
       <span class="note" style="margin:0;align-self:center">You also need:</span>
       <a href="https://git-scm.com">Git</a><a href="https://cli.github.com">GitHub CLI</a><a href="https://claude.com/claude-code">Claude Code</a><a href="https://github.com/openai/codex">Codex CLI</a><a href="https://github.com/google-gemini/gemini-cli">or Gemini CLI</a>
@@ -273,7 +279,7 @@ footer a:hover{color:var(--text)}
   </div>
 </div></section>
 
-<div id="soon" role="status">Downloads open soon</div>
+<div id="soon" role="status">Your download has started. Unpack the zip and open sugento.exe</div>
 <footer><div class="wrap">
   <a class="brand" href="#" style="font-size:15px"><img src="icon.svg" alt="" style="width:22px;height:22px">Sugento</a>
   <span>MIT licensed. Not affiliated with Anthropic, OpenAI or Google.</span>
@@ -289,7 +295,7 @@ addEventListener('scroll',onScroll,{passive:true});onScroll();
 // A soft light follows the pointer over the feature cards.
 document.querySelectorAll('.f').forEach(f=>f.addEventListener('pointermove',e=>{const r=f.getBoundingClientRect();f.style.setProperty('--mx',e.clientX-r.left+'px');f.style.setProperty('--my',e.clientY-r.top+'px')}));
 // Downloads are not open yet: the buttons only say so.
-document.querySelectorAll('[data-soon]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();const t=document.getElementById('soon');t.classList.add('on');clearTimeout(t.t);t.t=setTimeout(()=>t.classList.remove('on'),2200)}));
+document.querySelectorAll('[data-get]').forEach(a=>a.addEventListener('click',()=>{const t=document.getElementById('soon');t.classList.add('on');clearTimeout(t.t);t.t=setTimeout(()=>t.classList.remove('on'),6000)}));
 </script>
 <script src="live.js" defer></script>
 <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "487c4fc3746445968d960bfb33c11a1c"}'></script><!-- End Cloudflare Web Analytics -->
