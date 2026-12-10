@@ -59,7 +59,7 @@ h1 span{background:linear-gradient(100deg,#fff 5%,var(--violet) 50%,var(--blue) 
 .window .top i+i{background:#febc2e}.window .top i+i+i{background:#28c840}
 .window .top span{flex:1;text-align:center;font-size:12.5px;color:var(--muted);margin-right:57px;display:flex;gap:7px;justify-content:center;align-items:center}
 .window .top span img{width:14px;height:14px}
-.window>img{width:100%;height:auto;aspect-ratio:1922/1082;background:#0b0e14 url(hero.png) center/cover}
+.window noscript img{width:100%;height:auto;aspect-ratio:1922/1082;background:#0b0e14 url(hero.png) center/cover}
 .window:after{content:"";position:absolute;inset:0;border-radius:16px;pointer-events:none;background:linear-gradient(180deg,rgba(255,255,255,.05),transparent 22%)}
 .floor{height:120px;margin-top:-60px;background:radial-gradient(60% 100% at 50% 0,rgba(139,124,246,.22),transparent 70%);filter:blur(30px);pointer-events:none}
 
@@ -148,7 +148,7 @@ footer a:hover{color:var(--text)}
     <div class="stage">
       <div class="window" id="window">
         <div class="top"><i></i><i></i><i></i><span><img src="icon.svg" alt="">Sugento</span></div>
-        <img class="play" src="hero.webp" srcset="hero-1440.webp 1440w, hero.webp 1922w" sizes="min(1440px, calc(100vw - 48px))" alt="Sugento at work: the orchestrator on top, a team lead for each repo, and cards moving across live boards" width="1922" height="1082">
+        <div id="live"><noscript><img src="hero.png" alt="Sugento at work: the orchestrator on top, a team lead for each repo, and cards moving across live boards" width="1922" height="1082"></noscript></div>
       </div>
       <div class="floor"></div>
     </div>
@@ -291,5 +291,6 @@ document.querySelectorAll('.f').forEach(f=>f.addEventListener('pointermove',e=>{
 // Downloads are not open yet: the buttons only say so.
 document.querySelectorAll('[data-soon]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();const t=document.getElementById('soon');t.classList.add('on');clearTimeout(t.t);t.t=setTimeout(()=>t.classList.remove('on'),2200)}));
 </script>
+<script src="live.js" defer></script>
 </body>
 </html>
