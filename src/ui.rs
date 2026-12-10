@@ -18,7 +18,7 @@ use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
-use crate::{App, BOARD, Form, Message, SHRINK, Settings, Side};
+use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::widget::text::Span;
 use iced::widget::{rich_text, span};
 
@@ -92,12 +92,263 @@ pub fn view(app: &App) -> El<'_> {
             item,
             progress,
             app.popup_github.as_deref(),
+            &app.popup_talk,
+            app.cancel_ask,
         ))
     });
-    match popup {
-        Some(popup) => stack![base, popup].into(),
-        None => base,
+    let manage = app.agent_popup().and_then(|(id, progress)| {
+        let project = app.project()?;
+        Some(agent_popup(app, project, project.agent(id)?, progress))
+    });
+    match (popup, manage) {
+        (Some(popup), _) => stack![base, popup].into(),
+        (None, Some(manage)) => stack![base, manage].into(),
+        (None, None) => base,
     }
+}
+
+/// The popup of the orchestrator or a team lead: its settings, and what it
+/// and the agents under it said to each other.
+fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progress: f32) -> El<'a> {
+    let tint = if agent.role == Role::Chief {
+        VIOLET
+    } else {
+        GREEN
+    };
+    let (title, about) = match &agent.role {
+        Role::Chief => (
+            "Orchestrator".to_owned(),
+            "Plans the work and manages the team leads.",
+        ),
+        Role::Lead { repo } => (
+            format!(
+                "Team lead · {}",
+                project
+                    .repos
+                    .get(*repo)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or_default()
+            ),
+            "Turns the plan into issues and runs the workers of this repo.",
+        ),
+        Role::Worker { .. } => ("Worker".to_owned(), "Does one task."),
+    };
+    let state = if agent.needs_user {
+        pill("waiting for you".to_owned(), ORANGE)
+    } else if agent.busy {
+        pill("working".to_owned(), BLUE)
+    } else {
+        pill("idle".to_owned(), GREEN)
+    };
+    let head = row![
+        container(icon(Icon::Cpu, 20.0, tint))
+            .center_x(44)
+            .center_y(44)
+            .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 12.0)),
+        column![
+            row![text(title).size(20).font(bold()), state]
+                .spacing(10)
+                .align_y(Center),
+            text(about).size(12).color(MUTED),
+        ]
+        .spacing(4)
+        .width(Fill),
+        icon_button(Icon::Close, Message::ClosePopup),
+    ]
+    .spacing(14)
+    .align_y(Center);
+
+    // What can be changed right here.
+    let mut controls = Column::new().spacing(12);
+    match &agent.role {
+        Role::Chief => {
+            let chief = project.chief_spec.label();
+            let picked: Vec<String> = project.worker_specs.iter().map(|s| s.label()).collect();
+            controls = controls
+                .push(field(
+                    "Model of the orchestrator and team leads",
+                    "",
+                    Row::with_children(CHIEFS.iter().map(|&(label, spec)| {
+                        model_chip(
+                            app,
+                            label,
+                            spec,
+                            chief == spec,
+                            Message::QuickChief(spec.to_owned()),
+                        )
+                    }))
+                    .spacing(6)
+                    .wrap()
+                    .into(),
+                ))
+                .push(field(
+                    "Worker models",
+                    "",
+                    Row::with_children(WORKERS.iter().map(|&(label, spec)| {
+                        model_chip(
+                            app,
+                            label,
+                            spec,
+                            picked.iter().any(|p| p == spec),
+                            Message::QuickWorker(spec.to_owned()),
+                        )
+                    }))
+                    .spacing(6)
+                    .wrap()
+                    .into(),
+                ))
+                .push(setting(
+                    "Agents at the same time",
+                    "The top limit for the whole project.",
+                    stepper(project.max_running.to_string(), Message::Parallel),
+                ));
+        }
+        Role::Lead { repo } => {
+            let index = *repo;
+            let limit = match project.repos.get(index).map_or(0, |r| r.max_workers) {
+                0 => "Lead decides".to_owned(),
+                1 => "1 worker".to_owned(),
+                n => format!("{n} workers"),
+            };
+            controls = controls
+                .push(setting(
+                    "Workers at the same time",
+                    "How many workers this lead may run at once. Below 1: the lead decides.",
+                    row![
+                        icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
+                        container(text(limit).size(14).font(bold())).center_x(110),
+                        icon_button(Icon::Plus, Message::RepoWorkers(index, 1)),
+                    ]
+                    .spacing(6)
+                    .align_y(Center)
+                    .into(),
+                ))
+                .push(setting(
+                    "Model",
+                    "Leads use the orchestrator's model. Change it in the orchestrator's popup.",
+                    pill(agent.spec.label(), tool_color(Some(agent))),
+                ));
+        }
+        Role::Worker { .. } => {}
+    }
+
+    // Everything this agent and the agents next to it told each other,
+    // oldest first.
+    let mut said: Vec<(u64, String, String, &'a str)> = Vec::new();
+    for other in &project.agents {
+        let next_to = match (&agent.role, &other.role) {
+            (Role::Chief, Role::Lead { .. }) => true,
+            (Role::Lead { .. }, Role::Chief) => true,
+            (Role::Lead { repo }, Role::Worker { repo: theirs, .. }) => repo == theirs,
+            _ => false,
+        };
+        if !next_to {
+            continue;
+        }
+        for entry in &other.transcript {
+            if entry.who == Who::From(agent.name.clone()) {
+                said.push((
+                    entry.at,
+                    agent.name.clone(),
+                    other.name.clone(),
+                    &entry.text,
+                ));
+            }
+        }
+        for entry in &agent.transcript {
+            if entry.who == Who::From(other.name.clone()) {
+                said.push((
+                    entry.at,
+                    other.name.clone(),
+                    agent.name.clone(),
+                    &entry.text,
+                ));
+            }
+        }
+    }
+    said.sort_by_key(|line| line.0);
+    let mut talk = column![section(if agent.role == Role::Chief {
+        "TALK WITH THE TEAM LEADS"
+    } else {
+        "TALK WITH THE ORCHESTRATOR AND WORKERS"
+    })]
+    .spacing(8);
+    if said.is_empty() {
+        talk = talk.push(text("Nothing was said yet.").size(12).color(MUTED));
+    }
+    let skip = said.len().saturating_sub(30);
+    for (_, from, to, what) in said.into_iter().skip(skip) {
+        let mine = from == agent.name;
+        let ink = if mine { tint } else { BLUE };
+        let cut: String = what.chars().take(700).collect();
+        talk = talk.push(
+            container(
+                column![
+                    row![
+                        text(from).size(12).font(bold()).color(ink),
+                        icon(Icon::ChevronRight, 12.0, MUTED),
+                        text(to).size(12).color(MUTED),
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                    rich(&cut),
+                ]
+                .spacing(6),
+            )
+            .width(Fill)
+            .padding(10)
+            .style(panel(mix(BG, ink, 0.05), ink.scale_alpha(0.25), 10.0)),
+        );
+    }
+
+    let mut actions = row![
+        button(labeled(Icon::Chat, "Chat with it", Color::BLACK))
+            .padding([9, 14])
+            .style(solid(VIOLET))
+            .on_press(Message::ClosePopup)
+    ]
+    .spacing(10)
+    .align_y(Center);
+    if agent.busy {
+        actions = actions.push(
+            button(labeled(Icon::Stop, "Stop", RED))
+                .padding([9, 12])
+                .style(ghost(true))
+                .on_press(Message::Stop(agent.id)),
+        );
+    }
+
+    let sheet = container(
+        column![
+            head,
+            hline(),
+            scrollable(
+                column![controls, hline(), talk]
+                    .spacing(16)
+                    .padding(Padding {
+                        right: 12.0,
+                        ..Padding::ZERO
+                    })
+            )
+            .height(Fill),
+            hline(),
+            actions
+        ]
+        .spacing(16),
+    )
+    .width(600.0 + 20.0 * progress)
+    .max_height(720)
+    .padding(24)
+    .style(panel(PANEL, mix(LINE, tint, 0.4), 18.0));
+    let rise = Padding {
+        top: (1.0 - progress) * 56.0,
+        ..Padding::ZERO
+    };
+    let shade = Color::from_rgba(0.0, 0.0, 0.0, 0.62 * progress);
+    opaque(
+        mouse_area(center(container(opaque(sheet)).padding(rise)).style(panel(shade, shade, 0.0)))
+            .on_press(Message::ClosePopup),
+    )
 }
 
 // ---------------------------------------------------------------- pieces
@@ -239,7 +490,18 @@ fn sidebar(app: &App) -> El<'_> {
             } else {
                 Icon::ChevronRight
             };
-            item = item.push(icon(arrow, 14.0, MUTED));
+            // Only the arrow folds the list; the row itself just opens
+            // the project.
+            item = if active {
+                item.push(
+                    button(icon(arrow, 14.0, TEXT))
+                        .padding([4, 5])
+                        .style(nav(false))
+                        .on_press(Message::ToggleTree),
+                )
+            } else {
+                item.push(icon(arrow, 14.0, MUTED))
+            };
         }
         let head = button(item)
             .width(Fill)
@@ -737,6 +999,22 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let header = bar(row![
         icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
         text(&project.name).size(17).font(bold()),
+        // Two pages: the boards, or the plan with every issue.
+        container(
+            row![
+                button(labeled(Icon::Grid, "Boards", TEXT))
+                    .padding([6, 12])
+                    .style(nav(app.page == Page::Board))
+                    .on_press(Message::ShowPage(Page::Board)),
+                button(labeled(Icon::Alert, "Plan & issues", TEXT))
+                    .padding([6, 12])
+                    .style(nav(app.page == Page::Plan))
+                    .on_press(Message::ShowPage(Page::Plan)),
+            ]
+            .spacing(4)
+        )
+        .padding(3)
+        .style(panel(PANEL, LINE, 12.0)),
         stats,
         space::horizontal(),
         switcher(app, project),
@@ -762,10 +1040,24 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             1.0
         };
         let tall = map::HEIGHT + rows * MIN_LANE_H + 8.0;
-        let fit = ((size.width - 2.0 * PAD) / needed)
-            .min((size.height - 2.0 * PAD) / tall)
-            .clamp(0.5, 1.0);
-        app.fit.set((fit * 20.0).floor() / 20.0);
+        let all_lanes = project
+            .lanes
+            .iter()
+            .filter(|lane| lane.shown)
+            .count()
+            .max(1) as f32;
+        let room_w = size.width - 2.0 * PAD;
+        let room_h = size.height - 2.0 * PAD;
+        // The widest the boards ever get, with every lane in one row.
+        let widest =
+            boards_count * (all_lanes * (MAX_LANE + 1.0) + 1.0) + (boards_count - 1.0) * GAP;
+        let fit = if room_w > widest {
+            // Room to spare: grow until the boards fill the window.
+            (room_w / widest).min(room_h / (map::HEIGHT + MIN_LANE_H + 8.0))
+        } else {
+            (room_w / needed).min(room_h / tall).min(1.0)
+        };
+        app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.5, 2.0));
         let board_width = ((width - (boards_count - 1.0) * GAP) / boards_count).max(MIN_BOARD);
         // With all lanes in one row, a board stops growing once its lanes
         // are wide enough.
@@ -810,10 +1102,164 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .height(Fill)
             .into()
     });
+    let body: El<'a> = if app.page == Page::Plan {
+        plan_view(app, project)
+    } else {
+        body.into()
+    };
     column![header, hline(), body]
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+/// The plan and every GitHub issue of the project, so there is no need to
+/// open GitHub to see where things stand.
+fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
+    // The plan is the orchestrator's latest answer that reads like one.
+    let said: Vec<&Entry> = project
+        .chief()
+        .map(|chief| {
+            chief
+                .transcript
+                .iter()
+                .filter(|entry| entry.who == Who::Agent)
+                .collect()
+        })
+        .unwrap_or_default();
+    let plan = said
+        .iter()
+        .rev()
+        .find(|entry| entry.text.to_lowercase().contains("plan"))
+        .or(said.last());
+    let plan_box = container(
+        column![
+            row![
+                icon(Icon::Cpu, 15.0, VIOLET),
+                text("The plan").size(16).font(bold()),
+                space::horizontal(),
+                text("from the orchestrator").size(12).color(MUTED),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            match plan {
+                Some(entry) => rich(&entry.text),
+                None => text(
+                    "No plan yet. Tell the orchestrator what you want to build, and its plan shows here."
+                )
+                .size(13)
+                .color(MUTED)
+                .into(),
+            },
+        ]
+        .spacing(12),
+    )
+    .width(Fill)
+    .padding(18)
+    .style(panel(mix(PANEL, VIOLET, 0.05), VIOLET.scale_alpha(0.3), 14.0));
+
+    let mut repos = Row::new().spacing(GAP);
+    for (index, repo) in project.repos.iter().enumerate() {
+        let issues: &[crate::github::Issue] =
+            app.issues.get(&index).map(Vec::as_slice).unwrap_or(&[]);
+        let open = issues.iter().filter(|issue| issue.open).count();
+        let mut list = Column::new().spacing(4);
+        if issues.is_empty() {
+            list = list.push(
+                text(if app.issues_loading {
+                    "Loading from GitHub…"
+                } else {
+                    "No issues yet."
+                })
+                .size(12)
+                .color(MUTED),
+            );
+        }
+        // Open issues first, newest on top.
+        let mut sorted: Vec<&crate::github::Issue> = issues.iter().collect();
+        sorted.sort_by(|a, b| b.open.cmp(&a.open).then(b.number.cmp(&a.number)));
+        for issue in sorted {
+            // The card working on this issue, if any, says where it stands.
+            let card = project
+                .cards
+                .iter()
+                .find(|c| c.repo == index && c.issue == Some(issue.number));
+            let state: El<'a> = match (card, issue.open) {
+                (Some(card), true) => {
+                    pill(project.lane_title(card.column), column_color(card.column))
+                }
+                (_, false) => pill("Done".to_owned(), VIOLET),
+                (None, true) => pill("Not started".to_owned(), MUTED),
+            };
+            let mut line = row![
+                icon(
+                    if issue.open {
+                        Icon::Alert
+                    } else {
+                        Icon::CheckCircle
+                    },
+                    14.0,
+                    if issue.open { GREEN } else { VIOLET }
+                ),
+                text(format!("#{}", issue.number)).size(12).color(MUTED),
+                container(
+                    text(&issue.title)
+                        .size(13)
+                        .color(if issue.open { TEXT } else { MUTED })
+                        .wrapping(text::Wrapping::None)
+                )
+                .width(Fill)
+                .clip(true),
+            ]
+            .spacing(8)
+            .align_y(Center);
+            if let Some(label) = issue.labels.first() {
+                line = line.push(pill(label.clone(), BLUE));
+            }
+            line = line.push(state);
+            let action = match card {
+                Some(card) => Some(Message::OpenCard(card.id)),
+                None if issue.url.is_empty() => None,
+                None => Some(Message::Open(issue.url.clone())),
+            };
+            list = list.push(
+                button(line)
+                    .width(Fill)
+                    .padding([8, 10])
+                    .style(nav(false))
+                    .on_press_maybe(action),
+            );
+        }
+        repos = repos.push(
+            container(
+                column![
+                    row![
+                        icon(Icon::Folder, 14.0, MUTED),
+                        text(&repo.name).size(15).font(bold()),
+                        space::horizontal(),
+                        pill(format!("{open} open"), GREEN),
+                        pill(format!("{} done", issues.len() - open), VIOLET),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                    hline(),
+                    list,
+                ]
+                .spacing(10),
+            )
+            .width(Fill)
+            .padding(14)
+            .style(panel(mix(PANEL, Color::WHITE, 0.03), LINE, 14.0)),
+        );
+    }
+    scrollable(
+        column![plan_box, section("ISSUES ON GITHUB"), repos]
+            .spacing(16)
+            .padding(PAD),
+    )
+    .width(Fill)
+    .height(Fill)
+    .into()
 }
 
 fn map_canvas<'a>(
@@ -949,7 +1395,9 @@ fn board<'a>(
         .unwrap_or(0.0);
     let shown: Vec<&'a LaneSetup> = project.lanes.iter().filter(|lane| lane.shown).collect();
     let (lane_width, per_row) = lane_size(board_width, shown.len());
-    let lane_view = |setup: &'a LaneSetup| -> El<'a> {
+    // `corners` says which top corners of the board this lane touches, so
+    // its title bar follows the round frame; `last` lanes take what is left.
+    let lane_view = |setup: &'a LaneSetup, corners: (bool, bool), last: bool| -> El<'a> {
         let lane = setup.column;
         let items = lane_items(app, project, repo, lane);
         let count = items
@@ -1005,11 +1453,24 @@ fn board<'a>(
         .align_y(Center)
         // The title bar has its own colour: the panel with a wash of the
         // column's colour.
-        .style(panel(
-            mix(PANEL, tint, 0.09 + 0.16 * flash),
-            Color::TRANSPARENT,
-            0.0,
-        ));
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(mix(
+                PANEL,
+                tint,
+                0.09 + 0.16 * flash,
+            ))),
+            border: iced::Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: iced::border::Radius {
+                    top_left: if corners.0 { 13.0 } else { 0.0 },
+                    top_right: if corners.1 { 13.0 } else { 0.0 },
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
+                },
+            },
+            ..container::Style::default()
+        });
         let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
         if items.is_empty() {
             list = list.push(
@@ -1087,7 +1548,11 @@ fn board<'a>(
                 Message::LaneScrolled(repo, lane, view.absolute_offset().y / z(1.0))
             });
         column![head, hline(), cards]
-            .width(z(lane_width))
+            .width(if last {
+                Fill
+            } else {
+                Length::Fixed(z(lane_width))
+            })
             .height(Fill)
             .into()
     };
@@ -1101,7 +1566,12 @@ fn board<'a>(
             if place > 0 {
                 line = line.push(vline());
             }
-            line = line.push(lane_view(setup));
+            let last = place + 1 == group.len();
+            line = line.push(lane_view(
+                setup,
+                (at == 0 && place == 0, at == 0 && last),
+                last,
+            ));
         }
         lanes = lanes.push(line);
     }
@@ -1319,6 +1789,31 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                 .rev()
                 .find_map(|entry| entry.text.strip_prefix("Needs you: "))
                 .unwrap_or("This worker needs your answer.");
+            // Icon buttons in the same look as Allow and Deny.
+            let tool = |which: Icon, message: Message| {
+                button(icon(which, z(13.0), BLUE))
+                    .padding([z(4.0), z(9.0)])
+                    .style(move |_, status| button::Style {
+                        background: Some(iced::Background::Color(BLUE.scale_alpha(
+                            if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                                0.34
+                            } else {
+                                0.14
+                            },
+                        ))),
+                        border: iced::Border {
+                            color: BLUE.scale_alpha(if matches!(status, button::Status::Hovered) {
+                                0.9
+                            } else {
+                                0.5
+                            }),
+                            width: 1.0,
+                            radius: 7.0.into(),
+                        },
+                        ..button::Style::default()
+                    })
+                    .on_press(message)
+            };
             let reply = |label: &'a str, tint: Color, message: Message| {
                 button(
                     text(label)
@@ -1376,14 +1871,8 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                 ),
                 space::horizontal(),
                 // Icons only, so all four fit on a narrow card.
-                button(icon(Icon::Open, z(13.0), MUTED))
-                    .padding([z(4.0), z(7.0)])
-                    .style(ghost(true))
-                    .on_press(Message::OpenCard(item.id)),
-                button(icon(Icon::Chat, z(13.0), TEXT))
-                    .padding([z(4.0), z(7.0)])
-                    .style(ghost(true))
-                    .on_press(Message::ChatWith(agent.id)),
+                tool(Icon::Open, Message::OpenCard(item.id)),
+                tool(Icon::Chat, Message::ChatWith(agent.id)),
             ]
             .spacing(z(6.0))
             .align_y(Center);
@@ -1443,14 +1932,29 @@ fn link_row<'a>(
     value: String,
     tint: Color,
     action: Option<(Icon, Message)>,
+    copy: bool,
 ) -> El<'a> {
     let mut line = row![
         icon(which, 14.0, MUTED),
         text(label).size(12).color(MUTED).width(92),
-        text(value).size(13).color(tint).width(Fill),
     ]
     .spacing(10)
     .align_y(Center);
+    if copy {
+        // A small copy button right after the value, so the arrows on the
+        // right stay in one line.
+        line = line
+            .push(text(value.clone()).size(13).color(tint))
+            .push(
+                button(icon(Icon::Copy, 12.0, MUTED))
+                    .padding([3, 6])
+                    .style(nav(false))
+                    .on_press(Message::Copy(value)),
+            )
+            .push(space::horizontal());
+    } else {
+        line = line.push(text(value).size(13).color(tint).width(Fill));
+    }
     match action {
         Some((mark, message)) => {
             line = line.push(icon(mark, 13.0, MUTED));
@@ -1473,6 +1977,8 @@ fn card_popup<'a>(
     item: &'a Card,
     progress: f32,
     github: Option<&str>,
+    talk: &'a [(String, String)],
+    cancel_ask: Option<u64>,
 ) -> El<'a> {
     let accent = column_color(item.column);
     let worker = project.agent(item.worker);
@@ -1513,21 +2019,16 @@ fn card_popup<'a>(
         github.map(str::to_owned).unwrap_or(repo),
         TEXT,
         page(String::new()),
+        false,
     ));
-    facts = facts.push(
-        row![
-            link_row(
-                Icon::Branch,
-                "Branch",
-                item.branch.clone(),
-                TEXT,
-                page(format!("/tree/{}", item.branch)),
-            ),
-            icon_button(Icon::Copy, Message::Copy(item.branch.clone())),
-        ]
-        .spacing(6)
-        .align_y(Center),
-    );
+    facts = facts.push(link_row(
+        Icon::Branch,
+        "Branch",
+        item.branch.clone(),
+        TEXT,
+        page(format!("/tree/{}", item.branch)),
+        true,
+    ));
     if let Some(issue) = item.issue {
         facts = facts.push(link_row(
             Icon::Alert,
@@ -1535,6 +2036,7 @@ fn card_popup<'a>(
             format!("#{issue}"),
             TEXT,
             page(format!("/issues/{issue}")),
+            false,
         ));
     }
     match &item.pr {
@@ -1557,6 +2059,7 @@ fn card_popup<'a>(
                     format!("#{}  ·  {review}", pr.number),
                     TEXT,
                     page(format!("/pull/{}", pr.number)),
+                    false,
                 ))
                 .push(link_row(
                     Icon::CheckCircle,
@@ -1564,6 +2067,7 @@ fn card_popup<'a>(
                     format!("{} of {} passed{failed}", pr.checks_passed, pr.checks_total),
                     if pr.checks_failed > 0 { RED } else { TEXT },
                     page(format!("/pull/{}/checks", pr.number)),
+                    false,
                 ));
         }
         None => {
@@ -1573,6 +2077,7 @@ fn card_popup<'a>(
                 "Not opened yet".to_owned(),
                 MUTED,
                 None,
+                false,
             ));
         }
     }
@@ -1583,6 +2088,7 @@ fn card_popup<'a>(
             format!("{}  ·  {}", agent.name, agent.spec.label()),
             tool_color(Some(agent)),
             Some((Icon::Chat, Message::ChatWith(agent.id))),
+            false,
         ));
     }
     if !item.worktree.as_os_str().is_empty() {
@@ -1593,6 +2099,7 @@ fn card_popup<'a>(
             folder.clone(),
             MUTED,
             Some((Icon::Copy, Message::Copy(folder))),
+            false,
         ));
     }
     facts = facts.push(link_row(
@@ -1601,6 +2108,7 @@ fn card_popup<'a>(
         ago(item.updated),
         MUTED,
         None,
+        false,
     ));
 
     // The task as the team lead gave it: the worker's first message.
@@ -1627,6 +2135,33 @@ fn card_popup<'a>(
     for entry in later.iter().rev().take(4).rev() {
         activity = activity.push(entry_view(entry, 280));
     }
+    // What was said on the pull request, newest at the bottom.
+    if !talk.is_empty() {
+        let mut thread = column![section("PULL REQUEST CONVERSATION")]
+            .spacing(8)
+            .padding([0, 10]);
+        for (who, what) in talk.iter().rev().take(8).rev() {
+            let cut: String = what.chars().take(600).collect();
+            thread = thread.push(
+                container(
+                    column![
+                        row![
+                            icon(Icon::Chat, 12.0, BLUE),
+                            text(who).size(12).font(bold()).color(BLUE)
+                        ]
+                        .spacing(6)
+                        .align_y(Center),
+                        rich(&cut),
+                    ]
+                    .spacing(6),
+                )
+                .width(Fill)
+                .padding(10)
+                .style(panel(BG.scale_alpha(0.5), LINE, 10.0)),
+            );
+        }
+        body = body.push(hline()).push(thread);
+    }
     body = body.push(hline()).push(activity);
 
     let mut actions = Row::new().spacing(10).align_y(Center);
@@ -1646,7 +2181,26 @@ fn card_popup<'a>(
                 .on_press(Message::Merge(item.id)),
         );
     }
-    actions = actions.push(space::horizontal()).push(
+    actions = actions.push(space::horizontal());
+    if !item.merged {
+        // Stops the worker and tells the team lead. Asks once before.
+        let sure = cancel_ask == Some(item.id);
+        actions = actions.push(
+            button(labeled(
+                Icon::Stop,
+                if sure {
+                    "Click again to cancel"
+                } else {
+                    "Cancel task"
+                },
+                RED,
+            ))
+            .padding([9, 12])
+            .style(ghost(sure))
+            .on_press(Message::CancelCard(item.id)),
+        );
+    }
+    actions = actions.push(
         button(labeled(Icon::Trash, "Remove card", MUTED))
             .padding([9, 12])
             .style(ghost(false))
@@ -1657,7 +2211,7 @@ fn card_popup<'a>(
         column![
             head,
             hline(),
-            scrollable(body).height(Length::Shrink),
+            scrollable(body).height(Fill),
             hline(),
             actions
         ]
@@ -1780,40 +2334,96 @@ fn step_icon(line: &str) -> Icon {
 }
 
 /// The steps an agent took in a row, as one compact list.
-fn steps<'a>(app: &App, entries: &'a [Entry], running: bool) -> El<'a> {
-    const SHOWN: usize = 5;
-    let hidden = entries.len().saturating_sub(SHOWN);
-    let mut list = Column::new().spacing(7);
-    if hidden > 0 {
-        list = list.push(
-            text(format!("{hidden} earlier steps"))
-                .size(11)
-                .color(MUTED.scale_alpha(0.7)),
-        );
-    }
-    let last = entries.len() - hidden - 1;
-    for (index, entry) in entries[hidden..].iter().enumerate() {
-        let active = running && index == last;
-        let lead: El<'a> = if active {
-            spinner(app, BLUE)
-        } else {
-            icon(step_icon(&entry.text), 13.0, MUTED)
-        };
-        list = list.push(
-            row![
-                lead,
-                text(&entry.text)
+fn steps<'a>(
+    app: &App,
+    entries: &'a [Entry],
+    running: bool,
+    open: bool,
+    toggle: Message,
+) -> El<'a> {
+    const SHOWN: usize = 8;
+    let count = entries.len();
+    let last_text = entries.last().map(|e| e.text.as_str()).unwrap_or_default();
+    // One line that says how much happened; a click unfolds the steps.
+    let unfolded = open || running;
+    let lead: El<'a> = if running {
+        spinner(app, BLUE)
+    } else {
+        icon(Icon::CheckCircle, 13.0, GREEN.scale_alpha(0.8))
+    };
+    let head = button(
+        row![
+            lead,
+            text(format!(
+                "{count} {}",
+                if count == 1 { "step" } else { "steps" }
+            ))
+            .size(12)
+            .font(bold())
+            .color(if running { TEXT } else { MUTED }),
+            container(
+                text(if unfolded { "" } else { last_text })
                     .size(12)
                     .font(iced::Font::MONOSPACE)
-                    .color(if active { TEXT } else { MUTED })
-            ]
-            .spacing(9)
-            .align_y(Center),
-        );
+                    .color(MUTED.scale_alpha(0.7))
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Fill)
+            .clip(true),
+            icon(
+                if unfolded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                13.0,
+                MUTED
+            ),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
+    .width(Fill)
+    .padding([7, 10])
+    .style(ghost(false))
+    .on_press(toggle);
+    let mut all = column![head];
+    if unfolded {
+        let hidden = count.saturating_sub(SHOWN);
+        let mut list = Column::new().spacing(7);
+        if hidden > 0 {
+            list = list.push(
+                text(format!("{hidden} earlier steps"))
+                    .size(11)
+                    .color(MUTED.scale_alpha(0.7)),
+            );
+        }
+        let last = count - hidden - 1;
+        for (index, entry) in entries[hidden..].iter().enumerate() {
+            let active = running && index == last;
+            let lead: El<'a> = if active {
+                spinner(app, BLUE)
+            } else {
+                icon(step_icon(&entry.text), 13.0, MUTED)
+            };
+            list = list.push(
+                row![
+                    lead,
+                    text(&entry.text)
+                        .size(12)
+                        .font(iced::Font::MONOSPACE)
+                        .color(if active { TEXT } else { MUTED })
+                ]
+                .spacing(9)
+                .align_y(Center),
+            );
+        }
+        all = all.push(hline()).push(container(list).padding([9, 12]));
     }
-    container(list)
+    container(all)
         .width(Fill)
-        .padding([10, 12])
+        .padding(1)
+        .clip(true)
         .style(panel(BG, LINE, 10.0))
         .into()
 }
@@ -1840,7 +2450,7 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str) -> El<'a> {
                     .color(TEXT)
                     .shaping(text::Shaping::Advanced)
             )
-            .max_width(290)
+            .max_width(420)
             .padding([9, 13])
             .style(panel(
                 mix(CARD, VIOLET, 0.30),
@@ -1850,10 +2460,19 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str) -> El<'a> {
         ]
         .into(),
         Who::Agent => column![
-            byline(Icon::Cpu, speaker.to_owned(), GREEN),
+            row![
+                byline(Icon::Cpu, speaker.to_owned(), GREEN),
+                space::horizontal(),
+                // Copy the answer.
+                button(icon(Icon::Copy, 12.0, MUTED))
+                    .padding([3, 6])
+                    .style(ghost(false))
+                    .on_press(Message::Copy(entry.text.clone())),
+            ]
+            .align_y(Center),
             rich(&entry.text)
         ]
-        .spacing(6)
+        .spacing(4)
         .into(),
         Who::From(from) => container(
             column![
@@ -1973,14 +2592,6 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .spacing(3)
         .width(Fill),
     );
-    if agent.busy {
-        head = head.push(
-            button(labeled(Icon::Stop, "Stop", Color::BLACK))
-                .padding([6, 10])
-                .style(solid(RED))
-                .on_press(Message::Stop(agent.id)),
-        );
-    }
 
     let skip = agent.transcript.len().saturating_sub(120);
     let entries = &agent.transcript[skip..];
@@ -2014,7 +2625,14 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 index += 1;
             }
             let running = agent.busy && index == entries.len() && live.is_empty();
-            log = log.push(steps(app, &entries[from..index], running));
+            let key = (agent.id, skip + from);
+            log = log.push(steps(
+                app,
+                &entries[from..index],
+                running,
+                app.steps_open.contains(&key),
+                Message::ToggleSteps(key.0, key.1),
+            ));
         } else {
             log = log.push(message_view(&entries[index], &speaker));
             index += 1;
@@ -2064,33 +2682,113 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .into()
     }))
     .spacing(6);
-    let composer = row![
-        text_input(hint, &app.input)
-            .on_input(Message::Input)
-            .on_submit(Message::Send)
-            .padding(11)
-            .size(14)
-            .style(input),
-        button(center(icon(Icon::Send, 17.0, Color::BLACK)))
-            .width(42)
-            .height(42)
-            .padding(0)
-            .style(solid(VIOLET))
-            .on_press(Message::Send),
+    // The message box: several lines, Enter sends, Shift+Enter starts a new
+    // line. Stop and Send sit inside it.
+    let editor = iced::widget::text_editor(&app.editor)
+        .placeholder(hint)
+        .on_action(Message::Edit)
+        .key_binding(|press| {
+            use iced::widget::text_editor::Binding;
+            let enter = matches!(
+                press.key,
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+            );
+            if enter && !press.modifiers.shift() {
+                Some(Binding::Custom(Message::Send))
+            } else {
+                Binding::from_key_press(press)
+            }
+        })
+        .padding(4)
+        .size(14)
+        .style(|theme, status| {
+            let mut look = iced::widget::text_editor::default(theme, status);
+            look.background = iced::Background::Color(Color::TRANSPARENT);
+            look.border = iced::Border::default();
+            look.placeholder = MUTED.scale_alpha(0.7);
+            look.value = TEXT;
+            look
+        });
+    let mut buttons = row![
+        text("Enter sends  ·  Shift+Enter: new line")
+            .size(11)
+            .color(MUTED.scale_alpha(0.6)),
+        space::horizontal(),
     ]
     .spacing(8)
     .align_y(Center);
-    let foot = column![
-        chips,
-        composer,
-        text("Enter sends. Click a lead or a card to talk to that agent instead.")
-            .size(11)
-            .color(MUTED.scale_alpha(0.7)),
-    ]
-    .spacing(10);
+    if agent.busy {
+        buttons = buttons.push(
+            button(labeled(Icon::Stop, "Stop", RED))
+                .padding([6, 10])
+                .style(ghost(true))
+                .on_press(Message::Stop(agent.id)),
+        );
+    }
+    let can_send = !app.input.trim().is_empty();
+    buttons = buttons.push(
+        button(center(icon(Icon::Send, 15.0, Color::BLACK)))
+            .width(34)
+            .height(34)
+            .padding(0)
+            .style(solid(if can_send {
+                VIOLET
+            } else {
+                VIOLET.scale_alpha(0.35)
+            }))
+            .on_press_maybe(can_send.then_some(Message::Send)),
+    );
+    let composer =
+        container(column![container(editor).max_height(170).clip(true), buttons].spacing(8))
+            .padding(10)
+            .style(panel(
+                BG,
+                if can_send {
+                    VIOLET.scale_alpha(0.6)
+                } else {
+                    LINE
+                },
+                14.0,
+            ));
+    let foot = column![chips, composer].spacing(10);
+
+    // Jump between the orchestrator and the team leads without leaving
+    // the chat.
+    let mut tabs = Row::new().spacing(6);
+    for other in &project.agents {
+        let name = match &other.role {
+            Role::Chief => "Orchestrator".to_owned(),
+            Role::Lead { repo } => project
+                .repos
+                .get(*repo)
+                .map(|r| r.name.clone())
+                .unwrap_or_default(),
+            Role::Worker { .. } if other.id == agent.id => "This worker".to_owned(),
+            Role::Worker { .. } => continue,
+        };
+        let state = if other.needs_user {
+            ORANGE
+        } else if other.busy {
+            BLUE
+        } else {
+            GREEN
+        };
+        tabs = tabs.push(
+            button(
+                row![dot(state), text(name).size(12)]
+                    .spacing(7)
+                    .align_y(Center),
+            )
+            .padding([5, 10])
+            .style(nav(other.id == agent.id))
+            .on_press(Message::SelectAgent(other.id)),
+        );
+    }
 
     let content = column![
         bar(head),
+        hline(),
+        container(tabs.wrap()).padding([8, 14]),
         hline(),
         scrollable(log).height(Fill).width(Fill).anchor_bottom(),
         hline(),

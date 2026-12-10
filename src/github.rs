@@ -140,3 +140,80 @@ mod tests {
         assert_eq!(pr.placement().0, Column::NeedsYou);
     }
 }
+
+/// What was said on a pull request: every comment and review with text,
+/// oldest first, as (who, what).
+pub async fn pr_talk(repo: PathBuf, number: u64) -> Result<Vec<(String, String)>, String> {
+    let number = number.to_string();
+    let out = run(
+        "gh",
+        &repo,
+        &["pr", "view", &number, "--json", "comments,reviews"],
+    )
+    .await?;
+    let value: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let mut all: Vec<(String, String, String)> = Vec::new();
+    for key in ["comments", "reviews"] {
+        for item in value[key].as_array().into_iter().flatten() {
+            let body = item["body"].as_str().unwrap_or_default().trim();
+            if body.is_empty() {
+                continue;
+            }
+            let when = item["createdAt"]
+                .as_str()
+                .or(item["submittedAt"].as_str())
+                .unwrap_or_default();
+            let who = item["author"]["login"].as_str().unwrap_or("someone");
+            all.push((when.to_owned(), who.to_owned(), body.to_owned()));
+        }
+    }
+    all.sort();
+    Ok(all.into_iter().map(|(_, who, body)| (who, body)).collect())
+}
+
+/// One GitHub issue, as the Plan and issues page shows it.
+#[derive(Debug, Clone)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub open: bool,
+    pub labels: Vec<String>,
+    pub url: String,
+}
+
+/// The newest issues of a repo, open and closed.
+pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
+    let text = run(
+        "gh",
+        &repo,
+        &[
+            "issue",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            "60",
+            "--json",
+            "number,title,state,labels,url",
+        ],
+    )
+    .await?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| Issue {
+            number: item["number"].as_u64().unwrap_or_default(),
+            title: item["title"].as_str().unwrap_or_default().to_owned(),
+            open: item["state"].as_str() == Some("OPEN"),
+            labels: item["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|label| label["name"].as_str().map(str::to_owned))
+                .collect(),
+            url: item["url"].as_str().unwrap_or_default().to_owned(),
+        })
+        .collect())
+}

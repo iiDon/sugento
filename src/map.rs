@@ -94,7 +94,7 @@ impl canvas::Program<Message> for MapView {
         if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
             let at = cursor.position_in(bounds)?;
             let id = self.hit(Point::new(at.x / self.zoom, at.y / self.zoom))?;
-            return Some(canvas::Action::publish(Message::SelectAgent(id)).and_capture());
+            return Some(canvas::Action::publish(Message::OpenAgent(id)).and_capture());
         }
         None
     }

@@ -87,6 +87,9 @@ pub enum Who {
 pub struct Entry {
     pub who: Who,
     pub text: String,
+    /// When it was said, in seconds; 0 for messages from older versions.
+    #[serde(default)]
+    pub at: u64,
 }
 
 fn yes() -> bool {
@@ -152,6 +155,7 @@ impl Agent {
         self.transcript.push(Entry {
             who,
             text: text.into(),
+            at: now(),
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {

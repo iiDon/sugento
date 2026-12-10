@@ -39,6 +39,10 @@ Sugento gives that job to agents too:
 - **Streaming chat.** Answers appear word by word, with the steps the agent takes (files it reads, commands it runs) listed as it goes.
 - **Card details.** Click any card for its repo, branch, issue, pull request, checks, worker and the task text. Every row is a link: it opens the right GitHub page, copies the branch, or starts a chat with the worker. Esc closes it.
 - **Your own columns.** Rename, reorder and hide board columns in Settings, and switch on a *Shipped* column that keeps the last merged cards.
+- **Plan and issues page.** See the orchestrator's plan and every GitHub issue per repo without opening GitHub.
+- **Manage popup.** Click the orchestrator or a team lead to set models and worker limits, and read what the agents told each other.
+- **A real chat.** Agent tabs, a multi-line message box, foldable steps and copy buttons.
+- **Cancel a task.** The worker stops, the team lead checks it is safe, and the orchestrator tells you the result.
 - **Answer on the card.** When an agent needs your OK, its question shows on the card with Allow, Deny and Reply buttons.
 - **Settings in pages.** Project, Team, Board, Permissions and App, with models you pick by clicking.
 - **A limit per team lead.** Give each repo its own number of workers (say 5 for web, 2 for api), or leave it open and let the lead decide.

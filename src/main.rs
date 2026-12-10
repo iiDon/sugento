@@ -85,6 +85,15 @@ pub struct Birth {
     at: Instant,
 }
 
+/// What the middle of a project's page shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// The map and the boards.
+    Board,
+    /// The plan and every GitHub issue, without leaving the app.
+    Plan,
+}
+
 /// The border of a side pane, which can be dragged to resize the pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -237,6 +246,24 @@ pub enum Message {
     ToggleWorker(String),
     /// Zoom the boards so that all of them fit in the window.
     FitBoard,
+    /// The conversation on a card's pull request arrived.
+    PrTalk(u64, Vec<(String, String)>),
+    /// Something was typed or moved in the message box.
+    Edit(iced::widget::text_editor::Action),
+    /// Fold or unfold a group of steps in the chat.
+    ToggleSteps(AgentId, usize),
+    /// Show the boards or the plan and issues.
+    ShowPage(Page),
+    /// The issues of one repo (project, repo) arrived.
+    Issues(usize, usize, Result<Vec<github::Issue>, String>),
+    /// Open the popup of the orchestrator or a team lead.
+    OpenAgent(AgentId),
+    /// Pick the orchestrator's model from its popup; saved at once.
+    QuickChief(String),
+    /// Add or drop a worker model from the orchestrator's popup.
+    QuickWorker(String),
+    /// Fold or unfold the open project's list of repos.
+    ToggleTree,
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -265,6 +292,8 @@ pub enum Message {
     Merge(u64),
     Merged(usize, Result<(), String>),
     DismissCard(u64),
+    /// Cancel a task: the first click asks, the second one does it.
+    CancelCard(u64),
 }
 
 pub struct App {
@@ -272,6 +301,11 @@ pub struct App {
     pub form: Option<Form>,
     pub selected: Option<AgentId>,
     pub input: String,
+    /// The message box of the chat: several lines, with a cursor.
+    pub editor: iced::widget::text_editor::Content,
+    /// Groups of steps in the chat that the user unfolded: the agent and
+    /// the place of the group's first step.
+    pub steps_open: std::collections::HashSet<(AgentId, usize)>,
     pub phase: f32,
     pub notice: Option<String>,
     pub focus: Option<usize>,
@@ -282,7 +316,11 @@ pub struct App {
     saved: Option<State>,
     /// `owner/name` on GitHub of the repo of the open card, for its links.
     pub popup_github: Option<String>,
+    /// What was said on the open card's pull request: (who, what).
+    pub popup_talk: Vec<(String, String)>,
     popup: Option<(u64, Instant)>,
+    /// The agent whose own popup is open, and since when.
+    agent_popup: Option<(AgentId, Instant)>,
     ticks: u64,
     pulses: Vec<Pulse>,
     births: Vec<Birth>,
@@ -296,6 +334,13 @@ pub struct App {
     /// The board zoom at which every board fits the window, as worked out
     /// the last time the boards were drawn.
     pub fit: std::cell::Cell<f32>,
+    /// The card whose Cancel button was clicked once and waits for a yes.
+    pub cancel_ask: Option<u64>,
+    pub page: Page,
+    /// The GitHub issues of each repo of the open project.
+    pub issues: HashMap<usize, Vec<github::Issue>>,
+    /// True while issues are being fetched.
+    pub issues_loading: bool,
     /// False when the open project's list of repos is folded away.
     pub tree_open: bool,
     /// How far that list is unfolded (0 to 1), while it slides.
@@ -346,6 +391,8 @@ impl App {
             form: None,
             selected: None,
             input: String::new(),
+            editor: iced::widget::text_editor::Content::new(),
+            steps_open: std::collections::HashSet::new(),
             phase: 0.0,
             notice: None,
             focus: None,
@@ -353,7 +400,9 @@ impl App {
             tools: setup::tools(),
             saved: None,
             popup_github: None,
+            popup_talk: Vec::new(),
             popup: None,
+            agent_popup: None,
             ticks: 0,
             pulses: Vec::new(),
             births: Vec::new(),
@@ -363,6 +412,10 @@ impl App {
             grabbed: None,
             ctrl: false,
             fit: std::cell::Cell::new(1.0),
+            cancel_ask: None,
+            page: Page::Board,
+            issues: HashMap::new(),
+            issues_loading: false,
             tree_open: true,
             tree: 1.0,
             lane_at: HashMap::new(),
@@ -388,6 +441,14 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
+        }
+        if demo && std::env::args().any(|arg| arg == "--plan") {
+            let _ = app.update(Message::ShowPage(Page::Plan));
+        }
+        if demo && std::env::args().any(|arg| arg == "--manage") {
+            if let Some(id) = app.selected {
+                let _ = app.update(Message::OpenAgent(id));
+            }
         }
         if demo && std::env::args().any(|arg| arg == "--settings") {
             let _ = app.update(Message::OpenSettings);
@@ -525,6 +586,38 @@ impl App {
         let t = (opened.elapsed().as_secs_f32() / POPUP.as_secs_f32()).min(1.0);
         // Ease out: fast at first, then it settles.
         Some((card, 1.0 - (1.0 - t).powi(3)))
+    }
+
+    /// The agent whose popup is open, and how far the popup has slid in.
+    pub fn agent_popup(&self) -> Option<(AgentId, f32)> {
+        let (agent, opened) = self.agent_popup?;
+        let t = (opened.elapsed().as_secs_f32() / POPUP.as_secs_f32()).min(1.0);
+        Some((agent, 1.0 - (1.0 - t).powi(3)))
+    }
+
+    /// Changes the project's models without opening the settings page.
+    fn quick_settings(&mut self, change: impl FnOnce(&mut Settings)) {
+        let Some(project) = self.project() else {
+            return;
+        };
+        let mut settings = Settings {
+            name: project.name.clone(),
+            chief: project.chief_spec.label(),
+            workers: project
+                .worker_specs
+                .iter()
+                .map(ModelSpec::label)
+                .collect::<Vec<_>>()
+                .join(", "),
+            error: None,
+            saved: false,
+            confirm_delete: false,
+            page: 0,
+        };
+        change(&mut settings);
+        let open = self.settings.replace(settings);
+        self.save_settings();
+        self.settings = open;
     }
 
     /// Seconds since the app started; drives smooth, never-ending motion.
@@ -922,6 +1015,12 @@ impl App {
                     | Message::BoardScrolled(_)
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
+                    | Message::ToggleTree
+                    | Message::OpenAgent(_)
+                    | Message::ShowPage(_)
+                    | Message::Edit(_)
+                    | Message::ToggleSteps(..)
+                    | Message::PrTalk(..)
                     | Message::FitBoard
                     | Message::Zoom(_)
                     | Message::Grab(_)
@@ -983,10 +1082,46 @@ impl App {
                         _ => None,
                     }
                 });
+                // Fetch what was said on the pull request, if there is one.
+                self.popup_talk.clear();
+                let wanted = self.project().and_then(|project| {
+                    let item = project.cards.iter().find(|c| c.id == card)?;
+                    let number = item.pr.as_ref()?.number;
+                    Some((project.repos.get(item.repo)?.path.clone(), number))
+                });
+                match wanted {
+                    Some(_) if self.demo => {
+                        self.popup_talk = vec![
+                            (
+                                "lead:web".to_owned(),
+                                "The price is shown without the currency. Please use the shared `formatMoney` helper.".to_owned(),
+                            ),
+                            (
+                                "worker".to_owned(),
+                                "Fixed in the last commit, and added a test for it.".to_owned(),
+                            ),
+                            ("lead:web".to_owned(), "Looks good now. Approved.".to_owned()),
+                        ];
+                        Task::none()
+                    }
+                    Some((repo, number)) => {
+                        Task::perform(github::pr_talk(repo, number), move |talk| {
+                            Message::PrTalk(card, talk.unwrap_or_default())
+                        })
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::PrTalk(card, talk) => {
+                if self.popup.is_some_and(|(open, _)| open == card) {
+                    self.popup_talk = talk;
+                }
                 Task::none()
             }
             Message::ClosePopup => {
+                self.cancel_ask = None;
                 self.popup = None;
+                self.agent_popup = None;
                 Task::none()
             }
             Message::Ctrl(held) => {
@@ -1016,6 +1151,93 @@ impl App {
                     BOARD,
                     iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
                 )
+            }
+            Message::ShowPage(page) => {
+                self.page = page;
+                if page == Page::Board {
+                    return Task::none();
+                }
+                self.issues.clear();
+                let (Some(pi), Some(project)) = (self.state.current, self.project()) else {
+                    return Task::none();
+                };
+                if self.demo {
+                    // Sample issues, made from the sample cards.
+                    let mut all: HashMap<usize, Vec<github::Issue>> = HashMap::new();
+                    for card in &project.cards {
+                        let Some(number) = card.issue else { continue };
+                        all.entry(card.repo).or_default().push(github::Issue {
+                            number,
+                            title: card.title.clone(),
+                            open: !card.merged,
+                            labels: vec!["gift-cards".to_owned()],
+                            url: String::new(),
+                        });
+                    }
+                    for (repo, list) in &mut all {
+                        list.push(github::Issue {
+                            number: 90 + *repo as u64,
+                            title: "Set up the gift card feature flag".to_owned(),
+                            open: false,
+                            labels: vec!["gift-cards".to_owned()],
+                            url: String::new(),
+                        });
+                    }
+                    self.issues = all;
+                    return Task::none();
+                }
+                let paths: Vec<std::path::PathBuf> =
+                    project.repos.iter().map(|repo| repo.path.clone()).collect();
+                self.issues_loading = true;
+                Task::batch(paths.into_iter().enumerate().map(|(index, path)| {
+                    Task::perform(github::list_issues(path), move |found| {
+                        Message::Issues(pi, index, found)
+                    })
+                }))
+            }
+            Message::Issues(pi, repo, found) => {
+                self.issues_loading = false;
+                if self.state.current == Some(pi) {
+                    match found {
+                        Ok(list) => {
+                            self.issues.insert(repo, list);
+                        }
+                        Err(error) => self.notice = Some(format!("GitHub: {error}")),
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenAgent(id) => {
+                self.selected = Some(id);
+                self.agent_popup = Some((id, Instant::now()));
+                Task::none()
+            }
+            Message::QuickChief(spec) => {
+                self.quick_settings(|settings| settings.chief = spec);
+                Task::none()
+            }
+            Message::QuickWorker(spec) => {
+                self.quick_settings(|settings| {
+                    let mut picked: Vec<String> = settings
+                        .workers
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if let Some(at) = picked.iter().position(|s| *s == spec) {
+                        if picked.len() > 1 {
+                            picked.remove(at);
+                        }
+                    } else {
+                        picked.push(spec);
+                    }
+                    settings.workers = picked.join(", ");
+                });
+                Task::none()
+            }
+            Message::ToggleTree => {
+                self.tree_open = !self.tree_open;
+                Task::none()
             }
             Message::TogglePane(side) => {
                 match side {
@@ -1080,7 +1302,9 @@ impl App {
                 Task::none()
             }
             Message::Escape => {
-                if self.popup.is_some() {
+                if self.agent_popup.is_some() {
+                    self.agent_popup = None;
+                } else if self.popup.is_some() {
                     self.popup = None;
                 } else if self.settings.is_some() {
                     self.settings = None;
@@ -1250,15 +1474,9 @@ impl App {
             }
             Message::SelectProject(index) => {
                 if index < self.state.projects.len() {
-                    // A click on the project that is already open, showing
-                    // all its boards, folds or unfolds its list of repos.
-                    let same = self.state.current == Some(index)
-                        && self.form.is_none()
-                        && self.settings.is_none();
-                    if same && self.focus.is_none() {
-                        self.tree_open = !self.tree_open;
-                    } else {
+                    if self.state.current != Some(index) {
                         self.tree_open = true;
+                        self.page = Page::Board;
                     }
                     self.state.current = Some(index);
                     self.form = None;
@@ -1395,7 +1613,22 @@ impl App {
                 Task::none()
             }
             Message::Input(value) => {
+                self.editor = iced::widget::text_editor::Content::with_text(&value);
+                self.editor.perform(iced::widget::text_editor::Action::Move(
+                    iced::widget::text_editor::Motion::DocumentEnd,
+                ));
                 self.input = value;
+                Task::none()
+            }
+            Message::Edit(action) => {
+                self.editor.perform(action);
+                self.input = self.editor.text().trim_end_matches('\n').to_owned();
+                Task::none()
+            }
+            Message::ToggleSteps(agent, at) => {
+                if !self.steps_open.remove(&(agent, at)) {
+                    self.steps_open.insert((agent, at));
+                }
                 Task::none()
             }
             Message::Send => self.send(),
@@ -1430,6 +1663,59 @@ impl App {
                     Err(error) => self.notice = Some(format!("Merge failed: {error}")),
                 }
                 self.poll_project(pi)
+            }
+            Message::CancelCard(card_id) => {
+                let Some(pi) = self.state.current else {
+                    return Task::none();
+                };
+                if self.cancel_ask != Some(card_id) {
+                    self.cancel_ask = Some(card_id);
+                    return Task::none();
+                }
+                self.cancel_ask = None;
+                self.popup = None;
+                let project = &mut self.state.projects[pi];
+                let Some(card) = project.cards.iter().find(|c| c.id == card_id).cloned() else {
+                    return Task::none();
+                };
+                // Stop the worker at once.
+                if let Some(handle) = self.handles.remove(&(pi, card.worker)) {
+                    handle.abort();
+                }
+                if let Some(worker) = project.agent_mut(card.worker) {
+                    worker.busy = false;
+                    worker.inbox.clear();
+                    worker.activity.clear();
+                    worker.push(Who::System, "Task cancelled by you. Stopped.");
+                }
+                // The lead checks whether that is safe and reports upward;
+                // the orchestrator then tells the user.
+                let mut what = format!("The user cancelled the task \"{}\"", card.title);
+                if let Some(issue) = card.issue {
+                    what.push_str(&format!(" (issue #{issue})"));
+                }
+                if let Some(pr) = &card.pr {
+                    what.push_str(&format!(", pull request #{}", pr.number));
+                }
+                what.push_str(&format!(
+                    ". Its worker was stopped and the branch `{}` is left as it is.                      Do not restart this task. Check if cancelling breaks anything: other tasks                      that depend on it, or half-done changes that were already merged.                      If it is safe, close its issue and pull request with a short comment, then                      message the orchestrator with exactly one line: \"Cancelled: {}\".                      If it is NOT safe, do not close anything and message the orchestrator                      with what breaks and what you suggest. The orchestrator must pass                      your answer on to the user.",
+                    card.branch, card.title
+                ));
+                if let Some(lead) = project.lead_of(card.repo).map(|a| a.id) {
+                    project.deliver(lead, "system", &what);
+                }
+                if let Some(chief) = project.chief().map(|a| a.id) {
+                    project.deliver(
+                        chief,
+                        "system",
+                        &format!(
+                            "The user cancelled the task \"{}\". Its team lead is checking if that is safe and will report to you. When it does, tell the user in one or two lines: just \"Cancelled\" if all is fine, or what the problem is.",
+                            card.title
+                        ),
+                    );
+                }
+                self.remove_card(pi, card_id);
+                self.after_change(pi)
             }
             Message::DismissCard(card_id) => {
                 let Some(pi) = self.state.current else {
@@ -1660,6 +1946,7 @@ impl App {
         self.focus = None;
         self.popup = None;
         self.input.clear();
+        self.editor = iced::widget::text_editor::Content::new();
         self.pulses.clear();
         self.births.clear();
         self.ghosts.clear();
@@ -1710,6 +1997,7 @@ impl App {
         match self.selected {
             Some(id) if !text.is_empty() => {
                 self.input.clear();
+                self.editor = iced::widget::text_editor::Content::new();
                 self.answer(id, &text)
             }
             _ => Task::none(),
