@@ -340,6 +340,68 @@ fn hline<'a>() -> El<'a> {
     rule::horizontal(1).style(line).into()
 }
 
+/// Says that a newer version is out, with one button to switch to it.
+fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> {
+    let mut list = column![
+        row![
+            dot(GREEN),
+            text("Update available").size(13).font(bold()).width(Fill),
+        ]
+        .spacing(8)
+        .align_y(Center)
+    ]
+    .spacing(8);
+    list = list.push(
+        text(format!(
+            "Version {} is out. You have {}.",
+            release.version,
+            crate::update::CURRENT
+        ))
+        .size(11)
+        .color(MUTED),
+    );
+    if let Some(error) = &app.update_error {
+        list = list.push(text(error).size(11).color(ORANGE));
+    }
+    if release.zip.is_empty() {
+        // No ready download for this system: show where to get it.
+        list = list.push(
+            text(crate::update::PAGE)
+                .size(11)
+                .color(MUTED)
+                .wrapping(text::Wrapping::Glyph),
+        );
+    } else {
+        let label = if app.updating {
+            "Updating…"
+        } else {
+            "Update and restart"
+        };
+        list = list.push(
+            button(
+                text(label)
+                    .size(13)
+                    .font(bold())
+                    .width(Fill)
+                    .align_x(Center),
+            )
+            .width(Fill)
+            .padding([8, 12])
+            .style(solid(VIOLET))
+            .on_press_maybe((!app.updating).then_some(Message::UpdateNow)),
+        );
+    }
+    container(list)
+        .width(Fill)
+        .padding(12)
+        .style(panel(
+            GREEN.scale_alpha(0.07),
+            GREEN.scale_alpha(0.35),
+            12.0,
+        ))
+        .into()
+}
+
 /// How full each subscription is: one bar per limit, and when it resets.
 fn usage_card<'a>(app: &'a App) -> El<'a> {
     let mut list = column![
@@ -691,6 +753,9 @@ fn sidebar(app: &App) -> El<'_> {
     );
 
     let mut foot = Column::new().spacing(10);
+    if let Some(release) = &app.update {
+        foot = foot.push(update_card(app, release));
+    }
     if !app.usage.is_empty() {
         foot = foot.push(usage_card(app));
     }

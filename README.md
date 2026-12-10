@@ -44,6 +44,7 @@ Sugento gives that job to agents too:
 - **A real chat.** Agent tabs, a multi-line message box, foldable steps and copy buttons.
 - **Cancel a task.** The worker stops, the team lead checks it is safe, and the orchestrator tells you the result.
 - **Workers ask across repos.** A web worker can ask the API repo's team lead what an endpoint returns, instead of guessing.
+- **Updates on one click.** The app tells you when a new version is out and installs it for you.
 - **Plan usage.** The sidebar shows how full your Claude and Codex limits are and when they reset (can be turned off).
 - **Plain board.** One click swaps the map for a simple board: one column per lane across the whole window, with the cards of every repo.
 - **Answer on the card.** When an agent needs your OK, its question shows on the card with Allow, Deny and Reply buttons.

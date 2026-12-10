@@ -17,6 +17,7 @@ mod setup;
 mod store;
 mod style;
 mod ui;
+mod update;
 mod usage;
 
 use std::collections::HashMap;
@@ -100,6 +101,18 @@ const POPUP: Duration = Duration::from_millis(260);
 const ICON: &[u8] = include_bytes!("../assets/logo/icon-64.rgba");
 
 fn main() -> iced::Result {
+    update::tidy();
+    // `sugento --self-update` updates without opening the window.
+    if std::env::args().any(|arg| arg == "--self-update") {
+        match update::check() {
+            Some(release) => match update::install(&release, false) {
+                Ok(()) => println!("Updated to {}.", release.version),
+                Err(error) => println!("Update failed: {error}"),
+            },
+            None => println!("Sugento {} is the latest version.", update::CURRENT),
+        }
+        return Ok(());
+    }
     iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
@@ -324,6 +337,12 @@ pub enum Message {
     ModelTool(usize, usize),
     /// The model search changed.
     ModelSearch(String),
+    /// The look for a newer release came back.
+    UpdateFound(Option<update::Release>),
+    /// Download the newer release and switch to it.
+    UpdateNow,
+    /// The update finished, or says why it could not.
+    Updated(Result<(), String>),
     /// The subscriptions' usage was read.
     Usage(Vec<usage::ToolUsage>),
     /// Turn reading the subscriptions' usage on or off.
@@ -402,6 +421,12 @@ pub struct App {
     /// The board zoom at which every board fits the window, as worked out
     /// the last time the boards were drawn.
     pub fit: std::cell::Cell<f32>,
+    /// A newer release, once one was found.
+    pub update: Option<update::Release>,
+    /// True while the update downloads.
+    pub updating: bool,
+    /// Why the last update did not work.
+    pub update_error: Option<String>,
     /// How full each subscription is, as last read.
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
@@ -497,6 +522,9 @@ impl App {
             ctrl: false,
             fit: std::cell::Cell::new(1.0),
             usage: Vec::new(),
+            update: None,
+            updating: false,
+            update_error: None,
             last_frame: Instant::now(),
             model_tool: [None, None],
             model_search: String::new(),
@@ -1423,6 +1451,19 @@ impl App {
                     self.board_at = self.home();
                     return iced::widget::operation::scroll_to(BOARD, self.home());
                 }
+                // Look for a newer release soon after the start, and then
+                // every six hours.
+                if self.ticks % 650_000 == 90 && !self.demo {
+                    return Task::perform(
+                        async {
+                            tokio::task::spawn_blocking(update::check)
+                                .await
+                                .ok()
+                                .flatten()
+                        },
+                        Message::UpdateFound,
+                    );
+                }
                 // Read the subscriptions' usage soon after the start, and
                 // then every five minutes.
                 if self.ticks % 9000 == 45 && !self.demo && self.state.show_usage {
@@ -1630,6 +1671,40 @@ impl App {
             Message::ToggleTree => {
                 self.tree_open = !self.tree_open;
                 Task::none()
+            }
+            Message::UpdateFound(release) => {
+                self.update = release;
+                Task::none()
+            }
+            Message::UpdateNow => {
+                let Some(release) = self.update.clone() else {
+                    return Task::none();
+                };
+                if self.updating {
+                    return Task::none();
+                }
+                self.updating = true;
+                self.update_error = None;
+                self.save();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || update::install(&release, true))
+                            .await
+                            .unwrap_or_else(|error| Err(error.to_string()))
+                    },
+                    Message::Updated,
+                )
+            }
+            Message::Updated(result) => {
+                self.updating = false;
+                match result {
+                    // The new version is running: this one closes.
+                    Ok(()) => iced::exit(),
+                    Err(error) => {
+                        self.update_error = Some(error);
+                        Task::none()
+                    }
+                }
             }
             Message::Usage(usage) => {
                 self.usage = usage;
