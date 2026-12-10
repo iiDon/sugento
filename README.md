@@ -37,7 +37,8 @@ Sugento gives that job to agents too:
 - **A board per repo.** Cards move by themselves through *Building*, *Checking*, *Your call* and *Ready to ship*. Show one repo as a big board, or up to three side by side.
 - **A board that feels alive.** When a lead starts a worker, a spark runs from the orchestrator through the lead and drops onto the board, where the new card lights up. Working cards breathe; cards glow when they change column.
 - **Streaming chat.** Answers appear word by word, with the steps the agent takes (files it reads, commands it runs) listed as it goes.
-- **Card details.** Click any card for its issue, pull request, checks, worker and latest activity.
+- **Card details.** Click any card for its issue, pull request, checks, worker and latest activity, and open the issue or pull request on GitHub from there. Esc closes it.
+- **Tidy by itself.** When a pull request is merged, its card leaves the board and the worker's folder is removed.
 - **Boards you can trust.** Card state comes from GitHub (checks, reviews, conflicts), not from what an agent claims.
 - **Self-healing pull requests.** When CI fails or a reviewer asks for changes, the worker is told and fixes it, up to three tries before it asks you.
 - **Agents talk to each other.** A web worker can ask the API worker for the endpoint it needs.
@@ -68,12 +69,18 @@ You also need:
 
 ## Quick start
 
-1. Open Sugento and click **New project**.
-2. Pick one or more repo folders. That is all you need; the defaults handle the rest.
-3. Tell the orchestrator what you want, for example: *"Add gift cards: buy one on the web, redeem it in the mobile app."*
-4. Watch the boards. Answer cards in **Your call**, and press **Merge** on cards in **Ready to ship**.
+Open Sugento and click **Set up my first project**. The setup takes four short steps:
 
-Want to see it first? Run `sugento --demo` to open the app with sample data. Nothing runs and nothing is saved.
+1. **Tools.** Sugento checks that Git, the GitHub CLI and your agent tools are installed and signed in, and tells you the exact fix for anything missing.
+2. **Repos.** Pick one or more repo folders. Each is checked right away: is it a git repo, and which GitHub repo is it?
+3. **Team.** Pick the orchestrator model and the worker models with one click each. Only tools you really have can be picked.
+4. **First task.** Say what you want, for example: *"Add gift cards: buy one on the web, redeem it in the mobile app."*
+
+Then watch the boards. Answer cards in **Your call**, and press **Merge** on cards in **Ready to ship**.
+
+<img src="docs/setup.png" alt="The guided setup checking the installed tools" width="100%">
+
+Want to see it first? Click **Watch the demo** on the first screen. It shows a busy sample team; nothing runs and nothing is saved.
 
 For scripts: `sugento --new-project <repo folder>` creates a project, `sugento --say "<text>"` sends a first message to the orchestrator, and the `SUGENTO_HOME` variable moves where Sugento keeps its data.
 
@@ -147,8 +154,6 @@ Needs [Rust](https://rustup.rs) 1.88 or newer. Run the tests with `cargo test`.
 
 - Test Gemini CLI support against the real tool
 - Custom board columns
-- Open the pull request and issue in the browser from a card
-- Clean up worktrees after merge
 - Other issue trackers besides GitHub
 - Signed installers for Windows, macOS and Linux
 

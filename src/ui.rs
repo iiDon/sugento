@@ -12,6 +12,7 @@ use crate::map::Spinner;
 use crate::map::{self, Flow, MapView, Mood, Node};
 use crate::model::Provider;
 use crate::model::{Agent, Card, Column as Lane, Entry, Project, Role, Who, ago};
+use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::style::CLAUDE;
 use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
@@ -38,13 +39,13 @@ type El<'a> = Element<'a, Message>;
 pub fn view(app: &App) -> El<'_> {
     let mut layout = row![sidebar(app), vline()].height(Fill);
     layout = match (&app.form, &app.settings, app.project()) {
-        (Some(form), _, _) => layout.push(form_view(form)),
+        (Some(form), _, _) => layout.push(form_view(app, form)),
         (None, Some(settings), Some(project)) => layout.push(settings_view(app, settings, project)),
         (None, _, Some(project)) => layout
             .push(project_view(app, project))
             .push(vline())
             .push(chat(app, project)),
-        (None, _, None) => layout.push(welcome()),
+        (None, _, None) => layout.push(welcome(app)),
     };
     let base: El<'_> = container(layout)
         .width(Fill)
@@ -55,7 +56,12 @@ pub fn view(app: &App) -> El<'_> {
     let popup = app.popup().and_then(|(card_id, progress)| {
         let project = app.project()?;
         let item = project.cards.iter().find(|c| c.id == card_id)?;
-        Some(card_popup(project, item, progress))
+        Some(card_popup(
+            project,
+            item,
+            progress,
+            app.popup_github.as_deref(),
+        ))
     });
     match popup {
         Some(popup) => stack![base, popup].into(),
@@ -157,6 +163,21 @@ fn sidebar(app: &App) -> El<'_> {
     );
 
     let mut foot = Column::new().spacing(10);
+    if app.is_demo() {
+        foot = foot
+            .push(
+                text("This is a demo with sample data. Nothing runs and nothing is saved.")
+                    .size(12)
+                    .color(MUTED),
+            )
+            .push(
+                button(labeled(Icon::Back, "Exit demo", Color::BLACK))
+                    .width(Fill)
+                    .padding([8, 10])
+                    .style(solid(VIOLET))
+                    .on_press(Message::ExitDemo),
+            );
+    }
     if let Some(notice) = &app.notice {
         foot = foot.push(text(notice).size(12).color(ORANGE));
     }
@@ -177,22 +198,59 @@ fn sidebar(app: &App) -> El<'_> {
         .into()
 }
 
-fn welcome<'a>() -> El<'a> {
+fn welcome(app: &App) -> El<'_> {
+    let ready = setup::ready(&app.tools);
+    let checking = app.tools.iter().any(|t| t.state == ToolState::Checking);
+    let status = Row::with_children(app.tools.iter().map(|tool| {
+        let tint = match &tool.state {
+            ToolState::Ready(_) => GREEN,
+            ToolState::Checking => MUTED,
+            ToolState::SignedOut => ORANGE,
+            ToolState::Missing if tool.required => RED,
+            ToolState::Missing => MUTED.scale_alpha(0.5),
+        };
+        container(
+            row![dot(tint), text(tool.name).size(12).color(MUTED)]
+                .spacing(7)
+                .align_y(Center),
+        )
+        .padding([5, 10])
+        .style(panel(PANEL, LINE, 20.0))
+        .into()
+    }))
+    .spacing(8);
+    let verdict = if checking {
+        text("Checking your tools…").size(12).color(MUTED)
+    } else if ready {
+        text("Your tools are ready.").size(12).color(GREEN)
+    } else {
+        text("Some tools need a fix. The setup shows you how.")
+            .size(12)
+            .color(ORANGE)
+    };
     let content = column![
         logo(56.0),
         text("One chat. A whole team of agents.")
-            .size(26)
+            .size(28)
             .font(bold()),
-        text("Pick your repos. You talk to one orchestrator; it plans the work, keeps it on GitHub as issues, and runs a team lead per repo with workers that open pull requests.")
+        text("You talk to one orchestrator. It plans the work, keeps it on GitHub as issues, and runs a team lead per repo with workers that open the pull requests.")
             .size(14)
             .color(MUTED),
-        button(labeled(Icon::Plus, "New project", Color::BLACK))
-            .padding([10, 18])
-            .style(solid(VIOLET))
-            .on_press(Message::NewProject),
+        row![
+            button(labeled(Icon::Plus, "Set up my first project", Color::BLACK))
+                .padding([11, 18])
+                .style(solid(VIOLET))
+                .on_press(Message::NewProject),
+            button(labeled(Icon::Eye, "Watch the demo", MUTED))
+                .padding([11, 18])
+                .style(ghost(true))
+                .on_press(Message::StartDemo),
+        ]
+        .spacing(10),
+        column![status, verdict].spacing(10),
     ]
-    .spacing(18)
-    .max_width(520);
+    .spacing(20)
+    .max_width(560);
     container(content).center(Fill).into()
 }
 
@@ -600,7 +658,12 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
 
 /// The details of one card, on top of everything. `progress` goes from 0 to
 /// 1 while it slides in.
-fn card_popup<'a>(project: &'a Project, item: &'a Card, progress: f32) -> El<'a> {
+fn card_popup<'a>(
+    project: &'a Project,
+    item: &'a Card,
+    progress: f32,
+    github: Option<&str>,
+) -> El<'a> {
     let accent = column_color(item.column);
     let worker = project.agent(item.worker);
     let repo = project
@@ -684,6 +747,33 @@ fn card_popup<'a>(project: &'a Project, item: &'a Card, progress: f32) -> El<'a>
     }
     for entry in entries.iter().rev().take(3).rev() {
         activity = activity.push(entry_view(entry, 280));
+    }
+
+    // Links to GitHub, when the repo's address there is known.
+    let mut links = Row::new().spacing(8);
+    if let Some(name) = github {
+        if let Some(pr) = &item.pr {
+            links = links.push(
+                button(labeled(Icon::PullRequest, "Open pull request", MUTED))
+                    .padding([7, 12])
+                    .style(ghost(true))
+                    .on_press(Message::Open(format!(
+                        "https://github.com/{name}/pull/{}",
+                        pr.number
+                    ))),
+            );
+        }
+        if let Some(issue) = item.issue {
+            links = links.push(
+                button(labeled(Icon::Alert, "Open issue", MUTED))
+                    .padding([7, 12])
+                    .style(ghost(true))
+                    .on_press(Message::Open(format!(
+                        "https://github.com/{name}/issues/{issue}"
+                    ))),
+            );
+        }
+        facts = facts.push(links);
     }
 
     let mut actions = row![
@@ -1383,93 +1473,405 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     .into()
 }
 
-fn form_view(form: &Form) -> El<'_> {
-    let mut repos = Column::new().spacing(8);
-    for (index, path) in form.repos.iter().enumerate() {
-        repos = repos.push(
-            row![
-                text_field("C:\\path\\to\\repo", path, move |value| Message::FormRepo(
-                    index, value
-                )),
-                button(labeled(Icon::Folder, "Browse", MUTED))
-                    .padding([9, 12])
-                    .style(ghost(true))
-                    .on_press(Message::FormBrowse(index)),
-                icon_button(Icon::Close, Message::FormRemoveRepo(index)),
+/// The four numbered steps at the top of the setup.
+fn wizard_steps<'a>(current: usize) -> El<'a> {
+    const NAMES: [&str; 4] = ["Tools", "Repos", "Team", "First task"];
+    let mut bar = Row::new().spacing(10).align_y(Center);
+    for (index, name) in NAMES.iter().enumerate() {
+        let (fill, ink, label) = if index < current {
+            (GREEN, Color::BLACK, MUTED)
+        } else if index == current {
+            (VIOLET, Color::BLACK, TEXT)
+        } else {
+            (CARD, MUTED, MUTED)
+        };
+        let badge = container(
+            text((index + 1).to_string())
+                .size(12)
+                .font(bold())
+                .color(ink),
+        )
+        .center_x(24)
+        .center_y(24)
+        .style(panel(fill, fill, 12.0));
+        bar = bar.push(
+            button(
+                row![badge, text(*name).size(13).color(label)]
+                    .spacing(8)
+                    .align_y(Center),
+            )
+            .padding(4)
+            .style(ghost(false))
+            .on_press_maybe((index < current).then_some(Message::FormStep(index))),
+        );
+        if index + 1 < NAMES.len() {
+            let tint = if index < current { GREEN } else { LINE };
+            bar =
+                bar.push(container(Space::new().width(40).height(2)).style(panel(tint, tint, 1.0)));
+        }
+    }
+    bar.into()
+}
+
+/// One tool on the first setup step: is it there, and if not, what to do.
+fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
+    let (mark, note, tint): (El<'a>, String, Color) = match &tool.state {
+        ToolState::Checking => (spinner(app, MUTED), "Checking…".to_owned(), MUTED),
+        ToolState::Ready(version) => (icon(Icon::CheckCircle, 17.0, GREEN), version.clone(), MUTED),
+        ToolState::SignedOut => (
+            icon(Icon::Alert, 17.0, ORANGE),
+            format!("Not signed in. {}", tool.sign_in),
+            ORANGE,
+        ),
+        ToolState::Missing => {
+            let tint = if tool.required { RED } else { MUTED };
+            (
+                icon(Icon::Alert, 17.0, tint),
+                format!("Not found. {}", tool.install),
+                tint,
+            )
+        }
+    };
+    let need = if tool.required { "needed" } else { "optional" };
+    container(
+        row![
+            mark,
+            column![
+                row![
+                    text(tool.name).size(14).font(bold()),
+                    text(need).size(11).color(MUTED.scale_alpha(0.7))
+                ]
+                .spacing(8)
+                .align_y(Center),
+                text(tool.why).size(12).color(MUTED)
             ]
-            .spacing(8)
-            .align_y(Center),
+            .spacing(3)
+            .width(Fill),
+            container(text(note).size(12).font(iced::Font::MONOSPACE).color(tint)).max_width(330),
+        ]
+        .spacing(14)
+        .align_y(Center),
+    )
+    .padding(14)
+    .style(panel(PANEL, LINE, 12.0))
+    .into()
+}
+
+/// A pickable model. Greyed out when its tool is not ready.
+fn model_chip<'a>(
+    app: &App,
+    label: &'a str,
+    spec: &'a str,
+    picked: bool,
+    message: Message,
+) -> El<'a> {
+    let key = spec.split(':').next().unwrap_or_default();
+    let usable = app.tools.iter().any(|t| t.key == key && t.state.ready());
+    let tint = match key {
+        "claude" => CLAUDE,
+        "gemini" => BLUE,
+        _ => TEXT,
+    };
+    let mut face = row![dot(if usable { tint } else { MUTED.scale_alpha(0.4) })]
+        .spacing(8)
+        .align_y(Center);
+    face = face.push(
+        text(label)
+            .size(13)
+            .color(if usable { TEXT } else { MUTED }),
+    );
+    if picked {
+        face = face.push(icon(Icon::CheckCircle, 14.0, VIOLET));
+    } else if !usable {
+        face = face.push(text("not installed").size(11).color(MUTED.scale_alpha(0.6)));
+    }
+    button(face)
+        .padding([8, 12])
+        .style(ghost(picked))
+        .on_press_maybe((usable || picked).then_some(message))
+        .into()
+}
+
+/// The guided setup of a new project, one small step at a time.
+fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
+    let title = |head: &'a str, sub: &'a str| -> El<'a> {
+        column![
+            text(head).size(24).font(bold()),
+            text(sub).size(13).color(MUTED)
+        ]
+        .spacing(8)
+        .into()
+    };
+    let mut content = column![wizard_steps(form.step)].spacing(22).max_width(720);
+    let mut next_label = "Next";
+
+    match form.step {
+        0 => {
+            content = content.push(title(
+                "Check your tools",
+                "Sugento drives tools you already have, on the subscriptions you already pay for. You need Git, the GitHub CLI, and at least one agent tool.",
+            ));
+            let mut list = Column::new().spacing(8);
+            for tool in &app.tools {
+                list = list.push(tool_row(app, tool));
+            }
+            content = content.push(list);
+            let checking = app.tools.iter().any(|t| t.state == ToolState::Checking);
+            let verdict: El<'a> = if checking {
+                text("Checking…").size(13).color(MUTED).into()
+            } else if setup::ready(&app.tools) {
+                fact(Icon::CheckCircle, "You are ready to go.".to_owned(), GREEN)
+            } else {
+                fact(
+                    Icon::Alert,
+                    "Fix the marked items in a terminal, then check again.".to_owned(),
+                    ORANGE,
+                )
+            };
+            content = content.push(
+                row![
+                    verdict,
+                    space::horizontal(),
+                    button(labeled(Icon::Refresh, "Check again", MUTED))
+                        .padding([7, 12])
+                        .style(ghost(true))
+                        .on_press(Message::CheckTools)
+                ]
+                .align_y(Center),
+            );
+            if !checking && !setup::ready(&app.tools) {
+                next_label = "Continue anyway";
+            }
+        }
+        1 => {
+            content = content.push(title(
+                "Pick your repos",
+                "Choose the folders of the repos this project covers. Each one gets its own team lead and board.",
+            ));
+            let mut repos = Column::new().spacing(12);
+            for (index, path) in form.repos.iter().enumerate() {
+                let verdict: El<'a> = match form.checks.get(index) {
+                    Some(RepoCheck::Good(name)) => {
+                        fact(Icon::CheckCircle, format!("GitHub repo {name}"), GREEN)
+                    }
+                    Some(RepoCheck::NoGithub) => fact(
+                        Icon::Alert,
+                        "A git repo, but no GitHub address was found. Issues and pull requests need one.".to_owned(),
+                        ORANGE,
+                    ),
+                    Some(RepoCheck::NotGit) => fact(
+                        Icon::Alert,
+                        "This folder is not a git repo.".to_owned(),
+                        RED,
+                    ),
+                    Some(RepoCheck::Missing) => {
+                        fact(Icon::Alert, "There is no such folder.".to_owned(), RED)
+                    }
+                    _ => Space::new().height(0).into(),
+                };
+                repos = repos.push(
+                    column![
+                        row![
+                            text_field("C:\\path\\to\\repo", path, move |value| {
+                                Message::FormRepo(index, value)
+                            }),
+                            button(labeled(Icon::Folder, "Browse", MUTED))
+                                .padding([9, 12])
+                                .style(ghost(true))
+                                .on_press(Message::FormBrowse(index)),
+                            icon_button(Icon::Close, Message::FormRemoveRepo(index)),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                        verdict
+                    ]
+                    .spacing(6),
+                );
+            }
+            repos = repos.push(
+                button(labeled(Icon::Plus, "Add another repo", MUTED))
+                    .padding([7, 12])
+                    .style(ghost(true))
+                    .on_press(Message::FormAddRepo),
+            );
+            content = content.push(repos).push(field(
+                "Project name",
+                "Filled in from the first folder; change it if you like.",
+                text_field("My product", &form.name, Message::FormName),
+            ));
+        }
+        2 => {
+            const CHIEFS: [(&str, &str); 5] = [
+                ("Claude Fable", "claude:fable"),
+                ("Claude Opus", "claude:opus"),
+                ("Claude Sonnet", "claude:sonnet"),
+                ("Codex", "codex"),
+                ("Gemini Pro", "gemini:pro"),
+            ];
+            const WORKERS: [(&str, &str); 4] = [
+                ("Claude Haiku", "claude:haiku"),
+                ("Claude Sonnet", "claude:sonnet"),
+                ("Codex", "codex"),
+                ("Gemini Flash", "gemini:flash"),
+            ];
+            content = content.push(title(
+                "Build your team",
+                "Your smartest model plans and manages. Cheaper, faster models do the tasks. They can come from different tools.",
+            ));
+            let chiefs = Row::with_children(CHIEFS.iter().map(|&(label, spec)| {
+                model_chip(
+                    app,
+                    label,
+                    spec,
+                    form.chief.trim() == spec,
+                    Message::FormChief(spec.to_owned()),
+                )
+            }))
+            .spacing(6)
+            .wrap();
+            let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
+            let workers = Row::with_children(WORKERS.iter().map(|&(label, spec)| {
+                model_chip(
+                    app,
+                    label,
+                    spec,
+                    picked.contains(&spec),
+                    Message::FormToggleWorker(spec.to_owned()),
+                )
+            }))
+            .spacing(6)
+            .wrap();
+            content = content
+                .push(field(
+                    "Orchestrator and team leads",
+                    "Pick one. It talks to you, writes the plan and manages the GitHub issues.",
+                    chiefs.into(),
+                ))
+                .push(field(
+                    "Workers",
+                    "Pick one or more. Team leads choose one per task; the first is the default.",
+                    workers.into(),
+                ))
+                .push(setting(
+                    "Full access",
+                    "Off: agents may read and edit files and run git and gh. On: they may run any command, which they need to run your tests.",
+                    switch(form.full_access, Message::FormToggleAccess),
+                ));
+            let advanced_label = if form.advanced {
+                "Hide custom models"
+            } else {
+                "Type a custom model"
+            };
+            content = content.push(
+                button(labeled(Icon::Settings, advanced_label, MUTED))
+                    .padding([7, 12])
+                    .style(ghost(false))
+                    .on_press(Message::FormToggleAdvanced),
+            );
+            if form.advanced {
+                content = content
+                    .push(field(
+                        "Orchestrator model",
+                        "Written as tool:model, for example claude:opus or codex:gpt-5.",
+                        text_field("claude:fable", &form.chief, Message::FormChief),
+                    ))
+                    .push(field(
+                        "Worker models",
+                        "Separated by commas.",
+                        text_field(
+                            "claude:haiku, claude:sonnet",
+                            &form.workers,
+                            Message::FormWorkers,
+                        ),
+                    ));
+            }
+        }
+        _ => {
+            const IDEAS: [&str; 3] = [
+                "Read the repos and tell me what this project is and what state it is in.",
+                "List the open GitHub issues and propose a plan to close the top three.",
+                "Find the three riskiest bugs and open an issue for each.",
+            ];
+            content = content.push(title(
+                "Give the first task",
+                "Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests. You can also skip this and write later.",
+            ));
+            content = content.push(
+                text_input(
+                    "For example: add dark mode to the settings page",
+                    &form.first,
+                )
+                .on_input(Message::FormFirst)
+                .on_submit(Message::FormCreateStart)
+                .padding(13)
+                .size(15)
+                .style(input),
+            );
+            let mut ideas = column![section("OR START WITH ONE OF THESE")].spacing(8);
+            for idea in IDEAS {
+                ideas = ideas.push(
+                    button(
+                        row![
+                            icon(Icon::Chat, 14.0, VIOLET),
+                            text(idea).size(13).color(TEXT)
+                        ]
+                        .spacing(10)
+                        .align_y(Center),
+                    )
+                    .width(Fill)
+                    .padding([10, 12])
+                    .style(ghost(form.first == idea))
+                    .on_press(Message::FormFirst(idea.to_owned())),
+                );
+            }
+            content = content.push(ideas);
+        }
+    }
+
+    if let Some(error) = &form.error {
+        content = content.push(fact(Icon::Alert, error.clone(), RED));
+    }
+    let mut nav = Row::new().spacing(10).align_y(Center);
+    if form.step > 0 {
+        nav = nav.push(
+            button(labeled(Icon::Back, "Back", MUTED))
+                .padding([10, 16])
+                .style(ghost(true))
+                .on_press(Message::FormStep(form.step - 1)),
         );
     }
-    repos = repos.push(
-        button(labeled(Icon::Plus, "Add another repo", MUTED))
-            .padding([7, 12])
-            .style(ghost(true))
-            .on_press(Message::FormAddRepo),
-    );
-
-    let advanced_label = if form.advanced {
-        "Hide advanced settings"
-    } else {
-        "Advanced settings (models, permissions)"
-    };
-    let mut content = column![
-        text("New project").size(24).font(bold()),
-        text("Pick your repo folders and you are ready. Everything else has a good default.")
-            .size(13)
-            .color(MUTED),
-        field(
-            "Repos",
-            "Folders that are git repos on GitHub. Each one gets its own team lead and board.",
-            repos.into(),
-        ),
-        field(
-            "Project name",
-            "",
-            text_field("My product", &form.name, Message::FormName)
-        ),
-        button(labeled(Icon::Settings, advanced_label, MUTED))
-            .padding([7, 12])
+    nav = nav.push(
+        button(text("Cancel").size(14))
+            .padding([10, 16])
             .style(ghost(false))
-            .on_press(Message::FormToggleAdvanced),
-    ]
-    .spacing(20)
-    .max_width(680);
-    if form.advanced {
-        content = content
-            .push(field(
-                "Orchestrator and team-lead model",
-                "Use your best model here. Written as tool:model, for example claude:fable or codex.",
-                text_field("claude:fable", &form.chief, Message::FormChief),
-            ))
-            .push(field(
-                "Worker models",
-                "Cheaper models that do the tasks, separated by commas. Leads pick one per task; the first is the default.",
-                text_field("claude:haiku, claude:sonnet", &form.workers, Message::FormWorkers),
-            ))
-            .push(setting(
-                "Full access",
-                "Off: read and edit files, run git and gh only. On: run any command (needed to run tests, and for Codex workers).",
-                switch(form.full_access, Message::FormToggleAccess),
-            ));
-    }
-    if let Some(error) = &form.error {
-        content = content.push(text(error).size(13).color(RED));
-    }
-    content = content.push(
-        row![
-            button(text("Create project").size(14).font(bold()))
-                .padding([10, 18])
-                .style(solid(VIOLET))
-                .on_press(Message::FormCreate),
-            button(text("Cancel").size(14))
-                .padding([10, 18])
-                .style(ghost(true))
-                .on_press(Message::FormCancel),
-        ]
-        .spacing(10),
+            .on_press(Message::FormCancel),
     );
-    scrollable(container(content).padding(32).width(Fill))
+    nav = nav.push(space::horizontal());
+    if form.step < 3 {
+        nav = nav.push(
+            button(text(next_label).size(14).font(bold()))
+                .padding([10, 22])
+                .style(solid(VIOLET))
+                .on_press(Message::FormStep(form.step + 1)),
+        );
+    } else {
+        let start = !form.first.trim().is_empty();
+        nav = nav
+            .push(
+                button(text("Create without a task").size(14))
+                    .padding([10, 16])
+                    .style(ghost(true))
+                    .on_press(Message::FormCreate),
+            )
+            .push(
+                button(labeled(Icon::Send, "Create and start", Color::BLACK))
+                    .padding([10, 18])
+                    .style(solid(VIOLET))
+                    .on_press_maybe(start.then_some(Message::FormCreateStart)),
+            );
+    }
+    content = content.push(nav);
+    scrollable(container(content).padding(36).center_x(Fill))
         .width(Fill)
         .height(Fill)
         .into()

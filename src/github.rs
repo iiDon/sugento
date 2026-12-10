@@ -50,6 +50,13 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
 }
 
 /// The recent pull requests of the repo.
+/// Removes a worker's folder once its pull request is merged. Git refuses
+/// when the folder still has unsaved work, and then it is simply kept.
+pub async fn remove_worktree(repo: PathBuf, worktree: PathBuf) {
+    let path = worktree.display().to_string();
+    let _ = run("git", &repo, &["worktree", "remove", &path]).await;
+}
+
 pub async fn list_prs(repo: PathBuf) -> Result<Vec<PrInfo>, String> {
     let text = run(
         "gh",

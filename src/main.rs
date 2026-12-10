@@ -13,6 +13,7 @@ mod map;
 mod model;
 mod prompts;
 mod runner;
+mod setup;
 mod store;
 mod style;
 mod ui;
@@ -88,6 +89,14 @@ pub struct Form {
     /// Whether the model and access settings are shown.
     pub advanced: bool,
     pub error: Option<String>,
+    /// Which setup step is on screen: tools, repos, team, first task.
+    pub step: usize,
+    /// What each repo folder turned out to be.
+    pub checks: Vec<setup::RepoCheck>,
+    /// The first request for the orchestrator.
+    pub first: String,
+    /// The user picked models by hand, so do not change them for them.
+    pub touched: bool,
 }
 
 impl Default for Form {
@@ -100,6 +109,10 @@ impl Default for Form {
             full_access: false,
             advanced: false,
             error: None,
+            step: 0,
+            checks: vec![setup::RepoCheck::Empty],
+            first: String::new(),
+            touched: false,
         }
     }
 }
@@ -151,6 +164,19 @@ pub enum Message {
     FormToggleAdvanced,
     FormCreate,
     FormCancel,
+    FormStep(usize),
+    FormToggleWorker(String),
+    FormFirst(String),
+    /// Make the project and send the first request in one go.
+    FormCreateStart,
+    CheckTools,
+    ToolsChecked(Vec<(&'static str, setup::ToolState)>),
+    StartDemo,
+    ExitDemo,
+    /// The Esc key: closes whatever is open on top.
+    Escape,
+    /// Open a web page in the user's browser.
+    Open(String),
     SelectAgent(AgentId),
     Input(String),
     Send,
@@ -175,6 +201,12 @@ pub struct App {
     pub notice: Option<String>,
     pub focus: Option<usize>,
     pub settings: Option<Settings>,
+    /// The command-line tools Sugento drives, and whether each is ready.
+    pub tools: Vec<setup::Tool>,
+    /// The real data, kept aside while the demo is on screen.
+    saved: Option<State>,
+    /// `owner/name` on GitHub of the repo of the open card, for its links.
+    pub popup_github: Option<String>,
     popup: Option<(u64, Instant)>,
     ticks: u64,
     pulses: Vec<Pulse>,
@@ -217,6 +249,9 @@ impl App {
             notice: None,
             focus: None,
             settings: None,
+            tools: setup::tools(),
+            saved: None,
+            popup_github: None,
             popup: None,
             ticks: 0,
             pulses: Vec::new(),
@@ -251,6 +286,21 @@ impl App {
         };
         let mut start = Task::none();
         if !demo {
+            // `--setup <step>` opens the guided setup at a step, with an
+            // optional `--repo <folder>` already filled in.
+            if let Some(step) = option("--setup").and_then(|raw| raw.parse::<usize>().ok()) {
+                let mut form = Form::default();
+                if let Some(repo) = option("--repo") {
+                    form.name = PathBuf::from(&repo)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    form.checks = vec![setup::inspect(&repo)];
+                    form.repos = vec![repo];
+                }
+                form.step = step.min(3);
+                app.form = Some(form);
+            }
             if let Some(repo) = option("--new-project") {
                 let mut form = Form::default();
                 form.name = PathBuf::from(&repo)
@@ -266,7 +316,15 @@ impl App {
                 start = app.send();
             }
         }
-        (app, start)
+        let check = if demo {
+            for tool in &mut app.tools {
+                tool.state = setup::ToolState::Ready("ready".to_owned());
+            }
+            Task::none()
+        } else {
+            Task::perform(setup::check_all(), Message::ToolsChecked)
+        };
+        (app, Task::batch([start, check]))
     }
 
     /// Zoom of the whole window. Set `SUGENTO_SCALE=0.8` to fit more on screen.
@@ -283,7 +341,14 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(TICK).map(|_| Message::Tick)
+        let escape = iced::event::listen_with(|event, _status, _window| match event {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            }) => Some(Message::Escape),
+            _ => None,
+        });
+        Subscription::batch([iced::time::every(TICK).map(|_| Message::Tick), escape])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -418,7 +483,7 @@ impl App {
             self.pulses.push(Pulse {
                 project: 0,
                 lead: lead.0,
-                down: step % 3 == 0,
+                down: step.is_multiple_of(3),
                 at: Instant::now(),
             });
             return;
@@ -492,6 +557,8 @@ impl App {
                     | Message::ChatWith(_)
                     | Message::OpenSettings
                     | Message::CloseSettings
+                    | Message::ExitDemo
+                    | Message::Escape
             )
         {
             return Task::none();
@@ -517,10 +584,49 @@ impl App {
             }
             Message::OpenCard(card) => {
                 self.popup = Some((card, Instant::now()));
+                self.popup_github = self.project().and_then(|project| {
+                    let item = project.cards.iter().find(|c| c.id == card)?;
+                    let repo = project.repos.get(item.repo)?;
+                    match setup::inspect(&repo.path.display().to_string()) {
+                        setup::RepoCheck::Good(name) => Some(name),
+                        _ => None,
+                    }
+                });
                 Task::none()
             }
             Message::ClosePopup => {
                 self.popup = None;
+                Task::none()
+            }
+            Message::Escape => {
+                if self.popup.is_some() {
+                    self.popup = None;
+                } else if self.settings.is_some() {
+                    self.settings = None;
+                }
+                Task::none()
+            }
+            Message::Open(url) => {
+                // Only pages on GitHub are ever opened, and the address is
+                // built by the app, never taken from an agent.
+                if url.starts_with("https://github.com/") {
+                    let mut command = if cfg!(windows) {
+                        let mut shell = std::process::Command::new("cmd");
+                        shell.args(["/C", "start", "", &url]);
+                        shell
+                    } else if cfg!(target_os = "macos") {
+                        let mut open = std::process::Command::new("open");
+                        open.arg(&url);
+                        open
+                    } else {
+                        let mut open = std::process::Command::new("xdg-open");
+                        open.arg(&url);
+                        open
+                    };
+                    if command.spawn().is_err() {
+                        self.notice = Some("Could not open the browser.".to_owned());
+                    }
+                }
                 Task::none()
             }
             Message::ChatWith(id) => {
@@ -604,7 +710,69 @@ impl App {
             Message::NewProject => {
                 self.settings = None;
                 self.form = Some(Form::default());
+                self.fit_models();
                 Task::none()
+            }
+            Message::FormStep(step) => {
+                self.form_step(step);
+                Task::none()
+            }
+            Message::FormToggleWorker(spec) => self.edit_form(|form| {
+                let mut picked: Vec<String> = form
+                    .workers
+                    .split(',')
+                    .map(|w| w.trim().to_owned())
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                match picked.iter().position(|w| *w == spec) {
+                    Some(at) => {
+                        picked.remove(at);
+                    }
+                    None => picked.push(spec),
+                }
+                form.workers = picked.join(", ");
+                form.touched = true;
+            }),
+            Message::FormFirst(value) => self.edit_form(|form| form.first = value),
+            Message::FormCreateStart => {
+                let first = self
+                    .form
+                    .as_ref()
+                    .map(|form| form.first.trim().to_owned())
+                    .unwrap_or_default();
+                self.create_project();
+                if self.form.is_none() && !first.is_empty() {
+                    self.input = first;
+                    return self.send();
+                }
+                Task::none()
+            }
+            Message::CheckTools => {
+                for tool in &mut self.tools {
+                    tool.state = setup::ToolState::Checking;
+                }
+                Task::perform(setup::check_all(), Message::ToolsChecked)
+            }
+            Message::ToolsChecked(found) => {
+                for (key, state) in found {
+                    if let Some(tool) = self.tools.iter_mut().find(|t| t.key == key) {
+                        tool.state = state;
+                    }
+                }
+                self.fit_models();
+                Task::none()
+            }
+            Message::StartDemo => {
+                self.saved = Some(std::mem::replace(&mut self.state, demo::state()));
+                self.demo = true;
+                self.reset_screen();
+                Task::none()
+            }
+            Message::ExitDemo => {
+                self.state = self.saved.take().unwrap_or_else(store::load);
+                self.demo = false;
+                self.reset_screen();
+                Task::perform(setup::check_all(), Message::ToolsChecked)
             }
             Message::FormName(value) => self.edit_form(|form| form.name = value),
             Message::FormRepo(index, value) => self.edit_form(|form| {
@@ -632,15 +800,21 @@ impl App {
                 if let (Some(path), Some(slot)) = (path, form.repos.get_mut(index)) {
                     *slot = path.display().to_string();
                     // Save the user a step: name the project after its first folder.
-                    if form.name.trim().is_empty() {
-                        if let Some(folder) = path.file_name() {
-                            form.name = folder.to_string_lossy().into_owned();
-                        }
+                    if form.name.trim().is_empty()
+                        && let Some(folder) = path.file_name()
+                    {
+                        form.name = folder.to_string_lossy().into_owned();
                     }
                 }
             }),
-            Message::FormChief(value) => self.edit_form(|form| form.chief = value),
-            Message::FormWorkers(value) => self.edit_form(|form| form.workers = value),
+            Message::FormChief(value) => self.edit_form(|form| {
+                form.chief = value;
+                form.touched = true;
+            }),
+            Message::FormWorkers(value) => self.edit_form(|form| {
+                form.workers = value;
+                form.touched = true;
+            }),
             Message::FormToggleAccess => {
                 self.edit_form(|form| form.full_access = !form.full_access)
             }
@@ -854,8 +1028,92 @@ impl App {
     fn edit_form(&mut self, change: impl FnOnce(&mut Form)) -> Task<Message> {
         if let Some(form) = &mut self.form {
             change(form);
+            form.checks = form.repos.iter().map(|raw| setup::inspect(raw)).collect();
         }
         Task::none()
+    }
+
+    /// Picks default models from the tools that are really installed, so a
+    /// user with only Codex does not start with Claude models.
+    fn fit_models(&mut self) {
+        let has = |key: &str| self.tools.iter().any(|t| t.key == key && t.state.ready());
+        let (claude, codex, gemini) = (has("claude"), has("codex"), has("gemini"));
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        if form.touched || claude {
+            return;
+        }
+        if codex {
+            form.chief = "codex".to_owned();
+            form.workers = "codex".to_owned();
+        } else if gemini {
+            form.chief = "gemini:pro".to_owned();
+            form.workers = "gemini:flash".to_owned();
+        }
+    }
+
+    /// Moves the setup to another step. Going forward checks the step that
+    /// is being left, so mistakes are caught where they are made.
+    fn form_step(&mut self, step: usize) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.error = None;
+        if step > form.step && form.step == 1 {
+            if let Err(problem) = setup::repos_ok(&form.checks) {
+                form.error = Some(problem);
+                return;
+            }
+            if form.name.trim().is_empty() {
+                form.error = Some("Give the project a name.".to_owned());
+                return;
+            }
+        }
+        if step > form.step && form.step == 2 {
+            if ModelSpec::parse(&form.chief).is_none() {
+                form.error = Some("Pick a model for the orchestrator.".to_owned());
+                return;
+            }
+            if !form
+                .workers
+                .split(',')
+                .any(|w| ModelSpec::parse(w).is_some())
+            {
+                form.error = Some("Pick at least one worker model.".to_owned());
+                return;
+            }
+        }
+        form.step = step.min(3);
+    }
+
+    /// After the data on screen was swapped (demo on or off): forget
+    /// everything that pointed into the old data.
+    fn reset_screen(&mut self) {
+        self.form = None;
+        self.settings = None;
+        self.focus = None;
+        self.popup = None;
+        self.input.clear();
+        self.pulses.clear();
+        self.births.clear();
+        self.seen.clear();
+        self.moved.clear();
+        self.watched = false;
+        self.demo_step = 0;
+        self.demo_cards.clear();
+        if self
+            .state
+            .current
+            .is_some_and(|index| index >= self.state.projects.len())
+        {
+            self.state.current = None;
+        }
+        self.selected = self.project().and_then(Project::chief).map(|a| a.id);
+    }
+
+    pub fn is_demo(&self) -> bool {
+        self.demo
     }
 
     /// Checks the form and, if it is fine, makes the project with its
@@ -1244,11 +1502,22 @@ impl App {
             );
             project.deliver(worker, "system", &text);
         }
+        // A merged card leaves the board, and its worker's folder is removed.
+        let mut tasks = Vec::new();
         for card_id in merged {
+            let folders = self.state.projects.get(pi).and_then(|project| {
+                let card = project.cards.iter().find(|c| c.id == card_id)?;
+                let repo = project.repos.get(card.repo)?;
+                Some((repo.path.clone(), card.worktree.clone()))
+            });
+            if let Some((repo, worktree)) = folders {
+                tasks.push(Task::future(github::remove_worktree(repo, worktree)).discard());
+            }
             self.remove_card(pi, card_id);
         }
         self.notice = None;
-        self.after_change(pi)
+        tasks.push(self.after_change(pi));
+        Task::batch(tasks)
     }
 
     fn merge(&mut self, card_id: u64) -> Task<Message> {
@@ -1276,7 +1545,7 @@ impl App {
         }
     }
 
-    /// Takes a card and its worker off the board. The worktree folder stays.
+    /// Takes a card and its worker off the board.
     fn remove_card(&mut self, pi: usize, card_id: u64) {
         let Some(project) = self.state.projects.get_mut(pi) else {
             return;
@@ -1486,4 +1755,43 @@ fn spawn_worker(
         github::add_worktree(repo_info.path, worktree, branch),
         move |result| Message::Worktree(pi, card_id, result),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_and_the_setup_steps_work() {
+        // Keep the test away from the real data.
+        let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));
+        unsafe { std::env::set_var("SUGENTO_HOME", &home) };
+        let (mut app, _) = App::boot();
+        assert!(app.project().is_none());
+
+        // The demo starts, moves by itself, and gives the real data back.
+        let _ = app.update(Message::StartDemo);
+        assert!(app.is_demo());
+        let cards = app.project().unwrap().cards.len();
+        for _ in 0..400 {
+            let _ = app.update(Message::Tick);
+        }
+        assert!(app.project().unwrap().cards.len() > cards);
+        let _ = app.update(Message::ExitDemo);
+        assert!(!app.is_demo());
+        assert!(app.project().is_none());
+
+        // The setup does not let an empty repo list through.
+        let _ = app.update(Message::NewProject);
+        let _ = app.update(Message::FormStep(1));
+        let _ = app.update(Message::FormStep(2));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.step, 1);
+        assert!(form.error.is_some());
+
+        // Picking workers by chip keeps a clean list.
+        let _ = app.update(Message::FormToggleWorker("codex".to_owned()));
+        let _ = app.update(Message::FormToggleWorker("claude:haiku".to_owned()));
+        assert_eq!(app.form.as_ref().unwrap().workers, "claude:sonnet, codex");
+    }
 }
