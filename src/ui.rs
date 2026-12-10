@@ -895,7 +895,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         ),
         field(
             "Workers",
-            "Cheaper models for the tasks, separated by commas. Leads pick one per task; the first is the default.",
+            "Models for the tasks, separated by commas. They can come from other tools: codex, gemini:flash, claude:haiku. Leads pick one per task; the first is the default.",
             text_field("claude:haiku, claude:sonnet", &settings.workers, Message::SetWorkers),
         ),
         save_row,

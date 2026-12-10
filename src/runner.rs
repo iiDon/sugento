@@ -1,5 +1,5 @@
 //! Runs one turn of an agent by launching the user's own command-line tool
-//! (Claude Code or Codex) and reading its JSON output line by line.
+//! (Claude Code, Codex or Gemini) and reading its JSON output line by line.
 //!
 //! The tools are already logged in to the user's subscription, so the app
 //! never sees a password or a key.
@@ -50,6 +50,9 @@ struct Running {
     pending: VecDeque<RunEvent>,
     error: Option<String>,
     stderr: Option<JoinHandle<String>>,
+    /// Gemini sends its answer in small pieces; they are joined here and
+    /// handed on as one text.
+    partial: String,
 }
 
 enum Step {
@@ -82,7 +85,13 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
                         read_line(&line, &mut running);
                         step = Step::Running(running);
                     }
-                    _ => return Some((finish(*running).await, Step::End)),
+                    _ => {
+                        flush_partial(&mut running);
+                        if let Some(event) = running.pending.pop_front() {
+                            return Some((event, Step::Running(running)));
+                        }
+                        return Some((finish(*running).await, Step::End));
+                    }
                 }
             }
         }
@@ -93,6 +102,7 @@ async fn start(request: &TurnRequest) -> Result<Running, String> {
     let (program, mut command) = match request.provider {
         Provider::Claude => ("claude", claude_command(request)),
         Provider::Codex => ("codex", codex_command(request)),
+        Provider::Gemini => ("gemini", gemini_command(request)),
     };
     command
         .current_dir(&request.cwd)
@@ -141,6 +151,7 @@ async fn start(request: &TurnRequest) -> Result<Running, String> {
         pending: VecDeque::new(),
         error: None,
         stderr,
+        partial: String::new(),
     })
 }
 
@@ -191,6 +202,82 @@ fn codex_command(request: &TurnRequest) -> Command {
     command
 }
 
+/// Gemini support follows its documentation but has not been tried against
+/// the real tool yet.
+fn gemini_command(request: &TurnRequest) -> Command {
+    // On Windows the tool is installed as a script, which needs the shell.
+    let mut command = if cfg!(windows) {
+        let mut shell = Command::new("cmd");
+        shell.args(["/C", "gemini"]);
+        shell
+    } else {
+        Command::new("gemini")
+    };
+    command.args(["--output-format", "stream-json"]);
+    if !request.model.is_empty() {
+        command.args(["-m", &request.model]);
+    }
+    if let Some(session) = &request.session {
+        command.args(["-r", session]);
+    }
+    let mode = if request.full_access {
+        "yolo"
+    } else {
+        "auto_edit"
+    };
+    command.args(["--approval-mode", mode]);
+    command
+}
+
+fn flush_partial(running: &mut Running) {
+    if !running.partial.trim().is_empty() {
+        let text = std::mem::take(&mut running.partial);
+        running.pending.push_back(RunEvent::Text(text));
+    }
+    running.partial.clear();
+}
+
+fn read_gemini(value: &Value, running: &mut Running) {
+    let text_of = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| value[*name].as_str())
+            .map(str::to_owned)
+    };
+    match value["type"].as_str().unwrap_or_default() {
+        "init" => {
+            if let Some(id) = text_of(&["session_id", "sessionId"]) {
+                running.pending.push_back(RunEvent::Session(id));
+            }
+        }
+        "message" => {
+            if value["role"].as_str() == Some("assistant")
+                && let Some(piece) = text_of(&["content", "text"])
+            {
+                running.partial.push_str(&piece);
+            }
+        }
+        "tool_use" => {
+            flush_partial(running);
+            let name = text_of(&["tool_name", "name"]).unwrap_or_else(|| "tool".to_owned());
+            let input = if value["parameters"].is_object() {
+                &value["parameters"]
+            } else {
+                &value["args"]
+            };
+            let line = match name.as_str() {
+                "run_shell_command" => describe_tool("Bash", input),
+                "write_file" | "replace" => describe_tool("Edit", input),
+                "read_file" => describe_tool("Read", input),
+                other => other.to_owned(),
+            };
+            running.pending.push_back(RunEvent::Tool(line));
+        }
+        "result" => flush_partial(running),
+        _ => {}
+    }
+}
+
 async fn finish(mut running: Running) -> RunEvent {
     let status = running.child.wait().await;
     let stderr = match running.stderr.take() {
@@ -219,6 +306,7 @@ fn read_line(line: &str, running: &mut Running) {
     match running.provider {
         Provider::Claude => read_claude(&value, running),
         Provider::Codex => read_codex(&value, running),
+        Provider::Gemini => read_gemini(&value, running),
     }
 }
 

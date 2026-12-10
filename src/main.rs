@@ -211,7 +211,31 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--settings") {
             let _ = app.update(Message::OpenSettings);
         }
-        (app, Task::none())
+        // Start-up options for scripts:
+        //   --new-project <repo folder>   make a project from one repo
+        //   --say "<text>"                send a first message to the orchestrator
+        let option = |name: &str| {
+            let mut args = std::env::args().skip_while(move |arg| arg != name);
+            args.nth(1)
+        };
+        let mut start = Task::none();
+        if !demo {
+            if let Some(repo) = option("--new-project") {
+                let mut form = Form::default();
+                form.name = PathBuf::from(&repo)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                form.repos = vec![repo];
+                app.form = Some(form);
+                app.create_project();
+            }
+            if let Some(text) = option("--say") {
+                app.input = text;
+                start = app.send();
+            }
+        }
+        (app, start)
     }
 
     /// Zoom of the whole window. Set `SUGENTO_SCALE=0.8` to fit more on screen.

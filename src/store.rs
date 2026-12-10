@@ -4,8 +4,14 @@ use std::path::PathBuf;
 
 use crate::model::State;
 
+/// Where the data lives. `SUGENTO_HOME` moves it, which keeps test runs
+/// away from the real data.
 fn file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("Sugento").join("state.json"))
+    let folder = match std::env::var_os("SUGENTO_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => dirs::config_dir()?.join("Sugento"),
+    };
+    Some(folder.join("state.json"))
 }
 
 pub fn load() -> State {

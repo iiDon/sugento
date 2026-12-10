@@ -40,7 +40,7 @@ Sugento gives that job to agents too:
 - **Self-healing pull requests.** When CI fails or a reviewer asks for changes, the worker is told and fixes it, up to three tries before it asks you.
 - **Agents talk to each other.** A web worker can ask the API worker for the endpoint it needs.
 - **Uses your subscriptions.** Sugento drives the official command-line tools you are already signed in to. It never sees a password or an API key.
-- **Mix models.** Put your best model on planning and cheaper models on the tasks.
+- **Mix models and tools.** Your smartest model plans and manages, and it can hand the tasks to workers from a different tool. For example, Claude Fable as orchestrator with Codex and Gemini workers: `claude:fable` on top, `codex, gemini:flash, claude:haiku` below.
 - **Chat with anyone.** The chat on the right is the orchestrator. Click a lead on the map, or a card, to talk to that agent instead.
 - **Settings for everything.** Models, how many agents run at once, self-fix tries, permissions, zoom, and adding repos later.
 - **Native and fast.** One small Rust binary. No browser engine, no account, no server.
@@ -51,7 +51,7 @@ Sugento gives that job to agents too:
 | --- | --- |
 | Claude Code | Supported |
 | Codex CLI | Supported |
-| Gemini CLI | Planned |
+| Gemini CLI | Experimental: built from its documentation, not yet tried against the real tool |
 
 ## Install
 
@@ -62,7 +62,7 @@ Sugento gives that job to agents too:
 You also need:
 
 - [Git](https://git-scm.com) and the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`
-- At least one agent tool, signed in: [Claude Code](https://claude.com/claude-code) or [Codex CLI](https://github.com/openai/codex)
+- At least one agent tool, signed in: [Claude Code](https://claude.com/claude-code), [Codex CLI](https://github.com/openai/codex) or [Gemini CLI](https://github.com/google-gemini/gemini-cli)
 
 ## Quick start
 
@@ -72,6 +72,8 @@ You also need:
 4. Watch the boards. Answer cards in **Your call**, and press **Merge** on cards in **Ready to ship**.
 
 Want to see it first? Run `sugento --demo` to open the app with sample data. Nothing runs and nothing is saved.
+
+For scripts: `sugento --new-project <repo folder>` creates a project, `sugento --say "<text>"` sends a first message to the orchestrator, and the `SUGENTO_HOME` variable moves where Sugento keeps its data.
 
 ## How it works
 
@@ -85,7 +87,7 @@ Want to see it first? Run `sugento --demo` to open the app with sample data. Not
    workers      workers     workers        cheaper models, one task = one branch = one PR
 ```
 
-Each agent turn is one run of the official command-line tool (`claude -p` or `codex exec`) in the right folder. An agent acts by ending its reply with a small JSON block:
+Each agent turn is one run of the official command-line tool (`claude -p`, `codex exec` or `gemini`) in the right folder. An agent acts by ending its reply with a small JSON block:
 
 ````
 ```sugento
@@ -122,7 +124,7 @@ The first run needs no setup. Everything else is in **Settings**, one click away
 | Setting | Default | Notes |
 | --- | --- | --- |
 | Orchestrator and lead model | `claude:fable` | Written as `tool:model`, for example `codex` or `claude:opus` |
-| Worker models | `claude:haiku, claude:sonnet` | Leads pick one per task; the first is the default |
+| Worker models | `claude:haiku, claude:sonnet` | Leads pick one per task; the first is the default. Mix tools freely, such as `codex, gemini:flash` |
 | Agents at the same time | 5 | Lower is gentler on your usage limits |
 | Self-fix tries | 3 | How often a worker fixes its own pull request before the card becomes your call |
 | Full access | Off | Off: agents may read and edit files and run `git` and `gh`. On: agents may run any command without asking, which they need to run your tests |
@@ -141,7 +143,7 @@ Needs [Rust](https://rustup.rs) 1.88 or newer. Run the tests with `cargo test`.
 
 ## Roadmap
 
-- Gemini CLI support
+- Test Gemini CLI support against the real tool
 - Custom board columns
 - Open the pull request and issue in the browser from a card
 - Clean up worktrees after merge

@@ -29,8 +29,15 @@ pub fn preamble(project: &Project, agent: &Agent) -> String {
         Role::Lead { repo } => lead(project, *repo),
         Role::Worker { repo, card } => worker(project, *repo, *card),
     };
+    // Found in a real run: without this, agents try to run tests, get
+    // blocked, and spend a turn finding out.
+    let access = if project.full_access {
+        "You may run any command, including the project's tests."
+    } else {
+        "You may read and edit files and run `git` and `gh` only. Other commands (such as running tests) are blocked, so do not try them; say in your report that tests were not run."
+    };
     format!(
-        "You are one agent in a team of AI coding agents run by a desktop app called Sugento.\nYour address is `{}`.\n\n{role}\n{PROTOCOL}\n---\n",
+        "You are one agent in a team of AI coding agents run by a desktop app called Sugento.\nYour address is `{}`.\n\n{role}\n## What you may run\n{access}\n{PROTOCOL}\n---\n",
         agent.name
     )
 }

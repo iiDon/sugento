@@ -15,6 +15,7 @@ pub type AgentId = u64;
 pub enum Provider {
     Claude,
     Codex,
+    Gemini,
 }
 
 /// A provider plus a model name, written as `claude:haiku` or `codex:gpt-5`.
@@ -35,11 +36,13 @@ impl ModelSpec {
             Some((p, m)) => (p.trim().to_lowercase(), m.trim().to_owned()),
             None if raw.eq_ignore_ascii_case("codex") => ("codex".to_owned(), String::new()),
             None if raw.eq_ignore_ascii_case("claude") => ("claude".to_owned(), String::new()),
+            None if raw.eq_ignore_ascii_case("gemini") => ("gemini".to_owned(), String::new()),
             None => ("claude".to_owned(), raw.to_owned()),
         };
         let provider = match provider.as_str() {
             "claude" => Provider::Claude,
             "codex" => Provider::Codex,
+            "gemini" => Provider::Gemini,
             _ => return None,
         };
         Some(Self { provider, model })
@@ -49,6 +52,7 @@ impl ModelSpec {
         let provider = match self.provider {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Gemini => "gemini",
         };
         if self.model.is_empty() {
             provider.to_owned()
