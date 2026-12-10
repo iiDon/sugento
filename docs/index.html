@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sugento · One chat. A whole team of coding agents.</title>
+<title>Sugento · Focus on your work, not on your tools</title>
 <meta name="description" content="Sugento is a desktop app that runs a team of coding agents: one orchestrator, a team lead per repo, and workers that open pull requests. It uses the AI subscriptions you already have.">
 <meta property="og:title" content="Sugento">
-<meta property="og:description" content="One chat. A whole team of coding agents.">
+<meta property="og:description" content="Focus on your work, not on your tools. One chat runs a whole team of coding agents.">
 <meta property="og:image" content="https://iidon.github.io/sugento/hero.png">
 <meta name="theme-color" content="#0b0e14">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -16,7 +16,7 @@
 html{scroll-behavior:smooth}
 body{background:var(--bg);color:var(--text);font:16px/1.6 Inter,"Segoe UI",system-ui,-apple-system,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
 a{color:inherit;text-decoration:none}
-img,video{display:block;max-width:100%}
+img,video{display:block;max-width:100%;height:auto}
 .wrap{max-width:1180px;margin:0 auto;padding:0 24px}
 ::selection{background:rgba(139,124,246,.4)}
 
@@ -59,35 +59,16 @@ h1 span{background:linear-gradient(100deg,#fff 5%,var(--violet) 50%,var(--blue) 
 .window .top i+i{background:#febc2e}.window .top i+i+i{background:#28c840}
 .window .top span{flex:1;text-align:center;font-size:12.5px;color:var(--muted);margin-right:57px;display:flex;gap:7px;justify-content:center;align-items:center}
 .window .top span img{width:14px;height:14px}
-.window video,.window>img{width:100%;height:auto;aspect-ratio:1600/844;background:#0b0e14}
+.window video,.window>img{width:100%;height:auto;aspect-ratio:1922/1082;background:#0b0e14}
 .window:after{content:"";position:absolute;inset:0;border-radius:16px;pointer-events:none;background:linear-gradient(180deg,rgba(255,255,255,.05),transparent 22%)}
 .floor{height:120px;margin-top:-60px;background:radial-gradient(60% 100% at 50% 0,rgba(139,124,246,.22),transparent 70%);filter:blur(30px);pointer-events:none}
-.chip{position:absolute;z-index:2;padding:9px 14px;border-radius:11px;border:1px solid #2a3144;background:rgba(21,26,37,.92);backdrop-filter:blur(8px);font-size:13px;font-weight:600;display:flex;gap:8px;align-items:center;box-shadow:0 14px 40px rgba(0,0,0,.5);opacity:0;animation:pop .6s forwards,float 6s ease-in-out infinite}
-.chip b{width:8px;height:8px;border-radius:50%}
-.chip.a{left:-22px;top:36%;animation-delay:1.3s,1.9s}.chip.a b{background:var(--blue)}
-.chip.b{right:-18px;top:20%;animation-delay:1.7s,2.3s}.chip.b b{background:var(--green)}
-.chip.c{right:7%;bottom:44px;animation-delay:2.1s,2.7s}.chip.c b{background:var(--red)}
-@keyframes pop{from{opacity:0;transform:translateY(12px) scale(.94)}to{opacity:1;transform:none}}
-@keyframes float{50%{translate:0 -7px}}
 
 /* works with */
-.with{padding:36px 0 0;text-align:center;color:var(--muted);font-size:13px}
-.with div{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:14px}
-.with a{display:flex;align-items:center;gap:8px;padding:8px 14px;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--text);font-size:14px;font-weight:600;transition:border-color .2s}
-.with a:hover{border-color:#3a4358}
-.with a b{width:8px;height:8px;border-radius:50%}
 
 section{padding:112px 0}
-.eyebrow{display:block;text-align:center;color:var(--violet);font-size:13px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;margin-bottom:12px}
 h2{font-size:clamp(28px,4vw,44px);letter-spacing:-.03em;line-height:1.12;text-align:center;margin-bottom:14px}
 .sub{color:var(--muted);text-align:center;max-width:640px;margin:0 auto 54px;font-size:17px}
 
-/* numbers */
-.nums{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);border-radius:18px;background:var(--panel);overflow:hidden}
-.nums div{padding:26px 20px;text-align:center;border-left:1px solid var(--line)}
-.nums div:first-child{border-left:0}
-.nums b{display:block;font-size:30px;letter-spacing:-.03em;background:linear-gradient(180deg,#fff,#b9b0ff);-webkit-background-clip:text;background-clip:text;color:transparent}
-.nums span{color:var(--muted);font-size:14px}
 
 /* team diagram */
 .team{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:26px 10px 14px}
@@ -106,22 +87,9 @@ h2{font-size:clamp(28px,4vw,44px);letter-spacing:-.03em;line-height:1.12;text-al
 .f .ic svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .f h3{font-size:18px;margin-bottom:7px;letter-spacing:-.01em}
 .f p{color:var(--muted);font-size:15px;max-width:520px}
-.f .pic{margin:22px -26px -26px;border-top:1px solid var(--line);overflow:hidden;max-height:300px}
-.f .pic img{width:100%}
-.lanes{display:flex;gap:8px;margin-top:20px;flex-wrap:wrap}
-.lanes span{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;padding:6px 11px;border-radius:9px;border:1px solid var(--line);background:var(--card)}
-.lanes b{width:8px;height:8px;border-radius:50%}
-.meter{margin-top:20px;display:grid;gap:10px;max-width:320px}
-.meter div{font-size:12px;color:var(--muted);display:flex;justify-content:space-between}
-.meter i{display:block;height:6px;border-radius:3px;background:var(--line);overflow:hidden}
-.meter i:after{content:"";display:block;height:100%;width:var(--w);border-radius:3px;background:var(--c)}
+.f .pic{margin:22px -26px -26px;border-top:1px solid var(--line);overflow:hidden;max-height:320px}
+.f .pic img{width:100%;height:auto}
 
-/* steps */
-.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;counter-reset:s}
-.step{border:1px solid var(--line);border-radius:18px;padding:28px;background:linear-gradient(180deg,var(--panel),transparent)}
-.step:before{counter-increment:s;content:counter(s);display:grid;place-items:center;width:34px;height:34px;border-radius:50%;font-weight:700;color:var(--violet);border:1px solid rgba(139,124,246,.5);background:rgba(139,124,246,.1)}
-.step h3{margin:16px 0 6px;font-size:18px}
-.step p{color:var(--muted);font-size:15px}
 
 /* questions */
 .faq{max-width:780px;margin:0 auto;display:grid;gap:10px}
@@ -141,14 +109,15 @@ details p{color:var(--muted);padding:0 0 20px;font-size:15px}
 .need a{font-size:13px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:6px 13px}
 .need a:hover{color:var(--text);border-color:var(--muted)}
 code{font:14px ui-monospace,Consolas,monospace;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:2px 8px}
+#soon{position:fixed;left:50%;bottom:28px;translate:-50% 20px;padding:11px 18px;border-radius:12px;background:var(--card);border:1px solid #333c52;font-weight:600;font-size:14px;box-shadow:0 16px 50px rgba(0,0,0,.6);opacity:0;pointer-events:none;transition:.25s;z-index:30}
+#soon.on{opacity:1;translate:-50% 0}
 footer{border-top:1px solid var(--line);padding:30px 0;color:var(--muted);font-size:14px}
 footer .wrap{display:flex;gap:20px;flex-wrap:wrap;align-items:center}
 footer .r{margin-left:auto;display:flex;gap:20px}
 footer a:hover{color:var(--text)}
 .reveal{opacity:0;transform:translateY(22px);transition:opacity .7s,transform .7s}
 .reveal.in{opacity:1;transform:none}
-@media(max-width:900px){.bento{grid-template-columns:1fr}.f,.f.wide,.f.half{grid-column:auto}.steps{grid-template-columns:1fr}.nums{grid-template-columns:repeat(2,1fr)}.nums div:nth-child(3){border-left:0}.nums div:nth-child(n+3){border-top:1px solid var(--line)}nav .links a:not(.btn){display:none}.chip{display:none}section{padding:76px 0}.window{transform:none}.window .top{height:30px}}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.window,.chip,.reveal{opacity:1;transform:none}}
+@media(max-width:900px){.bento{grid-template-columns:1fr}.f,.f.wide,.f.half{grid-column:auto}nav .links a:not(.btn){display:none}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.window,.reveal{opacity:1;transform:none}}
 </style>
 </head>
 <body>
@@ -165,45 +134,31 @@ footer a:hover{color:var(--text)}
   <div class="sky"></div>
   <div class="wrap">
     <span class="pill"><i></i>Open source · Claude Code, Codex and Gemini</span>
-    <h1>One chat.<br><span>A whole team of coding agents.</span></h1>
-    <p class="lead">Tell one orchestrator what you want. It writes the plan, keeps it on GitHub as issues, and runs a team lead per repo with workers that open the pull requests. All on the AI subscriptions you already have.</p>
+    <h1>Focus on your work,<br><span>not on your tools.</span></h1>
+    <p class="lead">One chat runs a whole team of coding agents. Say what you want; an orchestrator plans it, a team lead per repo hands out the tasks, and workers open the pull requests.</p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/sugento-windows-x64.zip">
+      <a class="btn primary" href="#download" data-soon>
         <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.5 4.4v7.1H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7.1L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>
         Download for Windows</a>
       <a class="btn" href="https://github.com/iiDon/sugento">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.6 9.6 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2z"/></svg>
         View on GitHub</a>
     </div>
-    <p class="note">Free and open source. macOS and Linux: build from source.</p>
+    <p class="note">Free and open source, for Windows. macOS and Linux: build from source.</p>
     <div class="stage">
       <div class="window" id="window">
         <div class="top"><i></i><i></i><i></i><span><img src="icon.svg" alt="">Sugento</span></div>
-        <video autoplay loop muted playsinline preload="auto" poster="hero.png" width="1600" height="844" aria-label="Sugento at work: the orchestrator on top, a team lead for each repo, and cards moving across live boards">
+        <video autoplay loop muted playsinline preload="auto" poster="hero.png" width="1922" height="1082" aria-label="Sugento at work: the orchestrator on top, a team lead for each repo, and cards moving across live boards">
           <source src="hero.mp4" type="video/mp4">
-          <img src="hero.gif" alt="Sugento at work" width="960" height="506">
+          <img src="hero.gif" alt="Sugento at work" width="1100" height="619">
         </video>
       </div>
-      <div class="chip a"><b></b>worker:7 · Editing Header.tsx</div>
-      <div class="chip b"><b></b>#326 ready to ship</div>
-      <div class="chip c"><b></b>#320 is your call</div>
       <div class="floor"></div>
     </div>
   </div>
 </header>
 
-<div class="with wrap reveal">
-  Drives the tools you already use
-  <div>
-    <a href="https://claude.com/claude-code"><b style="background:#d97757"></b>Claude Code</a>
-    <a href="https://github.com/openai/codex"><b style="background:#eceef4"></b>Codex CLI</a>
-    <a href="https://github.com/google-gemini/gemini-cli"><b style="background:var(--blue)"></b>Gemini CLI</a>
-    <a href="https://cli.github.com"><b style="background:var(--green)"></b>GitHub issues and pull requests</a>
-  </div>
-</div>
-
 <section id="how"><div class="wrap">
-  <span class="eyebrow reveal">How it works</span>
   <h2 class="reveal">You manage one agent.<br>It manages the rest.</h2>
   <p class="sub reveal">Work goes down the tree. Only the reports that matter come back up.</p>
   <div class="team reveal">
@@ -249,25 +204,17 @@ footer a:hover{color:var(--text)}
       </g>
     </svg>
   </div>
-  <div class="nums reveal" style="margin-top:16px">
-    <div><b>1</b><span>chat you talk to</span></div>
-    <div><b>3</b><span>AI tools, mixed freely</span></div>
-    <div><b>0</b><span>keys or passwords stored</span></div>
-    <div><b>MIT</b><span>free and open source</span></div>
-  </div>
 </div></section>
 
 <section id="features" style="padding-top:0"><div class="wrap">
-  <span class="eyebrow reveal">Features</span>
   <h2 class="reveal">Built for people who ship with agents</h2>
   <p class="sub reveal">Simple when you open it. Everything advanced is one click away.</p>
   <div class="bento">
     <div class="f wide reveal">
       <div class="ic"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="18" rx="2"/><rect x="14" y="3" width="7" height="11" rx="2"/></svg></div>
       <h3>Live boards that move by themselves</h3>
-      <p>Each repo gets a board. Cards travel on their own as work moves on, and new workers drop in with a spark. Prefer it simple? One click swaps the map for a plain board across the whole window.</p>
-      <div class="lanes"><span><b style="background:var(--blue)"></b>Building</span><span><b style="background:var(--orange)"></b>Checking</span><span><b style="background:var(--red)"></b>Your call</span><span><b style="background:var(--green)"></b>Ready to ship</span></div>
-      <div class="pic"><img src="board.png" alt="The plain board: four columns with task cards" loading="lazy" width="1400" height="560"></div>
+      <p>Cards travel on their own as work moves on. Prefer it simple? One click swaps the team map for a plain board across the whole window.</p>
+      <div class="pic"><img src="board.png" alt="The plain board: four columns with task cards" loading="lazy" width="1622" height="620"></div>
     </div>
     <div class="f reveal">
       <div class="ic"><svg viewBox="0 0 24 24"><path d="M9 11l3 3 8-8"/><path d="M20 12v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9"/></svg></div>
@@ -297,28 +244,12 @@ footer a:hover{color:var(--text)}
     <div class="f half reveal">
       <div class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
       <h3>Your subscriptions, your machine</h3>
-      <p>Sugento drives the official tools you are signed in to, and shows how full each plan's limits are.</p>
-      <div class="meter">
-        <div><span>Claude · 5 hours</span><span>62%</span></div><i style="--w:62%;--c:var(--green)"></i>
-        <div><span>Codex · week</span><span>71%</span></div><i style="--w:71%;--c:var(--orange)"></i>
-      </div>
+      <p>Sugento drives the official tools you are signed in to, never sees a password, and shows how full each plan's limits are.</p>
     </div>
   </div>
 </div></section>
 
-<section style="padding-top:0"><div class="wrap">
-  <span class="eyebrow reveal">Get going</span>
-  <h2 class="reveal">Running in a minute</h2>
-  <p class="sub reveal">No account. No server. No setup file.</p>
-  <div class="steps">
-    <div class="step reveal"><h3>Pick your repos</h3><p>Click New project and choose one or more folders. Each gets a team lead and a board.</p></div>
-    <div class="step reveal"><h3>Say what you want</h3><p>A guided setup checks your tools first. Then write to the orchestrator in plain words. It plans, the leads create GitHub issues, and workers start.</p></div>
-    <div class="step reveal"><h3>Answer and merge</h3><p>Reply to cards in Your call, right on the card. Press Merge on the ones that are ready to ship.</p></div>
-  </div>
-</div></section>
-
 <section id="faq" style="padding-top:0"><div class="wrap">
-  <span class="eyebrow reveal">Questions</span>
   <h2 class="reveal" style="margin-bottom:40px">Good to know</h2>
   <div class="faq reveal">
     <details><summary>Does Sugento need its own API key or account?</summary><p>No. It runs the Claude Code, Codex or Gemini command-line tools that you are already signed in to. Sugento itself has no account and no server.</p></details>
@@ -333,9 +264,9 @@ footer a:hover{color:var(--text)}
   <div class="dl reveal">
     <img class="mark" src="icon.svg" alt="">
     <h2>Get Sugento</h2>
-    <p class="sub" style="margin-bottom:0">Free, open source, MIT licensed. Try it with sample data first: <code>sugento --demo</code></p>
+    <p class="sub" style="margin-bottom:0">No account, no server, no setup file. Try it with sample data first: <code>sugento --demo</code></p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/iiDon/sugento/releases/latest/download/sugento-windows-x64.zip">Download for Windows</a>
+      <a class="btn primary" href="#download" data-soon>Download for Windows</a>
       <a class="btn" href="https://github.com/iiDon/sugento#build-from-source">Build from source</a>
     </div>
     <div class="need">
@@ -345,6 +276,7 @@ footer a:hover{color:var(--text)}
   </div>
 </div></section>
 
+<div id="soon" role="status">Downloads open soon</div>
 <footer><div class="wrap">
   <a class="brand" href="#" style="font-size:15px"><img src="icon.svg" alt="" style="width:22px;height:22px">Sugento</a>
   <span>MIT licensed. Not affiliated with Anthropic, OpenAI or Google.</span>
@@ -359,6 +291,8 @@ const onScroll=()=>{const y=scrollY;nav.classList.toggle('stuck',y>8);win.style.
 addEventListener('scroll',onScroll,{passive:true});onScroll();
 // A soft light follows the pointer over the feature cards.
 document.querySelectorAll('.f').forEach(f=>f.addEventListener('pointermove',e=>{const r=f.getBoundingClientRect();f.style.setProperty('--mx',e.clientX-r.left+'px');f.style.setProperty('--my',e.clientY-r.top+'px')}));
+// Downloads are not open yet: the buttons only say so.
+document.querySelectorAll('[data-soon]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();const t=document.getElementById('soon');t.classList.add('on');clearTimeout(t.t);t.t=setTimeout(()=>t.classList.remove('on'),2200)}));
 </script>
 </body>
 </html>

@@ -531,6 +531,9 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
         }
+        if demo && std::env::args().any(|arg| arg == "--nochat") {
+            app.state.chat_open = false;
+        }
         if demo && std::env::args().any(|arg| arg == "--nomap") {
             app.state.show_map = false;
         }
