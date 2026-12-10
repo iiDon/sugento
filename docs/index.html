@@ -51,8 +51,8 @@ h1 span{background:linear-gradient(100deg,#fff 5%,var(--violet) 50%,var(--blue) 
 .note{position:relative;color:var(--muted);font-size:13px;margin-top:14px}
 
 /* the app window mockup */
-.stage{position:relative;margin:64px auto 0;width:min(1440px,calc(100vw - 48px));left:50%;translate:-50% 0;perspective:2600px}
-.window{position:relative;border-radius:16px;background:#0c0f16;border:1px solid #2a3144;overflow:hidden;box-shadow:0 70px 160px rgba(0,0,0,.7),0 0 0 1px rgba(139,124,246,.14),0 0 140px rgba(139,124,246,.2);transform:rotateX(calc(var(--tilt,1)*9deg)) translateY(calc(var(--tilt,1)*18px));transform-origin:50% 0;will-change:transform;opacity:0;animation:rise 1s .1s ease-out forwards}
+.stage{position:relative;margin:64px auto 0;width:min(1440px,calc(100vw - 48px));left:50%;translate:-50% 0}
+.window{position:relative;border-radius:16px;background:#0c0f16;overflow:hidden;box-shadow:0 70px 160px rgba(0,0,0,.7),0 0 0 1px #2a3144,0 0 140px rgba(139,124,246,.2);opacity:0;animation:rise 1s .1s ease-out forwards}
 @keyframes rise{to{opacity:1}}
 .window .top{display:flex;align-items:center;height:38px;padding:0 14px;background:linear-gradient(180deg,#151a25,#10141c);border-bottom:1px solid #222938}
 .window .top i{width:11px;height:11px;border-radius:50%;margin-right:8px;background:#ff5f57}
@@ -148,7 +148,7 @@ footer a:hover{color:var(--text)}
     <div class="stage">
       <div class="window" id="window">
         <div class="top"><i></i><i></i><i></i><span><img src="icon.svg" alt="">Sugento</span></div>
-        <img class="play" src="hero.webp" alt="Sugento at work: the orchestrator on top, a team lead for each repo, and cards moving across live boards" width="1922" height="1082">
+        <img class="play" src="hero.webp" srcset="hero-1440.webp 1440w, hero.webp 1922w" sizes="min(1440px, calc(100vw - 48px))" alt="Sugento at work: the orchestrator on top, a team lead for each repo, and cards moving across live boards" width="1922" height="1082">
       </div>
       <div class="floor"></div>
     </div>
