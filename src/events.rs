@@ -130,7 +130,10 @@ fn found(project: &Project, repo: usize, prs: &[PrInfo], now: u64) -> Vec<(u64, 
             None if idle
                 && card.pr.is_none()
                 && !card.needs_user
-                && card.column == Column::NeedsYou
+                && worker.error.is_empty()
+                && !worker.resume.paused()
+                && (card.column == Column::NeedsYou
+                    || card.done && card.column == Column::Ready)
                 && (card.done || now >= card.updated + SETTLE) =>
             {
                 Event::NoPr {
@@ -199,6 +202,7 @@ mod tests {
             last_alert: String::new(),
             fix_attempts: 0,
             merged: false,
+            closed: false,
             told: Vec::new(),
         }];
         project

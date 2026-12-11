@@ -14,6 +14,7 @@ use crate::model::{Agent, Card, Column as Lane, Entry, Mode, Project, Role, Who,
 use crate::model::{LaneSetup, Provider};
 use crate::paste::{self, PastedImage};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
+use crate::status::{self, State as Status};
 use crate::style::CLAUDE;
 use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
@@ -23,6 +24,21 @@ use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::widget::text::Span;
 use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
+
+/// The colour that goes with a state.
+fn status_color(state: &Status) -> Color {
+    match state {
+        Status::NeedsAnswer { .. } | Status::Failed(_) | Status::StoppedEarly(_) => ORANGE,
+        Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
+        Status::Paused { .. } | Status::Closed => MUTED,
+        Status::Done { .. } | Status::WaitingForLead | Status::Idle => GREEN,
+    }
+}
+
+/// The local time zone, for clock times.
+fn offset() -> i64 {
+    crate::resume::local_offset()
+}
 
 /// Every pane starts with a bar of this height, so their lines meet.
 const BAR: f32 = 64.0;
@@ -137,13 +153,8 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
         ),
         Role::Worker { .. } => ("Worker".to_owned(), "Does one task."),
     };
-    let state = if agent.needs_user {
-        pill("waiting for you".to_owned(), ORANGE)
-    } else if agent.busy {
-        pill("working".to_owned(), BLUE)
-    } else {
-        pill("idle".to_owned(), GREEN)
-    };
+    let status = status::of_agent(project, agent);
+    let state = pill(status.text(offset()), status_color(&status));
     let head = row![
         container(icon(Icon::Cpu, 20.0, tint))
             .center_x(44)
@@ -713,12 +724,9 @@ fn sidebar(app: &App) -> El<'_> {
                 .filter(|c| c.repo == place && !c.merged)
                 .count();
             // The dot says what the repo's team lead is doing.
-            let state = match project.lead_of(place) {
-                Some(lead) if lead.needs_user => ORANGE,
-                Some(lead) if lead.busy => BLUE,
-                Some(_) => GREEN,
-                None => MUTED,
-            };
+            let state = project
+                .lead_of(place)
+                .map_or(MUTED, |lead| status_color(&status::of_agent(project, lead)));
             let mut line = row![
                 // A short twig from the tree line to the row.
                 container(rule::horizontal(1).style(line)).width(10),
@@ -1175,10 +1183,8 @@ fn sparks(
 /// The top bar of a project: its name, the two pages, the counts, the repo
 /// buttons and the tools. `width` is the room it has.
 fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> {
-    let count = |lane: Lane| project.cards.iter().filter(|c| c.column == lane).count();
-    let running = project.agents.iter().filter(|a| a.busy).count();
-    // A narrow window drops the repo buttons first and then the counts,
-    // so nothing in the bar is ever squashed.
+    // A narrow window drops the repo buttons, so nothing in the bar is ever
+    // squashed.
     let repos_width = if project.repos.len() < 2 {
         0.0
     } else {
@@ -1195,21 +1201,6 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     } else {
         Space::new().width(0).height(0).into()
     };
-    let show_stats = width >= fixed + repos_width + 330.0;
-    let mut stats = row![pill(
-        format!(
-            "{running} {} running",
-            if running == 1 { "agent" } else { "agents" }
-        ),
-        BLUE
-    )]
-    .spacing(8);
-    if count(Lane::NeedsYou) > 0 {
-        stats = stats.push(pill(format!("{} your call", count(Lane::NeedsYou)), RED));
-    }
-    if count(Lane::Ready) > 0 {
-        stats = stats.push(pill(format!("{} ready to ship", count(Lane::Ready)), GREEN));
-    }
     // A newer version is out: one click on this installs it. It shows
     // even when the project list, with its update card, is closed.
     let update: El<'a> = match &app.update {
@@ -1268,7 +1259,6 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         )
         .padding(3)
         .style(panel(PANEL, LINE, 12.0)),
-        if show_stats { stats } else { row![] },
         space::horizontal(),
         repos,
         update,
@@ -1309,6 +1299,35 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     ]
     .spacing(14)
     .align_y(Center))
+}
+
+/// The one line that says how the whole project is doing. It has a row of its
+/// own, so no window width cuts it off.
+fn status_line<'a>(project: &Project) -> El<'a> {
+    let states = status::of_project(project);
+    let tint = if states.iter().any(Status::needs_you) {
+        ORANGE
+    } else {
+        MUTED
+    };
+    let mut line = status::summary(&states);
+    let ready = states
+        .iter()
+        .filter(|s| matches!(s, Status::Done { ready: true }))
+        .count();
+    if ready > 0 {
+        line = format!("{line} · {ready} ready to ship");
+    }
+    container(
+        text(line)
+            .size(12)
+            .color(tint)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Fill)
+    .padding([7.0, PAD])
+    .clip(true)
+    .into()
 }
 
 fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
@@ -1415,7 +1434,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .into(),
         _ => column![].into(),
     };
-    column![header, hline(), check, body]
+    column![header, hline(), status_line(project), hline(), check, body]
         .width(Fill)
         .height(Fill)
         .into()
@@ -1840,7 +1859,7 @@ fn map_canvas<'a>(
     board_width: f32,
 ) -> El<'a> {
     let mood = |agent: &Agent| {
-        if agent.needs_user {
+        if status::of_agent(project, agent).needs_you() {
             Mood::NeedsUser
         } else if agent.busy {
             Mood::Busy
@@ -2414,7 +2433,8 @@ fn tool_color(agent: Option<&Agent>) -> Color {
 
 fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let accent = column_color(item.column);
-    let working = item.column == Lane::Working;
+    let state = status::of_card(project, item);
+    let working = item.column == Lane::Working && matches!(state, Status::Working { .. });
     let tool = tool_color(project.agent(item.worker));
     let avatar = container(icon(Icon::Cpu, z(15.0), tool))
         .center_x(z(28.0))
@@ -2483,9 +2503,12 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let reviewing = ready && (lead_busy || worker_busy);
     let label: String = if reviewing {
         "Lead is reviewing".to_owned()
-    } else if ready {
+    } else if ready && item.pr.is_some() {
         // The Merge button says it all; the room goes to the numbers.
         String::new()
+    } else if matches!(state, Status::Working { .. } | Status::Paused { .. }) {
+        // Short enough for a card, with the time that matters.
+        state.card_text(offset())
     } else {
         item.label.clone()
     };
@@ -2549,20 +2572,17 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         crate::style::TASK_LINE
     };
-    // An agent that waits for the user shows its question on the card,
-    // with buttons to answer on the spot.
-    let asking = project
+    // A card that needs the user says why, with buttons to act on the spot.
+    let waiting_on_you = project
         .agent(item.worker)
-        .filter(|agent| item.needs_user && agent.needs_user);
-    let (top, foot) = match asking {
+        .filter(|_| state.needs_you() && !item.merged);
+    let (top, foot) = match waiting_on_you {
         None => (top, foot),
         Some(agent) => {
-            let question = agent
-                .transcript
-                .iter()
-                .rev()
-                .find_map(|entry| entry.text.strip_prefix("Needs you: "))
-                .unwrap_or("This worker needs your answer.");
+            let sentence = match &state {
+                Status::NeedsAnswer { question, .. } => question.clone(),
+                other => other.text(offset()),
+            };
             // Icon buttons in the same look as Allow and Deny.
             let tool = |which: Icon, message: Message| {
                 button(icon(which, z(13.0), BLUE))
@@ -2624,32 +2644,38 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                 )
                 .height(z(18.0))
                 .clip(true),
-                container(text(question).size(z(12.0)).color(ORANGE))
+                container(text(sentence).size(z(12.0)).color(ORANGE))
                     .height(z(34.0))
                     .clip(true),
             ]
             .spacing(z(8.0));
-            let foot = row![
-                reply(
-                    "Allow",
-                    GREEN,
-                    Message::Answer(agent.id, "Yes, go ahead.".to_owned())
-                ),
-                reply(
-                    "Deny",
-                    RED,
-                    Message::Answer(
-                        agent.id,
-                        "No, do not do that. Find another way, or stop and report.".to_owned()
-                    )
-                ),
-                space::horizontal(),
-                // Icons only, so all four fit on a narrow card.
-                tool(Icon::Open, Message::OpenCard(item.id)),
-                tool(Icon::Chat, Message::ChatWith(agent.id)),
-            ]
-            .spacing(z(6.0))
-            .align_y(Center);
+            let mut foot = Row::new().spacing(z(6.0)).align_y(Center);
+            foot = match &state {
+                // Only a yes/no question can be answered with a button.
+                Status::NeedsAnswer { yes_no: true, .. } => foot
+                    .push(reply(
+                        "Allow",
+                        GREEN,
+                        Message::Answer(agent.id, "Yes, go ahead.".to_owned()),
+                    ))
+                    .push(reply(
+                        "Deny",
+                        RED,
+                        Message::Answer(
+                            agent.id,
+                            "No, do not do that. Find another way, or stop and report.".to_owned(),
+                        ),
+                    )),
+                Status::NeedsAnswer { .. } => {
+                    foot.push(reply("Reply", BLUE, Message::ChatWith(agent.id)))
+                }
+                _ => foot.push(reply("Retry", BLUE, Message::Retry(agent.id))),
+            };
+            // Icons only, so all four fit on a narrow card.
+            let foot = foot
+                .push(space::horizontal())
+                .push(tool(Icon::Open, Message::OpenCard(item.id)))
+                .push(tool(Icon::Chat, Message::ChatWith(agent.id)));
             (top, foot)
         }
     };
@@ -2774,7 +2800,9 @@ fn card_popup<'a>(
         column![
             row![
                 pill(project.lane_title(item.column), accent),
-                text(&item.label).size(12).color(accent)
+                text(status::of_card(project, item).text(offset()))
+                    .size(12)
+                    .color(accent)
             ]
             .spacing(10)
             .align_y(Center),
@@ -3336,25 +3364,19 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .center_y(34)
             .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 10.0)),
     );
-    let state: El<'a> = if agent.busy {
-        row![typing(app, BLUE), text("working").size(12).color(BLUE)]
-            .spacing(7)
-            .align_y(Center)
-            .into()
-    } else if agent.needs_user {
-        row![
-            icon(Icon::User, 13.0, ORANGE),
-            text("waiting for you").size(12).color(ORANGE)
-        ]
+    let status = status::of_agent(project, agent);
+    let tint = status_color(&status);
+    let mark: El<'a> = if agent.busy {
+        typing(app, tint)
+    } else if status.needs_you() {
+        icon(Icon::User, 13.0, tint).into()
+    } else {
+        dot(tint)
+    };
+    let state: El<'a> = row![mark, text(status.text(offset())).size(12).color(tint)]
         .spacing(7)
         .align_y(Center)
-        .into()
-    } else {
-        row![dot(GREEN), text("ready").size(12).color(MUTED)]
-            .spacing(7)
-            .align_y(Center)
-            .into()
-    };
+        .into();
     head = head.push(
         column![
             text(title).size(15).font(bold()),
@@ -3444,6 +3466,18 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             ]
             .spacing(8)
             .align_y(Center),
+        );
+    }
+    if matches!(status, Status::Failed(_) | Status::StoppedEarly(_)) {
+        log = log.push(
+            column![
+                text(status.text(offset())).size(12).color(ORANGE),
+                button(labeled(Icon::Refresh, "Retry", BLUE))
+                    .padding([6, 10])
+                    .style(ghost(true))
+                    .on_press(Message::Retry(agent.id)),
+            ]
+            .spacing(8),
         );
     }
 
@@ -3541,13 +3575,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             Role::Worker { .. } if other.id == agent.id => "This worker".to_owned(),
             Role::Worker { .. } => continue,
         };
-        let state = if other.needs_user {
-            ORANGE
-        } else if other.busy {
-            BLUE
-        } else {
-            GREEN
-        };
+        let state = status_color(&status::of_agent(project, other));
         tabs = tabs.push(
             button(
                 row![dot(state), text(name).size(12)]

@@ -145,7 +145,7 @@ fn merged_issues(project: &Project) -> Vec<(usize, u64)> {
             project
                 .cards
                 .iter()
-                .filter(|card| card.merged)
+                .filter(|card| card.merged && !card.closed)
                 .filter_map(|card| Some((card.repo, card.issue?))),
         )
         .collect()
@@ -188,7 +188,9 @@ fn slots(project: &Project) -> Slots {
 
 /// The worker's worktree could not be made, so it never starts.
 fn setup_failed(project: &Project, card: &Card) -> bool {
-    card.needs_user && project.agent(card.worker).is_some_and(|a| !a.ready)
+    project
+        .agent(card.worker)
+        .is_some_and(|a| !a.ready && !a.error.is_empty())
 }
 
 /// A card whose task is still going on.

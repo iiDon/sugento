@@ -20,6 +20,7 @@ mod rename;
 mod resume;
 mod runner;
 mod setup;
+mod status;
 mod store;
 mod style;
 mod ui;
@@ -365,6 +366,8 @@ pub enum Message {
     ChatWith(AgentId),
     /// Answer an agent that is waiting for the user, straight from its card.
     Answer(AgentId, String),
+    /// Try again after a failed or unfinished turn.
+    Retry(AgentId),
     OpenSettings,
     CloseSettings,
     SetName(String),
@@ -1529,6 +1532,7 @@ impl App {
                     last_alert: String::new(),
                     fix_attempts: 0,
                     merged: false,
+                    closed: false,
                     told: Vec::new(),
                 });
                 self.births.push(Birth {
@@ -1609,11 +1613,13 @@ impl App {
                 }
                 if self.demo {
                     self.demo_tick();
+                    demo::sync(&mut self.state.projects[0]);
                 }
                 // Some card states depend on time passing, so look again now and then.
                 if self.ticks.is_multiple_of(60) && !self.demo {
-                    for project in &mut self.state.projects {
-                        project.refresh_cards();
+                    for pi in 0..self.state.projects.len() {
+                        self.close_gone(pi);
+                        self.state.projects[pi].refresh_cards();
                     }
                 }
                 self.watch_cards();
@@ -2447,6 +2453,7 @@ impl App {
             }
             Message::Send => self.send(),
             Message::Answer(id, text) => self.answer(id, &text),
+            Message::Retry(id) => self.retry(id),
             Message::Stop(id) => {
                 let Some(pi) = self.state.current else {
                     return Task::none();
@@ -2915,6 +2922,53 @@ impl App {
         self.after_change_steering(pi, steered.then_some(id))
     }
 
+    /// Tries again: makes the worker's folder if that failed, otherwise asks
+    /// the agent to carry on.
+    fn retry(&mut self, id: AgentId) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let project = &mut self.state.projects[pi];
+        let Some(agent) = project.agent(id) else {
+            return Task::none();
+        };
+        let pr = project
+            .cards
+            .iter()
+            .find(|c| c.worker == id)
+            .and_then(|c| c.pr.as_ref());
+        let text = match pr.filter(|pr| pr.placement().2 && agent.error.is_empty()) {
+            Some(pr) => format!(
+                "Pull request #{}: {}. Fix it on your branch and push.",
+                pr.number,
+                pr.placement().1
+            ),
+            None => "Please try again and finish your task.".to_owned(),
+        };
+        if agent.ready {
+            return self.answer(id, &text);
+        }
+        let folder = project
+            .cards
+            .iter()
+            .find(|c| c.worker == id)
+            .and_then(|card| {
+                let repo = project.repos.get(card.repo)?.path.clone();
+                Some((card.id, repo, card.worktree.clone(), card.branch.clone()))
+            });
+        let Some((card, repo, worktree, branch)) = folder else {
+            return Task::none();
+        };
+        if let Some(agent) = project.agent_mut(id) {
+            agent.error.clear();
+        }
+        let task = Task::perform(
+            github::add_worktree(repo, worktree, branch),
+            move |result| Message::Worktree(pi, card, result),
+        );
+        Task::batch([task, self.after_change(pi)])
+    }
+
     /// Stops an agent's running turn and says why in its chat.
     fn stop_turn(&mut self, pi: usize, id: AgentId, why: &str) -> Option<Turn> {
         let turn = self.turns.remove(&(pi, id));
@@ -3023,9 +3077,25 @@ impl App {
         worktree
     }
 
+    /// Closes the cards whose folder was removed.
+    fn close_gone(&mut self, pi: usize) {
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        for worker in status::close_gone(project) {
+            if let Some(turn) = self.turns.remove(&(pi, worker)) {
+                turn.handle.abort();
+            }
+            if self.selected == Some(worker) {
+                self.selected = self.state.projects[pi].chief().map(|a| a.id);
+            }
+        }
+    }
+
     /// Starts a turn for every free agent that has messages waiting.
     /// An interrupted agent (`steered`) goes first and never waits.
     fn pump(&mut self, pi: usize, steered: Option<AgentId>) -> Task<Message> {
+        self.close_gone(pi);
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -3034,6 +3104,12 @@ impl App {
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
             if agent.busy || !agent.ready || agent.inbox.is_empty() || agent.resume.paused() {
+                continue;
+            }
+            // No turn is ever started in a missing folder.
+            if !agent.cwd.as_os_str().is_empty() && !agent.cwd.is_dir() {
+                let why = format!("Its folder is missing: {}", agent.cwd.display());
+                project.agents[index].error = why;
                 continue;
             }
             let steered = first == Some(index);
@@ -3070,6 +3146,8 @@ impl App {
             agent.busy = true;
             agent.activity.clear();
             agent.turn_text.clear();
+            agent.error.clear();
+            agent.reported = false;
 
             let id = agent.id;
             resume::started(project, id, &notes, &mail);
@@ -3157,17 +3235,18 @@ impl App {
                 agent.activity.clear();
                 let mut text = std::mem::take(&mut agent.turn_text);
                 let role = agent.role.clone();
-                self.turns.remove(&(pi, id));
+                let unsent = self.turns.remove(&(pi, id)).and_then(|t| t.unsent);
                 if let Some(error) = error {
                     if resume::failed(project, id, &error) {
                         // The retry asks for these again.
                         text.clear();
                     } else if let Some(agent) = project.agent_mut(id) {
-                        agent.needs_user = true;
+                        agent.needs_user = false;
                         agent.push(Who::System, format!("The turn failed: {error}"));
-                        for card in project.cards.iter_mut().filter(|c| c.worker == id) {
-                            card.needs_user = true;
-                            card.needs_label = "Agent error".to_owned();
+                        agent.error = error;
+                        // The tool never got the prompt: a retry sends it again.
+                        if let Some((notes, mail)) = unsent {
+                            agent.notes.extend(notes.into_iter().chain(mail));
                         }
                     }
                 } else {
@@ -3227,6 +3306,9 @@ impl App {
                 Action::Report { text } => {
                     if let Some(parent) = project.parent_of(from) {
                         project.deliver(parent, &from_name, &text);
+                        if let Some(agent) = project.agent_mut(from) {
+                            agent.reported = true;
+                        }
                         self.note_pulse(pi, from, parent);
                     }
                 }
@@ -3343,10 +3425,7 @@ impl App {
                         Who::System,
                         format!("Could not create the worktree: {error}"),
                     );
-                }
-                if let Some(card) = project.cards.iter_mut().find(|c| c.id == card_id) {
-                    card.needs_user = true;
-                    card.needs_label = "Worktree failed".to_owned();
+                    agent.error = format!("Could not make its folder: {error}");
                 }
             }
         }
@@ -3610,10 +3689,8 @@ fn workers_busy(project: &Project, repo: usize) -> Option<String> {
         };
         // A worker whose worktree failed stays not ready, but is not busy.
         let setting_up = !agent.ready
-            && project
-                .cards
-                .iter()
-                .any(|c| c.id == card && !c.needs_user && !c.merged);
+            && agent.error.is_empty()
+            && project.cards.iter().any(|c| c.id == card && !c.merged);
         r == repo && (agent.busy || setting_up)
     });
     busy.then(|| {
@@ -3852,6 +3929,7 @@ fn spawn_worker(
         last_alert: String::new(),
         fix_attempts: 0,
         merged: false,
+        closed: false,
         told: Vec::new(),
     });
     agent_note(

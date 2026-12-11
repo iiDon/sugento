@@ -419,7 +419,7 @@ impl crate::App {
 
 /// The local time zone, in seconds east of UTC.
 #[cfg(windows)]
-fn local_offset() -> i64 {
+pub(crate) fn local_offset() -> i64 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         /// Fills year, month, weekday, day, hour, minute, second, millisecond.
@@ -437,7 +437,7 @@ fn local_offset() -> i64 {
 
 /// The local time zone, in seconds east of UTC.
 #[cfg(not(windows))]
-fn local_offset() -> i64 {
+pub(crate) fn local_offset() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| {
         let out = std::process::Command::new("date").arg("+%z").output();
@@ -557,6 +557,11 @@ mod tests {
     /// The demo's first worker, in the middle of a turn.
     fn working() -> (Project, AgentId, u64) {
         let mut project = crate::demo::state().projects.remove(0);
+        // The demo shows a paused agent; these tests start with none.
+        project
+            .agents
+            .iter_mut()
+            .for_each(|a| a.resume = Default::default());
         let (id, card) = project
             .cards
             .iter()
