@@ -429,6 +429,7 @@ pub fn mark_finished(project: &mut Project) {
                     })
                     .map(|e| e.at);
                 worker.error.is_empty()
+                    && !worker.stopped_by_user
                     && question(worker).is_none()
                     && (worker.reported
                         || reported_at.is_some_and(|sent| failed_at.is_none_or(|at| at < sent)))
@@ -1119,7 +1120,7 @@ mod tests {
     // later message made the app forget that.
     #[test]
     fn an_old_state_with_a_sent_report_loads_as_done() {
-        let load = |failed_after: bool| {
+        let load = |failed_after: bool, stopped: bool| {
             let mut saved: serde_json::Value =
                 serde_json::from_str(include_str!("testdata/state-0.10.13.json")).unwrap();
             let project = &mut saved["projects"][0];
@@ -1137,6 +1138,10 @@ mod tests {
             lead["transcript"].as_array_mut().unwrap().push(
                 serde_json::json!({ "who": { "From": name }, "text": "All done.", "at": 100 }),
             );
+            if stopped {
+                let agent = agents.iter_mut().find(|a| a["id"] == worker).unwrap();
+                agent["stopped_by_user"] = true.into();
+            }
             if failed_after {
                 let agent = agents.iter_mut().find(|a| a["id"] == worker).unwrap();
                 agent["transcript"]
@@ -1153,7 +1158,7 @@ mod tests {
             project.refresh_cards();
             project
         };
-        let done = load(false);
+        let done = load(false, false);
         assert_eq!(of_card(&done, &done.cards[0]), State::Done { ready: false });
         assert_eq!(done.cards[0].column, Column::Ready);
         // It stays done: moving there does not start the wait again.
@@ -1161,8 +1166,15 @@ mod tests {
         again.refresh_cards();
         assert_eq!(again.cards[0].column, Column::Ready);
         // Judged once only, and a failure after the report does not count.
-        let failed = load(true);
+        let failed = load(true, false);
         assert_eq!(failed.cards[0].finished, Some(false));
+        // The user stopped it after it had messaged the lead: not finished.
+        let stopped = load(false, true);
+        assert_eq!(stopped.cards[0].finished, Some(false));
+        assert_eq!(
+            of_card(&stopped, &stopped.cards[0]),
+            State::StoppedEarly("You stopped it before it finished.".into())
+        );
     }
 
     // Rule 1: older versions flagged a failed turn as "needs your answer".
