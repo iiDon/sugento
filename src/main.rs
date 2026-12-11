@@ -668,6 +668,8 @@ pub struct App {
     /// away can still fade out where it was.
     faces: HashMap<(usize, u64), (usize, String, u64)>,
     watched: bool,
+    /// What the status strip showed, so a chip pulses when it changes.
+    strip: ui::strip::Watch,
     /// When a card last appeared or changed column.
     moved: HashMap<(usize, u64), Instant>,
     started: Instant,
@@ -764,6 +766,7 @@ impl App {
             seen: HashMap::new(),
             faces: HashMap::new(),
             watched: false,
+            strip: Default::default(),
             moved: HashMap::new(),
             started: Instant::now(),
             demo_step: 0,
@@ -1284,6 +1287,7 @@ impl App {
 
     /// Notices cards that are new or changed column, so they can light up.
     fn watch_cards(&mut self) {
+        self.strip.look(&self.state.projects);
         let mut live = std::collections::HashSet::new();
         for (pi, project) in self.state.projects.iter().enumerate() {
             for card in &project.cards {
