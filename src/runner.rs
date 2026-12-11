@@ -204,6 +204,10 @@ fn claude_command(request: &TurnRequest) -> Command {
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // Only the user's own settings: a repo's `.claude/settings.json`
+        // (hooks, env, permissions) must not run in an agent turn unapproved.
+        "--setting-sources",
+        "user",
     ]);
     if !request.model.is_empty() {
         command.args(["--model", &request.model]);
@@ -626,6 +630,36 @@ mod tests {
         } else {
             assert_eq!(args[at + 1..], [r#"{"mcpServers":{}}"#.to_owned()]);
         }
+    }
+
+    /// Project and local settings (repo hooks, env, permissions) must never
+    /// load: the flag is there once, with only the user source.
+    fn assert_user_settings_only(args: &[String]) {
+        let at = args.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(args[at + 1], "user", "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--setting-sources").count(), 1);
+    }
+
+    #[test]
+    fn every_role_loads_user_settings_only() {
+        use crate::model::Role;
+        let roles = [
+            ("reviewer", None),
+            ("helper", None),
+            ("worker", Some(Role::Worker { repo: 0, card: 1 })),
+            ("lead", Some(Role::Lead { repo: 0 })),
+            ("orchestrator", Some(Role::Chief)),
+        ];
+        for (name, role) in roles {
+            for full in [true, false] {
+                let args = claude_args(role.clone(), full);
+                assert!(args.contains(&"--setting-sources".to_owned()), "{name}");
+                assert_user_settings_only(&args);
+            }
+        }
+        // A resumed turn and an approved project `.mcp.json` too.
+        let worker = Role::Worker { repo: 0, card: 1 };
+        assert_user_settings_only(&claude_args_with(Some(worker), false, Some("s"), true));
     }
 
     #[test]
