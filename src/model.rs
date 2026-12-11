@@ -297,6 +297,10 @@ pub struct Card {
     pub needs_label: String,
     /// The worker said it finished.
     pub done: bool,
+    /// The worker reported its task done or sent its report. Kept for good:
+    /// a new task gets a new card. None in data saved before this was kept.
+    #[serde(default)]
+    pub finished: Option<bool>,
     /// The last problem we already told the worker about, so we tell it once.
     pub last_alert: String,
     pub fix_attempts: u32,
@@ -307,6 +311,9 @@ pub struct Card {
     /// rests with the finished cards.
     #[serde(default)]
     pub closed: bool,
+    /// Closing it cancelled its queued issue; opening it again undoes that.
+    #[serde(default)]
+    pub reopen_issue: bool,
     /// Events the lead and the orchestrator already heard about.
     #[serde(default)]
     pub told: Vec<String>,
@@ -446,6 +453,20 @@ impl Project {
         names.join(", ")
     }
 
+    /// Whether the board shows this column. Closed cards rest in Shipped, so
+    /// it shows while there is one, or they would be out of sight.
+    pub fn shows(&self, lane: &LaneSetup) -> bool {
+        lane.shown || lane.column == Column::Shipped && self.cards.iter().any(|c| c.closed)
+    }
+
+    /// A worker whose card closed itself. It keeps its chat but runs nothing.
+    pub fn archived(&self, agent: &Agent) -> bool {
+        let Role::Worker { card, .. } = agent.role else {
+            return false;
+        };
+        self.cards.iter().any(|c| c.id == card && c.closed)
+    }
+
     /// Puts a message in an agent's inbox. Its next turn starts when it is free.
     pub fn deliver(&mut self, to: AgentId, from: &str, text: &str) {
         if let Some(agent) = self.agent_mut(to) {
@@ -506,9 +527,11 @@ impl Project {
                 (state.column(), label)
             };
             let card = &mut self.cards[index];
-            // Waiting for the pull request must not restart its own clock.
-            let waiting = column == Column::InReview && card.pr.is_none();
-            if column != card.column && !(waiting && card.column == Column::InReview) {
+            // Waiting for the pull request must not restart its own clock:
+            // not when it ends in Done, and not on the way back.
+            let waiting =
+                |column| matches!(column, Column::InReview | Column::Ready) && card.pr.is_none();
+            if column != card.column && !(waiting(column) && waiting(card.column)) {
                 card.updated = now();
             }
             card.column = column;

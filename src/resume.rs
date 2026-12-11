@@ -368,7 +368,17 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
     let mut start = false;
     let mut relabel = false;
     let mut nudge = Vec::new();
-    for agent in &mut project.agents {
+    let archived: Vec<_> = project
+        .agents
+        .iter()
+        .filter(|a| project.archived(a))
+        .map(|a| a.id)
+        .collect();
+    for agent in project
+        .agents
+        .iter_mut()
+        .filter(|a| !archived.contains(&a.id))
+    {
         let until = agent.resume.paused_until;
         if !may_start_at(agent, now) {
             agent.resume.idle_since = 0;
