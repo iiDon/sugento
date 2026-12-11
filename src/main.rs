@@ -17,6 +17,7 @@ mod heartbeat;
 mod icons;
 mod keep;
 mod map;
+mod mcp;
 mod metrics;
 mod model;
 mod outbox;
@@ -51,7 +52,8 @@ use iced::{Element, Subscription, Task, Theme};
 use actions::Action;
 use card_tools::Outcome;
 use model::{
-    Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Repo, Role, State, Who,
+    Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Provider, Repo, Role, State,
+    Who,
 };
 use roles::{Caller, Verb};
 use runner::{RunEvent, Tree, TurnRequest};
@@ -514,6 +516,8 @@ pub enum Message {
     ChatScrolled(f32, f32),
     /// One of the new chat rows came out this tall.
     ChatMeasured(AgentId, ui::chat::Key, f32),
+    /// Something inside the new chat.
+    Chat(ui::chat::Event),
     /// Show the boards or the plan and issues.
     ShowPage(Page),
     /// The issues of the repo in this folder arrived.
@@ -601,6 +605,8 @@ pub enum Message {
     MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
     CancelCard(u64),
+    /// An agent called a tool of the MCP server.
+    Mcp(mcp::Call),
 }
 
 pub struct App {
@@ -715,6 +721,8 @@ pub struct App {
     pub watch: heartbeat::Watch,
     /// `--demo`: sample data, nothing runs and nothing is saved.
     demo: bool,
+    /// The MCP server, when it is switched on (`SUGENTO_MCP=1`).
+    mcp: Option<mcp::Server>,
 }
 
 impl App {
@@ -804,7 +812,10 @@ impl App {
             missing: HashMap::new(),
             looking: false,
             demo,
+            mcp: None,
         };
+        // Before any turn starts, so each one gets its tools.
+        let serving = app.start_mcp();
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
         // The demo runs no checks; show what the line looks like.
         if demo {
@@ -825,6 +836,7 @@ impl App {
         // `--ended` shows cards that a lead ended, one for each outcome, on the
         // board without the map and the side panes, so the done column fits.
         if demo && std::env::args().any(|arg| arg == "--ended") {
+            demo::end_cards(&mut app.state.projects[0]);
             (app.state.show_map, app.state.chat_open) = (false, false);
             app.state.sidebar_open = false;
         }
@@ -951,7 +963,7 @@ impl App {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
         app.sync_texts();
-        (app, Task::batch([recovered, start, check]))
+        (app, Task::batch([serving, recovered, start, check]))
     }
 
     /// Zoom of the whole window. Set `SUGENTO_SCALE=0.8` to fit more on screen.
@@ -961,6 +973,26 @@ impl App {
             .and_then(|raw| raw.parse::<f32>().ok())
             .unwrap_or(self.state.scale)
             .clamp(0.6, 1.6)
+    }
+
+    /// Starts the MCP server if it is switched on. Without it, agents use the
+    /// action block only.
+    fn start_mcp(&mut self) -> Task<Message> {
+        let wanted = std::env::var_os("SUGENTO_MCP").is_some_and(|set| set == "1");
+        let Some(folder) = store::folder().filter(|_| wanted && !self.demo) else {
+            return Task::none();
+        };
+        match mcp::Server::bind(folder.join("mcp")) {
+            Ok((server, listener)) => {
+                let serving = Task::run(server.serve(listener), Message::Mcp);
+                self.mcp = Some(server);
+                serving
+            }
+            Err(error) => {
+                self.notice = Some(format!("The MCP server did not start: {error}"));
+                Task::none()
+            }
+        }
     }
 
     fn theme(&self) -> Theme {
@@ -1713,6 +1745,7 @@ impl App {
         let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
         self.texts
             .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
+        ui::chat::sync(self);
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
@@ -1764,6 +1797,7 @@ impl App {
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
                     | Message::ChatMeasured(..)
+                    | Message::Chat(_)
                     | Message::PrTalk(..)
                     | Message::FitBoard
                     | Message::Zoom(_)
@@ -2659,8 +2693,9 @@ impl App {
                 if let Some(view) = &mut self.chat_rows {
                     view.measured(agent, key, height);
                 }
-                Task::none()
+                ui::chat::follow(self)
             }
+            Message::Chat(event) => ui::chat::update(self, event),
             Message::Send => self.send(),
             Message::Answer(id, text) => self.answer(id, &text),
             Message::Choose(id, question, button) => self.choose(id, question, button),
@@ -2698,6 +2733,7 @@ impl App {
                 }
                 self.poll_project(pi)
             }
+            Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
                 self.halt_all();
                 iced::exit()
@@ -3257,6 +3293,8 @@ impl App {
         }
         // Without its entry, late output of the turn is ignored.
         if let Some(turn) = self.turns.remove(&(pi, id)) {
+            // First, so nothing it calls from here on is carried out.
+            drop(turn.pass);
             // The tree dies before the task, which holds the pipes.
             turn.tree.kill();
             turn.handle.abort();
@@ -3568,6 +3606,25 @@ impl App {
             let id = agent.id;
             resume::started(project, id, &notes, &mail);
             let agent = &project.agents[index];
+            self.last_turn += 1;
+            let number = self.last_turn;
+            // Only Claude Code is attached so far.
+            let server = self
+                .mcp
+                .as_ref()
+                .filter(|_| agent.spec.provider == Provider::Claude);
+            let owner = mcp::Owner {
+                project: pi,
+                agent: id,
+                turn: number,
+            };
+            let pass = match server.map(|server| server.pass(owner)).transpose() {
+                Ok(pass) => pass,
+                Err(error) => {
+                    self.notice = Some(format!("{} runs without tools: {error}", agent.name));
+                    None
+                }
+            };
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
@@ -3575,9 +3632,8 @@ impl App {
                 session: agent.session.clone(),
                 prompt,
                 full_access,
+                mcp: pass.as_ref().map(mcp::Pass::attach),
             };
-            self.last_turn += 1;
-            let number = self.last_turn;
             let tree = Tree::default();
             let (task, handle) = Task::run(runner::run(request, tree.clone()), move |event| {
                 Message::Run(pi, id, number, event)
@@ -3591,6 +3647,7 @@ impl App {
                     handle,
                     tree,
                     instructions,
+                    pass,
                 },
             );
             tasks.push(task);
@@ -4836,6 +4893,8 @@ struct Turn {
     handle: iced::task::Handle,
     /// The tool's process and everything it starts.
     tree: Tree,
+    /// The turn's right to call the MCP server; dropped with the turn.
+    pass: Option<mcp::Pass>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
 }
