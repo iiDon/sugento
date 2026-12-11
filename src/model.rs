@@ -156,6 +156,9 @@ pub struct Agent {
     /// When the running turn started, in seconds.
     #[serde(skip)]
     pub turn_started: u64,
+    /// When the running turn last sent anything, in seconds; not saved.
+    #[serde(skip)]
+    pub heard: u64,
     /// The user pressed Stop or cancelled its task. Nothing starts it again
     /// but a message from the user; see `resume::may_start`.
     #[serde(default)]
@@ -192,6 +195,7 @@ impl Agent {
             live: String::new(),
             rows: Vec::new(),
             turn_started: 0,
+            heard: 0,
             stopped_by_user: false,
             silent: false,
             resume: Default::default(),

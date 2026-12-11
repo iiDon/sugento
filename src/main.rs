@@ -3351,6 +3351,7 @@ impl App {
             agent.turn_text.clear();
             agent.rows.clear();
             agent.turn_started = model::now();
+            agent.heard = agent.turn_started;
             agent.error.clear();
             agent.reported = false;
             agent.silent = false;
@@ -3399,6 +3400,7 @@ impl App {
         let Some(agent) = project.agent_mut(id) else {
             return Task::none();
         };
+        agent.heard = model::now();
         match event {
             RunEvent::Usage {
                 tokens,
