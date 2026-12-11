@@ -2326,7 +2326,14 @@ impl App {
             }
             Message::PasteKey => match paste::clipboard_image() {
                 Some(image) => {
-                    self.images.push(image);
+                    if self.images.len() < paste::MAX_IMAGES {
+                        self.images.push(image);
+                    } else {
+                        self.notice = Some(format!(
+                            "A message can carry {} images at most.",
+                            paste::MAX_IMAGES
+                        ));
+                    }
                     Task::none()
                 }
                 None => iced::clipboard::read().map(Message::PasteText),
@@ -2713,10 +2720,16 @@ impl App {
         let text = self.input.trim().to_owned();
         match self.selected {
             Some(id) if !text.is_empty() || !self.images.is_empty() => {
-                let text = paste::with_images(&text, &self.save_images());
-                if text.is_empty() {
-                    return Task::none();
-                }
+                // Save first: the box is only cleared if every image is saved.
+                let paths = match self.save_images() {
+                    Ok(paths) => paths,
+                    Err(error) => {
+                        self.notice = Some(format!("Could not save the image: {error}"));
+                        return Task::none();
+                    }
+                };
+                let text = paste::with_images(&text, &paths);
+                self.images.clear();
                 self.input.clear();
                 self.editor = iced::widget::text_editor::Content::new();
                 self.answer(id, &text)
@@ -2725,28 +2738,18 @@ impl App {
         }
     }
 
-    /// Writes the attached images to files and takes them out of the box.
-    /// One that cannot be saved stays there, and a notice says why.
-    fn save_images(&mut self) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        let folder = store::folder().map(|folder| folder.join("images"));
-        self.images.retain(|image| {
-            let saved = match &folder {
-                Some(folder) => paste::save(folder, image),
-                None => Err("there is no data folder".to_owned()),
-            };
-            match saved {
-                Ok(path) => {
-                    paths.push(path);
-                    false
-                }
-                Err(error) => {
-                    self.notice = Some(format!("Could not save the image: {error}"));
-                    true
-                }
-            }
-        });
-        paths
+    /// Writes the attached images to files. Stops at the first one that
+    /// cannot be saved.
+    fn save_images(&self) -> Result<Vec<PathBuf>, String> {
+        if self.images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let folder = store::folder().ok_or("there is no data folder")?;
+        let folder = folder.join("images");
+        self.images
+            .iter()
+            .map(|image| paste::save(&folder, image))
+            .collect()
     }
 
     /// Gives an agent a message from the user and lets it carry on.

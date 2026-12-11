@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The most images one message can carry.
+pub const MAX_IMAGES: usize = 10;
+
 /// An image that waits in the message box.
 #[derive(Debug, Clone)]
 pub struct PastedImage {
