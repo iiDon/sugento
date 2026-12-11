@@ -4081,6 +4081,10 @@ impl App {
             }
             // A typed message answers an open question too.
             question::answer(agent, text);
+            // After a Stop, a message from the user lifts the pause too.
+            if agent.stopped_by_user {
+                agent.hold_paused = false;
+            }
             resume::user_wrote(agent);
         }
         // An answer from the user clears "Needs you" on that worker's card.
@@ -7480,14 +7484,38 @@ pub(crate) mod tests {
     #[test]
     fn a_turn_end_after_a_user_stop_sends_nothing() {
         let (mut app, id) = busy_with_held();
+        // The stop mark is set while the turn's entry is still there, so the
+        // turn end gets all the way to the stop check.
+        resume::user_stopped(app.state.projects[0].agent_mut(id).unwrap());
         let number = app.turns[&(0, id)].number;
-        app.stop_by_user(0, id);
-        // Late output of the stopped turn is ignored, and nothing restarts it.
         let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
         let agent = app.state.projects[0].agent(id).unwrap();
         assert_eq!(agent.held.len(), 2);
-        assert!(agent.inbox.is_empty() && agent.stopped_by_user);
-        assert!(!app.turns.contains_key(&(0, id)));
+        assert!(!said_in_chat(&app, id, "first") && agent.stopped_by_user);
+        // The real Stop drops the turn, so its late end is ignored too.
+        let (mut app, id) = busy_with_held();
+        let number = app.turns[&(0, id)].number;
+        app.stop_by_user(0, id);
+        let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.held.len(), 2);
+        assert!(agent.inbox.is_empty() && !app.turns.contains_key(&(0, id)));
+        // Typing after the stop lifts the pause, so a later good turn sends.
+        let _ = app.answer(id, "carry on");
+        assert!(!app.state.projects[0].agent(id).unwrap().hold_paused);
+    }
+
+    #[test]
+    fn edit_saves_the_state() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        let first = app.state.projects[0].agent(id).unwrap().held[0].id;
+        let _ = app.held(id, first, HeldAct::Edit);
+        assert_eq!(app.input, "first");
+        let saved = store::load();
+        let agent = saved.projects[0].agent(id).unwrap();
+        assert_eq!(agent.held.len(), 1);
+        assert_eq!(agent.held[0].text, "second");
     }
 
     #[test]
@@ -7498,6 +7526,7 @@ pub(crate) mod tests {
         assert!(!said_in_chat(&app, id, "first"));
         // A retry that ends well does not send them either.
         let _ = app.answer(id, "retry");
+        assert!(app.turns.contains_key(&(0, id)), "the retry started a turn");
         end_turn(&mut app, id, None);
         let agent = app.state.projects[0].agent(id).unwrap();
         assert_eq!(agent.held.len(), 2);
