@@ -557,6 +557,7 @@ impl App {
         let request = TurnRequest {
             provider: spec.provider,
             model: spec.model.clone(),
+            effort: spec.effort.clone(),
             cwd: path,
             session: None,
             prompt: prompts::reviewer(facts.number, card.issue),
