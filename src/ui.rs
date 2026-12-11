@@ -2064,19 +2064,26 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .cmp(&(a.sub_total > 0))
                 .then(b.number.cmp(&a.number))
         });
-        if top.is_empty() {
-            table = table.push(hline()).push(
-                container(
-                    text(if app.issues_loading {
-                        "Loading from GitHub…"
-                    } else {
-                        "Nothing here."
-                    })
-                    .size(12)
-                    .color(MUTED),
-                )
-                .padding([12, 14]),
-            );
+        if top.is_empty() && !app.issues.contains_key(&index) && app.plan.loading(&repo.path) {
+            // Grey bars where the first answer will show.
+            for wide in [360.0, 280.0, 420.0, 310.0] {
+                let bar = mix(PANEL, Color::WHITE, 0.08);
+                table = table.push(hline()).push(
+                    container(
+                        container(Space::new().width(wide).height(10)).style(panel(bar, bar, 5.0)),
+                    )
+                    .padding([12, 14]),
+                );
+            }
+        } else if top.is_empty() {
+            let nothing = if app.issues.contains_key(&index) {
+                "Nothing here."
+            } else {
+                "No issues to show yet."
+            };
+            table = table
+                .push(hline())
+                .push(container(text(nothing).size(12).color(MUTED)).padding([12, 14]));
         }
         for (place, issue) in top.into_iter().enumerate() {
             table = table.push(hline()).push(line(index, issue, 0, place + 1));
@@ -2098,8 +2105,40 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .clip(true)
         .style(panel(mix(PANEL, Color::WHITE, 0.02), LINE, 12.0));
     let queue = (!project.queue.is_empty()).then(|| queue_box(project));
+    // Always there, so the table does not move or lose its scroll position.
+    let repos: Vec<(&str, &std::path::Path)> = project
+        .repos
+        .iter()
+        .map(|repo| (repo.name.as_str(), repo.path.as_path()))
+        .collect();
+    let status = app.plan.status(&repos, crate::model::now());
+    let updated = row![
+        text(status.text)
+            .size(12)
+            .color(if status.failed { ORANGE } else { MUTED })
+            .width(Fill),
+        button(
+            row![
+                icon(Icon::Refresh, 13.0, MUTED),
+                text(if status.refreshing {
+                    "Refreshing…"
+                } else {
+                    "Refresh"
+                })
+                .size(12)
+                .color(TEXT),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .padding([4, 10])
+        .style(nav(false))
+        .on_press_maybe((!status.refreshing).then_some(Message::RefreshPlan)),
+    ]
+    .spacing(12)
+    .align_y(Center);
     scrollable(
-        column![plan_box, queue, tools, table]
+        column![plan_box, queue, updated, tools, table]
             .spacing(14)
             .padding(PAD),
     )

@@ -3,15 +3,19 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
 use crate::model::PrInfo;
+use crate::plan_cache::Trouble;
 
 async fn run(program: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new(program);
     command
+        .kill_on_drop(true)
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -160,6 +164,53 @@ mod tests {
         );
         assert_eq!(pr.placement().0, Kind::NeedsYou);
     }
+
+    #[test]
+    fn reads_open_and_closed_issues_from_one_reply() {
+        let mut all = Vec::new();
+        let next = read_issues(include_str!("testdata/issues-reply.json"), &mut all).unwrap();
+        assert_eq!(next, [Some("CURSOR1".to_owned()), None]);
+        assert_eq!(all.len(), 3);
+        let epic = &all[0];
+        assert_eq!((epic.number, epic.open), (12, true));
+        assert_eq!((epic.sub_total, epic.sub_done), (2, 1));
+        assert_eq!(epic.labels, ["epic", "area:shop"]);
+        let child = &all[1];
+        assert_eq!(child.parent, Some(12));
+        assert_eq!(child.prs, [15]);
+        assert!(!all[2].open);
+    }
+
+    #[test]
+    fn a_later_page_may_hold_one_list_only() {
+        let mut all = Vec::new();
+        let text = r#"{"data":{"repository":{"closed":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":1,"state":"CLOSED"}]}}}}"#;
+        assert_eq!(read_issues(text, &mut all).unwrap(), [None, None]);
+        assert_eq!(all.len(), 1);
+        assert!(read_issues(r#"{"data":{"repository":null}}"#, &mut all).is_err());
+    }
+
+    #[test]
+    fn a_list_that_was_cut_short_says_so() {
+        let more = || Some("CURSOR".to_owned());
+        assert_eq!(cut_note(&[None, None]), None);
+        assert_eq!(
+            cut_note(&[more(), None]).unwrap(),
+            "Showing the newest 400 open issues only"
+        );
+        assert_eq!(
+            cut_note(&[more(), more()]).unwrap(),
+            "Showing the newest 400 open and 400 closed issues only"
+        );
+        let plain = |count: usize| {
+            let list = vec![r#"{"number":1,"state":"OPEN"}"#; count];
+            read_plain(&format!("[{}]", list.join(","))).unwrap()
+        };
+        assert_eq!(plain(100).partial, None);
+        let cut = plain(101);
+        assert_eq!(cut.issues.len(), 100);
+        assert_eq!(cut.partial.unwrap(), "Showing the newest 100 issues only");
+    }
 }
 
 /// What was said on a pull request: every comment and review with text,
@@ -193,7 +244,8 @@ pub async fn pr_talk(repo: PathBuf, number: u64) -> Result<Vec<(String, String)>
 }
 
 /// One GitHub issue, as the Plan and issues page shows it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Issue {
     pub number: u64,
     pub title: String,
@@ -209,46 +261,43 @@ pub struct Issue {
     pub prs: Vec<u64>,
 }
 
-const ISSUES_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){issues(first:100,after:$after,orderBy:{field:CREATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor}nodes{number title state url labels(first:4){nodes{name}}parent{number}subIssuesSummary{total completed}closedByPullRequestsReferences(first:4){nodes{number}}}}}}";
+/// One question for both the open and the closed issues. A follow-up page
+/// leaves out the list that is already complete.
+const ISSUES_QUERY: &str = "query($owner:String!,$name:String!,$withOpen:Boolean!,$withClosed:Boolean!,$openAfter:String,$closedAfter:String){repository(owner:$owner,name:$name){\
+open:issues(first:100,after:$openAfter,states:OPEN,orderBy:{field:CREATED_AT,direction:DESC}) @include(if:$withOpen){...page}\
+closed:issues(first:100,after:$closedAfter,states:CLOSED,orderBy:{field:CREATED_AT,direction:DESC}) @include(if:$withClosed){...page}}}\
+fragment page on IssueConnection{pageInfo{hasNextPage endCursor}nodes{number title state url labels(first:4){nodes{name}}parent{number}subIssuesSummary{total completed}closedByPullRequestsReferences(first:4){nodes{number}}}}";
 
-/// The issues of a repo, open and closed, newest first, with their
-/// sub-issue progress and linked pull requests. Falls back to a plain list
-/// when the richer question fails.
-pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
-    let mut all = Vec::new();
-    let mut after: Option<String> = None;
-    for _ in 0..4 {
-        let query = format!("query={ISSUES_QUERY}");
-        let cursor = after.as_ref().map(|c| format!("after={c}"));
-        let mut args = vec![
-            "api",
-            "graphql",
-            "-F",
-            "owner={owner}",
-            "-F",
-            "name={repo}",
-            "-f",
-            &query,
-        ];
-        if let Some(cursor) = &cursor {
-            args.extend(["-f", cursor.as_str()]);
-        }
-        let text = match run("gh", &repo, &args).await {
-            Ok(text) => text,
-            Err(_) if all.is_empty() => return list_issues_plain(repo).await,
-            Err(_) => break,
-        };
-        let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-        let issues = &value["data"]["repository"]["issues"];
-        let names = |list: &Value, key: &str| -> Vec<Value> {
-            list[key]["nodes"].as_array().cloned().unwrap_or_default()
-        };
-        for item in issues["nodes"].as_array().into_iter().flatten() {
+/// At most this many pages of 100 for each of the two lists.
+const ISSUE_PAGES: usize = 4;
+/// A call that takes longer than this counts as no connection.
+const ISSUE_WAIT: Duration = Duration::from_secs(60);
+
+/// Prints a line about speed when `SUGENTO_TIMING` is set.
+pub fn timing(line: impl FnOnce() -> String) {
+    if std::env::var_os("SUGENTO_TIMING").is_some() {
+        eprintln!("plan: {}", line());
+    }
+}
+
+/// Adds the issues of one reply to `all`, and gives where the open and the
+/// closed list go on, if they do.
+fn read_issues(text: &str, all: &mut Vec<Issue>) -> Result<[Option<String>; 2], String> {
+    let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let repo = &value["data"]["repository"];
+    if !repo.is_object() {
+        return Err("GitHub sent no repository.".to_owned());
+    }
+    let nodes = |list: &Value| list["nodes"].as_array().cloned().unwrap_or_default();
+    let mut next = [None, None];
+    for (slot, key) in next.iter_mut().zip(["open", "closed"]) {
+        let issues = &repo[key];
+        for item in nodes(issues) {
             all.push(Issue {
                 number: item["number"].as_u64().unwrap_or_default(),
                 title: item["title"].as_str().unwrap_or_default().to_owned(),
                 open: item["state"].as_str() == Some("OPEN"),
-                labels: names(item, "labels")
+                labels: nodes(&item["labels"])
                     .iter()
                     .filter_map(|label| label["name"].as_str().map(str::to_owned))
                     .collect(),
@@ -256,22 +305,109 @@ pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
                 parent: item["parent"]["number"].as_u64(),
                 sub_total: item["subIssuesSummary"]["total"].as_u64().unwrap_or(0) as u32,
                 sub_done: item["subIssuesSummary"]["completed"].as_u64().unwrap_or(0) as u32,
-                prs: names(item, "closedByPullRequestsReferences")
+                prs: nodes(&item["closedByPullRequestsReferences"])
                     .iter()
                     .filter_map(|pr| pr["number"].as_u64())
                     .collect(),
             });
         }
-        if issues["pageInfo"]["hasNextPage"].as_bool() != Some(true) {
+        if issues["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
+            *slot = issues["pageInfo"]["endCursor"].as_str().map(str::to_owned);
+        }
+    }
+    Ok(next)
+}
+
+/// The most issues the plain fallback lists.
+const PLAIN_LIMIT: usize = 100;
+
+/// The issues read from a repo, and what to tell the user if there are more.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    pub issues: Vec<Issue>,
+    pub partial: Option<String>,
+}
+
+/// Says which lists still had more pages when the paging stopped.
+fn cut_note(next: &[Option<String>; 2]) -> Option<String> {
+    let most = ISSUE_PAGES * 100;
+    let lists = match (&next[0], &next[1]) {
+        (None, None) => return None,
+        (Some(_), None) => format!("{most} open"),
+        (None, Some(_)) => format!("{most} closed"),
+        (Some(_), Some(_)) => format!("{most} open and {most} closed"),
+    };
+    Some(format!("Showing the newest {lists} issues only"))
+}
+
+/// The issues of a repo, as many as are read.
+pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
+    list_all_issues(repo).await.map(|listed| listed.issues)
+}
+
+/// The issues of a repo, open and closed, with their sub-issue progress and
+/// linked pull requests. Falls back to a plain list when GitHub cannot answer
+/// the richer question.
+pub async fn list_all_issues(repo: PathBuf) -> Result<Listed, String> {
+    let mut all = Vec::new();
+    let mut next: [Option<String>; 2] = [None, None];
+    for page in 0..ISSUE_PAGES {
+        let query = format!("query={ISSUES_QUERY}");
+        let with_open = format!("withOpen={}", page == 0 || next[0].is_some());
+        let with_closed = format!("withClosed={}", page == 0 || next[1].is_some());
+        let open_after = next[0].as_ref().map(|c| format!("openAfter={c}"));
+        let closed_after = next[1].as_ref().map(|c| format!("closedAfter={c}"));
+        let mut args = vec![
+            "api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "name={repo}",
+            "-F",
+            &with_open,
+            "-F",
+            &with_closed,
+            "-f",
+            &query,
+        ];
+        for cursor in [&open_after, &closed_after].into_iter().flatten() {
+            args.extend(["-f", cursor.as_str()]);
+        }
+        let started = Instant::now();
+        let reply = tokio::time::timeout(ISSUE_WAIT, run("gh", &repo, &args))
+            .await
+            .unwrap_or_else(|_| Err("GitHub did not answer in time.".to_owned()));
+        timing(|| {
+            format!(
+                "call {} for {} took {:?} (ok: {})",
+                page + 1,
+                repo.display(),
+                started.elapsed(),
+                reply.is_ok()
+            )
+        });
+        let text = match reply {
+            Ok(text) => text,
+            // Asking again in another way would not help with these.
+            Err(error) if page > 0 || Trouble::of(&error) != Trouble::Other => return Err(error),
+            Err(_) => return list_issues_plain(repo).await,
+        };
+        next = read_issues(&text, &mut all)?;
+        if next.iter().all(Option::is_none) {
             break;
         }
-        after = issues["pageInfo"]["endCursor"].as_str().map(str::to_owned);
     }
-    Ok(all)
+    Ok(Listed {
+        issues: all,
+        partial: cut_note(&next),
+    })
 }
 
 /// The newest issues of a repo without sub-issue facts.
-async fn list_issues_plain(repo: PathBuf) -> Result<Vec<Issue>, String> {
+async fn list_issues_plain(repo: PathBuf) -> Result<Listed, String> {
+    // One more than is shown tells whether there are more.
+    let limit = (PLAIN_LIMIT + 1).to_string();
     let text = run(
         "gh",
         &repo,
@@ -281,14 +417,18 @@ async fn list_issues_plain(repo: PathBuf) -> Result<Vec<Issue>, String> {
             "--state",
             "all",
             "--limit",
-            "100",
+            &limit,
             "--json",
             "number,title,state,labels,url",
         ],
     )
     .await?;
-    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    Ok(value
+    read_plain(&text)
+}
+
+fn read_plain(text: &str) -> Result<Listed, String> {
+    let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let mut issues: Vec<Issue> = value
         .as_array()
         .into_iter()
         .flatten()
@@ -305,5 +445,9 @@ async fn list_issues_plain(repo: PathBuf) -> Result<Vec<Issue>, String> {
             url: item["url"].as_str().unwrap_or_default().to_owned(),
             ..Issue::default()
         })
-        .collect())
+        .collect();
+    let partial = (issues.len() > PLAIN_LIMIT)
+        .then(|| format!("Showing the newest {PLAIN_LIMIT} issues only"));
+    issues.truncate(PLAIN_LIMIT);
+    Ok(Listed { issues, partial })
 }
