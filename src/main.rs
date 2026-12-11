@@ -3667,7 +3667,14 @@ impl App {
                 };
                 // Messages go to General until they are routed to cards, so
                 // show where the message went (and mark what was open as read).
-                let _ = self.apply_message(Message::OpenThread(model::Thread::General));
+                // Only in the orchestrator's chat: a lead's chat has no threads.
+                let in_chief = self
+                    .project()
+                    .and_then(|p| p.agent(id))
+                    .is_some_and(|a| a.role == model::Role::Chief);
+                if in_chief {
+                    let _ = self.apply_message(Message::OpenThread(model::Thread::General));
+                }
                 let text = paste::with_images(&text, &paths);
                 self.images.clear();
                 self.input.clear();

@@ -182,6 +182,12 @@ mod tests {
         let thread = talk(&mut project, title, Who::Agent);
         let Thread::Card(id) = thread else { panic!() };
         assert_eq!(project.home(thread), thread);
+        // Read while the card was open, and the rest of the chat too.
+        let chief = project.agents.iter_mut().find(|a| a.role == Role::Chief);
+        let chief = chief.unwrap();
+        chief.mark_read(thread);
+        chief.seen.insert(0, chief.last_entry);
+        talk(&mut project, title, Who::Agent);
         project
             .cards
             .iter_mut()
@@ -196,7 +202,8 @@ mod tests {
                 .iter()
                 .all(|l| l.thread != thread)
         );
-        assert!(chief.unread(&project, Thread::General) >= 1);
+        // The read one stays read in General; only the newer one is unread.
+        assert_eq!(chief.unread(&project, Thread::General), 1);
         project.cards.retain(|c| c.id != id);
         assert_eq!(project.home(thread), Thread::General);
     }

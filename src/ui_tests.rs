@@ -713,6 +713,17 @@ fn sending_from_a_card_thread_goes_back_to_general() {
     chief.transcript.last_mut().unwrap().thread = model::Thread::Card(id);
     let _ = app.update(Message::Send);
     assert_eq!(app.open_thread(), model::Thread::General);
+    // The draft was sent, and the user's message is General's.
+    assert!(app.input.is_empty());
+    let project = &app.state.projects[0];
+    let mine = project
+        .chief()
+        .unwrap()
+        .transcript
+        .iter()
+        .find(|e| e.who == model::Who::User && e.text == "hello")
+        .expect("the sent message");
+    assert_eq!(project.home(mine.thread), model::Thread::General);
     // What was open is read; nothing is unread when the user leaves it.
     let project = &app.state.projects[0];
     assert_eq!(
@@ -775,4 +786,30 @@ fn the_old_chat_view_has_no_thread_bar() {
     assert!(found(&mut app));
     app.state.old_chat = true;
     assert!(!found(&mut app));
+}
+
+#[test]
+fn sending_to_a_lead_keeps_the_open_card_thread() {
+    let mut app = chief_app();
+    let id = open_first_card_thread(&mut app);
+    let project = &mut app.state.projects[0];
+    let chief = project
+        .agents
+        .iter_mut()
+        .find(|a| a.role == model::Role::Chief)
+        .unwrap();
+    chief.push(model::Who::Agent, "unseen");
+    chief.transcript.last_mut().unwrap().thread = model::Thread::Card(id);
+    app.selected = Some(app.state.projects[0].agents[1].id);
+    app.input = "hi lead".to_owned();
+    let _ = app.update(Message::Send);
+    assert_eq!(app.open_thread(), model::Thread::Card(id));
+    let project = &app.state.projects[0];
+    assert_eq!(
+        project
+            .chief()
+            .unwrap()
+            .unread(project, model::Thread::Card(id)),
+        1
+    );
 }

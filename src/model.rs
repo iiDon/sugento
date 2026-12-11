@@ -285,10 +285,14 @@ pub struct Agent {
 impl Agent {
     /// How many messages in the thread the user has not seen yet.
     pub fn unread(&self, project: &Project, thread: Thread) -> usize {
-        let seen = self.seen.get(&thread.key()).copied().unwrap_or(0);
+        let seen_in = |t: Thread| self.seen.get(&t.key()).copied().unwrap_or(0);
+        let seen = seen_in(thread);
         self.transcript
             .iter()
-            .filter(|e| project.home(e.thread) == thread && e.id > seen)
+            .filter(|e| project.home(e.thread) == thread)
+            // Read in its own card thread stays read when the card ends and
+            // the message moves to General.
+            .filter(|e| e.id > seen && e.id > seen_in(e.thread))
             .filter(|e| matches!(e.who, Who::Agent | Who::From(_)))
             .count()
     }
