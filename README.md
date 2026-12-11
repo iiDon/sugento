@@ -77,6 +77,8 @@ Download the file for your system from [Releases](https://github.com/iiDon/sugen
 - **Mac:** `Sugento-macos-arm64.dmg` for Apple chips (M1 and newer), `Sugento-macos-x64.dmg` for Intel chips
 - **Linux:** `Sugento-linux-x86_64.AppImage` (runs anywhere), or `sugento-linux-amd64.deb` for Debian and Ubuntu
 
+The Mac and Linux builds are new and less tested than the Windows one.
+
 **Updates:** Sugento updates itself on Windows, on Mac, and on Linux when you run the AppImage. If you installed the `.deb`, download the new `.deb` from Releases to update.
 
 You also need:
