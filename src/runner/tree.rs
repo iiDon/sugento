@@ -23,6 +23,9 @@ const GRACE: Duration = Duration::from_secs(2);
 /// How long closing the app waits for stopped trees.
 const EXIT_CAP: Duration = Duration::from_secs(5);
 
+/// Trees that were dropped alive and are being killed on a thread of their own.
+static DETACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The trees that are being stopped right now.
 static STOPPING: Mutex<Vec<Tree>> = Mutex::new(Vec::new());
 
@@ -42,6 +45,12 @@ pub async fn ended(trees: Vec<Tree>) {
 pub async fn all_ended() {
     let trees = stopping().clone();
     ended_within(trees, EXIT_CAP).await;
+    let until = tokio::time::Instant::now() + EXIT_CAP;
+    while DETACHED.load(std::sync::atomic::Ordering::SeqCst) > 0
+        && tokio::time::Instant::now() < until
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn ended_within(trees: Vec<Tree>, longest: Duration) {
@@ -317,9 +326,6 @@ mod platform {
         fn drop(&mut self) {
             // SAFETY: the handle is ours until it is closed here.
             unsafe { TerminateJobObject(self.0, 1) };
-            // Reached only when a tree is dropped without `kill`, which waits
-            // on its own thread. A folder cannot be removed before this.
-            self.wait(Duration::from_secs(2));
             // SAFETY: closed once.
             unsafe { CloseHandle(self.0) };
         }
@@ -566,8 +572,19 @@ mod platform {
 
     impl Drop for Held {
         fn drop(&mut self) {
+            // Reading the process list takes a moment: not on this thread.
             let root = self.root();
-            force(&root);
+            super::DETACHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let job = {
+                let root = root.clone();
+                move || {
+                    force(&root);
+                    super::DETACHED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            };
+            if std::thread::Builder::new().spawn(job.clone()).is_err() {
+                job();
+            }
         }
     }
 

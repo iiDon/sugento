@@ -446,6 +446,8 @@ pub enum Message {
     ChangeFolder(usize),
     /// Take back a repo the orchestrator added, by its team lead.
     UndoRepo(AgentId),
+    /// Undo of a repo, again once its stopped lead is gone, in project `.0`.
+    UndoAfter(usize, AgentId),
     /// The folder picked for a repo (project, repo).
     FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
@@ -2561,6 +2563,13 @@ impl App {
             }
             Message::ChangeFolder(repo) => self.pick_folder_for(repo),
             Message::UndoRepo(lead) => self.undo_repo(lead),
+            Message::UndoAfter(pi, lead) => {
+                // The user may have gone to another project meanwhile.
+                let shown = std::mem::replace(&mut self.state.current, Some(pi));
+                let task = self.undo_repo(lead);
+                self.state.current = shown;
+                task
+            }
             Message::FolderChanged(pi, repo, path) => {
                 if let Some(path) = path {
                     self.change_folder(pi, repo, path);
@@ -4380,12 +4389,9 @@ impl App {
         // Its folder can only be removed once its processes are gone.
         let earlier = self.ending_of(pi, lead);
         if !earlier.is_empty() {
-            if let Some(agent) = self.state.projects[pi].agent_mut(lead) {
-                agent.busy = false;
-                agent.in_flight = false;
-            }
+            // It stays busy meanwhile, so no new turn starts in its folder.
             return Task::perform(runner::tree::ended(earlier), move |()| {
-                Message::UndoRepo(lead)
+                Message::UndoAfter(pi, lead)
             });
         }
         let shared = self.state.projects.iter().enumerate().any(|(other, p)| {
