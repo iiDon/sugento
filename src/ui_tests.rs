@@ -173,6 +173,7 @@ fn the_old_chat_view_is_switched_on_and_off_in_settings() {
                 let b = c.bounds();
                 let button = matches!(c, Candidate::Container { .. })
                     && b.x > right
+                    && b.width > 76.0
                     && b.width < 100.0
                     && (b.center_y() - y).abs() < 20.0;
                 button.then_some(b)
@@ -484,4 +485,170 @@ fn columns_are_moved_and_removed_by_hand() {
     let gone = names(&app);
     assert_eq!(gone.len(), start.len() - 1);
     assert!(!gone.contains(&"New column".to_owned()));
+}
+
+#[test]
+fn the_decision_mode_is_chosen_with_the_segmented_control() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let start = app.state.projects[0].mode;
+    let (click, want) = if start == model::Mode::Autopilot {
+        ("Ask me", model::Mode::AskMe)
+    } else {
+        ("Autopilot", model::Mode::Autopilot)
+    };
+    interact_sized(&mut app, iced::Size::new(1200.0, 1600.0), |screen| {
+        screen.click(click).expect("the other side of the control");
+    });
+    assert_eq!(app.state.projects[0].mode, want);
+}
+
+#[test]
+fn full_access_is_a_switch_that_shows_its_state() {
+    let mut app = demo_app();
+    app.state.projects[0].full_access = false;
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen.click("Permissions").expect("the Permissions page");
+    });
+    interact(&mut app, |screen| {
+        screen.click("Off").expect("the switch reads Off");
+    });
+    assert!(app.state.projects[0].full_access);
+    interact(&mut app, |screen| {
+        screen.click("On").expect("the switch now reads On");
+    });
+    assert!(!app.state.projects[0].full_access);
+}
+
+/// Clicks the "Save" that is on the same line as the name box showing `shown`.
+fn click_save_of(screen: &mut Simulator<'_, Message>, shown: &str) {
+    // The name box is a text input; the sidebar's copy of the name is not.
+    let y = screen
+        .find(move |c: Candidate<'_>| match c {
+            Candidate::TextInput { bounds, state, .. } if state.text() == shown => {
+                Some(bounds.center_y())
+            }
+            _ => None,
+        })
+        .expect("the repo name box");
+    let found = screen
+        .find(move |c: Candidate<'_>| match c {
+            Candidate::Text {
+                content: "Save",
+                bounds,
+                ..
+            } if (bounds.center_y() - y).abs() < 15.0 => Some(bounds),
+            _ => None,
+        })
+        .expect("the Save button of that repo");
+    screen.point_at(found.center());
+    let _ = screen.simulate(iced_test::simulator::click());
+}
+
+#[test]
+fn a_repo_is_saved_with_its_button_only_after_a_change() {
+    let mut app = demo_app();
+    let old = app.state.projects[0].repos[0].name.clone();
+    let other = app.state.projects[0].repos[1].name.clone();
+    let _ = app.update(Message::OpenSettings);
+    let tall = iced::Size::new(1200.0, 1600.0);
+    // Nothing changed: the repo's button is disabled and sends nothing.
+    interact_sized(&mut app, tall, |screen| click_save_of(screen, &old));
+    assert_eq!(app.state.projects[0].repos[0].name, old);
+    assert!(app.settings.as_ref().unwrap().saved.is_none());
+    let _ = app.update(Message::SetRepoName(0, "renamed-repo".into()));
+    // A change to the same row's workers keeps the Save button: the typed
+    // name is still unsaved, so "Saved" must not hide it.
+    let _ = app.update(Message::RepoWorkers(0, 1));
+    interact_sized(&mut app, tall, |screen| {
+        click_save_of(screen, "renamed-repo");
+    });
+    assert_eq!(app.state.projects[0].repos[0].name, "renamed-repo");
+    assert_eq!(app.state.projects[0].repos[1].name, other);
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Repo(0))
+    );
+}
+
+#[test]
+fn saved_shows_at_the_changed_field_only_and_does_not_move_the_page() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let saved_y = |app: &mut App| {
+        let mut found = Vec::new();
+        interact(app, |screen| {
+            let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+                if let Candidate::Text {
+                    content: "Saved",
+                    bounds,
+                    ..
+                } = c
+                {
+                    found.push(bounds.center_y());
+                }
+                None
+            });
+        });
+        found
+    };
+    let repos_y = |app: &mut App| {
+        let mut y = 0.0;
+        interact(app, |screen| {
+            y = screen.find("Repos").expect("the Repos label").bounds().y;
+        });
+        y
+    };
+    let before = repos_y(&mut app);
+    assert!(saved_y(&mut app).is_empty());
+    let mut name_y = 0.0;
+    interact(&mut app, |screen| {
+        let save = screen.find("Save").expect("the Name Save button").bounds();
+        name_y = save.center_y();
+        click_nth(screen, "Save", 0);
+    });
+    // One "Saved", on the line of the Name field, and the page stayed put.
+    let at = saved_y(&mut app);
+    assert_eq!(at.len(), 1);
+    assert!((at[0] - name_y).abs() < 10.0, "beside the Name field");
+    assert_eq!(repos_y(&mut app), before, "the page did not move");
+    // Another page shows none; a pick on it shows it there only.
+    interact(&mut app, |screen| {
+        screen.click("Team").expect("the Team page");
+    });
+    assert!(
+        saved_y(&mut app).is_empty(),
+        "Saved is cleared on a page switch"
+    );
+    let _ = app.update(Message::PickChief("claude:opus".into()));
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Chief)
+    );
+    assert_eq!(saved_y(&mut app).len(), 1);
+    // Another change on the same page moves it to that control.
+    let _ = app.update(Message::FixTries(1));
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Row(crate::Row::FixTries))
+    );
+    assert_eq!(saved_y(&mut app).len(), 1);
+    // Chief and FixTries are on one page: only the last one is marked, and
+    // it sits on the line of its own row.
+    let mut fix_y = 0.0;
+    interact(&mut app, |screen| {
+        fix_y = screen
+            .find("Self-fix tries")
+            .expect("the row")
+            .bounds()
+            .center_y();
+    });
+    assert!(
+        (saved_y(&mut app)[0] - fix_y).abs() < 40.0,
+        "beside Self-fix tries"
+    );
+    // Typing clears it.
+    let _ = app.update(Message::SetName("x".into()));
+    assert!(app.settings.as_ref().unwrap().saved.is_none());
 }
