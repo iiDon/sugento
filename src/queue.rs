@@ -83,6 +83,24 @@ pub fn attempt_failed(project: &mut Project, card_id: u64) -> Option<Failure> {
     Some(Failure::Retry { tries: item.failed })
 }
 
+/// Counts a turn cut by the app closing as a failed attempt, so a turn that
+/// takes the app down cannot loop. The worker and its card stay. True when
+/// this opened the breaker.
+pub fn count_restart(project: &mut Project, card_id: u64) -> bool {
+    // With a pull request there is work to keep, as in `attempt_failed`.
+    let open = |c: &Card| c.id == card_id && c.pr.is_none();
+    if !project.cards.iter().any(open) {
+        return false;
+    }
+    let item = project.queue.iter_mut().find(|item| {
+        item.card == Some(card_id) && !item.task.is_empty() && !item.broken() && !item.cancelled
+    });
+    item.is_some_and(|item| {
+        item.failed += 1;
+        item.broken()
+    })
+}
+
 /// The cards whose worker ended its last turn without a word: no action, no
 /// pull request, no question.
 pub fn silent_exits(project: &Project, repo: usize, now: u64) -> Vec<u64> {
