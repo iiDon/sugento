@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{Agent, AgentId, Card, Mode, ModelSpec, PrInfo, Role, Who, now};
-use crate::runner::{self, RunEvent, TurnRequest};
+use crate::runner::{self, RunEvent, Tree, TurnRequest};
 use crate::{App, Message, github, prompts, queue, resume};
 
 /// Seconds between two looks at the same pull request.
@@ -321,6 +321,8 @@ async fn update_branch(repo: PathBuf, number: u64) -> Result<(), String> {
 struct Run {
     number: u64,
     handle: iced::task::Handle,
+    /// The reviewer's process and everything it starts.
+    tree: Tree,
     text: String,
 }
 
@@ -347,14 +349,24 @@ impl Reviews {
         !self.turns.is_empty()
     }
 
+    /// Ends every reviewer turn, as the app closes.
+    pub fn abort_all(&mut self) {
+        let running: Vec<(usize, u64)> = self.turns.keys().copied().collect();
+        for (pi, card) in running {
+            self.abort(pi, card);
+        }
+    }
+
     /// Forgets everything, when projects change places.
     pub fn clear(&mut self) {
         *self = Self::default();
     }
 
-    /// Ends the reviewer turn of a card, if one runs.
+    /// The only way a reviewer's process is stopped: like `App::halt`, it
+    /// leaves nothing of it running.
     pub fn abort(&mut self, pi: usize, card: u64) {
         if let Some(run) = self.turns.remove(&(pi, card)) {
+            run.tree.kill();
             run.handle.abort();
         }
         self.looking.remove(&(pi, card));
@@ -557,13 +569,15 @@ impl App {
         project.refresh_cards();
         self.last_turn += 1;
         let number = self.last_turn;
-        let (task, handle) = Task::run(runner::run(request), move |event| {
+        let tree = Tree::default();
+        let (task, handle) = Task::run(runner::run(request, tree.clone()), move |event| {
             Message::Review(Msg::Run(pi, card_id, number, event))
         })
         .abortable();
         let run = Run {
             number,
             handle,
+            tree,
             text: String::new(),
         };
         self.reviews.turns.insert((pi, card_id), run);
@@ -1026,6 +1040,24 @@ mod tests {
         app.remove_card(0, 101);
         let _ = app.review_step(0, 101, &facts("a"));
         assert_eq!(app.reviews.running(0), 0);
+    }
+
+    #[test]
+    fn stop_and_closing_kill_the_reviewers_tree() {
+        use crate::runner::tree::tests::{ended, runtime, started};
+        let mut app = app(2);
+        let _ = app.review_step(0, 100, &facts("a"));
+        let _ = app.review_step(0, 101, &facts("a"));
+        runtime().block_on(async {
+            let (_one, mut first) = started(&app.reviews.turns[&(0, 100)].tree).await;
+            let (_two, mut second) = started(&app.reviews.turns[&(0, 101)].tree).await;
+            app.stop_by_user(0, 200);
+            assert!(ended(&mut first).await);
+            let _ = app.update(Message::Quit);
+            assert!(ended(&mut second).await);
+        });
+        assert!(!app.reviews.any_running());
+        assert!(!app.state.projects[0].agent(201).unwrap().stopped_by_user);
     }
 
     #[test]
