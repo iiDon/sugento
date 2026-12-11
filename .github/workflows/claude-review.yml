@@ -1,0 +1,56 @@
+# Claude reviews every pull request and posts comments on it.
+# It only comments: it never approves, merges or pushes.
+# Needs the Claude GitHub app (https://github.com/apps/claude) and one repo
+# secret: CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY. With no secret, the
+# steps are skipped and the job stays green.
+# Keep this on pull_request, never pull_request_target: the repo is public and
+# forks must not see the secret.
+name: Claude review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+# A new commit cancels the older review of the same pull request.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: write
+  # The action uses this to sign in as the Claude GitHub app.
+  id-token: write
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for a secret
+        id: auth
+        env:
+          HAS_SECRET: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          echo "found=$HAS_SECRET" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_SECRET" != "true" ]; then echo "No secret set, skipping the review."; fi
+      - uses: actions/checkout@v6
+        if: steps.auth.outputs.found == 'true'
+        with:
+          fetch-depth: 1
+      - uses: anthropics/claude-code-action@v1
+        if: steps.auth.outputs.found == 'true'
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Used only when the token above is not set.
+          anthropic_api_key: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request's diff for bugs, risky changes and missing tests.
+            Be short and concrete. Use plain, simple English.
+            The PR branch is already checked out.
+            Post the review as PR comments: inline comments for specific lines
+            (with `confirmed: true`) and `gh pr comment` for the summary.
+            Do not approve, merge or push.
+          # Only the tools listed here may post or run commands.
+          claude_args: |
+            --permission-mode default
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
