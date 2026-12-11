@@ -22,7 +22,7 @@ mod update;
 mod usage;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use iced::{Element, Subscription, Task, Theme};
@@ -372,6 +372,10 @@ pub enum Message {
     Zoom(i32),
     AddRepo,
     RepoAdded(Option<PathBuf>),
+    /// Pick another folder for one repo.
+    ChangeFolder(usize),
+    /// The folder picked for a repo (project, repo).
+    FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
     SelectProject(usize),
     /// Open a project and show only one of its repos.
@@ -2165,6 +2169,13 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ChangeFolder(repo) => self.pick_folder_for(repo),
+            Message::FolderChanged(pi, repo, path) => {
+                if let Some(path) = path {
+                    self.change_folder(pi, repo, path);
+                }
+                Task::none()
+            }
             Message::DeleteProject => {
                 self.delete_project();
                 Task::none()
@@ -2571,6 +2582,49 @@ impl App {
             settings.error = None;
         }
         self.save();
+    }
+
+    /// Opens the folder picker for one repo, unless its workers are busy.
+    fn pick_folder_for(&mut self, repo: usize) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let Some(project) = self.state.projects.get(pi) else {
+            return Task::none();
+        };
+        let problem = workers_busy(project, repo);
+        let refused = problem.is_some();
+        if let Some(settings) = &mut self.settings {
+            settings.error = problem;
+        }
+        if refused {
+            return Task::none();
+        }
+        Task::perform(
+            async {
+                rfd::AsyncFileDialog::new()
+                    .set_title("Pick the repo's new folder")
+                    .pick_folder()
+                    .await
+                    .map(|folder| folder.path().to_path_buf())
+            },
+            move |path| Message::FolderChanged(pi, repo, path),
+        )
+    }
+
+    /// Points a repo at another folder. Says why on the settings page if not.
+    fn change_folder(&mut self, pi: usize, repo: usize, path: PathBuf) {
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        let result = change_repo_folder(project, repo, path);
+        let changed = result.is_ok();
+        if let Some(settings) = &mut self.settings {
+            settings.error = result.err();
+        }
+        if changed {
+            self.save();
+        }
     }
 
     /// Removes the current project from the app. Files on disk are not touched.
@@ -3369,6 +3423,118 @@ fn build_project(form: &Form) -> Result<Project, String> {
     Ok(project)
 }
 
+/// Says why a repo's folder cannot be changed right now, if a worker of
+/// that repo is busy or its worktree is still being made.
+fn workers_busy(project: &Project, repo: usize) -> Option<String> {
+    let busy = project.agents.iter().any(|agent| {
+        let Role::Worker { repo: r, card } = agent.role else {
+            return false;
+        };
+        // A worker whose worktree failed stays not ready, but is not busy.
+        let setting_up = !agent.ready
+            && project
+                .cards
+                .iter()
+                .any(|c| c.id == card && !c.needs_user && !c.merged);
+        r == repo && (agent.busy || setting_up)
+    });
+    busy.then(|| {
+        "A worker of this repo is busy. Wait for it to finish, or stop it, then change the folder."
+            .to_owned()
+    })
+}
+
+/// The GitHub `owner/name` of the repo in a folder.
+fn github_repo(folder: &Path) -> Result<String, String> {
+    let shown = folder.display();
+    match setup::inspect(&folder.display().to_string()) {
+        setup::RepoCheck::Good(name) => Ok(name),
+        setup::RepoCheck::Empty | setup::RepoCheck::Missing => {
+            Err(format!("The folder {shown} does not exist."))
+        }
+        setup::RepoCheck::NotGit => Err(format!("{shown} is not a git repo (no .git inside).")),
+        setup::RepoCheck::NoGithub => Err(format!("{shown} has no GitHub address.")),
+    }
+}
+
+/// Moves one repo of a project to another folder of the same GitHub repo,
+/// with every saved path that pointed into the old one. Nothing changes
+/// when it returns an error.
+fn change_repo_folder(project: &mut Project, repo: usize, new: PathBuf) -> Result<(), String> {
+    if let Some(problem) = workers_busy(project, repo) {
+        return Err(problem);
+    }
+    let Some(info) = project.repos.get(repo) else {
+        return Ok(());
+    };
+    let (name, old) = (info.name.clone(), info.path.clone());
+    if old == new {
+        return Ok(());
+    }
+    if project.repos.iter().any(|r| r.path == new) {
+        return Err("That folder is already a repo of this project.".to_owned());
+    }
+    let found = github_repo(&new)?;
+    let wanted = github_repo(&old)
+        .map_err(|why| format!("Cannot check the new folder against the current one. {why}"))?;
+    if !found.eq_ignore_ascii_case(&wanted) {
+        return Err(format!(
+            "That folder is the GitHub repo {found}, but this repo is {wanted}."
+        ));
+    }
+    let moved = |path: &mut PathBuf| *path = moved_path(&old, &new, path);
+    project.repos.iter_mut().for_each(|r| moved(&mut r.path));
+    project.agents.iter_mut().for_each(|a| moved(&mut a.cwd));
+    project
+        .cards
+        .iter_mut()
+        .for_each(|c| moved(&mut c.worktree));
+    // The chief and the lead were told the old folder; tell them the new one.
+    let note = format!(
+        "The folder of repo `{name}` changed from {} to {}.",
+        old.display(),
+        new.display()
+    );
+    let told: Vec<AgentId> = [project.chief(), project.lead_of(repo)]
+        .into_iter()
+        .flatten()
+        .map(|a| a.id)
+        .collect();
+    for id in told {
+        agent_note(project, id, &note);
+    }
+    Ok(())
+}
+
+/// Where `path` is after the folder `old` became `new`. A path that is not
+/// `old` or inside it stays as it is. Windows ignores upper and lower case.
+fn moved_path(old: &Path, new: &Path, path: &Path) -> PathBuf {
+    let same = |a: std::path::Component, b: std::path::Component| {
+        if cfg!(windows) {
+            a.as_os_str().to_string_lossy().to_lowercase()
+                == b.as_os_str().to_string_lossy().to_lowercase()
+        } else {
+            a == b
+        }
+    };
+    if old.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    let mut parts = path.components();
+    for wanted in old.components() {
+        match parts.next() {
+            Some(part) if same(part, wanted) => {}
+            _ => return path.to_path_buf(),
+        }
+    }
+    let rest = parts.as_path();
+    if rest.as_os_str().is_empty() {
+        new.to_path_buf()
+    } else {
+        new.join(rest)
+    }
+}
+
 /// One running turn of an agent.
 struct Turn {
     number: u64,
@@ -3640,5 +3806,89 @@ mod tests {
         let _ = app.update(Message::FormToggleWorker("codex".to_owned()));
         let _ = app.update(Message::FormToggleWorker("claude:haiku".to_owned()));
         assert_eq!(app.form.as_ref().unwrap().workers, "claude:sonnet, codex");
+    }
+
+    #[track_caller]
+    fn moves(path: &str, expected: &str) {
+        let found = moved_path(Path::new("/a/repo"), Path::new("/b/new"), Path::new(path));
+        assert_eq!(found, Path::new(expected));
+    }
+
+    #[test]
+    fn the_old_folder_and_everything_in_it_moves() {
+        moves("/a/repo", "/b/new");
+        moves("/a/repo/", "/b/new");
+        moves("/a/repo/web/src", "/b/new/web/src");
+        let slashed = moved_path(
+            Path::new("/a/repo/"),
+            Path::new("/b/new"),
+            Path::new("/a/repo/web/"),
+        );
+        assert_eq!(slashed, Path::new("/b/new/web"));
+    }
+
+    #[test]
+    fn paths_outside_the_old_folder_stay() {
+        moves("/a", "/a");
+        moves("/c/other", "/c/other");
+        moves("/a/repo2", "/a/repo2");
+        moves(
+            "/a/.sugento-worktrees/repo-fix",
+            "/a/.sugento-worktrees/repo-fix",
+        );
+        moves("", "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_ignore_case_and_slash_direction() {
+        let old = Path::new(r"C:\a\repo");
+        let new = Path::new(r"D:\code\repo");
+        let moved = |path: &str| moved_path(old, new, Path::new(path));
+        assert_eq!(moved(r"c:\A\Repo\Web"), Path::new(r"D:\code\repo\Web"));
+        assert_eq!(moved("C:/a/repo/"), new);
+        assert_eq!(moved(r"C:\a\repo2"), Path::new(r"C:\a\repo2"));
+    }
+
+    /// A folder that looks like a clone of a GitHub repo.
+    fn clone_of(root: &Path, folder: &str, github: &str) -> PathBuf {
+        let path = root.join(folder);
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        let config = format!("[remote \"origin\"]\n\turl = git@github.com:{github}.git\n");
+        std::fs::write(path.join(".git").join("config"), config).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_repo_folder_changes_only_to_a_clone_of_the_same_repo() {
+        let root = std::env::temp_dir().join(format!("sugento-folder-{}", std::process::id()));
+        let old = clone_of(&root, "web", "acme/web");
+        let new = clone_of(&root, "web-new", "Acme/Web");
+        let other = clone_of(&root, "api", "acme/api");
+        let mut project = demo::state().projects.remove(0);
+        project.repos.truncate(1);
+        project.repos[0].path = old.clone();
+        for agent in &mut project.agents {
+            agent.cwd = old.clone();
+            agent.busy = false;
+            agent.ready = true;
+        }
+
+        assert!(change_repo_folder(&mut project, 0, other).is_err());
+        assert!(change_repo_folder(&mut project, 0, root.join("none")).is_err());
+        let worker = project
+            .agents
+            .iter()
+            .position(|a| matches!(a.role, Role::Worker { repo: 0, .. }))
+            .unwrap();
+        project.agents[worker].busy = true;
+        assert!(change_repo_folder(&mut project, 0, new.clone()).is_err());
+        assert_eq!(project.repos[0].path, old);
+
+        project.agents[worker].busy = false;
+        assert_eq!(change_repo_folder(&mut project, 0, new.clone()), Ok(()));
+        assert_eq!(project.repos[0].path, new);
+        assert!(project.agents.iter().all(|a| a.cwd == new));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
