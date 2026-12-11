@@ -12,6 +12,7 @@ mod github;
 mod heartbeat;
 mod icons;
 mod map;
+mod metrics;
 mod model;
 mod outbox;
 mod paste;
@@ -648,6 +649,7 @@ impl App {
     fn boot() -> (Self, Task<Message>) {
         let demo = std::env::args().any(|arg| arg == "--demo");
         let mut state = if demo { demo::state() } else { store::load() };
+        metrics::loaded(&mut state.projects);
         if state
             .current
             .is_some_and(|index| index >= state.projects.len())
@@ -1562,6 +1564,7 @@ impl App {
                     closed: false,
                     reopen_issue: false,
                     told: Vec::new(),
+                    metrics: Default::default(),
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -2374,7 +2377,11 @@ impl App {
                 Task::none()
             }
             Message::ExitDemo => {
-                self.state = self.saved.take().unwrap_or_else(store::load);
+                self.state = self.saved.take().unwrap_or_else(|| {
+                    let mut state = store::load();
+                    metrics::loaded(&mut state.projects);
+                    state
+                });
                 self.demo = false;
                 self.reset_screen();
                 Task::perform(setup::check_all(), Message::ToolsChecked)
@@ -3283,6 +3290,17 @@ impl App {
             return Task::none();
         };
         match event {
+            RunEvent::Usage {
+                tokens,
+                running_total,
+            } => {
+                if let Role::Worker { card, .. } = agent.role
+                    && let Some(card) = project.cards.iter_mut().find(|c| c.id == card)
+                {
+                    card.metrics.used(tokens, running_total);
+                }
+                Task::none()
+            }
             RunEvent::Session(session) => {
                 agent.session = Some(session);
                 agent.primed = true;
@@ -4059,6 +4077,7 @@ fn spawn_worker(
         closed: false,
         reopen_issue: false,
         told: Vec::new(),
+        metrics: metrics::Metrics::start(model::now()),
     });
     agent_note(
         project,

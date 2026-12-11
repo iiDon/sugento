@@ -317,6 +317,9 @@ pub struct Card {
     /// Events the lead and the orchestrator already heard about.
     #[serde(default)]
     pub told: Vec<String>,
+    /// Time and tokens spent on the task.
+    #[serde(default)]
+    pub metrics: crate::metrics::Metrics,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -537,6 +540,7 @@ impl Project {
             card.column = column;
             card.label = label;
         }
+        crate::metrics::observe(self, now());
     }
 }
 
