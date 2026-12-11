@@ -1,0 +1,34 @@
+{
+  "projects": [
+    {
+      "name": "shop",
+      "repos": [{ "name": "web", "path": "/home/sam/code/web", "max_workers": 0 }],
+      "agents": [],
+      "cards": [
+        {"id": 1, "repo": 0, "title": "Building card", "branch": "b0", "worktree": "/home/sam/w0", "worker": 10, "issue": null, "pr": null, "column": "Working", "label": "", "updated": 1750000000, "needs_user": false, "needs_label": "", "done": false, "finished": false, "last_alert": "", "fix_attempts": 0, "merged": false, "closed": false, "reopen_issue": false, "told": []},
+        {"id": 2, "repo": 0, "title": "Checking card", "branch": "b1", "worktree": "/home/sam/w1", "worker": 11, "issue": null, "pr": null, "column": "InReview", "label": "", "updated": 1750000000, "needs_user": false, "needs_label": "", "done": false, "finished": false, "last_alert": "", "fix_attempts": 0, "merged": false, "closed": false, "reopen_issue": false, "told": []},
+        {"id": 3, "repo": 0, "title": "Your call card", "branch": "b2", "worktree": "/home/sam/w2", "worker": 12, "issue": null, "pr": null, "column": "NeedsYou", "label": "", "updated": 1750000000, "needs_user": false, "needs_label": "", "done": false, "finished": false, "last_alert": "", "fix_attempts": 0, "merged": false, "closed": false, "reopen_issue": false, "told": []},
+        {"id": 4, "repo": 0, "title": "Ready card", "branch": "b3", "worktree": "/home/sam/w3", "worker": 13, "issue": null, "pr": null, "column": "Ready", "label": "", "updated": 1750000000, "needs_user": false, "needs_label": "", "done": false, "finished": false, "last_alert": "", "fix_attempts": 0, "merged": false, "closed": false, "reopen_issue": false, "told": []},
+        {"id": 5, "repo": 0, "title": "Merged card", "branch": "b4", "worktree": "/home/sam/w4", "worker": 14, "issue": null, "pr": null, "column": "Shipped", "label": "", "updated": 1750000000, "needs_user": false, "needs_label": "", "done": false, "finished": false, "last_alert": "", "fix_attempts": 0, "merged": true, "closed": false, "reopen_issue": false, "told": []}
+      ],
+      "chief_spec": { "provider": "Claude", "model": "opus" },
+      "worker_specs": [],
+      "full_access": false,
+      "next_id": 20,
+      "max_running": 5,
+      "max_fix": 3,
+      "chief_check_minutes": 30,
+      "lead_check_minutes": 10,
+      "lanes": [
+        {"column": "NeedsYou", "title": "Your call", "shown": true},
+        {"column": "Working", "title": "Building", "shown": true},
+        {"column": "InReview", "title": "QA", "shown": true},
+        {"column": "Ready", "title": "Ready to ship", "shown": false},
+        {"column": "Shipped", "title": "Shipped", "shown": false}
+      ],
+      "mode": "AskMe",
+      "queue": []
+    }
+  ],
+  "current": 0
+}

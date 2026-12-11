@@ -4,7 +4,7 @@ use iced::border::Border;
 use iced::widget::{button, container};
 use iced::{Background, Color, Font, Theme, font};
 
-use crate::model::Column;
+use crate::model::Kind;
 
 pub const BG: Color = Color::from_rgb(0.043, 0.055, 0.078);
 pub const PANEL: Color = Color::from_rgb(0.063, 0.078, 0.110);
@@ -53,13 +53,13 @@ pub fn bold() -> Font {
     }
 }
 
-pub fn column_color(column: Column) -> Color {
+pub fn column_color(column: Kind) -> Color {
     match column {
-        Column::Working => BLUE,
-        Column::NeedsYou => RED,
-        Column::InReview => ORANGE,
-        Column::Ready => GREEN,
-        Column::Shipped => VIOLET,
+        Kind::Working => BLUE,
+        Kind::NeedsYou => RED,
+        Kind::InReview => ORANGE,
+        Kind::Ready => GREEN,
+        Kind::Shipped => VIOLET,
     }
 }
 
@@ -84,14 +84,14 @@ pub fn panel(fill: Color, outline: Color, radius: f32) -> impl Fn(&Theme) -> con
 /// `glow` (1 down to 0) lights up a card that just appeared or changed
 /// column; `pulse` (0 to 1 and back) makes a card breathe while its agent works.
 pub fn card(
-    column: Column,
+    column: Kind,
     selected: bool,
     glow: f32,
     pulse: f32,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let accent = column_color(column);
-        let alert = column == Column::NeedsYou;
+        let alert = column == Kind::NeedsYou;
         let mut fill = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
             TASK_HOVER
         } else {
