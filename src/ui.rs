@@ -6224,10 +6224,43 @@ mod tests {
         let _ = app.update(Message::ToggleArchive(done));
         let _ = app.update(Message::ArchiveSearch(" LOGIN ".into()));
         assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id]);
+        // Letters beyond ASCII match in either case too.
+        app.state.projects[0].cards[0].title = "Écran de paiement, صفحة الدفع".into();
+        for words in ["éCRAN", "صفحة"] {
+            let _ = app.update(Message::ArchiveSearch(words.into()));
+            assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id], "{words}");
+        }
         let _ = app.update(Message::ArchiveSearch("checkout".into()));
         assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID]);
         let _ = app.update(Message::ArchiveCard(id, false));
         assert_eq!(ids(&app), [id]);
+    }
+
+    #[test]
+    fn the_fold_button_shows_only_when_a_card_is_older() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let mut card = project.cards[0].clone();
+        let repo = card.repo;
+        (card.merged, card.kind) = (true, Lane::Shipped);
+        project.cards.clear();
+        for older in [0, 1] {
+            let project = &mut app.state.projects[0];
+            while project.cards.len() < NEWEST_SHOWN + older {
+                card.id = project.cards.len() as u64 + 1;
+                project.cards.push(card.clone());
+            }
+            let items = plain_items(&app, &app.state.projects[0], &[repo], done);
+            let button = items.iter().find_map(|(_, item)| match item {
+                Item::Older(count, _) => Some(*count),
+                _ => None,
+            });
+            assert_eq!(button, (older > 0).then_some(older));
+            assert_eq!(items.len(), NEWEST_SHOWN + older);
+        }
     }
 
     #[test]
