@@ -36,6 +36,7 @@ png = "0.18"
 sha2 = { version = "0.11", default-features = false }
 # Random tokens for the MCP server.
 getrandom = "0.4"
+serde_yaml = "0.9"
 
 [build-dependencies]
 # Puts the app icon into the Windows executable.

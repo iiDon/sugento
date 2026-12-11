@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
+use crate::card_design::invisible;
 use crate::mcp::project::wrap;
 use crate::model::{Repo, Role};
 
@@ -324,10 +325,8 @@ fn read_file(
         left_out.push(format!("{shown}: it is larger than {} KB", MAX_FILE / 1024));
         return None;
     }
-    if markdown && let Some(key) = forbidden(&bytes) {
-        left_out.push(format!(
-            "{shown}: its header has `{key}`, which is never passed"
-        ));
+    if markdown && let Some(why) = refuse(&bytes) {
+        left_out.push(format!("{shown}: {why}"));
         return None;
     }
     Some(File {
@@ -338,31 +337,87 @@ fn read_file(
     })
 }
 
-/// The header lines of a markdown file: between the first two `---` lines.
-/// A header that never ends counts as the whole file.
-fn header(bytes: &[u8]) -> Option<Vec<String>> {
-    let text = String::from_utf8_lossy(bytes);
-    // A byte order mark and blank lines before the header do not hide it.
-    let text = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
-    let mut lines = text.lines();
-    if lines.next()?.trim_end() != "---" {
-        return None;
+/// Header keys that start code or servers, or change what the agent may do.
+const FORBIDDEN: [&str; 3] = ["hooks", "mcpservers", "permissionmode"];
+
+/// Why a markdown file may not be passed, if it may not. It has to be plain
+/// text the box can show in full: UTF-8, no character that shows nothing, no
+/// lone carriage return. A header (first line `---`, at the very start, after
+/// at most one byte order mark) has to be real YAML with no forbidden key at
+/// any depth; one that does not parse is refused.
+fn refuse(bytes: &[u8]) -> Option<String> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Some("it is not valid UTF-8".to_owned());
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Some(c) = text
+        .chars()
+        .find(|&c| invisible(c) || (c.is_control() && !matches!(c, '\n' | '\t' | '\r')))
+    {
+        return Some(format!(
+            "it has a character that shows nothing (U+{:04X})",
+            c as u32
+        ));
     }
-    Some(
-        lines
-            .take_while(|l| l.trim_end() != "---")
-            .map(str::to_owned)
-            .collect(),
-    )
+    let lone = text
+        .char_indices()
+        .any(|(i, c)| c == '\r' && text.as_bytes().get(i + 1) != Some(&b'\n'));
+    if lone {
+        return Some("it has a lone carriage return".to_owned());
+    }
+    if !text.starts_with("---") {
+        // A header that does not start at the first character is not read
+        // the same way by every reader.
+        return text
+            .trim_start()
+            .starts_with("---")
+            .then(|| "its header does not start at the first line".to_owned());
+    }
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return Some("its first line is not exactly `---`".to_owned());
+    }
+    let mut header = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        if line.trim_end() == "---" {
+            closed = true;
+            break;
+        }
+        if line.contains("---") {
+            return Some("a header line has `---` in it".to_owned());
+        }
+        header.push(line);
+    }
+    if !closed {
+        return Some("its header has no closing `---`".to_owned());
+    }
+    match serde_yaml::from_str::<serde_yaml::Value>(&header.join("\n")) {
+        Err(error) => Some(format!("its header is not valid YAML: {error}")),
+        Ok(value) => forbidden_key(&value)
+            .map(|key| format!("its header has `{key}`, which is never passed")),
+    }
 }
 
-/// Header words that start code or servers, or change what the agent may do.
-/// Looked for anywhere in the header, so no way of writing the key hides it.
-fn forbidden(bytes: &[u8]) -> Option<&'static str> {
-    let header = header(bytes)?.join("\n").to_ascii_lowercase();
-    ["hooks", "mcpservers", "permissionmode"]
-        .into_iter()
-        .find(|key| header.contains(key))
+/// A forbidden key at any depth of the parsed header.
+fn forbidden_key(value: &serde_yaml::Value) -> Option<String> {
+    use serde_yaml::Value;
+    match value {
+        Value::Mapping(map) => map.iter().find_map(|(key, value)| {
+            let name = match key {
+                Value::String(name) => name.to_ascii_lowercase(),
+                other => format!("{other:?}").to_ascii_lowercase(),
+            };
+            FORBIDDEN
+                .iter()
+                .find(|bad| name.contains(*bad))
+                .map(|bad| (*bad).to_owned())
+                .or_else(|| forbidden_key(value))
+        }),
+        Value::Sequence(items) => items.iter().find_map(forbidden_key),
+        Value::Tagged(tagged) => forbidden_key(&tagged.value),
+        _ => None,
+    }
 }
 
 /// Every file, and the whole header of the markdown ones, so nothing that
@@ -645,6 +700,52 @@ mod tests {
         };
         // The body is in the box too.
         assert!(ask.lines.iter().any(|l| l.contains("    hi")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_that_hide_things_are_refused() {
+        let dir = repo("hidden");
+        let cases: [(&str, Vec<u8>); 10] = [
+            ("tags", "---\nname: t\n---\nhi \u{e0041}\u{e0042}".into()),
+            ("selector", "ok\u{fe0f}".into()),
+            ("filler", "a\u{3164}b".into()),
+            ("escaped", "---\nname: e\n\"\\x68ooks\": x\n---\n".into()),
+            ("nested", "---\nname: n\ntools:\n  - hooks: x\n---\n".into()),
+            ("doublebom", "\u{feff}\u{feff}---\nname: d\n---\n".into()),
+            ("spaces", "  ---\nname: s\nhooks: x\n---\n".into()),
+            ("lonecr", "a\rb".into()),
+            ("badyaml", "---\nname: [\n---\n".into()),
+            ("latin1", vec![b'a', 0xff, b'b']),
+        ];
+        for (name, bytes) in cases {
+            std::fs::write(dir.join(format!(".claude/commands/{name}.md")), bytes).unwrap();
+        }
+        // These are fine: CRLF lines, one BOM, a plain header.
+        std::fs::write(
+            dir.join(".claude/commands/crlf.md"),
+            "---\r\nname: c\r\n---\r\nhi\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".claude/commands/bom.md"),
+            "\u{feff}---\nname: b\n---\nhi",
+        )
+        .unwrap();
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        let passed: Vec<_> = ask
+            .approvals
+            .keys()
+            .filter(|k| k.starts_with("commands/"))
+            .collect();
+        assert_eq!(
+            passed,
+            ["commands/bom.md", "commands/c.md", "commands/crlf.md"]
+        );
+        let shown = ask.lines.join("\n");
+        assert!(shown.contains("not passed, commands/tags.md"), "{shown}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
