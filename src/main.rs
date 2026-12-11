@@ -4073,7 +4073,7 @@ impl App {
         match target {
             Some((path, number)) => {
                 self.notice = Some(format!("Merging #{number}…"));
-                Task::perform(github::merge(path, number), move |result| {
+                Task::perform(github::merge(path, number, None), move |result| {
                     Message::Merged(pi, result)
                 })
             }

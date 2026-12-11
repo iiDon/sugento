@@ -498,9 +498,10 @@ impl App {
                     })
                 } else {
                     self.notice = Some(format!("Merging #{number}…"));
-                    Task::perform(github::merge(path, number), move |result| {
-                        Message::Review(Msg::Merged(pi, repo, card_id, result))
-                    })
+                    Task::perform(
+                        github::merge(path, number, Some(facts.head.clone())),
+                        move |result| Message::Review(Msg::Merged(pi, repo, card_id, result)),
+                    )
                 }
             }
         }
@@ -954,6 +955,16 @@ mod tests {
         let card = &app.state.projects[0].cards[0];
         assert_eq!((card.fix_attempts, card.needs_user), (3, true));
         assert_eq!(mail(&app), 1);
+    }
+
+    #[test]
+    fn a_push_after_findings_reviews_the_new_commit_only() {
+        let found = Review {
+            verdict: Verdict::Findings,
+            ..clean()
+        };
+        assert_eq!(auto(&found, &facts("a")), Step::Nothing);
+        assert_eq!(auto(&found, &facts("b")), Step::Review);
     }
 
     #[test]

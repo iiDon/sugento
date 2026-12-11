@@ -73,7 +73,7 @@ pub fn reviewer(number: u64, issue: Option<u64>) -> String {
 Read only `gh pr diff {number}`{task}. Do not read other files, run tests, edit, commit, push or merge.
 Look for real problems: bugs, missing parts of the task, unsafe changes. Not style or taste.
 Post your review once with `gh pr review {number} --comment --body \"...\"`: your findings, each with its file and line, or exactly \"No findings\".
-Then end your reply with the same findings, short, and as the very last line `VERDICT: CLEAN` or `VERDICT: FINDINGS`."
+Then end your reply with the same findings, short, and as the very last line `VERDICT: CLEAN` or `VERDICT: FINDINGS`. Then end your turn: never wait for checks or for the author."
     )
 }
 
