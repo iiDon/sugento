@@ -40,18 +40,33 @@ fn quiet(program: &str) -> Command {
     command
 }
 
-/// The numbers of a version such as `v0.10.8`.
+/// The numbers of a version such as `v0.10.8`. A suffix such as `-rc1` or
+/// `+build5` is cut off, and each part reads only its leading digits, so
+/// `0.10.13-rc1` gives `[0, 10, 13]`.
 fn numbers(version: &str) -> Vec<u64> {
-    version
+    let plain = version
         .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    plain
         .split('.')
-        .map(|part| part.parse().unwrap_or(0))
+        .map(|part| {
+            let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().unwrap_or(0)
+        })
         .collect()
 }
 
-/// True when `candidate` is a later version than `current`.
+/// True when `candidate` is a later version than `current`. A missing part
+/// counts as 0, so `1.0` and `1.0.0` are the same version.
 pub fn newer(candidate: &str, current: &str) -> bool {
-    numbers(candidate) > numbers(current)
+    let mut candidate = numbers(candidate);
+    let mut current = numbers(current);
+    let len = candidate.len().max(current.len());
+    candidate.resize(len, 0);
+    current.resize(len, 0);
+    candidate > current
 }
 
 /// The file of a release that is the program itself for this system, if it has
@@ -473,5 +488,29 @@ mod tests {
         assert!(newer("0.10.8.1", "0.10.8"));
         assert!(!newer("0.10.8", "0.10.8.1"));
         assert!(!newer("0.10.8.1", "0.10.9"));
+    }
+
+    #[test]
+    fn treats_a_missing_part_as_zero() {
+        assert!(!newer("1.0.0", "1.0"));
+        assert!(!newer("1.0", "1.0.0"));
+        assert!(newer("1.0.1", "1.0"));
+        assert!(!newer("1.0", "1.0.1"));
+    }
+
+    #[test]
+    fn cuts_off_a_suffix_before_reading_the_numbers() {
+        assert_eq!(numbers("0.10.13-rc1"), [0, 10, 13]);
+        assert_eq!(numbers("1.2.3+build5"), [1, 2, 3]);
+        assert!(newer("0.10.13-rc1", "0.10.12"));
+        assert!(!newer("0.10.13-rc1", "0.10.13"));
+        assert!(!newer("0.10.12", "0.10.13-rc1"));
+        assert!(!newer("0.10.13", "0.10.13-rc1"));
+    }
+
+    #[test]
+    fn reads_only_the_leading_digits_of_a_part() {
+        assert_eq!(numbers("1.2a.3"), [1, 2, 3]);
+        assert_eq!(numbers("1.x2.3"), [1, 0, 3]);
     }
 }
