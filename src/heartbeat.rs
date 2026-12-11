@@ -779,6 +779,19 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_card_is_not_chased() {
+        let mut project = small();
+        pr(&mut project, Kind::NeedsYou, "", 1);
+        assert!(!cards(&project, 0, 1000 + 300, 5).is_empty());
+        project.cards[0].marks.ended = Some(crate::card_tools::Ended {
+            outcome: crate::card_tools::Outcome::Failed,
+            summary: "x".to_owned(),
+            column: 5,
+        });
+        assert!(cards(&project, 0, 1000 + 300, 5).is_empty());
+    }
+
+    #[test]
     fn a_check_starts_a_turn_only_when_there_is_something_to_do() {
         let mut app = crate::tests::test_app();
         // Demo mode: nothing is saved.

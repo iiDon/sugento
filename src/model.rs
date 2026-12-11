@@ -706,6 +706,12 @@ impl Project {
         self.cards.iter().any(|c| c.id == card && c.closed)
     }
 
+    /// A worker whose task ended and that the user has not written to: it
+    /// runs nothing and holds no slot.
+    pub fn rests(&self, agent: &Agent) -> bool {
+        self.ended(agent) && !agent.inbox.iter().any(|m| m.starts_with("[from user]"))
+    }
+
     /// Puts a message in an agent's inbox. Its next turn starts when it is free.
     pub fn deliver(&mut self, to: AgentId, from: &str, text: &str) {
         self.deliver_reply(to, from, text, None);
