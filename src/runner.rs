@@ -637,51 +637,6 @@ mod tests {
         assert_eq!(enabled(&list), ["a"]);
     }
 
-    /// Needs the real `codex` tool. Run with `cargo test -- --ignored codex`.
-    #[test]
-    #[ignore = "uses the real codex tool and a few tokens"]
-    fn a_real_codex_turn_calls_the_mcp_server() {
-        let folder =
-            std::env::temp_dir().join(format!("sugento-real-codex-{}", std::process::id()));
-        let (mut server, listener) = mcp::Server::bind(folder.clone()).unwrap();
-        let home = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from);
-        server.use_codex_home(home.unwrap_or_else(|| dirs::home_dir().unwrap().join(".codex")));
-        let owner = mcp::Owner {
-            project: 0,
-            agent: 1,
-            turn: 1,
-        };
-        let pass = server.pass_codex(owner, crate::model::Role::Chief).unwrap();
-        let attach = pass.attach();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let events = runtime.block_on(async {
-            let calls = server.serve(listener);
-            tokio::spawn(calls.for_each(async |call| {
-                call.answer(Ok("tester-4711".to_owned()));
-            }));
-            let request = TurnRequest {
-                provider: Provider::Codex,
-                // The account's default may be one `exec` refuses.
-                model: std::env::var("CODEX_TEST_MODEL").unwrap_or_default(),
-                cwd: folder.clone(),
-                session: None,
-                prompt: "Call the `whoami` tool of the sugento MCP server and answer with \
-                         exactly what it returns."
-                    .to_owned(),
-                full_access: false,
-                mcp: Some(attach.clone()),
-            };
-            run(request, Tree::default()).collect::<Vec<_>>().await
-        });
-        println!("{events:?}");
-        assert!(server.listed(&attach.token));
-        assert!(format!("{events:?}").contains("tester-4711"));
-        let _ = std::fs::remove_dir_all(folder);
-    }
-
     #[test]
     fn codex_gets_its_token_from_a_file_only() {
         let folder = std::env::temp_dir().join(format!("sugento-profile-{}", std::process::id()));

@@ -973,8 +973,10 @@ impl App {
         };
         match mcp::Server::bind(folder.join("mcp")) {
             Ok((mut server, listener)) => {
+                // Tests never touch the real one; they set a fake home.
                 let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-                if let Some(home) = codex.or_else(|| Some(dirs::home_dir()?.join(".codex"))) {
+                let codex = codex.or_else(|| Some(dirs::home_dir()?.join(".codex")));
+                if let Some(home) = codex.filter(|_| !cfg!(test)) {
                     server.use_codex_home(home);
                 }
                 let serving = Task::run(server.serve(listener), Message::Mcp);
@@ -3620,7 +3622,11 @@ impl App {
             {
                 Ok(pass) => pass,
                 Err(error) => {
-                    self.notice = Some(format!("{} runs without tools: {error}", agent.name));
+                    let why = format!("{} runs without tools: {error}", agent.name);
+                    if let Some(server) = server {
+                        server.log(&why);
+                    }
+                    self.notice = Some(why);
                     None
                 }
             };

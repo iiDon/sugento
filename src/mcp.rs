@@ -179,14 +179,19 @@ impl Server {
     }
 
     /// Codex reads a named profile from its home folder only, so that is
-    /// where its file goes. Profiles a crash of this app left are removed;
-    /// the name keeps apart other copies of the app, which share the folder.
+    /// where a turn's file goes. In that folder Sugento creates and deletes
+    /// its own profiles and touches nothing else.
+    ///
+    /// Profiles a crash left are removed here. The name keeps apart other
+    /// data folders, and the process id in it a second copy of the app on
+    /// the same one: its profiles stay while it runs. This process has none
+    /// yet, so one with its id is from an earlier process.
     pub fn use_codex_home(&mut self, home: PathBuf) {
         let ours = self.profiles();
         for entry in std::fs::read_dir(&home).into_iter().flatten().flatten() {
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(&ours) && name.ends_with(PROFILE) {
+            let owner = profile_owner(&name.to_string_lossy(), &ours);
+            if owner.is_some_and(|pid| pid == std::process::id() || !private::running(pid)) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -227,7 +232,7 @@ impl Server {
             .codex_home
             .as_ref()
             .ok_or_else(|| io::Error::other("Codex's folder is not known"))?;
-        std::fs::create_dir_all(home)?;
+        // A folder that is not there is not made: only our own file is.
         let (ours, pid) = (self.profiles(), std::process::id());
         let config = home.join(format!("{ours}{pid}-{}{PROFILE}", owner.turn));
         // The values are a local address and hex digits: nothing to escape.
@@ -277,9 +282,18 @@ impl Server {
             .is_some_and(|(.., listed)| *listed)
     }
 
-    fn log(&self, line: &str) {
+    pub(crate) fn log(&self, line: &str) {
         log(&self.folder, line);
     }
+}
+
+/// The process that made a profile with this name; `None` for any other file,
+/// also one of the user's that merely starts like ours.
+fn profile_owner(name: &str, ours: &str) -> Option<u32> {
+    let rest = name.strip_prefix(ours)?.strip_suffix(PROFILE)?;
+    let (pid, turn) = rest.split_once('-')?;
+    turn.parse::<u64>().ok()?;
+    pid.parse().ok()
 }
 
 /// The tools of the server.
