@@ -1,0 +1,4 @@
+# Headless UI tests draw with the software drawer, so they need no GPU and
+# work on every CI machine. Set here, so no test has to change the environment.
+[env]
+ICED_TEST_BACKEND = "tiny-skia"

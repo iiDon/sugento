@@ -9,19 +9,19 @@ use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
 /// Runs `steps` on the current screen as one person would, then gives every
-/// message it made to the app, like the real window does.
+/// message it made to the app, like the real window does. The drawer is
+/// chosen in `.cargo/config.toml`.
 fn interact(app: &mut App, steps: impl FnOnce(&mut Simulator<'_, Message>)) {
-    // The software drawer works on every machine, with or without a GPU.
-    // SAFETY: set before the first screen is built; the value never changes.
-    static BACKEND: std::sync::Once = std::sync::Once::new();
-    BACKEND.call_once(|| unsafe { std::env::set_var("ICED_TEST_BACKEND", "tiny-skia") });
     let messages: Vec<Message> = {
         let mut screen = Simulator::new(app.view());
         steps(&mut screen);
         screen.into_messages().collect()
     };
+    // A Task is async work (agents, network, timers). These tests start none,
+    // so each one must come back empty; a test that needs one must say so.
     for message in messages {
-        let _ = app.update(message);
+        let task = app.update(message);
+        assert_eq!(task.units(), 0, "a click started async work");
     }
 }
 
@@ -76,6 +76,6 @@ fn a_column_is_added_by_hand_and_renamed() {
     assert!(renamed.contains(&"Triage".to_owned()));
     assert!(!renamed.contains(&"New column".to_owned()));
     assert_eq!(renamed.len(), added.len());
-    // The typed text is used up: the box shows the saved name again.
+    // The typed text was used by the rename, so no half-typed name is kept.
     assert!(app.settings.as_ref().unwrap().column_names.is_empty());
 }
