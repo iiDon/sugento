@@ -62,7 +62,16 @@ pub fn fresh_task(sent: u64, ended: u64, now: u64) -> bool {
 }
 
 fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
-    let output = crate::safe_git::command(folder)
+    // A call that reaches a remote may not use a local-path remote, so a
+    // failure there is "unknown" and the work is kept. The tests use local
+    // remotes, so they take the local setup.
+    let network = !cfg!(test) && matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
+    let mut command = if network {
+        crate::safe_git::network(folder)
+    } else {
+        crate::safe_git::command(folder)
+    };
+    let output = command
         .args(args)
         .output()
         .map_err(|error| error.to_string())?;
