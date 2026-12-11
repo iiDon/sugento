@@ -573,7 +573,7 @@ mod platform {
 
     pub fn spawn(command: &mut Command) -> io::Result<(Child, Held)> {
         command.process_group(0);
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let pid = child
             .id()
             .and_then(|pid| i32::try_from(pid).ok())
