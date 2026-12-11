@@ -133,6 +133,28 @@ pub fn split_attached(words: &str) -> (&str, Vec<&str>) {
     (text.trim_end(), paths)
 }
 
+/// Small pictures of sent images by saved path; `None` for a file that could
+/// not be read, so it is tried once.
+pub type Thumbs = std::cell::RefCell<std::collections::HashMap<String, Option<Handle>>>;
+
+/// The small picture of a saved image, read back from its file (for images
+/// sent before a restart). Only the app's own 8-bit RGBA PNGs are read.
+pub fn thumb_from_file(path: &Path, folder: &Path) -> Option<Handle> {
+    if !is_saved_image(path, folder) {
+        return None;
+    }
+    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?))
+        .read_info()
+        .ok()?;
+    let mut bytes = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut bytes).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    bytes.truncate(info.buffer_size());
+    Some(PastedImage::new(info.width, info.height, bytes).thumb)
+}
+
 /// Whether `path` is one of the app's own saved images, so a click may open it.
 pub fn is_saved_image(path: &Path, folder: &Path) -> bool {
     path.parent() == Some(folder)
@@ -195,5 +217,15 @@ mod tests {
             &folder.join("..").join("image-1.png"),
             folder
         ));
+    }
+
+    #[test]
+    fn a_saved_image_gives_its_small_picture_back() {
+        let folder = std::env::temp_dir().join(format!("sugento-thumb-{}", std::process::id()));
+        let path = save(&folder, &sample()).expect("saved");
+        let folder = std::path::absolute(&folder).unwrap();
+        assert!(thumb_from_file(&path, &folder).is_some());
+        assert!(thumb_from_file(&path, Path::new("elsewhere")).is_none());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

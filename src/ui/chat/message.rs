@@ -1,10 +1,7 @@
 //! One message of the new chat: who said it to whom and when, what it answers,
 //! and its words.
 
-use std::collections::HashMap;
-
 use chrono::{DateTime, Local, TimeZone};
-use iced::widget::image::Handle;
 use iced::widget::{Column, Space, button, column, container, image, row, space, text, tooltip};
 use iced::{Center, Color, Fill, Font, Padding};
 
@@ -190,10 +187,19 @@ fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>) -> El<'a> {
 
 /// The sent images as small pictures; a click opens the file. After a restart
 /// there is no small copy, so a plain chip stands in.
-fn thumbnails<'a>(paths: &[&str], thumbs: &HashMap<String, Handle>) -> El<'a> {
+fn thumbnails<'a>(paths: &[&str], thumbs: &paste::Thumbs) -> El<'a> {
     let items = paths.iter().enumerate().map(|(index, path)| {
-        let face: El<'a> = match thumbs.get(*path) {
-            Some(thumb) => image(thumb.clone()).width(72).height(72).into(),
+        // Sent before a restart: read the small picture back from the file.
+        let thumb = thumbs
+            .borrow_mut()
+            .entry((*path).to_owned())
+            .or_insert_with(|| {
+                let folder = crate::store::folder()?.join("images");
+                paste::thumb_from_file(std::path::Path::new(path), &folder)
+            })
+            .clone();
+        let face: El<'a> = match thumb {
+            Some(thumb) => image(thumb).width(72).height(72).into(),
             None => text(format!("Image {}", index + 1))
                 .size(12)
                 .color(TEXT)
@@ -216,7 +222,7 @@ pub struct Look<'a, 'p> {
     pub project: &'p Project,
     pub texts: &'a Texts,
     /// Small pictures of sent images, by path.
-    pub thumbs: &'a HashMap<String, Handle>,
+    pub thumbs: &'a paste::Thumbs,
     /// It follows another from the same sender: no header.
     pub stacked: bool,
     /// What it answers, and where a click on that goes.

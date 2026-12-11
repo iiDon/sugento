@@ -923,7 +923,9 @@ fn sent_images_show_as_thumbnails() {
     let lead = app.state.projects[0].agents[1].id;
     let pic = crate::paste::sample();
     let path = "C:/data/images/image-1-0.png";
-    app.sent_thumbs.insert(path.to_owned(), pic.thumb.clone());
+    app.sent_thumbs
+        .borrow_mut()
+        .insert(path.to_owned(), Some(pic.thumb.clone()));
     let project = &mut app.state.projects[0];
     project.agents[1].transcript.clear();
     project.agents[1].push(
@@ -972,7 +974,9 @@ fn sent_images_more_snapshots() {
     let lead = app.state.projects[0].agents[1].id;
     let pic = crate::paste::sample();
     let path = "C:/data/images/image-1-0.png";
-    app.sent_thumbs.insert(path.to_owned(), pic.thumb);
+    app.sent_thumbs
+        .borrow_mut()
+        .insert(path.to_owned(), Some(pic.thumb));
     let agent = &mut app.state.projects[0].agents[1];
     agent.transcript.clear();
     agent.push(model::Who::User, &format!("Attached image: {path}"));

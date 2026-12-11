@@ -784,7 +784,7 @@ pub struct App {
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Small pictures of the images sent in this run, by saved path.
-    pub sent_thumbs: HashMap<String, iced::widget::image::Handle>,
+    pub sent_thumbs: paste::Thumbs,
     /// Groups of steps in the chat that the user unfolded: the agent and
     /// the place of the group's first step.
     pub steps_open: std::collections::HashSet<(AgentId, usize)>,
@@ -955,7 +955,7 @@ impl App {
             thread_project: 0,
             escaped: None,
             images: Vec::new(),
-            sent_thumbs: HashMap::new(),
+            sent_thumbs: Default::default(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
             notice: None,
@@ -3164,7 +3164,9 @@ impl App {
                 let path = PathBuf::from(path);
                 let saved = store::folder()
                     .is_some_and(|folder| paste::is_saved_image(&path, &folder.join("images")));
-                if saved && path.is_file() {
+                if !saved || !path.is_file() {
+                    self.notice = Some("That image is not on this computer any more.".to_owned());
+                } else {
                     let mut shell = std::process::Command::new(if cfg!(windows) {
                         "explorer"
                     } else if cfg!(target_os = "macos") {
@@ -3751,7 +3753,8 @@ impl App {
                 let text = paste::with_images(&text, &paths);
                 for (path, image) in paths.iter().zip(&self.images) {
                     self.sent_thumbs
-                        .insert(path.display().to_string(), image.thumb.clone());
+                        .borrow_mut()
+                        .insert(path.display().to_string(), Some(image.thumb.clone()));
                 }
                 self.images.clear();
                 self.input.clear();
