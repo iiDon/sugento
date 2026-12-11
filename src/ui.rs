@@ -441,24 +441,30 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
 /// How full each subscription is: one bar per limit, and when it resets.
 fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
     if folded {
-        // One line: the fullest meter of each tool.
-        let mut line = row![
+        // One line: the fullest meter of each tool, cut with an ellipsis
+        // (never silently clipped) when the sidebar is narrow.
+        let all: Vec<String> = app
+            .usage
+            .iter()
+            .map(|u| {
+                let top = u.meters.iter().map(|m| m.percent).fold(0.0, f32::max);
+                format!("{} {}%", u.tool, top.clamp(0.0, 100.0).round())
+            })
+            .collect();
+        // Room beside the clock, the "PLAN USAGE" label and the padding.
+        let room = (((app.state.sidebar - 190.0) / 6.0) as usize).max(6);
+        let line = row![
             icon(Icon::Clock, 12.0, MUTED),
             text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED),
             space::horizontal(),
+            text(cut_cells(&all.join(" · "), room).into_owned())
+                .size(SMALL)
+                .color(MUTED)
+                .wrapping(text::Wrapping::None),
         ]
-        .spacing(6)
+        .spacing(8)
         .align_y(Center);
-        for usage in &app.usage {
-            let top = usage.meters.iter().map(|m| m.percent).fold(0.0, f32::max);
-            line = line.push(
-                text(format!("{} {}%", usage.tool, top.clamp(0.0, 100.0).round()))
-                    .size(SMALL)
-                    .color(MUTED)
-                    .wrapping(text::Wrapping::None),
-            );
-        }
-        return container(line.spacing(8))
+        return container(line)
             .width(Fill)
             .padding([8, 12])
             .clip(true)
@@ -6178,6 +6184,9 @@ mod tests {
 
     #[test]
     fn the_list_keeps_its_minimum_for_every_mix_of_cards() {
+        // This checks the arithmetic on the estimates. A card that renders
+        // taller than its estimate needs the estimate raised: check it by
+        // screenshot (small window, all cards) when a card grows.
         // Every mix of cards, at every height from the smallest window up.
         for mask in 0..16u32 {
             for mcp in [0usize, 1, 3, 40] {
