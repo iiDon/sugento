@@ -16,6 +16,7 @@ mod paste;
 mod prompts;
 mod queue;
 mod rename;
+mod resume;
 mod runner;
 mod setup;
 mod store;
@@ -1597,6 +1598,13 @@ impl App {
                     }
                 }
                 self.watch_cards();
+                // About once a second: retries after a limit, and the watchdog.
+                if self.ticks % 30 == 7 && !self.demo {
+                    let task = self.resume_tick();
+                    if task.units() > 0 {
+                        return task;
+                    }
+                }
                 if self.ticks == 2 {
                     // Colour the window's title bar like the app.
                     return iced::window::latest()
@@ -2868,6 +2876,7 @@ impl App {
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
+            agent.resume.wake();
         }
         // An answer from the user clears "Needs you" on that worker's card.
         for card in project.cards.iter_mut().filter(|c| c.worker == id) {
@@ -2889,6 +2898,8 @@ impl App {
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
+            agent.resume.stopped = true;
+            agent.resume.paused_until = 0;
             agent.push(Who::System, why);
         }
         turn
@@ -2994,7 +3005,7 @@ impl App {
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
-            if agent.busy || !agent.ready || agent.inbox.is_empty() {
+            if agent.busy || !agent.ready || agent.inbox.is_empty() || agent.resume.paused() {
                 continue;
             }
             let steered = first == Some(index);
@@ -3033,6 +3044,8 @@ impl App {
             agent.turn_text.clear();
 
             let id = agent.id;
+            resume::started(project, id, &notes, &mail);
+            let agent = &project.agents[index];
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
@@ -3114,16 +3127,23 @@ impl App {
                 agent.busy = false;
                 agent.live.clear();
                 agent.activity.clear();
-                let text = std::mem::take(&mut agent.turn_text);
+                let mut text = std::mem::take(&mut agent.turn_text);
                 let role = agent.role.clone();
                 self.turns.remove(&(pi, id));
                 if let Some(error) = error {
-                    agent.needs_user = true;
-                    agent.push(Who::System, format!("The turn failed: {error}"));
-                    for card in project.cards.iter_mut().filter(|c| c.worker == id) {
-                        card.needs_user = true;
-                        card.needs_label = "Agent error".to_owned();
+                    if resume::failed(project, id, &error) {
+                        // The retry asks for these again.
+                        text.clear();
+                    } else if let Some(agent) = project.agent_mut(id) {
+                        agent.needs_user = true;
+                        agent.push(Who::System, format!("The turn failed: {error}"));
+                        for card in project.cards.iter_mut().filter(|c| c.worker == id) {
+                            card.needs_user = true;
+                            card.needs_label = "Agent error".to_owned();
+                        }
                     }
+                } else {
+                    resume::succeeded(project, id);
                 }
                 let (found, problems) = actions::parse(&text);
                 for problem in problems {
@@ -3816,11 +3836,11 @@ fn spawn_worker(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A new app that is kept away from the real data.
-    fn test_app() -> App {
+    pub(crate) fn test_app() -> App {
         static HOME: std::sync::Once = std::sync::Once::new();
         HOME.call_once(|| {
             let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));

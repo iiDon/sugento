@@ -166,7 +166,10 @@ fn slots(project: &Project) -> Slots {
                 .iter()
                 .any(|c| c.id == card && setup_failed(project, c));
             let holds = agent.busy || !agent.ready || !agent.inbox.is_empty();
-            (holds && !failed).then_some(repo)
+            // Nor does one that gave up on a usage limit and waits for the user.
+            // A pause that ends by itself keeps its slot.
+            let gave_up = agent.needs_user && agent.resume.paused();
+            (holds && !failed && !gave_up).then_some(repo)
         })
         .collect();
     Slots {
@@ -591,6 +594,24 @@ mod tests {
         );
         assert_eq!(heard(&mut project).len(), 2);
         assert!(ready(&project).is_empty());
+    }
+
+    #[test]
+    fn a_paused_worker_keeps_its_slot_until_it_gives_up() {
+        let mut project = crate::demo::state().projects.remove(0);
+        project.max_running = 1;
+        project
+            .agents
+            .retain(|a| matches!(a.role, Role::Worker { .. }));
+        project.agents.truncate(1);
+        let worker = &mut project.agents[0];
+        worker.busy = false;
+        worker.needs_user = false;
+        worker.inbox.push_back("task".to_owned());
+        worker.resume.paused_until = u64::MAX;
+        assert_eq!(slots(&project).total, 0);
+        project.agents[0].needs_user = true;
+        assert_eq!(slots(&project).total, 1);
     }
 
     #[test]
