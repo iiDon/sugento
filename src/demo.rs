@@ -214,10 +214,23 @@ pub fn state() -> State {
 
 I have briefed all three leads. They are opening the GitHub issues now.",
     );
+    if let Some(entry) = chief.transcript.last_mut() {
+        entry.chips = ["told lead:api", "told lead:web", "told lead:mobile"]
+            .map(str::to_owned)
+            .to_vec();
+    }
     chief.push(Who::From("lead:api".into()), "Gift-card endpoints are merged. Web and mobile can build on POST /gift-cards and POST /gift-cards/redeem.");
     chief.push(
         Who::Agent,
         "API is done and merged. Web has one pull request ready for you to merge and one waiting on a design choice. Mobile is still building.",
+    );
+    chief.push(Who::User, "Write the release checklist.");
+    let checks: Vec<String> = (1..=45)
+        .map(|n| format!("- Check {n}: buy and redeem a gift card"))
+        .collect();
+    chief.push(
+        Who::Agent,
+        format!("**Release checklist**\n{}", checks.join("\n")),
     );
     project.agents.push(chief);
     for (index, name) in repos.iter().enumerate() {
