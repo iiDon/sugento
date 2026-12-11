@@ -369,6 +369,13 @@ fn the_reviewer_model_is_picked_in_the_team_page() {
     let _ = app.update(Message::ReviewerModel("claude:haiku".to_owned()));
     let spec = app.state.projects[0].reviewer_spec.clone();
     assert_eq!(spec.unwrap().label(), "claude:haiku");
+    // Still shown when it is no longer a worker model.
+    app.state.projects[0].worker_specs.clear();
+    interact(&mut app, |screen| {
+        screen
+            .find("Haiku 4.5")
+            .expect("the chip of the reviewer in use");
+    });
     let _ = app.update(Message::ReviewerModel(String::new()));
     assert!(app.state.projects[0].reviewer_spec.is_none());
 }

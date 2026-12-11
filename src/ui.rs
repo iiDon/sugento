@@ -5910,6 +5910,10 @@ fn reviewer_chips<'a>(project: &Project) -> El<'a> {
         let on = now.is_some_and(|n| n.same_model(spec));
         chips.push((chip_label(spec), spec.label(), on));
     }
+    // A reviewer model dropped from the workers stays visible while in use.
+    if let Some(n) = now.filter(|n| !project.worker_specs.iter().any(|w| w.same_model(n))) {
+        chips.push((chip_label(n), n.label(), true));
+    }
     let mut line = Row::new().spacing(6).align_y(Center);
     for (name, value, on) in chips {
         line = line.push(
