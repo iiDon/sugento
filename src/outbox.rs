@@ -1,0 +1,236 @@
+//! What agents asked for or were told, saved until it is done, so a restart
+//! loses nothing and does nothing twice.
+//!
+//! An action is stored the moment the app reads it and taken out in the same
+//! save that records what it did. Messages in a prompt stay in `Agent::unsent`
+//! until the tool answers.
+
+use iced::Task;
+use serde::{Deserialize, Serialize};
+
+use crate::actions::Action;
+use crate::model::{Agent, AgentId, Role};
+
+/// The notes and messages of a turn.
+pub type Unsent = (Vec<String>, Vec<String>);
+
+/// One action that is still to be carried out.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Pending {
+    /// Counts up per agent and is never used again.
+    pub id: u64,
+    pub action: Action,
+}
+
+/// An agent's actions that are still to be carried out.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Outbox {
+    next: u64,
+    pending: Vec<Pending>,
+}
+
+impl Outbox {
+    /// Stores the actions that are not waiting already, so a block that
+    /// arrives twice has one effect. True when something was added.
+    pub fn store(&mut self, found: Vec<Action>) -> bool {
+        let before = self.pending.len();
+        for action in found {
+            if self.pending.iter().all(|p| p.action != action) {
+                self.next += 1;
+                self.pending.push(Pending {
+                    id: self.next,
+                    action,
+                });
+            }
+        }
+        self.pending.len() > before
+    }
+
+    /// Takes everything out to carry it out, in the order it arrived. The
+    /// caller saves only after that.
+    pub fn take(&mut self) -> Vec<Action> {
+        self.pending.drain(..).map(|p| p.action).collect()
+    }
+
+    /// Drops what is waiting: the turn was stopped or will be run again.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
+
+/// Puts a prompt the tool never got back in front of what waits now.
+pub fn put_back(agent: &mut Agent) {
+    if let Some((notes, mail)) = agent.unsent.take() {
+        agent.notes.splice(0..0, notes);
+        for message in mail.into_iter().rev() {
+            agent.inbox.push_front(message);
+        }
+    }
+}
+
+impl crate::App {
+    /// Finishes what was cut off when the app closed. Call once at the start.
+    pub(crate) fn recover(&mut self) -> Task<crate::Message> {
+        let mut tasks = Vec::new();
+        for pi in 0..self.state.projects.len() {
+            let mut waiting: Vec<AgentId> = Vec::new();
+            let mut changed = false;
+            let project = &mut self.state.projects[pi];
+            for agent in &mut project.agents {
+                changed |= agent.unsent.is_some();
+                put_back(agent);
+                if !agent.outbox.pending.is_empty() {
+                    waiting.push(agent.id);
+                }
+            }
+            // A worker whose folder was still being made would wait forever.
+            for card in project.cards.iter().filter(|c| !c.merged) {
+                let unready = project.agent(card.worker).is_some_and(|a| {
+                    matches!(a.role, Role::Worker { .. }) && !a.ready && a.error.is_empty()
+                });
+                let Some(repo) = project.repos.get(card.repo).filter(|_| unready) else {
+                    continue;
+                };
+                let id = card.id;
+                tasks.push(Task::perform(
+                    crate::github::add_worktree(
+                        repo.path.clone(),
+                        card.worktree.clone(),
+                        card.branch.clone(),
+                    ),
+                    move |result| crate::Message::Worktree(pi, id, result),
+                ));
+            }
+            changed |= !waiting.is_empty();
+            for id in waiting {
+                let found = match self.state.projects[pi].agent_mut(id) {
+                    Some(agent) => agent.outbox.take(),
+                    None => continue,
+                };
+                tasks.extend(self.apply_actions(pi, id, found));
+            }
+            if changed {
+                tasks.push(self.after_change(pi));
+            }
+        }
+        Task::batch(tasks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::State;
+    use crate::runner::RunEvent;
+    use crate::{App, Message};
+
+    const BLOCK: &str = "```sugento\n[{\"do\":\"report\",\"text\":\"ready\"}]\n```";
+
+    /// An app with one project, and its lead in the middle of a turn.
+    fn app_with_busy_lead() -> (App, AgentId) {
+        let mut app = crate::tests::test_app();
+        let mut project = crate::demo::state().projects.remove(0);
+        for agent in &mut project.agents {
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.cwd = Default::default();
+        }
+        let lead = project.lead_of(0).unwrap().id;
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+        app.state.projects[0].deliver(lead, "user", "go");
+        let _ = app.after_change(0);
+        (app, lead)
+    }
+
+    fn run(app: &mut App, id: AgentId, event: RunEvent) {
+        let number = app.turns[&(0, id)].number;
+        let _ = app.update(Message::Run(0, id, number, event));
+    }
+
+    /// Closes the app and starts it again from what it would have saved.
+    fn restart(app: &App) -> App {
+        let saved = serde_json::to_string(&app.state).unwrap();
+        let mut app = crate::tests::test_app();
+        app.state = serde_json::from_str::<State>(&saved).unwrap();
+        let _ = app.recover();
+        app
+    }
+
+    /// How often the orchestrator was given the lead's report, waiting or
+    /// already in a turn.
+    fn reports(app: &App) -> usize {
+        let chief = app.state.projects[0].chief().unwrap();
+        chief
+            .transcript
+            .iter()
+            .filter(|entry| entry.text == "ready")
+            .count()
+    }
+
+    #[test]
+    fn an_action_stored_before_a_crash_runs_once_after_the_restart() {
+        let (mut app, lead) = app_with_busy_lead();
+        run(&mut app, lead, RunEvent::Text(BLOCK.to_owned()));
+        assert_eq!(reports(&app), 0);
+        let app = restart(&app);
+        assert_eq!(reports(&app), 1);
+        assert_eq!(reports(&restart(&app)), 1);
+    }
+
+    #[test]
+    fn an_action_that_ran_does_not_run_again_after_a_restart() {
+        let (mut app, lead) = app_with_busy_lead();
+        run(&mut app, lead, RunEvent::Text(BLOCK.to_owned()));
+        run(&mut app, lead, RunEvent::Finished { error: None });
+        assert_eq!(reports(&app), 1);
+        assert_eq!(reports(&restart(&app)), 1);
+    }
+
+    #[test]
+    fn the_same_block_twice_has_one_effect() {
+        let (mut app, lead) = app_with_busy_lead();
+        run(&mut app, lead, RunEvent::Text(BLOCK.to_owned()));
+        run(&mut app, lead, RunEvent::Text(BLOCK.to_owned()));
+        run(&mut app, lead, RunEvent::Finished { error: None });
+        assert_eq!(reports(&app), 1);
+    }
+
+    #[test]
+    fn a_stop_drops_the_actions_of_the_turn() {
+        let (mut app, lead) = app_with_busy_lead();
+        run(&mut app, lead, RunEvent::Text(BLOCK.to_owned()));
+        app.stop_by_user(0, lead);
+        assert_eq!(reports(&restart(&app)), 0);
+    }
+
+    #[test]
+    fn mail_the_tool_never_got_is_offered_again() {
+        let (app, lead) = app_with_busy_lead();
+        let app = restart(&app);
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        // It went straight into a new turn.
+        let (_, mail) = agent.unsent.clone().unwrap();
+        assert_eq!(mail[0], "[from user] go");
+    }
+
+    #[test]
+    fn mail_the_tool_got_is_not_offered_again() {
+        let (mut app, lead) = app_with_busy_lead();
+        run(&mut app, lead, RunEvent::Session("s".to_owned()));
+        let app = restart(&app);
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(agent.inbox.is_empty() && agent.unsent.is_none());
+    }
+
+    #[test]
+    fn data_saved_by_an_older_version_has_nothing_waiting() {
+        let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
+            .expect("old data loads");
+        for agent in &state.projects[0].agents {
+            assert!(agent.unsent.is_none());
+            assert!(agent.outbox.pending.is_empty());
+        }
+    }
+}

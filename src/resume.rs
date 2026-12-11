@@ -821,7 +821,12 @@ mod tests {
         let _ = app.answer(id, "carry on");
         let agent = app.state.projects[0].agent(id).unwrap();
         assert!(!agent.stopped_by_user && agent.busy);
-        let (_, mail) = app.turns[&(0, id)].unsent.clone().unwrap();
+        let (_, mail) = app.state.projects[0]
+            .agent(id)
+            .unwrap()
+            .unsent
+            .clone()
+            .unwrap();
         assert_eq!(
             mail,
             [

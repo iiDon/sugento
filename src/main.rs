@@ -13,6 +13,7 @@ mod heartbeat;
 mod icons;
 mod map;
 mod model;
+mod outbox;
 mod paste;
 mod prompts;
 mod queue;
@@ -764,6 +765,8 @@ impl App {
             args.nth(1)
         };
         let mut start = Task::none();
+        // What was cut off when the app last closed comes first.
+        let recovered = if demo { Task::none() } else { app.recover() };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.
         if demo && std::env::args().any(|arg| arg == "--paste") {
             start = app.update(Message::PasteKey);
@@ -826,7 +829,7 @@ impl App {
         } else {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
-        (app, Task::batch([start, check]))
+        (app, Task::batch([recovered, start, check]))
     }
 
     /// Zoom of the whole window. Set `SUGENTO_SCALE=0.8` to fit more on screen.
@@ -2927,6 +2930,7 @@ impl App {
     fn stop_by_user(&mut self, pi: usize, id: AgentId) {
         self.stop_turn(pi, id, "Stopped by you.");
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+            agent.unsent = None;
             resume::user_stopped(agent);
         }
     }
@@ -2979,7 +2983,7 @@ impl App {
     }
 
     /// Stops an agent's running turn and says why in its chat.
-    fn stop_turn(&mut self, pi: usize, id: AgentId, why: &str) -> Option<Turn> {
+    fn stop_turn(&mut self, pi: usize, id: AgentId, why: &str) {
         let turn = self.turns.remove(&(pi, id));
         if let Some(turn) = &turn {
             turn.handle.abort();
@@ -2989,24 +2993,19 @@ impl App {
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
+            agent.outbox.clear();
             agent.resume.paused_until = 0;
             agent.push(Who::System, why);
         }
-        turn
     }
 
     /// Stops a turn because the user has something new to say.
     fn interrupt(&mut self, pi: usize, id: AgentId) {
-        let turn = self.stop_turn(pi, id, "Interrupted to read your message.");
+        self.stop_turn(pi, id, "Interrupted to read your message.");
         // A turn stopped this early may not have reached the tool, so its
         // messages go into the next turn again.
-        let unsent = turn.and_then(|turn| turn.unsent);
-        if let (Some((notes, mail)), Some(agent)) = (unsent, self.state.projects[pi].agent_mut(id))
-        {
-            agent.notes.splice(0..0, notes);
-            for message in mail.into_iter().rev() {
-                agent.inbox.push_front(message);
-            }
+        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+            outbox::put_back(agent);
         }
     }
 
@@ -3174,18 +3173,15 @@ impl App {
                 Message::Run(pi, id, number, event)
             })
             .abortable();
-            let unsent = Some((notes, mail));
-            self.turns.insert(
-                (pi, id),
-                Turn {
-                    number,
-                    handle,
-                    unsent,
-                },
-            );
+            project.agents[index].unsent = Some((notes, mail));
+            self.turns.insert((pi, id), Turn { number, handle });
             tasks.push(task);
         }
         project.refresh_cards();
+        // The inbox was emptied into prompts; keep them until the tools answer.
+        if !tasks.is_empty() {
+            self.save();
+        }
         Task::batch(tasks)
     }
 
@@ -3198,10 +3194,6 @@ impl App {
         if turn.number != number {
             return Task::none();
         }
-        // The tool answered, so it has the prompt.
-        if matches!(event, RunEvent::Session(_)) {
-            turn.unsent = None;
-        }
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -3212,6 +3204,10 @@ impl App {
             RunEvent::Session(session) => {
                 agent.session = Some(session);
                 agent.primed = true;
+                // The tool answered, so it has the prompt.
+                if agent.unsent.take().is_some() {
+                    self.save();
+                }
                 Task::none()
             }
             RunEvent::Delta(piece) => {
@@ -3227,7 +3223,12 @@ impl App {
                     agent.push(Who::Agent, clean);
                 }
                 agent.activity = "Thinking".to_owned();
+                // Save its actions at once; they are carried out when the turn ends.
+                let stored = agent.outbox.store(actions::parse(&agent.turn_text).0);
                 project.refresh_cards();
+                if stored {
+                    self.save();
+                }
                 Task::none()
             }
             RunEvent::Tool(line) => {
@@ -3243,11 +3244,15 @@ impl App {
                 agent.activity.clear();
                 let mut text = std::mem::take(&mut agent.turn_text);
                 let role = agent.role.clone();
-                let unsent = self.turns.remove(&(pi, id)).and_then(|t| t.unsent);
+                let unsent = agent.unsent.take();
+                self.turns.remove(&(pi, id));
                 if let Some(error) = error {
                     if resume::failed(project, id, &error) {
                         // The retry asks for these again.
                         text.clear();
+                        if let Some(agent) = project.agent_mut(id) {
+                            agent.outbox.clear();
+                        }
                     } else if let Some(agent) = project.agent_mut(id) {
                         agent.needs_user = false;
                         agent.push(Who::System, format!("The turn failed: {error}"));
@@ -3264,6 +3269,14 @@ impl App {
                 for problem in problems {
                     agent_note(project, id, &problem);
                 }
+                // Taken here and saved by `after_change` below, with their effects.
+                let found = match self.state.projects[pi].agent_mut(id) {
+                    Some(agent) => {
+                        agent.outbox.store(found);
+                        agent.outbox.take()
+                    }
+                    None => Vec::new(),
+                };
                 let mut tasks = self.apply_actions(pi, id, found);
                 // A worker may just have opened a pull request: look right away.
                 if let Role::Worker { repo, .. } = role {
@@ -3802,8 +3815,6 @@ fn moved_path(old: &Path, new: &Path, path: &Path) -> PathBuf {
 struct Turn {
     number: u64,
     handle: iced::task::Handle,
-    /// The notes and messages in its prompt, until the tool is known to have them.
-    unsent: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// May this agent start a turn? Only workers count toward the limit and wait;
@@ -4103,7 +4114,12 @@ pub(crate) mod tests {
         let new = app.turns[&(0, id)].number;
         assert_ne!(old, new);
         // The first turn never reached the tool, so its message is sent again.
-        let (_, mail) = app.turns[&(0, id)].unsent.clone().unwrap();
+        let (_, mail) = app.state.projects[0]
+            .agent(id)
+            .unwrap()
+            .unsent
+            .clone()
+            .unwrap();
         assert_eq!(mail, ["[from user] first", "[from user] second"]);
 
         let _ = app.on_run(0, id, old, RunEvent::Finished { error: None });
@@ -4116,7 +4132,7 @@ pub(crate) mod tests {
         assert_eq!(app.turns[&(0, id)].number, new);
 
         let _ = app.on_run(0, id, new, RunEvent::Session("s".to_owned()));
-        assert!(app.turns[&(0, id)].unsent.is_none());
+        assert!(app.state.projects[0].agent(id).unwrap().unsent.is_none());
     }
 
     #[test]
