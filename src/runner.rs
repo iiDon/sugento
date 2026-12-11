@@ -196,6 +196,59 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
 /// An MCP config with no servers, for turns that get no Sugento server.
 const EMPTY_MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
 
+/// The most of the repo's CLAUDE.md that is passed on.
+const REPO_NOTES_CAP: usize = 32 * 1024;
+
+/// The text of `CLAUDE.md` in the root of the agent's folder, ready to be
+/// appended to the instructions. Claude no longer reads it by itself (it only
+/// reads the user's settings sources), and the app passes this one file's text
+/// instead. Nothing else of the repo is trusted: no nested files, and a link
+/// that points outside the folder is ignored. A missing or unreadable file adds
+/// nothing.
+fn repo_notes(cwd: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let root = std::fs::canonicalize(cwd).ok()?;
+    let file = std::fs::canonicalize(root.join("CLAUDE.md")).ok()?;
+    if !file.starts_with(&root) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&file)
+        .ok()?
+        .take(REPO_NOTES_CAP as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let cut = bytes.len() > REPO_NOTES_CAP;
+    bytes.truncate(REPO_NOTES_CAP);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.trim().is_empty() {
+        return None;
+    }
+    if cut {
+        text.push_str("\n[The rest of CLAUDE.md is left out: it is larger than 32 KB.]");
+    }
+    Some(format!(
+        "Notes from this repo's CLAUDE.md (project instructions):\n\n{text}"
+    ))
+}
+
+/// Writes the repo notes to a small file in the temp folder (named by its
+/// content, so turns share it) and returns its path.
+fn repo_notes_file(cwd: &std::path::Path) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let text = repo_notes(cwd)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let path = std::env::temp_dir().join(format!("sugento-claude-md-{:016x}.md", hasher.finish()));
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        // Write beside it, then rename: a turn never reads half a file.
+        let part = path.with_extension(format!("{}.part", std::process::id()));
+        std::fs::write(&part, &text).ok()?;
+        std::fs::rename(&part, &path).ok()?;
+    }
+    Some(path)
+}
+
 fn claude_command(request: &TurnRequest) -> Command {
     let mut command = Command::new("claude");
     command.args([
@@ -209,6 +262,9 @@ fn claude_command(request: &TurnRequest) -> Command {
         "--setting-sources",
         "user",
     ]);
+    if let Some(notes) = repo_notes_file(&request.cwd) {
+        command.arg("--append-system-prompt-file").arg(notes);
+    }
     if !request.model.is_empty() {
         command.args(["--model", &request.model]);
     }
@@ -640,26 +696,141 @@ mod tests {
         assert_eq!(args.iter().filter(|a| *a == "--setting-sources").count(), 1);
     }
 
-    #[test]
-    fn every_role_loads_user_settings_only() {
-        use crate::model::Role;
-        let roles = [
-            ("reviewer", None),
-            ("helper", None),
-            ("worker", Some(Role::Worker { repo: 0, card: 1 })),
-            ("lead", Some(Role::Lead { repo: 0 })),
-            ("orchestrator", Some(Role::Chief)),
-        ];
-        for (name, role) in roles {
-            for full in [true, false] {
-                let args = claude_args(role.clone(), full);
-                assert!(args.contains(&"--setting-sources".to_owned()), "{name}");
-                assert_user_settings_only(&args);
+    /// Every access mode, with and without Sugento's server, for one role.
+    fn check_user_settings_only(role: crate::model::Role) {
+        for full in [true, false] {
+            for with_server in [None, Some(role.clone())] {
+                assert_user_settings_only(&claude_args(with_server, full));
             }
         }
-        // A resumed turn and an approved project `.mcp.json` too.
-        let worker = Role::Worker { repo: 0, card: 1 };
-        assert_user_settings_only(&claude_args_with(Some(worker), false, Some("s"), true));
+        assert_user_settings_only(&claude_args_with(Some(role), false, Some("s"), true));
+    }
+
+    #[test]
+    fn a_reviewer_turn_loads_user_settings_only() {
+        // Reviewer turns start with `mcp: None`.
+        for full in [true, false] {
+            assert_user_settings_only(&claude_args(None, full));
+        }
+    }
+
+    #[test]
+    fn a_helper_turn_loads_user_settings_only() {
+        for full in [true, false] {
+            assert_user_settings_only(&claude_args(None, full));
+        }
+    }
+
+    #[test]
+    fn a_worker_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Worker { repo: 0, card: 1 });
+    }
+
+    #[test]
+    fn a_lead_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Lead { repo: 0 });
+    }
+
+    #[test]
+    fn an_orchestrator_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Chief);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sugento-notes-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_repo_notes_are_appended() {
+        let dir = scratch("append");
+        std::fs::write(dir.join("CLAUDE.md"), "Use tabs.").unwrap();
+        let notes = repo_notes(&dir).unwrap();
+        assert!(notes.contains("Use tabs."));
+        let request = TurnRequest {
+            provider: Provider::Claude,
+            model: String::new(),
+            effort: String::new(),
+            cwd: dir.clone(),
+            session: None,
+            prompt: String::new(),
+            full_access: false,
+            mcp: None,
+        };
+        let command = claude_command(&request);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let at = args
+            .iter()
+            .position(|a| *a == "--append-system-prompt-file")
+            .unwrap();
+        let file = std::fs::read_to_string(args[at + 1]).unwrap();
+        assert_eq!(file, notes);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_repo_notes_are_cut_at_the_cap() {
+        let dir = scratch("cap");
+        std::fs::write(dir.join("CLAUDE.md"), "x".repeat(REPO_NOTES_CAP + 500)).unwrap();
+        let notes = repo_notes(&dir).unwrap();
+        assert_eq!(notes.matches('x').count(), REPO_NOTES_CAP);
+        assert!(notes.contains("larger than 32 KB"));
+        std::fs::write(dir.join("CLAUDE.md"), "x".repeat(REPO_NOTES_CAP)).unwrap();
+        assert!(!repo_notes(&dir).unwrap().contains("larger than"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_notes_file_adds_nothing() {
+        let dir = scratch("missing");
+        assert!(repo_notes(&dir).is_none());
+        // A folder with that name cannot be read as text.
+        std::fs::create_dir(dir.join("CLAUDE.md")).unwrap();
+        assert!(repo_notes(&dir).is_none());
+        std::fs::remove_dir(dir.join("CLAUDE.md")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), [0xff, 0xfe, 0x00]).unwrap();
+        let _ = repo_notes(&dir); // odd bytes must not panic
+        assert!(repo_notes(&dir.join("nope")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_notes_files_are_not_read() {
+        let dir = scratch("nested");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("CLAUDE.md"), "nested").unwrap();
+        assert!(repo_notes(&dir).is_none());
+        assert!(repo_notes(&dir.join("sub")).unwrap().contains("nested"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_notes_link_outside_the_folder_is_ignored() {
+        let outer = scratch("link");
+        let dir = outer.join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(outer.join("secret.md"), "outside").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outer.join("secret.md"), dir.join("CLAUDE.md"));
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(outer.join("secret.md"), dir.join("CLAUDE.md"));
+        if linked.is_ok() {
+            assert!(repo_notes(&dir).is_none());
+            // A link that stays inside the folder is fine.
+            std::fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+            std::fs::write(dir.join("real.md"), "inside").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(dir.join("real.md"), dir.join("CLAUDE.md")).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(dir.join("real.md"), dir.join("CLAUDE.md")).unwrap();
+            assert!(repo_notes(&dir).unwrap().contains("inside"));
+        } else {
+            eprintln!("no symlink rights here: link test skipped");
+        }
+        let _ = std::fs::remove_dir_all(outer);
     }
 
     #[test]
