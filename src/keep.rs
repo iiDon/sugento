@@ -4,6 +4,7 @@
 //! folder. When git cannot say, or takes too long, everything is kept.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +73,10 @@ pub fn fresh_task(sent: u64, ended: u64, now: u64) -> bool {
 }
 
 fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
+    git_with(folder, args, &[])
+}
+
+fn git_with(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
     // A call that reaches a remote may not use a local-path remote, so a
     // failure there is "unknown" and the work is kept. The tests use local
     // remotes, so they take the local setup.
@@ -85,6 +90,7 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
         crate::safe_git::command(folder)
     };
     command.args(args);
+    command.envs(env.iter().copied());
     let result = run(command, GIT_LIMIT);
     if network && let Err(error) = &result {
         // Not silent: the work is kept, and this says why.
@@ -307,11 +313,13 @@ fn branches(folder: &Path, own: &str, others: &[String]) -> Result<Vec<String>, 
 fn unpushed(folder: &Path, branches: &[String], merged: &[String]) -> Result<bool, String> {
     let status = [
         "status",
-        "--porcelain",
+        "--porcelain=v2",
+        "-z",
         "--untracked-files=all",
         "--ignore-submodules=none",
     ];
-    if !git(folder, &status)?.trim().is_empty() && !only_pulled_lfs(folder)? {
+    let changes = git(folder, &status)?;
+    if !changes.is_empty() && !only_pulled_lfs(folder, &changes) {
         return Ok(true);
     }
     let refs: Vec<String> = branches
@@ -346,54 +354,64 @@ fn unpushed(folder: &Path, branches: &[String], merged: &[String]) -> Result<boo
     ahead(&heads)
 }
 
+/// Most bytes (all files together) and time we spend hashing; over either, the
+/// work is kept.
+const HASH_BYTES: u64 = 1 << 30;
+const HASH_TIME: Duration = Duration::from_secs(20);
+
 /// Is every change in the folder an LFS file whose real content was pulled?
-/// The app never starts git-lfs, so such a file shows as modified (pointer in
-/// the index, content on disk). It counts as unchanged only when ALL of this
-/// holds for every changed path, and any doubt answers `false` (keep):
-/// the only status is " M" (the index equals HEAD, nothing staged, no
-/// untracked file, no rename); HEAD holds a small, strictly formed pointer;
-/// and the file on disk is a plain file whose size and sha256 are the
-/// pointer's. A file that is still a pointer is not modified, so git never
-/// lists it; one with other content has other bytes, so it is kept.
-fn only_pulled_lfs(folder: &Path) -> Result<bool, String> {
-    let list = git(
-        folder,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )?;
+/// `changes` is `git status --porcelain=v2 -z`. The app never starts git-lfs,
+/// so such a file shows as modified (pointer in the index, content on disk).
+/// It counts as unchanged only when ALL of this holds for every entry, and any
+/// doubt answers `false` (keep): the entry is an ordinary ".M" one (nothing
+/// staged, nothing untracked, no rename); the mode is the same in HEAD, the
+/// index and the folder (so a chmod or a link in its place keeps it); HEAD
+/// holds a small, strictly formed pointer; and the file on disk is a plain
+/// file whose size and sha256 are the pointer's.
+fn only_pulled_lfs(folder: &Path, changes: &str) -> bool {
+    let started = Instant::now();
+    let mut left = HASH_BYTES;
     let mut any = false;
-    for entry in list.split('\0').filter(|entry| !entry.is_empty()) {
-        let Some(path) = entry.strip_prefix(" M ") else {
-            return Ok(false);
-        };
-        if !matches_pointer(folder, path) {
-            return Ok(false);
+    for entry in changes.split('\0').filter(|entry| !entry.is_empty()) {
+        // 1 XY sub mH mI mW hH hI path
+        let f: Vec<&str> = entry.splitn(9, ' ').collect();
+        let ok = f.len() == 9
+            && f[0] == "1"
+            && f[1] == ".M"
+            && f[2] == "N..."
+            && f[3] == f[4]
+            && f[4] == f[5]
+            && matches!(f[3], "100644" | "100755")
+            && f[6] == f[7];
+        if !ok || !matches_pointer(folder, f[8], started, &mut left) {
+            return false;
         }
         any = true;
     }
-    Ok(any)
+    any
 }
 
-fn matches_pointer(folder: &Path, path: &str) -> bool {
+fn matches_pointer(folder: &Path, path: &str, started: Instant, left: &mut u64) -> bool {
+    // A replace ref must not swap the pointer for something else.
+    let env = [("GIT_NO_REPLACE_OBJECTS", "1")];
     let spec = format!("HEAD:{path}");
-    let Ok(size) = git(folder, &["cat-file", "-s", &spec]) else {
+    let Ok(size) = git_with(folder, &["cat-file", "-s", &spec], &env) else {
         return false;
     };
     // A pointer is about 130 bytes; anything big is real content.
-    if size.trim().parse::<u64>().is_ok_and(|size| size > 512) {
+    if !size.trim().parse::<u64>().is_ok_and(|size| size <= 512) {
         return false;
     }
-    let Ok(blob) = git(folder, &["cat-file", "blob", &spec]) else {
+    let Ok(blob) = git_with(folder, &["cat-file", "blob", &spec], &env) else {
         return false;
     };
     let Some((oid, bytes)) = parse_pointer(&blob) else {
         return false;
     };
+    if bytes > *left {
+        return false;
+    }
+    *left -= bytes;
     let file = folder.join(path);
     let Ok(meta) = std::fs::symlink_metadata(&file) else {
         return false;
@@ -401,14 +419,34 @@ fn matches_pointer(folder: &Path, path: &str) -> bool {
     if !meta.is_file() || meta.len() != bytes {
         return false;
     }
-    let Ok(content) = std::fs::read(&file) else {
+    let Ok(mut open) = std::fs::File::open(&file) else {
         return false;
     };
-    let hash: String = Sha256::digest(&content)
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        if started.elapsed() > HASH_TIME {
+            return false;
+        }
+        match open.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                total += count as u64;
+                if total > bytes {
+                    return false;
+                }
+                hasher.update(&buffer[..count]);
+            }
+            Err(_) => return false,
+        }
+    }
+    let hash: String = hasher
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    hash == oid
+    total == bytes && hash == oid
 }
 
 /// The oid (64 lowercase hex) and size of a git-lfs pointer; none unless the
@@ -600,6 +638,31 @@ mod tests {
         // An unpushed commit always blocks.
         std::fs::write(work.join("other"), "y").unwrap();
         commit(&work, "more");
+        assert_eq!(seen(), Work::Unpushed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_change_or_a_link_on_a_pulled_file_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, work) = repo("lfs-mode");
+        let real = b"the real big file";
+        std::fs::write(work.join("big.bin"), pointer_for(real)).unwrap();
+        commit(&work, "lfs");
+        git(&work, &["push", "-q", "origin", "task"]).unwrap();
+        let seen = || look(&work, "task", &[], &[]).0;
+        std::fs::write(work.join("big.bin"), real).unwrap();
+        assert_eq!(seen(), Work::None);
+        let file = work.join("big.bin");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(seen(), Work::Unpushed);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(seen(), Work::None);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(work.join("real.bin"), real).unwrap();
+        std::os::unix::fs::symlink("real.bin", &file).unwrap();
+        git(&work, &["add", "real.bin"]).unwrap();
         assert_eq!(seen(), Work::Unpushed);
         let _ = std::fs::remove_dir_all(root);
     }
