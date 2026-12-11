@@ -787,6 +787,7 @@ mod tests {
             outcome: crate::card_tools::Outcome::Failed,
             summary: "x".to_owned(),
             column: 5,
+            cancelled_issue: false,
         });
         assert!(cards(&project, 0, 1000 + 300, 5).is_empty());
     }

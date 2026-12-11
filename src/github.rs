@@ -182,6 +182,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_release_pull_request_states_and_words() {
+        let mut all = Vec::new();
+        let text = r#"{"data":{"repository":{"open":{"nodes":[{"number":1,"state":"OPEN",
+            "milestone":{"title":"v1"},"closedByPullRequestsReferences":{"nodes":[
+            {"number":2,"state":"OPEN","isDraft":true},{"number":3,"state":"MERGED"}]}}]}}}}"#;
+        read_issues(text, &mut all).unwrap();
+        assert_eq!(all[0].milestone.as_deref(), Some("v1"));
+        assert_eq!(all[0].pr_states, ["DRAFT", "MERGED"]);
+        let reply = r#"{"body":" Text ","comments":[{"author":{"login":"sam"},"body":"Yes"}]}"#;
+        let detail = read_detail(reply).unwrap();
+        assert_eq!(detail.body, "Text");
+        assert_eq!(detail.comments, [("sam".to_owned(), "Yes".to_owned())]);
+    }
+
+    #[test]
     fn a_later_page_may_hold_one_list_only() {
         let mut all = Vec::new();
         let text = r#"{"data":{"repository":{"closed":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":1,"state":"CLOSED"}]}}}}"#;
@@ -259,6 +274,40 @@ pub struct Issue {
     pub sub_done: u32,
     /// Pull requests that close this issue.
     pub prs: Vec<u64>,
+    /// The state of each of those, in the same order: OPEN, DRAFT, MERGED
+    /// or CLOSED.
+    pub pr_states: Vec<String>,
+    /// The release it is planned for.
+    pub milestone: Option<String>,
+}
+
+/// The words of one issue, for the side panel.
+#[derive(Debug, Clone, Default)]
+pub struct Detail {
+    pub body: String,
+    /// (who, what), oldest first.
+    pub comments: Vec<(String, String)>,
+}
+
+pub async fn issue_detail(repo: PathBuf, number: u64) -> Result<Detail, String> {
+    let number = number.to_string();
+    let args = ["issue", "view", &number, "--json", "body,comments"];
+    let out = tokio::time::timeout(ISSUE_WAIT, run("gh", &repo, &args))
+        .await
+        .unwrap_or_else(|_| Err("GitHub did not answer in time.".to_owned()))?;
+    read_detail(&out)
+}
+
+fn read_detail(text: &str) -> Result<Detail, String> {
+    let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let words = |value: &Value| value.as_str().unwrap_or_default().trim().to_owned();
+    let comments = value["comments"].as_array().into_iter().flatten();
+    Ok(Detail {
+        body: words(&value["body"]),
+        comments: comments
+            .map(|item| (words(&item["author"]["login"]), words(&item["body"])))
+            .collect(),
+    })
 }
 
 /// One question for both the open and the closed issues. A follow-up page
@@ -266,7 +315,7 @@ pub struct Issue {
 const ISSUES_QUERY: &str = "query($owner:String!,$name:String!,$withOpen:Boolean!,$withClosed:Boolean!,$openAfter:String,$closedAfter:String){repository(owner:$owner,name:$name){\
 open:issues(first:100,after:$openAfter,states:OPEN,orderBy:{field:CREATED_AT,direction:DESC}) @include(if:$withOpen){...page}\
 closed:issues(first:100,after:$closedAfter,states:CLOSED,orderBy:{field:CREATED_AT,direction:DESC}) @include(if:$withClosed){...page}}}\
-fragment page on IssueConnection{pageInfo{hasNextPage endCursor}nodes{number title state url labels(first:4){nodes{name}}parent{number}subIssuesSummary{total completed}closedByPullRequestsReferences(first:4){nodes{number}}}}";
+fragment page on IssueConnection{pageInfo{hasNextPage endCursor}nodes{number title state url milestone{title}labels(first:10){nodes{name}}parent{number}subIssuesSummary{total completed}closedByPullRequestsReferences(first:4){nodes{number state isDraft}}}}";
 
 /// At most this many pages of 100 for each of the two lists.
 const ISSUE_PAGES: usize = 4;
@@ -309,6 +358,15 @@ fn read_issues(text: &str, all: &mut Vec<Issue>) -> Result<[Option<String>; 2], 
                     .iter()
                     .filter_map(|pr| pr["number"].as_u64())
                     .collect(),
+                pr_states: nodes(&item["closedByPullRequestsReferences"])
+                    .iter()
+                    .filter(|pr| pr["number"].is_u64())
+                    .map(|pr| match pr["isDraft"].as_bool() {
+                        Some(true) if pr["state"] == "OPEN" => "DRAFT".to_owned(),
+                        _ => pr["state"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect(),
+                milestone: item["milestone"]["title"].as_str().map(str::to_owned),
             });
         }
         if issues["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
@@ -419,7 +477,7 @@ async fn list_issues_plain(repo: PathBuf) -> Result<Listed, String> {
             "--limit",
             &limit,
             "--json",
-            "number,title,state,labels,url",
+            "number,title,state,labels,url,milestone",
         ],
     )
     .await?;
@@ -443,6 +501,7 @@ fn read_plain(text: &str) -> Result<Listed, String> {
                 .filter_map(|label| label["name"].as_str().map(str::to_owned))
                 .collect(),
             url: item["url"].as_str().unwrap_or_default().to_owned(),
+            milestone: item["milestone"]["title"].as_str().map(str::to_owned),
             ..Issue::default()
         })
         .collect();
