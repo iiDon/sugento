@@ -1,0 +1,337 @@
+//! The message box of the chat: one-click starters, the attached images, the
+//! words being written, and Stop and Send.
+//!
+//! Enter sends (while the agent works, that steers it), Shift+Enter starts a
+//! new line, Up and Down bring back what was said before, Escape twice stops.
+
+use iced::keyboard::{Key, key::Named};
+use iced::widget::text_editor::{Binding, Content, KeyPress};
+use iced::widget::{Row, button, center, column, container, image, row, space, text};
+use iced::{Center, Color, Fill};
+
+use crate::icons::{Icon, icon};
+use crate::model::{Agent, Role, Who};
+use crate::paste::{self, PastedImage};
+use crate::question;
+use crate::style::{BG, CARD, LINE, MUTED, ORANGE, RED, SMALL, TEXT, VIOLET, ghost, panel, solid};
+use crate::ui::{El, labeled};
+use crate::{App, Message};
+
+/// What the user said to this agent, the newest first, each only once.
+fn said(agent: &Agent) -> Vec<&str> {
+    let mut said: Vec<&str> = Vec::new();
+    for entry in agent.transcript.iter().rev() {
+        if entry.who == Who::User && !said.contains(&entry.text.as_str()) {
+            said.push(&entry.text);
+        }
+    }
+    said
+}
+
+/// The words for the box after Up (`older`) or Down, when `now` is in it.
+/// `None` leaves the box alone: only an empty box, or one that holds an older
+/// message as it was, is replaced.
+pub fn recall(agent: &Agent, now: &str, older: bool) -> Option<String> {
+    let said = said(agent);
+    let at = said.iter().position(|&words| words == now);
+    let next = match (at, older) {
+        (None, true) if now.is_empty() => Some(0),
+        (Some(at), true) => Some(at + 1),
+        (Some(0), false) => return Some(String::new()),
+        (Some(at), false) => Some(at - 1),
+        (None, _) => None,
+    };
+    next.and_then(|at| said.get(at))
+        .map(|&words| words.to_owned())
+}
+
+/// Whether the cursor is where Up or Down has no line left to go to, or at the
+/// very end, where a recalled message leaves it.
+fn at_edge(editor: &Content, older: bool) -> bool {
+    let cursor = editor.cursor();
+    if cursor.selection.is_some() {
+        return false;
+    }
+    let line = cursor.position.line;
+    let last = editor.line_count().saturating_sub(1);
+    let at_end = line == last
+        && editor
+            .line(line)
+            .is_some_and(|end| cursor.position.column == end.text.len());
+    if older {
+        line == 0 || at_end
+    } else {
+        line == last
+    }
+}
+
+/// The keys of the message box: Enter sends, a paste is handled by the app, so
+/// an image can be attached, and Up or Down may recall. Every other key does
+/// its usual job.
+fn keys(press: KeyPress, recalls: impl Fn(bool) -> bool) -> Option<Binding<Message>> {
+    let plain = press.modifiers.is_empty();
+    match press.key {
+        Key::Named(Named::Enter) if !press.modifiers.shift() => {
+            return Some(Binding::Custom(Message::Send));
+        }
+        Key::Named(Named::ArrowUp) if plain && recalls(true) => {
+            return Some(Binding::Custom(Message::Recall(true)));
+        }
+        Key::Named(Named::ArrowDown) if plain && recalls(false) => {
+            return Some(Binding::Custom(Message::Recall(false)));
+        }
+        _ => {}
+    }
+    match Binding::from_key_press(press) {
+        Some(Binding::Paste) => Some(Binding::Custom(Message::PasteKey)),
+        other => other,
+    }
+}
+
+/// One chip per image in the message box, with a small picture of it and a
+/// button to remove it.
+fn chips<'a>(images: &'a [PastedImage]) -> El<'a> {
+    let chips = Row::with_children(images.iter().enumerate().map(|(index, pasted)| {
+        let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
+            .width(20)
+            .height(20)
+            .padding(0)
+            .style(ghost(true))
+            .on_press(Message::RemoveImage(index));
+        container(
+            row![
+                image(pasted.thumb.clone()).width(36).height(36),
+                text(paste::label(index + 1, pasted)).size(12).color(TEXT),
+                remove,
+            ]
+            .spacing(7)
+            .align_y(Center),
+        )
+        .padding([3, 6])
+        .style(panel(CARD, LINE, 8.0))
+        .into()
+    }))
+    .spacing(6);
+    chips.wrap().into()
+}
+
+pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
+    let is_chief = agent.role == Role::Chief;
+    let hint = match agent.role {
+        Role::Chief => "Tell the orchestrator what to build…",
+        Role::Lead { .. } => "Message this team lead…",
+        Role::Worker { .. } => "Message this worker…",
+    };
+    // One-click starters, so an empty box is never a dead end.
+    let starters: &[&str] = if is_chief {
+        &["What needs me?", "Status report", "Plan a feature: "]
+    } else {
+        &["What are you doing?", "What is blocking you?"]
+    };
+    let starters = Row::with_children(starters.iter().map(|&label| {
+        button(text(label.trim_end_matches(": ")).size(12))
+            .padding([5, 10])
+            .style(ghost(true))
+            .on_press(Message::Input(label.to_owned()))
+            .into()
+    }))
+    .spacing(6);
+    // Stop and Send sit inside the box.
+    let editor = iced::widget::text_editor(&app.editor)
+        .placeholder(match question::pending(agent) {
+            Some(_) => "Type your answer…",
+            None => hint,
+        })
+        .on_action(Message::Edit)
+        .key_binding(move |press| {
+            keys(press, |older| {
+                at_edge(&app.editor, older) && recall(agent, &app.input, older).is_some()
+            })
+        })
+        .padding(4)
+        .size(14)
+        .style(|theme, status| {
+            let mut look = iced::widget::text_editor::default(theme, status);
+            look.background = iced::Background::Color(Color::TRANSPARENT);
+            look.border = iced::Border::default();
+            look.placeholder = MUTED;
+            look.value = TEXT;
+            look
+        });
+    let (tips, ink) = if !agent.busy {
+        ("Enter sends  ·  Shift+Enter: new line", MUTED)
+    } else if app.stop_armed(agent.id) {
+        ("Press Esc again to stop", ORANGE)
+    } else {
+        ("Enter steers  ·  Esc twice stops", MUTED)
+    };
+    let mut buttons = row![text(tips).size(SMALL).color(ink), space::horizontal()]
+        .spacing(8)
+        .align_y(Center);
+    if agent.busy {
+        buttons = buttons.push(
+            button(labeled(Icon::Stop, "Stop", RED))
+                .padding([6, 10])
+                .style(ghost(true))
+                .on_press(Message::Stop(agent.id)),
+        );
+    }
+    let can_send = !app.input.trim().is_empty() || !app.images.is_empty();
+    buttons = buttons.push(
+        button(center(icon(
+            Icon::Send,
+            15.0,
+            if can_send { Color::BLACK } else { MUTED },
+        )))
+        .width(34)
+        .height(34)
+        .padding(0)
+        .style(solid(VIOLET))
+        .on_press_maybe(can_send.then_some(Message::Send)),
+    );
+    let mut writing = column![].spacing(8);
+    if !app.images.is_empty() {
+        writing = writing.push(chips(&app.images));
+    }
+    let edge = if can_send {
+        VIOLET.scale_alpha(0.6)
+    } else {
+        LINE
+    };
+    let composer = container(
+        writing
+            .push(container(editor).max_height(170).clip(true))
+            .push(buttons),
+    )
+    .width(Fill)
+    .padding(10)
+    .style(panel(BG, edge, 14.0));
+    column![starters, composer].spacing(10).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelSpec;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Physical};
+    use iced::widget::text_editor::Status;
+
+    /// A key press in the focused message box.
+    fn press(key: Key, code: Code, modifiers: Modifiers, text: &str) -> KeyPress {
+        KeyPress {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(code),
+            modifiers,
+            text: Some(text.into()),
+            status: Status::Focused { is_hovered: false },
+        }
+    }
+
+    fn v(modifiers: Modifiers, text: &str) -> KeyPress {
+        press(Key::Character("v".into()), Code::KeyV, modifiers, text)
+    }
+
+    fn enter(modifiers: Modifiers) -> KeyPress {
+        press(Key::Named(Named::Enter), Code::Enter, modifiers, "\r")
+    }
+
+    fn up() -> KeyPress {
+        let arrow = press(
+            Key::Named(Named::ArrowUp),
+            Code::ArrowUp,
+            Modifiers::empty(),
+            "",
+        );
+        KeyPress {
+            text: None,
+            ..arrow
+        }
+    }
+
+    fn pressed(key: KeyPress) -> Option<Binding<Message>> {
+        keys(key, |_| false)
+    }
+
+    #[test]
+    fn ctrl_v_asks_for_a_paste() {
+        // Windows sends a control character as the text of Ctrl+V.
+        let binding = pressed(v(Modifiers::COMMAND, "\u{16}"));
+        assert!(matches!(binding, Some(Binding::Custom(Message::PasteKey))));
+    }
+
+    #[test]
+    fn plain_v_is_typed() {
+        let binding = pressed(v(Modifiers::empty(), "v"));
+        assert!(matches!(binding, Some(Binding::Insert('v'))));
+    }
+
+    #[test]
+    fn enter_and_ctrl_enter_send_and_shift_enter_does_not() {
+        for modifiers in [Modifiers::empty(), Modifiers::COMMAND] {
+            let binding = pressed(enter(modifiers));
+            assert!(matches!(binding, Some(Binding::Custom(Message::Send))));
+        }
+        let binding = pressed(enter(Modifiers::SHIFT));
+        assert!(matches!(binding, Some(Binding::Enter)));
+    }
+
+    #[test]
+    fn up_recalls_only_when_it_may() {
+        let binding = keys(up(), |older| older);
+        assert!(matches!(
+            binding,
+            Some(Binding::Custom(Message::Recall(true)))
+        ));
+        assert!(matches!(pressed(up()), Some(Binding::Move(_))));
+    }
+
+    #[test]
+    fn up_and_down_walk_what_the_user_said() {
+        let spec = ModelSpec::parse("claude:haiku").unwrap();
+        let mut agent = Agent::new(1, "chief".into(), Role::Chief, spec, Default::default());
+        assert_eq!(recall(&agent, "", true), None);
+        for (who, words) in [
+            (Who::User, "first"),
+            (Who::Agent, "reply"),
+            (Who::User, "second"),
+            (Who::User, "first"),
+        ] {
+            agent.push(who, words);
+        }
+        let step = |now: &str, older| recall(&agent, now, older);
+        assert_eq!(step("", true).as_deref(), Some("first"));
+        assert_eq!(step("first", true).as_deref(), Some("second"));
+        // The oldest stays, and what was typed is never thrown away.
+        assert_eq!(step("second", true), None);
+        assert_eq!(step("half typed", true), None);
+        assert_eq!(step("second", false).as_deref(), Some("first"));
+        assert_eq!(step("first", false).as_deref(), Some(""));
+        assert_eq!(step("", false), None);
+    }
+
+    #[test]
+    fn the_edge_is_found_in_arabic_too() {
+        use iced::widget::text_editor::{Action, Motion};
+        // The cursor's column and a line's length are both in bytes.
+        let mut editor = Content::with_text("مرحبا\nسطر ثان");
+        editor.perform(Action::Move(Motion::DocumentEnd));
+        assert!(at_edge(&editor, true) && at_edge(&editor, false));
+        // Right-to-left words: back is to the right.
+        editor.perform(Action::Move(Motion::Right));
+        assert!(!at_edge(&editor, true));
+    }
+
+    #[test]
+    fn up_inside_a_message_only_moves() {
+        use iced::widget::text_editor::{Action, Motion};
+        let mut editor = Content::with_text("one\ntwo\nthree");
+        editor.perform(Action::Move(Motion::DocumentEnd));
+        assert!(at_edge(&editor, true) && at_edge(&editor, false));
+        editor.perform(Action::Move(Motion::Up));
+        assert!(!at_edge(&editor, true) && !at_edge(&editor, false));
+        editor.perform(Action::Move(Motion::Up));
+        assert!(at_edge(&editor, true) && !at_edge(&editor, false));
+    }
+}

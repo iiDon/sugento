@@ -3,12 +3,17 @@
 //!
 //! - Windows: a job object. It also ends the tree when the app dies.
 //! - macOS and Linux: a process group, plus the descendants that left it.
-//!   Neither ends with a crashed app.
+//!   Neither ends with a crashed app; the next start does (see `leftovers`).
 
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::process::{Child, Command};
+
+use super::leftovers;
+
+#[cfg(unix)]
+pub(super) use platform::end;
 
 /// A handle shared by the app, which kills, and the turn, which spawns.
 /// Dropping the last handle kills the tree too, unless it was released.
@@ -19,6 +24,8 @@ pub struct Tree(Arc<Mutex<Inner>>);
 struct Inner {
     killed: bool,
     held: Option<platform::Held>,
+    /// For the next start, should the app die now. Dropped after `held`.
+    note: Option<leftovers::Note>,
 }
 
 impl Tree {
@@ -35,6 +42,7 @@ impl Tree {
         }
         let (child, held) = platform::spawn(command)?;
         inner.held = Some(held);
+        inner.note = leftovers::note(child.id());
         Ok(child)
     }
 
@@ -44,13 +52,16 @@ impl Tree {
         inner.killed = true;
         // Dropping is what kills.
         inner.held = None;
+        inner.note = None;
     }
 
     /// The tool ended by itself: what it left running on purpose stays.
     pub fn release(&self) {
-        if let Some(held) = self.lock().held.take() {
+        let mut inner = self.lock();
+        if let Some(held) = inner.held.take() {
             held.release();
         }
+        inner.note = None;
     }
 }
 
@@ -299,6 +310,13 @@ mod platform {
             for pid in found {
                 signal(pid, SIGKILL);
             }
+        }
+    }
+
+    /// Ends the tree under `pid`, which the caller has proved is one of ours.
+    pub fn end(pid: u32) {
+        if let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 1) {
+            drop(Held(pid));
         }
     }
 

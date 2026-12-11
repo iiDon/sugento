@@ -65,6 +65,8 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// A second Escape this soon after the first stops the open agent.
+const ESC_AGAIN: Duration = Duration::from_secs(2);
 /// How long the "a worker is born" effect on the map lasts.
 const BIRTH: Duration = Duration::from_millis(2500);
 /// Seconds into that effect at which the new card lands on the board.
@@ -580,6 +582,8 @@ pub enum Message {
     Usage(Vec<usage::ToolUsage>),
     /// Turn reading the subscriptions' usage on or off.
     ToggleUsage,
+    /// Switch between the chat view and the one it replaces.
+    ToggleOldChat,
     /// Show or hide the map with the orchestrator and team leads.
     ToggleMap,
     /// The window got a new size.
@@ -612,6 +616,8 @@ pub enum Message {
     SelectAgent(AgentId),
     Input(String),
     Send,
+    /// Up (`true`) or Down in the message box: an earlier message of the user.
+    Recall(bool),
     /// Ctrl+V in the message box: attach an image, or paste text.
     PasteKey,
     /// The clipboard's text, for a normal paste.
@@ -646,11 +652,13 @@ pub struct App {
     pub input: String,
     /// The message box of the chat: several lines, with a cursor.
     pub editor: iced::widget::text_editor::Content,
-    /// The selectable text of the messages in the open chat.
+    /// The selectable text of the messages, for the old chat view.
     pub texts: select::Texts,
-    /// Set when the new chat rows are switched on (`SUGENTO_CHAT_ROWS=1`):
-    /// where they are scrolled to and how tall they came out.
-    pub chat_rows: Option<ui::chat::View>,
+    /// What the chat keeps between frames: where it is scrolled to, how tall
+    /// its messages came out and their selectable words.
+    pub chat_rows: ui::chat::View,
+    /// The agent and time of a first Escape that waits for its second.
+    escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -808,9 +816,8 @@ impl App {
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
             texts: Default::default(),
-            chat_rows: std::env::var_os("SUGENTO_CHAT_ROWS")
-                .is_some_and(|set| set == "1")
-                .then(Default::default),
+            chat_rows: Default::default(),
+            escaped: None,
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -986,6 +993,8 @@ impl App {
         let recovered = if demo {
             Task::none()
         } else {
+            // Before any session is resumed, so none ever has two writers.
+            end_leftovers(&app.state.projects);
             app.restart_cut_turns()
         };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.
@@ -1091,6 +1100,8 @@ impl App {
         let escape = iced::event::listen_with(|event, _status, _window| match event {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                // A held key must not count as two presses.
+                repeat: false,
                 ..
             }) => Some(Message::Escape),
             iced::Event::Mouse(
@@ -1885,10 +1896,13 @@ impl App {
             .and_then(|index| self.state.projects.get(index))
             .zip(self.selected)
             .and_then(|(project, id)| project.agent(id));
-        let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
-        self.texts
-            .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
-        ui::chat::sync(self);
+        if self.state.old_chat {
+            let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
+            self.texts
+                .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
+        } else {
+            ui::chat::sync(self);
+        }
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
@@ -1939,6 +1953,7 @@ impl App {
                     | Message::OpenAgent(_)
                     | Message::ShowPage(_)
                     | Message::Edit(_)
+                    | Message::Recall(_)
                     | Message::PasteKey
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
@@ -2297,6 +2312,13 @@ impl App {
                 self.usage = usage;
                 Task::none()
             }
+            Message::ToggleOldChat => {
+                self.state.old_chat = !self.state.old_chat;
+                // Where the one view was scrolled means nothing to the other.
+                self.chat_rows = Default::default();
+                self.save();
+                Task::none()
+            }
             Message::ToggleUsage => {
                 self.state.show_usage = !self.state.show_usage;
                 self.save();
@@ -2431,8 +2453,16 @@ impl App {
                     self.popup = None;
                 } else if self.settings.is_some() {
                     self.settings = None;
-                } else if self.page == Page::Plan {
+                } else if self.page == Page::Plan && self.plan_view.selected.is_some() {
                     self.plan_view.selected = None;
+                } else if let Some(id) = self.stoppable() {
+                    // One Escape is easily meant for something else (leaving
+                    // the box, closing an input method), so it takes two.
+                    if self.stop_armed(id) {
+                        self.escaped = None;
+                        return self.update(Message::Stop(id));
+                    }
+                    self.escaped = Some((id, Instant::now()));
                 }
                 Task::none()
             }
@@ -2747,6 +2777,7 @@ impl App {
                     state
                 });
                 self.demo = false;
+                end_leftovers(&self.state.projects);
                 self.reset_screen();
                 Task::perform(setup::check_all(), Message::ToolsChecked)
             }
@@ -2817,6 +2848,19 @@ impl App {
                 self.input = self.editor.text().trim_end_matches('\n').to_owned();
                 Task::none()
             }
+            Message::Recall(older) => {
+                let words = self
+                    .state
+                    .current
+                    .and_then(|index| self.state.projects.get(index))
+                    .zip(self.selected)
+                    .and_then(|(project, id)| project.agent(id))
+                    .and_then(|agent| ui::chat::recall(agent, &self.input, older));
+                match words {
+                    Some(words) => self.update(Message::Input(words)),
+                    None => Task::none(),
+                }
+            }
             Message::PasteKey => match paste::clipboard_image() {
                 Some(image) => {
                     if self.images.len() < paste::MAX_IMAGES {
@@ -2850,15 +2894,11 @@ impl App {
                 Task::none()
             }
             Message::ChatScrolled(from_end, height) => {
-                if let Some(view) = &mut self.chat_rows {
-                    view.scrolled(from_end, height);
-                }
+                self.chat_rows.scrolled(from_end, height);
                 Task::none()
             }
             Message::ChatMeasured(agent, key, height) => {
-                if let Some(view) = &mut self.chat_rows {
-                    view.measured(agent, key, height);
-                }
+                self.chat_rows.measured(agent, key, height);
                 ui::chat::follow(self)
             }
             Message::Chat(event) => ui::chat::update(self, event),
@@ -3354,6 +3394,22 @@ impl App {
         self.selected = chief_id;
         self.form = None;
         self.save();
+    }
+
+    /// Whether the next Escape stops this agent: one was just pressed.
+    pub fn stop_armed(&self, agent: AgentId) -> bool {
+        self.escaped
+            .is_some_and(|(id, at)| id == agent && at.elapsed() < ESC_AGAIN)
+    }
+
+    /// The agent Escape stops: the one whose chat is open, while it works.
+    fn stoppable(&self) -> Option<AgentId> {
+        if self.demo || self.form.is_some() || !self.state.chat_open {
+            return None;
+        }
+        let project = self.state.projects.get(self.state.current?)?;
+        let agent = project.agent(self.selected?)?;
+        agent.busy.then_some(agent.id)
     }
 
     /// The user wrote to the picked agent.
@@ -5459,6 +5515,20 @@ enum Halt {
     App,
 }
 
+/// Ends the agent processes a crashed run left behind, and from now on notes
+/// the ones this run starts. Only those working in a project's worktrees.
+fn end_leftovers(projects: &[Project]) {
+    let Some(folder) = store::folder() else {
+        return;
+    };
+    let worktrees: Vec<PathBuf> = projects
+        .iter()
+        .flat_map(|project| &project.repos)
+        .filter_map(|repo| Some(repo.path.parent()?.join(".sugento-worktrees")))
+        .collect();
+    runner::leftovers::start(folder.join("running"), &worktrees);
+}
+
 /// May this agent start a turn? Only workers count toward the limit and wait;
 /// the orchestrator and the leads never do. `team` is every agent's role and
 /// whether it is busy.
@@ -6249,6 +6319,26 @@ pub(crate) mod tests {
         let lead = app.state.projects[0].lead_of(0).unwrap();
         let mail = lead.transcript.iter().filter(|e| e.who == Who::System);
         mail.filter(|e| e.text.contains("failed 3 times")).count()
+    }
+
+    #[test]
+    fn escape_stops_only_when_pressed_twice_in_time() {
+        let mut app = test_app();
+        app.state.projects = vec![demo::state().projects.remove(0)];
+        app.state.current = Some(0);
+        app.state.chat_open = true;
+        let id = app.state.projects[0].agents[0].id;
+        app.selected = Some(id);
+        app.state.projects[0].agents[0].busy = true;
+        let busy = |app: &App| app.state.projects[0].agents[0].busy;
+        let _ = app.update(Message::Escape);
+        assert!(busy(&app) && app.stop_armed(id));
+        // Too late: this one only starts over.
+        app.escaped = Some((id, Instant::now() - ESC_AGAIN));
+        let _ = app.update(Message::Escape);
+        assert!(busy(&app));
+        let _ = app.update(Message::Escape);
+        assert!(!busy(&app) && !app.stop_armed(id));
     }
 
     #[test]
