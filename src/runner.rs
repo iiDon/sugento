@@ -147,7 +147,8 @@ fn command_with(request: &TurnRequest, notes: Option<&Path>) -> (&'static str, C
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        // No `kill_on_drop`: it would cut short the grace of `Tree::kill`.
+        // The tree itself ends what is dropped without a kill.
         // When the app itself is started from inside Claude Code, these would
         // make the child think it is a nested session.
         .env_remove("CLAUDECODE")
@@ -188,10 +189,11 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
             let _ = stdin.shutdown().await;
         });
     }
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("`{program}` gave no output stream"))?;
+    let Some(stdout) = child.stdout.take() else {
+        // Nothing kills a dropped child any more.
+        let _ = child.start_kill();
+        return Err(format!("`{program}` gave no output stream"));
+    };
     let stderr = child.stderr.take().map(|mut stream| {
         tokio::spawn(async move {
             let mut text = String::new();
