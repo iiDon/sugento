@@ -14,6 +14,7 @@ mod map;
 mod model;
 mod paste;
 mod prompts;
+mod queue;
 mod rename;
 mod runner;
 mod setup;
@@ -1614,6 +1615,15 @@ impl App {
                     self.board_at = self.home();
                     return iced::widget::operation::scroll_to(BOARD, self.home());
                 }
+                // A queued task may be free to start, say after a restart or
+                // when the user allows more workers.
+                if self.ticks % 60 == 30
+                    && !self.demo
+                    && let Some(pi) = (0..self.state.projects.len())
+                        .find(|pi| !queue::ready(&self.state.projects[*pi]).is_empty())
+                {
+                    return self.after_change(pi);
+                }
                 // Look for a newer release soon after the start, and then
                 // every six hours.
                 if self.ticks % 650_000 == 90 {
@@ -2466,6 +2476,9 @@ impl App {
                         ),
                     );
                 }
+                if let Some(issue) = card.issue {
+                    queue::cancel(&mut self.state.projects[pi], card.repo, issue);
+                }
                 self.remove_card(pi, card_id);
                 self.after_change(pi)
             }
@@ -2897,11 +2910,71 @@ impl App {
 
     /// Like `after_change`, when the user just interrupted the agent `steered`.
     fn after_change_steering(&mut self, pi: usize, steered: Option<AgentId>) -> Task<Message> {
+        let queued = self.start_queued(pi);
         if let Some(project) = self.state.projects.get_mut(pi) {
             project.refresh_cards();
         }
         self.save();
-        self.pump(pi, steered)
+        Task::batch([queued, self.pump(pi, steered)])
+    }
+
+    /// Starts a worker for every queued task that may start now.
+    fn start_queued(&mut self, pi: usize) -> Task<Message> {
+        if self.demo {
+            return Task::none();
+        }
+        let Some(project) = self.state.projects.get(pi) else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        for item in queue::ready(project) {
+            let Some(lead) = self.state.projects[pi].lead_of(item.repo).map(|a| a.id) else {
+                continue;
+            };
+            tasks.push(self.start_worker(
+                pi,
+                lead,
+                item.repo,
+                item.title,
+                item.task,
+                item.branch,
+                item.model,
+                Some(item.issue),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Spawns a worker, notes it in the queue and animates its new card.
+    #[allow(clippy::too_many_arguments)]
+    fn start_worker(
+        &mut self,
+        pi: usize,
+        lead: AgentId,
+        repo: usize,
+        title: String,
+        task: String,
+        branch: Option<String>,
+        model: Option<String>,
+        issue: Option<u64>,
+    ) -> Task<Message> {
+        let project = &mut self.state.projects[pi];
+        let before = project.cards.len();
+        let worktree = spawn_worker(project, pi, lead, repo, title, task, branch, model, issue);
+        if project.cards.len() > before
+            && let Some(card) = project.cards.last().map(|c| c.id)
+        {
+            if let Some(issue) = issue {
+                queue::started(project, repo, issue, card);
+            }
+            self.births.push(Birth {
+                project: pi,
+                lead,
+                card,
+                at: Instant::now(),
+            });
+        }
+        worktree
     }
 
     /// Starts a turn for every free agent that has messages waiting.
@@ -3131,16 +3204,40 @@ impl App {
                         agent_note(project, from, "Only team leads can start workers.");
                         continue;
                     };
-                    tasks.push(spawn_worker(
-                        project, pi, from, repo, title, task, branch, model, issue,
-                    ));
-                    if let Some(card) = self.state.projects[pi].cards.last() {
-                        self.births.push(Birth {
-                            project: pi,
-                            lead: from,
-                            card: card.id,
-                            at: Instant::now(),
-                        });
+                    if let Some(card) = issue.and_then(|n| queue::live_card(project, repo, n)) {
+                        let note = queue::taken_note(project, card);
+                        agent_note(project, from, &note);
+                        continue;
+                    }
+                    tasks
+                        .push(self.start_worker(pi, from, repo, title, task, branch, model, issue));
+                }
+                Action::Queue {
+                    title,
+                    task,
+                    issue,
+                    branch,
+                    model,
+                    files,
+                    after,
+                } => {
+                    let Role::Lead { repo } = role else {
+                        agent_note(project, from, "Only team leads can queue tasks.");
+                        continue;
+                    };
+                    let item = queue::Item {
+                        repo,
+                        issue,
+                        title,
+                        task,
+                        branch,
+                        model,
+                        files,
+                        after,
+                        ..Default::default()
+                    };
+                    if let Err(note) = queue::add(project, item) {
+                        agent_note(project, from, &note);
                     }
                 }
             }
@@ -3336,6 +3433,10 @@ impl App {
         card.needs_user = false;
         card.updated = model::now();
         let (worker, repo) = (card.worker, card.repo);
+        if let Some(issue) = card.issue {
+            let title = card.title.clone();
+            queue::merged(project, repo, issue, &title);
+        }
         project.agents.retain(|a| a.id != worker);
         let mut shipped: Vec<(u64, u64)> = project
             .cards
@@ -3424,6 +3525,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_fix: 3,
         lanes: model::default_lanes(),
         mode: Default::default(),
+        queue: Vec::new(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();

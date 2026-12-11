@@ -22,6 +22,21 @@ pub enum Action {
         #[serde(default)]
         issue: Option<u64>,
     },
+    /// Leads only: plan a task; the app starts it when it may.
+    Queue {
+        title: String,
+        task: String,
+        issue: u64,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        files: Vec<String>,
+        /// Issues that must be merged first.
+        #[serde(default)]
+        after: Vec<u64>,
+    },
     /// Send an important report to whoever the agent reports to.
     Report { text: String },
     /// A decision only the human can make.
@@ -96,6 +111,25 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(actions.len(), 2);
         assert_eq!(strip(reply), "Plan ready.");
+    }
+
+    #[test]
+    fn reads_a_queued_task() {
+        let reply = "```sugento\n[{\"do\":\"queue\",\"title\":\"t\",\"task\":\"do it\",\"issue\":7,\"files\":[\"src/ui.rs\"],\"after\":[5,6]}]\n```";
+        let (actions, errors) = parse(reply);
+        assert!(errors.is_empty());
+        assert_eq!(
+            actions,
+            vec![Action::Queue {
+                title: "t".into(),
+                task: "do it".into(),
+                issue: 7,
+                branch: None,
+                model: None,
+                files: vec!["src/ui.rs".into()],
+                after: vec![5, 6],
+            }]
+        );
     }
 
     #[test]

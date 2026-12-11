@@ -40,6 +40,7 @@ pub fn state() -> State {
         max_fix: 3,
         lanes: crate::model::default_lanes(),
         mode: Default::default(),
+        queue: Vec::new(),
     };
 
     let id = project.next();
