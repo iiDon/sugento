@@ -14,6 +14,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Screenshots are linked from the pull request, never left in the tree.
+      - name: No images under evidence/
+        if: runner.os == 'Linux'
+        run: |
+          images=$(git ls-files evidence | grep -iE '\.(png|jpe?g|gif|webp|bmp|svg)$' || true)
+          if [ -n "$images" ]; then
+            echo "Remove these images before merging:"
+            echo "$images"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Check the code formatting. Only once is enough, so Windows only.

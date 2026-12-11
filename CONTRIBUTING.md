@@ -41,7 +41,7 @@ The website is no longer in this repo. It lives in [iiDon/sugento-landing](https
 ## How pull requests are reviewed
 
 1. Keep the pull request small and focused. It should close one issue.
-2. Put evidence in the pull request: the test output, and a screenshot from `cargo run -- --demo` for anything you can see on screen.
+2. Put evidence in the pull request: the test output, and a screenshot from `cargo run -- --demo` for anything you can see on screen. CI fails while an image is under `evidence/`: commit it, link it in the pull request by that commit's SHA, then delete it in the next commit.
 3. Someone other than the author reviews it.
 4. Fix the findings and resolve each review thread.
 5. The reviewer squash-merges it. The author does not merge their own pull request.
