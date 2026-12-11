@@ -14,6 +14,92 @@ fn spec(model: &str) -> ModelSpec {
     }
 }
 
+/// Keeps the agents in step with the cards the demo moves around, so each
+/// card's state matches its column.
+pub fn sync(project: &mut Project) {
+    for card in &mut project.cards {
+        if let Some(agent) = project.agents.iter_mut().find(|a| a.id == card.worker) {
+            if agent.resume.paused_until > crate::model::now() {
+                let until = agent.resume.paused_until;
+                card.label =
+                    crate::status::State::Paused { until }.text(crate::resume::local_offset());
+                continue;
+            }
+            agent.busy = card.column == Column::Working;
+            if agent.busy {
+                agent.activity = card.label.clone();
+                agent.error.clear();
+            }
+        }
+    }
+}
+
+/// A question with no yes or no, a failed turn, a task that stopped early and
+/// one that is done without a pull request.
+fn add_states(project: &mut Project) {
+    let cards = [
+        (0, "Choose the gift card amounts", Column::NeedsYou),
+        (0, "Send the gift card by email", Column::NeedsYou),
+        (0, "Search orders by name", Column::NeedsYou),
+        (0, "Check the store docs", Column::Ready),
+        (0, "Cache the product images", Column::Working),
+    ];
+    for (index, (repo, title, column)) in cards.into_iter().enumerate() {
+        let card_id = project.next();
+        let worker_id = project.next();
+        let mut worker = Agent::new(
+            worker_id,
+            format!("worker:{card_id}"),
+            Role::Worker {
+                repo,
+                card: card_id,
+            },
+            spec("sonnet"),
+            PathBuf::new(),
+        );
+        match index {
+            0 => {
+                worker.needs_user = true;
+                worker.push(
+                    Who::Agent,
+                    "Needs you: Which amounts should the gift cards come in?",
+                );
+            }
+            1 => worker.error = "Could not reach the model: the network is down".to_owned(),
+            4 => worker.resume.paused_until = now() + 3600,
+            _ => {}
+        }
+        project.agents.push(worker);
+        project.cards.push(Card {
+            id: card_id,
+            repo,
+            title: title.to_owned(),
+            branch: crate::model::slug(title),
+            worktree: PathBuf::new(),
+            worker: worker_id,
+            issue: Some(100 + card_id),
+            pr: None,
+            column,
+            label: String::new(),
+            // These stay put (the demo only moves older ones), apart from the
+            // finished one, which must be old enough to count as done.
+            updated: if index == 3 {
+                now().saturating_sub(600)
+            } else {
+                now() + 3600
+            },
+            needs_user: index == 0,
+            needs_label: String::new(),
+            done: index == 3,
+            last_alert: String::new(),
+            fix_attempts: 0,
+            merged: false,
+            closed: false,
+            told: Vec::new(),
+        });
+    }
+}
+
 pub fn state() -> State {
     let repos = ["web", "api", "mobile"];
     let mut project = Project {
@@ -215,6 +301,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             worker: worker_id,
             issue: Some(100 + card_id),
             merged: false,
+            closed: false,
             told: Vec::new(),
             pr: (pr > 0).then(|| PrInfo {
                 number: pr,
@@ -279,6 +366,9 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             ..item(142, "Refund rules")
         },
     ]);
+    // One card for each of the other states.
+    add_states(&mut project);
+    project.refresh_cards();
     // Two more projects for the sidebar, each with its own repos and a
     // few tasks of the first one.
     let side = |name: &str, repos: [&str; 2], keep: usize| {

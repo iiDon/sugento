@@ -127,12 +127,14 @@ fn found(project: &Project, repo: usize, prs: &[PrInfo], now: u64) -> Vec<(u64, 
                 }
             }
             // The board already gave up waiting for a pull request.
-            // Not about a worker the user stopped: they know.
             None if idle
-                && !worker.stopped_by_user
                 && card.pr.is_none()
                 && !card.needs_user
-                && card.column == Column::NeedsYou
+                && worker.error.is_empty()
+                // Not paused, and not stopped by the user, who knows.
+                && crate::resume::may_start(worker)
+                && (card.column == Column::NeedsYou
+                    || card.done && card.column == Column::Ready)
                 && (card.done || now >= card.updated + SETTLE) =>
             {
                 Event::NoPr {
@@ -201,6 +203,7 @@ mod tests {
             last_alert: String::new(),
             fix_attempts: 0,
             merged: false,
+            closed: false,
             told: Vec::new(),
         }];
         project

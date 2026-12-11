@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::status;
+
 pub type AgentId = u64;
 
 /// Which command-line tool runs the agent. Each uses the subscription the
@@ -112,6 +114,12 @@ pub struct Agent {
     #[serde(default = "yes")]
     pub ready: bool,
     pub needs_user: bool,
+    /// Why the last turn failed; empty when it went well.
+    #[serde(default)]
+    pub error: String,
+    /// The last turn ended with a report to the lead.
+    #[serde(default)]
+    pub reported: bool,
     pub transcript: Vec<Entry>,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
@@ -147,6 +155,8 @@ impl Agent {
             primed: false,
             ready: true,
             needs_user: false,
+            error: String::new(),
+            reported: false,
             transcript: Vec::new(),
             inbox: VecDeque::new(),
             notes: Vec::new(),
@@ -281,6 +291,10 @@ pub struct Card {
     /// The pull request was merged. The card stays for the Shipped column.
     #[serde(default)]
     pub merged: bool,
+    /// Its folder was removed, so it closed itself. `merged` is set too, so it
+    /// rests with the finished cards.
+    #[serde(default)]
+    pub closed: bool,
     /// Events the lead and the orchestrator already heard about.
     #[serde(default)]
     pub told: Vec<String>,
@@ -465,36 +479,21 @@ impl Project {
 
     /// Works out the column and footer text of every card.
     pub fn refresh_cards(&mut self) {
-        let agents = &self.agents;
-        for card in &mut self.cards {
-            let worker = agents.iter().find(|a| a.id == card.worker);
-            // Mail waiting for a stopped worker is not work: nothing runs it.
-            let busy =
-                worker.is_some_and(|a| a.busy || (!a.inbox.is_empty() && !a.stopped_by_user));
-            let (column, label) = if card.merged {
+        status::clear_stale(self);
+        for index in 0..self.cards.len() {
+            let card = &self.cards[index];
+            let (column, label) = if card.merged && !card.closed {
                 (Column::Shipped, "Merged".to_owned())
-            } else if card.needs_user {
-                (Column::NeedsYou, card.needs_label.clone())
-            } else if busy {
-                let activity = worker.map(|a| a.activity.clone()).unwrap_or_default();
-                let label = if activity.is_empty() {
-                    "Working".to_owned()
-                } else {
-                    activity
-                };
-                (Column::Working, label)
-            } else if let Some(pr) = &card.pr {
-                let (column, label, _) = pr.placement();
-                (column, label)
-            } else if card.done && now().saturating_sub(card.updated) < PR_GRACE {
-                // The worker just finished; GitHub is asked for its pull
-                // request in a moment, so do not raise an alarm yet.
-                (Column::InReview, "Looking for the pull request".to_owned())
-            } else if card.done {
-                (Column::NeedsYou, "Finished without a PR".to_owned())
             } else {
-                (Column::NeedsYou, "Stopped early".to_owned())
+                let state = status::of_card(self, card);
+                // The card adds the "last activity" time itself.
+                let label = match &state {
+                    status::State::Working { step, .. } => step.clone(),
+                    other => other.text(crate::resume::local_offset()),
+                };
+                (state.column(), label)
             };
+            let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock.
             let waiting = column == Column::InReview && card.pr.is_none();
             if column != card.column && !(waiting && card.column == Column::InReview) {
@@ -564,7 +563,6 @@ impl Default for State {
 }
 
 /// Seconds a finished card may wait for its pull request to show up.
-const PR_GRACE: u64 = 60;
 
 pub fn now() -> u64 {
     SystemTime::now()
