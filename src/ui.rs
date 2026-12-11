@@ -9,6 +9,7 @@ use iced::{Center, Color, Element, Fill, Length, Padding};
 
 use crate::add_repo::RepoLine;
 use crate::card_design::{self, StepState};
+use crate::card_tools::Outcome;
 use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
@@ -36,11 +37,20 @@ use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
 
 /// The colour that goes with a state.
+fn outcome_color(outcome: Outcome) -> Color {
+    match outcome {
+        Outcome::Success => GREEN,
+        Outcome::Cancelled => MUTED,
+        Outcome::Failed => ORANGE,
+    }
+}
+
 fn status_color(state: &Status) -> Color {
     match state {
         Status::NeedsAnswer { .. } => RED,
         Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
+        Status::Ended(outcome) => outcome_color(*outcome),
         Status::WaitingFor { .. } | Status::StoppedByUser | Status::Closed => MUTED,
         Status::Done { .. } | Status::Idle => GREEN,
     }
@@ -643,7 +653,7 @@ fn project_list(app: &App) -> El<'_> {
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
         let waiting = status::needs_you_count(project, None);
-        let tasks = project.cards.iter().filter(|c| !c.merged).count();
+        let tasks = project.cards.iter().filter(|c| !c.is_over()).count();
         // A project with several repos opens up to show them. Clicking the
         // project shows all boards; clicking a repo shows only that one.
         let many = project.repos.len() > 1;
@@ -723,7 +733,7 @@ fn project_list(app: &App) -> El<'_> {
             let open = project
                 .cards
                 .iter()
-                .filter(|c| c.repo == place && !c.merged)
+                .filter(|c| c.repo == place && !c.is_over())
                 .count();
             // The dot says what the repo's team lead is doing.
             let state = project
@@ -1030,7 +1040,7 @@ fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
     };
     let (mut problems, mut stopped) = (0, 0);
     for card in &project.cards {
-        if card.merged || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
+        if card.is_over() || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
             continue;
         }
         let state = status::of_card(project, card);
@@ -1164,7 +1174,7 @@ fn card_h(item: &Card) -> f32 {
 }
 
 fn life_h(item: &Card) -> f32 {
-    if item.merged { 0.0 } else { LIFE_H }
+    if item.is_over() { 0.0 } else { LIFE_H }
 }
 
 /// One line cut with an ellipsis to what the width it gets can hold.
@@ -1199,7 +1209,7 @@ fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
         ),
     };
     let time = project
-        .column_of(item.kind)
+        .column_for(item)
         .and_then(|column| card_design::in_column(&column.name, item.updated, now))
         .unwrap_or_default();
     container(
@@ -1285,21 +1295,16 @@ enum Item<'a> {
 
 /// What a lane shows, top to bottom, each with its id. The newest arrival
 /// is on top.
-fn lane_items<'a>(
-    app: &App,
-    project: &'a Project,
-    repo: usize,
-    lane: Lane,
-) -> Vec<(u64, Item<'a>)> {
+fn lane_items<'a>(app: &App, project: &'a Project, repo: usize, lane: u64) -> Vec<(u64, Item<'a>)> {
     let mut all: Vec<(u64, u64, Item<'a>)> = project
         .cards
         .iter()
-        .filter(|c| c.repo == repo && c.kind == lane && app.reveal(c.id) > 0.0)
+        .filter(|c| c.repo == repo && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
-    for (id, updated, title, t, to) in app.ghosts(repo, lane) {
+    for (id, updated, title, t, to, shipped) in app.ghosts(repo, lane) {
         let how = match to {
-            Some(Lane::Shipped) => Left::Shipped,
+            Some(_) if shipped => Left::Shipped,
             Some(_) => Left::Moved,
             None => Left::Removed,
         };
@@ -1307,6 +1312,11 @@ fn lane_items<'a>(
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     all.into_iter().map(|(_, id, item)| (id, item)).collect()
+}
+
+/// Whether the card sits in the column with this id.
+fn in_lane(project: &Project, card: &Card, lane: u64) -> bool {
+    project.column_for(card).is_some_and(|at| at.id == lane)
 }
 
 /// How far a card has opened in its place (0 to 1).
@@ -1342,14 +1352,14 @@ fn slot_of(
     board_width: f32,
     lane_h: f32,
     repo: usize,
-    lane: Lane,
+    lane: u64,
     card: Option<u64>,
 ) -> Option<iced::Rectangle> {
-    let lanes: Vec<Lane> = project
+    let lanes: Vec<u64> = project
         .columns
         .iter()
         .filter(|l| project.shows(l))
-        .map(|l| l.kind)
+        .map(|l| l.id)
         .collect();
     let (lane_width, _) = column_width(board_width - 2.0, lanes.len());
     let place = shown.iter().position(|&r| r == repo)? as f32;
@@ -1398,7 +1408,7 @@ fn sparks(
             board_width,
             lane_h,
             repo,
-            Lane::Working,
+            project.column_of(Lane::Working).map_or(0, |at| at.id),
             None,
         ) else {
             continue;
@@ -1443,7 +1453,7 @@ fn sparks(
             slot,
             fly,
             open,
-            color: column_color(to),
+            color: project.column(to).map_or(MUTED, |at| column_color(at.kind)),
         });
     }
     let mut cheers = Vec::new();
@@ -1946,7 +1956,10 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let status: El<'a> = match (card, issue.open) {
                 (_, false) => pill("Done".to_owned(), VIOLET),
                 (Some(card), true) => {
-                    pill(project.column_title(card.kind), column_color(card.kind))
+                    let name = project
+                        .column_for(card)
+                        .map_or_else(String::new, |at| at.name.clone());
+                    pill(name, column_color(card.kind))
                 }
                 (None, true) if issue.sub_done > 0 => pill("In progress".to_owned(), ORANGE),
                 (None, true) => pill("Todo".to_owned(), GREEN),
@@ -2239,13 +2252,13 @@ fn map_canvas<'a>(
         let moons = project
             .cards
             .iter()
-            .filter(|c| c.repo == index && !c.merged)
+            .filter(|c| c.repo == index && !c.is_over())
             .map(|c| column_color(c.kind))
             .collect();
         let workers = project
             .cards
             .iter()
-            .filter(|c| c.repo == index && !c.merged)
+            .filter(|c| c.repo == index && !c.is_over())
             .count();
         leads.push(Node {
             id: agent.id,
@@ -2350,17 +2363,17 @@ fn board<'a>(
     // `corners` says which top corners of the board this lane touches, so
     // its title bar follows the round frame; `last` lanes take what is left.
     let lane_view = |setup: &'a BoardColumn, corners: (bool, bool), last: bool| -> El<'a> {
-        let lane = setup.kind;
+        let (lane, kind) = (setup.id, setup.kind);
         let items = lane_items(app, project, repo, lane);
         let count = items
             .iter()
             .filter(|(_, item)| matches!(item, Item::Card(_)))
             .count();
-        let tint = column_color(lane);
+        let tint = column_color(kind);
         // The title lights up when a card arrives in this column.
         let flash = app
             .lane_flash(repo, lane)
-            .max(if lane == Lane::Working { lit } else { 0.0 });
+            .max(if kind == Lane::Working { lit } else { 0.0 });
         let head = container(
             row![
                 // A dot with a soft ring in the column's colour.
@@ -2383,7 +2396,7 @@ fn board<'a>(
                 container(lane_count(
                     project,
                     &[repo],
-                    lane,
+                    kind,
                     count,
                     mix(TEXT, tint, 0.5 + 0.5 * flash)
                 ))
@@ -2544,18 +2557,18 @@ fn plain_items<'a>(
     app: &App,
     project: &'a Project,
     repos: &[usize],
-    lane: Lane,
+    lane: u64,
 ) -> Vec<(u64, Item<'a>)> {
     let mut all: Vec<(u64, u64, Item<'a>)> = project
         .cards
         .iter()
-        .filter(|c| repos.contains(&c.repo) && c.kind == lane && app.reveal(c.id) > 0.0)
+        .filter(|c| repos.contains(&c.repo) && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for &repo in repos {
-        for (id, updated, title, t, to) in app.ghosts(repo, lane) {
+        for (id, updated, title, t, to, shipped) in app.ghosts(repo, lane) {
             let how = match to {
-                Some(Lane::Shipped) => Left::Shipped,
+                Some(_) if shipped => Left::Shipped,
                 Some(_) => Left::Moved,
                 None => Left::Removed,
             };
@@ -2590,8 +2603,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         };
         let mut lanes = Row::new().width(wide).height(Fill);
         for (place, setup) in shown.iter().enumerate() {
-            let lane = setup.kind;
-            let tint = column_color(lane);
+            let (lane, kind) = (setup.id, setup.kind);
+            let tint = column_color(kind);
             let items = plain_items(app, project, &repos, lane);
             let cards_here = items
                 .iter()
@@ -2623,7 +2636,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     container(lane_count(
                         project,
                         &repos,
-                        lane,
+                        kind,
                         cards_here,
                         mix(TEXT, tint, 0.5 + 0.5 * flash)
                     ))
@@ -2697,8 +2710,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             );
         }
         // Where a card sits in this layout, measured before zoom.
-        let slot = |lane: Lane, card: u64| -> Option<iced::Rectangle> {
-            let place = shown.iter().position(|setup| setup.kind == lane)? as f32;
+        let slot = |lane: u64, card: u64| -> Option<iced::Rectangle> {
+            let place = shown.iter().position(|setup| setup.id == lane)? as f32;
             let items = plain_items(app, project, &repos, lane);
             let index = items.iter().position(|(id, _)| *id == card)?;
             let above: f32 = items[..index]
@@ -2736,7 +2749,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 slot: end,
                 fly,
                 open,
-                color: column_color(to),
+                color: project.column(to).map_or(MUTED, |at| column_color(at.kind)),
             });
         }
         let effects = canvas(Sparks {
@@ -3011,6 +3024,10 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         item.label.clone()
     };
     let mut foot = Row::new().spacing(z(8.0)).align_y(Center);
+    let ended = item.marks.ended.as_ref();
+    if let Some(ended) = ended {
+        foot = foot.push(outcome_badge(ended.outcome));
+    }
     if working || reviewing || item.kind == Lane::InReview {
         foot = foot.push(
             canvas(Spinner {
@@ -3061,7 +3078,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             })
             .on_press(Message::Merge(item.id)),
         );
-    } else if item.pr.is_none() && item.issue.is_none() {
+    } else if item.pr.is_none() && item.issue.is_none() && ended.is_none() {
         // Room for the time only when there are no numbers to show.
         foot = foot.push(
             text(ago(item.updated))
@@ -3081,7 +3098,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             state.attention(),
             Some(Attention::NeedsYou | Attention::Problem)
         ) || state == Status::StoppedByUser;
-        stuck && !item.merged
+        stuck && !item.is_over()
     });
     let (top, foot) = match waiting_on_you {
         None => (top, foot),
@@ -3192,7 +3209,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(item, accent));
     }
-    if !item.merged {
+    if !item.is_over() {
         body = body.push(life_line(project, item));
     }
     let body = body
@@ -3236,6 +3253,21 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         face.into()
     }
+}
+
+/// "Success", "Cancelled" or "Failed" on an ended card.
+fn outcome_badge<'a>(outcome: Outcome) -> El<'a> {
+    let tint = outcome_color(outcome);
+    container(
+        text(outcome.word())
+            .size(z(11.0))
+            .font(bold())
+            .color(tint)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([z(1.0), z(6.0)])
+    .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 6.0))
+    .into()
 }
 
 // ----------------------------------------------------------- card popup
@@ -3373,6 +3405,7 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
         }
         Status::Done { .. } => say("Finished. Nothing for you to do.", Next::Chat),
         Status::Closed | Status::Idle => say("Nothing is running right now.", Next::Chat),
+        Status::Ended(_) => (item.label.clone(), Next::Chat),
     }
 }
 
@@ -3400,13 +3433,22 @@ fn card_popup<'a>(
         })
     };
 
+    let mut pills = Row::new().spacing(8).align_y(Center).push(pill(
+        project
+            .column_for(item)
+            .map_or_else(String::new, |at| at.name.clone()),
+        accent,
+    ));
+    if let Some(ended) = &item.marks.ended {
+        pills = pills.push(pill(
+            ended.outcome.word().to_owned(),
+            outcome_color(ended.outcome),
+        ));
+    }
     let head = row![
-        column![
-            row![pill(project.column_title(item.kind), accent)],
-            text(&item.title).size(20).font(bold()),
-        ]
-        .spacing(10)
-        .width(Fill),
+        column![pills, text(&item.title).size(20).font(bold()),]
+            .spacing(10)
+            .width(Fill),
         icon_button(Icon::Close, Message::ClosePopup),
     ]
     .spacing(12);
@@ -3569,6 +3611,14 @@ fn card_popup<'a>(
         body = body.push(hline()).push(thread);
     }
     body = body.push(hline()).push(activity);
+    if !item.marks.history.is_empty() {
+        let mut past = column![section("HISTORY")].spacing(6).padding([0, 10]);
+        for entry in item.marks.history.iter().rev().take(6) {
+            let line = format!("{} · {}", ago(entry.at), entry.text);
+            past = past.push(text(line).size(12).color(MUTED).width(Fill));
+        }
+        body = body.push(hline()).push(past);
+    }
 
     let state = status::of_card(project, item);
     let ready_pr = item.kind == Lane::Ready && item.pr.is_some();
@@ -3655,13 +3705,13 @@ fn card_popup<'a>(
 
     // Destructive actions sit apart at the bottom, with what they do.
     let mut actions = Row::new().spacing(10).align_y(Center);
-    let about = if item.merged {
+    let about = if item.is_over() {
         "Remove card clears it from the board."
     } else {
         "Cancel task stops the worker. Remove card clears it from the board."
     };
     actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
-    if !item.merged {
+    if !item.is_over() {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
         actions = actions.push(
@@ -4642,7 +4692,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     });
     let (above, below) = chat::extras(app, agent, &status, &speaker, help);
     let log: El<'a> = if let Some(view) = &app.chat_rows {
-        chat::log(app, view, agent, &speaker, above, below)
+        chat::log(app, view, project, agent, &speaker, above, below)
     } else {
         let mut log = Column::new().spacing(14).padding(PAD).extend(above);
         // The tool calls of the running turn are the last steps of the chat.

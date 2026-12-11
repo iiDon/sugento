@@ -526,12 +526,21 @@ pub struct Card {
     /// What the agents put on the card: steps and more.
     #[serde(default)]
     pub design: crate::card_design::Design,
+    /// How a lead ended the task, and what happened to the card.
+    #[serde(default)]
+    pub marks: crate::card_tools::Marks,
 }
 
 impl Card {
-    /// The worker's task is over: it said `done`, or sent its report.
+    /// The worker's task is over: it said `done`, sent its report, or its
+    /// lead ended it.
     pub fn is_finished(&self) -> bool {
-        self.done || self.finished == Some(true)
+        self.done || self.finished == Some(true) || self.marks.ended.is_some()
+    }
+
+    /// Nothing more happens to it by itself: merged, or ended by its lead.
+    pub fn is_over(&self) -> bool {
+        self.merged || self.marks.ended.is_some()
     }
 }
 
@@ -692,10 +701,40 @@ impl Project {
         names.join(", ")
     }
 
-    /// Whether the board shows this column. Closed cards rest in Shipped, so
-    /// it shows while there is one, or they would be out of sight.
+    /// Whether the board shows this column. Closed and ended cards rest in
+    /// Shipped, so it shows while there is one, or they would be out of sight.
     pub fn shows(&self, lane: &BoardColumn) -> bool {
-        lane.shown || lane.kind == Kind::Shipped && self.cards.iter().any(|c| c.closed)
+        // A card a lead put in a hidden column must not vanish.
+        let rests = |c: &Card| {
+            (c.closed || c.marks.ended.is_some() || c.marks.placed.is_some())
+                && self.column_for(c).is_some_and(|at| at.id == lane.id)
+        };
+        lane.shown || self.cards.iter().any(rests)
+    }
+
+    /// The column a card sits in: where its lead put it, else the first one
+    /// of its kind.
+    pub fn column_for(&self, card: &Card) -> Option<&BoardColumn> {
+        let marks = &card.marks;
+        let ended = marks.ended.as_ref().map(|ended| ended.column);
+        let chosen = ended.or(marks.placed.map(|placed| placed.column));
+        chosen
+            .and_then(|id| self.column(id))
+            .or_else(|| self.column_of(card.kind))
+    }
+
+    pub fn column(&self, id: u64) -> Option<&BoardColumn> {
+        self.columns.iter().find(|column| column.id == id)
+    }
+
+    /// A worker whose task its lead ended.
+    pub fn ended(&self, agent: &Agent) -> bool {
+        let Role::Worker { card, .. } = agent.role else {
+            return false;
+        };
+        self.cards
+            .iter()
+            .any(|c| c.id == card && c.marks.ended.is_some())
     }
 
     /// A worker whose card closed itself. It keeps its chat but runs nothing.
@@ -704,6 +743,12 @@ impl Project {
             return false;
         };
         self.cards.iter().any(|c| c.id == card && c.closed)
+    }
+
+    /// A worker whose task ended and that the user has not written to: it
+    /// runs nothing and holds no slot.
+    pub fn rests(&self, agent: &Agent) -> bool {
+        self.ended(agent) && !agent.inbox.iter().any(|m| m.starts_with("[from user]"))
     }
 
     /// Puts a message in an agent's inbox. Its next turn starts when it is free.
@@ -780,7 +825,9 @@ impl Project {
         status::clear_stale(self);
         for index in 0..self.cards.len() {
             let card = &self.cards[index];
-            let (column, label) = if card.merged && !card.closed {
+            let (column, label) = if let Some(ended) = &card.marks.ended {
+                (Kind::Shipped, ended.summary.clone())
+            } else if card.merged && !card.closed {
                 (Kind::Shipped, "Merged".to_owned())
             } else {
                 let state = status::of_card(self, card);
@@ -792,7 +839,10 @@ impl Project {
                 (state.kind(), label)
             };
             // A plain line from the app wins over the state's words.
-            let line = self.agent(card.worker).and_then(|worker| {
+            let worker = self
+                .agent(card.worker)
+                .filter(|_| card.marks.ended.is_none());
+            let line = worker.and_then(|worker| {
                 if worker.remove_warned {
                     Some("Unpushed work: Remove card again to remove it".to_owned())
                 } else {
@@ -801,6 +851,11 @@ impl Project {
                 }
             });
             let label = line.unwrap_or(label);
+            // A lead's move holds until the state changes to another kind.
+            let placed = card.marks.placed.filter(|placed| {
+                self.column(placed.column)
+                    .is_some_and(|at| column == placed.over || column == at.kind)
+            });
             let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock:
             // not when it ends in Done, and not on the way back.
@@ -811,6 +866,7 @@ impl Project {
             }
             card.kind = column;
             card.label = label;
+            card.marks.placed = placed;
         }
         crate::metrics::observe(self, now());
     }
