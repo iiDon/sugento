@@ -86,15 +86,17 @@ pub const MAY: [(Verb, [Reach; 3]); 9] = [
 ];
 
 /// Who may `tell` whom. Rows: the sender; columns: orchestrator, team lead,
-/// worker. Writing to yourself is never allowed.
+/// worker. Writing to yourself is never allowed. Design v2 of #124 would keep
+/// workers from the orchestrator; that is not applied and needs its own
+/// decision.
 #[rustfmt::skip]
 const SEND: [[bool; 3]; 3] = [
-    // orchestrator
-    [false, true,  true],
+    // orchestrator (there is only one, so never to its own kind)
+    [false, true, true],
     // team lead
-    [true,  false, true],
-    // worker: its own lead, other repos' leads and other workers
-    [false, true,  true],
+    [true,  true, true],
+    // worker
+    [true,  true, true],
 ];
 
 fn column(role: &Role) -> usize {
@@ -130,17 +132,10 @@ pub fn may(role: &Role, verb: Verb) -> Result<(), &'static str> {
 /// Why a message from one role to another is not allowed.
 pub fn may_send(from: &Role, to: &Role) -> Result<(), &'static str> {
     if SEND[column(from)][column(to)] {
-        return Ok(());
+        Ok(())
+    } else {
+        Err("You cannot message yourself.")
     }
-    Err(match from {
-        Role::Chief => "You cannot message yourself.",
-        Role::Lead { .. } => {
-            "A team lead cannot message another team lead. Tell the orchestrator (`chief`)."
-        }
-        Role::Worker { .. } => {
-            "A worker cannot message the orchestrator. Tell your team lead, or use `ask_user`."
-        }
-    })
 }
 
 #[cfg(test)]
@@ -181,8 +176,8 @@ mod tests {
     fn who_may_send_row_by_row() {
         let rows = [
             (CHIEF, false, true, true),
-            (LEAD, true, false, true),
-            (WORKER, false, true, true),
+            (LEAD, true, true, true),
+            (WORKER, true, true, true),
         ];
         for (from, chief, lead, worker) in rows {
             for (to, wanted) in [(CHIEF, chief), (LEAD, lead), (WORKER, worker)] {

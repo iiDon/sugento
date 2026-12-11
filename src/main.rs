@@ -4743,6 +4743,8 @@ pub(crate) mod tests {
         let worker = app.state.projects[0].cards[0].worker;
         let lead = app.state.projects[0].lead_of(0).unwrap().id;
         let chief = app.state.projects[0].chief().unwrap().id;
+        // Starting the worker left a note for the lead.
+        app.state.projects[0].agent_mut(lead).unwrap().notes.clear();
         let tell = |to: &str| Action::Tell {
             to: to.to_owned(),
             text: "hi".into(),
@@ -4756,8 +4758,13 @@ pub(crate) mod tests {
             assert_eq!(note, format!("[from system] {}", line.text));
             Some(line.text.clone())
         };
-        let why = refused(&mut app, worker, tell("chief")).unwrap();
-        assert!(why.contains("cannot message the orchestrator"), "{why}");
+        // A worker may answer the orchestrator; a lead may write to another.
+        assert_eq!(refused(&mut app, worker, tell("chief")), None);
+        let project = &app.state.projects[0];
+        let other = project.lead_of(1).unwrap().name.clone();
+        assert_eq!(refused(&mut app, lead, tell(&other)), None);
+        let peer = app.state.projects[0].lead_of(1).unwrap();
+        assert!(peer.inbox.iter().any(|mail| mail.ends_with("] hi")));
         let own = app.state.projects[0].agent(lead).unwrap().name.clone();
         let why = refused(&mut app, lead, tell(&own)).unwrap();
         assert!(why.starts_with("There is no agent"), "{why}");
