@@ -193,6 +193,9 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     })
 }
 
+/// An MCP config with no servers, for turns that get no Sugento server.
+const EMPTY_MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
+
 fn claude_command(request: &TurnRequest) -> Command {
     let mut command = Command::new("claude");
     command.args([
@@ -228,6 +231,10 @@ fn claude_command(request: &TurnRequest) -> Command {
         command.arg("--mcp-config");
         // With the same name the later file wins, so ours goes last.
         command.args(&attach.project).arg(&attach.config);
+    } else {
+        // No Sugento server: still strict, with an empty list, so the repo's
+        // .mcp.json or the user's own servers never start by themselves.
+        command.args(["--strict-mcp-config", "--mcp-config", EMPTY_MCP_CONFIG]);
     }
     command
 }
@@ -551,6 +558,39 @@ mod tests {
                 .any(|(name, value)| name == "SUGENTO_TOKEN" && value.is_none())
         );
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// Every Claude turn without Sugento's server (reviewer turns, and all
+    /// roles when SUGENTO_MCP is off) must start no MCP server at all.
+    #[test]
+    fn a_claude_turn_without_our_server_is_strict_with_an_empty_config() {
+        for full_access in [true, false] {
+            for session in [None, Some("s1".to_owned())] {
+                let request = TurnRequest {
+                    provider: Provider::Claude,
+                    model: "m".to_owned(),
+                    effort: String::new(),
+                    cwd: std::env::temp_dir(),
+                    session,
+                    prompt: String::new(),
+                    full_access,
+                    mcp: None,
+                };
+                let (_, command) = command_for(&request);
+                let args: Vec<String> = command
+                    .as_std()
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(
+                    args.iter().filter(|a| *a == "--strict-mcp-config").count(),
+                    1
+                );
+                let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+                assert_eq!(args[at + 1], r#"{"mcpServers":{}}"#);
+                assert_eq!(args.len(), at + 2, "nothing else after the config");
+            }
+        }
     }
 
     fn claude_events(lines: &[&str]) -> (Vec<RunEvent>, Option<String>) {
