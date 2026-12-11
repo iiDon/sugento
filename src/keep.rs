@@ -1,16 +1,24 @@
 //! When a pull request merges: may its worker and folder be removed?
 //!
 //! `reason` decides and is pure. `look` collects what git knows about the
-//! folder. When git cannot say, everything is kept.
+//! folder. When git cannot say, or takes too long, everything is kept.
 
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::model::PrInfo;
 
 /// A message from the lead this recent may still be what the worker is about
 /// to do.
 const FRESH: u64 = 300;
+
+/// A git call that takes longer than this (a hung remote, say) is given up.
+const GIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a look at the worker's folder found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,16 +75,60 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     command
         .args(args)
         .current_dir(folder)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
+        .env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let output = command.output().map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    run(command, GIT_LIMIT)
+}
+
+/// Runs a command and gives up on it after `limit`.
+fn run(mut command: Command, limit: Duration) -> Result<String, String> {
+    let deadline = Instant::now() + limit;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    // A helper git started may hold the pipes open, so reading has the same
+    // deadline and its thread is left behind.
+    let read = |pipe: Receiver<Vec<u8>>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| "took too long".to_owned())
+    };
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("took too long".to_owned());
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let (out, err) = (read(out)?, read(err)?);
+    if status.success() {
+        Ok(String::from_utf8_lossy(&out).into_owned())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        Err(String::from_utf8_lossy(&err).into_owned())
     }
+}
+
+/// Reads a pipe to its end on a thread, so a full pipe cannot stall git.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe
+            && pipe.read_to_end(&mut bytes).is_ok()
+        {
+            let _ = send.send(bytes);
+        }
+    });
+    receive
 }
 
 /// Looks at the worker's folder. `others` are the branches of other cards.
@@ -104,7 +156,8 @@ pub fn look(folder: &Path, branch: &str, others: &[String], prs: &[PrInfo]) -> (
     (work, other)
 }
 
-/// The local branches this worktree has been on.
+/// The local branches this worktree has been on, and those pointing at a
+/// commit it has been on: `git branch` leaves no other trace.
 fn branches(folder: &Path, own: &str, others: &[String]) -> Result<Vec<String>, String> {
     // In a plain folder git would answer for a repo further up.
     let top = git(folder, &["rev-parse", "--show-toplevel"])?;
@@ -113,9 +166,11 @@ fn branches(folder: &Path, own: &str, others: &[String]) -> Result<Vec<String>, 
         return Err("not the top of a worktree".to_owned());
     }
     // The reflog of HEAD is the worktree's own.
-    let log = git(folder, &["log", "-g", "--format=%gs", "HEAD"])?;
-    let mut been: Vec<&str> = log
-        .lines()
+    let log = git(folder, &["log", "-g", "--format=%H %gs", "HEAD"])?;
+    let (commits, moves): (HashSet<&str>, Vec<&str>) =
+        log.lines().filter_map(|line| line.split_once(' ')).unzip();
+    let mut been: Vec<&str> = moves
+        .into_iter()
         .filter_map(|line| line.strip_prefix("checkout: moving from "))
         .filter_map(|line| line.split_once(" to "))
         .flat_map(|(from, to)| [from, to])
@@ -123,14 +178,27 @@ fn branches(folder: &Path, own: &str, others: &[String]) -> Result<Vec<String>, 
     let head = git(folder, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     been.push(head.trim());
     been.push(own);
+    // The branch of the main checkout is the user's, even at such a commit.
+    let trees = git(folder, &["worktree", "list", "--porcelain"])?;
+    let users = trees
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix("branch refs/heads/"));
     let local = git(
         folder,
-        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/heads",
+        ],
     )?;
     Ok(local
         .lines()
-        .filter_map(|line| line.strip_prefix("refs/heads/"))
-        .filter(|name| been.contains(name))
+        .filter_map(|line| line.split_once(" refs/heads/"))
+        .filter(|(tip, name)| {
+            been.contains(name) || (commits.contains(tip) && users != Some(*name))
+        })
+        .map(|(_, name)| name)
         .filter(|name| *name == own || !others.iter().any(|other| other == name))
         .map(str::to_owned)
         .collect())
@@ -273,6 +341,71 @@ mod tests {
             pr(7, "x", "OPEN"),
         ];
         assert_eq!(look(&work, "task", &[], &prs), (Work::None, Some(6)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn other_branches_keep_a_worker_whose_first_pr_merged() {
+        let (root, work) = repo("merged-more");
+        commit(&work, "more");
+        // Squash merged, and the branch is gone on the remote.
+        git(&work, &["push", "-q", "origin", "task:refs/pull/5/head"]).unwrap();
+        git(&work, &["update-ref", "-d", "refs/remotes/origin/task"]).unwrap();
+        let merged = [pr(5, "task", "MERGED")];
+        let seen = || look(&work, "task", &[], &merged).0;
+        assert_eq!(seen(), Work::None);
+
+        // A second branch with a commit of its own.
+        git(&work, &["checkout", "-q", "-b", "second"]).unwrap();
+        commit(&work, "second");
+        git(&work, &["checkout", "-q", "task"]).unwrap();
+        assert_eq!(seen(), Work::Unpushed);
+        git(&work, &["branch", "-q", "-D", "second"]).unwrap();
+        assert_eq!(seen(), Work::None);
+
+        // Uncommitted files while on another branch.
+        git(&work, &["checkout", "-q", "-b", "third"]).unwrap();
+        std::fs::write(work.join("new"), "x").unwrap();
+        assert_eq!(seen(), Work::Unpushed);
+        std::fs::remove_file(work.join("new")).unwrap();
+        assert_eq!(seen(), Work::None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_branch_that_was_never_checked_out_is_not_missed() {
+        let (root, work) = repo("never");
+        commit(&work, "set aside");
+        git(&work, &["branch", "backup"]).unwrap();
+        git(&work, &["reset", "-q", "--hard", "origin/task"]).unwrap();
+        assert_eq!(look(&work, "task", &[], &[]).0, Work::Unpushed);
+        let others = ["backup".to_owned()];
+        assert_eq!(look(&work, "task", &others, &[]).0, Work::None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_branch_of_the_main_checkout_is_the_users() {
+        let (root, work) = repo("main");
+        commit(&work, "the user's");
+        let tree = root.join("tree");
+        git(&work, &["worktree", "add", "-q", "-b", "card", "../tree"]).unwrap();
+        git(&tree, &["reset", "-q", "--hard", "origin/task"]).unwrap();
+        assert_eq!(look(&tree, "card", &[], &[]).0, Work::None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_git_call_that_hangs_is_given_up() {
+        let (root, work) = repo("slow");
+        let mut command = Command::new("git");
+        command
+            .args(["-c", "alias.slow=!sleep 20", "slow"])
+            .current_dir(&work);
+        let began = Instant::now();
+        let given_up = run(command, Duration::from_millis(500));
+        assert_eq!(given_up, Err("took too long".to_owned()));
+        assert!(began.elapsed() < Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(root);
     }
 
