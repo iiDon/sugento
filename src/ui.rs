@@ -1200,7 +1200,24 @@ fn min_board(columns: usize) -> f32 {
 /// full-width forms, emoji) take two, joiners and marks take none.
 fn cells(c: char) -> usize {
     match c as u32 {
-        0x200D | 0xFE00..=0xFE0F | 0x0300..=0x036F | 0x1F3FB..=0x1F3FF => 0,
+        0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF => 0,
+        // Combining marks: Latin, Hebrew, Arabic, Thai and symbol marks.
+        0x0300..=0x036F
+        | 0x0591..=0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED
+        | 0x0E31
+        | 0x0E34..=0x0E3A
+        | 0x0E47..=0x0E4E
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF
+        | 0xFE20..=0xFE2F => 0,
         0x1100..=0x115F
         | 0x2E80..=0xA4CF
         | 0xAC00..=0xD7A3
@@ -1215,8 +1232,9 @@ fn cells(c: char) -> usize {
 }
 
 /// `title` cut to at most `max` cells, ending in an ellipsis if cut. Never
-/// cuts inside a joined emoji (or a letter with its marks): the whole group
-/// goes.
+/// cuts inside a joined emoji, or between a letter and its marks, for the
+/// scripts listed in `cells` (Latin, Hebrew, Arabic, Thai). Marks of other
+/// scripts count as a cell each, so such names may be cut a little short.
 fn cut_cells(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
     // Groups: a base character plus what joins onto it.
     let mut groups: Vec<(usize, usize)> = Vec::new(); // (start byte, cells)
@@ -6220,7 +6238,10 @@ mod tests {
         assert_eq!(cut_cells(&name, 3), "ab\u{2026}");
         assert_eq!(cut_cells(&name, 4), name);
         // Arabic letters with marks are never split from their marks.
-        assert_eq!(cut_cells("مَشروع", 3).chars().last(), Some('\u{2026}'));
+        // "مَ" is two chars but one cell, so "مَشروع" (5 cells) cuts at 4 as
+        // "مَشر…", keeping the mark with its letter.
+        assert_eq!(cut_cells("مَشروع", 5), "مَشروع");
+        assert_eq!(cut_cells("مَشروع", 4), "مَشر\u{2026}");
     }
 
     #[test]
