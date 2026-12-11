@@ -214,6 +214,19 @@ impl Watch {
                 })
     }
 
+    /// Puts the quiet text on the card, and takes it off again as soon as the
+    /// turn shows life (a stream event, CPU use) or the cap window ends.
+    fn show_quiet(&self, key: (usize, AgentId), agent: &mut Agent, now: Instant) {
+        match self.quiet_text(key, now) {
+            Some(text) => {
+                if agent.activity != text {
+                    agent.activity = text;
+                }
+            }
+            None => clear_quiet(agent),
+        }
+    }
+
     /// The card's words for a turn that has been silent a while.
     fn quiet_text(&self, key: (usize, AgentId), now: Instant) -> Option<String> {
         let (quiet, tool) = self.quiet(key, now)?;
@@ -587,12 +600,8 @@ impl App {
             }
             // A quiet turn says so on its card instead of looking dead.
             for agent in &mut self.state.projects[pi].agents {
-                if agent.busy
-                    && !agent.stopped_by_user
-                    && let Some(text) = self.watch.quiet_text((pi, agent.id), now)
-                    && agent.activity != text
-                {
-                    agent.activity = text;
+                if agent.busy && !agent.stopped_by_user {
+                    self.watch.show_quiet((pi, agent.id), agent, now);
                 }
             }
             let project = &self.state.projects[pi];
@@ -906,6 +915,33 @@ mod tests {
         let mut worker = worker.clone();
         clear_quiet(&mut worker);
         assert!(worker.activity.is_empty());
+    }
+
+    #[test]
+    fn the_quiet_text_goes_when_cpu_shows_life_or_the_cap_window_ends() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        let mut agent = lead(&demo());
+        watch.observe((0, 1), Some(1), true, start);
+        watch.tool((0, 1), 1, "t", true, start);
+        watch.show_quiet((0, 1), &mut agent, start + 6 * MINUTE);
+        assert_eq!(agent.activity, "Quiet for 6 min, tool still running");
+        // No stream event, but the build uses CPU.
+        watch.cpu((0, 1), 1, Duration::from_secs(1), start + 6 * MINUTE);
+        watch.cpu((0, 1), 1, Duration::from_secs(9), start + 7 * MINUTE);
+        watch.show_quiet((0, 1), &mut agent, start + 7 * MINUTE);
+        assert!(agent.activity.is_empty(), "{}", agent.activity);
+
+        // The cap text goes once the hour has passed.
+        let mut watch = Watch::default();
+        watch.observe((0, 1), Some(1), true, start);
+        for n in 0..3 {
+            watch.interrupted((0, 1), start + n * MINUTE);
+        }
+        watch.show_quiet((0, 1), &mut agent, start + 12 * MINUTE);
+        assert_eq!(agent.activity, CAPPED_TEXT);
+        watch.show_quiet((0, 1), &mut agent, start + 70 * MINUTE);
+        assert_ne!(agent.activity, CAPPED_TEXT);
     }
 
     #[test]

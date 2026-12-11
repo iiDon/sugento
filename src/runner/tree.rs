@@ -139,6 +139,8 @@ struct Inner {
     /// What `force` needs while the stop runs.
     root: Option<platform::Root>,
     held: Option<platform::Held>,
+    /// Adds up the CPU time of processes that come and go (macOS and Linux).
+    cpu: cpu::Counter,
     /// For the next start, should the app die now. Dropped after `held`.
     note: Option<leftovers::Note>,
 }
@@ -199,7 +201,10 @@ impl Tree {
     /// The CPU time all of the tree has used so far, where the system tells.
     /// Only a rise matters: it shows something in the tree is working.
     pub fn cpu_time(&self) -> Option<Duration> {
-        self.lock().held.as_ref().and_then(platform::Held::cpu_time)
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let held = inner.held.as_ref()?;
+        held.cpu_time(&mut inner.cpu)
     }
 
     /// The tool ended by itself: what it left running on purpose stays.
@@ -209,6 +214,111 @@ impl Tree {
             held.release();
         }
         inner.note = None;
+    }
+}
+
+/// CPU time of a tree from the process list (macOS and Linux). The pieces
+/// are plain functions so that they are tested on every system.
+#[cfg_attr(windows, allow(dead_code))]
+mod cpu {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    /// Adds up CPU time over processes that start and end. A process that is
+    /// gone keeps what it used, so the total never falls.
+    #[derive(Default)]
+    pub struct Counter {
+        live: BTreeMap<i32, Duration>,
+        gone: Duration,
+    }
+
+    impl Counter {
+        pub fn total(&mut self, now: &[(i32, Duration)]) -> Duration {
+            let ended: Vec<i32> = self
+                .live
+                .keys()
+                .filter(|pid| !now.iter().any(|(p, _)| p == *pid))
+                .copied()
+                .collect();
+            for pid in ended {
+                self.gone += self.live.remove(&pid).unwrap_or_default();
+            }
+            for (pid, time) in now {
+                let seen = self.live.entry(*pid).or_default();
+                *seen = (*seen).max(*time);
+            }
+            self.gone + self.live.values().sum::<Duration>()
+        }
+    }
+
+    /// `[[dd-]hh:]mm:ss[.ff]`, as `ps` writes CPU time.
+    pub fn parse_time(text: &str) -> Option<Duration> {
+        let (days, rest) = match text.split_once('-') {
+            Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
+            None => (0, text),
+        };
+        let mut seconds = 0.0_f64;
+        for part in rest.split(':') {
+            seconds = seconds * 60.0 + part.parse::<f64>().ok()?;
+        }
+        Some(Duration::from_secs_f64(seconds + (days * 86_400) as f64))
+    }
+
+    /// The pid and CPU time of the group's members and all they started,
+    /// from `(pid, parent, group, cpu)` lines.
+    pub fn of_tree(list: &[(i32, i32, i32, Duration)], group: i32) -> Vec<(i32, Duration)> {
+        let mut ours: Vec<i32> = list.iter().filter(|p| p.2 == group).map(|p| p.0).collect();
+        loop {
+            let before = ours.len();
+            for p in list {
+                if ours.contains(&p.1) && !ours.contains(&p.0) {
+                    ours.push(p.0);
+                }
+            }
+            if ours.len() == before {
+                break;
+            }
+        }
+        list.iter()
+            .filter(|p| ours.contains(&p.0))
+            .map(|p| (p.0, p.3))
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const SECOND: Duration = Duration::from_secs(1);
+
+        #[test]
+        fn ps_times_are_read() {
+            assert_eq!(parse_time("00:00:12"), Some(12 * SECOND));
+            assert_eq!(parse_time("1:02.50"), Some(Duration::from_millis(62_500)));
+            assert_eq!(parse_time("1-02:03:04"), Some(Duration::from_secs(93_784)));
+            assert_eq!(parse_time("x"), None);
+        }
+
+        #[test]
+        fn the_tree_is_the_group_and_what_it_started() {
+            let list = [
+                (10, 1, 10, SECOND),
+                (11, 10, 10, SECOND),
+                (12, 11, 12, 2 * SECOND),
+                (20, 1, 20, 9 * SECOND),
+            ];
+            let found = of_tree(&list, 10);
+            assert_eq!(found, vec![(10, SECOND), (11, SECOND), (12, 2 * SECOND)]);
+        }
+
+        #[test]
+        fn the_total_does_not_fall_when_children_end() {
+            let mut counter = Counter::default();
+            assert_eq!(counter.total(&[(1, SECOND), (2, 3 * SECOND)]), 4 * SECOND);
+            // Process 2 ended; a new process 3 started.
+            assert_eq!(counter.total(&[(1, SECOND), (3, SECOND)]), 5 * SECOND);
+            assert_eq!(counter.total(&[(1, 2 * SECOND), (3, SECOND)]), 6 * SECOND);
+        }
     }
 }
 
@@ -327,7 +437,7 @@ mod platform {
         }
 
         /// User and kernel time of every process the job ever had.
-        pub fn cpu_time(&self) -> Option<Duration> {
+        pub fn cpu_time(&self, _: &mut super::cpu::Counter) -> Option<Duration> {
             let mut info = Accounting::default();
             // SAFETY: the pointer and size describe `info`.
             let done = unsafe {
@@ -455,9 +565,27 @@ mod platform {
     }
 
     impl Held {
-        /// Not read on this system: the tool-call limit alone applies.
-        pub fn cpu_time(&self) -> Option<Duration> {
-            None
+        /// CPU time of the group and what it started, from the process list.
+        /// Short-lived children are kept by `counter`, so the sum only rises.
+        pub fn cpu_time(&self, counter: &mut super::cpu::Counter) -> Option<Duration> {
+            let output = std::process::Command::new("ps")
+                .args(["-A", "-o", "pid=,ppid=,pgid=,time="])
+                .env("LC_ALL", "C")
+                .output()
+                .ok()?;
+            let list: Vec<(i32, i32, i32, Duration)> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut words = line.split_whitespace();
+                    Some((
+                        words.next()?.parse().ok()?,
+                        words.next()?.parse().ok()?,
+                        words.next()?.parse().ok()?,
+                        super::cpu::parse_time(words.next()?)?,
+                    ))
+                })
+                .collect();
+            Some(counter.total(&super::cpu::of_tree(&list, self.group)))
         }
     }
 
