@@ -1,4 +1,4 @@
-﻿//! Sugento: a desktop app that runs a team of coding agents.
+//! Sugento: a desktop app that runs a team of coding agents.
 //!
 //! You talk to one orchestrator per project. It hands work to a team lead per
 //! repo, and each lead starts workers that do one task each in their own git
@@ -2007,20 +2007,10 @@ impl App {
         self.refused = false;
         let task = self.update_inner(message);
         let (refused, changed) = (self.refused, repos(self) != before);
-        let open: Vec<PathBuf> = self
-            .state
-            .current
-            .and_then(|pi| self.state.projects.get(pi))
-            .map(|p| p.repos.iter().map(|r| r.path.clone()).collect())
-            .unwrap_or_default();
+        if changed {
+            self.forget_gone_repos();
+        }
         if let Some(settings) = &mut self.settings {
-            if changed {
-                // Typed names and the marker go only with a repo that is gone.
-                settings.repo_names.retain(|path, _| open.contains(path));
-                if matches!(&settings.saved, Some(Saved::Repo(path)) if !open.contains(path)) {
-                    settings.saved = None;
-                }
-            }
             if let Some(mark) = mark
                 && !refused
                 && !changed
@@ -2029,6 +2019,22 @@ impl App {
             }
         }
         task
+    }
+
+    /// Drops typed names and the marker of repos that are no longer open.
+    fn forget_gone_repos(&mut self) {
+        let open: Vec<PathBuf> = self
+            .state
+            .current
+            .and_then(|pi| self.state.projects.get(pi))
+            .map(|p| p.repos.iter().map(|r| r.path.clone()).collect())
+            .unwrap_or_default();
+        if let Some(settings) = &mut self.settings {
+            settings.repo_names.retain(|path, _| open.contains(path));
+            if matches!(&settings.saved, Some(Saved::Repo(path)) if !open.contains(path)) {
+                settings.saved = None;
+            }
+        }
     }
 
     /// The path of a repo row of the open project.
@@ -7196,6 +7202,52 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn removing_a_middle_repo_keeps_both_neighbours_typed_names() {
+        let (mut app, root, chief) = repo_app("middle", model::Mode::Autopilot);
+        ask_for_repo(&mut app, chief);
+        while app.state.projects[0].repos.len() < 3 {
+            let mut extra = app.state.projects[0].repos[0].clone();
+            extra.path = root.join(format!("extra{}", app.state.projects[0].repos.len()));
+            extra.name = format!("extra{}", app.state.projects[0].repos.len());
+            app.state.projects[0].repos.push(extra);
+        }
+        let old = app.state.projects[0].repos.clone();
+        let (a, b, c) = (
+            old[0].path.clone(),
+            old[1].path.clone(),
+            old[2].path.clone(),
+        );
+        let _ = app.update(Message::OpenSettings);
+        let _ = app.update(Message::SetRepoName(0, "typed-a".into()));
+        let _ = app.update(Message::SetRepoName(1, "typed-b".into()));
+        let _ = app.update(Message::SetRepoName(2, "typed-c".into()));
+        // Row B goes away: C moves up to row 1.
+        app.state.projects[0].repos.remove(1);
+        app.forget_gone_repos();
+        let settings = app.settings.as_ref().unwrap();
+        assert_eq!(
+            settings.repo_names.get(&a).map(String::as_str),
+            Some("typed-a")
+        );
+        assert_eq!(
+            settings.repo_names.get(&c).map(String::as_str),
+            Some("typed-c")
+        );
+        assert!(!settings.repo_names.contains_key(&b));
+        let _ = app.update(Message::SaveRepoName(1));
+        let repos = &app.state.projects[0].repos;
+        assert_eq!(repos[1].path, c);
+        assert_eq!(repos[1].name, "typed-c");
+        assert_eq!(repos[0].name, old[0].name);
+        let settings = app.settings.as_ref().unwrap();
+        assert_eq!(
+            settings.repo_names.get(&a).map(String::as_str),
+            Some("typed-a")
+        );
+        assert_eq!(settings.saved, Some(Saved::Repo(c)));
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn undo_keeps_a_folder_that_got_files() {
         let (mut app, root, chief) = repo_app("files", model::Mode::Autopilot);
