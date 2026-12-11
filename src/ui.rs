@@ -7,6 +7,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
+use crate::Left;
 use crate::add_repo::RepoLine;
 use crate::board::MIN_COLUMN;
 use crate::card_design::{self, StepState};
@@ -18,7 +19,6 @@ use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
 use crate::model::{BoardColumn, EFFORTS, ModelSpec, Profile, Provider};
-use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
@@ -34,7 +34,6 @@ use crate::words;
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
-use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
 
 /// The colour that goes with a state.
@@ -437,8 +436,47 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
         .into()
 }
 
+/// The folded usage line: each tool with its fullest meter. A tool with no
+/// meters (not read yet, or failed) shows only its name, never "0%".
+fn folded_usage(usage: &[crate::usage::ToolUsage]) -> String {
+    let parts: Vec<String> = usage
+        .iter()
+        .map(
+            |u| match u.meters.iter().map(|m| m.percent).reduce(f32::max) {
+                Some(top) => format!("{} {}%", u.tool, top.clamp(0.0, 100.0).round()),
+                None => u.tool.to_owned(),
+            },
+        )
+        .collect();
+    parts.join(" · ")
+}
+
 /// How full each subscription is: one bar per limit, and when it resets.
-fn usage_card<'a>(app: &'a App) -> El<'a> {
+fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
+    if folded {
+        // One line: the fullest meter of each tool, cut with an ellipsis
+        // (never silently clipped) when the sidebar is narrow.
+        let all = folded_usage(&app.usage);
+        // Room beside the clock, the "PLAN USAGE" label and the padding.
+        let room = (((app.state.sidebar - 190.0) / 6.0) as usize).max(6);
+        let line = row![
+            icon(Icon::Clock, 12.0, MUTED),
+            text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED),
+            space::horizontal(),
+            text(cut_cells(&all, room).into_owned())
+                .size(SMALL)
+                .color(MUTED)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(Center);
+        return container(line)
+            .width(Fill)
+            .padding([8, 12])
+            .clip(true)
+            .style(panel(BG.scale_alpha(0.45), LINE.scale_alpha(0.6), 12.0))
+            .into();
+    }
     let mut list = column![
         row![
             icon(Icon::Clock, 12.0, MUTED),
@@ -574,48 +612,6 @@ fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
         .align_y(Center)
 }
 
-/// The keys of the message box: Enter sends, and a paste is handled by the
-/// app, so an image can be attached. Every other key does its usual job.
-fn chat_key(press: KeyPress) -> Option<Binding<Message>> {
-    let enter = matches!(
-        press.key,
-        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-    );
-    if enter && !press.modifiers.shift() {
-        return Some(Binding::Custom(Message::Send));
-    }
-    match Binding::from_key_press(press) {
-        Some(Binding::Paste) => Some(Binding::Custom(Message::PasteKey)),
-        other => other,
-    }
-}
-
-/// One chip per image in the message box, each with a button to remove it.
-fn image_chips<'a>(images: &'a [PastedImage]) -> El<'a> {
-    let chips = Row::with_children(images.iter().enumerate().map(|(index, image)| {
-        let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
-            .width(20)
-            .height(20)
-            .padding(0)
-            .style(ghost(true))
-            .on_press(Message::RemoveImage(index));
-        container(
-            row![
-                icon(Icon::Image, 13.0, MUTED),
-                text(paste::label(index + 1, image)).size(12).color(TEXT),
-                remove,
-            ]
-            .spacing(7)
-            .align_y(Center),
-        )
-        .padding([3, 6])
-        .style(panel(CARD, LINE, 8.0))
-        .into()
-    }))
-    .spacing(6);
-    chips.wrap().into()
-}
-
 /// A small rounded tag, such as a status.
 fn pill<'a>(label: String, color: Color) -> El<'a> {
     container(text(label).size(SMALL).font(bold()).color(color))
@@ -649,6 +645,8 @@ fn project_list(app: &App) -> El<'_> {
         .padding([0, 6])
     ]
     .spacing(6);
+    // About how many characters fit beside the tile, the badge and the arrow.
+    let name_room = (((app.state.sidebar - 112.0) / 7.5) as usize).max(8);
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
         let waiting = status::needs_you_count(project, None);
@@ -669,22 +667,31 @@ fn project_list(app: &App) -> El<'_> {
             .center_x(30)
             .center_y(30)
             .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 9.0));
+        // The badge and the arrow take room from the name.
+        let room = name_room
+            .saturating_sub(if waiting > 0 { 4 } else { 0 } + if many { 2 } else { 0 })
+            .max(6);
         let repos = project.repos.len();
+        let sub = cut_cells(
+            &format!(
+                "{repos} {} · {tasks} {}",
+                if repos == 1 { "repo" } else { "repos" },
+                if tasks == 1 { "task" } else { "tasks" }
+            ),
+            room + room / 2,
+        )
+        .into_owned();
         let mut item = row![
             tile,
             column![
-                text(&project.name)
+                text(cut_cells(&project.name, room).into_owned())
                     .size(14)
                     .font(bold())
                     .wrapping(text::Wrapping::None),
-                text(format!(
-                    "{repos} {}  ·  {tasks} {}",
-                    if repos == 1 { "repo" } else { "repos" },
-                    if tasks == 1 { "task" } else { "tasks" }
-                ))
-                .size(SMALL)
-                .color(MUTED)
-                .wrapping(text::Wrapping::None),
+                text(sub)
+                    .size(SMALL)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(2)
             .width(Fill)
@@ -746,7 +753,7 @@ fn project_list(app: &App) -> El<'_> {
                     state.scale_alpha(0.4),
                     8.0
                 )),
-                text(&repo.name)
+                text(cut_cells(&repo.name, name_room.saturating_sub(4).max(6)).into_owned())
                     .size(13)
                     .font(if picked { bold() } else { iced::Font::DEFAULT })
                     .color(if picked { TEXT } else { MUTED })
@@ -819,13 +826,13 @@ fn project_list(app: &App) -> El<'_> {
 }
 
 /// What sits under the project list: update, usage, demo and notices.
-fn sidebar_cards(app: &App) -> Column<'_, Message> {
+fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
     let mut foot = Column::new().spacing(10);
     if let Some(release) = &app.update {
         foot = foot.push(update_card(app, release));
     }
     if !app.usage.is_empty() {
-        foot = foot.push(usage_card(app));
+        foot = foot.push(usage_card(app, fold_usage));
     }
     if app.is_demo() {
         foot = foot.push(
@@ -935,30 +942,144 @@ fn mcp_card<'a>(
         .into()
 }
 
-/// The height under the brand that fits the list and the cards apart.
-const TALL_SIDEBAR: f32 = 800.0;
+/// The least height the project list keeps when cards are pinned under it.
+const MIN_LIST: f32 = 220.0;
+
+/// Spare pixels asked for on top of `MIN_LIST` to cover wrong card guesses.
+const ESTIMATE_MARGIN: f32 = 40.0;
+
+/// How the sidebar spends its height.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum SideLayout {
+    /// List scrolls on top, cards pinned below.
+    Pinned,
+    /// Same, but the usage card is one line.
+    PinnedFolded,
+    /// No room to pin: list and cards scroll as one.
+    Scroll,
+}
+
+/// Picks the layout from the free height and the height of the cards.
+/// The list keeps `MIN_LIST`; the cards give way first. The card heights are
+/// guesses, so `ESTIMATE_MARGIN` extra room is asked for before pinning: a
+/// card that renders a little taller than its guess still leaves the list its
+/// minimum, and when in doubt the whole sidebar scrolls instead.
+fn side_layout(height: f32, cards: f32, cards_folded: f32) -> SideLayout {
+    let need = MIN_LIST + ESTIMATE_MARGIN;
+    if height - cards >= need {
+        SideLayout::Pinned
+    } else if height - cards_folded >= need {
+        SideLayout::PinnedFolded
+    } else {
+        SideLayout::Scroll
+    }
+}
+
+// Card heights in pixels. They are guesses made by eye and rounded UP: a
+// too-big guess only folds the usage card a little early. A guess that is
+// too small is absorbed by `ESTIMATE_MARGIN` in `side_layout`. The test
+// `the_list_keeps_its_minimum_for_every_mix_of_cards` checks only the
+// arithmetic on these numbers, not how tall a card really renders.
+const CARD_GAP: f32 = 10.0;
+const UPDATE_CARD: f32 = 120.0;
+const DEMO_CARD: f32 = 130.0;
+const NOTICE_CARD: f32 = 50.0;
+const MCP_CARD_BASE: f32 = 110.0;
+const MCP_LINE: f32 = 16.0;
+const USAGE_FOLDED: f32 = 34.0;
+const USAGE_HEAD: f32 = 34.0;
+const USAGE_TOOL: f32 = 30.0;
+const USAGE_METER: f32 = 46.0;
+const USAGE_NOTE: f32 = 16.0;
+
+/// What sits under the list, as plain numbers (so the sizes can be tested).
+#[derive(Default, Clone)]
+struct CardsIn {
+    update: bool,
+    demo: bool,
+    notice: bool,
+    /// Lines of each `.mcp.json` waiting for a yes.
+    mcp: Vec<usize>,
+    /// Per tool: its number of meters, and whether it has a note.
+    usage: Vec<(usize, bool)>,
+}
+
+/// A rough height of the cards under the list, whole and with usage folded.
+fn cards_estimate(c: &CardsIn) -> (f32, f32) {
+    let mut both = 0.0;
+    let mut add = |h: f32| both += h + CARD_GAP;
+    if c.update {
+        add(UPDATE_CARD);
+    }
+    if c.demo {
+        add(DEMO_CARD);
+    }
+    for lines in &c.mcp {
+        add(MCP_CARD_BASE + MCP_LINE * (*lines).min(MCP_LINES) as f32);
+    }
+    if c.notice {
+        add(NOTICE_CARD);
+    }
+    if c.usage.is_empty() {
+        return (both, both);
+    }
+    let tools: f32 = c
+        .usage
+        .iter()
+        .map(|(meters, note)| {
+            USAGE_TOOL + USAGE_METER * *meters as f32 + if *note { USAGE_NOTE } else { 0.0 }
+        })
+        .sum();
+    (
+        both + USAGE_HEAD + tools + CARD_GAP,
+        both + USAGE_FOLDED + CARD_GAP,
+    )
+}
+
+fn cards_height(app: &App) -> (f32, f32) {
+    cards_estimate(&CardsIn {
+        update: app.update.is_some(),
+        demo: app.is_demo(),
+        notice: app.notice.is_some(),
+        mcp: app.mcp_asks.iter().map(|(_, a)| a.lines.len()).collect(),
+        usage: app
+            .usage
+            .iter()
+            .map(|u| (u.meters.len(), u.note.is_some()))
+            .collect(),
+    })
+}
 
 fn sidebar(app: &App) -> El<'_> {
     let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
         .spacing(10)
         .align_y(Center);
-    // A short window has no room for cards pinned under the list: they
-    // would squeeze it to half a row. Then everything scrolls as one.
+    // The list always keeps a usable height. The cards shrink to a line
+    // first, and only a very short window scrolls everything as one.
     let middle = iced::widget::responsive(move |size| {
         let list = project_list(app);
-        let cards = sidebar_cards(app);
-        if size.height >= TALL_SIDEBAR {
-            column![scrollable(list).height(Fill), cards]
+        let (whole, folded) = cards_height(app);
+        match side_layout(size.height, whole, folded) {
+            SideLayout::Pinned | SideLayout::PinnedFolded => {
+                let fold = side_layout(size.height, whole, folded) == SideLayout::PinnedFolded;
+                column![
+                    scrollable(container(list).padding(Padding {
+                        right: 10.0,
+                        ..Padding::ZERO
+                    }))
+                    .height(Fill),
+                    sidebar_cards(app, fold)
+                ]
                 .spacing(12)
                 .into()
-        } else {
-            scrollable(column![list, cards].spacing(12))
+            }
+            SideLayout::Scroll => scrollable(column![list, sidebar_cards(app, true)].spacing(12))
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 ))
                 .spacing(2)
                 .height(Fill)
-                .into()
+                .into(),
         }
     });
     let mut body = column![middle].spacing(12).padding(14);
@@ -1049,6 +1170,78 @@ fn shown_repos(app: &App, project: &Project) -> Vec<usize> {
 fn min_board(columns: usize) -> f32 {
     // One line between columns and two pixels for the frame.
     columns.max(1) as f32 * (MIN_COLUMN + 1.0) + 1.0
+}
+
+/// How many text cells a character takes: wide characters (CJK, Hangul,
+/// full-width forms, emoji) take two, joiners and marks take none.
+fn cells(c: char) -> usize {
+    match c as u32 {
+        0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF => 0,
+        // Combining marks: Latin, Hebrew, Arabic, Thai and symbol marks.
+        0x0300..=0x036F
+        | 0x0591..=0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED
+        | 0x0E31
+        | 0x0E34..=0x0E3A
+        | 0x0E47..=0x0E4E
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF
+        | 0xFE20..=0xFE2F => 0,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// `title` cut to at most `max` cells, ending in an ellipsis if cut. Never
+/// cuts inside a joined emoji, or between a letter and its marks, for the
+/// scripts listed in `cells` (Latin, Hebrew, Arabic, Thai). Marks of other
+/// scripts count as a cell each, so such names may be cut a little short.
+fn cut_cells(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    // Groups: a base character plus what joins onto it.
+    let mut groups: Vec<(usize, usize)> = Vec::new(); // (start byte, cells)
+    let mut joined = false;
+    for (at, c) in title.char_indices() {
+        let w = cells(c);
+        if (w == 0 || joined) && !groups.is_empty() {
+            let last = groups.last_mut().unwrap();
+            last.1 = last.1.max(w);
+        } else {
+            groups.push((at, w));
+        }
+        joined = c == '\u{200D}';
+    }
+    let total: usize = groups.iter().map(|g| g.1).sum();
+    if total <= max {
+        return title.into();
+    }
+    let mut used = 0;
+    let mut end = 0;
+    for (at, w) in &groups {
+        if used + w + 1 > max {
+            break;
+        }
+        used += w;
+        end = groups
+            .iter()
+            .find(|g| g.0 > *at)
+            .map_or(title.len(), |g| g.0);
+    }
+    format!("{}\u{2026}", title[..end].trim_end()).into()
 }
 
 /// `title` cut to at most `max` characters, ending in an ellipsis if cut.
@@ -1325,22 +1518,173 @@ const PLAIN_HEAD: f32 = 44.0;
 /// Height of the hint in a lane without cards.
 const HINT_H: f32 = 60.0;
 
-/// How a card left its lane.
-#[derive(Clone, Copy, PartialEq)]
-enum Left {
-    /// To another lane: it shrinks into a spark and flies there.
-    Moved,
-    /// Merged: it celebrates in its place.
-    Shipped,
-    /// Taken off the board: it shrinks away.
-    Removed,
-}
-
 /// Something in a lane: a card, or the place a card just left.
 enum Item<'a> {
     Card(&'a Card),
     /// Title, seconds since it left, and how it left.
     Gone(String, f32, Left),
+    /// The button under the newest finished cards: how many are older, and
+    /// whether they show.
+    Older(usize, bool),
+    /// The button of a done column's archive: how many are in it, and whether
+    /// it shows.
+    Archive(usize, bool),
+    /// The field that finds an archived card.
+    Search,
+    /// An archived card, while the archive shows. It is not counted.
+    Past(&'a Card),
+}
+
+/// How many cards a done column shows before it folds the older ones.
+const NEWEST_SHOWN: usize = 5;
+/// Height of the button that folds them.
+const OLDER_H: f32 = 32.0;
+/// The id of that button's item; no card has it.
+const OLDER_ID: u64 = u64::MAX;
+const ARCHIVE_ID: u64 = u64::MAX - 1;
+const SEARCH_ID: u64 = u64::MAX - 2;
+/// Height of the field that searches the archive.
+const SEARCH_H: f32 = 32.0;
+
+/// Folds the older cards of a done column behind a button. The items are
+/// newest first; the places cards just left do not count.
+fn fold_older<'a>(
+    app: &App,
+    project: &Project,
+    lane: u64,
+    mut items: Vec<(u64, Item<'a>)>,
+) -> Vec<(u64, Item<'a>)> {
+    let done = project
+        .column(lane)
+        .is_some_and(|at| at.kind == Lane::Shipped);
+    let cards = items
+        .iter()
+        .filter(|(_, item)| matches!(item, Item::Card(_)))
+        .count();
+    let older = cards.saturating_sub(NEWEST_SHOWN);
+    if !done || older == 0 {
+        return items;
+    }
+    let open = app.older_shown(lane);
+    if !open {
+        let mut seen = 0;
+        items.retain(|(_, item)| {
+            if !matches!(item, Item::Card(_)) {
+                return true;
+            }
+            seen += 1;
+            seen <= NEWEST_SHOWN
+        });
+    }
+    items.push((OLDER_ID, Item::Older(older, open)));
+    items
+}
+
+/// Adds the archive under a done column: its button and, while it shows, the
+/// search field and the cards that match, newest first.
+fn add_archive<'a>(
+    app: &App,
+    project: &'a Project,
+    repos: &[usize],
+    lane: u64,
+    items: &mut Vec<(u64, Item<'a>)>,
+) {
+    let mut past: Vec<&Card> = project
+        .cards
+        .iter()
+        .filter(|c| {
+            c.is_archived()
+                && repos.contains(&c.repo)
+                && project.column_for(c).is_some_and(|at| at.id == lane)
+        })
+        .collect();
+    if past.is_empty() {
+        return;
+    }
+    let open = app.archive_shown(lane);
+    items.push((ARCHIVE_ID, Item::Archive(past.len(), open)));
+    if !open {
+        return;
+    }
+    items.push((SEARCH_ID, Item::Search));
+    past.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+    let words = app.archive_search.trim().to_lowercase();
+    for card in past {
+        let issue = card.issue.map_or(String::new(), |n| format!("#{n}"));
+        let text = format!("{} {} {} {issue}", card.title, card.label, card.branch);
+        if text.to_lowercase().contains(&words) {
+            items.push((card.id, Item::Past(card)));
+        }
+    }
+}
+
+/// How many cards a lane holds, the folded ones too.
+fn cards_in(items: &[(u64, Item)]) -> usize {
+    items
+        .iter()
+        .map(|(_, item)| match item {
+            Item::Card(_) => 1,
+            Item::Older(older, false) => *older,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// "Show 3 older", or the way back.
+fn older_button<'a>(lane: u64, older: usize, open: bool) -> El<'a> {
+    let words = if open {
+        "Hide older".to_owned()
+    } else {
+        format!("Show {older} older")
+    };
+    quiet_button(words, Message::ToggleOlder(lane))
+}
+
+/// "Archive (3)", which opens and closes it.
+fn archive_button<'a>(lane: u64, count: usize, open: bool) -> El<'a> {
+    let words = if open {
+        "Hide archive".to_owned()
+    } else {
+        format!("Archive ({count})")
+    };
+    quiet_button(words, Message::ToggleArchive(lane))
+}
+
+fn archive_search<'a>(app: &'a App) -> El<'a> {
+    container(
+        text_input("Search the archive…", &app.archive_search)
+            .on_input(Message::ArchiveSearch)
+            .size(z(12.0))
+            .padding(z(8.0)),
+    )
+    .height(z(SEARCH_H))
+    .into()
+}
+
+/// A wide, quiet button under a column's cards.
+fn quiet_button<'a>(words: String, press: Message) -> El<'a> {
+    button(
+        container(text(words).size(z(12.0)).color(MUTED))
+            .center_x(Fill)
+            .center_y(Fill),
+    )
+    .width(Fill)
+    .height(z(OLDER_H))
+    .padding(0)
+    .style(|_, status| {
+        let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: over.then_some(iced::Background::Color(PANEL)),
+            border: iced::Border {
+                color: LINE,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(press)
+    .into()
 }
 
 /// What a lane shows, top to bottom, each with its id. The newest arrival
@@ -1367,20 +1711,19 @@ fn plain_items<'a>(
         .iter()
         .filter(|c| repos.contains(&c.repo) && app.reveal(c.id) > 0.0)
         .filter(|c| project.column_for(c).is_some_and(|l| l.id == column))
+        .filter(|c| !c.is_archived())
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for &repo in repos {
-        for (id, updated, title, t, to, shipped) in app.ghosts(repo, column) {
-            let how = match to {
-                Some(_) if shipped => Left::Shipped,
-                Some(_) => Left::Moved,
-                None => Left::Removed,
-            };
+        for (id, updated, title, t, how) in app.ghosts(repo, column) {
             all.push((updated, id, Item::Gone(title, t, how)));
         }
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    all.into_iter().map(|(_, id, item)| (id, item)).collect()
+    let items = all.into_iter().map(|(_, id, item)| (id, item)).collect();
+    let mut items = fold_older(app, project, column, items);
+    add_archive(app, project, repos, column, &mut items);
+    items
 }
 
 /// How far a card has opened in its place (0 to 1).
@@ -1399,11 +1742,14 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
             let wait = if *how == Left::Shipped {
                 1.25
             } else {
-                SHRINK + 0.15
+                how.hold() + SHRINK + 0.15
             };
             let close = ((t - wait) / 0.45).clamp(0.0, 1.0);
             CARD_H * (1.0 - close * close * (3.0 - 2.0 * close))
         }
+        Item::Older(..) | Item::Archive(..) => OLDER_H,
+        Item::Search => SEARCH_H,
+        Item::Past(card) => card_h(card),
     }
 }
 
@@ -1494,7 +1840,7 @@ fn sparks(
             color: VIOLET,
         });
     }
-    for (repo, from, to, card, fly, open) in app.hops() {
+    for (repo, from, to, card, fly, open, how) in app.hops() {
         let start = slot_of(
             app,
             project,
@@ -1526,7 +1872,7 @@ fn sparks(
             slot,
             fly,
             open,
-            color: color_of(project, to),
+            color: hop_color(project, to, how),
         });
     }
     let mut cheers = Vec::new();
@@ -2139,10 +2485,7 @@ fn board<'a>(
     let lane_view = |lane: &columns::Lane<'a>, corners: (bool, bool), last: bool| -> El<'a> {
         let setup = lane.column;
         let items = lane_items(app, project, repo, setup.id);
-        let count = items
-            .iter()
-            .filter(|(_, item)| matches!(item, Item::Card(_)))
-            .count();
+        let count = cards_in(&items);
         let tint = column_color(setup.kind);
         // The title lights up when a card arrives in this column.
         let flash = app
@@ -2165,6 +2508,12 @@ fn board<'a>(
             let height = item_height(app, id, &item);
             match item {
                 Item::Card(card) => list = list.push(card_view(app, project, card)),
+                Item::Older(older, open) => list = list.push(older_button(setup.id, older, open)),
+                Item::Archive(count, open) => {
+                    list = list.push(archive_button(setup.id, count, open))
+                }
+                Item::Search => list = list.push(archive_search(app)),
+                Item::Past(card) => list = list.push(card_view(app, project, card)),
                 // A card that left: it shrinks into a spark right where it
                 // was. A moving one then flies off; a removed one fades.
                 Item::Gone(title, t, how) => {
@@ -2227,10 +2576,29 @@ fn board<'a>(
         .into()
 }
 
+/// The colour of the spark on its way to column `to`.
+fn hop_color(project: &Project, to: u64, how: Left) -> Color {
+    match how {
+        Left::Ended(outcome) => outcome_color(outcome),
+        _ => color_of(project, to),
+    }
+}
+
 /// A card that left its lane: it shrinks into a spark right where it was.
 /// A moving one then flies off; a removed one fades. `wide` is the card's
 /// width before zoom.
 fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wide: f32) -> El<'a> {
+    // An ended card first shows its outcome in its place, then leaves.
+    let outcome = match how {
+        Left::Ended(outcome) => Some(outcome),
+        _ => None,
+    };
+    let shown = match outcome {
+        // Success has its own celebration, drawn on top.
+        Some(outcome) if outcome != Outcome::Success => (t / how.hold() * 1.6).min(1.0),
+        _ => 0.0,
+    };
+    let t = (t - how.hold()).max(0.0);
     let k = if how == Left::Shipped {
         0.0
     } else {
@@ -2238,19 +2606,23 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     };
     let k = k * k * (3.0 - 2.0 * k);
     let fade = match how {
-        Left::Moved if t < SHRINK => 1.0,
-        Left::Moved => 0.0,
+        Left::Moved | Left::Ended(_) if t < SHRINK => 1.0,
+        Left::Moved | Left::Ended(_) => 0.0,
         Left::Removed => (1.0 - (t - SHRINK) / 0.3).clamp(0.0, 1.0),
         // The celebration is drawn on top; the place only stays open.
         Left::Shipped => 0.0,
     };
-    let tint = if how == Left::Shipped { GREEN } else { tint };
+    let tint = match outcome {
+        Some(outcome) => mix(tint, outcome_color(outcome), shown.max(k)),
+        None if how == Left::Shipped => GREEN,
+        None => tint,
+    };
     let wide = z(wide);
     let shape = container(
         text(title)
             .size(z(14.0))
             .font(bold())
-            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0)))
+            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0) * (1.0 - 0.4 * shown)))
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
@@ -2258,7 +2630,12 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     .padding(z(12.0) * (1.0 - k))
     .clip(true)
     .style(panel(
-        mix(crate::style::TASK, mix(tint, Color::WHITE, 0.5), k).scale_alpha(fade),
+        mix(
+            mix(crate::style::TASK, tint, 0.28 * shown),
+            mix(tint, Color::WHITE, 0.5),
+            k,
+        )
+        .scale_alpha(fade),
         tint.scale_alpha(fade),
         12.0 - 6.0 * k,
     ));
@@ -2294,10 +2671,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let setup = lane.column;
             let tint = column_color(setup.kind);
             let items = plain_items(app, project, &repos, setup.id);
-            let cards_here = items
-                .iter()
-                .filter(|(_, item)| matches!(item, Item::Card(_)))
-                .count();
+            let cards_here = cards_in(&items);
             let flash = repos
                 .iter()
                 .map(|&repo| app.lane_flash(repo, setup.id))
@@ -2332,6 +2706,10 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 let height = item_height(app, id, &item);
                 list = match item {
                     Item::Card(card) => list.push(card_view(app, project, card)),
+                    Item::Older(older, open) => list.push(older_button(setup.id, older, open)),
+                    Item::Archive(count, open) => list.push(archive_button(setup.id, count, open)),
+                    Item::Search => list.push(archive_search(app)),
+                    Item::Past(card) => list.push(card_view(app, project, card)),
                     // A merged card has no celebration here: it shrinks
                     // away in green.
                     Item::Gone(title, t, Left::Shipped) => list.push(gone_view(
@@ -2388,7 +2766,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             })
         };
         let mut flying = Vec::new();
-        for (repo, from, to, card, fly, open) in app.hops() {
+        for (repo, from, to, card, fly, open, how) in app.hops() {
             if !repos.contains(&repo) {
                 continue;
             }
@@ -2401,12 +2779,27 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 slot: end,
                 fly,
                 open,
-                color: color_of(project, to),
+                color: hop_color(project, to, how),
             });
+        }
+        let mut cheers = Vec::new();
+        for (repo, from, card, t) in app.cheers() {
+            // A merged card has no celebration here, an ended one has.
+            let ended = project
+                .cards
+                .iter()
+                .any(|c| c.id == card && c.marks.ended.is_some());
+            if let Some(slot) = slot(from, card).filter(|_| ended && repos.contains(&repo)) {
+                cheers.push(Cheer {
+                    slot,
+                    t,
+                    lead: slot.center(),
+                });
+            }
         }
         let effects = canvas(Sparks {
             sparks: flying,
-            cheers: Vec::new(),
+            cheers,
             zoom: z(1.0),
         })
         .width(Fill)
@@ -3374,6 +3767,16 @@ fn card_popup<'a>(
         "Cancel task stops the worker. Remove card clears it from the board."
     };
     actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
+    if item.is_over() {
+        let away = !item.is_archived();
+        let word = if away { "Archive card" } else { "Unarchive" };
+        actions = actions.push(
+            button(labeled(Icon::Folder, word, MUTED))
+                .padding([9, 14])
+                .style(ghost(true))
+                .on_press(Message::ArchiveCard(item.id, away)),
+        );
+    }
     if !item.is_over() {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
@@ -4057,7 +4460,8 @@ fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
 
 /// A question in the chat: its buttons while open, then the receipt.
 fn question_card<'a>(
-    texts: &'a Texts,
+    // The question, as the chat view it is part of shows words.
+    words: El<'a>,
     agent: AgentId,
     entry: &'a Entry,
     asked: &'a Question,
@@ -4121,7 +4525,7 @@ fn question_card<'a>(
                 copy_button(body),
             ]
             .align_y(Center),
-            chat_text(texts, Kind::Markdown, body, 13.0, TEXT).unwrap_or_else(|| rich(body)),
+            words,
             foot
         ]
         .spacing(8),
@@ -4259,9 +4663,107 @@ pub mod chat;
 mod columns;
 mod plan;
 pub mod strip;
+mod update_card;
 
 /// How many of the newest entries the chat shows.
 pub const CHAT_SHOWN: usize = 120;
+
+/// The messages of the chat: the new view, or the old one when the user asked
+/// for it in the settings.
+fn chat_log<'a>(
+    app: &'a App,
+    project: &'a Project,
+    agent: &'a Agent,
+    speaker: &str,
+    above: Option<El<'a>>,
+    below: Vec<El<'a>>,
+) -> El<'a> {
+    if !app.state.old_chat {
+        return chat::log(app, project, agent, speaker, above, below);
+    }
+    let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
+    let entries = &agent.transcript[skip..];
+    let live = chat::live_text(agent);
+    let mut log = Column::new().spacing(14).padding(PAD).extend(above);
+    // The tool calls of the running turn are the last steps of the chat.
+    let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
+    let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
+    let mut index = 0;
+    // The finished turns show their answer; the rest is behind one row each.
+    let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
+    let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
+    while index < entries.len() {
+        if let Some(first) = folds[index] {
+            let key = (skip + first) | chatlog::TURN;
+            if first == index {
+                let hidden: Vec<&Entry> = entries
+                    .iter()
+                    .zip(&folds)
+                    .filter(|(_, fold)| **fold == Some(first))
+                    .map(|(entry, _)| entry)
+                    .collect();
+                let toggle = Message::ToggleSteps(agent.id, key);
+                log = log.push(turn_fold(&hidden, opened(key), toggle));
+            }
+            if !opened(key) {
+                steps_left -= usize::from(entries[index].who == Who::Tool);
+                index += 1;
+                continue;
+            }
+        }
+        if entries[index].who == Who::Tool {
+            let from = index;
+            while index < entries.len()
+                && entries[index].who == Who::Tool
+                && folds[index] == folds[from]
+            {
+                index += 1;
+            }
+            let running = agent.busy && index == entries.len() && live.is_empty();
+            let key = (agent.id, skip + from);
+            steps_left -= index - from;
+            log = log.push(steps(
+                app,
+                &entries[from..index],
+                &rows[..rows.len().saturating_sub(steps_left)],
+                running,
+                app.steps_open.contains(&key),
+                Message::ToggleSteps(key.0, key.1),
+            ));
+        } else {
+            let entry = &entries[index];
+            let key = (skip + index) | chatlog::MORE;
+            log = log.push(match (&entry.question, &entry.report) {
+                (Some(asked), _) => {
+                    let body = question::text(entry);
+                    let words = chat_text(&app.texts, Kind::Markdown, body, 13.0, TEXT)
+                        .unwrap_or_else(|| rich(body));
+                    question_card(words, agent.id, entry, asked, speaker)
+                }
+                (None, Some(report)) => update_card::view(
+                    entry,
+                    report,
+                    speaker,
+                    opened(key),
+                    Message::ToggleSteps(agent.id, key),
+                ),
+                (None, None) => message_view(
+                    &app.texts,
+                    entry,
+                    speaker,
+                    opened(key),
+                    Message::ToggleSteps(agent.id, key),
+                ),
+            });
+            index += 1;
+        }
+    }
+    scrollable(log.extend(below))
+        .height(Fill)
+        .width(Fill)
+        .anchor_bottom()
+        .into()
+}
 
 fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let chief_id = project.chief().map(|a| a.id);
@@ -4278,23 +4780,15 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .into();
     };
     let is_chief = agent.role == Role::Chief;
-    let (title, speaker, hint) = match &agent.role {
-        Role::Chief => (
-            "Orchestrator".to_owned(),
-            "Orchestrator".to_owned(),
-            "Tell the orchestrator what to build…",
-        ),
+    let (title, speaker) = match &agent.role {
+        Role::Chief => ("Orchestrator".to_owned(), "Orchestrator".to_owned()),
         Role::Lead { repo } => {
             let name = project
                 .repos
                 .get(*repo)
                 .map(|r| r.name.as_str())
                 .unwrap_or_default();
-            (
-                format!("Team lead · {name}"),
-                format!("Lead of {name}"),
-                "Message this team lead…",
-            )
+            (format!("Team lead · {name}"), format!("Lead of {name}"))
         }
         Role::Worker { card, .. } => (
             project
@@ -4304,7 +4798,6 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .map(|c| c.title.clone())
                 .unwrap_or_else(|| "Worker".to_owned()),
             "Worker".to_owned(),
-            "Message this worker…",
         ),
     };
     let tool = tool_color(Some(agent));
@@ -4346,171 +4839,14 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill),
     );
 
-    let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
-    let entries = &agent.transcript[skip..];
-    // What the agent is writing right now, without its action block.
-    let live = chat::live_text(agent);
-    // The lines around the messages: the same with the new rows.
-    let help = entries.is_empty().then_some(if is_chief {
+    // The lines around the messages: the same in both views.
+    let help = agent.transcript.is_empty().then_some(if is_chief {
         "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests."
     } else {
         "No messages yet. Write below to talk to this agent directly."
     });
     let (above, below) = chat::extras(app, agent, &status, &speaker, help);
-    let log: El<'a> = if let Some(view) = &app.chat_rows {
-        chat::log(app, view, project, agent, &speaker, above, below)
-    } else {
-        let mut log = Column::new().spacing(14).padding(PAD).extend(above);
-        // The tool calls of the running turn are the last steps of the chat.
-        let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
-        let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
-        let mut index = 0;
-        // The finished turns show their answer; the rest is behind one row each.
-        let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
-        let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
-        while index < entries.len() {
-            if let Some(first) = folds[index] {
-                let key = (skip + first) | chatlog::TURN;
-                if first == index {
-                    let hidden: Vec<&Entry> = entries
-                        .iter()
-                        .zip(&folds)
-                        .filter(|(_, fold)| **fold == Some(first))
-                        .map(|(entry, _)| entry)
-                        .collect();
-                    let toggle = Message::ToggleSteps(agent.id, key);
-                    log = log.push(turn_fold(&hidden, opened(key), toggle));
-                }
-                if !opened(key) {
-                    steps_left -= usize::from(entries[index].who == Who::Tool);
-                    index += 1;
-                    continue;
-                }
-            }
-            if entries[index].who == Who::Tool {
-                let from = index;
-                while index < entries.len()
-                    && entries[index].who == Who::Tool
-                    && folds[index] == folds[from]
-                {
-                    index += 1;
-                }
-                let running = agent.busy && index == entries.len() && live.is_empty();
-                let key = (agent.id, skip + from);
-                steps_left -= index - from;
-                log = log.push(steps(
-                    app,
-                    &entries[from..index],
-                    &rows[..rows.len().saturating_sub(steps_left)],
-                    running,
-                    app.steps_open.contains(&key),
-                    Message::ToggleSteps(key.0, key.1),
-                ));
-            } else {
-                let entry = &entries[index];
-                let key = (skip + index) | chatlog::MORE;
-                log = log.push(match &entry.question {
-                    Some(asked) => question_card(&app.texts, agent.id, entry, asked, &speaker),
-                    None => message_view(
-                        &app.texts,
-                        entry,
-                        &speaker,
-                        opened(key),
-                        Message::ToggleSteps(agent.id, key),
-                    ),
-                });
-                index += 1;
-            }
-        }
-        scrollable(log.extend(below))
-            .height(Fill)
-            .width(Fill)
-            .anchor_bottom()
-            .into()
-    };
-
-    // One-click starters, so an empty box is never a dead end.
-    let starters: &[&str] = if is_chief {
-        &["What needs me?", "Status report", "Plan a feature: "]
-    } else {
-        &["What are you doing?", "What is blocking you?"]
-    };
-    let chips = Row::with_children(starters.iter().map(|&label| {
-        button(text(label.trim_end_matches(": ")).size(12))
-            .padding([5, 10])
-            .style(ghost(true))
-            .on_press(Message::Input(label.to_owned()))
-            .into()
-    }))
-    .spacing(6);
-    // The message box: several lines, Enter sends, Shift+Enter starts a new
-    // line. Stop and Send sit inside it.
-    let editor = iced::widget::text_editor(&app.editor)
-        .placeholder(match question::pending(agent) {
-            Some(_) => "Type your answer…",
-            None => hint,
-        })
-        .on_action(Message::Edit)
-        .key_binding(chat_key)
-        .padding(4)
-        .size(14)
-        .style(|theme, status| {
-            let mut look = iced::widget::text_editor::default(theme, status);
-            look.background = iced::Background::Color(Color::TRANSPARENT);
-            look.border = iced::Border::default();
-            look.placeholder = MUTED;
-            look.value = TEXT;
-            look
-        });
-    let mut buttons = row![
-        text("Enter sends  ·  Shift+Enter: new line")
-            .size(SMALL)
-            .color(MUTED),
-        space::horizontal(),
-    ]
-    .spacing(8)
-    .align_y(Center);
-    if agent.busy {
-        buttons = buttons.push(
-            button(labeled(Icon::Stop, "Stop", RED))
-                .padding([6, 10])
-                .style(ghost(true))
-                .on_press(Message::Stop(agent.id)),
-        );
-    }
-    let can_send = !app.input.trim().is_empty() || !app.images.is_empty();
-    buttons = buttons.push(
-        button(center(icon(
-            Icon::Send,
-            15.0,
-            if can_send { Color::BLACK } else { MUTED },
-        )))
-        .width(34)
-        .height(34)
-        .padding(0)
-        .style(solid(VIOLET))
-        .on_press_maybe(can_send.then_some(Message::Send)),
-    );
-    let mut writing = column![].spacing(8);
-    if !app.images.is_empty() {
-        writing = writing.push(image_chips(&app.images));
-    }
-    let composer = container(
-        writing
-            .push(container(editor).max_height(170).clip(true))
-            .push(buttons),
-    )
-    .padding(10)
-    .style(panel(
-        BG,
-        if can_send {
-            VIOLET.scale_alpha(0.6)
-        } else {
-            LINE
-        },
-        14.0,
-    ));
-    let foot = column![chips, composer].spacing(10);
+    let log = chat_log(app, project, agent, &speaker, above, below);
 
     // Jump between the orchestrator and the team leads without leaving
     // the chat.
@@ -4548,7 +4884,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         log,
         hline(),
-        container(foot).padding(14),
+        container(chat::composer(app, agent)).padding(14),
     ];
     container(content)
         .width(app.state.chat)
@@ -5044,6 +5380,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Subscription usage",
                 "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
                 switch(app.state.show_usage, Message::ToggleUsage),
+            ),
+            setting(
+                "Use the old chat view",
+                "The chat as it looked before the rebuild. It will be removed in a later release.",
+                switch(app.state.old_chat, Message::ToggleOldChat),
             ),
             setting(
                 "Zoom",
@@ -5738,6 +6079,219 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_sidebar_list_keeps_its_height_and_the_cards_give_way() {
+        assert_eq!(side_layout(900.0, 300.0, 100.0), SideLayout::Pinned);
+        // The margin: exactly MIN_LIST of room is not enough to pin.
+        assert_eq!(side_layout(520.0, 300.0, 100.0), SideLayout::PinnedFolded);
+        assert_eq!(side_layout(500.0, 300.0, 100.0), SideLayout::PinnedFolded);
+        assert_eq!(side_layout(300.0, 300.0, 100.0), SideLayout::Scroll);
+        // Never pins when the list would get less than MIN_LIST.
+        for h in [100.0, 250.0, 400.0, 700.0, 1200.0] {
+            if side_layout(h, 350.0, 80.0) != SideLayout::Scroll {
+                assert!(
+                    h - 350.0 >= MIN_LIST + ESTIMATE_MARGIN
+                        || h - 80.0 >= MIN_LIST + ESTIMATE_MARGIN
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_keeps_its_minimum_for_every_mix_of_cards() {
+        // This checks the arithmetic on the estimates. A card that renders
+        // taller than its estimate needs the estimate raised: check it by
+        // screenshot (small window, all cards) when a card grows.
+        // Every mix of cards, at every height from the smallest window up.
+        for mask in 0..16u32 {
+            for mcp in [0usize, 1, 3, 40] {
+                for usage in [0usize, 1, 2] {
+                    let c = CardsIn {
+                        update: mask & 1 != 0,
+                        demo: mask & 2 != 0,
+                        notice: mask & 4 != 0,
+                        mcp: if mask & 8 != 0 { vec![mcp] } else { vec![] },
+                        usage: vec![(3, true); usage],
+                    };
+                    let (whole, folded) = cards_estimate(&c);
+                    assert!(folded <= whole);
+                    for h in (0..1600).step_by(10) {
+                        let h = h as f32;
+                        match side_layout(h, whole, folded) {
+                            SideLayout::Pinned => assert!(h - whole >= MIN_LIST + ESTIMATE_MARGIN),
+                            SideLayout::PinnedFolded => {
+                                assert!(h - folded >= MIN_LIST + ESTIMATE_MARGIN)
+                            }
+                            SideLayout::Scroll => assert!(h - folded < MIN_LIST + ESTIMATE_MARGIN),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_without_meters_shows_no_percent_when_folded() {
+        let meter = |percent| crate::usage::Meter {
+            label: "5h".to_owned(),
+            percent,
+            resets: None,
+        };
+        let tool = |tool, meters| crate::usage::ToolUsage {
+            tool,
+            plan: String::new(),
+            meters,
+            note: None,
+        };
+        let line = folded_usage(&[
+            tool("Claude", vec![meter(12.0), meter(62.4)]),
+            tool("Codex", vec![]),
+        ]);
+        assert_eq!(line, "Claude 62% · Codex");
+        assert!(!line.contains("0%"));
+        assert_eq!(folded_usage(&[]), "");
+    }
+
+    #[test]
+    fn no_cards_means_the_list_gets_all_the_room() {
+        let (whole, folded) = cards_estimate(&CardsIn::default());
+        assert_eq!((whole, folded), (0.0, 0.0));
+        // Zero or one project: the list needs no more than MIN_LIST.
+        assert_eq!(
+            side_layout(MIN_LIST + ESTIMATE_MARGIN, whole, folded),
+            SideLayout::Pinned
+        );
+        assert_eq!(
+            side_layout(MIN_LIST + ESTIMATE_MARGIN - 1.0, whole, folded),
+            SideLayout::Scroll
+        );
+        let lone = CardsIn {
+            demo: true,
+            ..CardsIn::default()
+        };
+        let (whole, folded) = cards_estimate(&lone);
+        assert_eq!(whole, folded);
+        assert_eq!(
+            side_layout(MIN_LIST + ESTIMATE_MARGIN + whole, whole, folded),
+            SideLayout::Pinned
+        );
+    }
+
+    #[test]
+    fn wide_characters_count_double_and_emoji_groups_stay_whole() {
+        assert_eq!(cut_cells("short", 20), "short");
+        // CJK takes two cells: four of them fit in 8, five do not.
+        assert_eq!(cut_cells("项目项目", 8), "项目项目");
+        assert_eq!(cut_cells("项目项目项", 8), "项目项\u{2026}");
+        // A family emoji joined with joiners is one group: cut before it.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let name = format!("ab{family}");
+        assert_eq!(cut_cells(&name, 3), "ab\u{2026}");
+        assert_eq!(cut_cells(&name, 4), name);
+        // Arabic letters with marks are never split from their marks.
+        // "مَ" is two chars but one cell, so "مَشروع" (5 cells) cuts at 4 as
+        // "مَشر…", keeping the mark with its letter.
+        assert_eq!(cut_cells("مَشروع", 5), "مَشروع");
+        assert_eq!(cut_cells("مَشروع", 4), "مَشر\u{2026}");
+    }
+
+    #[test]
+    fn long_project_names_end_in_an_ellipsis() {
+        assert_eq!(cut_title("short", 20), "short");
+        assert_eq!(cut_title("abcdefghij", 5), "abcd\u{2026}");
+        assert_eq!(cut_title("مشروع-طويل-جدا-جدا", 6).chars().count(), 6);
+    }
+
+    #[test]
+    fn an_archived_card_leaves_the_column_and_is_found_by_search() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let mut card = project.cards[0].clone();
+        let repo = card.repo;
+        (card.merged, card.kind, card.title) = (true, Lane::Shipped, "Login page".into());
+        let id = card.id;
+        project.cards = vec![card];
+        let ids = |app: &App| -> Vec<u64> {
+            let items = plain_items(app, &app.state.projects[0], &[repo], done);
+            items.iter().map(|(id, _)| *id).collect()
+        };
+        assert_eq!(ids(&app), [id]);
+        let _ = app.update(Message::ArchiveCard(id, true));
+        assert_eq!(ids(&app), [ARCHIVE_ID]);
+        let _ = app.update(Message::ToggleArchive(done));
+        let _ = app.update(Message::ArchiveSearch(" LOGIN ".into()));
+        assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id]);
+        // Letters beyond ASCII match in either case too.
+        app.state.projects[0].cards[0].title = "Écran de paiement, صفحة الدفع".into();
+        for words in ["éCRAN", "صفحة"] {
+            let _ = app.update(Message::ArchiveSearch(words.into()));
+            assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id], "{words}");
+        }
+        let _ = app.update(Message::ArchiveSearch("checkout".into()));
+        assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID]);
+        let _ = app.update(Message::ArchiveCard(id, false));
+        assert_eq!(ids(&app), [id]);
+    }
+
+    #[test]
+    fn the_fold_button_shows_only_when_a_card_is_older() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let mut card = project.cards[0].clone();
+        let repo = card.repo;
+        (card.merged, card.kind) = (true, Lane::Shipped);
+        project.cards.clear();
+        for older in [0, 1] {
+            let project = &mut app.state.projects[0];
+            while project.cards.len() < NEWEST_SHOWN + older {
+                card.id = project.cards.len() as u64 + 1;
+                project.cards.push(card.clone());
+            }
+            let items = plain_items(&app, &app.state.projects[0], &[repo], done);
+            let button = items.iter().find_map(|(_, item)| match item {
+                Item::Older(count, _) => Some(*count),
+                _ => None,
+            });
+            assert_eq!(button, (older > 0).then_some(older));
+            assert_eq!(items.len(), NEWEST_SHOWN + older);
+        }
+    }
+
+    #[test]
+    fn a_done_column_folds_its_older_cards() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let repo = project.cards[0].repo;
+        let mut card = project.cards[0].clone();
+        (card.merged, card.kind) = (true, Lane::Shipped);
+        project.cards.clear();
+        for n in 1..=NEWEST_SHOWN as u64 + 2 {
+            (card.id, card.updated) = (n, n);
+            project.cards.push(card.clone());
+        }
+        let ids = |app: &App| -> Vec<u64> {
+            let project = &app.state.projects[0];
+            let items = plain_items(app, project, &[repo], done);
+            assert_eq!(cards_in(&items), NEWEST_SHOWN + 2);
+            items.iter().map(|(id, _)| *id).collect()
+        };
+        // Newest first, then the button.
+        assert_eq!(ids(&app), [7, 6, 5, 4, 3, OLDER_ID]);
+        let _ = app.update(Message::ToggleOlder(done));
+        assert_eq!(ids(&app), [7, 6, 5, 4, 3, 2, 1, OLDER_ID]);
+        let _ = app.update(Message::ToggleOlder(done));
+        assert_eq!(ids(&app).len(), NEWEST_SHOWN + 1);
+    }
+
+    #[test]
     fn the_column_header_says_the_same_needs_you_number_as_the_sidebar() {
         let mut project = crate::demo::state().projects.remove(0);
         let all: Vec<usize> = (0..project.repos.len()).collect();
@@ -5793,53 +6347,31 @@ mod tests {
             )
         );
     }
-    use iced::keyboard::key::{Code, Named, Physical};
-    use iced::keyboard::{Key, Modifiers};
-    use iced::widget::text_editor::Status;
 
-    /// A key press in the focused message box.
-    fn press(key: Key, code: Code, modifiers: Modifiers, text: &str) -> KeyPress {
-        KeyPress {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: Physical::Code(code),
-            modifiers,
-            text: Some(text.into()),
-            status: Status::Focused { is_hovered: false },
+    /// An app on the demo's chief, and whether its chat is the old view: that
+    /// one is a bare scrolling list, the new one has the chips above its list.
+    fn old_view_is_shown(old_chat: bool) -> bool {
+        let mut app = crate::tests::test_app();
+        let project = crate::demo::state().projects.remove(0);
+        app.selected = Some(project.agents[0].id);
+        app.state.projects = vec![project.clone()];
+        app.state.current = Some(0);
+        if old_chat {
+            let _ = app.update(Message::ToggleOldChat);
         }
-    }
-
-    fn v(modifiers: Modifiers, text: &str) -> KeyPress {
-        press(Key::Character("v".into()), Code::KeyV, modifiers, text)
-    }
-
-    fn enter(modifiers: Modifiers) -> KeyPress {
-        press(Key::Named(Named::Enter), Code::Enter, modifiers, "\r")
+        let chief = &project.agents[0];
+        let log = chat_log(&app, &project, chief, "Orchestrator", None, Vec::new());
+        log.as_widget().tag() != iced::advanced::widget::tree::Tag::stateless()
     }
 
     #[test]
-    fn ctrl_v_asks_for_a_paste() {
-        // Windows sends a control character as the text of Ctrl+V.
-        let binding = chat_key(v(Modifiers::COMMAND, "\u{16}"));
-        assert!(matches!(binding, Some(Binding::Custom(Message::PasteKey))));
+    fn the_new_chat_view_is_the_default() {
+        assert!(!old_view_is_shown(false));
     }
 
     #[test]
-    fn plain_v_is_typed() {
-        let binding = chat_key(v(Modifiers::empty(), "v"));
-        assert!(matches!(binding, Some(Binding::Insert('v'))));
-    }
-
-    #[test]
-    fn enter_sends() {
-        let binding = chat_key(enter(Modifiers::empty()));
-        assert!(matches!(binding, Some(Binding::Custom(Message::Send))));
-    }
-
-    #[test]
-    fn shift_enter_does_not_send() {
-        let binding = chat_key(enter(Modifiers::SHIFT));
-        assert!(matches!(binding, Some(Binding::Enter)));
+    fn the_setting_brings_back_the_old_chat_view() {
+        assert!(old_view_is_shown(true));
     }
 
     #[test]

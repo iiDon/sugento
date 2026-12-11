@@ -38,11 +38,14 @@ mod runner;
 mod select;
 mod setup;
 mod status;
+mod status_card;
 mod store;
 mod stream;
 mod style;
 mod table;
 mod ui;
+#[cfg(test)]
+mod ui_tests;
 mod update;
 mod usage;
 mod words;
@@ -54,6 +57,7 @@ use std::time::{Duration, Instant};
 use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
+use card_tools::Outcome;
 use model::{
     Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Provider, Repo, Role, State,
     Who,
@@ -65,6 +69,8 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// A second Escape this soon after the first stops the open agent.
+const ESC_AGAIN: Duration = Duration::from_secs(2);
 /// How long the "a worker is born" effect on the map lasts.
 const BIRTH: Duration = Duration::from_millis(2500);
 /// Seconds into that effect at which the new card lands on the board.
@@ -339,6 +345,31 @@ pub enum Side {
 /// The name of the scrolling area that holds the map and the boards.
 pub const BOARD: &str = "board";
 
+/// How a card left its column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Left {
+    /// To another column: it shrinks into a spark and flies there.
+    Moved,
+    /// Merged: it celebrates in its place.
+    Shipped,
+    /// Its lead ended it: it shows the outcome in its place, then flies on.
+    Ended(Outcome),
+    /// Taken off the board: it shrinks away.
+    Removed,
+}
+
+impl Left {
+    /// Seconds an ended card stays to show its outcome before it leaves.
+    /// A failed or cancelled one is calmer and shorter.
+    pub fn hold(self) -> f32 {
+        match self {
+            Left::Ended(Outcome::Success) => 1.1,
+            Left::Ended(_) => 0.9,
+            _ => 0.0,
+        }
+    }
+}
+
 /// A card that just left a column: its outline fades away there.
 pub struct Ghost {
     project: usize,
@@ -346,8 +377,7 @@ pub struct Ghost {
     column: u64,
     /// The column it went to; `None` when the card was taken off the board.
     to: Option<u64>,
-    /// The card was just merged or ended: it celebrates where it was.
-    shipped: bool,
+    how: Left,
     card: u64,
     /// When the card last changed before it left, which decides its place
     /// in the old column.
@@ -360,6 +390,8 @@ pub struct Ghost {
 const GHOST: Duration = Duration::from_millis(1750);
 /// Seconds a card takes to slide into a new column.
 const ARRIVE: f32 = 0.5;
+/// The tick at which `--demo --ended` ends its cards.
+const END_AT: u64 = 240;
 
 /// The new-project form.
 pub struct Form {
@@ -553,6 +585,13 @@ pub enum Message {
     Frame,
     /// A filter, grouping or issue on the Plan tab was picked.
     Plan(plan_view::Msg),
+    /// Show or fold the older cards of a done column.
+    ToggleOlder(u64),
+    /// Show or hide the archive under a done column.
+    ToggleArchive(u64),
+    ArchiveSearch(String),
+    /// The user puts a finished card away, or brings it back.
+    ArchiveCard(u64, bool),
     /// The model search changed.
     ModelSearch(String),
     /// The look for a newer release came back.
@@ -569,6 +608,8 @@ pub enum Message {
     Usage(Vec<usage::ToolUsage>),
     /// Turn reading the subscriptions' usage on or off.
     ToggleUsage,
+    /// Switch between the chat view and the one it replaces.
+    ToggleOldChat,
     /// Show or hide the map with the orchestrator and team leads.
     ToggleMap,
     /// The window got a new size.
@@ -601,6 +642,8 @@ pub enum Message {
     SelectAgent(AgentId),
     Input(String),
     Send,
+    /// Up (`true`) or Down in the message box: an earlier message of the user.
+    Recall(bool),
     /// Ctrl+V in the message box: attach an image, or paste text.
     PasteKey,
     /// The clipboard's text, for a normal paste.
@@ -635,11 +678,13 @@ pub struct App {
     pub input: String,
     /// The message box of the chat: several lines, with a cursor.
     pub editor: iced::widget::text_editor::Content,
-    /// The selectable text of the messages in the open chat.
+    /// The selectable text of the messages, for the old chat view.
     pub texts: select::Texts,
-    /// Set when the new chat rows are switched on (`SUGENTO_CHAT_ROWS=1`):
-    /// where they are scrolled to and how tall they came out.
-    pub chat_rows: Option<ui::chat::View>,
+    /// What the chat keeps between frames: where it is scrolled to, how tall
+    /// its messages came out and their selectable words.
+    pub chat_rows: ui::chat::View,
+    /// The agent and time of a first Escape that waits for its second.
+    escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -662,6 +707,17 @@ pub struct App {
     agent_popup: Option<(AgentId, Instant)>,
     ticks: u64,
     pulses: Vec<Pulse>,
+    /// Runs `gh` for `add_repo`; tests give a fake one.
+    gh: add_repo::Gh,
+    /// News from the threads that talk to GitHub for `add_repo`.
+    repo_events: (
+        std::sync::mpsc::Sender<add_repo::Event>,
+        std::sync::mpsc::Receiver<add_repo::Event>,
+    ),
+    /// GitHub repos Autopilot made without a click in this run.
+    github_auto: u8,
+    /// A private GitHub repo is being made right now.
+    github_running: u8,
     births: Vec<Birth>,
     ghosts: Vec<Ghost>,
     /// Where the pointer was last seen.
@@ -698,6 +754,12 @@ pub struct App {
     pub plan: plan_cache::Plan,
     /// What the user picked on the Plan tab.
     pub plan_view: plan_view::View,
+    /// Done columns that show their older cards: project and column.
+    older_open: std::collections::HashSet<(usize, u64)>,
+    /// Done columns that show their archive: project and column.
+    archive_open: std::collections::HashSet<(usize, u64)>,
+    /// What is typed to find an archived card.
+    pub archive_search: String,
     /// False when the open project's list of repos is folded away.
     pub tree_open: bool,
     /// How far that list is unfolded (0 to 1), while it slides.
@@ -780,9 +842,8 @@ impl App {
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
             texts: Default::default(),
-            chat_rows: std::env::var_os("SUGENTO_CHAT_ROWS")
-                .is_some_and(|set| set == "1")
-                .then(Default::default),
+            chat_rows: Default::default(),
+            escaped: None,
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -797,6 +858,10 @@ impl App {
             agent_popup: None,
             ticks: 0,
             pulses: Vec::new(),
+            gh: add_repo::real_gh(),
+            repo_events: std::sync::mpsc::channel(),
+            github_auto: 0,
+            github_running: 0,
             births: Vec::new(),
             ghosts: Vec::new(),
             motion: board::Motion::default(),
@@ -818,6 +883,9 @@ impl App {
             issues: HashMap::new(),
             plan: plan_cache::Plan::default(),
             plan_view: plan_view::View::default(),
+            older_open: std::collections::HashSet::new(),
+            archive_open: std::collections::HashSet::new(),
+            archive_search: String::new(),
             tree_open: true,
             tree: 1.0,
             lane_at: HashMap::new(),
@@ -845,6 +913,13 @@ impl App {
             mcp_shown: Default::default(),
             nudged: Default::default(),
         };
+        // Before any turn starts: the private place for the repo's CLAUDE.md
+        // text, cleared of what a crash left.
+        if let Some(folder) = store::folder().filter(|_| !demo) {
+            if let Err(error) = runner::use_notes_folder(folder.join("notes")) {
+                eprintln!("sugento: no folder for the repo's CLAUDE.md text: {error}");
+            }
+        }
         // Before any turn starts, so each one gets its tools.
         let serving = app.start_mcp();
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
@@ -864,10 +939,18 @@ impl App {
                 app.selected = Some(id);
             }
         }
+        // `--update` puts a status report in the orchestrator's chat.
+        if demo
+            && std::env::args().any(|arg| arg == "--update")
+            && let Some(chief) = app.selected
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(agent) = project.agent_mut(chief)
+        {
+            demo::status_report(agent);
+        }
         // `--ended` shows cards that a lead ended, one for each outcome, on the
         // board without the map and the side panes, so the done column fits.
         if demo && std::env::args().any(|arg| arg == "--ended") {
-            demo::end_cards(&mut app.state.projects[0]);
             (app.state.show_map, app.state.chat_open) = (false, false);
             app.state.sidebar_open = false;
         }
@@ -945,6 +1028,8 @@ impl App {
         let recovered = if demo {
             Task::none()
         } else {
+            // Before any session is resumed, so none ever has two writers.
+            end_leftovers(&app.state.projects);
             app.restart_cut_turns()
         };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.
@@ -1030,7 +1115,13 @@ impl App {
             return Task::none();
         };
         match mcp::Server::bind(folder.join("mcp")) {
-            Ok((server, listener)) => {
+            Ok((mut server, listener)) => {
+                // Tests never touch the real one; they set a fake home.
+                let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+                let codex = codex.or_else(|| Some(dirs::home_dir()?.join(".codex")));
+                if let Some(home) = codex.filter(|_| !cfg!(test)) {
+                    server.use_codex_home(home);
+                }
                 let serving = Task::run(server.serve(listener), Message::Mcp);
                 self.mcp = Some(server);
                 serving
@@ -1050,6 +1141,8 @@ impl App {
         let escape = iced::event::listen_with(|event, _status, _window| match event {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                // A held key must not count as two presses.
+                repeat: false,
                 ..
             }) => Some(Message::Escape),
             iced::Event::Mouse(
@@ -1300,12 +1393,7 @@ impl App {
     /// Cards that just left this column of this repo: id, the time that
     /// decides its place, title, seconds since it left, and whether it is
     /// on its way to another column.
-    #[allow(clippy::type_complexity)]
-    pub fn ghosts(
-        &self,
-        repo: usize,
-        column: u64,
-    ) -> Vec<(u64, u64, String, f32, Option<u64>, bool)> {
+    pub fn ghosts(&self, repo: usize, column: u64) -> Vec<(u64, u64, String, f32, Left)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1316,8 +1404,7 @@ impl App {
                     g.updated,
                     g.title.clone(),
                     g.at.elapsed().as_secs_f32(),
-                    g.to,
-                    g.shipped,
+                    g.how,
                 )
             })
             .collect()
@@ -1365,17 +1452,31 @@ impl App {
             .collect()
     }
 
+    /// Does this done column of the open project show its older cards?
+    pub fn older_shown(&self, column: u64) -> bool {
+        let current = self.state.current;
+        current.is_some_and(|project| self.older_open.contains(&(project, column)))
+    }
+
+    /// Does this done column of the open project show its archive?
+    pub fn archive_shown(&self, column: u64) -> bool {
+        let current = self.state.current;
+        current.is_some_and(|project| self.archive_open.contains(&(project, column)))
+    }
+
     /// Cards on their way to another column: repo, from, to, the card, how
-    /// far the spark has flown and how far the card has opened (0 to 1).
-    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32)> {
+    /// far the spark has flown and how far the card has opened (0 to 1), and
+    /// how it left.
+    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32, Left)> {
         let current = self.state.current;
         self.ghosts
             .iter()
             .filter(|g| Some(g.project) == current)
             .filter_map(|g| {
-                let t = g.at.elapsed().as_secs_f32();
-                // A shipped card celebrates in its place instead of flying.
-                if g.shipped {
+                // A merged card celebrates in its place instead of flying,
+                // and an ended one flies once it showed its outcome.
+                let t = g.at.elapsed().as_secs_f32() - g.how.hold();
+                if matches!(g.how, Left::Shipped | Left::Removed) || t < 0.0 {
                     return None;
                 }
                 Some((
@@ -1385,25 +1486,29 @@ impl App {
                     g.card,
                     ((t - SHRINK) / HOP).clamp(0.0, 1.0),
                     ((t - SHRINK - HOP) / ARRIVE).clamp(0.0, 1.0),
+                    g.how,
                 ))
             })
             .collect()
     }
 
-    /// Cards that were just merged: repo, the column they were in, the card
-    /// and how far the celebration has come (0 to 1).
+    /// Cards that were just merged or ended with success: repo, the column
+    /// they were in, the card and how far the celebration has come (0 to 1).
     pub fn cheers(&self) -> Vec<(usize, u64, u64, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
-            .filter(|g| Some(g.project) == current && g.shipped)
-            .map(|g| {
-                (
-                    g.repo,
-                    g.column,
-                    g.card,
-                    (g.at.elapsed().as_secs_f32() / 1.6).min(1.0),
-                )
+            .filter(|g| Some(g.project) == current)
+            .filter_map(|g| {
+                let t = g.at.elapsed().as_secs_f32();
+                let t = match g.how {
+                    Left::Shipped => (t / 1.6).min(1.0),
+                    // The same celebration, up to where its spark would
+                    // leave: here the card itself travels on.
+                    Left::Ended(Outcome::Success) if t < g.how.hold() => t / 1.6,
+                    _ => return None,
+                };
+                Some((g.repo, g.column, g.card, t))
             })
             .collect()
     }
@@ -1415,7 +1520,9 @@ impl App {
         self.ghosts
             .iter()
             .filter(|g| Some(g.project) == current && g.repo == repo && g.to == Some(column))
-            .map(|g| 1.0 - (g.at.elapsed().as_secs_f32() / GHOST.as_secs_f32()).min(1.0))
+            .map(|g| (g, g.at.elapsed().as_secs_f32() - g.how.hold()))
+            .filter(|&(_, t)| t >= 0.0)
+            .map(|(_, t)| 1.0 - (t / GHOST.as_secs_f32()).min(1.0))
             .fold(0.0, f32::max)
     }
 
@@ -1433,12 +1540,21 @@ impl App {
                 live.insert(key);
                 let column = project.column_for(card).map_or(0, |c| c.id);
                 let before = self.seen.insert(key, (column, card.kind));
+                // How the card left its old place, if it did.
+                let how = match &card.marks.ended {
+                    _ if before.is_some_and(|before| before.1 == Kind::Shipped) => Left::Moved,
+                    Some(ended) => Left::Ended(ended.outcome),
+                    None if card.kind == Kind::Shipped => Left::Shipped,
+                    None => Left::Moved,
+                };
                 if self.watched && !still && before.map(|before| before.0) != Some(column) {
-                    self.moved.insert(key, now);
+                    // An ended card lights up when it gets there.
+                    let wait = Duration::from_secs_f32(how.hold());
+                    self.moved.insert(key, now + wait);
                 }
                 if self.watched
                     && !still
-                    && let Some((old, kind)) = before
+                    && let Some((old, _)) = before
                     && old != column
                     && old != 0
                 {
@@ -1449,7 +1565,7 @@ impl App {
                         repo: card.repo,
                         column: old,
                         to: Some(column),
-                        shipped: card.kind == Kind::Shipped && kind != Kind::Shipped,
+                        how,
                         card: card.id,
                         updated,
                         title: card.title.clone(),
@@ -1478,7 +1594,7 @@ impl App {
                     repo,
                     column,
                     to: None,
-                    shipped: false,
+                    how: Left::Removed,
                     card: key.1,
                     updated,
                     title,
@@ -1486,7 +1602,8 @@ impl App {
                 });
             }
         }
-        self.ghosts.retain(|ghost| ghost.at.elapsed() < GHOST);
+        self.ghosts
+            .retain(|g| g.at.elapsed().as_secs_f32() < GHOST.as_secs_f32() + g.how.hold());
         self.moved.retain(|_, at| at.elapsed() < GLOW);
     }
 
@@ -1799,10 +1916,17 @@ impl App {
         ) {
             self.strip.changed();
         }
+        // News from the GitHub threads may give the orchestrator a message to
+        // act on, so it must start a turn like after any other change.
+        let news = if matches!(message, Message::Tick) {
+            self.take_repo_events()
+        } else {
+            Task::none()
+        };
         let task = self.apply(message);
         self.sync_texts();
         let kept = ui::chat::keep(self);
-        Task::batch([task, kept])
+        Task::batch([news, task, kept])
     }
 
     /// Keeps the chat's selectable text in step with the chat on screen.
@@ -1813,10 +1937,13 @@ impl App {
             .and_then(|index| self.state.projects.get(index))
             .zip(self.selected)
             .and_then(|(project, id)| project.agent(id));
-        let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
-        self.texts
-            .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
-        ui::chat::sync(self);
+        if self.state.old_chat {
+            let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
+            self.texts
+                .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
+        } else {
+            ui::chat::sync(self);
+        }
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
@@ -1858,11 +1985,16 @@ impl App {
                     | Message::Resized
                     | Message::ModelSearch(_)
                     | Message::Plan(_)
+                    | Message::ToggleOlder(_)
+                    | Message::ToggleArchive(_)
+                    | Message::ArchiveSearch(_)
+                    | Message::ArchiveCard(..)
                     | Message::Frame
                     | Message::ToggleTree
                     | Message::OpenAgent(_)
                     | Message::ShowPage(_)
                     | Message::Edit(_)
+                    | Message::Recall(_)
                     | Message::PasteKey
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
@@ -1895,7 +2027,13 @@ impl App {
                     if self.ticks == BORN_TICK && !self.born_later.is_empty() {
                         self.state.projects[0].columns = std::mem::take(&mut self.born_later);
                     }
-                    self.demo_tick();
+                    // `--ended` holds the demo still, then ends its cards after a
+                    // moment, so only their way to the done column moves.
+                    if !std::env::args().any(|arg| arg == "--ended") {
+                        self.demo_tick();
+                    } else if self.ticks == END_AT {
+                        demo::end_cards(&mut self.state.projects[0]);
+                    }
                     demo::sync(&mut self.state.projects[0]);
                 }
                 // Some card states depend on time passing, so look again now and then.
@@ -2215,6 +2353,13 @@ impl App {
                 self.usage = usage;
                 Task::none()
             }
+            Message::ToggleOldChat => {
+                self.state.old_chat = !self.state.old_chat;
+                // Where the one view was scrolled means nothing to the other.
+                self.chat_rows = Default::default();
+                self.save();
+                Task::none()
+            }
             Message::ToggleUsage => {
                 self.state.show_usage = !self.state.show_usage;
                 self.save();
@@ -2248,6 +2393,34 @@ impl App {
                 Task::none()
             }
             Message::Plan(msg) => self.plan_input(msg),
+            Message::ToggleOlder(lane) => {
+                if let Some(project) = self.state.current
+                    && !self.older_open.remove(&(project, lane))
+                {
+                    self.older_open.insert((project, lane));
+                }
+                Task::none()
+            }
+            Message::ToggleArchive(lane) => {
+                if let Some(project) = self.state.current
+                    && !self.archive_open.remove(&(project, lane))
+                {
+                    self.archive_open.insert((project, lane));
+                }
+                self.archive_search.clear();
+                Task::none()
+            }
+            Message::ArchiveSearch(words) => {
+                self.archive_search = words;
+                Task::none()
+            }
+            Message::ArchiveCard(id, away) => {
+                if let Some(project) = self.state.current {
+                    card_tools::archive(&mut self.state.projects[project], id, away);
+                    self.save();
+                }
+                Task::none()
+            }
             Message::TogglePane(side) => {
                 match side {
                     Side::Left => self.state.sidebar_open = !self.state.sidebar_open,
@@ -2321,8 +2494,16 @@ impl App {
                     self.popup = None;
                 } else if self.settings.is_some() {
                     self.settings = None;
-                } else if self.page == Page::Plan {
+                } else if self.page == Page::Plan && self.plan_view.selected.is_some() {
                     self.plan_view.selected = None;
+                } else if let Some(id) = self.stoppable() {
+                    // One Escape is easily meant for something else (leaving
+                    // the box, closing an input method), so it takes two.
+                    if self.stop_armed(id) {
+                        self.escaped = None;
+                        return self.update(Message::Stop(id));
+                    }
+                    self.escaped = Some((id, Instant::now()));
                 }
                 Task::none()
             }
@@ -2637,6 +2818,7 @@ impl App {
                     state
                 });
                 self.demo = false;
+                end_leftovers(&self.state.projects);
                 self.reset_screen();
                 Task::perform(setup::check_all(), Message::ToolsChecked)
             }
@@ -2707,6 +2889,19 @@ impl App {
                 self.input = self.editor.text().trim_end_matches('\n').to_owned();
                 Task::none()
             }
+            Message::Recall(older) => {
+                let words = self
+                    .state
+                    .current
+                    .and_then(|index| self.state.projects.get(index))
+                    .zip(self.selected)
+                    .and_then(|(project, id)| project.agent(id))
+                    .and_then(|agent| ui::chat::recall(agent, &self.input, older));
+                match words {
+                    Some(words) => self.update(Message::Input(words)),
+                    None => Task::none(),
+                }
+            }
             Message::PasteKey => match paste::clipboard_image() {
                 Some(image) => {
                     if self.images.len() < paste::MAX_IMAGES {
@@ -2740,15 +2935,11 @@ impl App {
                 Task::none()
             }
             Message::ChatScrolled(from_end, height) => {
-                if let Some(view) = &mut self.chat_rows {
-                    view.scrolled(from_end, height);
-                }
+                self.chat_rows.scrolled(from_end, height);
                 Task::none()
             }
             Message::ChatMeasured(agent, key, height) => {
-                if let Some(view) = &mut self.chat_rows {
-                    view.measured(agent, key, height);
-                }
+                self.chat_rows.measured(agent, key, height);
                 ui::chat::follow(self)
             }
             Message::Chat(event) => ui::chat::update(self, event),
@@ -3246,6 +3437,22 @@ impl App {
         self.save();
     }
 
+    /// Whether the next Escape stops this agent: one was just pressed.
+    pub fn stop_armed(&self, agent: AgentId) -> bool {
+        self.escaped
+            .is_some_and(|(id, at)| id == agent && at.elapsed() < ESC_AGAIN)
+    }
+
+    /// The agent Escape stops: the one whose chat is open, while it works.
+    fn stoppable(&self) -> Option<AgentId> {
+        if self.demo || self.form.is_some() || !self.state.chat_open {
+            return None;
+        }
+        let project = self.state.projects.get(self.state.current?)?;
+        let agent = project.agent(self.selected?)?;
+        agent.busy.then_some(agent.id)
+    }
+
     /// The user wrote to the picked agent.
     /// Sends what is typed in the chat box to the agent that is open there.
     fn send(&mut self) -> Task<Message> {
@@ -3263,6 +3470,9 @@ impl App {
                 let text = paste::with_images(&text, &paths);
                 self.images.clear();
                 self.input.clear();
+                if let Some(id) = self.selected {
+                    self.chat_rows.show_mine(id);
+                }
                 self.editor = iced::widget::text_editor::Content::new();
                 self.answer(id, &text)
             }
@@ -3309,7 +3519,7 @@ impl App {
             agent.needs_user = false;
             resume::user_wrote(agent);
             if button == 0 {
-                if let Err(why) = self.create_repo(pi, id, &request) {
+                if let Err(why) = self.create_repo(pi, id, &request, false) {
                     let project = &mut self.state.projects[pi];
                     agent_note(project, id, &repo_refused(&why));
                     // Wake it: after an approval it has no other news.
@@ -3681,8 +3891,34 @@ impl App {
                     continue;
                 }
             }
-            let tools = self.mcp.is_some() && agent.spec.provider == Provider::Claude;
-            let (preamble, instructions) = instructions_for(project, agent, tools);
+            self.last_turn += 1;
+            let number = self.last_turn;
+            let id = agent.id;
+            let server = self.mcp.as_ref().filter(|_| has_mcp(agent.spec.provider));
+            let owner = mcp::Owner {
+                project: pi,
+                agent: id,
+                turn: number,
+            };
+            let mut pass = match server
+                .map(|server| match agent.spec.provider {
+                    Provider::Codex => server.pass_codex(owner, agent.role.clone()),
+                    _ => server.pass(owner, agent.role.clone()),
+                })
+                .transpose()
+            {
+                Ok(pass) => pass,
+                Err(error) => {
+                    let why = format!("{} runs without tools: {error}", agent.name);
+                    if let Some(server) = server {
+                        server.log(&why);
+                    }
+                    self.notice = Some(why);
+                    None
+                }
+            };
+            let wanted = server.is_some();
+            let (preamble, instructions) = opening(project, agent, wanted, pass.is_some());
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
             // Read by a turn that was stopped: said again.
@@ -3704,35 +3940,14 @@ impl App {
             agent.reported = false;
             agent.silent = false;
 
-            let id = agent.id;
             resume::started(project, id, &notes, &mail);
             let agent = &project.agents[index];
-            self.last_turn += 1;
-            let number = self.last_turn;
-            // Only Claude Code is attached so far.
-            let server = self
-                .mcp
-                .as_ref()
-                .filter(|_| agent.spec.provider == Provider::Claude);
-            let owner = mcp::Owner {
-                project: pi,
-                agent: id,
-                turn: number,
-            };
-            let mut pass = match server
-                .map(|server| server.pass(owner, agent.role.clone()))
-                .transpose()
-            {
-                Ok(pass) => pass,
-                Err(error) => {
-                    self.notice = Some(format!("{} runs without tools: {error}", agent.name));
-                    None
-                }
-            };
             // A worker also gets its repo's own servers.
             if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
                 && let Some(found) = project.repos.get(*repo)
                 && !project.sugento_tools_only
+                // Codex does not read the file.
+                && agent.spec.provider == Provider::Claude
             {
                 let approved = found.mcp_approved.as_deref();
                 let load = mcp::project::check(&found.path, approved, full_access);
@@ -3787,6 +4002,7 @@ impl App {
                     connected: false,
                     used: Vec::new(),
                     answers: HashMap::new(),
+                    sent: Some(Instant::now()),
                 },
             );
             tasks.push(task);
@@ -3799,7 +4015,23 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Codex does not say which servers connected: it has our tools once it
+    /// asked for them. Claude Code says so itself.
+    fn sync_connected(&mut self, key: (usize, AgentId)) {
+        let agent = self.state.projects.get(key.0).and_then(|p| p.agent(key.1));
+        if agent.is_none_or(|a| a.spec.provider != Provider::Codex) {
+            return;
+        }
+        let Some(turn) = self.turns.get_mut(&key) else {
+            return;
+        };
+        if let (Some(server), Some(pass)) = (&self.mcp, &turn.pass) {
+            turn.connected |= server.listed(&pass.attach().token);
+        }
+    }
+
     fn on_run(&mut self, pi: usize, id: AgentId, number: u64, event: RunEvent) -> Task<Message> {
+        self.sync_connected((pi, id));
         // Events of a stopped turn can still arrive. They must not touch the
         // turn that runs now.
         let Some(turn) = self.turns.get_mut(&(pi, id)) else {
@@ -3811,6 +4043,15 @@ impl App {
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
+        // The session line is not output: it comes before the model answers.
+        if matches!(
+            event,
+            RunEvent::Delta(_) | RunEvent::Text(_) | RunEvent::Tool(_) | RunEvent::Row(_)
+        ) && let Some(sent) = turn.sent.take()
+            && let Some(card) = project.cards.iter_mut().find(|c| c.worker == id)
+        {
+            card.metrics.answered(sent.elapsed());
+        }
         let Some(agent) = project.agent_mut(id) else {
             return Task::none();
         };
@@ -4110,22 +4351,34 @@ impl App {
                 }
                 ask_user(project, from, &text, options);
             }
+            Action::StatusReport(report) => {
+                let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
+                status_card::add(agent, report, model::now())?;
+            }
             Action::AddRepo {
                 name,
                 folder,
                 why,
                 github,
             } => {
-                if github.is_some_and(|g| !g.eq_ignore_ascii_case("none")) {
-                    agent_note(
-                        project,
-                        from,
-                        "The app cannot create GitHub repos yet; `add_repo` only makes the local one.",
-                    );
-                }
+                let github = match github.as_deref().map(str::trim) {
+                    None | Some("") => false,
+                    Some(g) if g.eq_ignore_ascii_case("none") => false,
+                    Some(g) if g.eq_ignore_ascii_case("private") => true,
+                    Some(_) => {
+                        return Err(repo_refused("`github` is `none` or `private`").into());
+                    }
+                };
                 let name = name.trim().to_owned();
                 let folder = folder.unwrap_or_else(|| name.clone());
-                self.request_repo(pi, from, add_repo::Request { name, folder, why })?;
+                let why = add_repo::tidy_why(&why);
+                let request = add_repo::Request {
+                    name,
+                    folder,
+                    why,
+                    github,
+                };
+                self.request_repo(pi, from, request)?;
             }
             Action::Done { summary } => {
                 let Role::Worker { card, .. } = *role else {
@@ -4299,9 +4552,13 @@ impl App {
     ) -> Result<(), Refused> {
         let project = &mut self.state.projects[pi];
         let path = plan_repo(project, &request).map_err(|why| repo_refused(&why))?;
-        if project.mode == model::Mode::Autopilot {
+        // Autopilot makes GitHub repos without a click only a few at a time;
+        // past that the user is asked.
+        let capped = request.github
+            && (self.github_running > 0 || self.github_auto >= add_repo::MAX_AUTO_GITHUB);
+        if project.mode == model::Mode::Autopilot && !capped {
             return self
-                .create_repo(pi, chief, &request)
+                .create_repo(pi, chief, &request, true)
                 .map_err(|why| Refused {
                     why: repo_refused(&why),
                     // Wake it: it was not asked, so it has no other news.
@@ -4315,13 +4572,59 @@ impl App {
             let why = "another repo is waiting for the user's approval; ask for one at a time";
             return Err(repo_refused(why).into());
         }
+        if request.github {
+            // The card names the account, which only `gh` knows.
+            let (gh, events) = (self.gh.clone(), self.repo_events.0.clone());
+            let folder = path.parent().map(Path::to_path_buf).unwrap_or(path);
+            std::thread::spawn(move || {
+                let account = add_repo::account(&gh, &folder);
+                let _ = events.send(add_repo::Event::Account {
+                    project: pi,
+                    chief,
+                    request,
+                    account,
+                });
+            });
+            return Ok(());
+        }
+        self.repo_card(pi, chief, request, &path, None);
+        Ok(())
+    }
+
+    /// The approval card of a new repo.
+    fn repo_card(
+        &mut self,
+        pi: usize,
+        chief: AgentId,
+        mut request: add_repo::Request,
+        path: &Path,
+        account: Option<Result<String, String>>,
+    ) {
+        let project = &mut self.state.projects[pi];
         let mut text = format!(
             "May I create the repo `{}` in the new folder {}?",
             request.name,
             path.display()
         );
-        if !request.why.trim().is_empty() {
-            text = format!("{text} {}", request.why.trim());
+        let why = add_repo::tidy_why(&request.why);
+        if !why.is_empty() {
+            text = format!("{text} {why}");
+        }
+        if request.github {
+            match account {
+                Some(Ok(account)) => {
+                    text = format!(
+                        "{text} This also creates a PRIVATE GitHub repo named {} under {account}.",
+                        request.folder
+                    );
+                }
+                _ => {
+                    request.github = false;
+                    text = format!(
+                        "{text} The GitHub account could not be read, so no GitHub repo will be created."
+                    );
+                }
+            }
         }
         let options = add_repo::OPTIONS.map(str::to_owned).to_vec();
         ask_user(project, chief, &text, options);
@@ -4331,7 +4634,104 @@ impl App {
         {
             entry.repo_line = Some(add_repo::RepoLine::Asked(request));
         }
-        Ok(())
+    }
+
+    /// Picks up what the GitHub threads found.
+    fn take_repo_events(&mut self) -> Task<Message> {
+        let mut changed = Vec::new();
+        while let Ok(event) = self.repo_events.1.try_recv() {
+            match event {
+                add_repo::Event::Account {
+                    project: pi,
+                    chief,
+                    request,
+                    account,
+                } => {
+                    let Some(project) = self.state.projects.get(pi) else {
+                        continue;
+                    };
+                    // Checked again: things may have changed meanwhile.
+                    let planned = plan_repo(project, &request).and_then(|path| {
+                        let waiting = project.agent(chief).is_some_and(|agent| {
+                            question::pending(agent).is_some_and(|(e, _)| e.repo_line.is_some())
+                        });
+                        if waiting {
+                            return Err("another repo is waiting for the user's approval".into());
+                        }
+                        Ok(path)
+                    });
+                    match planned {
+                        Ok(path) => self.repo_card(pi, chief, request, &path, Some(account)),
+                        Err(why) => self.tell_repo_refused(pi, chief, &why),
+                    }
+                    changed.push(pi);
+                }
+                add_repo::Event::Published {
+                    project: pi,
+                    chief,
+                    lead,
+                    name,
+                    account,
+                    result,
+                } => {
+                    self.github_running = self.github_running.saturating_sub(1);
+                    let Some(agent) = self
+                        .state
+                        .projects
+                        .get_mut(pi)
+                        .and_then(|p| p.agent_mut(chief))
+                    else {
+                        continue;
+                    };
+                    // The notice, also in Autopilot where nobody clicked.
+                    // Without an owner `gh create` never ran. With one, it may
+                    // have made the repo and failed later, on the push.
+                    let ran = account.is_some();
+                    let owner = account.map_or(String::new(), |a| format!(" under {a}"));
+                    let notice = match &result {
+                        Ok(()) => format!("Created the PRIVATE GitHub repo {name}{owner}."),
+                        Err(_) if ran => format!(
+                            "Making the PRIVATE GitHub repo {name}{owner} failed; it may already exist on GitHub, so check there. It is not retried."
+                        ),
+                        Err(_) => format!("The PRIVATE GitHub repo {name} was not created."),
+                    };
+                    agent.push(Who::System, notice);
+                    let news = match result {
+                        Ok(()) => format!(
+                            "The private GitHub repo of `{lead}` was made and the first commit pushed (origin)."
+                        ),
+                        Err(why) if ran => {
+                            let reason = if add_repo::timed_out(&why) {
+                                "it did not answer in time".to_owned()
+                            } else {
+                                add_repo::tidy_why(&why)
+                            };
+                            format!(
+                                "Making the private GitHub repo of `{lead}` failed ({reason}). GitHub may already have the repo, so check there before asking again; the local repo stays. It is not retried."
+                            )
+                        }
+                        Err(why) => format!(
+                            "The private GitHub repo of `{lead}` was not created ({}); the local repo stays and has no GitHub address. It is not retried.",
+                            add_repo::tidy_why(&why)
+                        ),
+                    };
+                    agent.inbox.push_back(format!("[from system] {news}"));
+                    changed.push(pi);
+                }
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        Task::batch(changed.into_iter().map(|pi| self.after_change(pi)))
+    }
+
+    /// Tells the orchestrator a repo request was refused and wakes it.
+    fn tell_repo_refused(&mut self, pi: usize, chief: AgentId, why: &str) {
+        let project = &mut self.state.projects[pi];
+        agent_note(project, chief, &repo_refused(why));
+        if let Some(agent) = project.agent_mut(chief) {
+            agent.inbox.extend(agent.notes.pop());
+        }
     }
 
     /// Makes the folder and the git repo, adds it with its team lead, and
@@ -4341,6 +4741,7 @@ impl App {
         pi: usize,
         chief: AgentId,
         request: &add_repo::Request,
+        auto: bool,
     ) -> Result<(), String> {
         let project = &mut self.state.projects[pi];
         // Checked again: things may have changed while the user decided.
@@ -4352,6 +4753,39 @@ impl App {
         let name = request.name.clone();
         let (id, lead) = attach_repo(project, name.clone(), path.clone());
         let line = format!("Added repo {name} at {}, team lead {lead}", path.display());
+        let remote = if request.github {
+            // Off this thread, so a slow network never freezes the app. The
+            // local repo stays whatever GitHub says.
+            self.github_running += 1;
+            self.github_auto += u8::from(auto);
+            let (gh, events, folder) = (self.gh.clone(), self.repo_events.0.clone(), path.clone());
+            let lead = lead.clone();
+            std::thread::spawn(move || {
+                // Every GitHub repo is shown with its name and owner; without
+                // a readable owner nothing is made.
+                let name = folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let account = add_repo::account(&gh, folder.parent().unwrap_or(&folder));
+                let result = match &account {
+                    Ok(_) => add_repo::publish(&gh, &folder),
+                    Err(why) => Err(format!("the GitHub account could not be read: {why}")),
+                };
+                let _ = events.send(add_repo::Event::Published {
+                    project: pi,
+                    chief,
+                    lead,
+                    name,
+                    account: account.ok(),
+                    result,
+                });
+            });
+            "It is a new local git repo with one commit. Its private GitHub repo is being made; you will be told how it went."
+        } else {
+            "It is a new local git repo with one commit and no GitHub address yet."
+        };
+        let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(chief) {
             agent.push(Who::System, line.clone());
             if let Some(entry) = agent.transcript.last_mut() {
@@ -4363,7 +4797,7 @@ impl App {
                 }));
             }
             agent.inbox.push_back(format!(
-                "[from system] {line}. It is a new local git repo with one commit and no GitHub address yet. Brief `{lead}` with `tell`."
+                "[from system] {line}. {remote} Brief `{lead}` with `tell`."
             ));
         }
         self.note_pulse(pi, chief, id);
@@ -5158,6 +5592,8 @@ struct Turn {
     answers: HashMap<String, Result<String, String>>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
+    /// When the prompt was sent; taken at the first output.
+    sent: Option<Instant>,
 }
 
 /// Why an agent's process is stopped.
@@ -5167,6 +5603,20 @@ enum Halt {
     User,
     /// The app's own reason (a new message, a removed card, closing).
     App,
+}
+
+/// Ends the agent processes a crashed run left behind, and from now on notes
+/// the ones this run starts. Only those working in a project's worktrees.
+fn end_leftovers(projects: &[Project]) {
+    let Some(folder) = store::folder() else {
+        return;
+    };
+    let worktrees: Vec<PathBuf> = projects
+        .iter()
+        .flat_map(|project| &project.repos)
+        .filter_map(|repo| Some(repo.path.parent()?.join(".sugento-worktrees")))
+        .collect();
+    runner::leftovers::start(folder.join("running"), &worktrees);
 }
 
 /// May this agent start a turn? Only workers count toward the limit and wait;
@@ -5204,6 +5654,24 @@ fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, O
     }
     (text, Some(version))
 }
+
+/// The instructions of a turn that should have Sugento's tools (`wanted`) and
+/// has them or not. Without them the agent is told so: an earlier turn of its
+/// session may have said otherwise.
+fn opening(
+    project: &Project,
+    agent: &Agent,
+    wanted: bool,
+    given: bool,
+) -> (String, Option<String>) {
+    let (mut text, version) = instructions_for(project, agent, given);
+    if wanted && !given {
+        text.push_str(NO_TOOLS);
+    }
+    (text, version)
+}
+
+const NO_TOOLS: &str = "You have no Sugento tools in this turn: use the `sugento` block.\n\n";
 
 fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[String]) -> String {
     let mut prompt = preamble;
@@ -5247,6 +5715,12 @@ fn did(used: &Action, wanted: &Action) -> bool {
 }
 
 const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
+
+/// The tools that are given Sugento's server. Gemini takes it from a settings
+/// file only, which is not tried yet.
+fn has_mcp(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
 
 const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 
@@ -5793,6 +6267,84 @@ pub(crate) mod tests {
         assert_eq!(project.cards[0].fix_attempts, 0);
     }
 
+    /// A merged card whose worker was kept, and one look at its folder.
+    fn kept_then_looked_at(folder: PathBuf, work: keep::Work) -> (App, u64, AgentId) {
+        let (mut app, card, worker) = merged_app();
+        let repo = app.state.projects[0].cards[0].repo;
+        app.state.projects[0].repos[repo].path = std::env::temp_dir();
+        app.state.projects[0].cards[0].worktree = folder.clone();
+        let _ = app.on_merged(0, card, found(work, None));
+        assert!(!app.state.projects[0].agent(worker).unwrap().kept.is_empty());
+        // The folder was already missed on an earlier look.
+        app.missing.insert(folder, 0);
+        let seen = status::folders(&app.state.projects[0])
+            .into_iter()
+            .map(|(folder, repo)| {
+                let found = status::look(&folder, &repo);
+                (folder, found)
+            })
+            .collect();
+        let _ = app.on_folders(seen);
+        (app, card, worker)
+    }
+
+    #[test]
+    fn a_kept_worker_whose_folder_was_deleted_closes_by_the_missing_folder_rule() {
+        let gone = std::env::temp_dir().join("sugento-keep-no-such-folder");
+        let (app, card, worker) = kept_then_looked_at(gone, keep::Work::Unknown);
+        let project = &app.state.projects[0];
+        let found = project.cards.iter().find(|c| c.id == card).unwrap();
+        assert!(found.closed);
+        // Its task was already marked merged when the worker was kept, so no
+        // item is left to start or to cancel.
+        let issue = found.issue.unwrap();
+        let items: Vec<_> = project.queue.iter().filter(|i| i.issue == issue).collect();
+        assert!(!items.is_empty() && items.iter().all(|i| i.merged && !i.cancelled));
+        // The worker and its chat stay.
+        assert!(project.agent(worker).is_some());
+    }
+
+    #[test]
+    fn a_kept_worker_whose_folder_is_there_is_never_closed() {
+        let there = std::env::temp_dir();
+        let (app, card, worker) = kept_then_looked_at(there, keep::Work::Unpushed);
+        let project = &app.state.projects[0];
+        assert!(!project.cards.iter().find(|c| c.id == card).unwrap().closed);
+        assert_eq!(
+            project.agent(worker).unwrap().kept,
+            "PR #5 merged; has unpushed work"
+        );
+    }
+
+    #[test]
+    fn an_ended_card_shows_its_outcome_and_then_travels() {
+        for outcome in [card_tools::Outcome::Success, card_tools::Outcome::Cancelled] {
+            let (mut app, card, _) = merged_app();
+            app.state.current = Some(0);
+            app.watch_cards();
+            let lead = app.state.projects[0].lead_of(0).unwrap().id;
+            let finish = Action::FinishCard {
+                card,
+                outcome,
+                column: None,
+                summary: "x".to_owned(),
+            };
+            let _ = app.apply_actions(0, lead, vec![finish]);
+            app.state.projects[0].refresh_cards();
+            app.watch_cards();
+            // First it stays where it was; only a success is celebrated.
+            assert!(app.hops().is_empty());
+            let cheered = outcome == card_tools::Outcome::Success;
+            assert_eq!(app.cheers().len(), usize::from(cheered));
+            assert_eq!(app.arrive(card), 0.0);
+            // Then it is on its way.
+            let hold = Left::Ended(outcome).hold() + 0.1;
+            app.ghosts[0].at -= Duration::from_secs_f32(hold);
+            assert!(app.cheers().is_empty());
+            assert!(matches!(app.hops()[..], [(.., Left::Ended(left))] if left == outcome));
+        }
+    }
+
     #[test]
     fn removing_a_card_with_unpushed_work_warns_first() {
         let (mut app, card, worker) = merged_app();
@@ -5930,6 +6482,26 @@ pub(crate) mod tests {
         let lead = app.state.projects[0].lead_of(0).unwrap();
         let mail = lead.transcript.iter().filter(|e| e.who == Who::System);
         mail.filter(|e| e.text.contains("failed 3 times")).count()
+    }
+
+    #[test]
+    fn escape_stops_only_when_pressed_twice_in_time() {
+        let mut app = test_app();
+        app.state.projects = vec![demo::state().projects.remove(0)];
+        app.state.current = Some(0);
+        app.state.chat_open = true;
+        let id = app.state.projects[0].agents[0].id;
+        app.selected = Some(id);
+        app.state.projects[0].agents[0].busy = true;
+        let busy = |app: &App| app.state.projects[0].agents[0].busy;
+        let _ = app.update(Message::Escape);
+        assert!(busy(&app) && app.stop_armed(id));
+        // Too late: this one only starts over.
+        app.escaped = Some((id, Instant::now() - ESC_AGAIN));
+        let _ = app.update(Message::Escape);
+        assert!(busy(&app));
+        let _ = app.update(Message::Escape);
+        assert!(!busy(&app) && !app.stop_armed(id));
     }
 
     #[test]
@@ -6221,6 +6793,8 @@ pub(crate) mod tests {
         }
         project.mode = mode;
         let chief = project.chief().unwrap().id;
+        // The real `gh` never runs in tests.
+        app.gh = fake_gh(Ok(String::new())).0;
         app.state.projects = vec![project];
         app.state.current = Some(0);
         (app, root, chief)
@@ -6283,6 +6857,28 @@ pub(crate) mod tests {
         assert!(added_lead(&app).is_none());
         assert_eq!(std::fs::read_to_string(work).unwrap(), "kept");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_first_output_of_a_turn_is_timed_once() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(worker, "go");
+        let number = app.turns[&(0, worker)].number;
+        let answered = |app: &App| app.state.projects[0].cards[0].metrics.answered;
+        let before = answered(&app);
+        let _ = app.on_run(0, worker, number, RunEvent::Session("s".to_owned()));
+        assert_eq!(answered(&app), before);
+        let _ = app.on_run(0, worker, number, RunEvent::Delta("a".to_owned()));
+        let _ = app.on_run(0, worker, number, RunEvent::Delta("b".to_owned()));
+        assert_eq!(answered(&app), before + 1);
     }
 
     #[test]
@@ -6373,6 +6969,253 @@ pub(crate) mod tests {
         let _ = app.choose(chief, question, 0);
         assert!(root.join("admin").join("README.md").is_file());
         assert!(added_lead(&app).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    type GhCalls = std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// A `gh` that never runs anything: it logs its arguments and answers
+    /// `api user` with `octo` and `repo create` with `made`.
+    fn fake_gh(made: Result<String, String>) -> (add_repo::Gh, GhCalls) {
+        let calls = GhCalls::default();
+        let log = calls.clone();
+        let gh: add_repo::Gh = std::sync::Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.to_vec());
+            if args[0] == "api" {
+                Ok("octo\n".to_owned())
+            } else {
+                made.clone()
+            }
+        });
+        (gh, calls)
+    }
+
+    /// Picks up the GitHub threads' news until `done` holds.
+    fn pump(app: &mut App, done: impl Fn(&App) -> bool) {
+        for _ in 0..500 {
+            let _ = app.take_repo_events();
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no news from the GitHub thread");
+    }
+
+    fn github_block(extra: &str) -> Vec<actions::Action> {
+        let block = format!(
+            "```sugento\n[{{\"do\":\"add_repo\",\"name\":\"admin\",\"why\":\"a\\u001b[2Jb {}\",\"github\":\"private\"{extra}}}]\n```",
+            "x".repeat(400)
+        );
+        let (found, errors) = actions::parse(&block);
+        assert!(errors.is_empty());
+        found
+    }
+
+    fn has_card(app: &App, chief: AgentId) -> bool {
+        question::pending(app.state.projects[0].agent(chief).unwrap()).is_some()
+    }
+
+    #[test]
+    fn the_card_names_the_github_account_and_cleans_the_reason() {
+        let (mut app, root, chief) = repo_app("gh", model::Mode::AskMe);
+        let (gh, calls) = fake_gh(Ok(String::new()));
+        app.gh = gh;
+        let _ = app.apply_actions(0, chief, github_block(""));
+        pump(&mut app, |app| has_card(app, chief));
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        let text = &question::pending(agent).unwrap().0.text;
+        assert!(text.contains("This also creates a PRIVATE GitHub repo named admin under octo."));
+        assert!(!text.chars().any(|c| c.is_control()));
+        let Some(add_repo::RepoLine::Asked(request)) = &agent.transcript.last().unwrap().repo_line
+        else {
+            panic!("no card");
+        };
+        assert!(request.github);
+        // Only the account was asked, and nothing is made before Create.
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(!root.join("admin").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn no_github_repo_when_the_account_cannot_be_read() {
+        let (mut app, root, chief) = repo_app("gh-acct", model::Mode::AskMe);
+        app.gh = std::sync::Arc::new(|_, _| Err("not logged in".to_owned()));
+        let _ = app.apply_actions(0, chief, github_block(""));
+        pump(&mut app, |app| has_card(app, chief));
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        assert!(
+            question::pending(agent)
+                .unwrap()
+                .0
+                .text
+                .contains("account could not be read, so no GitHub repo")
+        );
+        let Some(add_repo::RepoLine::Asked(request)) = &agent.transcript.last().unwrap().repo_line
+        else {
+            panic!("no card");
+        };
+        assert!(!request.github);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn autopilot_publishes_privately_and_a_failure_keeps_the_local_repo() {
+        for (label, made) in [
+            ("ok", Ok(String::new())),
+            (
+                "timeout",
+                Err("`gh` took longer than 30 seconds".to_owned()),
+            ),
+            ("refused", Err("name already exists".to_owned())),
+        ] {
+            let (mut app, root, chief) = repo_app(&format!("gh-{label}"), model::Mode::Autopilot);
+            let (gh, calls) = fake_gh(made.clone());
+            app.gh = gh;
+            // Busy, so the news stays in the inbox for this test to read.
+            app.state.projects[0].agent_mut(chief).unwrap().busy = true;
+            let _ = app.apply_actions(0, chief, github_block(""));
+            assert!(root.join("admin").join(".git").is_dir());
+            pump(&mut app, |app| app.github_running == 0);
+            assert_eq!(app.github_auto, 1);
+            let calls = calls.lock().unwrap();
+            // The owner is read first, then the repo is made.
+            assert_eq!(calls.len(), 2, "{label}");
+            assert_eq!(calls[0][0], "api");
+            let exact = [
+                "repo",
+                "create",
+                "--private",
+                "--source",
+                ".",
+                "--remote",
+                "origin",
+                "--push",
+                "--",
+                "admin",
+            ];
+            assert_eq!(calls[1], exact, "{label}");
+            let agent = app.state.projects[0].agent(chief).unwrap();
+            // Nobody clicked, so the chat says what was made and under whom.
+            let notice = &agent.transcript.last().unwrap().text;
+            if made.is_ok() {
+                assert_eq!(notice, "Created the PRIVATE GitHub repo admin under octo.");
+            } else {
+                // gh ran, so it may have made the repo before it failed.
+                assert!(notice.contains("may already exist on GitHub"), "{notice}");
+            }
+            let news = agent.inbox.back().unwrap();
+            if made.is_ok() {
+                assert!(news.contains("was made"), "{news}");
+            } else {
+                assert!(news.contains("GitHub may already have the repo"), "{news}");
+                assert!(news.contains("not retried"), "{news}");
+                assert!(added_lead(&app).is_some());
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn one_publish_ending_does_not_free_the_other() {
+        let (mut app, root, chief) = repo_app("gh-two", model::Mode::Autopilot);
+        app.github_running = 2;
+        let done = |app: &App| {
+            app.repo_events
+                .0
+                .send(add_repo::Event::Published {
+                    project: 0,
+                    chief,
+                    lead: "lead:admin".to_owned(),
+                    name: "admin".to_owned(),
+                    account: Some("octo".to_owned()),
+                    result: Ok(()),
+                })
+                .unwrap();
+        };
+        done(&app);
+        let _ = app.take_repo_events();
+        assert_eq!(app.github_running, 1);
+        done(&app);
+        let _ = app.take_repo_events();
+        assert_eq!(app.github_running, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_github_result_wakes_an_idle_orchestrator() {
+        let (mut app, root, chief) = repo_app("gh-wake", model::Mode::Autopilot);
+        app.repo_events
+            .0
+            .send(add_repo::Event::Published {
+                project: 0,
+                chief,
+                lead: "lead:admin".to_owned(),
+                name: "admin".to_owned(),
+                account: Some("octo".to_owned()),
+                result: Ok(()),
+            })
+            .unwrap();
+        let _ = app.take_repo_events();
+        // The news was handed to a turn that started, not left waiting.
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        assert!(agent.busy, "the orchestrator did not start a turn");
+        assert!(agent.inbox.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn autopilot_makes_no_github_repo_when_the_owner_is_unknown() {
+        let (mut app, root, chief) = repo_app("gh-owner", model::Mode::Autopilot);
+        let calls = GhCalls::default();
+        let log = calls.clone();
+        app.gh = std::sync::Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.to_vec());
+            Err("not logged in".to_owned())
+        });
+        let _ = app.apply_actions(0, chief, github_block(""));
+        pump(&mut app, |app| app.github_running == 0);
+        // Only the owner was asked; the local repo stays.
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(added_lead(&app).is_some());
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        assert!(
+            agent
+                .transcript
+                .last()
+                .unwrap()
+                .text
+                .contains("was not created")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn autopilot_asks_once_it_made_three_github_repos_or_one_is_running() {
+        for (made, busy) in [(add_repo::MAX_AUTO_GITHUB, false), (0, true)] {
+            let (mut app, root, chief) = repo_app("gh-cap", model::Mode::Autopilot);
+            let (gh, calls) = fake_gh(Ok(String::new()));
+            app.gh = gh;
+            app.github_auto = made;
+            app.github_running = u8::from(busy);
+            let _ = app.apply_actions(0, chief, github_block(""));
+            pump(&mut app, |app| has_card(app, chief));
+            assert!(!root.join("admin").exists());
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn an_unknown_github_value_is_refused() {
+        let (mut app, root, chief) = repo_app("gh-bad", model::Mode::Autopilot);
+        let block =
+            "```sugento\n[{\"do\":\"add_repo\",\"name\":\"admin\",\"github\":\"public\"}]\n```";
+        let (found, _) = actions::parse(block);
+        let _ = app.apply_actions(0, chief, found);
+        assert!(!root.join("admin").exists());
+        assert!(added_lead(&app).is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

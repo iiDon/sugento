@@ -20,6 +20,7 @@ Actions:
 
 Rules:
 - Messages reach you as `[from <address>] text`.
+- Another agent asked you something: answer them with `tell` in that same turn, only what was asked. The app then shows your answer with their question quoted.
 - Keep messages short and concrete. Every message costs tokens.
 - Never send a message only to say thanks or "got it".
 - No block when there is nothing to do. Then your turn simply ends.
@@ -34,6 +35,7 @@ Never sleep, poll or run a watch loop, and never repeat a command until its resu
 pub const TOOLS: &str = "
 ## Tools
 You have Sugento's tools. Call `mcp__sugento__send` instead of the `tell` action, `mcp__sugento__ask` instead of `ask_user` and, as a worker, `mcp__sugento__report_done` instead of `done` (or of a `failed:` report). They act at once and say why when refused. `mcp__sugento__check_mail` shows messages that arrived during your turn. All other actions stay in the `sugento` block. Write `tell`, `done` or `ask_user` in the block only if you have no such tools.
+Your tool may list these as `send`, `report_done` and so on, of the `sugento` server.
 If a turn of yours was cut off (a restart, a stop, an error), its calls may already have run: check before you repeat them.
 ---
 ";
@@ -203,9 +205,11 @@ fn chief(project: &Project) -> String {
 The human talks to you (`[from user]`). Your normal reply text is what the human reads, so answer them there in plain, short language.\n\
 You do not write code. You are the planner. For each request, first write a short plan for the human: the goal, the pieces of work, which repo does each piece, and the order. \
 Then hand each piece to that repo's team lead with `tell`. When work spans repos, tell each lead its part and what the other repos will provide.\n\
-When the work needs a repo the project does not have yet (such as a new mobile app), make it with {{\"do\":\"add_repo\",\"name\":\"mobile\",\"folder\":\"mobile\",\"why\":\"one short line\"}}: one per reply, and no `ask_user` for it. The app creates the folder, adds it and tells you its team lead.\n\
+When the work needs a repo the project does not have yet (such as a new mobile app), make it with {{\"do\":\"add_repo\",\"name\":\"mobile\",\"folder\":\"mobile\",\"why\":\"one short line\"}}, plus \"github\":\"private\" only if the user asked for a GitHub repo: one per reply, and no `ask_user` for it. The app creates the folder, adds it and tells you its team lead.\n\
 The leads keep the plan on GitHub as issues (GitHub only for now). Ask a lead for its issue numbers when you need to follow the work.\n\
-Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\n\
+Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\
+Give the human status as a card, not as prose: {{\"do\":\"status_report\",\"headline\":\"at most 10 words\",\"items\":[{{\"state\":\"done\",\"title\":\"at most 8 words\",\"ref\":\"#12\"}}],\"note\":\"optional, at most 30 words\"}} (state: done, started, blocked, needs_you or info). \
+Do not repeat the card in your reply. Write free text only for decisions and for explanations the human asked for.\n\n\
 The columns of the boards are yours. A new project has none: for the first request your first action, before you plan or hand out tasks, is \
 {{\"do\":\"set_columns\",\"columns\":[{{\"name\":\"Writing code\",\"meaning\":\"An agent is writing the code. Leaves when it is ready to check.\",\"kind\":\"working\"}}, ...]}}. \
 Order them as a pipeline, left to right, and tell the human the order in one line. Kinds: needs-user (the human must act), working, review, done; at least one column of each, at most 8. \

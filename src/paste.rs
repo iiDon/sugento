@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use iced::widget::image::Handle;
+
 /// The most images one message can carry.
 pub const MAX_IMAGES: usize = 10;
 
@@ -15,6 +17,32 @@ pub struct PastedImage {
     pub height: u32,
     /// Four bytes per pixel: red, green, blue, alpha.
     pub rgba: Vec<u8>,
+    /// A small copy for the message box, made once.
+    pub thumb: Handle,
+}
+
+/// The longest side of the small copy: twice what is shown, for sharp screens.
+const THUMB: u32 = 72;
+
+impl PastedImage {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let step = width.max(height).div_ceil(THUMB).max(1);
+        let (small_width, small_height) = ((width / step).max(1), (height / step).max(1));
+        let mut small = Vec::with_capacity((small_width * small_height * 4) as usize);
+        // Every `step`th pixel is enough for a picture this small.
+        for y in 0..small_height {
+            for x in 0..small_width {
+                let at = ((y * step * width + x * step) * 4) as usize;
+                small.extend_from_slice(rgba.get(at..at + 4).unwrap_or(&[0; 4]));
+            }
+        }
+        Self {
+            width,
+            height,
+            rgba,
+            thumb: Handle::from_rgba(small_width, small_height, small),
+        }
+    }
 }
 
 /// The image on the clipboard, if a paste should attach one. Text wins:
@@ -26,20 +54,16 @@ pub fn clipboard_image() -> Option<PastedImage> {
         return None;
     }
     let image = clipboard.get_image().ok()?;
-    Some(PastedImage {
-        width: u32::try_from(image.width).ok()?,
-        height: u32::try_from(image.height).ok()?,
-        rgba: image.bytes.into_owned(),
-    })
+    Some(PastedImage::new(
+        u32::try_from(image.width).ok()?,
+        u32::try_from(image.height).ok()?,
+        image.bytes.into_owned(),
+    ))
 }
 
 /// A small made-up image, for demo screenshots.
 pub fn sample() -> PastedImage {
-    PastedImage {
-        width: 640,
-        height: 480,
-        rgba: vec![128; 640 * 480 * 4],
-    }
+    PastedImage::new(640, 480, vec![128; 640 * 480 * 4])
 }
 
 /// The short label of the chip, such as `Image 1 · 640×480`.

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::status;
+use crate::{card_tools, status};
 
 pub type AgentId = u64;
 /// Names one piece of mail in its project. Only the app gives them out.
@@ -161,6 +161,9 @@ pub struct Entry {
     /// Set on the lines of a repo the orchestrator adds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_line: Option<crate::add_repo::RepoLine>,
+    /// Set on a status report, drawn as a card; `text` is the same in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::status_card::Report>,
     /// Set on an entry that was delivered as mail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail: Option<MailId>,
@@ -319,6 +322,7 @@ impl Agent {
             chips: Vec::new(),
             question: None,
             repo_line: None,
+            report: None,
             mail: None,
             reply_to: None,
             thread: Thread::General,
@@ -541,6 +545,11 @@ impl Card {
     /// lead ended it.
     pub fn is_finished(&self) -> bool {
         self.done || self.finished == Some(true) || self.marks.ended.is_some()
+    }
+
+    /// Off the board because the user put it away.
+    pub fn is_archived(&self) -> bool {
+        self.marks.archived && self.is_over()
     }
 
     /// Nothing more happens to it by itself: merged, or ended by its lead.
@@ -932,6 +941,8 @@ impl Project {
                 self.column(placed.column)
                     .is_some_and(|at| column == placed.over || column == at.kind)
             });
+            let at = |card: &Card| self.column_for(card).map(|c| (c.id, c.name.clone()));
+            let before = at(&self.cards[index]);
             let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock:
             // not when it ends in Done, and not on the way back.
@@ -943,6 +954,18 @@ impl Project {
             card.kind = column;
             card.label = label;
             card.marks.placed = placed;
+            // The app's own moves go into the history too. Ending a card
+            // writes its own line.
+            let card = &self.cards[index];
+            let moved = self.column_for(card).filter(|to| {
+                card.marks.ended.is_none() && before.as_ref().is_some_and(|from| from.0 != to.id)
+            });
+            if let Some(name) = moved.map(|to| to.name.clone()) {
+                card_tools::record(
+                    &mut self.cards[index],
+                    format!("moved to {name} by the app"),
+                );
+            }
         }
         crate::metrics::observe(self, now());
     }
@@ -971,6 +994,9 @@ pub struct State {
     /// subscription is.
     #[serde(default = "yes")]
     pub show_usage: bool,
+    /// Show the chat as it was before the rebuild. Kept for one release.
+    #[serde(default)]
+    pub old_chat: bool,
     /// False to hide the map with the orchestrator and team leads and
     /// show only the boards.
     #[serde(default = "yes")]
@@ -1004,6 +1030,7 @@ impl Default for State {
             sidebar_open: true,
             chat_open: true,
             show_usage: true,
+            old_chat: false,
             show_map: true,
             sidebar: default_sidebar(),
             chat: default_chat(),

@@ -716,3 +716,149 @@ fn a_worker_gets_the_repo_servers_unless_the_project_says_sugento_only() {
         let _ = std::fs::remove_dir_all(folder);
     }
 }
+
+/// A fake Codex home with files that are not Sugento's, some named like it.
+fn fake_home(folder: &Path) -> PathBuf {
+    let home = folder.join("fake-codex-home");
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    for name in [
+        "config.toml",
+        "auth.json",
+        "sessions/one.jsonl",
+        "sugento-notes.config.toml",
+    ] {
+        std::fs::write(home.join(name), format!("users {name}")).unwrap();
+    }
+    home
+}
+
+fn contents(folder: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap().flatten() {
+        if entry.path().is_dir() {
+            found.extend(contents(&entry.path()));
+        } else {
+            found.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+        }
+    }
+    found
+}
+
+#[test]
+fn a_codex_turn_leaves_the_users_files_as_they_were() {
+    let folder = folder("codex-home");
+    let home = fake_home(&folder);
+    let before = contents(&home);
+    let (mut server, _listener) = Server::bind(folder.join("mcp")).unwrap();
+    server.use_codex_home(home.clone());
+    let pass = server.pass_codex(owner(1), Role::Chief).unwrap();
+    let profile = pass.attach().config;
+    private::tests::assert_owner_only(&profile);
+    assert_eq!(contents(&home).len(), before.len() + 1);
+    drop(pass);
+    assert!(!profile.exists());
+    assert_eq!(contents(&home), before);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn only_profiles_of_processes_that_are_gone_are_removed() {
+    let folder = folder("codex-pids");
+    let home = fake_home(&folder);
+    let (mut server, _listener) = Server::bind(folder.join("mcp")).unwrap();
+    let ours = server.profiles();
+    let sleeper = || {
+        let mut command = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        if cfg!(windows) {
+            command.args(["-n", "60", "127.0.0.1"]);
+        } else {
+            command.arg("60");
+        }
+        command.stdout(std::process::Stdio::null()).spawn().unwrap()
+    };
+    let (mut other, mut gone) = (sleeper(), sleeper());
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    let file = |pid: u32| home.join(format!("{ours}{pid}-3{PROFILE}"));
+    for pid in [other.id(), gone.id(), std::process::id()] {
+        std::fs::write(file(pid), "x").unwrap();
+    }
+    let named_like_ours = home.join(format!("{ours}mine{PROFILE}"));
+    std::fs::write(&named_like_ours, "x").unwrap();
+    let before = contents(&home);
+
+    server.use_codex_home(home.clone());
+    // A second copy of the app keeps its live profile.
+    assert!(file(other.id()).exists());
+    assert!(!file(gone.id()).exists());
+    assert!(!file(std::process::id()).exists());
+    assert!(named_like_ours.exists());
+    assert_eq!(contents(&home).len(), before.len() - 2);
+    other.kill().unwrap();
+    other.wait().unwrap();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Makes the worker a Codex one and starts a turn of it.
+fn start_codex(app: &mut App, id: AgentId) {
+    let agent = app.state.projects[0].agent_mut(id).unwrap();
+    agent.spec.provider = crate::model::Provider::Codex;
+    app.state.projects[0].deliver(id, "user", "go");
+    let _ = app.after_change(0);
+}
+
+#[test]
+fn a_stopped_or_killed_codex_turn_takes_its_profile_with_it() {
+    for stopped_by_user in [true, false] {
+        let (mut app, folder) = app(if stopped_by_user {
+            "codex-stop"
+        } else {
+            "codex-kill"
+        });
+        let (_, worker, _) = team(&mut app);
+        let home = fake_home(&folder);
+        let before = contents(&home);
+        app.mcp.as_mut().unwrap().use_codex_home(home.clone());
+        start_codex(&mut app, worker);
+        let pass = app.turns[&(0, worker)].pass.as_ref().unwrap().attach();
+        assert!(pass.config.starts_with(&home) && pass.config.exists());
+        if stopped_by_user {
+            let _ = app.update(Message::Stop(worker));
+        } else {
+            app.halt_all();
+        }
+        assert!(!pass.config.exists());
+        assert!(app.mcp.as_ref().unwrap().owner(&pass.token).is_none());
+        assert_eq!(contents(&home), before);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[test]
+fn without_a_profile_a_codex_turn_uses_the_block_and_says_so_in_the_log() {
+    let (mut app, folder) = app("no-profile");
+    let (_, worker, _) = team(&mut app);
+    let missing = folder.join("no-such-home");
+    app.mcp.as_mut().unwrap().use_codex_home(missing.clone());
+    start_codex(&mut app, worker);
+    let turn = &app.turns[&(0, worker)];
+    assert!(turn.pass.is_none());
+    let version = turn.instructions.as_deref().unwrap();
+    assert!(!version.contains("+tools"), "{version}");
+    assert!(!missing.exists());
+    // Neither a new session nor one that had the tools is told it has them.
+    let project = &app.state.projects[0];
+    let mut agent = project.agent(worker).unwrap().clone();
+    for primed in [false, true] {
+        agent.primed = primed;
+        agent.instructions = format!("{}+tools", crate::prompts::version(project, &agent));
+        let (text, _) = crate::opening(project, &agent, true, false);
+        assert!(!text.contains(crate::prompts::TOOLS), "{text}");
+        assert!(text.ends_with(crate::NO_TOOLS), "{text}");
+    }
+    let (with, _) = crate::opening(project, &agent, true, true);
+    assert!(!with.contains(crate::NO_TOOLS));
+    let log = std::fs::read_to_string(folder.join("calls.log")).unwrap();
+    assert!(log.contains("runs without tools"), "{log}");
+    let _ = std::fs::remove_dir_all(folder);
+}
