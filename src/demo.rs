@@ -41,6 +41,28 @@ pub fn sync(project: &mut Project) {
     }
 }
 
+/// A status report with four lines, for screenshots of the card.
+pub fn status_report(agent: &mut Agent) {
+    use crate::status_card::{Line, Mark, Report};
+    let line = |state, title: &str, link: &str| Line {
+        state,
+        title: title.to_owned(),
+        link: link.to_owned(),
+    };
+    let report = Report {
+        headline: "Gift cards: checkout is in, one question open".to_owned(),
+        items: vec![
+            line(Mark::Done, "Add the redeem endpoint", "#111"),
+            line(Mark::Started, "Gift card expiry job", "#117"),
+            line(Mark::Blocked, "Search orders by name", "#130"),
+            line(Mark::NeedsYou, "Choose the gift card amounts", "#107"),
+        ],
+        note: "Search stopped without finishing; the lead will retry it.".to_owned(),
+    };
+    agent.push(Who::User, "Where are we?");
+    let _ = crate::status_card::add(agent, report, now());
+}
+
 /// A turn in the middle of its work, for screenshots of the live rows.
 pub fn live_turn(agent: &mut Agent) {
     agent.busy = true;

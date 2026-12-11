@@ -24,6 +24,7 @@ use iced::Task;
 use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::{SinkExt, Stream};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -32,7 +33,7 @@ use crate::actions::Action;
 use crate::model::{AgentId, Project, Role};
 use crate::roles::{self, Caller, Verb};
 
-mod private;
+pub(crate) mod private;
 pub mod project;
 
 /// The name the server has in the tools' config; tools show as `mcp__sugento__*`.
@@ -89,10 +90,11 @@ pub struct Owner {
     pub turn: u64,
 }
 
-/// A live token: whose it is, and the role it had when the turn started.
-type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role)>>>;
+/// A live token: whose it is, the role it had when the turn started, and
+/// whether the tool has asked for our tools with it.
+type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role, bool)>>>;
 
-fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role)>> {
+fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role, bool)>> {
     tokens.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -133,7 +135,12 @@ pub struct Server {
     port: u16,
     folder: PathBuf,
     tokens: Tokens,
+    /// Where Codex keeps its config; see `use_codex_home`.
+    codex_home: Option<PathBuf>,
 }
+
+/// How a Codex profile of ours ends.
+pub const PROFILE: &str = ".config.toml";
 
 impl Server {
     /// Opens the port and clears the config files a crash left behind. Serve
@@ -155,6 +162,7 @@ impl Server {
             port: listener.local_addr()?.port(),
             folder,
             tokens: Tokens::default(),
+            codex_home: None,
         };
         Ok((server, listener))
     }
@@ -170,7 +178,38 @@ impl Server {
         iced::stream::channel(32, async move |calls| accept(listener, door, calls).await)
     }
 
-    /// A new token for one turn, and its config file.
+    /// Codex reads a named profile from its home folder only, so that is
+    /// where a turn's file goes. In that folder Sugento creates and deletes
+    /// its own profiles and touches nothing else.
+    ///
+    /// Profiles a crash left are removed here. The name keeps apart other
+    /// data folders, and the process id in it a second copy of the app on
+    /// the same one: its profiles stay while it runs. This process has none
+    /// yet, so one with its id is from an earlier process.
+    pub fn use_codex_home(&mut self, home: PathBuf) {
+        let ours = self.profiles();
+        for entry in std::fs::read_dir(&home).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let owner = profile_owner(&name.to_string_lossy(), &ours);
+            if owner.is_some_and(|pid| pid == std::process::id() || !private::running(pid)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        self.codex_home = Some(home);
+    }
+
+    /// How the names of this app's profiles start.
+    fn profiles(&self) -> String {
+        let hash = Sha256::digest(self.folder.as_os_str().as_encoded_bytes());
+        let tag: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("sugento-{tag}-")
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    /// A new token for one turn of Claude Code, and its config file.
     pub fn pass(&self, owner: Owner, role: Role) -> io::Result<Pass> {
         let token = Secret::random()?;
         let config = self
@@ -178,10 +217,43 @@ impl Server {
             .join(format!("{}-{}.json", std::process::id(), owner.turn));
         let text = json!({"mcpServers": {NAME: {
             "type": "http",
-            "url": format!("http://127.0.0.1:{}/mcp", self.port),
+            "url": self.url(),
             "headers": {"Authorization": format!("Bearer {}", token.0)},
         }}})
         .to_string();
+        self.issue(owner, role, token, config, &text)
+    }
+
+    /// The same for Codex: a profile that holds the header, so the token is
+    /// in no environment and on no command line.
+    pub fn pass_codex(&self, owner: Owner, role: Role) -> io::Result<Pass> {
+        let token = Secret::random()?;
+        let home = self
+            .codex_home
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Codex's folder is not known"))?;
+        // A folder that is not there is not made: only our own file is.
+        let (ours, pid) = (self.profiles(), std::process::id());
+        let config = home.join(format!("{ours}{pid}-{}{PROFILE}", owner.turn));
+        // The values are a local address and hex digits: nothing to escape.
+        let text = format!(
+            "[mcp_servers.{NAME}]\nurl = \"{}\"\n\
+             http_headers = {{ \"Authorization\" = \"Bearer {}\" }}\n\
+             default_tools_approval_mode = \"approve\"\n",
+            self.url(),
+            token.0
+        );
+        self.issue(owner, role, token, config, &text)
+    }
+
+    fn issue(
+        &self,
+        owner: Owner,
+        role: Role,
+        token: Secret,
+        config: PathBuf,
+        text: &str,
+    ) -> io::Result<Pass> {
         let mut file = private::create(&config)?;
         // Held from here on, so a failed write leaves no file behind.
         let pass = Pass {
@@ -193,18 +265,35 @@ impl Server {
             tokens: self.tokens.clone(),
         };
         file.write_all(text.as_bytes())?;
-        lock(&self.tokens).insert(token, (owner, role));
+        lock(&self.tokens).insert(token, (owner, role, false));
         Ok(pass)
     }
 
     /// Whose token this is now; `None` once it was revoked.
     pub fn owner(&self, token: &Secret) -> Option<Owner> {
-        lock(&self.tokens).get(token).map(|(owner, _)| *owner)
+        lock(&self.tokens).get(token).map(|(owner, ..)| *owner)
     }
 
-    fn log(&self, line: &str) {
+    /// Did the tool ask for our tools with this token? For a tool that does
+    /// not report which servers connected, that is the sign.
+    pub fn listed(&self, token: &Secret) -> bool {
+        lock(&self.tokens)
+            .get(token)
+            .is_some_and(|(.., listed)| *listed)
+    }
+
+    pub(crate) fn log(&self, line: &str) {
         log(&self.folder, line);
     }
+}
+
+/// The process that made a profile with this name; `None` for any other file,
+/// also one of the user's that merely starts like ours.
+fn profile_owner(name: &str, ours: &str) -> Option<u32> {
+    let rest = name.strip_prefix(ours)?.strip_suffix(PROFILE)?;
+    let (pid, turn) = rest.split_once('-')?;
+    turn.parse::<u64>().ok()?;
+    pid.parse().ok()
 }
 
 /// The tools of the server.
@@ -449,6 +538,7 @@ impl Tool {
                     "name": {"type": "string"},
                     "folder": {"type": "string", "description": "One folder name; the app picks where it goes. Default: the name."},
                     "why": {"type": "string"},
+                    "github": {"type": "string", "enum": ["none", "private"], "description": "`private` also makes a private GitHub repo; the user is asked first unless Autopilot may."},
                 }),
                 json!(["name"]),
             ),
@@ -787,7 +877,10 @@ async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u
         "ping" => Ok(json!({})),
         // Only what the role may call; the app checks again for each call.
         "tools/list" => {
-            let role = lock(&door.tokens).get(&token).map(|(_, role)| role.clone());
+            let role = lock(&door.tokens).get_mut(&token).map(|(_, role, listed)| {
+                *listed = true;
+                role.clone()
+            });
             let tools: Vec<Value> = Tool::ALL
                 .into_iter()
                 .filter(|tool| role.as_ref().is_some_and(|r| tool.may(r).is_ok()))
@@ -887,6 +980,7 @@ impl crate::App {
             return over();
         };
         let key = (owner.project, owner.agent);
+        self.sync_connected(key);
         let Some(turn) = self.turns.get(&key).filter(|t| t.number == owner.turn) else {
             return over();
         };
