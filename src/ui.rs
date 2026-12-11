@@ -12,6 +12,7 @@ use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::model::{Agent, Card, Column as Lane, Entry, Project, Role, Who, ago};
 use crate::model::{LaneSetup, Provider};
+use crate::paste::{self, PastedImage};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::style::CLAUDE;
 use crate::style::{
@@ -537,6 +538,32 @@ fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
     row![icon(which, 15.0, tint), text(label).size(13)]
         .spacing(8)
         .align_y(Center)
+}
+
+/// One chip per image in the message box, each with a button to remove it.
+fn image_chips<'a>(images: &'a [PastedImage]) -> El<'a> {
+    let chips = Row::with_children(images.iter().enumerate().map(|(index, image)| {
+        let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
+            .width(20)
+            .height(20)
+            .padding(0)
+            .style(ghost(true))
+            .on_press(Message::RemoveImage(index));
+        container(
+            row![
+                icon(Icon::Image, 13.0, MUTED),
+                text(paste::label(index + 1, image)).size(12).color(TEXT),
+                remove,
+            ]
+            .spacing(7)
+            .align_y(Center),
+        )
+        .padding([3, 6])
+        .style(panel(CARD, LINE, 8.0))
+        .into()
+    }))
+    .spacing(6);
+    chips.wrap().into()
 }
 
 /// A small rounded tag, such as a status.
@@ -3364,7 +3391,11 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             if enter && !press.modifiers.shift() {
                 Some(Binding::Custom(Message::Send))
             } else {
-                Binding::from_key_press(press)
+                match Binding::from_key_press(press) {
+                    // An image on the clipboard is attached, not pasted.
+                    Some(Binding::Paste) => Some(Binding::Custom(Message::PasteKey)),
+                    other => other,
+                }
             }
         })
         .padding(4)
@@ -3393,7 +3424,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .on_press(Message::Stop(agent.id)),
         );
     }
-    let can_send = !app.input.trim().is_empty();
+    let can_send = !app.input.trim().is_empty() || !app.images.is_empty();
     buttons = buttons.push(
         button(center(icon(Icon::Send, 15.0, Color::BLACK)))
             .width(34)
@@ -3406,18 +3437,25 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             }))
             .on_press_maybe(can_send.then_some(Message::Send)),
     );
-    let composer =
-        container(column![container(editor).max_height(170).clip(true), buttons].spacing(8))
-            .padding(10)
-            .style(panel(
-                BG,
-                if can_send {
-                    VIOLET.scale_alpha(0.6)
-                } else {
-                    LINE
-                },
-                14.0,
-            ));
+    let mut writing = column![].spacing(8);
+    if !app.images.is_empty() {
+        writing = writing.push(image_chips(&app.images));
+    }
+    let composer = container(
+        writing
+            .push(container(editor).max_height(170).clip(true))
+            .push(buttons),
+    )
+    .padding(10)
+    .style(panel(
+        BG,
+        if can_send {
+            VIOLET.scale_alpha(0.6)
+        } else {
+            LINE
+        },
+        14.0,
+    ));
     let foot = column![chips, composer].spacing(10);
 
     // Jump between the orchestrator and the team leads without leaving

@@ -26,6 +26,10 @@ rfd = "0.15"
 dirs = "6"
 # The window's system handle, to colour its title bar.
 raw-window-handle = "0.6"
+# Read a pasted image from the clipboard (iced's clipboard is text only).
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
+# Save pasted images as PNG files.
+png = "0.18"
 
 [build-dependencies]
 # Puts the app icon into the Windows executable.
