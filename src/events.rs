@@ -254,6 +254,16 @@ mod tests {
     }
 
     #[test]
+    fn what_was_told_survives_a_save_and_load() {
+        let mut project = project();
+        after_poll(&mut project, 0, &[pr("MERGED", 0)], 1000);
+        let saved = serde_json::to_string(&project).unwrap();
+        let mut loaded: Project = serde_json::from_str(&saved).unwrap();
+        after_poll(&mut loaded, 0, &[pr("MERGED", 0)], 1000);
+        told(&loaded, &["PR #12 merged, slot free"]);
+    }
+
+    #[test]
     fn a_second_pause_is_told_again() {
         let mut project = project();
         let worker = "worker:7".to_owned();
