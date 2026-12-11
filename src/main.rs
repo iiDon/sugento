@@ -4497,8 +4497,11 @@ impl App {
             }
             RunEvent::Finished { error } => {
                 agent.busy = false;
-                // The next reply is not about the card of this one.
-                agent.reply_thread = model::Thread::General;
+                // The next reply is not about the card of this one, unless
+                // mail is already waiting for the turn that follows.
+                if agent.inbox.is_empty() && agent.notes.is_empty() {
+                    agent.reply_thread = model::Thread::General;
+                }
                 agent.in_flight = false;
                 agent.turn_ended = model::now();
                 agent.rows.clear();
