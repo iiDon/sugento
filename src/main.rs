@@ -1080,7 +1080,13 @@ impl App {
             return Task::none();
         };
         match mcp::Server::bind(folder.join("mcp")) {
-            Ok((server, listener)) => {
+            Ok((mut server, listener)) => {
+                // Tests never touch the real one; they set a fake home.
+                let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+                let codex = codex.or_else(|| Some(dirs::home_dir()?.join(".codex")));
+                if let Some(home) = codex.filter(|_| !cfg!(test)) {
+                    server.use_codex_home(home);
+                }
                 let serving = Task::run(server.serve(listener), Message::Mcp);
                 self.mcp = Some(server);
                 serving
@@ -3850,8 +3856,34 @@ impl App {
                     continue;
                 }
             }
-            let tools = self.mcp.is_some() && agent.spec.provider == Provider::Claude;
-            let (preamble, instructions) = instructions_for(project, agent, tools);
+            self.last_turn += 1;
+            let number = self.last_turn;
+            let id = agent.id;
+            let server = self.mcp.as_ref().filter(|_| has_mcp(agent.spec.provider));
+            let owner = mcp::Owner {
+                project: pi,
+                agent: id,
+                turn: number,
+            };
+            let mut pass = match server
+                .map(|server| match agent.spec.provider {
+                    Provider::Codex => server.pass_codex(owner, agent.role.clone()),
+                    _ => server.pass(owner, agent.role.clone()),
+                })
+                .transpose()
+            {
+                Ok(pass) => pass,
+                Err(error) => {
+                    let why = format!("{} runs without tools: {error}", agent.name);
+                    if let Some(server) = server {
+                        server.log(&why);
+                    }
+                    self.notice = Some(why);
+                    None
+                }
+            };
+            let wanted = server.is_some();
+            let (preamble, instructions) = opening(project, agent, wanted, pass.is_some());
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
             // Read by a turn that was stopped: said again.
@@ -3873,35 +3905,14 @@ impl App {
             agent.reported = false;
             agent.silent = false;
 
-            let id = agent.id;
             resume::started(project, id, &notes, &mail);
             let agent = &project.agents[index];
-            self.last_turn += 1;
-            let number = self.last_turn;
-            // Only Claude Code is attached so far.
-            let server = self
-                .mcp
-                .as_ref()
-                .filter(|_| agent.spec.provider == Provider::Claude);
-            let owner = mcp::Owner {
-                project: pi,
-                agent: id,
-                turn: number,
-            };
-            let mut pass = match server
-                .map(|server| server.pass(owner, agent.role.clone()))
-                .transpose()
-            {
-                Ok(pass) => pass,
-                Err(error) => {
-                    self.notice = Some(format!("{} runs without tools: {error}", agent.name));
-                    None
-                }
-            };
             // A worker also gets its repo's own servers.
             if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
                 && let Some(found) = project.repos.get(*repo)
                 && !project.sugento_tools_only
+                // Codex does not read the file.
+                && agent.spec.provider == Provider::Claude
             {
                 let approved = found.mcp_approved.as_deref();
                 let load = mcp::project::check(&found.path, approved, full_access);
@@ -3968,7 +3979,23 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Codex does not say which servers connected: it has our tools once it
+    /// asked for them. Claude Code says so itself.
+    fn sync_connected(&mut self, key: (usize, AgentId)) {
+        let agent = self.state.projects.get(key.0).and_then(|p| p.agent(key.1));
+        if agent.is_none_or(|a| a.spec.provider != Provider::Codex) {
+            return;
+        }
+        let Some(turn) = self.turns.get_mut(&key) else {
+            return;
+        };
+        if let (Some(server), Some(pass)) = (&self.mcp, &turn.pass) {
+            turn.connected |= server.listed(&pass.attach().token);
+        }
+    }
+
     fn on_run(&mut self, pi: usize, id: AgentId, number: u64, event: RunEvent) -> Task<Message> {
+        self.sync_connected((pi, id));
         // Events of a stopped turn can still arrive. They must not touch the
         // turn that runs now.
         let Some(turn) = self.turns.get_mut(&(pi, id)) else {
@@ -5568,6 +5595,24 @@ fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, O
     (text, Some(version))
 }
 
+/// The instructions of a turn that should have Sugento's tools (`wanted`) and
+/// has them or not. Without them the agent is told so: an earlier turn of its
+/// session may have said otherwise.
+fn opening(
+    project: &Project,
+    agent: &Agent,
+    wanted: bool,
+    given: bool,
+) -> (String, Option<String>) {
+    let (mut text, version) = instructions_for(project, agent, given);
+    if wanted && !given {
+        text.push_str(NO_TOOLS);
+    }
+    (text, version)
+}
+
+const NO_TOOLS: &str = "You have no Sugento tools in this turn: use the `sugento` block.\n\n";
+
 fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[String]) -> String {
     let mut prompt = preamble;
     if interrupted {
@@ -5610,6 +5655,12 @@ fn did(used: &Action, wanted: &Action) -> bool {
 }
 
 const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
+
+/// The tools that are given Sugento's server. Gemini takes it from a settings
+/// file only, which is not tried yet.
+fn has_mcp(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
 
 const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 
