@@ -70,9 +70,15 @@ where
 /// Waits until every tree being stopped is gone, but never longer than
 /// `EXIT_CAP`: what still runs then is killed.
 pub async fn all_ended() {
+    all_ended_within(EXIT_CAP).await;
+}
+
+/// One deadline for both waits: the stopping trees, then the kills that
+/// run on threads of their own.
+async fn all_ended_within(longest: Duration) {
+    let until = tokio::time::Instant::now() + longest;
     let trees = stopping().clone();
-    ended_within(trees, EXIT_CAP).await;
-    let until = tokio::time::Instant::now() + EXIT_CAP;
+    ended_until(trees, until).await;
     while DETACHED.load(std::sync::atomic::Ordering::SeqCst) > 0
         && tokio::time::Instant::now() < until
     {
@@ -81,7 +87,11 @@ pub async fn all_ended() {
 }
 
 async fn ended_within(trees: Vec<Tree>, longest: Duration) {
-    if tokio::time::timeout(longest, ended(trees.clone()))
+    ended_until(trees, tokio::time::Instant::now() + longest).await;
+}
+
+async fn ended_until(trees: Vec<Tree>, until: tokio::time::Instant) {
+    if tokio::time::timeout_at(until, ended(trees.clone()))
         .await
         .is_err()
     {
@@ -107,6 +117,8 @@ impl Stopping {
 impl Drop for Stopping {
     fn drop(&mut self) {
         let mut inner = self.0.lock();
+        // The next start no longer has to end this tree.
+        inner.note = None;
         inner.stopping = false;
         inner.root = None;
         drop(inner);
@@ -158,8 +170,6 @@ impl Tree {
     fn kill_on(&self, thread: std::thread::Builder) {
         let mut inner = self.lock();
         inner.killed = true;
-        // The stop below is what kills now; no next start has to.
-        inner.note = None;
         let Some(mut held) = inner.held.take() else {
             return;
         };
@@ -844,17 +854,20 @@ pub(crate) mod tests {
         });
     }
 
-    /// The window may not hang on a tree that never ends.
+    /// The window may not hang on a tree that never ends, nor on a kill
+    /// that never finishes: both waits share one deadline.
     #[test]
     fn closing_waits_five_seconds_at_most() {
         runtime().block_on(async {
             let tree = Tree::default();
             let _stuck = Stopping::new(tree.clone(), None);
+            super::DETACHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let asked = std::time::Instant::now();
             super::all_ended().await;
+            super::DETACHED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             let took = asked.elapsed();
             assert!(took >= super::EXIT_CAP);
-            assert!(took < super::EXIT_CAP + Duration::from_secs(3));
+            assert!(took < super::EXIT_CAP + Duration::from_secs(2));
         });
     }
 

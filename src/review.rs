@@ -337,9 +337,27 @@ pub struct Reviews {
     /// Repos where a merge or an update is on its way: one at a time, so
     /// the next one sees the new base.
     merging: HashSet<(usize, usize)>,
+    /// Reviewers that were stopped and may not have ended yet.
+    ending: Vec<((usize, u64), Tree)>,
 }
 
 impl Reviews {
+    /// The stopped reviewer of a card, if it has not ended yet. A folder
+    /// it may still be in is not removed before.
+    pub fn ending_of(&self, pi: usize, card: u64) -> Vec<Tree> {
+        self.ending
+            .iter()
+            .filter(|(key, tree)| *key == (pi, card) && !tree.gone())
+            .map(|(_, tree)| tree.clone())
+            .collect()
+    }
+
+    /// Whether any stopped reviewer is still ending.
+    pub fn any_ending(&mut self) -> bool {
+        self.ending.retain(|(_, tree)| !tree.gone());
+        !self.ending.is_empty()
+    }
+
     /// Reviewer turns running in a project; they count in its limit.
     pub fn running(&self, pi: usize) -> usize {
         self.turns.keys().filter(|key| key.0 == pi).count()
@@ -359,15 +377,20 @@ impl Reviews {
 
     /// Forgets everything, when projects change places.
     pub fn clear(&mut self) {
+        let ending = std::mem::take(&mut self.ending);
         *self = Self::default();
+        self.ending = ending;
     }
 
     /// The only way a reviewer's process is stopped: like `App::halt`, it
-    /// leaves nothing of it running.
+    /// returns at once. The tree is asked to end and killed later; until it
+    /// is gone, `ending_of` lists it.
     pub fn abort(&mut self, pi: usize, card: u64) {
         if let Some(run) = self.turns.remove(&(pi, card)) {
             run.tree.kill();
             run.handle.abort();
+            self.ending.retain(|(_, tree)| !tree.gone());
+            self.ending.push(((pi, card), run.tree));
         }
         self.looking.remove(&(pi, card));
         self.looked_at.remove(&(pi, card));
@@ -1075,6 +1098,29 @@ mod tests {
         });
         assert!(!app.reviews.any_running());
         assert!(!app.state.projects[0].agent(201).unwrap().stopped_by_user);
+    }
+
+    #[test]
+    fn a_stopped_reviewer_is_listed_until_it_has_ended() {
+        use crate::runner::tree::tests::{ended, runtime, started};
+        let mut app = app(2);
+        let _ = app.review_step(0, 100, &facts("a"));
+        runtime().block_on(async {
+            let (_one, mut output) = started(&app.reviews.turns[&(0, 100)].tree).await;
+            // A stop that is still ending, as a tool in its grace.
+            let pending = Tree::default();
+            let _stuck = crate::runner::tree::pretend_stopping(&pending);
+            app.reviews.ending.push(((0, 100), pending.clone()));
+            app.reviews.abort(0, 100);
+            let listed = app.reviews.ending_of(0, 100);
+            assert!(listed.len() >= 1);
+            assert!(app.reviews.any_ending());
+            assert!(app.reviews.ending_of(0, 101).is_empty());
+            assert!(ended(&mut output).await);
+            // Forgetting the other state keeps what is still ending.
+            app.reviews.clear();
+            assert!(app.reviews.ending_of(0, 100).len() >= 1);
+        });
     }
 
     #[test]

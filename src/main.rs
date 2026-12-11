@@ -3323,7 +3323,11 @@ impl App {
         };
         // The keys of what is still ending are project numbers.
         self.ending.retain(|(_, tree)| !tree.gone());
-        if !self.turns.is_empty() || !self.ending.is_empty() || self.reviews.any_running() {
+        if !self.turns.is_empty()
+            || !self.ending.is_empty()
+            || self.reviews.any_running()
+            || self.reviews.any_ending()
+        {
             settings.error = Some("Stop the running agents first.".to_owned());
             return;
         }
@@ -5234,7 +5238,9 @@ impl App {
                 self.ship_card(pi, card_id);
                 if let Some(path) = path {
                     // A folder a process is still in cannot be removed.
-                    let earlier = self.ending_of(pi, worker);
+                    let mut earlier = self.ending_of(pi, worker);
+                    // The reviewer works in the same folder.
+                    earlier.extend(self.reviews.ending_of(pi, card_id));
                     let remove = async move {
                         runner::tree::ended(earlier).await;
                         github::remove_worktree(path, worktree).await;
@@ -5312,6 +5318,8 @@ impl App {
         shipped.sort();
         let old: Vec<u64> = shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
         project.cards.retain(|c| !old.contains(&c.id));
+        // The worker's folder is removed by the caller, after `ending_of`
+        // says its tree is gone; nothing else here touches a folder.
         self.halt(pi, worker, Halt::App);
         if !closed && self.selected == Some(worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
@@ -5340,6 +5348,9 @@ impl App {
         let card: Card = project.cards.remove(position);
         self.reviews.abort(pi, card.id);
         project.agents.retain(|a| a.id != card.worker);
+        // No folder is removed here: the branch and its worktree are left as
+        // they are, and agent ids are never used again, so nothing starts in
+        // them. The stopped tree is listed in `ending` until it is gone.
         self.halt(pi, card.worker, Halt::App);
         if self.selected == Some(card.worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
@@ -7024,6 +7035,34 @@ pub(crate) mod tests {
         app.delete_project();
         assert_eq!(app.state.projects.len(), projects);
         assert!(app.settings.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn a_removed_card_leaves_its_worker_ending_in_the_list() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let card = app.state.projects[0].cards[0].clone();
+        let worker = card.worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(worker, "go");
+        let tree = app.turns[&(0, worker)].tree.clone();
+        runner::tree::tests::runtime().block_on(runner::tree::tests::started(&tree));
+        app.demo = false;
+        let _ = app.dismiss(0, card.id);
+        assert!(app.state.projects[0].agent(worker).is_none());
+        assert!(!app.turns.contains_key(&(0, worker)));
+        let listed = app
+            .ending
+            .iter()
+            .any(|((pi, id), _)| (*pi, *id) == (0, worker));
+        assert!(listed);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(app.ending_of(0, worker)));
+        assert!(tree.gone());
     }
 
     #[test]
