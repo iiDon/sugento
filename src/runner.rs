@@ -19,6 +19,9 @@ use crate::model::Provider;
 use crate::stream::{self as rows, Role, Row, State};
 
 mod build_cache;
+pub mod tree;
+
+pub use tree::Tree;
 
 /// What agents may do without asking when "full access" is off: read, edit
 /// files, and run git and the GitHub tool.
@@ -64,24 +67,26 @@ struct Running {
     /// Gemini sends its answer in small pieces; they are joined here and
     /// handed on as one text.
     partial: String,
+    tree: Tree,
 }
 
 enum Step {
-    Start(TurnRequest),
+    Start(TurnRequest, Tree),
     Running(Box<Running>),
     End,
 }
 
-/// The events of one turn, as a stream. Dropping the stream stops the tool.
-pub fn run(request: TurnRequest) -> impl Stream<Item = RunEvent> + Send + 'static {
-    stream::unfold(Step::Start(request), next)
+/// The events of one turn, as a stream. The tool and all it starts run in
+/// `tree`; killing that stops the turn.
+pub fn run(request: TurnRequest, tree: Tree) -> impl Stream<Item = RunEvent> + Send + 'static {
+    stream::unfold(Step::Start(request, tree), next)
 }
 
 async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
     loop {
         match step {
             Step::End => return None,
-            Step::Start(request) => match start(&request).await {
+            Step::Start(request, tree) => match start(&request, tree).await {
                 Ok(running) => step = Step::Running(Box::new(running)),
                 Err(error) => {
                     return Some((RunEvent::Finished { error: Some(error) }, Step::End));
@@ -109,7 +114,7 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
     }
 }
 
-async fn start(request: &TurnRequest) -> Result<Running, String> {
+async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     let (program, mut command) = match request.provider {
         Provider::Claude => ("claude", claude_command(request)),
         Provider::Codex => ("codex", codex_command(request)),
@@ -129,11 +134,8 @@ async fn start(request: &TurnRequest) -> Result<Running, String> {
     if request.provider != Provider::Codex || request.full_access {
         command.envs(build_cache::vars(&request.cwd));
     }
-    // No black console window for each agent.
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
 
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
             "Could not start `{program}` in {}: {error}",
             request.cwd.display()
@@ -167,6 +169,7 @@ async fn start(request: &TurnRequest) -> Result<Running, String> {
         error: None,
         stderr,
         partial: String::new(),
+        tree,
     })
 }
 
@@ -314,6 +317,8 @@ async fn finish(mut running: Running) -> RunEvent {
         Some(handle) => handle.await.unwrap_or_default(),
         None => String::new(),
     };
+    // Only now: something still holding a pipe can be stopped until here.
+    running.tree.release();
     let failed = !status.as_ref().is_ok_and(|s| s.success());
     let error = running.error.or_else(|| {
         failed.then(|| {
@@ -554,14 +559,17 @@ mod tests {
             .build()
             .unwrap();
         let events: Vec<RunEvent> = runtime.block_on(
-            run(TurnRequest {
-                provider: Provider::Claude,
-                model: "haiku".to_owned(),
-                cwd: std::env::temp_dir(),
-                session: None,
-                prompt: "Reply with exactly: pong".to_owned(),
-                full_access: false,
-            })
+            run(
+                TurnRequest {
+                    provider: Provider::Claude,
+                    model: "haiku".to_owned(),
+                    cwd: std::env::temp_dir(),
+                    session: None,
+                    prompt: "Reply with exactly: pong".to_owned(),
+                    full_access: false,
+                },
+                Tree::default(),
+            )
             .collect(),
         );
         assert!(events.iter().any(|e| matches!(e, RunEvent::Session(_))));
