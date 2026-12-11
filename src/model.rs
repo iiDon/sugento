@@ -275,6 +275,13 @@ pub struct Agent {
     /// runs cannot move the rest of its reply.
     #[serde(skip)]
     pub turn_thread: Thread,
+    /// The message of the user that started the running turn, if one did
+    /// (and not only mail).
+    #[serde(skip)]
+    pub turn_user_entry: Option<u64>,
+    /// `last_entry` when the running turn started.
+    #[serde(skip)]
+    pub turn_mark: u64,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
     /// The mail the latest turn was told, so what it sends can answer it.
@@ -387,6 +394,8 @@ impl Agent {
             seen: BTreeMap::new(),
             reply_thread: Thread::General,
             turn_thread: Thread::General,
+            turn_user_entry: None,
+            turn_mark: 0,
             busy: false,
             activity: String::new(),
             turn_text: String::new(),
@@ -912,7 +921,7 @@ impl Project {
         let lower = text.to_lowercase();
         let mut best: Vec<(usize, u64)> = Vec::new();
         for card in self.cards.iter().filter(|c| !c.is_over()) {
-            let title = card.title.trim().to_lowercase();
+            let title = crate::card_design::clean(&card.title).to_lowercase();
             if title.is_empty() {
                 continue;
             }
@@ -943,9 +952,10 @@ impl Project {
         let typed = typed.trim().to_lowercase();
         self.cards
             .iter()
-            .filter(|c| !c.is_over() && c.title.to_lowercase().contains(&typed))
+            .filter(|c| !c.is_over())
+            .map(|c| (c.id, crate::card_design::clean(&c.title)))
+            .filter(|(_, title)| title.to_lowercase().contains(&typed))
             .take(limit)
-            .map(|c| (c.id, c.title.clone()))
             .collect()
     }
 
@@ -957,29 +967,48 @@ impl Project {
         if !self.cards.iter().any(|c| c.id == card && !c.is_over()) {
             return Err(format!("Card {card} is not open."));
         }
+        let thread = Thread::Card(card);
         let homes = self.homes();
-        let agent = self
-            .agent_mut(chief)
+        let card_unread = self
+            .agent(chief)
             .filter(|a| a.role == Role::Chief)
+            .map(|a| a.unread(self, thread))
             .ok_or("Only the orchestrator's chat has threads.")?;
+        let agent = self.agent_mut(chief).ok_or("Unknown agent.")?;
         let start = agent
             .transcript
             .iter()
             .position(|e| e.id == from)
             .ok_or("That message is gone.")?;
-        let thread = Thread::Card(card);
         if homes.of(agent.transcript[start].thread) == thread {
             return Err(format!("It is already in the thread of card {card}."));
         }
+        // The exchange ends where the next message of the user starts or
+        // other mail arrives; mail and the quiet lines stay where they are.
         let end = agent.transcript[start + 1..]
             .iter()
-            .position(|e| e.who == Who::User)
+            .position(|e| e.who == Who::User || matches!(e.who, Who::From(_)) || e.mail.is_some())
             .map_or(agent.transcript.len(), |n| start + 1 + n);
+        // Words the user already read in General stay read in the card's
+        // thread, unless that thread has unread words of its own.
+        let general_seen = agent.seen.get(&0).copied().unwrap_or(0);
+        let mut last_read = 0;
         for entry in &mut agent.transcript[start..end] {
-            entry.thread = thread;
+            let moves = entry.thread == Thread::General
+                && matches!(entry.who, Who::User | Who::Agent | Who::Tool);
+            if moves {
+                if entry.id <= general_seen {
+                    last_read = entry.id;
+                }
+                entry.thread = thread;
+            }
         }
-        // Only what is still being said moves with it.
-        if end == agent.transcript.len() && agent.busy {
+        if last_read > 0 && card_unread == 0 {
+            let mark = agent.seen.entry(card).or_insert(0);
+            *mark = (*mark).max(last_read);
+        }
+        // What the turn still says goes there too.
+        if agent.busy && agent.turn_user_entry == Some(from) {
             agent.reply_thread = thread;
             agent.turn_thread = thread;
         }
@@ -1005,17 +1034,6 @@ impl Project {
         if let Some(line) = agent.transcript.last_mut() {
             line.moved_to = Some(card);
         }
-    }
-
-    /// The id of the user's latest message in the orchestrator's chat.
-    pub fn last_user_entry(&self, chief: AgentId) -> Option<u64> {
-        let agent = self.agent(chief)?;
-        agent
-            .transcript
-            .iter()
-            .rev()
-            .find(|e| e.who == Who::User)
-            .map(|e| e.id)
     }
 
     /// The user has seen the thread of the orchestrator's chat. For General
@@ -1445,6 +1463,20 @@ mod mail_tests {
         let saved = serde_json::to_string(&card).unwrap();
         let loaded: Entry = serde_json::from_str(&saved).unwrap();
         assert_eq!(loaded.thread, Thread::Card(4));
+    }
+
+    #[test]
+    fn a_state_saved_before_threads_and_the_continued_line_still_loads() {
+        let old = r#"{"who":"System","text":"Continued","at":1}"#;
+        let loaded: Entry = serde_json::from_str(old).unwrap();
+        assert_eq!(loaded.moved_to, None);
+        assert!(!serde_json::to_string(&loaded).unwrap().contains("moved_to"));
+        let line = Entry {
+            moved_to: Some(7),
+            ..loaded
+        };
+        let back: Entry = serde_json::from_str(&serde_json::to_string(&line).unwrap()).unwrap();
+        assert_eq!(back.moved_to, Some(7));
     }
 
     #[test]

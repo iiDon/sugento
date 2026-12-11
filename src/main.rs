@@ -4358,6 +4358,15 @@ impl App {
             agent.busy = true;
             agent.in_flight = true;
             agent.turn_thread = agent.reply_thread;
+            // Started by a message of the user, or only by mail?
+            let mark = agent.turn_mark;
+            agent.turn_user_entry = agent
+                .transcript
+                .iter()
+                .rev()
+                .find(|e| e.who == Who::User && e.id > mark)
+                .map(|e| e.id);
+            agent.turn_mark = agent.last_entry;
             agent.activity.clear();
             agent.turn_text.clear();
             agent.rows.clear();
@@ -4961,8 +4970,9 @@ impl App {
             }
             Action::MoveToThread { card } => {
                 let entry = project
-                    .last_user_entry(from)
-                    .ok_or("There is no message to move.")?;
+                    .agent(from)
+                    .and_then(|a| a.turn_user_entry)
+                    .ok_or("This turn was not started by a message of the user, so there is nothing to move. Only an answer to the user can move to a card's thread.")?;
                 project.move_talk(from, entry, card)?;
             }
             Action::RequestReview { card } => {

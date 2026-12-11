@@ -1326,7 +1326,7 @@ fn move_talk_moves_a_message_and_its_answer_and_leaves_one_line() {
     assert!(project.move_talk(chief, first, card).is_err());
     assert!(project.move_talk(chief, second, 987_654).is_err());
     assert!(project.move_talk(chief, 987_654, card).is_err());
-    assert_eq!(project.last_user_entry(chief), Some(second));
+    assert_eq!(project.chief().unwrap().transcript[2].id, second);
 }
 
 #[test]
@@ -1342,11 +1342,33 @@ fn the_tool_moves_the_latest_message_and_only_the_orchestrator_may() {
         .find(|a| a.name.starts_with("lead:"))
         .unwrap()
         .id;
-    let _ = app.apply_actions(
-        0,
-        chief,
-        vec![crate::actions::Action::MoveToThread { card }],
+    let move_it = |app: &mut App| {
+        let _ = app.apply_actions(
+            0,
+            chief,
+            vec![crate::actions::Action::MoveToThread { card }],
+        );
+    };
+    // A turn that mail started has nothing to move.
+    move_it(&mut app);
+    let agent = app.state.projects[0].chief().unwrap();
+    assert!(
+        agent
+            .transcript
+            .iter()
+            .all(|e| e.thread == model::Thread::General)
     );
+    assert!(
+        agent
+            .notes
+            .iter()
+            .any(|n| n.contains("not started by a message"))
+    );
+    app.state.projects[0]
+        .agent_mut(chief)
+        .unwrap()
+        .turn_user_entry = Some(second);
+    move_it(&mut app);
     let agent = app.state.projects[0].chief().unwrap();
     let entry = |id| agent.transcript.iter().find(|e| e.id == id).unwrap();
     assert_eq!(entry(second).thread, model::Thread::Card(card));
@@ -1515,4 +1537,27 @@ fn move_to_thread_snapshots() {
     shoot(&app, "move-to-card-choice");
     let _ = app.update(Message::MoveTalk(first, card));
     shoot(&app, "continued-in-chip");
+}
+
+#[test]
+fn a_move_takes_only_the_exchange_and_keeps_what_was_read() {
+    let mut app = chief_app();
+    let (first, _) = two_talks(&mut app);
+    let project = &mut app.state.projects[0];
+    let chief = project.chief().unwrap().id;
+    let card = project.cards[0].id;
+    // Mail from a lead arrives after the first answer, then more talk.
+    let agent = project.agent_mut(chief).unwrap();
+    agent.transcript.truncate(2);
+    agent.push(model::Who::From("lead:web".into()), "report");
+    agent.push(model::Who::Agent, "about the report");
+    // The user read General so far.
+    agent.mark_read(model::Thread::General);
+    project.move_talk(chief, first, card).unwrap();
+    let agent = project.chief().unwrap();
+    let threads: Vec<_> = agent.transcript.iter().map(|e| e.thread).collect();
+    let (there, general) = (model::Thread::Card(card), model::Thread::General);
+    assert_eq!(&threads[..4], [there, there, general, general]);
+    // What was read stays read in the card's thread.
+    assert_eq!(agent.unread(project, there), 0);
 }

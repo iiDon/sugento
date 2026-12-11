@@ -133,6 +133,7 @@ fn mention_picker<'a>(app: &'a App, is_chief: bool) -> El<'a> {
     }
     let before = &app.input[..at];
     let buttons = cards.into_iter().map(|(_, title)| {
+        let title = crate::card_design::clean(&title);
         let chosen = format!("{before}@{title} ");
         button(text(crate::ui::cut_title(&title, 36).into_owned()).size(12))
             .padding([5, 10])
