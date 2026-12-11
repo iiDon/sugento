@@ -303,7 +303,18 @@ pub fn move_to(project: &mut Project, name: &str, after: Option<&str>) -> Result
 /// are deleted.
 pub fn remove(project: &mut Project, name: &str) -> Result<(), String> {
     let at = find(project, name)?;
-    let (id, kind) = (project.columns[at].id, project.columns[at].kind);
+    remove_at(project, at)
+}
+
+/// Removes the column at this place, for the user's Remove button too.
+pub fn remove_at(project: &mut Project, at: usize) -> Result<(), String> {
+    let Some(column) = project.columns.get(at) else {
+        return Err("there is no such column.".to_owned());
+    };
+    let (id, kind, name) = (column.id, column.kind, column.name.clone());
+    if kind == Kind::Shipped {
+        return Err("the column for merged work stays.".to_owned());
+    }
     if own(project).filter(|c| c.kind == kind).count() < 2 {
         return Err(format!(
             "`{name}` is the last column of the kind `{}`; add another one first.",
@@ -317,6 +328,54 @@ pub fn remove(project: &mut Project, name: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The user's own "add column": one with a plain name, to be renamed.
+pub fn add_by_hand(project: &mut Project, kind: Kind) -> Result<(), String> {
+    if own(project).count() >= MAX {
+        return Err(format!("the board already has {MAX} columns."));
+    }
+    let mut name = "New column".to_owned();
+    for number in 2.. {
+        if taken(project, &name, None).is_ok() {
+            break;
+        }
+        name = format!("New column {number}");
+    }
+    let end = project
+        .columns
+        .iter()
+        .position(|c| c.kind == Kind::Shipped)
+        .unwrap_or(project.columns.len());
+    let id = next_id(&project.columns);
+    let meaning = kind.hint().to_owned();
+    project.columns.insert(end, column(id, name, meaning, kind));
+    // A board that had no columns gets the rest it needs.
+    project.ensure_columns();
+    Ok(())
+}
+
+/// Tells the orchestrator that the user changed the columns by hand, with its
+/// next message, and the leads too.
+pub fn changed_by_user(project: &mut Project) {
+    const START: &str = "[from system] The user changed the board's columns by hand";
+    let names: Vec<String> = own(project)
+        .map(|c| {
+            let hidden = if c.shown { "" } else { ", hidden" };
+            format!("{} ({}{hidden})", c.name, kind_word(c.kind))
+        })
+        .collect();
+    let note = format!(
+        "{START}, and their change wins: do not undo it. Now: {}.",
+        names.join(", ")
+    );
+    if let Some(chief) = project.chief().map(|a| a.id)
+        && let Some(agent) = project.agent_mut(chief)
+    {
+        agent.notes.retain(|n| !n.starts_with(START));
+        agent.notes.push(note);
+    }
+    tell_leads(project);
 }
 
 /// `suggest_column`: a lead's idea as mail for the orchestrator.
@@ -569,6 +628,27 @@ mod tests {
                 .map(|c| c.name.as_str()),
             Some("Writing code")
         );
+    }
+
+    #[test]
+    fn the_user_adds_and_removes_and_the_orchestrator_hears() {
+        let mut project = set_up();
+        add_by_hand(&mut project, Kind::Working).unwrap();
+        add_by_hand(&mut project, Kind::Working).unwrap();
+        assert!(names(&project).contains(&"New column 2"));
+        let at = find(&project, "New column").unwrap();
+        remove_at(&mut project, at).unwrap();
+        let shipped = project.columns.len() - 1;
+        assert!(remove_at(&mut project, shipped).is_err());
+        changed_by_user(&mut project);
+        changed_by_user(&mut project);
+        let notes = &project.chief().unwrap().notes;
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("their change wins") && notes[0].contains("New column 2"));
+        for _ in 0..8 {
+            let _ = add_by_hand(&mut project, Kind::Ready);
+        }
+        assert_eq!(own(&project).count(), MAX);
     }
 
     #[test]

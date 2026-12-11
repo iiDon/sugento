@@ -17,7 +17,7 @@ use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
-use crate::model::{BoardColumn, ModelSpec, Provider};
+use crate::model::{BoardColumn, ModelSpec, Profile, Provider};
 use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
@@ -4981,6 +4981,30 @@ fn mode_picker<'a>(mode: Mode) -> El<'a> {
     .into()
 }
 
+fn profile_choice<'a>(label: &'a str, value: Profile) -> El<'a> {
+    button(text(label).size(13).font(bold()))
+        .padding([7, 16])
+        .style(ghost(false))
+        .on_press(Message::SetProfile(value))
+        .into()
+}
+
+fn profile_picker<'a>(profile: Profile) -> El<'a> {
+    let choice = |label: &'a str, value: Profile| {
+        button(text(label).size(13).font(bold()))
+            .padding([7, 16])
+            .style(ghost(profile == value))
+            .on_press(Message::SetProfile(value))
+    };
+    row![
+        choice("A developer", Profile::Developer),
+        choice("Not a coder", Profile::NotCoder),
+        choice("Let the AI decide", Profile::Auto)
+    ]
+    .spacing(4)
+    .into()
+}
+
 fn switch<'a>(on: bool, message: Message) -> El<'a> {
     let (label, tint) = if on { ("On", ORANGE) } else { ("Off", MUTED) };
     button(text(label).size(13).font(bold()))
@@ -5100,11 +5124,37 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 icon_button(Icon::Up, Message::LaneMove(index, -1)),
                 icon_button(Icon::Down, Message::LaneMove(index, 1)),
                 toggle(lane.shown, Message::LaneToggle(index)),
+                // The column for merged work cannot be removed.
+                if lane.kind == Lane::Shipped {
+                    El::from(Space::new().width(32))
+                } else {
+                    tip(
+                        icon_button(Icon::Trash, Message::LaneRemove(index)),
+                        "Remove; its cards move to another column of its kind",
+                    )
+                },
             ]
             .spacing(8)
             .align_y(Center),
         );
     }
+    let mut add = row![text("Add a column for:").size(13).color(MUTED)]
+        .spacing(8)
+        .align_y(Center);
+    for (kind, label) in [
+        (Lane::Working, "Work"),
+        (Lane::InReview, "Review"),
+        (Lane::NeedsYou, "Your answer"),
+        (Lane::Ready, "Done"),
+    ] {
+        add = add.push(
+            button(labeled(Icon::Plus, label, MUTED))
+                .padding([7, 12])
+                .style(ghost(true))
+                .on_press(Message::LaneAdd(kind)),
+        );
+    }
+    lanes = lanes.push(add);
     lanes = lanes.push(
         button(labeled(
             Icon::Refresh,
@@ -5338,6 +5388,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     .size(14)
                     .font(bold())
                     .into(),
+            ),
+            setting(
+                "You are",
+                "Sets the words on the boards. The orchestrator can judge it from how you write.",
+                profile_picker(app.state.profile.unwrap_or_default()),
             ),
             setting(
                 "Reduce motion",
@@ -5880,6 +5935,20 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
         content = content.push(fact(Icon::Alert, error.clone(), RED));
     }
     let mut nav = Row::new().spacing(10).align_y(Center);
+    // Asked once, before the first request.
+    if form.step == 3 && app.state.profile.is_none() {
+        content = content.push(setting(
+            "You are",
+            "Sets the words on your boards. You can change it in Settings.",
+            row![
+                profile_choice("A developer", Profile::Developer),
+                profile_choice("Not a coder", Profile::NotCoder),
+                profile_choice("Let the AI decide", Profile::Auto)
+            ]
+            .spacing(4)
+            .into(),
+        ));
+    }
     if form.step > 0 {
         nav = nav.push(
             button(labeled(Icon::Back, "Back", MUTED))

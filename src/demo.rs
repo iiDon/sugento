@@ -253,6 +253,7 @@ pub fn state() -> State {
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
         columns: crate::model::default_columns(),
         bad_column_sets: 0,
+        profile: Default::default(),
         mode: Default::default(),
         queue: Vec::new(),
     };

@@ -551,6 +551,9 @@ pub struct Project {
     /// Invalid first `set_columns` in a row, on a board that has none.
     #[serde(default)]
     pub bad_column_sets: u8,
+    /// A copy of the user's answer, for the instructions and name checks.
+    #[serde(default)]
+    pub profile: Profile,
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
@@ -564,6 +567,16 @@ pub enum Mode {
     #[default]
     AskMe,
     Autopilot,
+}
+
+/// Who the board is written for, which decides the words on it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    /// The orchestrator judges from how the user writes.
+    #[default]
+    Auto,
+    Developer,
+    NotCoder,
 }
 
 /// One column of a project's board. The saved names `title` and `column`
@@ -881,6 +894,9 @@ pub struct State {
     /// True to move things on the board at once, without animation.
     #[serde(default)]
     pub reduce_motion: bool,
+    /// The user's answer to "developer or not"; `None` until asked.
+    #[serde(default)]
+    pub profile: Option<Profile>,
 }
 
 fn default_sidebar() -> f32 {
@@ -905,6 +921,7 @@ impl Default for State {
             sidebar: default_sidebar(),
             chat: default_chat(),
             reduce_motion: false,
+            profile: None,
         }
     }
 }
@@ -1086,6 +1103,7 @@ mod lane_tests {
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
             columns,
             bad_column_sets: 0,
+            profile: Profile::Auto,
             mode: Mode::default(),
             queue: Vec::new(),
         }

@@ -1,7 +1,7 @@
 //! The role instructions each agent gets on its first turn, and again when
 //! they change.
 
-use crate::model::{Agent, Mode, Project, Role};
+use crate::model::{Agent, Mode, Profile, Project, Role};
 use sha2::{Digest, Sha256};
 
 const PROTOCOL: &str = r#"
@@ -58,7 +58,11 @@ pub fn version(project: &Project, agent: &Agent) -> String {
 
 fn build(project: &Project, agent: &Agent, peers: &str) -> String {
     let role = match &agent.role {
-        Role::Chief => format!("{}{HANDOUT}", chief(project)),
+        Role::Chief => format!(
+            "{}{COLUMN_RULES}{}{HANDOUT}",
+            chief(project),
+            reader(project.profile)
+        ),
         Role::Lead { repo } => format!(
             "{}{HANDOUT}{LEAD_COLUMNS}{}",
             lead(project, *repo),
@@ -148,6 +152,31 @@ pub fn set_mode(project: &mut Project, mode: Mode) {
     }
 }
 
+/// How the orchestrator looks after the columns.
+const COLUMN_RULES: &str = "
+## Looking after the columns
+- Review the columns when the project starts and when a lead suggests one. Add only columns that will hold cards for a while, and remove unused ones.
+- Default to a pipeline from left to right (start to shipped), put the column where the human must act where it fits the flow, and explain the order in one line when you create them.
+- A name says what is happening now, as an action: 'Being tested', not 'QA'. A column where cards wait says for whom or what: 'Waiting for you', 'Waiting for review'. The meaning says who acts next and what makes a card leave.
+- For a developer: 'Writing code', 'Checks running', 'In review', 'Merging the MR', 'Released'. For someone who does not code: 'Being built', 'Being tested', 'Being checked', 'Releasing', 'Live'.
+- When the human's own words show the names do not fit them, rename and say so in one quiet line.
+- A card must never look stuck. If one stage usually takes more than 10 to 15 minutes, split it into columns where the work changes hands, or have the lead use steps for work inside one task. If cards stay much longer in one column than in the others, do the same and say why in one line.
+- The human may change columns by hand. Their change wins.
+";
+
+/// Who reads the board.
+fn reader(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Developer => "The human is a developer: use developer words on the board.\n",
+        Profile::NotCoder => {
+            "The human does not write code: use everyday words on the board, never 'PR', 'CI' or 'merge'.\n"
+        }
+        Profile::Auto => {
+            "Judge from how the human writes whether they write code, and choose the words on the board to match.\n"
+        }
+    }
+}
+
 fn chief(project: &Project) -> String {
     let mut repos = String::new();
     for (index, repo) in project.repos.iter().enumerate() {
@@ -182,7 +211,7 @@ Repos:\n{repos}",
 /// How a team lead asks for a column.
 const LEAD_COLUMNS: &str = "
 ## The board
-The orchestrator owns the columns; you keep your cards in the column that matches what is happening. If one is missing, ask: {\"do\":\"suggest_column\",\"name\":\"Releasing\",\"meaning\":\"The release is being built.\",\"kind\":\"done\",\"why\":\"one line\"}. Kinds: needs-user, working, review, done.
+The orchestrator owns the columns; you keep every card in the column that matches its real status. A card must never look stuck: long tasks show steps. If one is missing, ask: {\"do\":\"suggest_column\",\"name\":\"Releasing\",\"meaning\":\"The release is being built.\",\"kind\":\"done\",\"why\":\"one line\"}. Kinds: needs-user, working, review, done.
 ";
 
 fn lead(project: &Project, repo: usize) -> String {

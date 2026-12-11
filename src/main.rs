@@ -567,6 +567,12 @@ pub enum Message {
     LaneMove(usize, i32),
     LaneToggle(usize),
     LanesReset,
+    /// The user's Remove button on a column.
+    LaneRemove(usize),
+    /// The user adds a column of this kind.
+    LaneAdd(Kind),
+    /// Developer, not a coder, or let the AI decide.
+    SetProfile(model::Profile),
     /// Open a web page in the user's browser.
     Open(String),
     SelectAgent(AgentId),
@@ -1789,6 +1795,7 @@ impl App {
                     | Message::FoldColumn(..)
                     | Message::JumpTo(_)
                     | Message::ToggleMotion
+                    | Message::SetProfile(_)
                     | Message::TogglePane(_)
                     | Message::ToggleMap
                     // Updating is about the app itself, so it works in the
@@ -2458,18 +2465,18 @@ impl App {
             Message::HeartbeatIssues(pi, id, found, issues) => {
                 self.heartbeat_issues(pi, id, found, issues)
             }
-            Message::LaneTitle(index, title) => self.edit_project(|p| {
+            Message::LaneTitle(index, title) => self.edit_columns(|p| {
                 if let Some(lane) = p.columns.get_mut(index) {
-                    lane.name = title;
+                    lane.name = title.chars().take(24).collect();
                 }
             }),
-            Message::LaneMove(index, step) => self.edit_project(|p| {
+            Message::LaneMove(index, step) => self.edit_columns(|p| {
                 let target = index as i32 + step;
                 if index < p.columns.len() && (0..p.columns.len() as i32).contains(&target) {
                     p.columns.swap(index, target as usize);
                 }
             }),
-            Message::LaneToggle(index) => self.edit_project(|p| {
+            Message::LaneToggle(index) => self.edit_columns(|p| {
                 // The board always keeps at least one column.
                 let others = p
                     .columns
@@ -2482,7 +2489,35 @@ impl App {
                     lane.shown = !lane.shown;
                 }
             }),
-            Message::LanesReset => self.edit_project(|p| p.columns = model::default_columns()),
+            Message::LaneRemove(index) => {
+                let mut why = None;
+                let task = self.edit_columns(|p| {
+                    why = column_actions::remove_at(p, index).err();
+                });
+                if let Some(why) = why {
+                    self.notice = Some(format!("Not removed: {why}"));
+                }
+                task
+            }
+            Message::LaneAdd(kind) => {
+                let mut why = None;
+                let task = self.edit_columns(|p| {
+                    why = column_actions::add_by_hand(p, kind).err();
+                });
+                if let Some(why) = why {
+                    self.notice = Some(format!("Not added: {why}"));
+                }
+                task
+            }
+            Message::SetProfile(profile) => {
+                self.state.profile = Some(profile);
+                for project in &mut self.state.projects {
+                    project.profile = profile;
+                }
+                self.save();
+                Task::none()
+            }
+            Message::LanesReset => self.edit_columns(|p| p.columns = model::default_columns()),
             Message::Zoom(step) => {
                 let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
                 self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
@@ -2886,6 +2921,17 @@ impl App {
         Task::none()
     }
 
+    /// A change the user makes to the columns: the orchestrator is told.
+    fn edit_columns(&mut self, change: impl FnOnce(&mut Project)) -> Task<Message> {
+        self.edit_project(|p| {
+            let before = p.columns.clone();
+            change(p);
+            if p.columns != before {
+                column_actions::changed_by_user(p);
+            }
+        })
+    }
+
     /// Changes a setting of the current project and saves at once.
     fn edit_project(&mut self, change: impl FnOnce(&mut Project)) -> Task<Message> {
         if let Some(project) = self
@@ -3167,13 +3213,14 @@ impl App {
         let Some(form) = &mut self.form else {
             return;
         };
-        let project = match build_project(form) {
+        let mut project = match build_project(form) {
             Ok(project) => project,
             Err(error) => {
                 form.error = Some(error);
                 return;
             }
         };
+        project.profile = self.state.profile.unwrap_or_default();
         let chief_id = project.chief().map(|a| a.id);
         self.state.projects.push(project);
         self.state.current = Some(self.state.projects.len() - 1);
@@ -4070,9 +4117,12 @@ impl App {
             action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
                 card_design::apply(project, from, &action)?;
             }
-            // The user's profile (#121) will say when to speak plainly.
+            // A user who does not code must not read "PR" on the board.
             Action::SetColumns { columns } => {
-                if let Err(why) = column_actions::set(project, &columns, false) {
+                if let Err(why) = {
+                    let plain = project.profile == model::Profile::NotCoder;
+                    column_actions::set(project, &columns, plain)
+                } {
                     // On an empty board nothing else would make it try again.
                     let wake = project.columns.is_empty();
                     let mut why = format!("`set_columns` was refused: {why}");
@@ -4085,8 +4135,13 @@ impl App {
                 column_actions::tell_leads(project);
             }
             Action::AddColumn { column, after } => {
-                column_actions::add(project, &column, after.as_deref(), false)
-                    .map_err(|why| format!("`add_column` was refused: {why}"))?;
+                column_actions::add(
+                    project,
+                    &column,
+                    after.as_deref(),
+                    project.profile == model::Profile::NotCoder,
+                )
+                .map_err(|why| format!("`add_column` was refused: {why}"))?;
                 column_actions::tell_leads(project);
             }
             Action::RenameColumn {
@@ -4094,8 +4149,14 @@ impl App {
                 name,
                 meaning,
             } => {
-                column_actions::rename(project, &column, &name, meaning.as_deref(), false)
-                    .map_err(|why| format!("`rename_column` was refused: {why}"))?;
+                column_actions::rename(
+                    project,
+                    &column,
+                    &name,
+                    meaning.as_deref(),
+                    project.profile == model::Profile::NotCoder,
+                )
+                .map_err(|why| format!("`rename_column` was refused: {why}"))?;
                 column_actions::tell_leads(project);
             }
             Action::MoveColumn { column, after } => {
@@ -4774,6 +4835,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         // The orchestrator sets them up from the first prompt.
         columns: Vec::new(),
         bad_column_sets: 0,
+        profile: Default::default(),
         mode: Default::default(),
         queue: Vec::new(),
     };
