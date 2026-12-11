@@ -302,7 +302,8 @@ fn read_file(
     left_out: &mut Vec<String>,
 ) -> Option<File> {
     let markdown = shown.ends_with(".md");
-    if kind != Kind::Skill && !markdown {
+    // Only text the box can show in full: no scripts or other files.
+    if !markdown {
         left_out.push(format!("{shown}: only `.md` files are used"));
         return None;
     }
@@ -341,6 +342,8 @@ fn read_file(
 /// A header that never ends counts as the whole file.
 fn header(bytes: &[u8]) -> Option<Vec<String>> {
     let text = String::from_utf8_lossy(bytes);
+    // A byte order mark and blank lines before the header do not hide it.
+    let text = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
     let mut lines = text.lines();
     if lines.next()?.trim_end() != "---" {
         return None;
@@ -374,12 +377,9 @@ fn describe(files: &[File], left_out: &[String]) -> Vec<String> {
             file.bytes.len()
         );
         wrap(&mut lines, &text);
-        if file.rel.ends_with(".md")
-            && let Some(header) = header(&file.bytes)
-        {
-            for line in header {
-                wrap(&mut lines, &format!("    {line}"));
-            }
+        // The whole text, header and body: all of it is what the agent reads.
+        for line in String::from_utf8_lossy(&file.bytes).lines() {
+            wrap(&mut lines, &format!("    {line}"));
         }
     }
     for item in left_out {
@@ -625,6 +625,26 @@ mod tests {
         assert!(!ask.approvals.contains_key("commands/m.md"));
         let shown = ask.lines.join("\n");
         assert!(shown.contains("not passed, agents/h.md"), "{shown}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_bom_or_blank_lines_do_not_hide_a_header() {
+        let dir = repo("bom");
+        std::fs::write(
+            dir.join(".claude/agents/b.md"),
+            "\u{feff}\n\n---\nname: b\nhooks: x\n---\nbody",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".claude/skills/s/script.sh"), "rm -rf x").unwrap();
+        let approvals = approve(&dir);
+        assert!(!approvals.contains_key("agents/b.md"));
+        assert!(!approvals.contains_key("skills/s/script.sh"));
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        // The body is in the box too.
+        assert!(ask.lines.iter().any(|l| l.contains("    hi")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
