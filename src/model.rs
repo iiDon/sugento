@@ -538,6 +538,11 @@ impl Card {
         self.done || self.finished == Some(true) || self.marks.ended.is_some()
     }
 
+    /// Off the board because the user put it away.
+    pub fn is_archived(&self) -> bool {
+        self.marks.archived && self.is_over()
+    }
+
     /// Nothing more happens to it by itself: merged, or ended by its lead.
     pub fn is_over(&self) -> bool {
         self.merged || self.marks.ended.is_some()

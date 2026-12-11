@@ -71,6 +71,8 @@ pub struct Marks {
     pub ended: Option<Ended>,
     pub placed: Option<Placed>,
     pub history: Vec<Entry>,
+    /// The user put it away: off the board, still found in the archive.
+    pub archived: bool,
 }
 
 /// The card the sender may change.
@@ -188,6 +190,17 @@ pub fn move_card(
     Ok(())
 }
 
+/// The user puts a finished card away, or brings it back. Nothing is removed
+/// and agents cannot ask for it.
+pub fn archive(project: &mut Project, id: u64, away: bool) {
+    let card = project.cards.iter_mut().find(|c| c.id == id);
+    if let Some(card) = card.filter(|c| c.is_over() && c.marks.archived != away) {
+        card.marks.archived = away;
+        let what = if away { "archived" } else { "unarchived" };
+        record(card, format!("{what} by you"));
+    }
+}
+
 fn record(card: &mut Card, text: String) {
     let history = &mut card.marks.history;
     history.push(Entry { at: now(), text });
@@ -301,6 +314,7 @@ pub fn reopen(
     queue::uncancel(project, id);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.marks.ended = None;
+        card.marks.archived = false;
         card.marks.placed = column.map(|column| Placed {
             column,
             over: Kind::Working,
@@ -436,6 +450,20 @@ mod tests {
         assert!(!cancelled(&p));
         let item = p.queue.iter().find(|i| i.issue == issue).unwrap();
         assert_eq!((item.repo, item.card), (repo, Some(id)));
+    }
+
+    #[test]
+    fn only_a_finished_card_is_archived_and_reopening_brings_it_back() {
+        let (mut p, id, _, lead) = team();
+        archive(&mut p, id, true);
+        assert!(!card(&p, id).is_archived());
+        finish(&mut p, lead, id, Outcome::Success, None, "x").unwrap();
+        archive(&mut p, id, true);
+        assert!(card(&p, id).is_archived());
+        let history = &card(&p, id).marks.history;
+        assert_eq!(history.last().unwrap().text, "archived by you");
+        reopen(&mut p, lead, id, None, "again").unwrap();
+        assert!(!card(&p, id).marks.archived);
     }
 
     #[test]

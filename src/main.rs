@@ -542,6 +542,11 @@ pub enum Message {
     ToggleIssue(usize, u64),
     /// Show or fold the older cards of a done column.
     ToggleOlder(u64),
+    /// Show or hide the archive under a done column.
+    ToggleArchive(u64),
+    ArchiveSearch(String),
+    /// The user puts a finished card away, or brings it back.
+    ArchiveCard(u64, bool),
     /// The model search changed.
     ModelSearch(String),
     /// The look for a newer release came back.
@@ -685,6 +690,10 @@ pub struct App {
     pub issues_open: std::collections::HashSet<(usize, u64)>,
     /// Done columns that show their older cards: project and column.
     older_open: std::collections::HashSet<(usize, u64)>,
+    /// Done columns that show their archive: project and column.
+    archive_open: std::collections::HashSet<(usize, u64)>,
+    /// What is typed to find an archived card.
+    pub archive_search: String,
     /// False when the open project's list of repos is folded away.
     pub tree_open: bool,
     /// How far that list is unfolded (0 to 1), while it slides.
@@ -795,6 +804,8 @@ impl App {
             issues_closed: false,
             issues_open: std::collections::HashSet::new(),
             older_open: std::collections::HashSet::new(),
+            archive_open: std::collections::HashSet::new(),
+            archive_search: String::new(),
             tree_open: true,
             tree: 1.0,
             lane_at: HashMap::new(),
@@ -1304,6 +1315,12 @@ impl App {
         current.is_some_and(|project| self.older_open.contains(&(project, column)))
     }
 
+    /// Does this done column of the open project show its archive?
+    pub fn archive_shown(&self, column: u64) -> bool {
+        let current = self.state.current;
+        current.is_some_and(|project| self.archive_open.contains(&(project, column)))
+    }
+
     /// Cards on their way to another column: repo, from, to, the card, how
     /// far the spark has flown and how far the card has opened (0 to 1), and
     /// how it left.
@@ -1806,6 +1823,9 @@ impl App {
                     | Message::IssueTab(_)
                     | Message::ToggleIssue(..)
                     | Message::ToggleOlder(_)
+                    | Message::ToggleArchive(_)
+                    | Message::ArchiveSearch(_)
+                    | Message::ArchiveCard(..)
                     | Message::Frame
                     | Message::ToggleTree
                     | Message::OpenAgent(_)
@@ -2242,6 +2262,26 @@ impl App {
                     && !self.older_open.remove(&(project, lane))
                 {
                     self.older_open.insert((project, lane));
+                }
+                Task::none()
+            }
+            Message::ToggleArchive(lane) => {
+                if let Some(project) = self.state.current
+                    && !self.archive_open.remove(&(project, lane))
+                {
+                    self.archive_open.insert((project, lane));
+                }
+                self.archive_search.clear();
+                Task::none()
+            }
+            Message::ArchiveSearch(words) => {
+                self.archive_search = words;
+                Task::none()
+            }
+            Message::ArchiveCard(id, away) => {
+                if let Some(project) = self.state.current {
+                    card_tools::archive(&mut self.state.projects[project], id, away);
+                    self.save();
                 }
                 Task::none()
             }

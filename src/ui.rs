@@ -1284,6 +1284,13 @@ enum Item<'a> {
     /// The button under the newest finished cards: how many are older, and
     /// whether they show.
     Older(usize, bool),
+    /// The button of a done column's archive: how many are in it, and whether
+    /// it shows.
+    Archive(usize, bool),
+    /// The field that finds an archived card.
+    Search,
+    /// An archived card, while the archive shows. It is not counted.
+    Past(&'a Card),
 }
 
 /// How many cards a done column shows before it folds the older ones.
@@ -1292,6 +1299,10 @@ const NEWEST_SHOWN: usize = 5;
 const OLDER_H: f32 = 32.0;
 /// The id of that button's item; no card has it.
 const OLDER_ID: u64 = u64::MAX;
+const ARCHIVE_ID: u64 = u64::MAX - 1;
+const SEARCH_ID: u64 = u64::MAX - 2;
+/// Height of the field that searches the archive.
+const SEARCH_H: f32 = 32.0;
 
 /// Folds the older cards of a done column behind a button. The items are
 /// newest first; the places cards just left do not count.
@@ -1327,6 +1338,40 @@ fn fold_older<'a>(
     items
 }
 
+/// Adds the archive under a done column: its button and, while it shows, the
+/// search field and the cards that match, newest first.
+fn add_archive<'a>(
+    app: &App,
+    project: &'a Project,
+    repos: &[usize],
+    lane: u64,
+    items: &mut Vec<(u64, Item<'a>)>,
+) {
+    let mut past: Vec<&Card> = project
+        .cards
+        .iter()
+        .filter(|c| c.is_archived() && repos.contains(&c.repo) && in_lane(project, c, lane))
+        .collect();
+    if past.is_empty() {
+        return;
+    }
+    let open = app.archive_shown(lane);
+    items.push((ARCHIVE_ID, Item::Archive(past.len(), open)));
+    if !open {
+        return;
+    }
+    items.push((SEARCH_ID, Item::Search));
+    past.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+    let words = app.archive_search.trim().to_lowercase();
+    for card in past {
+        let issue = card.issue.map_or(String::new(), |n| format!("#{n}"));
+        let text = format!("{} {} {} {issue}", card.title, card.label, card.branch);
+        if text.to_lowercase().contains(&words) {
+            items.push((card.id, Item::Past(card)));
+        }
+    }
+}
+
 /// How many cards a lane holds, the folded ones too.
 fn cards_in(items: &[(u64, Item)]) -> usize {
     items
@@ -1346,6 +1391,32 @@ fn older_button<'a>(lane: u64, older: usize, open: bool) -> El<'a> {
     } else {
         format!("Show {older} older")
     };
+    quiet_button(words, Message::ToggleOlder(lane))
+}
+
+/// "Archive (3)", which opens and closes it.
+fn archive_button<'a>(lane: u64, count: usize, open: bool) -> El<'a> {
+    let words = if open {
+        "Hide archive".to_owned()
+    } else {
+        format!("Archive ({count})")
+    };
+    quiet_button(words, Message::ToggleArchive(lane))
+}
+
+fn archive_search<'a>(app: &'a App) -> El<'a> {
+    container(
+        text_input("Search the archive…", &app.archive_search)
+            .on_input(Message::ArchiveSearch)
+            .size(z(12.0))
+            .padding(z(8.0)),
+    )
+    .height(z(SEARCH_H))
+    .into()
+}
+
+/// A wide, quiet button under a column's cards.
+fn quiet_button<'a>(words: String, press: Message) -> El<'a> {
     button(
         container(text(words).size(z(12.0)).color(MUTED))
             .center_x(Fill)
@@ -1366,7 +1437,7 @@ fn older_button<'a>(lane: u64, older: usize, open: bool) -> El<'a> {
             ..button::Style::default()
         }
     })
-    .on_press(Message::ToggleOlder(lane))
+    .on_press(press)
     .into()
 }
 
@@ -1377,6 +1448,7 @@ fn lane_items<'a>(app: &App, project: &'a Project, repo: usize, lane: u64) -> Ve
         .cards
         .iter()
         .filter(|c| c.repo == repo && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
+        .filter(|c| !c.is_archived())
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for (id, updated, title, t, how) in app.ghosts(repo, lane) {
@@ -1384,7 +1456,9 @@ fn lane_items<'a>(app: &App, project: &'a Project, repo: usize, lane: u64) -> Ve
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let items = all.into_iter().map(|(_, id, item)| (id, item)).collect();
-    fold_older(app, project, lane, items)
+    let mut items = fold_older(app, project, lane, items);
+    add_archive(app, project, &[repo], lane, &mut items);
+    items
 }
 
 /// Whether the card sits in the column with this id.
@@ -1413,7 +1487,9 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
             let close = ((t - wait) / 0.45).clamp(0.0, 1.0);
             CARD_H * (1.0 - close * close * (3.0 - 2.0 * close))
         }
-        Item::Older(..) => OLDER_H,
+        Item::Older(..) | Item::Archive(..) => OLDER_H,
+        Item::Search => SEARCH_H,
+        Item::Past(card) => card_h(card),
     }
 }
 
@@ -2520,6 +2596,9 @@ fn board<'a>(
             match item {
                 Item::Card(card) => list = list.push(card_view(app, project, card)),
                 Item::Older(older, open) => list = list.push(older_button(lane, older, open)),
+                Item::Archive(count, open) => list = list.push(archive_button(lane, count, open)),
+                Item::Search => list = list.push(archive_search(app)),
+                Item::Past(card) => list = list.push(card_view(app, project, card)),
                 // A card that left: it shrinks into a spark right where it
                 // was. A moving one then flies off; a removed one fades.
                 Item::Gone(title, t, how) => {
@@ -2663,6 +2742,7 @@ fn plain_items<'a>(
         .cards
         .iter()
         .filter(|c| repos.contains(&c.repo) && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
+        .filter(|c| !c.is_archived())
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for &repo in repos {
@@ -2672,7 +2752,9 @@ fn plain_items<'a>(
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let items = all.into_iter().map(|(_, id, item)| (id, item)).collect();
-    fold_older(app, project, lane, items)
+    let mut items = fold_older(app, project, lane, items);
+    add_archive(app, project, repos, lane, &mut items);
+    items
 }
 
 /// The board without the map: one plain column per lane across the whole
@@ -2770,6 +2852,9 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 list = match item {
                     Item::Card(card) => list.push(card_view(app, project, card)),
                     Item::Older(older, open) => list.push(older_button(lane, older, open)),
+                    Item::Archive(count, open) => list.push(archive_button(lane, count, open)),
+                    Item::Search => list.push(archive_search(app)),
+                    Item::Past(card) => list.push(card_view(app, project, card)),
                     // A merged card has no celebration here: it shrinks
                     // away in green.
                     Item::Gone(title, t, Left::Shipped) => list.push(gone_view(
@@ -3820,6 +3905,16 @@ fn card_popup<'a>(
         "Cancel task stops the worker. Remove card clears it from the board."
     };
     actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
+    if item.is_over() {
+        let away = !item.is_archived();
+        let word = if away { "Archive card" } else { "Unarchive" };
+        actions = actions.push(
+            button(labeled(Icon::Folder, word, MUTED))
+                .padding([9, 14])
+                .style(ghost(true))
+                .on_press(Message::ArchiveCard(item.id, away)),
+        );
+    }
     if !item.is_over() {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
@@ -6106,6 +6201,34 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_archived_card_leaves_the_column_and_is_found_by_search() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let mut card = project.cards[0].clone();
+        let repo = card.repo;
+        (card.merged, card.kind, card.title) = (true, Lane::Shipped, "Login page".into());
+        let id = card.id;
+        project.cards = vec![card];
+        let ids = |app: &App| -> Vec<u64> {
+            let items = plain_items(app, &app.state.projects[0], &[repo], done);
+            items.iter().map(|(id, _)| *id).collect()
+        };
+        assert_eq!(ids(&app), [id]);
+        let _ = app.update(Message::ArchiveCard(id, true));
+        assert_eq!(ids(&app), [ARCHIVE_ID]);
+        let _ = app.update(Message::ToggleArchive(done));
+        let _ = app.update(Message::ArchiveSearch(" LOGIN ".into()));
+        assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id]);
+        let _ = app.update(Message::ArchiveSearch("checkout".into()));
+        assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID]);
+        let _ = app.update(Message::ArchiveCard(id, false));
+        assert_eq!(ids(&app), [id]);
+    }
 
     #[test]
     fn a_done_column_folds_its_older_cards() {
