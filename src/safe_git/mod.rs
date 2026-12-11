@@ -55,8 +55,10 @@
 //!   a worktree the app makes holds pointer files until the agent runs
 //!   `git lfs pull` (the worker brief says so). An unchanged pulled file shows
 //!   clean; once git's cached file times are stale (a checkout, a touch, an
-//!   edit) it shows modified in the app's own `git status`, so keep keeps that
-//!   worktree (it never reads pointer-versus-content as "no work").
+//!   edit) it shows modified in the app's own `git status`. keep then only
+//!   forgives a file when HEAD holds a strict pointer and the file's size and
+//!   sha256 equal the pointer's (`keep::only_pulled_lfs`); any other
+//!   difference keeps the worktree.
 //! - pager and editor: off.
 //! - fail closed: a config read, `rev-parse` or `ls-files` that fails in a
 //!   repo refuses the call (a folder that is no repo, such as a `git init`

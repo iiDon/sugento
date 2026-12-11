@@ -39,6 +39,8 @@ mod runner;
 mod safe_git;
 mod select;
 mod setup;
+#[cfg(debug_assertions)]
+mod smoke;
 mod status;
 mod status_card;
 mod store;
@@ -252,6 +254,11 @@ fn expand(folder: &str) -> String {
 
 fn main() -> iced::Result {
     fix_path();
+    // Debug builds only: see src/smoke.rs.
+    #[cfg(debug_assertions)]
+    if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     update::tidy();
     // `sugento --path` prints where the app looks for git, gh and the
     // coding tools: for finding out why a tool shows as missing.
@@ -743,6 +750,8 @@ pub enum Message {
     PasteText(Option<String>),
     /// Take an attached image out of the message box.
     RemoveImage(usize),
+    /// Open a sent image in the system's viewer.
+    OpenImage(String),
     Stop(AgentId),
     /// An event from a turn: project, agent, turn number.
     Run(usize, AgentId, u64, RunEvent),
@@ -784,6 +793,8 @@ pub struct App {
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
+    /// Small pictures of the images sent in this run, by saved path.
+    pub sent_thumbs: paste::Thumbs,
     /// Groups of steps in the chat that the user unfolded: the agent and
     /// the place of the group's first step.
     pub steps_open: std::collections::HashSet<(AgentId, usize)>,
@@ -955,6 +966,7 @@ impl App {
             thread_project: 0,
             escaped: None,
             images: Vec::new(),
+            sent_thumbs: Default::default(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
             notice: None,
@@ -2205,6 +2217,7 @@ impl App {
                     | Message::PasteKey
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
+                    | Message::OpenImage(_)
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
                     | Message::ChatMeasured(..)
@@ -3172,6 +3185,26 @@ impl App {
                 self.update(Message::Edit(Action::Edit(Edit::Paste(text.into()))))
             }
             Message::PasteText(None) => Task::none(),
+            Message::OpenImage(path) => {
+                let path = PathBuf::from(path);
+                let saved = store::folder()
+                    .is_some_and(|folder| paste::is_saved_image(&path, &folder.join("images")));
+                if !saved || !path.is_file() {
+                    self.notice = Some("That image is not on this computer any more.".to_owned());
+                } else {
+                    let mut shell = std::process::Command::new(if cfg!(windows) {
+                        "explorer"
+                    } else if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    });
+                    if shell.arg(&path).spawn().is_err() {
+                        self.notice = Some("Could not open the image.".to_owned());
+                    }
+                }
+                Task::none()
+            }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {
                     self.images.remove(index);
@@ -3739,17 +3772,32 @@ impl App {
                     .project()
                     .and_then(|p| p.agent(id))
                     .is_some_and(|a| a.role == model::Role::Chief);
-                if in_chief {
+                // A message written in a card thread stays there.
+                let thread = self.open_thread();
+                if in_chief && thread == model::Thread::General {
                     let _ = self.apply_message(Message::OpenThread(model::Thread::General));
                 }
                 let text = paste::with_images(&text, &paths);
+                for (path, image) in paths.iter().zip(&self.images) {
+                    self.sent_thumbs
+                        .borrow_mut()
+                        .insert(path.display().to_string(), Some(image.thumb.clone()));
+                }
                 self.images.clear();
                 self.input.clear();
                 if let Some(id) = self.selected {
                     self.chat_rows.show_mine(id);
                 }
                 self.editor = iced::widget::text_editor::Content::new();
-                self.answer(id, &text)
+                // Told before the turn starts, which takes the notes.
+                if in_chief {
+                    self.tell_card(id, thread);
+                }
+                let task = self.answer(id, &text);
+                if in_chief {
+                    self.file_message(id, thread);
+                }
+                task
             }
             _ => Task::none(),
         }
@@ -3769,6 +3817,58 @@ impl App {
             .collect()
     }
 
+    /// In a card thread the orchestrator is told which card the message is
+    /// about. Call before `answer`: the turn it starts takes the notes.
+    fn tell_card(&mut self, id: AgentId, thread: model::Thread) {
+        let Some(project) = self
+            .state
+            .current
+            .and_then(|at| self.state.projects.get_mut(at))
+        else {
+            return;
+        };
+        let model::Thread::Card(card) = thread else {
+            return;
+        };
+        let Some(title) = project
+            .cards
+            .iter()
+            .find(|c| c.id == card)
+            .map(|c| quoted(&c.title))
+        else {
+            return;
+        };
+        if let Some(agent) = project.agent_mut(id) {
+            agent.notes.push(format!(
+                "[from system] The user wrote this in the thread of card #{card} (title: {title}). It is about that card."
+            ));
+        }
+    }
+
+    /// The message the user just wrote to the orchestrator belongs to the
+    /// thread it was written in, and the answer will go there too.
+    fn file_message(&mut self, id: AgentId, thread: model::Thread) {
+        let Some(project) = self
+            .state
+            .current
+            .and_then(|at| self.state.projects.get_mut(at))
+        else {
+            return;
+        };
+        let Some(agent) = project.agent_mut(id) else {
+            return;
+        };
+        agent.reply_thread = thread;
+        if let Some(entry) = agent
+            .transcript
+            .iter_mut()
+            .rev()
+            .find(|e| e.who == Who::User)
+        {
+            entry.thread = thread;
+        }
+    }
+
     /// The user pressed a button on a question. Only the first press counts.
     fn choose(&mut self, id: AgentId, question: u64, button: usize) -> Task<Message> {
         let Some(pi) = self.state.current else {
@@ -3783,9 +3883,9 @@ impl App {
                 let choice = question::choices(question::text(entry), &open.options)
                     .into_iter()
                     .nth(button)?;
-                Some((choice, entry.repo_line.clone()))
+                Some((choice, entry.repo_line.clone(), entry.thread))
             });
-        let Some((choice, repo_line)) = choice else {
+        let Some((choice, repo_line, thread)) = choice else {
             return Task::none();
         };
         question::answer(agent, &choice.label);
@@ -3813,7 +3913,11 @@ impl App {
             }
             return self.after_change(pi);
         }
-        self.answer(id, &choice.reply)
+        // The answer belongs to the thread of the question.
+        self.tell_card(id, thread);
+        let task = self.answer(id, &choice.reply);
+        self.file_message(id, thread);
+        task
     }
 
     /// Gives an agent a message from the user and lets it carry on.
@@ -4358,6 +4462,22 @@ impl App {
         if turn.number != number {
             return Task::none();
         }
+        // Any event is a sign of life; a tool call stays open until its result.
+        let now = Instant::now();
+        self.watch.heard((pi, id), number, now);
+        if let RunEvent::Row(row) = &event {
+            for block in &row.blocks {
+                match block {
+                    stream::Block::ToolCall { .. } => {
+                        self.watch.tool((pi, id), number, &row.id, true, now)
+                    }
+                    stream::Block::ToolResult(_) => {
+                        self.watch.tool((pi, id), number, &row.id, false, now)
+                    }
+                    stream::Block::Text(_) => {}
+                }
+            }
+        }
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -4374,6 +4494,7 @@ impl App {
             return Task::none();
         };
         agent.heard = model::now();
+        heartbeat::clear_quiet(agent);
         match event {
             RunEvent::Usage {
                 tokens,
@@ -4426,7 +4547,9 @@ impl App {
                 if !clean.is_empty() || !chips.is_empty() {
                     let reply_to = agent.answering();
                     agent.push(Who::Agent, clean);
+                    let thread = agent.reply_thread;
                     if let Some(entry) = agent.transcript.last_mut() {
+                        entry.thread = thread;
                         entry.chips = chips;
                         entry.reply_to = reply_to;
                     }
@@ -4466,6 +4589,11 @@ impl App {
             }
             RunEvent::Finished { error } => {
                 agent.busy = false;
+                // The next reply is not about the card of this one, unless
+                // mail is already waiting for the turn that follows.
+                if agent.inbox.is_empty() && agent.notes.is_empty() {
+                    agent.reply_thread = model::Thread::General;
+                }
                 agent.in_flight = false;
                 agent.turn_ended = model::now();
                 agent.rows.clear();
@@ -4656,6 +4784,7 @@ impl App {
                     .ok_or("There is nobody to report to.")?;
                 let reply_to = answers(project, from, parent);
                 project.deliver_reply(parent, &from_name, &text, reply_to);
+                route_to_card(project, parent, &text);
                 if let Some(agent) = project.agent_mut(from) {
                     agent.reported = true;
                 }
@@ -4675,6 +4804,7 @@ impl App {
                     question::allowed(agent, &shown, model::now())?;
                 }
                 ask_user(project, from, &text, options);
+                route_to_card(project, from, &shown);
             }
             Action::StatusReport(report) => {
                 let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
@@ -4762,7 +4892,7 @@ impl App {
                 let item = queue::Item {
                     repo,
                     issue,
-                    title,
+                    title: card_design::clean(&title),
                     task,
                     branch,
                     model,
@@ -6131,6 +6261,44 @@ fn agent_note(project: &mut Project, id: AgentId, text: &str) {
     }
 }
 
+/// A card title as one quoted line for an agent's note: no control
+/// characters or newlines, cut short, quotes made harmless.
+fn quoted(title: &str) -> String {
+    let one: String = card_design::clean(title)
+        .replace('"', "'")
+        .chars()
+        .take(80)
+        .collect();
+    format!("\"{one}\"")
+}
+
+/// The newest entry of the orchestrator's chat is about a card when its text
+/// names one: it moves to that card's thread, and General gets one quiet
+/// line, so nothing is said twice. Other chats and other texts stay as they
+/// are.
+fn route_to_card(project: &mut Project, to: AgentId, text: &str) {
+    let Some(card) = project.card_named(text) else {
+        return;
+    };
+    let title = project
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .map(|c| c.title.clone())
+        .unwrap_or_default();
+    let Some(agent) = project.agent_mut(to).filter(|a| a.role == Role::Chief) else {
+        return;
+    };
+    let thread = model::Thread::Card(card);
+    let Some(entry) = agent.transcript.last_mut() else {
+        return;
+    };
+    entry.thread = thread;
+    agent.reply_thread = thread;
+    let title: String = card_design::clean(&title).chars().take(80).collect();
+    agent.push(Who::System, format!("Update in card #{card}: {title}"));
+}
+
 /// The mail from `to` that a message `from` sends now answers.
 fn answers(project: &Project, from: AgentId, to: AgentId) -> Option<MailId> {
     let to = &project.agent(to)?.name;
@@ -6172,6 +6340,8 @@ fn spawn_worker(
     model: Option<String>,
     issue: Option<u64>,
 ) -> Task<Message> {
+    // One plain line: the title is quoted in notes to agents.
+    let title = card_design::clean(&title);
     let Some(repo_info) = project.repos.get(repo).cloned() else {
         return Task::none();
     };
