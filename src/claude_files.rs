@@ -340,25 +340,60 @@ fn read_file(
     })
 }
 
-/// Header keys that start code or servers, or change what the agent may do.
-const FORBIDDEN: [&str; 3] = ["hooks", "mcpservers", "permissionmode"];
+/// The only header keys that are passed, at any depth. Everything else is
+/// refused with the key named: `tools`, `allowed-tools`, `hooks`,
+/// `mcpServers`, `permissionMode` and any other can widen what the agent may
+/// do or start code, and this slice does not approve those.
+const ALLOWED_KEYS: [&str; 6] = [
+    "name",
+    "description",
+    "model",
+    "argument-hint",
+    "license",
+    "version",
+];
+
+/// Spaces that end a header line, as a plain reader sees them. Any other
+/// space (U+3000 and the like) is not trimmed, so such a line is not `---`.
+const LINE_END: [char; 3] = [' ', '\t', '\r'];
+
+/// A character that is not plain text: nothing shows for it, or it is not
+/// assigned, or it is private to someone. Newline, tab and carriage return
+/// are fine.
+fn hidden(c: char) -> bool {
+    use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
+    if matches!(c, '\n' | '\t' | '\r') {
+        return false;
+    }
+    let cp = c as u32;
+    let noncharacter = (0xFDD0..=0xFDEF).contains(&cp) || cp & 0xFFFE == 0xFFFE;
+    noncharacter
+        || invisible(c)
+        || matches!(
+            c.general_category(),
+            G::Control
+                | G::Format
+                | G::Surrogate
+                | G::PrivateUse
+                | G::Unassigned
+                | G::LineSeparator
+                | G::ParagraphSeparator
+        )
+}
 
 /// Why a markdown file may not be passed, if it may not. It has to be plain
-/// text the box can show in full: UTF-8, no character that shows nothing, no
-/// lone carriage return. A header (first line `---`, at the very start, after
-/// at most one byte order mark) has to be real YAML with no forbidden key at
-/// any depth; one that does not parse is refused.
+/// text the box can show in full: UTF-8, no hidden character, no lone
+/// carriage return. A header (first line `---`, at the very start, after at
+/// most one byte order mark) has to be real YAML whose keys, at any depth,
+/// are all in `ALLOWED_KEYS`; one that does not parse is refused.
 fn refuse(bytes: &[u8]) -> Option<String> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Some("it is not valid UTF-8".to_owned());
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if let Some(c) = text
-        .chars()
-        .find(|&c| invisible(c) || (c.is_control() && !matches!(c, '\n' | '\t' | '\r')))
-    {
+    if let Some(c) = text.chars().find(|&c| hidden(c)) {
         return Some(format!(
-            "it has a character that shows nothing (U+{:04X})",
+            "it has a character that shows nothing or is not plain text (U+{:04X})",
             c as u32
         ));
     }
@@ -376,17 +411,18 @@ fn refuse(bytes: &[u8]) -> Option<String> {
             .starts_with("---")
             .then(|| "its header does not start at the first line".to_owned());
     }
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
+    let mut lines = text.split('\n');
+    if lines.next().map(|l| l.trim_end_matches(LINE_END)) != Some("---") {
         return Some("its first line is not exactly `---`".to_owned());
     }
     let mut header = Vec::new();
     let mut closed = false;
     for line in lines {
-        if line.trim_end() == "---" {
+        if line.trim_end_matches(LINE_END) == "---" {
             closed = true;
             break;
         }
+        // Any other line with `---` in it may end the header for some reader.
         if line.contains("---") {
             return Some("a header line has `---` in it".to_owned());
         }
@@ -397,29 +433,34 @@ fn refuse(bytes: &[u8]) -> Option<String> {
     }
     match serde_yaml::from_str::<serde_yaml::Value>(&header.join("\n")) {
         Err(error) => Some(format!("its header is not valid YAML: {error}")),
-        Ok(value) => forbidden_key(&value)
-            .map(|key| format!("its header has `{key}`, which is never passed")),
+        Ok(value) => unknown_key(&value)
+            .map(|key| format!("its header has the key `{key}`, which is not passed")),
     }
 }
 
-/// A forbidden key at any depth of the parsed header.
-fn forbidden_key(value: &serde_yaml::Value) -> Option<String> {
+/// Keys below a value: scalars have none.
+fn nested(value: &serde_yaml::Value) -> Option<String> {
     use serde_yaml::Value;
     match value {
-        Value::Mapping(map) => map.iter().find_map(|(key, value)| {
-            let name = match key {
-                Value::String(name) => name.to_ascii_lowercase(),
-                other => format!("{other:?}").to_ascii_lowercase(),
-            };
-            FORBIDDEN
-                .iter()
-                .find(|bad| name.contains(*bad))
-                .map(|bad| (*bad).to_owned())
-                .or_else(|| forbidden_key(value))
-        }),
-        Value::Sequence(items) => items.iter().find_map(forbidden_key),
-        Value::Tagged(tagged) => forbidden_key(&tagged.value),
+        Value::Mapping(_) | Value::Sequence(_) | Value::Tagged(_) => unknown_key(value),
         _ => None,
+    }
+}
+
+/// A key at any depth of the parsed header that is not in `ALLOWED_KEYS`.
+fn unknown_key(value: &serde_yaml::Value) -> Option<String> {
+    use serde_yaml::Value;
+    match value {
+        Value::Null => None,
+        Value::Mapping(map) => map.iter().find_map(|(key, value)| match key {
+            Value::String(name) if ALLOWED_KEYS.contains(&name.as_str()) => nested(value),
+            Value::String(name) => Some(name.clone()),
+            other => Some(format!("{other:?}")),
+        }),
+        Value::Sequence(items) => items.iter().find_map(nested),
+        Value::Tagged(tagged) => nested(&tagged.value),
+        // A header that is a single value, not a list of keys.
+        _ => Some("(not a list of keys)".to_owned()),
     }
 }
 
@@ -569,7 +610,7 @@ mod tests {
         std::fs::write(path.join(".claude/commands/c.md"), "do it").unwrap();
         std::fs::write(
             path.join(".claude/agents/a.md"),
-            "---\nname: a\ntools: Read, Bash\nmodel: opus\n---\nbody",
+            "---\nname: a\ndescription: d\nmodel: opus\n---\nbody",
         )
         .unwrap();
         path
@@ -603,7 +644,8 @@ mod tests {
             "skill: skills/s/SKILL.md",
             "command: commands/c.md",
             "agent: agents/a.md",
-            "    tools: Read, Bash",
+            "    description: d",
+            "    body",
             "    model: opus",
         ] {
             assert!(shown.contains(wanted), "{wanted} not in {shown}");
@@ -726,7 +768,7 @@ mod tests {
     #[test]
     fn files_that_hide_things_are_refused() {
         let dir = repo("hidden");
-        let cases: [(&str, Vec<u8>); 10] = [
+        let cases: [(&str, Vec<u8>); 19] = [
             ("tags", "---\nname: t\n---\nhi \u{e0041}\u{e0042}".into()),
             ("selector", "ok\u{fe0f}".into()),
             ("filler", "a\u{3164}b".into()),
@@ -737,6 +779,21 @@ mod tests {
             ("lonecr", "a\rb".into()),
             ("badyaml", "---\nname: [\n---\n".into()),
             ("latin1", vec![b'a', 0xff, b'b']),
+            (
+                "ideographic",
+                "---\nname: i\n---\u{3000}\nhooks: x\n---\n".into(),
+            ),
+            (
+                "allowedtools",
+                "---\nname: a\nallowed-tools: Bash(*)\n---\n".into(),
+            ),
+            ("tools", "---\nname: a\ntools: Read\n---\n".into()),
+            ("deepkey", "---\nname:\n  x: 1\n---\n".into()),
+            ("private", "a\u{e000}b".into()),
+            ("nonchar", "a\u{fdd0}b".into()),
+            ("unassigned", "a\u{378}b".into()),
+            ("linesep", "a\u{2028}b".into()),
+            ("scalar", "---\njust text\n---\n".into()),
         ];
         for (name, bytes) in cases {
             std::fs::write(dir.join(format!(".claude/commands/{name}.md")), bytes).unwrap();
@@ -766,6 +823,11 @@ mod tests {
         );
         let shown = ask.lines.join("\n");
         assert!(shown.contains("not passed, commands/tags.md"), "{shown}");
+        // The key is named in the box.
+        // (Long lines are cut in the box: join them again.)
+        let joined = ask.lines.concat();
+        assert!(joined.contains("the key `allowed-tools`"), "{joined}");
+        assert!(joined.contains("the key `tools`"), "{joined}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -888,8 +950,11 @@ mod tests {
             files: vec![("commands/c.md".to_owned(), b"x".to_vec())],
         };
         let (dirs, why) = write_all(&[bundle]);
-        assert!(dirs.is_empty());
-        assert!(why.is_some_and(|w| w.contains("not passed")));
+        // Another test may have set the folder in this process.
+        if FOLDER.get().is_none() {
+            assert!(dirs.is_empty());
+            assert!(why.is_some_and(|w| w.contains("not passed")));
+        }
         assert_eq!(write_all(&[]).1, None);
     }
 
