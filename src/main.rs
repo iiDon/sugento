@@ -122,10 +122,95 @@ fn fix_path() {
     }
 }
 
+/// On Windows a program gets the list of program folders of whoever started
+/// it. Started from an installer or a browser that was opened before a tool
+/// was installed, that list is old and the tool looks missing. This adds the
+/// folders Windows has on record now.
+#[cfg(windows)]
+fn fix_path() {
+    use std::os::windows::process::CommandExt;
+    let recorded = |key: &str| -> Vec<String> {
+        let found = std::process::Command::new("reg")
+            .args(["query", key, "/v", "Path"])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let Ok(output) = found else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.lines()
+            .find_map(|line| line.split_once("_SZ"))
+            .map(|(_, folders)| {
+                folders
+                    .trim()
+                    .split(';')
+                    .map(|folder| expand(folder.trim()))
+                    .filter(|folder| !folder.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut folders: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|folder| !folder.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let known = |folders: &[String], folder: &str| {
+        let plain = folder.trim_end_matches('\\');
+        folders
+            .iter()
+            .any(|have| have.trim_end_matches('\\').eq_ignore_ascii_case(plain))
+    };
+    for key in [
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        r"HKCU\Environment",
+    ] {
+        for folder in recorded(key) {
+            if !known(&folders, &folder) {
+                folders.push(folder);
+            }
+        }
+    }
+    // Safe: nothing else runs yet; this is the first thing `main` does.
+    unsafe { std::env::set_var("PATH", folders.join(";")) };
+}
+
+/// Fills in names such as `%USERPROFILE%` in a folder from the registry.
+#[cfg(windows)]
+fn expand(folder: &str) -> String {
+    let mut out = String::new();
+    let mut parts = folder.split('%');
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+    }
+    let mut name = true;
+    for part in parts {
+        match (name, std::env::var(part)) {
+            (true, Ok(value)) => out.push_str(&value),
+            (true, Err(_)) => {
+                out.push('%');
+                out.push_str(part);
+                out.push('%');
+            }
+            (false, _) => out.push_str(part),
+        }
+        name = !name;
+    }
+    out
+}
+
 fn main() -> iced::Result {
-    #[cfg(unix)]
     fix_path();
     update::tidy();
+    // `sugento --path` prints where the app looks for git, gh and the
+    // coding tools: for finding out why a tool shows as missing.
+    if std::env::args().any(|arg| arg == "--path") {
+        println!("{}", std::env::var("PATH").unwrap_or_default());
+        return Ok(());
+    }
     // `sugento --self-update` updates without opening the window.
     if std::env::args().any(|arg| arg == "--self-update") {
         match update::check() {
@@ -365,6 +450,8 @@ pub enum Message {
     UpdateFound(Option<update::Release>),
     /// Look for a newer release now.
     CheckUpdate,
+    /// The refresh button: read GitHub again and look for a newer release.
+    RefreshAll,
     /// Download the newer release and switch to it.
     UpdateNow,
     /// The update finished, or says why it could not.
@@ -1707,6 +1794,10 @@ impl App {
                 self.tree_open = !self.tree_open;
                 Task::none()
             }
+            Message::RefreshAll => Task::batch([
+                Task::done(Message::PollGithub),
+                Task::done(Message::CheckUpdate),
+            ]),
             Message::CheckUpdate => {
                 if self.checking {
                     return Task::none();

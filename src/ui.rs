@@ -1251,8 +1251,8 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             "Fit the boards in the window"
         ),
         tip(
-            icon_button(Icon::Refresh, Message::PollGithub),
-            "Check GitHub now"
+            icon_button(Icon::Refresh, Message::RefreshAll),
+            "Check GitHub and look for updates"
         ),
         tip(
             icon_button(Icon::Settings, Message::OpenSettings),
