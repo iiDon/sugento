@@ -27,10 +27,39 @@ impl Drop for Lock {
     }
 }
 
+/// What `acquire` gives when the app may start.
+pub enum Taken {
+    Held(Lock),
+    /// The lock could not be kept; the app starts anyway. Holds the notice
+    /// text for the user.
+    Without(String),
+}
+
+impl Taken {
+    /// The lock, if there is one.
+    pub fn lock(self) -> Option<Lock> {
+        match self {
+            Taken::Held(lock) => Some(lock),
+            Taken::Without(_) => None,
+        }
+    }
+}
+
+fn without(folder: &Path, reason: &str) -> Taken {
+    Taken::Without(format!(
+        "Could not make the lock file in {}: {reason}. Do not open a second Sugento on this folder.",
+        folder.display()
+    ))
+}
+
+/// The text for the start notice when the lock could not be made, set by
+/// `main` and read once by the app when it boots.
+pub static NOTICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// Takes the lock for `folder`. `Err` is a plain message for the user and is
-/// given only when another Sugento is clearly using the folder. `Ok(None)`:
+/// given only when another Sugento is clearly using the folder. `Without`:
 /// the lock could not be kept, and the app starts anyway.
-pub fn acquire(folder: &Path) -> Result<Option<Lock>, String> {
+pub fn acquire(folder: &Path) -> Result<Taken, String> {
     let handover = std::env::var(HANDOVER).ok().and_then(|v| v.parse().ok());
     acquire_with(
         folder,
@@ -57,10 +86,10 @@ fn acquire_with(
     handover: Option<u32>,
     probe: &dyn Fn(u32) -> Option<String>,
     wait: Duration,
-) -> Result<Option<Lock>, String> {
+) -> Result<Taken, String> {
     if let Err(e) = std::fs::create_dir_all(folder) {
         eprintln!("Lock: cannot create the folder ({e}); starting without a lock.");
-        return Ok(None);
+        return Ok(without(folder, &format!("cannot create the folder ({e})")));
     }
     let path = folder.join(NAME);
     // Without our own start time the lock holds the pid only, and counts as
@@ -77,11 +106,11 @@ fn acquire_with(
     let guard_path = folder.join(format!("{NAME}.takeover"));
     for _ in 0..6 {
         match retry_once(|| create(&path, &temp, &mine)) {
-            Ok(()) => return Ok(Some(held())),
+            Ok(()) => return Ok(Taken::Held(held())),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 eprintln!("Lock: cannot create the lock file ({e}); starting without a lock.");
-                return Ok(None);
+                return Ok(without(folder, &e.to_string()));
             }
         }
         // Only a readable "pid, start time" with that process alive counts.
@@ -128,11 +157,11 @@ fn acquire_with(
             && e.kind() != std::io::ErrorKind::NotFound
         {
             eprintln!("Lock: cannot remove it ({e}); starting without a lock.");
-            return Ok(None);
+            return Ok(without(folder, &format!("cannot remove the old one ({e})")));
         }
     }
     eprintln!("Lock: the lock file keeps changing; starting without a lock.");
-    Ok(None)
+    Ok(without(folder, "the file keeps changing"))
 }
 
 /// Runs `step`; on an error other than `AlreadyExists` it waits a moment and
@@ -314,7 +343,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for old in ["2\na\n", "1\nother\n", "", "1", "junk\nx\n", "9"] {
             std::fs::write(dir.join(NAME), old).unwrap();
-            let lock = acquire_with(&dir, 9, None, &fake, SHORT).unwrap().unwrap();
+            let lock = acquire_with(&dir, 9, None, &fake, SHORT)
+                .unwrap()
+                .lock()
+                .unwrap();
             assert_eq!(read(&dir), "9\na\n", "old lock {old:?}");
             drop(lock);
             assert!(!dir.join(NAME).exists());
@@ -325,12 +357,20 @@ mod tests {
     #[test]
     fn unreadable_own_start_time_writes_the_pid_only() {
         let dir = temp("pidonly");
-        let lock = acquire_with(&dir, 5, None, &fake, SHORT).unwrap().unwrap();
+        let lock = acquire_with(&dir, 5, None, &fake, SHORT)
+            .unwrap()
+            .lock()
+            .unwrap();
         assert_eq!(read(&dir), "5\n");
         drop(lock);
         // A pid-only lock is stale for the next app.
         std::fs::write(dir.join(NAME), "1\n").unwrap();
-        assert!(acquire_with(&dir, 9, None, &fake, SHORT).unwrap().is_some());
+        assert!(
+            acquire_with(&dir, 9, None, &fake, SHORT)
+                .unwrap()
+                .lock()
+                .is_some()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -349,7 +389,9 @@ mod tests {
                 fake(pid)
             }
         };
-        let lock = acquire_with(&dir, 9, Some(1), &probe, Duration::from_secs(5)).unwrap();
+        let lock = acquire_with(&dir, 9, Some(1), &probe, Duration::from_secs(5))
+            .unwrap()
+            .lock();
         assert!(lock.is_some());
         assert_eq!(read(&dir), "9\na\n");
         drop(lock);
@@ -368,7 +410,10 @@ mod tests {
     #[test]
     fn drop_leaves_a_lock_that_is_no_longer_ours() {
         let dir = temp("notours");
-        let lock = acquire_with(&dir, 9, None, &fake, SHORT).unwrap().unwrap();
+        let lock = acquire_with(&dir, 9, None, &fake, SHORT)
+            .unwrap()
+            .lock()
+            .unwrap();
         std::fs::write(dir.join(NAME), "1\na\n").unwrap();
         drop(lock);
         assert_eq!(read(&dir), "1\na\n");
@@ -396,13 +441,77 @@ mod tests {
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            let owners = results.iter().filter(|r| matches!(r, Ok(Some(_)))).count();
+            let owners = results
+                .iter()
+                .filter(|r| matches!(r, Ok(Taken::Held(_))))
+                .count();
             let refused = results.iter().filter(|r| r.is_err()).count();
             assert_eq!(owners, 1, "round {round}");
             assert_eq!(refused, 7, "round {round}");
             drop(results);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    fn reason(taken: Result<Taken, String>) -> String {
+        match taken {
+            Ok(Taken::Without(text)) => text,
+            _ => panic!("expected a start without a lock"),
+        }
+    }
+
+    #[test]
+    fn folder_that_cannot_be_made_gives_a_reason() {
+        let dir = temp("nofolder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        let inside = blocker.join("sub");
+        let text = reason(acquire_with(&inside, 9, None, &fake, SHORT));
+        assert!(
+            text.starts_with("Could not make the lock file in "),
+            "{text}"
+        );
+        assert!(text.contains(&inside.display().to_string()), "{text}");
+        assert!(text.contains("cannot create the folder"), "{text}");
+        assert!(text.ends_with("Do not open a second Sugento on this folder."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_error_other_than_already_exists_gives_a_reason() {
+        let dir = temp("createfail");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A folder where the temp file should go makes the write fail.
+        std::fs::create_dir_all(dir.join(format!("{NAME}.9"))).unwrap();
+        let text = reason(acquire_with(&dir, 9, None, &fake, SHORT));
+        assert!(text.contains(&dir.display().to_string()), "{text}");
+        assert!(
+            text.starts_with("Could not make the lock file in "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Do not open a second Sugento on this folder."),
+            "{text}"
+        );
+        assert!(!dir.join(NAME).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_file_that_keeps_changing_gives_a_reason() {
+        let dir = temp("changing");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The lock exists but is never readable (a folder), so every round
+        // sees it and nothing is removed.
+        std::fs::create_dir_all(dir.join(NAME)).unwrap();
+        let text = reason(acquire_with(&dir, 9, None, &fake, SHORT));
+        assert!(
+            text.starts_with("Could not make the lock file in "),
+            "{text}"
+        );
+        assert!(text.contains(": the file keeps changing."), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
