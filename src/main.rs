@@ -38,6 +38,7 @@ mod safe_git;
 mod select;
 mod setup;
 mod status;
+mod status_card;
 mod store;
 mod stream;
 mod style;
@@ -914,6 +915,15 @@ impl App {
                 app.selected = Some(id);
             }
         }
+        // `--update` puts a status report in the orchestrator's chat.
+        if demo
+            && std::env::args().any(|arg| arg == "--update")
+            && let Some(chief) = app.selected
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(agent) = project.agent_mut(chief)
+        {
+            demo::status_report(agent);
+        }
         // `--ended` shows cards that a lead ended, one for each outcome, on the
         // board without the map and the side panes, so the done column fits.
         if demo && std::env::args().any(|arg| arg == "--ended") {
@@ -1081,7 +1091,13 @@ impl App {
             return Task::none();
         };
         match mcp::Server::bind(folder.join("mcp")) {
-            Ok((server, listener)) => {
+            Ok((mut server, listener)) => {
+                // Tests never touch the real one; they set a fake home.
+                let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+                let codex = codex.or_else(|| Some(dirs::home_dir()?.join(".codex")));
+                if let Some(home) = codex.filter(|_| !cfg!(test)) {
+                    server.use_codex_home(home);
+                }
                 let serving = Task::run(server.serve(listener), Message::Mcp);
                 self.mcp = Some(server);
                 serving
@@ -3430,6 +3446,9 @@ impl App {
                 let text = paste::with_images(&text, &paths);
                 self.images.clear();
                 self.input.clear();
+                if let Some(id) = self.selected {
+                    self.chat_rows.show_mine(id);
+                }
                 self.editor = iced::widget::text_editor::Content::new();
                 self.answer(id, &text)
             }
@@ -3848,8 +3867,34 @@ impl App {
                     continue;
                 }
             }
-            let tools = self.mcp.is_some() && agent.spec.provider == Provider::Claude;
-            let (preamble, instructions) = instructions_for(project, agent, tools);
+            self.last_turn += 1;
+            let number = self.last_turn;
+            let id = agent.id;
+            let server = self.mcp.as_ref().filter(|_| has_mcp(agent.spec.provider));
+            let owner = mcp::Owner {
+                project: pi,
+                agent: id,
+                turn: number,
+            };
+            let mut pass = match server
+                .map(|server| match agent.spec.provider {
+                    Provider::Codex => server.pass_codex(owner, agent.role.clone()),
+                    _ => server.pass(owner, agent.role.clone()),
+                })
+                .transpose()
+            {
+                Ok(pass) => pass,
+                Err(error) => {
+                    let why = format!("{} runs without tools: {error}", agent.name);
+                    if let Some(server) = server {
+                        server.log(&why);
+                    }
+                    self.notice = Some(why);
+                    None
+                }
+            };
+            let wanted = server.is_some();
+            let (preamble, instructions) = opening(project, agent, wanted, pass.is_some());
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
             // Read by a turn that was stopped: said again.
@@ -3871,35 +3916,14 @@ impl App {
             agent.reported = false;
             agent.silent = false;
 
-            let id = agent.id;
             resume::started(project, id, &notes, &mail);
             let agent = &project.agents[index];
-            self.last_turn += 1;
-            let number = self.last_turn;
-            // Only Claude Code is attached so far.
-            let server = self
-                .mcp
-                .as_ref()
-                .filter(|_| agent.spec.provider == Provider::Claude);
-            let owner = mcp::Owner {
-                project: pi,
-                agent: id,
-                turn: number,
-            };
-            let mut pass = match server
-                .map(|server| server.pass(owner, agent.role.clone()))
-                .transpose()
-            {
-                Ok(pass) => pass,
-                Err(error) => {
-                    self.notice = Some(format!("{} runs without tools: {error}", agent.name));
-                    None
-                }
-            };
             // A worker also gets its repo's own servers.
             if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
                 && let Some(found) = project.repos.get(*repo)
                 && !project.sugento_tools_only
+                // Codex does not read the file.
+                && agent.spec.provider == Provider::Claude
             {
                 let approved = found.mcp_approved.as_deref();
                 let load = mcp::project::check(&found.path, approved, full_access);
@@ -3954,6 +3978,7 @@ impl App {
                     connected: false,
                     used: Vec::new(),
                     answers: HashMap::new(),
+                    sent: Some(Instant::now()),
                 },
             );
             tasks.push(task);
@@ -3966,7 +3991,23 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Codex does not say which servers connected: it has our tools once it
+    /// asked for them. Claude Code says so itself.
+    fn sync_connected(&mut self, key: (usize, AgentId)) {
+        let agent = self.state.projects.get(key.0).and_then(|p| p.agent(key.1));
+        if agent.is_none_or(|a| a.spec.provider != Provider::Codex) {
+            return;
+        }
+        let Some(turn) = self.turns.get_mut(&key) else {
+            return;
+        };
+        if let (Some(server), Some(pass)) = (&self.mcp, &turn.pass) {
+            turn.connected |= server.listed(&pass.attach().token);
+        }
+    }
+
     fn on_run(&mut self, pi: usize, id: AgentId, number: u64, event: RunEvent) -> Task<Message> {
+        self.sync_connected((pi, id));
         // Events of a stopped turn can still arrive. They must not touch the
         // turn that runs now.
         let Some(turn) = self.turns.get_mut(&(pi, id)) else {
@@ -3978,6 +4019,15 @@ impl App {
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
+        // The session line is not output: it comes before the model answers.
+        if matches!(
+            event,
+            RunEvent::Delta(_) | RunEvent::Text(_) | RunEvent::Tool(_) | RunEvent::Row(_)
+        ) && let Some(sent) = turn.sent.take()
+            && let Some(card) = project.cards.iter_mut().find(|c| c.worker == id)
+        {
+            card.metrics.answered(sent.elapsed());
+        }
         let Some(agent) = project.agent_mut(id) else {
             return Task::none();
         };
@@ -4276,6 +4326,10 @@ impl App {
                     question::allowed(agent, &shown, model::now())?;
                 }
                 ask_user(project, from, &text, options);
+            }
+            Action::StatusReport(report) => {
+                let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
+                status_card::add(agent, report, model::now())?;
             }
             Action::AddRepo {
                 name,
@@ -4606,25 +4660,34 @@ impl App {
                         continue;
                     };
                     // The notice, also in Autopilot where nobody clicked.
+                    // Without an owner `gh create` never ran. With one, it may
+                    // have made the repo and failed later, on the push.
+                    let ran = account.is_some();
                     let owner = account.map_or(String::new(), |a| format!(" under {a}"));
                     let notice = match &result {
                         Ok(()) => format!("Created the PRIVATE GitHub repo {name}{owner}."),
-                        // After a timeout GitHub may have made it anyway.
-                        Err(why) if add_repo::timed_out(why) => format!(
-                            "The PRIVATE GitHub repo {name}{owner} did not answer in time; it may exist on GitHub, so check there. It is not retried."
+                        Err(_) if ran => format!(
+                            "Making the PRIVATE GitHub repo {name}{owner} failed; it may already exist on GitHub, so check there. It is not retried."
                         ),
-                        Err(_) => format!("The PRIVATE GitHub repo {name}{owner} was not created."),
+                        Err(_) => format!("The PRIVATE GitHub repo {name} was not created."),
                     };
                     agent.push(Who::System, notice);
                     let news = match result {
                         Ok(()) => format!(
                             "The private GitHub repo of `{lead}` was made and the first commit pushed (origin)."
                         ),
-                        Err(why) if add_repo::timed_out(&why) => format!(
-                            "The private GitHub repo of `{lead}` did not answer in time and may exist on GitHub (check there); the local repo stays. It is not retried."
-                        ),
+                        Err(why) if ran => {
+                            let reason = if add_repo::timed_out(&why) {
+                                "it did not answer in time".to_owned()
+                            } else {
+                                add_repo::tidy_why(&why)
+                            };
+                            format!(
+                                "Making the private GitHub repo of `{lead}` failed ({reason}). GitHub may already have the repo, so check there before asking again; the local repo stays. It is not retried."
+                            )
+                        }
                         Err(why) => format!(
-                            "The private GitHub repo of `{lead}` could not be made ({}); the local repo stays and has no GitHub address. It is not retried.",
+                            "The private GitHub repo of `{lead}` was not created ({}); the local repo stays and has no GitHub address. It is not retried.",
                             add_repo::tidy_why(&why)
                         ),
                     };
@@ -5505,6 +5568,8 @@ struct Turn {
     answers: HashMap<String, Result<String, String>>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
+    /// When the prompt was sent; taken at the first output.
+    sent: Option<Instant>,
 }
 
 /// Why an agent's process is stopped.
@@ -5566,6 +5631,24 @@ fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, O
     (text, Some(version))
 }
 
+/// The instructions of a turn that should have Sugento's tools (`wanted`) and
+/// has them or not. Without them the agent is told so: an earlier turn of its
+/// session may have said otherwise.
+fn opening(
+    project: &Project,
+    agent: &Agent,
+    wanted: bool,
+    given: bool,
+) -> (String, Option<String>) {
+    let (mut text, version) = instructions_for(project, agent, given);
+    if wanted && !given {
+        text.push_str(NO_TOOLS);
+    }
+    (text, version)
+}
+
+const NO_TOOLS: &str = "You have no Sugento tools in this turn: use the `sugento` block.\n\n";
+
 fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[String]) -> String {
     let mut prompt = preamble;
     if interrupted {
@@ -5608,6 +5691,12 @@ fn did(used: &Action, wanted: &Action) -> bool {
 }
 
 const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
+
+/// The tools that are given Sugento's server. Gemini takes it from a settings
+/// file only, which is not tried yet.
+fn has_mcp(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
 
 const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 
@@ -6154,6 +6243,55 @@ pub(crate) mod tests {
         assert_eq!(project.cards[0].fix_attempts, 0);
     }
 
+    /// A merged card whose worker was kept, and one look at its folder.
+    fn kept_then_looked_at(folder: PathBuf, work: keep::Work) -> (App, u64, AgentId) {
+        let (mut app, card, worker) = merged_app();
+        let repo = app.state.projects[0].cards[0].repo;
+        app.state.projects[0].repos[repo].path = std::env::temp_dir();
+        app.state.projects[0].cards[0].worktree = folder.clone();
+        let _ = app.on_merged(0, card, found(work, None));
+        assert!(!app.state.projects[0].agent(worker).unwrap().kept.is_empty());
+        // The folder was already missed on an earlier look.
+        app.missing.insert(folder, 0);
+        let seen = status::folders(&app.state.projects[0])
+            .into_iter()
+            .map(|(folder, repo)| {
+                let found = status::look(&folder, &repo);
+                (folder, found)
+            })
+            .collect();
+        let _ = app.on_folders(seen);
+        (app, card, worker)
+    }
+
+    #[test]
+    fn a_kept_worker_whose_folder_was_deleted_closes_by_the_missing_folder_rule() {
+        let gone = std::env::temp_dir().join("sugento-keep-no-such-folder");
+        let (app, card, worker) = kept_then_looked_at(gone, keep::Work::Unknown);
+        let project = &app.state.projects[0];
+        let found = project.cards.iter().find(|c| c.id == card).unwrap();
+        assert!(found.closed);
+        // Its task was already marked merged when the worker was kept, so no
+        // item is left to start or to cancel.
+        let issue = found.issue.unwrap();
+        let items: Vec<_> = project.queue.iter().filter(|i| i.issue == issue).collect();
+        assert!(!items.is_empty() && items.iter().all(|i| i.merged && !i.cancelled));
+        // The worker and its chat stay.
+        assert!(project.agent(worker).is_some());
+    }
+
+    #[test]
+    fn a_kept_worker_whose_folder_is_there_is_never_closed() {
+        let there = std::env::temp_dir();
+        let (app, card, worker) = kept_then_looked_at(there, keep::Work::Unpushed);
+        let project = &app.state.projects[0];
+        assert!(!project.cards.iter().find(|c| c.id == card).unwrap().closed);
+        assert_eq!(
+            project.agent(worker).unwrap().kept,
+            "PR #5 merged; has unpushed work"
+        );
+    }
+
     #[test]
     fn an_ended_card_shows_its_outcome_and_then_travels() {
         for outcome in [card_tools::Outcome::Success, card_tools::Outcome::Cancelled] {
@@ -6698,6 +6836,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_first_output_of_a_turn_is_timed_once() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(worker, "go");
+        let number = app.turns[&(0, worker)].number;
+        let answered = |app: &App| app.state.projects[0].cards[0].metrics.answered;
+        let before = answered(&app);
+        let _ = app.on_run(0, worker, number, RunEvent::Session("s".to_owned()));
+        assert_eq!(answered(&app), before);
+        let _ = app.on_run(0, worker, number, RunEvent::Delta("a".to_owned()));
+        let _ = app.on_run(0, worker, number, RunEvent::Delta("b".to_owned()));
+        assert_eq!(answered(&app), before + 1);
+    }
+
+    #[test]
     fn stop_kills_the_tree_of_the_turn() {
         use runner::tree::tests::{ended, runtime, started};
         let mut app = test_app();
@@ -6918,25 +7078,14 @@ pub(crate) mod tests {
             if made.is_ok() {
                 assert_eq!(notice, "Created the PRIVATE GitHub repo admin under octo.");
             } else {
-                let late = add_repo::timed_out(made.as_ref().unwrap_err());
-                let word = if late {
-                    "may exist on GitHub"
-                } else {
-                    "was not created"
-                };
-                assert!(notice.contains(word), "{notice}");
+                // gh ran, so it may have made the repo before it failed.
+                assert!(notice.contains("may already exist on GitHub"), "{notice}");
             }
             let news = agent.inbox.back().unwrap();
             if made.is_ok() {
                 assert!(news.contains("was made"), "{news}");
             } else {
-                let late = add_repo::timed_out(made.as_ref().unwrap_err());
-                let word = if late {
-                    "may exist on GitHub"
-                } else {
-                    "could not be made"
-                };
-                assert!(news.contains(word), "{news}");
+                assert!(news.contains("GitHub may already have the repo"), "{news}");
                 assert!(news.contains("not retried"), "{news}");
                 assert!(added_lead(&app).is_some());
             }

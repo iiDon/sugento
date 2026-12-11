@@ -4427,6 +4427,7 @@ pub mod chat;
 mod columns;
 mod plan;
 pub mod strip;
+mod update_card;
 
 /// How many of the newest entries the chat shows.
 pub const CHAT_SHOWN: usize = 120;
@@ -4496,14 +4497,21 @@ fn chat_log<'a>(
         } else {
             let entry = &entries[index];
             let key = (skip + index) | chatlog::MORE;
-            log = log.push(match &entry.question {
-                Some(asked) => {
+            log = log.push(match (&entry.question, &entry.report) {
+                (Some(asked), _) => {
                     let body = question::text(entry);
                     let words = chat_text(&app.texts, Kind::Markdown, body, 13.0, TEXT)
                         .unwrap_or_else(|| rich(body));
                     question_card(words, agent.id, entry, asked, speaker)
                 }
-                None => message_view(
+                (None, Some(report)) => update_card::view(
+                    entry,
+                    report,
+                    speaker,
+                    opened(key),
+                    Message::ToggleSteps(agent.id, key),
+                ),
+                (None, None) => message_view(
                     &app.texts,
                     entry,
                     speaker,

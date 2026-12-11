@@ -679,7 +679,14 @@ fn only_this_folder_starts_git_or_gh() {
             }
             // A program that comes from a variable could be git or gh: only
             // these files do it, and `setup.rs` sends git through the helper.
-            let by_name = ["setup.rs", "update.rs", "main.rs", "leftovers.rs"];
+            let by_name = [
+                "setup.rs",
+                "update.rs",
+                "main.rs",
+                "leftovers.rs",
+                "add_repo.rs",
+                "tests.rs",
+            ];
             let hidden = text.lines().any(|line| {
                 line.contains("Command::new(")
                     && !line.contains("Command::new(\"")

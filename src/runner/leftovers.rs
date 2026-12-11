@@ -144,9 +144,18 @@ fn sweep(
             let _ = fs::remove_file(&file);
             continue;
         };
-        // Another copy of the app is running it.
-        if matches!(look(entry.app), Ok(Some(app)) if app.started == entry.app_started) {
-            continue;
+        match look(entry.app) {
+            // Another copy of the app is running it.
+            Ok(Some(app)) if app.started == entry.app_started => continue,
+            // Not knowing is taken as alive: the file stays for the next start.
+            Err(_) => {
+                log(format!(
+                    "Left process {} alone: the app that started it cannot be read.",
+                    entry.pid
+                ));
+                continue;
+            }
+            Ok(_) => {}
         }
         match may_end(&entry, me, roots, &look) {
             // Looked at again right before: the pid may just have moved on.
@@ -598,11 +607,44 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_noting_app_counts_as_alive() {
+        let folder = temp_folder("app-unknown");
+        let before = table(vec![process(OLD, "a", "sugento"), tool("claude")]);
+        let note = write(&folder, OLD, TOOL, before).unwrap();
+        let rows = table(vec![me(), tool("claude")]);
+        // Only the old app's state cannot be read.
+        let look = |pid| match pid {
+            OLD => Err(io::ErrorKind::PermissionDenied.into()),
+            _ => rows(pid),
+        };
+        let mut log = Vec::new();
+        sweep(
+            &folder,
+            ME,
+            &roots(),
+            look,
+            |pid| panic!("ended {pid}"),
+            |line| log.push(line),
+        );
+        // Kept for the next start, with one line.
+        assert!(note.0.exists());
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].starts_with("Left process 20 alone: "), "{log:?}");
+        drop(note);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn nothing_is_ended_when_the_system_cannot_tell() {
         let folder = temp_folder("unknown");
         let before = table(vec![process(OLD, "a", "sugento"), tool("claude")]);
         let note = write(&folder, OLD, TOOL, before).unwrap();
-        let blind = |_| Err(io::ErrorKind::PermissionDenied.into());
+        // The old app is gone, but the tool's state cannot be read.
+        let rows = table(vec![me()]);
+        let blind = |pid| match pid {
+            TOOL => Err(io::ErrorKind::PermissionDenied.into()),
+            _ => rows(pid),
+        };
         sweep(
             &folder,
             ME,
@@ -615,6 +657,30 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
 
+    /// Kills what it was given when dropped.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Reaper(std::cell::RefCell<Vec<u32>>);
+
+    #[cfg(unix)]
+    impl Reaper {
+        fn add(&self, pid: u32) -> u32 {
+            self.0.borrow_mut().push(pid);
+            pid
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Reaper {
+        fn drop(&mut self) {
+            for pid in self.0.borrow().iter() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+
     /// The real system calls, on processes this test starts itself.
     #[cfg(unix)]
     #[test]
@@ -625,6 +691,8 @@ mod tests {
 
         let folder = temp_folder("real");
         let me = std::process::id();
+        // Ends every process the test starts, also when an assert fails.
+        let reaper = Reaper::default();
         let inside = folder.join(".sugento-worktrees").join("repo-fix");
         let outside = folder.join("elsewhere");
         fs::create_dir_all(&inside).unwrap();
@@ -641,12 +709,14 @@ mod tests {
         };
         // Started by this test: it is the parent, alive.
         let child = |name: &str, cwd: &Path| {
-            Command::new(link(name))
+            let child = Command::new(link(name))
                 .arg("60")
                 .current_dir(cwd)
                 .process_group(0)
                 .spawn()
-                .unwrap()
+                .unwrap();
+            reaper.add(child.id());
+            child
         };
         // The shell starts it in a group of its own and ends: an orphan.
         let orphan = |name: &str, cwd: &Path| -> u32 {
@@ -660,10 +730,11 @@ mod tests {
                 .stdin(Stdio::null())
                 .output()
                 .unwrap();
-            String::from_utf8_lossy(&output.stdout)
+            let pid = String::from_utf8_lossy(&output.stdout)
                 .trim()
                 .parse()
-                .unwrap()
+                .unwrap();
+            reaper.add(pid)
         };
         let alive = |pid: u32| {
             // A zombie, waiting to be reaped, is no longer running.
@@ -686,9 +757,6 @@ mod tests {
             fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
         };
         let run = || sweep(&folder, me, &roots, platform::look, platform::end, drop);
-        let stop = |pid: u32| {
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-        };
 
         let (mut wrong_name, mut live_parent) = (child("sleep", &inside), child("claude", &inside));
         // Named claude, started by this test (a live parent), outside.
@@ -749,13 +817,6 @@ mod tests {
             assert!(!alive(target));
         }
 
-        for pid in all.into_iter().chain([target]) {
-            stop(pid);
-        }
-        for mut child in [wrong_name, live_parent, stranger] {
-            child.kill().unwrap();
-            child.wait().unwrap();
-        }
         fs::remove_dir_all(folder).unwrap();
     }
 }
