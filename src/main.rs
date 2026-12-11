@@ -3543,6 +3543,8 @@ impl App {
             let (preamble, instructions) = instructions_for(project, agent, tools);
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
+            // Read by a turn that was stopped: said again.
+            agent.notes.append(&mut agent.reading);
             let notes: Vec<String> = agent.notes.drain(..).collect();
             let mail: Vec<String> = agent.inbox.drain(..).collect();
             // Notes too: a failed turn leaves its mail there.
@@ -3923,8 +3925,11 @@ impl App {
                 self.note_pulse(pi, from, parent);
             }
             Action::AskUser { text, options } => {
+                // Cleaned first: what is left is what the user sees.
+                let shown = plain(&text);
+                question::fits(&shown, &options)?;
                 if let Some(agent) = project.agent(from) {
-                    question::allowed(agent, &plain(&text), model::now())?;
+                    question::allowed(agent, &shown, model::now())?;
                 }
                 ask_user(project, from, &text, options);
             }

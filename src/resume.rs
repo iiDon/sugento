@@ -301,16 +301,12 @@ pub fn started(project: &mut Project, id: AgentId, notes: &[String], mail: &[Str
     }
 }
 
-/// The running turn read more mail; a limit puts it back too.
-pub fn read(agent: &mut Agent, mail: &[String]) {
-    agent.resume.sent.1.extend_from_slice(mail);
-}
-
 /// A turn went well. After a limit, the lead and orchestrator hear of it.
 pub fn succeeded(project: &mut Project, id: AgentId) {
     let Some(agent) = project.agent_mut(id) else {
         return;
     };
+    agent.reading.clear();
     agent.resume.tries = 0;
     agent.resume.restarts = 0;
     if std::mem::take(&mut agent.resume.limited) {
@@ -341,6 +337,8 @@ fn pause(project: &mut Project, id: AgentId, error: &str, now: u64, offset: i64)
     };
     agent.resume.failed = true;
     let Some(found) = limit(error, true, now, offset) else {
+        // Told again with the next turn; it starts none by itself.
+        agent.notes.append(&mut agent.reading);
         return false;
     };
     if found.reset.is_some_and(|time| time > now) {
@@ -358,7 +356,8 @@ fn pause(project: &mut Project, id: AgentId, error: &str, now: u64, offset: i64)
     agent.resume.limited = true;
     let (notes, mail) = std::mem::take(&mut agent.resume.sent);
     agent.notes.splice(0..0, notes);
-    for message in mail.into_iter().rev() {
+    let read = std::mem::take(&mut agent.reading);
+    for message in mail.into_iter().chain(read).rev() {
         agent.inbox.push_front(message);
     }
     agent.activity = paused_text(until, offset);
@@ -399,6 +398,10 @@ fn continue_cut(project: &mut Project, id: AgentId) {
         return;
     };
     agent.in_flight = false;
+    // What it read with `check_mail` is waiting again.
+    for message in std::mem::take(&mut agent.reading).into_iter().rev() {
+        agent.inbox.push_front(message);
+    }
     agent.push(Who::System, CUT);
     // The turn may have said its last word before the app closed. Such
     // actions are still waiting and are carried out right after this.

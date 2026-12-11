@@ -179,6 +179,10 @@ pub struct Agent {
     /// What the running turn was told, until the tool is known to have it.
     #[serde(default)]
     pub unsent: Option<crate::outbox::Unsent>,
+    /// Mail `check_mail` handed to the running turn. Kept until the turn
+    /// ends well, so a failed or cut turn does not lose it.
+    #[serde(default)]
+    pub reading: Vec<String>,
     /// Actions that are still to be carried out.
     #[serde(default)]
     pub outbox: crate::outbox::Outbox,
@@ -245,6 +249,7 @@ impl Agent {
             turn_mail: Vec::new(),
             notes: Vec::new(),
             unsent: None,
+            reading: Vec::new(),
             outbox: Default::default(),
             in_flight: false,
             busy: false,
