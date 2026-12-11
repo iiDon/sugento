@@ -306,9 +306,11 @@ pub const BOARD: &str = "board";
 pub struct Ghost {
     project: usize,
     repo: usize,
-    column: Kind,
+    column: u64,
     /// The column it went to; `None` when the card was taken off the board.
-    to: Option<Kind>,
+    to: Option<u64>,
+    /// The card was just merged or ended: it celebrates where it was.
+    shipped: bool,
     card: u64,
     /// When the card last changed before it left, which decides its place
     /// in the old column.
@@ -465,7 +467,7 @@ pub enum Message {
     /// the map and the boards.
     Wheel(f32),
     /// The cards of one column (repo, column) were scrolled this far down.
-    LaneScrolled(usize, Kind, f32),
+    LaneScrolled(usize, u64, f32),
     /// Open a page of the settings.
     SettingsPage(usize),
     /// Pick the model of the orchestrator and leads; saved at once.
@@ -655,7 +657,7 @@ pub struct App {
     /// How far that list is unfolded (0 to 1), while it slides.
     pub tree: f32,
     /// How far each column's cards are scrolled down.
-    lane_at: HashMap<(usize, Kind), f32>,
+    lane_at: HashMap<(usize, u64), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
     panes: [f32; 2],
     /// Where the board area is scrolled to, kept so zooming does not scroll.
@@ -664,7 +666,7 @@ pub struct App {
     /// view goes back to its resting place.
     view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool)>,
     /// The column every card was in at the last look, to notice moves.
-    seen: HashMap<(usize, u64), Kind>,
+    seen: HashMap<(usize, u64), (u64, Kind)>,
     /// Repo and title of every card on the boards, so a card that is taken
     /// away can still fade out where it was.
     faces: HashMap<(usize, u64), (usize, String, u64)>,
@@ -1153,7 +1155,7 @@ impl App {
     }
 
     /// How far the cards of a column are scrolled down.
-    pub fn lane_offset(&self, repo: usize, column: Kind) -> f32 {
+    pub fn lane_offset(&self, repo: usize, column: u64) -> f32 {
         self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
     }
 
@@ -1177,7 +1179,12 @@ impl App {
     /// Cards that just left this column of this repo: id, the time that
     /// decides its place, title, seconds since it left, and whether it is
     /// on its way to another column.
-    pub fn ghosts(&self, repo: usize, column: Kind) -> Vec<(u64, u64, String, f32, Option<Kind>)> {
+    #[allow(clippy::type_complexity)]
+    pub fn ghosts(
+        &self,
+        repo: usize,
+        column: u64,
+    ) -> Vec<(u64, u64, String, f32, Option<u64>, bool)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1189,6 +1196,7 @@ impl App {
                     g.title.clone(),
                     g.at.elapsed().as_secs_f32(),
                     g.to,
+                    g.shipped,
                 )
             })
             .collect()
@@ -1238,7 +1246,7 @@ impl App {
 
     /// Cards on their way to another column: repo, from, to, the card, how
     /// far the spark has flown and how far the card has opened (0 to 1).
-    pub fn hops(&self) -> Vec<(usize, Kind, Kind, u64, f32, f32)> {
+    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1246,7 +1254,7 @@ impl App {
             .filter_map(|g| {
                 let t = g.at.elapsed().as_secs_f32();
                 // A shipped card celebrates in its place instead of flying.
-                if g.to == Some(Kind::Shipped) {
+                if g.shipped {
                     return None;
                 }
                 Some((
@@ -1263,11 +1271,11 @@ impl App {
 
     /// Cards that were just merged: repo, the column they were in, the card
     /// and how far the celebration has come (0 to 1).
-    pub fn cheers(&self) -> Vec<(usize, Kind, u64, f32)> {
+    pub fn cheers(&self) -> Vec<(usize, u64, u64, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
-            .filter(|g| Some(g.project) == current && g.to == Some(Kind::Shipped))
+            .filter(|g| Some(g.project) == current && g.shipped)
             .map(|g| {
                 (
                     g.repo,
@@ -1281,7 +1289,7 @@ impl App {
 
     /// How brightly a column's title is lit because a card just arrived
     /// there (1 down to 0).
-    pub fn lane_flash(&self, repo: usize, column: Kind) -> f32 {
+    pub fn lane_flash(&self, repo: usize, column: u64) -> f32 {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1297,13 +1305,14 @@ impl App {
             for card in &project.cards {
                 let key = (pi, card.id);
                 live.insert(key);
-                let before = self.seen.insert(key, card.kind);
-                if self.watched && before != Some(card.kind) {
+                let at = project.column_for(card).map_or(0, |column| column.id);
+                let before = self.seen.insert(key, (at, card.kind));
+                if self.watched && before.map(|before| before.0) != Some(at) {
                     self.moved.insert(key, Instant::now());
                 }
                 if self.watched
-                    && let Some(old) = before
-                    && old != card.kind
+                    && let Some((old, kind)) = before
+                    && old != at
                 {
                     // The card shrinks into a spark in its old place.
                     let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
@@ -1311,7 +1320,8 @@ impl App {
                         project: pi,
                         repo: card.repo,
                         column: old,
-                        to: Some(card.kind),
+                        to: Some(at),
+                        shipped: card.kind == Kind::Shipped && kind != Kind::Shipped,
                         card: card.id,
                         updated,
                         title: card.title.clone(),
@@ -1334,12 +1344,13 @@ impl App {
         for key in gone {
             let column = self.seen.remove(&key);
             let face = self.faces.remove(&key);
-            if let (Some(column), Some((repo, title, updated))) = (column, face) {
+            if let (Some((column, _)), Some((repo, title, updated))) = (column, face) {
                 self.ghosts.push(Ghost {
                     project: key.0,
                     repo,
                     column,
                     to: None,
+                    shipped: false,
                     card: key.1,
                     updated,
                     title,
@@ -3907,8 +3918,19 @@ impl App {
                 self.halt(pi, worker, Halt::App);
                 self.reviews.abort(pi, card);
             }
-            Action::ReopenCard { card, reason } => {
-                card_tools::reopen(project, from, card, &reason)?;
+            Action::ReopenCard {
+                card,
+                column,
+                reason,
+            } => {
+                card_tools::reopen(project, from, card, column.as_deref(), &reason)?;
+            }
+            Action::MoveCard {
+                card,
+                column,
+                reason,
+            } => {
+                card_tools::move_card(project, from, card, &column, reason.as_deref())?;
             }
             action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
                 card_design::apply(project, from, &action)?;

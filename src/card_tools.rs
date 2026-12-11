@@ -51,11 +51,21 @@ pub struct Entry {
     pub text: String,
 }
 
+/// Where a lead put a card that has not ended.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub column: u64,
+    /// The kind the card's state had then. It stays there while its state is
+    /// of this kind or of the column's own.
+    pub over: Kind,
+}
+
 /// What the card tools keep on a card.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Marks {
     pub ended: Option<Ended>,
+    pub placed: Option<Placed>,
     pub history: Vec<Entry>,
 }
 
@@ -111,6 +121,69 @@ fn done_column<'a>(project: &'a Project, name: Option<&str>) -> Result<&'a Board
     })
 }
 
+/// The column with this name.
+fn named<'a>(project: &'a Project, name: &str) -> Result<&'a BoardColumn, String> {
+    let name = name.trim();
+    let columns = &project.columns;
+    columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| {
+            let known: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+            format!(
+                "There is no column `{name}`. Columns: {}.",
+                known.join(", ")
+            )
+        })
+}
+
+/// Puts a card in another column. The app still moves it when its state
+/// changes to another kind.
+pub fn move_card(
+    project: &mut Project,
+    from: AgentId,
+    id: u64,
+    column: &str,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    let card = target(project, from, id)?;
+    if card.marks.ended.is_some() {
+        return Err(format!("Card {id} has ended; use `reopen_card`."));
+    }
+    if card.kind == Kind::NeedsYou {
+        return Err(format!(
+            "Card {id} needs attention, so it stays where the user sees it."
+        ));
+    }
+    let over = card.kind;
+    let column = named(project, column)?;
+    match column.kind {
+        Kind::Shipped => return Err("To end a task use `finish_card`.".to_owned()),
+        Kind::NeedsYou => {
+            return Err(format!(
+                "`{}` is for what needs the user; ask with `ask_user`.",
+                column.name
+            ));
+        }
+        _ => {}
+    }
+    let (column, name) = (column.id, column.name.clone());
+    let why = match reason.map(card_design::clean) {
+        Some(why) if !why.is_empty() => format!(": {}", note("reason", &why)?),
+        _ => String::new(),
+    };
+    let by = project
+        .agent(from)
+        .map_or("", |a| a.name.as_str())
+        .to_owned();
+    if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
+        card.marks.placed = Some(Placed { column, over });
+        card.updated = now();
+        record(card, format!("moved to {name} by {by}{why}"));
+    }
+    Ok(())
+}
+
 fn record(card: &mut Card, text: String) {
     let history = &mut card.marks.history;
     history.push(Entry { at: now(), text });
@@ -153,6 +226,7 @@ pub fn finish(
             card,
             format!("ended as {word} in {name} by {by}: {summary}"),
         );
+        card.marks.placed = None;
         card.marks.ended = Some(Ended {
             outcome,
             summary,
@@ -179,7 +253,13 @@ pub fn finish(
 }
 
 /// Takes an ended task up again and tells its worker why.
-pub fn reopen(project: &mut Project, from: AgentId, id: u64, reason: &str) -> Result<(), String> {
+pub fn reopen(
+    project: &mut Project,
+    from: AgentId,
+    id: u64,
+    column: Option<&str>,
+    reason: &str,
+) -> Result<(), String> {
     let card = target(project, from, id)?;
     if card.marks.ended.is_none() {
         return Err(format!("Card {id} has not ended."));
@@ -198,6 +278,17 @@ pub fn reopen(project: &mut Project, from: AgentId, id: u64, reason: &str) -> Re
     if queue::taken_over(project, id) {
         return Err(format!("The task of card {id} has a newer attempt."));
     }
+    // Checked before anything changes: a new turn counts as Working.
+    let column = match column {
+        Some(name) => {
+            let found = named(project, name)?;
+            if !matches!(found.kind, Kind::Working | Kind::InReview | Kind::Ready) {
+                return Err(format!("An open task cannot go to `{}`.", found.name));
+            }
+            Some(found.id)
+        }
+        None => None,
+    };
     let by = project
         .agent(from)
         .map_or("", |a| a.name.as_str())
@@ -206,6 +297,10 @@ pub fn reopen(project: &mut Project, from: AgentId, id: u64, reason: &str) -> Re
     queue::uncancel(project, id);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.marks.ended = None;
+        card.marks.placed = column.map(|column| Placed {
+            column,
+            over: Kind::Working,
+        });
         card.done = false;
         card.finished = Some(false);
         card.updated = now();
@@ -281,7 +376,7 @@ mod tests {
         assert!(finish(&mut p, lead, 9999, ok, None, "x").is_err());
         assert!(finish(&mut p, lead, id, ok, None, "  ").is_err());
         assert!(finish(&mut p, lead, id, ok, None, &"x".repeat(MAX_NOTE + 1)).is_err());
-        assert!(reopen(&mut p, lead, id, "x").is_err());
+        assert!(reopen(&mut p, lead, id, None, "x").is_err());
         assert!(card(&p, id).marks.ended.is_none());
         let chief = p.chief().unwrap().id;
         assert!(finish(&mut p, chief, id, ok, None, "x").is_ok());
@@ -292,7 +387,7 @@ mod tests {
     fn reopening_tells_the_worker_why() {
         let (mut p, id, worker, lead) = team();
         finish(&mut p, lead, id, Outcome::Failed, None, "x").unwrap();
-        reopen(&mut p, lead, id, "try the other way").unwrap();
+        reopen(&mut p, lead, id, None, "try the other way").unwrap();
         let card = card(&p, id);
         assert!(!card.is_finished() && card.marks.ended.is_none());
         let inbox = &p.agent(worker).unwrap().inbox;
@@ -304,7 +399,7 @@ mod tests {
         let (mut p, id, worker, lead) = team();
         finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
         p.agent_mut(worker).unwrap().stopped_by_user = true;
-        let why = reopen(&mut p, lead, id, "again").unwrap_err();
+        let why = reopen(&mut p, lead, id, None, "again").unwrap_err();
         assert!(why.contains("only the user"), "{why}");
         assert!(card(&p, id).marks.ended.is_some());
         assert!(p.agent(worker).unwrap().inbox.is_empty());
@@ -327,7 +422,7 @@ mod tests {
         let cancelled = |p: &Project| p.queue.iter().any(|i| i.issue == issue && i.cancelled);
         finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
         assert!(cancelled(&p));
-        reopen(&mut p, lead, id, "needed after all").unwrap();
+        reopen(&mut p, lead, id, None, "needed after all").unwrap();
         assert!(!cancelled(&p));
         let item = p.queue.iter().find(|i| i.issue == issue).unwrap();
         assert_eq!((item.repo, item.card), (repo, Some(id)));
@@ -341,7 +436,64 @@ mod tests {
         newer.id = 9999;
         newer.marks = Marks::default();
         p.cards.push(newer);
-        let why = reopen(&mut p, lead, id, "again").unwrap_err();
+        let why = reopen(&mut p, lead, id, None, "again").unwrap_err();
         assert!(why.contains("newer attempt"), "{why}");
+    }
+
+    /// A second review column, as column tools will make.
+    fn add_testing(p: &mut Project) -> u64 {
+        let id = 99;
+        p.columns.push(BoardColumn {
+            id,
+            name: "Testing".to_owned(),
+            meaning: String::new(),
+            kind: Kind::InReview,
+            shown: true,
+        });
+        id
+    }
+
+    #[test]
+    fn a_move_wins_until_the_state_changes_kind() {
+        let (mut p, id, worker, lead) = team();
+        let testing = add_testing(&mut p);
+        p.agent_mut(worker).unwrap().busy = true;
+        p.refresh_cards();
+        assert_eq!(card(&p, id).kind, Kind::Working);
+        move_card(&mut p, lead, id, "testing", Some("tests started")).unwrap();
+        p.refresh_cards();
+        assert_eq!(p.column_for(card(&p, id)).unwrap().id, testing);
+        let history = &card(&p, id).marks.history;
+        assert!(history[0].text.ends_with("tests started"));
+        assert!(history[0].text.starts_with("moved to Testing by "));
+        // A question to the user beats the lead's choice.
+        let c = p.cards.iter_mut().find(|c| c.id == id).unwrap();
+        c.marks.placed = Some(Placed {
+            column: testing,
+            over: Kind::Ready,
+        });
+        p.refresh_cards();
+        assert_eq!(card(&p, id).marks.placed, None);
+        assert_eq!(p.column_for(card(&p, id)).unwrap().kind, Kind::Working);
+    }
+
+    #[test]
+    fn moves_that_hide_a_card_are_refused() {
+        let (mut p, id, _, lead) = team();
+        p.cards[0].kind = Kind::Working;
+        for column in ["Shipped", "Your call", "Nowhere"] {
+            assert!(
+                move_card(&mut p, lead, id, column, None).is_err(),
+                "{column}"
+            );
+        }
+        p.cards[0].kind = Kind::NeedsYou;
+        assert!(move_card(&mut p, lead, id, "Checking", None).is_err());
+        finish(&mut p, lead, id, Outcome::Success, None, "x").unwrap();
+        assert!(move_card(&mut p, lead, id, "Checking", None).is_err());
+        assert!(reopen(&mut p, lead, id, Some("Shipped"), "x").is_err());
+        assert!(card(&p, id).marks.ended.is_some());
+        reopen(&mut p, lead, id, Some("Checking"), "x").unwrap();
+        assert!(card(&p, id).marks.placed.is_some());
     }
 }
