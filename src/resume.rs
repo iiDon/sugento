@@ -1118,6 +1118,28 @@ mod tests {
     }
 
     #[test]
+    fn cut_turns_wait_for_a_free_slot() {
+        let (mut app, id, _) = cut_app();
+        let project = &mut app.state.projects[0];
+        project.queue.clear();
+        project.max_running = 2;
+        project.repos[0].max_workers = 0;
+        let mut worker = project.agent(id).unwrap().clone();
+        project
+            .agents
+            .retain(|a| !matches!(a.role, Role::Worker { .. }));
+        for n in 0..8 {
+            worker.id = 900 + n;
+            worker.name = format!("worker:{}", worker.id);
+            project.agents.push(worker.clone());
+        }
+        let app = restart(&app);
+        assert_eq!(app.turns.len(), 2);
+        // The others keep their "continue" for later.
+        assert!((900..908).all(|id| continues(&app, id) == 1));
+    }
+
+    #[test]
     fn data_saved_before_the_marker_has_no_cut_turn() {
         let old = include_str!("testdata/state-0.10.13.json");
         let mut state: crate::model::State = serde_json::from_str(old).expect("old data loads");
