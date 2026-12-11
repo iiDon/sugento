@@ -136,9 +136,64 @@ fn run(mut command: Command, limit: Duration) -> Result<String, String> {
             Err(text)
         }
     })();
-    // A leftover helper may still hold a file on Windows; that is only litter.
+    // `command` still holds the open output files (it keeps the handles we gave
+    // it), and Windows cannot remove a folder with an open file in it. Close
+    // them first, or every call leaves an empty folder behind.
+    drop(command);
+    // A helper git left behind may still hold a file; that is only litter, and
+    // `remove_old_folders` clears the empty folders at the next start.
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// How old an empty `sugento-git-*` folder must be before it is removed, so a
+/// folder another running copy of the app just made is never touched.
+const OLD: Duration = Duration::from_secs(300);
+
+/// Is this folder name one `run` makes: `sugento-git-<pid>-<count>-<nanos>`?
+fn ours(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("sugento-git-") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// At app start: removes old EMPTY `sugento-git-*` folders from `temp` that an
+/// earlier run left behind. Only empty ones (`remove_dir` refuses any other),
+/// never through a link, and every error is ignored.
+pub fn remove_old_folders(temp: &Path) {
+    remove_folders_older_than(temp, OLD);
+}
+
+fn remove_folders_older_than(temp: &Path, min_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(ours) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // `symlink_metadata` does not follow: a link is not a directory here.
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if old {
+            let _ = std::fs::remove_dir(&path);
+        }
+    }
 }
 
 /// Looks at the worker's folder. `others` are the branches of other cards.
@@ -272,6 +327,66 @@ fn unpushed(folder: &Path, branches: &[String], merged: &[String]) -> Result<boo
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn folders() -> usize {
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&format!("sugento-git-{}-", std::process::id())))
+            })
+            .count()
+    }
+
+    #[test]
+    fn run_leaves_no_folder_behind() {
+        // Only this process's folders count; other tests may run git too, so
+        // compare around a call that must not add one.
+        let before = folders();
+        let mut command = Command::new("git");
+        command.arg("--version");
+        assert!(run(command, Duration::from_secs(30)).is_ok());
+        let mut command = Command::new("git");
+        command.arg("no-such-command-xyz");
+        assert!(run(command, Duration::from_secs(30)).is_err());
+        assert!(folders() <= before, "a sugento-git folder was left behind");
+    }
+
+    #[test]
+    fn names_match_exactly() {
+        assert!(ours("sugento-git-12-0-1234567"));
+        assert!(!ours("sugento-git-"));
+        assert!(!ours("sugento-git-12-0"));
+        assert!(!ours("sugento-git-12-0-1-2"));
+        assert!(!ours("sugento-git-a-0-1"));
+        assert!(!ours("my-sugento-git-1-2-3"));
+    }
+
+    #[test]
+    fn old_cleanup_removes_only_old_empty_ours() {
+        let root = std::env::temp_dir().join(format!("sugento-keep-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let empty = root.join("sugento-git-1-2-3");
+        let full = root.join("sugento-git-1-2-4");
+        let other = root.join("keep-me");
+        let fresh = root.join("sugento-git-9-9-9");
+        for dir in [&empty, &full, &other, &fresh] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(full.join("out"), "x").unwrap();
+        // Too new to touch: nothing goes.
+        remove_folders_older_than(&root, Duration::from_secs(3600));
+        assert!(empty.exists() && fresh.exists());
+        remove_folders_older_than(&root, Duration::ZERO);
+        assert!(!empty.exists());
+        assert!(full.join("out").exists());
+        assert!(other.exists());
+        assert!(!fresh.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     /// A repo with a pushed `task` branch, next to its bare remote.
     pub(crate) fn repo(name: &str) -> (PathBuf, PathBuf) {
