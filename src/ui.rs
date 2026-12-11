@@ -5435,7 +5435,10 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             field(
                 "Reviewer",
                 "The model that reviews pull requests. Automatic takes the cheapest worker model that did not write the code.",
-                reviewer_chips(project),
+                row![reviewer_chips(project), saved_note(settings, Saved::Reviewer)]
+                    .spacing(8)
+                    .align_y(Center)
+                    .into(),
             ),
             setting(
                 "Self-fix tries",

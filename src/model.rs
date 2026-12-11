@@ -1389,6 +1389,20 @@ mod effort_tests {
     use super::*;
 
     #[test]
+    fn data_saved_before_the_reviewer_setting_still_loads_as_automatic() {
+        let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
+            .expect("old data loads");
+        let project = &state.projects[0];
+        assert!(project.reviewer_spec.is_none());
+        // An unset reviewer is the old behaviour: the cheapest other model.
+        let author = project.worker_specs[0].clone();
+        assert_eq!(
+            crate::review::reviewer_model(project, &author),
+            crate::review::pick(&project.worker_specs, &author)
+        );
+    }
+
+    #[test]
     fn data_saved_before_effort_still_loads() {
         let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
             .expect("old data loads");

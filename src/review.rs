@@ -196,6 +196,14 @@ pub fn pick(workers: &[ModelSpec], author: &ModelSpec) -> ModelSpec {
         .clone()
 }
 
+/// The reviewer's model: the one the user set, or the automatic pick.
+pub fn reviewer_model(project: &crate::model::Project, author: &ModelSpec) -> ModelSpec {
+    project
+        .reviewer_spec
+        .clone()
+        .unwrap_or_else(|| pick(&project.worker_specs, author))
+}
+
 /// How many more turns may start under the project's limit.
 pub fn free_slots(max_running: usize, workers_busy: usize, reviewing: usize) -> usize {
     max_running.saturating_sub(workers_busy + reviewing)
@@ -620,10 +628,7 @@ impl App {
         let Some(wrote) = project.agent(author).map(|a| a.spec.clone()) else {
             return Task::none();
         };
-        let spec = project
-            .reviewer_spec
-            .clone()
-            .unwrap_or_else(|| pick(&project.worker_specs, &wrote));
+        let spec = reviewer_model(project, &wrote);
         let by = project.next();
         let card = &mut project.cards[index];
         card.review = Review {
@@ -1026,6 +1031,26 @@ mod tests {
         assert_eq!(pick(&list, &list[0]), list[2]);
         assert_eq!(pick(&list, &list[2]), list[0]);
         assert_eq!(pick(&list[..1], &list[0]), list[0]);
+    }
+
+    #[test]
+    fn a_reviewer_starts_with_the_chosen_model() {
+        let mut app = app(1);
+        let project = &mut app.state.projects[0];
+        project.worker_specs = vec![
+            spec("claude:sonnet"),
+            spec("claude:opus"),
+            spec("claude:haiku"),
+        ];
+        let author = spec("claude:sonnet");
+        // Automatic: the cheapest other model.
+        project.reviewer_spec = None;
+        assert_eq!(reviewer_model(project, &author), spec("claude:haiku"));
+        // Chosen: that model, even the author's own.
+        project.reviewer_spec = Some(spec("claude:opus@high"));
+        assert_eq!(reviewer_model(project, &author), spec("claude:opus@high"));
+        project.reviewer_spec = Some(spec("claude:sonnet"));
+        assert_eq!(reviewer_model(project, &author), spec("claude:sonnet"));
     }
 
     #[test]

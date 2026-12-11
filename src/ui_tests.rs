@@ -378,6 +378,14 @@ fn the_reviewer_model_is_picked_in_the_team_page() {
     });
     let _ = app.update(Message::ReviewerModel(String::new()));
     assert!(app.state.projects[0].reviewer_spec.is_none());
+    // A model that is not a worker model is refused: Automatic stays.
+    let _ = app.update(Message::ReviewerModel("claude:nonsense".to_owned()));
+    assert!(app.state.projects[0].reviewer_spec.is_none());
+    // A pick shows "Saved" beside the row.
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Reviewer)
+    );
 }
 
 /// Saves the Team page as images when SUGENTO_EVIDENCE names a folder.

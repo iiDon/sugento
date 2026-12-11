@@ -481,6 +481,7 @@ pub enum Saved {
     Name,
     Chief,
     Workers,
+    Reviewer,
     /// A repo row, by the repo's path.
     Repo(PathBuf),
     Row(Row),
@@ -2797,7 +2798,15 @@ impl App {
                 Task::none()
             }
             Message::ReviewerModel(spec) => {
-                self.edit_project(|p| p.reviewer_spec = ModelSpec::parse(&spec))
+                // Only a worker model, or Automatic; anything else is Automatic.
+                let task = self.edit_project(|p| {
+                    p.reviewer_spec = ModelSpec::parse(&spec)
+                        .filter(|s| p.worker_specs.iter().any(|w| w.same_model(s)));
+                });
+                if let Some(settings) = &mut self.settings {
+                    settings.saved = Some(Saved::Reviewer);
+                }
+                task
             }
             Message::ToggleWorker(spec) => {
                 if let Some(settings) = &mut self.settings {
