@@ -22,17 +22,28 @@ pub enum Provider {
     Gemini,
 }
 
-/// A provider plus a model name, written as `claude:haiku` or `codex:gpt-5`.
+/// How hard a model may think, where the tool has such a setting.
+pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+/// A provider plus a model name, written as `claude:haiku` or `codex:gpt-5`,
+/// with `@high` and such behind it when an effort is set.
 /// An empty model means "the tool's own default".
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ModelSpec {
     pub provider: Provider,
     pub model: String,
+    /// One of `EFFORTS`; empty means the tool's own default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
 }
 
 impl ModelSpec {
     pub fn parse(raw: &str) -> Option<Self> {
         let raw = raw.trim();
+        let (raw, effort) = match raw.rsplit_once('@') {
+            Some((rest, effort)) if EFFORTS.contains(&effort) => (rest, effort),
+            _ => (raw, ""),
+        };
         if raw.is_empty() {
             return None;
         }
@@ -49,7 +60,11 @@ impl ModelSpec {
             "gemini" => Provider::Gemini,
             _ => return None,
         };
-        Some(Self { provider, model })
+        Some(Self {
+            provider,
+            model,
+            effort: effort.to_owned(),
+        })
     }
 
     pub fn label(&self) -> String {
@@ -58,11 +73,35 @@ impl ModelSpec {
             Provider::Codex => "codex",
             Provider::Gemini => "gemini",
         };
-        if self.model.is_empty() {
-            provider.to_owned()
-        } else {
-            format!("{provider}:{}", self.model)
+        let mut label = provider.to_owned();
+        if !self.model.is_empty() {
+            label = format!("{label}:{}", self.model);
         }
+        if !self.effort.is_empty() {
+            label = format!("{label}@{}", self.effort);
+        }
+        label
+    }
+
+    /// The same model, whatever its effort.
+    pub fn same_model(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.model == other.model
+    }
+}
+
+/// A click in the list of worker models: adds the model, drops it, or, when
+/// only the effort differs, changes the effort.
+pub fn toggle_model(picked: &mut Vec<String>, clicked: String) {
+    let wanted = ModelSpec::parse(&clicked);
+    let at = picked.iter().position(
+        |p| matches!((ModelSpec::parse(p), &wanted), (Some(p), Some(w)) if p.same_model(w)),
+    );
+    match at {
+        Some(at) if picked[at] == clicked => {
+            picked.remove(at);
+        }
+        Some(at) => picked[at] = clicked,
+        None => picked.push(clicked),
     }
 }
 
@@ -1179,5 +1218,46 @@ mod lane_tests {
         let saved = serde_json::to_string(&project).unwrap();
         let loaded: Project = serde_json::from_str(&saved).unwrap();
         assert!(loaded.columns.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    #[test]
+    fn data_saved_before_effort_still_loads() {
+        let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
+            .expect("old data loads");
+        let project = &state.projects[0];
+        assert_eq!(project.chief_spec.label(), "claude:opus");
+        assert_eq!(project.chief_spec.effort, "");
+        assert!(project.agents.iter().all(|a| a.spec.effort.is_empty()));
+        // An unset effort is not written, so the data reads as before.
+        let saved = serde_json::to_string(&project.chief_spec).unwrap();
+        assert!(!saved.contains("effort"), "{saved}");
+    }
+
+    #[test]
+    fn effort_is_part_of_the_written_name() {
+        let spec = ModelSpec::parse("claude:sonnet@high").unwrap();
+        assert_eq!(
+            (spec.model.as_str(), spec.effort.as_str()),
+            ("sonnet", "high")
+        );
+        assert_eq!(spec.label(), "claude:sonnet@high");
+        assert_eq!(ModelSpec::parse("codex@low").unwrap().label(), "codex@low");
+        // Anything else after `@` belongs to the model's name.
+        assert_eq!(ModelSpec::parse("gemini:pro@001").unwrap().model, "pro@001");
+    }
+
+    #[test]
+    fn a_click_adds_drops_or_changes_a_worker_model() {
+        let mut picked = vec!["claude:sonnet".to_owned()];
+        toggle_model(&mut picked, "codex".to_owned());
+        toggle_model(&mut picked, "claude:sonnet@high".to_owned());
+        assert_eq!(picked, ["claude:sonnet@high", "codex"]);
+        toggle_model(&mut picked, "claude:sonnet@high".to_owned());
+        assert_eq!(picked, ["codex"]);
     }
 }

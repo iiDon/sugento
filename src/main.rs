@@ -530,8 +530,6 @@ pub enum Message {
     IssueTab(bool),
     /// Fold or unfold an issue's sub-issues.
     ToggleIssue(usize, u64),
-    /// Show a tool's models in a model picker (picker, tool).
-    ModelTool(usize, usize),
     /// The model search changed.
     ModelSearch(String),
     /// The look for a newer release came back.
@@ -658,8 +656,6 @@ pub struct App {
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
     last_frame: Instant,
-    /// The tool each model picker shows (0: orchestrator, 1: workers).
-    pub model_tool: [Option<usize>; 2],
     /// The words typed into the model search.
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
@@ -696,6 +692,8 @@ pub struct App {
     /// away can still fade out where it was.
     faces: HashMap<(usize, u64), (usize, String, u64)>,
     watched: bool,
+    /// What the status strip showed, so a chip pulses when it changes.
+    strip: ui::strip::Watch,
     /// When a card last appeared or changed column.
     moved: HashMap<(usize, u64), Instant>,
     started: Instant,
@@ -779,7 +777,6 @@ impl App {
             checked: false,
             update_error: None,
             last_frame: Instant::now(),
-            model_tool: [None, None],
             model_search: String::new(),
             cancel_ask: None,
             page: Page::Board,
@@ -797,6 +794,7 @@ impl App {
             seen: HashMap::new(),
             faces: HashMap::new(),
             watched: false,
+            strip: Default::default(),
             moved: HashMap::new(),
             started: Instant::now(),
             demo_step: 0,
@@ -1052,7 +1050,7 @@ impl App {
             .into_iter()
             .flatten()
             .any(|opened| opened.elapsed() < POPUP + Duration::from_millis(60));
-        let frames = if sliding || self.sliding() {
+        let frames = if sliding || self.sliding() || self.strip.glowing() {
             iced::window::frames().map(|_| Message::Frame)
         } else {
             Subscription::none()
@@ -1744,6 +1742,18 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // These alone change no card's state.
+        if !matches!(
+            message,
+            Message::Tick
+                | Message::Frame
+                | Message::Mouse(_)
+                | Message::Ctrl(_)
+                | Message::Wheel(_)
+                | Message::Run(.., RunEvent::Delta(_))
+        ) {
+            self.strip.changed();
+        }
         let task = self.apply(message);
         self.sync_texts();
         task
@@ -1799,7 +1809,6 @@ impl App {
                     | Message::UpdateNow
                     | Message::Updated(_)
                     | Message::Resized
-                    | Message::ModelTool(..)
                     | Message::ModelSearch(_)
                     | Message::IssueFilter(_)
                     | Message::IssueTab(_)
@@ -1851,6 +1860,8 @@ impl App {
                     }
                 }
                 self.watch_cards();
+                self.strip
+                    .tick(self.ticks, &self.state.projects, self.state.current);
                 // About once a second: retries after a limit, and the watchdog.
                 if self.ticks % 30 == 7 && !self.demo {
                     let task = self.resume_tick();
@@ -2116,12 +2127,10 @@ impl App {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    if let Some(at) = picked.iter().position(|s| *s == spec) {
-                        if picked.len() > 1 {
-                            picked.remove(at);
-                        }
-                    } else {
-                        picked.push(spec);
+                    let before = picked.clone();
+                    model::toggle_model(&mut picked, spec);
+                    if picked.is_empty() {
+                        picked = before;
                     }
                     settings.workers = picked.join(", ");
                 });
@@ -2234,13 +2243,6 @@ impl App {
                 let passed = self.last_frame.elapsed().as_secs_f32().min(0.05);
                 self.last_frame = Instant::now();
                 self.slide(passed);
-                Task::none()
-            }
-            Message::ModelTool(which, tool) => {
-                if let Some(slot) = self.model_tool.get_mut(which) {
-                    *slot = Some(tool);
-                }
-                self.model_search.clear();
                 Task::none()
             }
             Message::ModelSearch(words) => {
@@ -2417,13 +2419,11 @@ impl App {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    if let Some(at) = picked.iter().position(|s| *s == spec) {
-                        // The team always keeps at least one worker model.
-                        if picked.len() > 1 {
-                            picked.remove(at);
-                        }
-                    } else {
-                        picked.push(spec);
+                    let before = picked.clone();
+                    model::toggle_model(&mut picked, spec);
+                    // The team always keeps at least one worker model.
+                    if picked.is_empty() {
+                        picked = before;
                     }
                     settings.workers = picked.join(", ");
                 }
@@ -2557,12 +2557,7 @@ impl App {
                     .map(|w| w.trim().to_owned())
                     .filter(|w| !w.is_empty())
                     .collect();
-                match picked.iter().position(|w| *w == spec) {
-                    Some(at) => {
-                        picked.remove(at);
-                    }
-                    None => picked.push(spec),
-                }
+                model::toggle_model(&mut picked, spec);
                 form.workers = picked.join(", ");
                 form.touched = true;
             }),
@@ -3662,6 +3657,7 @@ impl App {
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
+                effort: agent.spec.effort.clone(),
                 cwd: agent.cwd.clone(),
                 session: agent.session.clone(),
                 prompt,
@@ -5104,8 +5100,10 @@ fn spawn_worker(
     let spec = model
         .as_deref()
         .and_then(ModelSpec::parse)
-        .filter(|spec| project.worker_specs.contains(spec))
-        .or_else(|| project.worker_specs.first().cloned())
+        // A lead may name a model without its effort: the saved one counts.
+        .and_then(|spec| project.worker_specs.iter().find(|s| s.same_model(&spec)))
+        .or_else(|| project.worker_specs.first())
+        .cloned()
         .unwrap_or_else(|| project.chief_spec.clone());
     let lead_name = project
         .agent(lead)
