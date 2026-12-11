@@ -436,8 +436,47 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
         .into()
 }
 
+/// The folded usage line: each tool with its fullest meter. A tool with no
+/// meters (not read yet, or failed) shows only its name, never "0%".
+fn folded_usage(usage: &[crate::usage::ToolUsage]) -> String {
+    let parts: Vec<String> = usage
+        .iter()
+        .map(
+            |u| match u.meters.iter().map(|m| m.percent).reduce(f32::max) {
+                Some(top) => format!("{} {}%", u.tool, top.clamp(0.0, 100.0).round()),
+                None => u.tool.to_owned(),
+            },
+        )
+        .collect();
+    parts.join(" · ")
+}
+
 /// How full each subscription is: one bar per limit, and when it resets.
-fn usage_card<'a>(app: &'a App) -> El<'a> {
+fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
+    if folded {
+        // One line: the fullest meter of each tool, cut with an ellipsis
+        // (never silently clipped) when the sidebar is narrow.
+        let all = folded_usage(&app.usage);
+        // Room beside the clock, the "PLAN USAGE" label and the padding.
+        let room = (((app.state.sidebar - 190.0) / 6.0) as usize).max(6);
+        let line = row![
+            icon(Icon::Clock, 12.0, MUTED),
+            text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED),
+            space::horizontal(),
+            text(cut_cells(&all, room).into_owned())
+                .size(SMALL)
+                .color(MUTED)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(Center);
+        return container(line)
+            .width(Fill)
+            .padding([8, 12])
+            .clip(true)
+            .style(panel(BG.scale_alpha(0.45), LINE.scale_alpha(0.6), 12.0))
+            .into();
+    }
     let mut list = column![
         row![
             icon(Icon::Clock, 12.0, MUTED),
@@ -606,6 +645,8 @@ fn project_list(app: &App) -> El<'_> {
         .padding([0, 6])
     ]
     .spacing(6);
+    // About how many characters fit beside the tile, the badge and the arrow.
+    let name_room = (((app.state.sidebar - 112.0) / 7.5) as usize).max(8);
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
         let waiting = status::needs_you_count(project, None);
@@ -626,22 +667,31 @@ fn project_list(app: &App) -> El<'_> {
             .center_x(30)
             .center_y(30)
             .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 9.0));
+        // The badge and the arrow take room from the name.
+        let room = name_room
+            .saturating_sub(if waiting > 0 { 4 } else { 0 } + if many { 2 } else { 0 })
+            .max(6);
         let repos = project.repos.len();
+        let sub = cut_cells(
+            &format!(
+                "{repos} {} · {tasks} {}",
+                if repos == 1 { "repo" } else { "repos" },
+                if tasks == 1 { "task" } else { "tasks" }
+            ),
+            room + room / 2,
+        )
+        .into_owned();
         let mut item = row![
             tile,
             column![
-                text(&project.name)
+                text(cut_cells(&project.name, room).into_owned())
                     .size(14)
                     .font(bold())
                     .wrapping(text::Wrapping::None),
-                text(format!(
-                    "{repos} {}  ·  {tasks} {}",
-                    if repos == 1 { "repo" } else { "repos" },
-                    if tasks == 1 { "task" } else { "tasks" }
-                ))
-                .size(SMALL)
-                .color(MUTED)
-                .wrapping(text::Wrapping::None),
+                text(sub)
+                    .size(SMALL)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(2)
             .width(Fill)
@@ -703,7 +753,7 @@ fn project_list(app: &App) -> El<'_> {
                     state.scale_alpha(0.4),
                     8.0
                 )),
-                text(&repo.name)
+                text(cut_cells(&repo.name, name_room.saturating_sub(4).max(6)).into_owned())
                     .size(13)
                     .font(if picked { bold() } else { iced::Font::DEFAULT })
                     .color(if picked { TEXT } else { MUTED })
@@ -776,13 +826,13 @@ fn project_list(app: &App) -> El<'_> {
 }
 
 /// What sits under the project list: update, usage, demo and notices.
-fn sidebar_cards(app: &App) -> Column<'_, Message> {
+fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
     let mut foot = Column::new().spacing(10);
     if let Some(release) = &app.update {
         foot = foot.push(update_card(app, release));
     }
     if !app.usage.is_empty() {
-        foot = foot.push(usage_card(app));
+        foot = foot.push(usage_card(app, fold_usage));
     }
     if app.is_demo() {
         foot = foot.push(
@@ -892,30 +942,144 @@ fn mcp_card<'a>(
         .into()
 }
 
-/// The height under the brand that fits the list and the cards apart.
-const TALL_SIDEBAR: f32 = 800.0;
+/// The least height the project list keeps when cards are pinned under it.
+const MIN_LIST: f32 = 220.0;
+
+/// Spare pixels asked for on top of `MIN_LIST` to cover wrong card guesses.
+const ESTIMATE_MARGIN: f32 = 40.0;
+
+/// How the sidebar spends its height.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum SideLayout {
+    /// List scrolls on top, cards pinned below.
+    Pinned,
+    /// Same, but the usage card is one line.
+    PinnedFolded,
+    /// No room to pin: list and cards scroll as one.
+    Scroll,
+}
+
+/// Picks the layout from the free height and the height of the cards.
+/// The list keeps `MIN_LIST`; the cards give way first. The card heights are
+/// guesses, so `ESTIMATE_MARGIN` extra room is asked for before pinning: a
+/// card that renders a little taller than its guess still leaves the list its
+/// minimum, and when in doubt the whole sidebar scrolls instead.
+fn side_layout(height: f32, cards: f32, cards_folded: f32) -> SideLayout {
+    let need = MIN_LIST + ESTIMATE_MARGIN;
+    if height - cards >= need {
+        SideLayout::Pinned
+    } else if height - cards_folded >= need {
+        SideLayout::PinnedFolded
+    } else {
+        SideLayout::Scroll
+    }
+}
+
+// Card heights in pixels. They are guesses made by eye and rounded UP: a
+// too-big guess only folds the usage card a little early. A guess that is
+// too small is absorbed by `ESTIMATE_MARGIN` in `side_layout`. The test
+// `the_list_keeps_its_minimum_for_every_mix_of_cards` checks only the
+// arithmetic on these numbers, not how tall a card really renders.
+const CARD_GAP: f32 = 10.0;
+const UPDATE_CARD: f32 = 120.0;
+const DEMO_CARD: f32 = 130.0;
+const NOTICE_CARD: f32 = 50.0;
+const MCP_CARD_BASE: f32 = 110.0;
+const MCP_LINE: f32 = 16.0;
+const USAGE_FOLDED: f32 = 34.0;
+const USAGE_HEAD: f32 = 34.0;
+const USAGE_TOOL: f32 = 30.0;
+const USAGE_METER: f32 = 46.0;
+const USAGE_NOTE: f32 = 16.0;
+
+/// What sits under the list, as plain numbers (so the sizes can be tested).
+#[derive(Default, Clone)]
+struct CardsIn {
+    update: bool,
+    demo: bool,
+    notice: bool,
+    /// Lines of each `.mcp.json` waiting for a yes.
+    mcp: Vec<usize>,
+    /// Per tool: its number of meters, and whether it has a note.
+    usage: Vec<(usize, bool)>,
+}
+
+/// A rough height of the cards under the list, whole and with usage folded.
+fn cards_estimate(c: &CardsIn) -> (f32, f32) {
+    let mut both = 0.0;
+    let mut add = |h: f32| both += h + CARD_GAP;
+    if c.update {
+        add(UPDATE_CARD);
+    }
+    if c.demo {
+        add(DEMO_CARD);
+    }
+    for lines in &c.mcp {
+        add(MCP_CARD_BASE + MCP_LINE * (*lines).min(MCP_LINES) as f32);
+    }
+    if c.notice {
+        add(NOTICE_CARD);
+    }
+    if c.usage.is_empty() {
+        return (both, both);
+    }
+    let tools: f32 = c
+        .usage
+        .iter()
+        .map(|(meters, note)| {
+            USAGE_TOOL + USAGE_METER * *meters as f32 + if *note { USAGE_NOTE } else { 0.0 }
+        })
+        .sum();
+    (
+        both + USAGE_HEAD + tools + CARD_GAP,
+        both + USAGE_FOLDED + CARD_GAP,
+    )
+}
+
+fn cards_height(app: &App) -> (f32, f32) {
+    cards_estimate(&CardsIn {
+        update: app.update.is_some(),
+        demo: app.is_demo(),
+        notice: app.notice.is_some(),
+        mcp: app.mcp_asks.iter().map(|(_, a)| a.lines.len()).collect(),
+        usage: app
+            .usage
+            .iter()
+            .map(|u| (u.meters.len(), u.note.is_some()))
+            .collect(),
+    })
+}
 
 fn sidebar(app: &App) -> El<'_> {
     let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
         .spacing(10)
         .align_y(Center);
-    // A short window has no room for cards pinned under the list: they
-    // would squeeze it to half a row. Then everything scrolls as one.
+    // The list always keeps a usable height. The cards shrink to a line
+    // first, and only a very short window scrolls everything as one.
     let middle = iced::widget::responsive(move |size| {
         let list = project_list(app);
-        let cards = sidebar_cards(app);
-        if size.height >= TALL_SIDEBAR {
-            column![scrollable(list).height(Fill), cards]
+        let (whole, folded) = cards_height(app);
+        match side_layout(size.height, whole, folded) {
+            SideLayout::Pinned | SideLayout::PinnedFolded => {
+                let fold = side_layout(size.height, whole, folded) == SideLayout::PinnedFolded;
+                column![
+                    scrollable(container(list).padding(Padding {
+                        right: 10.0,
+                        ..Padding::ZERO
+                    }))
+                    .height(Fill),
+                    sidebar_cards(app, fold)
+                ]
                 .spacing(12)
                 .into()
-        } else {
-            scrollable(column![list, cards].spacing(12))
+            }
+            SideLayout::Scroll => scrollable(column![list, sidebar_cards(app, true)].spacing(12))
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 ))
                 .spacing(2)
                 .height(Fill)
-                .into()
+                .into(),
         }
     });
     let mut body = column![middle].spacing(12).padding(14);
@@ -1006,6 +1170,78 @@ fn shown_repos(app: &App, project: &Project) -> Vec<usize> {
 fn min_board(columns: usize) -> f32 {
     // One line between columns and two pixels for the frame.
     columns.max(1) as f32 * (MIN_COLUMN + 1.0) + 1.0
+}
+
+/// How many text cells a character takes: wide characters (CJK, Hangul,
+/// full-width forms, emoji) take two, joiners and marks take none.
+fn cells(c: char) -> usize {
+    match c as u32 {
+        0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF => 0,
+        // Combining marks: Latin, Hebrew, Arabic, Thai and symbol marks.
+        0x0300..=0x036F
+        | 0x0591..=0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED
+        | 0x0E31
+        | 0x0E34..=0x0E3A
+        | 0x0E47..=0x0E4E
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF
+        | 0xFE20..=0xFE2F => 0,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// `title` cut to at most `max` cells, ending in an ellipsis if cut. Never
+/// cuts inside a joined emoji, or between a letter and its marks, for the
+/// scripts listed in `cells` (Latin, Hebrew, Arabic, Thai). Marks of other
+/// scripts count as a cell each, so such names may be cut a little short.
+fn cut_cells(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    // Groups: a base character plus what joins onto it.
+    let mut groups: Vec<(usize, usize)> = Vec::new(); // (start byte, cells)
+    let mut joined = false;
+    for (at, c) in title.char_indices() {
+        let w = cells(c);
+        if (w == 0 || joined) && !groups.is_empty() {
+            let last = groups.last_mut().unwrap();
+            last.1 = last.1.max(w);
+        } else {
+            groups.push((at, w));
+        }
+        joined = c == '\u{200D}';
+    }
+    let total: usize = groups.iter().map(|g| g.1).sum();
+    if total <= max {
+        return title.into();
+    }
+    let mut used = 0;
+    let mut end = 0;
+    for (at, w) in &groups {
+        if used + w + 1 > max {
+            break;
+        }
+        used += w;
+        end = groups
+            .iter()
+            .find(|g| g.0 > *at)
+            .map_or(title.len(), |g| g.0);
+    }
+    format!("{}\u{2026}", title[..end].trim_end()).into()
 }
 
 /// `title` cut to at most `max` characters, ending in an ellipsis if cut.
@@ -5841,6 +6077,129 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sidebar_list_keeps_its_height_and_the_cards_give_way() {
+        assert_eq!(side_layout(900.0, 300.0, 100.0), SideLayout::Pinned);
+        // The margin: exactly MIN_LIST of room is not enough to pin.
+        assert_eq!(side_layout(520.0, 300.0, 100.0), SideLayout::PinnedFolded);
+        assert_eq!(side_layout(500.0, 300.0, 100.0), SideLayout::PinnedFolded);
+        assert_eq!(side_layout(300.0, 300.0, 100.0), SideLayout::Scroll);
+        // Never pins when the list would get less than MIN_LIST.
+        for h in [100.0, 250.0, 400.0, 700.0, 1200.0] {
+            if side_layout(h, 350.0, 80.0) != SideLayout::Scroll {
+                assert!(
+                    h - 350.0 >= MIN_LIST + ESTIMATE_MARGIN
+                        || h - 80.0 >= MIN_LIST + ESTIMATE_MARGIN
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_keeps_its_minimum_for_every_mix_of_cards() {
+        // This checks the arithmetic on the estimates. A card that renders
+        // taller than its estimate needs the estimate raised: check it by
+        // screenshot (small window, all cards) when a card grows.
+        // Every mix of cards, at every height from the smallest window up.
+        for mask in 0..16u32 {
+            for mcp in [0usize, 1, 3, 40] {
+                for usage in [0usize, 1, 2] {
+                    let c = CardsIn {
+                        update: mask & 1 != 0,
+                        demo: mask & 2 != 0,
+                        notice: mask & 4 != 0,
+                        mcp: if mask & 8 != 0 { vec![mcp] } else { vec![] },
+                        usage: vec![(3, true); usage],
+                    };
+                    let (whole, folded) = cards_estimate(&c);
+                    assert!(folded <= whole);
+                    for h in (0..1600).step_by(10) {
+                        let h = h as f32;
+                        match side_layout(h, whole, folded) {
+                            SideLayout::Pinned => assert!(h - whole >= MIN_LIST + ESTIMATE_MARGIN),
+                            SideLayout::PinnedFolded => {
+                                assert!(h - folded >= MIN_LIST + ESTIMATE_MARGIN)
+                            }
+                            SideLayout::Scroll => assert!(h - folded < MIN_LIST + ESTIMATE_MARGIN),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_without_meters_shows_no_percent_when_folded() {
+        let meter = |percent| crate::usage::Meter {
+            label: "5h".to_owned(),
+            percent,
+            resets: None,
+        };
+        let tool = |tool, meters| crate::usage::ToolUsage {
+            tool,
+            plan: String::new(),
+            meters,
+            note: None,
+        };
+        let line = folded_usage(&[
+            tool("Claude", vec![meter(12.0), meter(62.4)]),
+            tool("Codex", vec![]),
+        ]);
+        assert_eq!(line, "Claude 62% · Codex");
+        assert!(!line.contains("0%"));
+        assert_eq!(folded_usage(&[]), "");
+    }
+
+    #[test]
+    fn no_cards_means_the_list_gets_all_the_room() {
+        let (whole, folded) = cards_estimate(&CardsIn::default());
+        assert_eq!((whole, folded), (0.0, 0.0));
+        // Zero or one project: the list needs no more than MIN_LIST.
+        assert_eq!(
+            side_layout(MIN_LIST + ESTIMATE_MARGIN, whole, folded),
+            SideLayout::Pinned
+        );
+        assert_eq!(
+            side_layout(MIN_LIST + ESTIMATE_MARGIN - 1.0, whole, folded),
+            SideLayout::Scroll
+        );
+        let lone = CardsIn {
+            demo: true,
+            ..CardsIn::default()
+        };
+        let (whole, folded) = cards_estimate(&lone);
+        assert_eq!(whole, folded);
+        assert_eq!(
+            side_layout(MIN_LIST + ESTIMATE_MARGIN + whole, whole, folded),
+            SideLayout::Pinned
+        );
+    }
+
+    #[test]
+    fn wide_characters_count_double_and_emoji_groups_stay_whole() {
+        assert_eq!(cut_cells("short", 20), "short");
+        // CJK takes two cells: four of them fit in 8, five do not.
+        assert_eq!(cut_cells("项目项目", 8), "项目项目");
+        assert_eq!(cut_cells("项目项目项", 8), "项目项\u{2026}");
+        // A family emoji joined with joiners is one group: cut before it.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let name = format!("ab{family}");
+        assert_eq!(cut_cells(&name, 3), "ab\u{2026}");
+        assert_eq!(cut_cells(&name, 4), name);
+        // Arabic letters with marks are never split from their marks.
+        // "مَ" is two chars but one cell, so "مَشروع" (5 cells) cuts at 4 as
+        // "مَشر…", keeping the mark with its letter.
+        assert_eq!(cut_cells("مَشروع", 5), "مَشروع");
+        assert_eq!(cut_cells("مَشروع", 4), "مَشر\u{2026}");
+    }
+
+    #[test]
+    fn long_project_names_end_in_an_ellipsis() {
+        assert_eq!(cut_title("short", 20), "short");
+        assert_eq!(cut_title("abcdefghij", 5), "abcd\u{2026}");
+        assert_eq!(cut_title("مشروع-طويل-جدا-جدا", 6).chars().count(), 6);
+    }
 
     #[test]
     fn an_archived_card_leaves_the_column_and_is_found_by_search() {

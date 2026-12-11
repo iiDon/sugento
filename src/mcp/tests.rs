@@ -99,7 +99,21 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["whoami", "send", "check_mail", "ask"]);
+    assert_eq!(
+        names,
+        [
+            "whoami",
+            "send",
+            "check_mail",
+            "ask",
+            "move_card",
+            "finish_card",
+            "reopen_card",
+            "suggest_column",
+            "set_steps",
+            "update_step"
+        ]
+    );
 
     let (_, reply) = post(port, &token, &rpc("tools/call", json!({"name": "whoami"})));
     assert_eq!(reply["result"]["isError"], false);
@@ -211,6 +225,18 @@ fn the_who_may_call_table() {
         (Tool::ReportDone, false, false, true),
         (Tool::CheckMail, true, true, true),
         (Tool::Ask, true, true, true),
+        (Tool::MoveCard, true, true, false),
+        (Tool::FinishCard, true, true, false),
+        (Tool::ReopenCard, true, true, false),
+        (Tool::SetColumns, true, false, false),
+        (Tool::AddColumn, true, false, false),
+        (Tool::RenameColumn, true, false, false),
+        (Tool::MoveColumn, true, false, false),
+        (Tool::RemoveColumn, true, false, false),
+        (Tool::SuggestColumn, false, true, false),
+        (Tool::SetSteps, true, true, true),
+        (Tool::UpdateStep, true, true, true),
+        (Tool::AddRepo, true, false, false),
     ];
     assert_eq!(rows.len(), Tool::ALL.len());
     for (tool, by_chief, by_lead, by_worker) in rows {
@@ -443,6 +469,298 @@ fn report_done_finishes_the_card_once() {
     let why = tool(&mut app, &token, "3", Tool::ReportDone, report).unwrap_err();
     assert_eq!(why, "Only workers use `done`.");
     let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_lead_ends_moves_and_reopens_a_card_through_tools() {
+    let (mut app, folder) = app("cards");
+    let (lead, worker, card) = team(&mut app);
+    let token = start(&mut app, lead);
+    let found = |app: &App| {
+        let cards = &app.state.projects[0].cards;
+        cards.iter().find(|c| c.id == card).unwrap().marks.clone()
+    };
+    let moved = json!({"card": card, "column": "Checking", "reason": ""});
+    tool(&mut app, &token, "1", Tool::MoveCard, moved).unwrap();
+    assert!(found(&app).placed.is_some());
+
+    // A refusal says why and changes nothing.
+    let bad = json!({"card": card, "outcome": "gone", "summary": "x"});
+    let why = tool(&mut app, &token, "2", Tool::FinishCard, bad).unwrap_err();
+    assert!(why.contains("gone"), "{why}");
+    let short = json!({"card": card, "outcome": "success"});
+    let why = tool(&mut app, &token, "3", Tool::FinishCard, short).unwrap_err();
+    assert!(why.contains("summary"), "{why}");
+    assert!(found(&app).ended.is_none());
+
+    let end_it = json!({"card": card, "outcome": "success", "summary": "shipped", "column": null});
+    for _ in 0..2 {
+        let answer = tool(&mut app, &token, "4", Tool::FinishCard, end_it.clone());
+        assert_eq!(answer.unwrap(), "Done.");
+    }
+    assert!(found(&app).ended.is_some());
+    // The same card in the block is not tried again, whatever its words, so
+    // nothing is refused.
+    let block = format!(
+        "```sugento\n[{{\"do\":\"finish_card\",\"card\":{card},\"outcome\":\"success\",\"summary\":\"all done\"}},{{\"do\":\"move_card\",\"card\":{card},\"column\":\"Building\"}}]\n```"
+    );
+    end(&mut app, lead, &block);
+    assert_eq!(told(&app, lead, "has already ended"), 0);
+    assert_eq!(told(&app, lead, "has ended; use"), 0);
+    // It is told in one line why they were left out.
+    assert_eq!(told(&app, lead, "Left out of your block"), 1);
+    assert_eq!(told(&app, lead, "`finish_card`, `move_card`."), 1);
+    let token = start(&mut app, lead);
+    let back = json!({"card": card, "reason": "one more thing"});
+    tool(&mut app, &token, "5", Tool::ReopenCard, back.clone()).unwrap();
+    assert!(found(&app).ended.is_none());
+
+    // The user's stop wins.
+    let finish = json!({"card": card, "outcome": "cancelled", "summary": "x"});
+    tool(&mut app, &token, "6", Tool::FinishCard, finish).unwrap();
+    let agent = app.state.projects[0].agent_mut(worker).unwrap();
+    agent.stopped_by_user = true;
+    let why = tool(&mut app, &token, "7", Tool::ReopenCard, back).unwrap_err();
+    assert!(why.contains("user stopped"), "{why}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_card_tool_is_refused_for_a_worker_and_for_another_repo() {
+    let (mut app, folder) = app("cards-refused");
+    let (lead, worker, card) = team(&mut app);
+    let project = &app.state.projects[0];
+    let other = project.cards.iter().find(|c| c.repo != 0).unwrap().id;
+    let before = project.cards.clone();
+    let calls = |card: u64| {
+        [
+            (Tool::MoveCard, json!({"card": card, "column": "Checking"})),
+            (
+                Tool::FinishCard,
+                json!({"card": card, "outcome": "success", "summary": "x"}),
+            ),
+            (Tool::ReopenCard, json!({"card": card, "reason": "x"})),
+        ]
+    };
+    for (id, card, why) in [
+        (worker, card, "Only team leads and the orchestrator"),
+        (lead, other, "belongs to another repo"),
+    ] {
+        let token = start(&mut app, id);
+        for (at, (name, arguments)) in calls(card).into_iter().enumerate() {
+            let refused = tool(&mut app, &token, &at.to_string(), name, arguments).unwrap_err();
+            assert!(refused.contains(why), "{name:?}: {refused}");
+        }
+    }
+    let after = &app.state.projects[0].cards;
+    for (a, b) in after.iter().zip(&before) {
+        assert_eq!(
+            (&a.marks.ended, a.marks.placed),
+            (&b.marks.ended, b.marks.placed)
+        );
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
+    let (mut app, folder) = app("board");
+    let (_, worker, card) = team(&mut app);
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let named = |app: &App, name: &str| {
+        let columns = &app.state.projects[0].columns;
+        columns.iter().any(|c| c.name == name)
+    };
+
+    let token = start(&mut app, chief);
+    let add = json!({"name": "Testing", "meaning": "Being tried.", "kind": "review"});
+    tool(&mut app, &token, "1", Tool::AddColumn, add.clone()).unwrap();
+    assert!(named(&app, "Testing"));
+    // A refusal says why, as in the block.
+    let why = tool(&mut app, &token, "2", Tool::AddColumn, add).unwrap_err();
+    assert!(why.contains("add_column"), "{why}");
+    let rename = json!({"column": "Testing", "name": "QA"});
+    tool(&mut app, &token, "3", Tool::RenameColumn, rename).unwrap();
+    tool(
+        &mut app,
+        &token,
+        "4",
+        Tool::MoveColumn,
+        json!({"column": "QA"}),
+    )
+    .unwrap();
+    assert_eq!(app.state.projects[0].columns[0].name, "QA");
+    tool(
+        &mut app,
+        &token,
+        "5",
+        Tool::RemoveColumn,
+        json!({"column": "QA"}),
+    )
+    .unwrap();
+    assert!(!named(&app, "QA"));
+
+    let token = start(&mut app, worker);
+    let steps = json!({"steps": [{"title": "Read"}, {"title": "Write", "state": "doing"}]});
+    tool(&mut app, &token, "1", Tool::SetSteps, steps).unwrap();
+    let done = json!({"index": 1, "state": "done"});
+    tool(&mut app, &token, "2", Tool::UpdateStep, done).unwrap();
+    let other = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id != card)
+        .unwrap()
+        .id;
+    let theirs = json!({"card": other, "index": 1, "state": "done"});
+    assert!(tool(&mut app, &token, "3", Tool::UpdateStep, theirs).is_err());
+    let cards = &app.state.projects[0].cards;
+    let mine = cards.iter().find(|c| c.id == card).unwrap();
+    assert_eq!(mine.design.steps.len(), 2);
+    assert_eq!(
+        mine.design.steps[0].state,
+        crate::card_design::StepState::Done
+    );
+    // Showing steps is no last word.
+    end(&mut app, worker, "");
+    assert!(app.state.projects[0].agent(worker).unwrap().silent);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn many_repeats_in_the_block_are_one_line() {
+    let (mut app, folder) = app("repeats");
+    let (lead, _, card) = team(&mut app);
+    let token = start(&mut app, lead);
+    let moved = json!({"card": card, "column": "Checking"});
+    tool(&mut app, &token, "1", Tool::MoveCard, moved).unwrap();
+    let one = format!("{{\"do\":\"move_card\",\"card\":{card},\"column\":\"Building\"}}");
+    let block = format!("```sugento\n[{}]\n```", vec![one; 50].join(","));
+    end(&mut app, lead, &block);
+    assert_eq!(told(&app, lead, "Left out of your block"), 1);
+    assert_eq!(told(&app, lead, "`move_card` (50 times)"), 1);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn set_columns_and_suggest_column_go_through_the_same_checks() {
+    let (mut app, folder) = app("columns");
+    let (lead, _, _) = team(&mut app);
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let names = |app: &App| -> Vec<String> {
+        let columns = &app.state.projects[0].columns;
+        columns.iter().map(|c| c.name.clone()).collect()
+    };
+    let token = start(&mut app, chief);
+    let all = json!({"columns": [
+        {"name": "Waiting", "meaning": "Needs you.", "kind": "needs-user"},
+        {"name": "Busy", "meaning": "Being built.", "kind": "working"},
+        {"name": "Review", "meaning": "Being checked.", "kind": "review"},
+        {"name": "Finished", "meaning": "Done.", "kind": "done"},
+    ]});
+    tool(&mut app, &token, "1", Tool::SetColumns, all).unwrap();
+    // The hidden place for merged cards stays after them.
+    assert_eq!(names(&app)[..4], ["Waiting", "Busy", "Review", "Finished"]);
+    // A set that cannot work is refused with the reason, and nothing changes.
+    let bad = json!({"columns": [{"name": "Only", "meaning": "x", "kind": "working"}]});
+    let why = tool(&mut app, &token, "2", Tool::SetColumns, bad).unwrap_err();
+    assert!(why.contains("set_columns"), "{why}");
+    assert_eq!(names(&app).len(), 5);
+    // Only a lead suggests.
+    let idea = json!({"name": "Design", "meaning": "Being drawn.", "kind": "working", "why": "Designs wait here."});
+    let why = tool(&mut app, &token, "3", Tool::SuggestColumn, idea.clone()).unwrap_err();
+    assert_eq!(why, "Only team leads suggest columns.");
+
+    let token = start(&mut app, lead);
+    tool(&mut app, &token, "1", Tool::SuggestColumn, idea).unwrap();
+    assert_eq!(app.state.projects[0].suggested.len(), 1);
+    let plain = json!({"name": "Docs", "meaning": "Being written.", "kind": "working"});
+    let why = tool(&mut app, &token, "2", Tool::SuggestColumn, plain).unwrap_err();
+    assert!(why.contains("why"), "{why}");
+    assert_eq!(app.state.projects[0].suggested.len(), 1);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn add_repo_asks_the_user_first_and_only_the_orchestrator_may() {
+    let (mut app, folder) = app("add-repo-tool");
+    // A project whose repos are real folders, so a new one has a place.
+    let (root, mut project) = crate::add_repo::tests::project_in("mcp-repo");
+    for agent in &mut project.agents {
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.spec.provider = crate::model::Provider::Claude;
+        agent.ready = true;
+    }
+    project.cards.clear();
+    project.queue.clear();
+    project
+        .agents
+        .retain(|a| matches!(a.role, Role::Chief | Role::Lead { .. }));
+    project.mode = crate::model::Mode::AskMe;
+    app.state.projects = vec![project];
+    let lead = app.state.projects[0].lead_of(0).unwrap().id;
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let repos = app.state.projects[0].repos.len();
+    let request = json!({"name": "admin-4711", "why": "For the admin pages."});
+    let token = start(&mut app, chief);
+    tool(&mut app, &token, "1", Tool::AddRepo, request.clone()).unwrap();
+    // Nothing is made before the user says yes.
+    let project = &app.state.projects[0];
+    assert_eq!(project.repos.len(), repos);
+    let agent = project.agent(chief).unwrap();
+    assert!(crate::question::pending(agent).is_some());
+    let token = start(&mut app, lead);
+    let why = tool(&mut app, &token, "1", Tool::AddRepo, request).unwrap_err();
+    assert_eq!(why, "Only the orchestrator can add a repo.");
+    assert!(!root.join("admin-4711").exists());
+    let _ = std::fs::remove_dir_all(folder);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn add_repo_with_github_follows_the_rules_of_the_block() {
+    let (mut app, folder) = app("add-repo-github");
+    let (root, mut project) = crate::add_repo::tests::project_in("mcp-repo-gh");
+    for agent in &mut project.agents {
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.spec.provider = crate::model::Provider::Claude;
+        agent.ready = true;
+    }
+    project.cards.clear();
+    project.queue.clear();
+    project
+        .agents
+        .retain(|a| matches!(a.role, Role::Chief | Role::Lead { .. }));
+    project.mode = crate::model::Mode::Autopilot;
+    app.state.projects = vec![project];
+    // No real `gh`: the account cannot be read.
+    app.gh = std::sync::Arc::new(|_, _| Err("not logged in".to_owned()));
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let token = start(&mut app, chief);
+    let add = |name: &str, github: &str| json!({"name": name, "github": github});
+
+    // Only `none` or `private`, and a name GitHub accepts.
+    let why = tool(&mut app, &token, "1", Tool::AddRepo, add("admin", "public")).unwrap_err();
+    assert!(why.contains("`none` or `private`"), "{why}");
+    let why = tool(&mut app, &token, "2", Tool::AddRepo, add("-x", "private")).unwrap_err();
+    assert!(why.contains("add_repo"), "{why}");
+    assert!(!root.join("-x").exists());
+
+    // Past the cap of repos Autopilot may publish without a click, the user
+    // is asked instead of the repo being made.
+    app.github_auto = crate::add_repo::MAX_AUTO_GITHUB;
+    tool(
+        &mut app,
+        &token,
+        "3",
+        Tool::AddRepo,
+        add("admin", "private"),
+    )
+    .unwrap();
+    assert!(!root.join("admin").exists());
+    let _ = std::fs::remove_dir_all(folder);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

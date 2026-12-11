@@ -289,6 +289,9 @@ pub fn install(release: &Release, restart: bool) -> Result<(), String> {
     if restart {
         Command::new(&program)
             .args(std::env::args().skip(1))
+            // The new app waits for this one to exit instead of being
+            // refused by its lock.
+            .env(crate::lock::HANDOVER, std::process::id().to_string())
             .spawn()
             .map_err(fail("Could not start the new version"))?;
     }
