@@ -740,6 +740,10 @@ pub enum Message {
     SelectAgent(AgentId),
     /// Show one thread of the orchestrator chat.
     OpenThread(model::Thread),
+    /// Start (or end) choosing a card for one message of the user.
+    MovePick(Option<u64>),
+    /// Move the talk from this chat entry to the thread of this card.
+    MoveTalk(u64, u64),
     Input(String),
     Send,
     /// Up (`true`) or Down in the message box: an earlier message of the user.
@@ -785,6 +789,8 @@ pub struct App {
     /// What the chat keeps between frames: where it is scrolled to, how tall
     /// its messages came out and their selectable words.
     pub chat_rows: ui::chat::View,
+    /// The chat entry the user is choosing a card for ("Move to card...").
+    pub moving: Option<u64>,
     /// The thread the orchestrator chat shows.
     pub thread: model::Thread,
     /// The key of the project `thread` belongs to: card ids are per project.
@@ -962,6 +968,7 @@ impl App {
             editor: iced::widget::text_editor::Content::new(),
             texts: Default::default(),
             chat_rows: Default::default(),
+            moving: None,
             thread: Default::default(),
             thread_project: 0,
             escaped: None,
@@ -3140,6 +3147,23 @@ impl App {
                 }
                 Task::none()
             }
+            Message::MovePick(entry) => {
+                self.moving = entry;
+                Task::none()
+            }
+            Message::MoveTalk(entry, card) => {
+                self.moving = None;
+                let chief = self.selected;
+                let current = self.state.current;
+                let project = current.and_then(|at| self.state.projects.get_mut(at));
+                if let (Some(project), Some(chief)) = (project, chief) {
+                    match project.move_talk(chief, entry, card) {
+                        Ok(()) => self.save(),
+                        Err(why) => self.notice = Some(why),
+                    }
+                }
+                Task::none()
+            }
             Message::Input(value) => {
                 self.editor = iced::widget::text_editor::Content::with_text(&value);
                 self.editor.perform(iced::widget::text_editor::Action::Move(
@@ -3773,9 +3797,16 @@ impl App {
                     .and_then(|p| p.agent(id))
                     .is_some_and(|a| a.role == model::Role::Chief);
                 // A message written in a card thread stays there.
-                let thread = self.open_thread();
+                let mut thread = self.open_thread();
                 if in_chief && thread == model::Thread::General {
                     let _ = self.apply_message(Message::OpenThread(model::Thread::General));
+                }
+                // "@card" in General sends the message to that card's thread.
+                let mention = (in_chief && thread == model::Thread::General)
+                    .then(|| self.project().and_then(|p| p.mentioned(&text)))
+                    .flatten();
+                if let Some(card) = mention {
+                    thread = model::Thread::Card(card);
                 }
                 let text = paste::with_images(&text, &paths);
                 for (path, image) in paths.iter().zip(&self.images) {
@@ -3796,6 +3827,12 @@ impl App {
                 let task = self.answer(id, &text);
                 if in_chief {
                     self.file_message(id, thread);
+                    if let Some(card) = mention {
+                        let at = self.state.current;
+                        if let Some(project) = at.and_then(|at| self.state.projects.get_mut(at)) {
+                            project.continued_line(id, card);
+                        }
+                    }
                 }
                 task
             }
@@ -3859,6 +3896,7 @@ impl App {
             return;
         };
         agent.reply_thread = thread;
+        agent.turn_thread = thread;
         if let Some(entry) = agent
             .transcript
             .iter_mut()
@@ -4326,6 +4364,16 @@ impl App {
             let prompt = turn_prompt(preamble, steered, &notes, &mail);
             agent.busy = true;
             agent.in_flight = true;
+            agent.turn_thread = agent.reply_thread;
+            // Started by a message of the user, or only by mail?
+            let mark = agent.turn_mark;
+            agent.turn_user_entry = agent
+                .transcript
+                .iter()
+                .rev()
+                .find(|e| e.who == Who::User && e.id > mark)
+                .map(|e| e.id);
+            agent.turn_mark = agent.last_entry;
             agent.activity.clear();
             agent.turn_text.clear();
             agent.rows.clear();
@@ -4547,7 +4595,7 @@ impl App {
                 if !clean.is_empty() || !chips.is_empty() {
                     let reply_to = agent.answering();
                     agent.push(Who::Agent, clean);
-                    let thread = agent.reply_thread;
+                    let thread = agent.turn_thread;
                     if let Some(entry) = agent.transcript.last_mut() {
                         entry.thread = thread;
                         entry.chips = chips;
@@ -4926,6 +4974,13 @@ impl App {
                 reason,
             } => {
                 card_tools::move_card(project, from, card, &column, reason.as_deref())?;
+            }
+            Action::MoveToThread { card } => {
+                let entry = project
+                    .agent(from)
+                    .and_then(|a| a.turn_user_entry)
+                    .ok_or("This turn was not started by a message of the user, so there is nothing to move. Only an answer to the user can move to a card's thread.")?;
+                project.move_talk(from, entry, card)?;
             }
             Action::RequestReview { card } => {
                 return Ok(Applied(Some(self.request_review(pi, from, card)?)));

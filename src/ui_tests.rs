@@ -898,9 +898,11 @@ fn a_title_names_a_card_and_an_unknown_card_stays_in_general() {
     let id = card_id(project, "Gift card purchase page");
     let chief = project.chief().unwrap().id;
     for (text, want) in [
+        ("Gift card purchase page is ready", model::Thread::Card(id)),
+        // Only a passing mention of the title: stays in General.
         (
             "The Gift card purchase page is ready",
-            model::Thread::Card(id),
+            model::Thread::General,
         ),
         ("card #999999 is ready", model::Thread::General),
         ("All quiet", model::Thread::General),
@@ -1006,13 +1008,58 @@ fn a_card_is_named_by_a_whole_number_or_its_longest_unique_title() {
     assert_eq!(project.card_named("card #1234 is done"), None);
     assert_eq!(project.card_named("the discard #12 pile"), None);
     // The longest title wins; two of the same length name nothing.
-    assert_eq!(project.card_named("the login page is up"), Some(12));
+    assert_eq!(project.card_named("login page is up"), Some(12));
     assert_eq!(project.card_named("login page for admins ok"), None);
     project.cards[2].title = "Other thing".to_owned();
     assert_eq!(project.card_named("login page for admins ok"), Some(123));
     // Whole words only.
-    assert_eq!(project.card_named("the other thinglike"), None);
-    assert_eq!(project.card_named("the other thing, done"), Some(234));
+    assert_eq!(project.card_named("other thinglike"), None);
+    assert_eq!(project.card_named("Other thing, done"), Some(234));
+    assert_eq!(project.card_named("\"Other thing\" is done"), Some(234));
+    // A title in the middle of a report is a passing mention.
+    assert_eq!(project.card_named("the login page is up"), None);
+    assert_eq!(project.card_named("we mention other thing here"), None);
+    assert_eq!(
+        project.card_named("the other thing, and card #12 too"),
+        Some(12)
+    );
+}
+
+#[test]
+fn a_running_turn_keeps_its_thread_when_mail_routes_a_card() {
+    use crate::runner::RunEvent;
+    let (mut app, chief, thread, number) = chief_in_a_card_turn();
+    // The turn began in General.
+    {
+        let agent = app.state.projects[0].agent_mut(chief).unwrap();
+        agent.turn_thread = model::Thread::General;
+        agent.reply_thread = model::Thread::General;
+    }
+    // A report naming the card arrives and routes while the turn runs.
+    let target = thread;
+    let model::Thread::Card(id) = target else {
+        panic!()
+    };
+    let text = format!("Card #{id} is merged.");
+    let project = &mut app.state.projects[0];
+    project.deliver_reply(chief, "lead:shop", &text, None);
+    crate::route_to_card(project, chief, &text);
+    assert_eq!(project.agent(chief).unwrap().reply_thread, target);
+    // The rest of this turn's reply still goes to General.
+    let _ = app.update(Message::Run(
+        0,
+        chief,
+        number,
+        RunEvent::Text("still talking".into()),
+    ));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    let said = agent
+        .transcript
+        .iter()
+        .rev()
+        .find(|e| e.text.contains("still talking"))
+        .unwrap();
+    assert_eq!(said.thread, model::Thread::General);
 }
 
 #[test]
@@ -1240,4 +1287,359 @@ fn sent_images_more_snapshots() {
         snap.matches_image(std::path::Path::new(&dir).join(name))
             .expect("save the image");
     }
+}
+
+/// A chat of the orchestrator with two messages of the user, each answered.
+fn two_talks(app: &mut App) -> (u64, u64) {
+    let project = &mut app.state.projects[0];
+    let chief = project.chief().unwrap().id;
+    let agent = project.agent_mut(chief).unwrap();
+    agent.transcript.clear();
+    for (who, text) in [
+        (model::Who::User, "first"),
+        (model::Who::Agent, "answer one"),
+        (model::Who::User, "second"),
+        (model::Who::Agent, "answer two"),
+    ] {
+        agent.push(who, text);
+    }
+    (agent.transcript[0].id, agent.transcript[2].id)
+}
+
+#[test]
+fn move_talk_moves_a_message_and_its_answer_and_leaves_one_line() {
+    let mut app = chief_app();
+    let (first, second) = two_talks(&mut app);
+    let project = &mut app.state.projects[0];
+    let chief = project.chief().unwrap().id;
+    let card = project.cards[0].id;
+    project.move_talk(chief, first, card).unwrap();
+    let agent = project.chief().unwrap();
+    let threads: Vec<_> = agent.transcript.iter().map(|e| e.thread).collect();
+    let there = model::Thread::Card(card);
+    let general = model::Thread::General;
+    assert_eq!(threads, [there, there, general, general, general]);
+    let line = agent.transcript.last().unwrap();
+    assert_eq!(line.moved_to, Some(card));
+    assert!(line.text.starts_with("Continued in: "), "{}", line.text);
+    // Twice is refused; so is a card that is gone, and a made-up message.
+    assert!(project.move_talk(chief, first, card).is_err());
+    assert!(project.move_talk(chief, second, 987_654).is_err());
+    assert!(project.move_talk(chief, 987_654, card).is_err());
+    assert_eq!(project.chief().unwrap().transcript[2].id, second);
+}
+
+#[test]
+fn the_tool_moves_the_latest_message_and_only_the_orchestrator_may() {
+    let mut app = chief_app();
+    let (_, second) = two_talks(&mut app);
+    let project = &app.state.projects[0];
+    let chief = project.chief().unwrap().id;
+    let card = project.cards[0].id;
+    let lead = project
+        .agents
+        .iter()
+        .find(|a| a.name.starts_with("lead:"))
+        .unwrap()
+        .id;
+    let move_it = |app: &mut App| {
+        let _ = app.apply_actions(
+            0,
+            chief,
+            vec![crate::actions::Action::MoveToThread { card }],
+        );
+    };
+    // A turn that mail started has nothing to move.
+    move_it(&mut app);
+    let agent = app.state.projects[0].chief().unwrap();
+    assert!(
+        agent
+            .transcript
+            .iter()
+            .all(|e| e.thread == model::Thread::General)
+    );
+    assert!(
+        agent
+            .notes
+            .iter()
+            .any(|n| n.contains("not started by a message"))
+    );
+    app.state.projects[0]
+        .agent_mut(chief)
+        .unwrap()
+        .turn_user_entry = Some(second);
+    move_it(&mut app);
+    let agent = app.state.projects[0].chief().unwrap();
+    let entry = |id| agent.transcript.iter().find(|e| e.id == id).unwrap();
+    assert_eq!(entry(second).thread, model::Thread::Card(card));
+    assert_eq!(agent.transcript[0].thread, model::Thread::General);
+    // A lead is refused, and nothing moves.
+    let other = app.state.projects[0].cards[1].id;
+    let _ = app.apply_actions(
+        0,
+        lead,
+        vec![crate::actions::Action::MoveToThread { card: other }],
+    );
+    let agent = app.state.projects[0].chief().unwrap();
+    assert!(
+        agent
+            .transcript
+            .iter()
+            .all(|e| e.thread != model::Thread::Card(other))
+    );
+}
+
+#[test]
+fn at_card_names_whole_titles_only() {
+    let mut app = chief_app();
+    let project = &mut app.state.projects[0];
+    for (n, title) in ["Login page", "Login page for admins", "Other thing"]
+        .iter()
+        .enumerate()
+    {
+        project.cards[n].title = (*title).to_owned();
+        project.cards[n].id = 12 + n as u64 * 111;
+    }
+    assert_eq!(project.mentioned("see @login page now"), Some(12));
+    // The longest title wins.
+    assert_eq!(project.mentioned("@Login page for admins ok"), Some(123));
+    // Not without the @, not inside a word, not inside a longer word.
+    assert_eq!(project.mentioned("the login page"), None);
+    assert_eq!(project.mentioned("mail@login page"), None);
+    assert_eq!(project.mentioned("@login pages"), None);
+    assert_eq!(project.mentioned("@other thinglike"), None);
+    assert_eq!(project.mentioned("@other thing, ok"), Some(234));
+    assert_eq!(model::mention_typed("hi @log"), Some((3, "log")));
+    assert_eq!(model::mention_typed("a@b"), None);
+    assert_eq!(model::mention_typed("@"), Some((0, "")));
+    assert_eq!(project.cards_matching("LOGIN", 5).len(), 2);
+    assert_eq!(project.cards_matching("login", 1).len(), 1);
+}
+
+#[test]
+fn sending_with_at_card_files_the_message_in_that_thread() {
+    let mut app = chief_app();
+    let project = &mut app.state.projects[0];
+    let id = project.cards[0].id;
+    let title = project.cards[0].title.clone();
+    // The picker offers the card while its name is typed.
+    app.input = format!("about @{}", &title[..4]);
+    assert!(
+        !app.state.projects[0]
+            .cards_matching(&title[..4], 5)
+            .is_empty()
+    );
+    app.input = format!("@{title} please check");
+    let _ = app.update(Message::Send);
+    let chief = app.state.projects[0].chief().unwrap();
+    let mine = chief
+        .transcript
+        .iter()
+        .find(|e| e.who == model::Who::User && e.text.contains("please check"))
+        .expect("the message");
+    assert_eq!(mine.thread, model::Thread::Card(id));
+    assert_eq!(chief.reply_thread, model::Thread::Card(id));
+    let line = chief.transcript.last().unwrap();
+    assert_eq!(line.moved_to, Some(id));
+    // The user stays where they were.
+    assert_eq!(app.open_thread(), model::Thread::General);
+}
+
+#[test]
+fn move_to_card_by_hand_asks_then_moves() {
+    let mut app = chief_app();
+    let (first, _) = two_talks(&mut app);
+    let card = app.state.projects[0].cards[0].id;
+    let _ = app.update(Message::MovePick(Some(first)));
+    assert_eq!(app.moving, Some(first));
+    let _ = app.update(Message::MoveTalk(first, card));
+    assert_eq!(app.moving, None);
+    let chief = app.state.projects[0].chief().unwrap();
+    assert_eq!(chief.transcript[0].thread, model::Thread::Card(card));
+    assert_eq!(chief.transcript.last().unwrap().moved_to, Some(card));
+}
+
+/// An app whose orchestrator is in a turn that is about a card's thread.
+fn chief_in_a_card_turn() -> (App, u64, model::Thread, u64) {
+    let mut app = crate::tests::test_app();
+    let mut project = demo::state().projects.remove(0);
+    for agent in &mut project.agents {
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.cwd = Default::default();
+    }
+    let chief = project.chief().unwrap().id;
+    let card = project.cards[0].id;
+    app.state.projects = vec![project];
+    app.state.current = Some(0);
+    app.state.projects[0].deliver(chief, "user", "go");
+    let _ = app.after_change(0);
+    let number = app.turns[&(0, chief)].number;
+    let thread = model::Thread::Card(card);
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.reply_thread = thread;
+    agent.inbox.clear();
+    agent.notes.clear();
+    (app, chief, thread, number)
+}
+
+#[test]
+fn the_reply_thread_resets_when_a_turn_ends_with_no_mail_waiting() {
+    use crate::runner::RunEvent;
+    let (mut app, chief, _, number) = chief_in_a_card_turn();
+    let _ = app.update(Message::Run(
+        0,
+        chief,
+        number,
+        RunEvent::Finished { error: None },
+    ));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.reply_thread, model::Thread::General);
+}
+
+#[test]
+fn the_reply_thread_stays_while_mail_waits_for_the_next_turn() {
+    use crate::runner::RunEvent;
+    let (mut app, chief, thread, number) = chief_in_a_card_turn();
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.notes.push("[from system] x".into());
+    let _ = app.update(Message::Run(
+        0,
+        chief,
+        number,
+        RunEvent::Finished { error: None },
+    ));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.reply_thread, thread);
+}
+
+/// Saves three images when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn move_to_thread_snapshots() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = chief_app();
+    let (first, _) = two_talks(&mut app);
+    let card = app.state.projects[0].cards[0].id;
+    let size = iced::Size::new(1600.0, 1000.0);
+    let shoot = |app: &App, name: &str| {
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    let title = app.state.projects[0].cards[0].title.clone();
+    let _ = app.update(Message::Input(format!("what about @{}", &title[..5])));
+    shoot(&app, "at-picker");
+    let _ = app.update(Message::Input(String::new()));
+    let _ = app.update(Message::MovePick(Some(first)));
+    shoot(&app, "move-to-card-choice");
+    let _ = app.update(Message::MoveTalk(first, card));
+    shoot(&app, "continued-in-chip");
+}
+
+#[test]
+fn a_move_takes_only_the_exchange_and_keeps_what_was_read() {
+    let mut app = chief_app();
+    let (first, _) = two_talks(&mut app);
+    let project = &mut app.state.projects[0];
+    let chief = project.chief().unwrap().id;
+    let card = project.cards[0].id;
+    // Mail from a lead arrives after the first answer, then more talk.
+    let agent = project.agent_mut(chief).unwrap();
+    agent.transcript.truncate(2);
+    agent.push(model::Who::From("lead:web".into()), "report");
+    agent.push(model::Who::Agent, "about the report");
+    // The user read General so far.
+    agent.mark_read(model::Thread::General);
+    project.move_talk(chief, first, card).unwrap();
+    let agent = project.chief().unwrap();
+    let threads: Vec<_> = agent.transcript.iter().map(|e| e.thread).collect();
+    let (there, general) = (model::Thread::Card(card), model::Thread::General);
+    assert_eq!(&threads[..4], [there, there, general, general]);
+    // What was read stays read in the card's thread.
+    assert_eq!(agent.unread(project, there), 0);
+}
+
+/// Starts a turn on the orchestrator with `deliver` and returns its number.
+fn start_turn(app: &mut App, chief: u64, deliver: impl FnOnce(&mut model::Project)) -> u64 {
+    deliver(&mut app.state.projects[0]);
+    let _ = app.after_change(0);
+    app.turns[&(0, chief)].number
+}
+
+fn quiet_chief_app() -> (App, u64) {
+    let mut app = crate::tests::test_app();
+    let mut project = demo::state().projects.remove(0);
+    for agent in &mut project.agents {
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.cwd = Default::default();
+    }
+    let chief = project.chief().unwrap().id;
+    app.state.projects = vec![project];
+    app.state.current = Some(0);
+    (app, chief)
+}
+
+#[test]
+fn a_turn_takes_its_thread_and_its_starter_when_it_starts() {
+    use crate::runner::RunEvent;
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let finish = |app: &mut App, number| {
+        let _ = app.update(Message::Run(
+            0,
+            chief,
+            number,
+            RunEvent::Finished { error: None },
+        ));
+    };
+    // A turn the user started, in General.
+    let number = start_turn(&mut app, chief, |p| p.deliver(chief, "user", "plans"));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.turn_thread, model::Thread::General);
+    let starter = agent.turn_user_entry.expect("the user's message");
+    // Mail routes a card while it runs; a message written mid-turn waits.
+    let project = &mut app.state.projects[0];
+    project.agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
+    project.deliver(chief, "user", "later");
+    finish(&mut app, number);
+    // The next turn starts with that message, and in the card's thread.
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert!(agent.busy, "the waiting message starts the next turn");
+    assert_eq!(agent.turn_thread, model::Thread::Card(card));
+    assert!(agent.turn_user_entry.unwrap() > starter);
+    let number = app.turns[&(0, chief)].number;
+    finish(&mut app, number);
+    // A turn that only mail started has no starter.
+    let number = start_turn(&mut app, chief, |p| p.deliver(chief, "lead:web", "report"));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.turn_user_entry, None);
+    finish(&mut app, number);
+}
+
+#[test]
+fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
+    let (app, chief) = quiet_chief_app();
+    let mut app = app;
+    app.state.projects[0]
+        .agent_mut(chief)
+        .unwrap()
+        .push(model::Who::User, "old talk");
+    // As saved and loaded again: turn_mark is not saved.
+    let saved = serde_json::to_string(&app.state).unwrap();
+    let mut app = crate::tests::test_app();
+    app.state = serde_json::from_str::<model::State>(&saved).unwrap();
+    for agent in &mut app.state.projects[0].agents {
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.cwd = Default::default();
+    }
+    app.state.current = Some(0);
+    let _ = app.recover();
+    start_turn(&mut app, chief, |p| p.deliver(chief, "lead:web", "report"));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.turn_user_entry, None);
 }

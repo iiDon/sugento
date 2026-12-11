@@ -89,6 +89,9 @@ impl crate::App {
             for agent in &mut project.agents {
                 changed |= agent.unsent.is_some();
                 put_back(agent);
+                // Whatever was said before now has had its turn: no old
+                // message of the user starts the first turn of this run.
+                agent.turn_mark = agent.last_entry;
                 if !agent.outbox.pending.is_empty() {
                     waiting.push(agent.id);
                 }

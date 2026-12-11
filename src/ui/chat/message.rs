@@ -230,6 +230,30 @@ pub struct Look<'a, 'p> {
     /// Its long words are unfolded.
     pub open: bool,
     pub toggle: Message,
+    /// The user's messages offer "Move to card...": the orchestrator's chat.
+    pub movable: bool,
+}
+
+/// The small button that starts moving a message to a card's thread.
+fn move_button<'a>(entry: &crate::model::Entry) -> El<'a> {
+    button(text("Move to card…").size(11).color(MUTED))
+        .padding([3, 6])
+        .style(ghost(false))
+        .on_press(Message::MovePick(Some(entry.id)))
+        .into()
+}
+
+/// The quiet line that says the talk went on in a card's thread; a click
+/// opens it.
+pub fn continued<'a>(entry: &crate::model::Entry) -> El<'a> {
+    let thread = entry
+        .moved_to
+        .map_or(crate::model::Thread::General, crate::model::Thread::Card);
+    button(text(entry.text.clone()).size(12).color(BLUE))
+        .padding([3, 6])
+        .style(ghost(false))
+        .on_press(Message::OpenThread(thread))
+        .into()
 }
 
 /// A message between the user and an agent, or between agents. `mine` is set
@@ -289,6 +313,9 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
                 14.0,
             ));
         let mut line = row![space::horizontal()].spacing(4);
+        if look.movable && entry.thread == crate::model::Thread::General {
+            line = line.push(move_button(entry));
+        }
         // Without a header the copy button sits beside the bubble.
         if look.stacked {
             line = line.push(copy_button(words));

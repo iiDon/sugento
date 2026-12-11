@@ -116,7 +116,30 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
                 .on_press(Message::OpenThread(line.thread)),
         );
     }
-    container(list.wrap()).padding([8, 14]).into()
+    let mut all = iced::widget::Column::new().spacing(6).push(list.wrap());
+    // "Move to card...": pick where the message goes.
+    if let Some(entry) = app.moving {
+        let mut pick = Row::new()
+            .spacing(6)
+            .align_y(Center)
+            .push(text("Move to:").size(12).color(MUTED));
+        for card in project.cards.iter().filter(|c| !c.is_over()).take(8) {
+            pick = pick.push(
+                button(text(super::cut_title(&card.title, 24).into_owned()).size(12))
+                    .padding([5, 10])
+                    .style(nav(false))
+                    .on_press(Message::MoveTalk(entry, card.id)),
+            );
+        }
+        pick = pick.push(
+            button(text("Cancel").size(12).color(MUTED))
+                .padding([5, 10])
+                .style(nav(false))
+                .on_press(Message::MovePick(None)),
+        );
+        all = all.push(pick.wrap());
+    }
+    container(all).padding([8, 14]).into()
 }
 
 #[cfg(test)]

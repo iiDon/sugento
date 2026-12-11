@@ -121,6 +121,9 @@ pub enum Action {
         column: Option<String>,
         reason: String,
     },
+    /// Orchestrator only: the user's latest message in General is about this
+    /// card; it and its answer move to the card's thread.
+    MoveToThread { card: u64 },
     /// Leads only: look at a card's pull request now, so a review starts as
     /// soon as the app's own rules allow one.
     RequestReview { card: u64 },
@@ -169,6 +172,7 @@ fn label(action: &Action) -> String {
         }
         Action::ReopenCard { card, .. } => format!("reopened card {card}"),
         Action::MoveCard { card, column, .. } => format!("moved card {card} to {column}"),
+        Action::MoveToThread { card } => format!("moved to card {card}"),
         Action::RequestReview { card } => format!("asked for a review of card {card}"),
         Action::SetSteps { .. } => "set steps".into(),
         Action::UpdateStep { index, .. } => format!("updated step {index}"),
