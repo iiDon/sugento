@@ -1,8 +1,10 @@
 //! Saves and loads the app's data as one JSON file in the user's config folder.
 
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::model::State;
+use crate::model::{self, State};
 
 /// Where the data lives. `SUGENTO_HOME` moves it, which keeps test runs
 /// away from the real data.
@@ -17,25 +19,289 @@ fn file() -> Option<PathBuf> {
     Some(folder()?.join("state.json"))
 }
 
+/// Set when the saved file could not be read and could not be copied aside.
+/// Saving then does nothing for the rest of this run, so the file stays.
+static BLOCKED: AtomicBool = AtomicBool::new(false);
+
 pub fn load() -> State {
     file()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .map(|path| load_from(&path, &BLOCKED, keep_bad_copy))
         .unwrap_or_default()
 }
 
 pub fn save(state: &State) {
-    let Some(path) = file() else {
-        return;
+    // One backup for each start of the app.
+    static BACKED_UP: AtomicBool = AtomicBool::new(false);
+    if let Some(path) = file() {
+        save_to(&path, state, &BLOCKED, &BACKED_UP);
+    }
+}
+
+/// Reads the data. A file that is there but cannot be read is copied aside
+/// with `keep`, because the next save writes over it. If that copy fails,
+/// `blocked` is set.
+fn load_from(path: &Path, blocked: &AtomicBool, keep: impl Fn(&Path) -> bool) -> State {
+    let state = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        // No file yet: this is the first start.
+        Err(error) if error.kind() == ErrorKind::NotFound => return State::default(),
+        Err(_) => None,
     };
+    state.unwrap_or_else(|| {
+        if !keep(path) {
+            eprintln!(
+                "Could not read or copy {}. Nothing will be saved in this run.",
+                path.display()
+            );
+            blocked.store(true, Ordering::SeqCst);
+        }
+        State::default()
+    })
+}
+
+/// Copies the file to `state.json.bad-<unix seconds>`. An older copy is never
+/// written over: a second one in the same second gets `-1`, `-2` and so on.
+/// Says whether the copy was made.
+fn keep_bad_copy(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let name = format!("json.bad-{}", model::now());
+    for number in 0..100 {
+        let copy = match number {
+            0 => path.with_extension(&name),
+            _ => path.with_extension(format!("{name}-{number}")),
+        };
+        match std::fs::File::create_new(copy) {
+            Ok(mut file) => return file.write_all(&bytes).is_ok(),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicBool) {
+    if blocked.load(Ordering::SeqCst) {
+        return;
+    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(text) = serde_json::to_string(state) {
-        // Write to a second file first, so a crash never leaves half a file.
-        let temporary = path.with_extension("json.tmp");
-        if std::fs::write(&temporary, text).is_ok() {
-            let _ = std::fs::rename(&temporary, &path);
+    // A failed backup is tried again at the next save.
+    if !backed_up.load(Ordering::SeqCst) {
+        match back_up(path) {
+            Ok(()) => backed_up.store(true, Ordering::SeqCst),
+            Err(error) => eprintln!("Could not back up {}: {error}", path.display()),
         }
+    }
+    if let Err(error) = write(path, state) {
+        eprintln!("Could not save {}: {error}", path.display());
+    }
+}
+
+fn write(path: &Path, state: &State) -> std::io::Result<()> {
+    let text = serde_json::to_string(state)?;
+    // Write to a second file first, so a crash never leaves half a file.
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, path)
+}
+
+/// Copies the file to `state.json.bak`. A file that does not load as a `State`
+/// is skipped, so it cannot replace a good backup. That, and having no file,
+/// count as done: there is nothing to back up.
+fn back_up(path: &Path) -> std::io::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if serde_json::from_slice::<State>(&bytes).is_err() {
+        return Ok(());
+    }
+    // A copy that fails halfway must not damage the older backup.
+    let temporary = path.with_extension("json.bak.tmp");
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, path.with_extension("json.bak"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Column, Role, Who};
+
+    /// A new, empty folder for one test.
+    fn temp_folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("sugento-store-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn bad_copies(folder: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("state.json.bad-"))
+            .collect()
+    }
+
+    fn load(path: &Path) -> State {
+        load_from(path, &AtomicBool::new(false), keep_bad_copy)
+    }
+
+    /// One save, as the first one after a start.
+    fn save_once(path: &Path, state: &State) {
+        save_to(
+            path,
+            state,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_a_first_start() {
+        let folder = temp_folder("missing");
+        let blocked = AtomicBool::new(false);
+        let state = load_from(&folder.join("state.json"), &blocked, keep_bad_copy);
+        assert!(state.projects.is_empty());
+        assert!(!blocked.load(Ordering::SeqCst));
+        assert!(bad_copies(&folder).is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_broken_file_is_kept() {
+        let folder = temp_folder("broken");
+        let path = folder.join("state.json");
+        std::fs::write(&path, "{ half a file").unwrap();
+
+        let state = load(&path);
+        assert!(state.projects.is_empty());
+        save_once(&path, &state);
+        // A second broken file must not write over the first copy.
+        std::fs::write(&path, "another broken file").unwrap();
+        load(&path);
+
+        let mut kept: Vec<String> = bad_copies(&folder)
+            .iter()
+            .map(|copy| std::fs::read_to_string(copy).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["another broken file", "{ half a file"]);
+        // Broken data is not a backup.
+        assert!(!folder.join("state.json.bak").exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_backup_is_written_once_per_start() {
+        let folder = temp_folder("backup");
+        let path = folder.join("state.json");
+        let old = r#"{"projects":[],"current":null,"scale":2.0}"#;
+        std::fs::write(&path, old).unwrap();
+
+        let (blocked, backed_up) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut state = load(&path);
+        state.scale = 3.0;
+        save_to(&path, &state, &blocked, &backed_up);
+        state.scale = 4.0;
+        save_to(&path, &state, &blocked, &backed_up);
+
+        let backup = std::fs::read_to_string(folder.join("state.json.bak")).unwrap();
+        assert_eq!(backup, old);
+        assert_eq!(load(&path).scale, 4.0);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_saved_when_the_bad_copy_fails() {
+        let folder = temp_folder("no-copy");
+        let path = folder.join("state.json");
+        std::fs::write(&path, "{ half a file").unwrap();
+
+        let (blocked, backed_up) = (AtomicBool::new(false), AtomicBool::new(false));
+        let state = load_from(&path, &blocked, |_| false);
+        save_to(&path, &state, &blocked, &backed_up);
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ half a file");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_read_error_is_not_a_first_start() {
+        let folder = temp_folder("unreadable");
+        let path = folder.join("state.json");
+        // A folder in the file's place cannot be read on any system.
+        std::fs::create_dir(&path).unwrap();
+
+        let blocked = AtomicBool::new(false);
+        load_from(&path, &blocked, keep_bad_copy);
+        assert!(blocked.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_state_keeps_the_old_backup() {
+        let folder = temp_folder("not-state");
+        let path = folder.join("state.json");
+        let good = r#"{"projects":[],"current":null}"#;
+        std::fs::write(folder.join("state.json.bak"), good).unwrap();
+        std::fs::write(&path, r#"{"valid":"json"}"#).unwrap();
+
+        let (blocked, backed_up) = (AtomicBool::new(false), AtomicBool::new(false));
+        let state = load(&path);
+        save_to(&path, &state, &blocked, &backed_up);
+        save_to(&path, &state, &blocked, &backed_up);
+
+        let backup = std::fs::read_to_string(folder.join("state.json.bak")).unwrap();
+        assert_eq!(backup, good);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_failed_backup_is_tried_again() {
+        let folder = temp_folder("retry");
+        let path = folder.join("state.json");
+        std::fs::write(&path, r#"{"projects":[],"current":null}"#).unwrap();
+        // A folder in the way makes the copy fail.
+        let in_the_way = folder.join("state.json.bak.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+
+        let (blocked, backed_up) = (AtomicBool::new(false), AtomicBool::new(false));
+        save_to(&path, &State::default(), &blocked, &backed_up);
+        assert!(!backed_up.load(Ordering::SeqCst));
+
+        std::fs::remove_dir(in_the_way).unwrap();
+        save_to(&path, &State::default(), &blocked, &backed_up);
+        assert!(backed_up.load(Ordering::SeqCst));
+        assert!(folder.join("state.json.bak").exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn data_saved_by_version_0_10_13_still_loads() {
+        // Never add newer fields to this file: it stands for a real user's data.
+        let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
+            .expect("old data must load; give new fields a serde default");
+        assert_eq!(state.current, Some(0));
+        let project = &state.projects[0];
+        assert_eq!(project.name, "shop");
+        assert_eq!(project.repos[0].name, "web");
+        assert_eq!(project.agents.len(), 3);
+        assert_eq!(project.agents[0].role, Role::Chief);
+        assert_eq!(project.agents[1].role, Role::Lead { repo: 0 });
+        assert_eq!(project.agents[2].role, Role::Worker { repo: 0, card: 4 });
+        assert_eq!(
+            project.agents[2].transcript[0].who,
+            Who::From("lead:web".to_owned())
+        );
+        assert_eq!(project.cards[0].title, "Add the login page");
+        assert_eq!(project.cards[0].column, Column::InReview);
+        assert_eq!(project.cards[0].pr.as_ref().map(|pr| pr.number), Some(7));
     }
 }
