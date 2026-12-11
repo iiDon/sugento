@@ -41,6 +41,10 @@ pub struct Ended {
     pub summary: String,
     /// The column it rests in.
     pub column: u64,
+    /// Ending it cancelled its queued issue; reopening takes that back. Kept
+    /// apart from the card's `reopen_issue`, which belongs to closing it.
+    #[serde(default)]
+    pub cancelled_issue: bool,
 }
 
 /// One thing that happened to a card.
@@ -219,7 +223,6 @@ pub fn finish(
     let ours = outcome == Outcome::Cancelled && queue::cancel(project, id);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.needs_user = false;
-        card.reopen_issue = ours;
         card.updated = now();
         let word = outcome.word().to_lowercase();
         record(
@@ -231,6 +234,7 @@ pub fn finish(
             outcome,
             summary,
             column,
+            cancelled_issue: ours,
         });
     }
     if let Some(agent) = project.agent_mut(worker) {
@@ -422,6 +426,12 @@ mod tests {
         let cancelled = |p: &Project| p.queue.iter().any(|i| i.issue == issue && i.cancelled);
         finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
         assert!(cancelled(&p));
+        // Closing a card writes its own flag; it must not lose this cancel.
+        p.cards
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .reopen_issue = false;
         reopen(&mut p, lead, id, None, "needed after all").unwrap();
         assert!(!cancelled(&p));
         let item = p.queue.iter().find(|i| i.issue == issue).unwrap();
