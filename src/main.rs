@@ -9,6 +9,7 @@ mod actions;
 mod demo;
 mod events;
 mod github;
+mod heartbeat;
 mod icons;
 mod map;
 mod model;
@@ -381,6 +382,17 @@ pub enum Message {
     /// Change how many workers one repo's lead may run at once.
     RepoWorkers(usize, i32),
     FixTries(i32),
+    /// Change how often the orchestrator checks the leads.
+    ChiefCheck(i32),
+    /// Change how often the leads check their workers.
+    LeadCheck(i32),
+    /// A lead's check, with the repo's issues from GitHub.
+    HeartbeatIssues(
+        usize,
+        AgentId,
+        Vec<heartbeat::Finding>,
+        Result<Vec<github::Issue>, String>,
+    ),
     Zoom(i32),
     AddRepo,
     RepoAdded(Option<PathBuf>),
@@ -618,6 +630,8 @@ pub struct App {
     turns: HashMap<(usize, AgentId), Turn>,
     /// Number of the last turn started, so every turn has its own.
     last_turn: u64,
+    /// What the scheduled check-ins remember.
+    pub watch: heartbeat::Watch,
     /// `--demo`: sample data, nothing runs and nothing is saved.
     demo: bool,
 }
@@ -695,11 +709,16 @@ impl App {
             moved: HashMap::new(),
             started: Instant::now(),
             demo_step: 0,
+            watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
             last_turn: 0,
             demo,
         };
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
+        // The demo runs no checks; show what the line looks like.
+        if demo {
+            app.watch.write_line(0, "12:31");
+        }
         // For screenshots of the demo: `--popup` opens a card, `--solo` one board,
         // `--plan` the Plan page.
         if demo && std::env::args().any(|arg| arg == "--popup") {
@@ -1664,7 +1683,7 @@ impl App {
                     return Task::perform(usage::fetch(), Message::Usage);
                 }
                 if self.ticks.is_multiple_of(self.poll_ticks()) && !self.demo {
-                    return self.poll_all();
+                    return Task::batch([self.poll_all(), self.heartbeat()]);
                 }
                 Task::none()
             }
@@ -2172,6 +2191,15 @@ impl App {
             Message::FixTries(step) => self.edit_project(|p| {
                 p.max_fix = (p.max_fix as i32 + step).clamp(0, 10) as u32;
             }),
+            Message::ChiefCheck(step) => self.edit_project(|p| {
+                p.chief_check_minutes = (p.chief_check_minutes as i32 + step).clamp(0, 120) as u32;
+            }),
+            Message::LeadCheck(step) => self.edit_project(|p| {
+                p.lead_check_minutes = (p.lead_check_minutes as i32 + step).clamp(0, 120) as u32;
+            }),
+            Message::HeartbeatIssues(pi, id, found, issues) => {
+                self.heartbeat_issues(pi, id, found, issues)
+            }
             Message::LaneTitle(index, title) => self.edit_project(|p| {
                 if let Some(lane) = p.lanes.get_mut(index) {
                     lane.title = title;
@@ -3623,6 +3651,8 @@ fn build_project(form: &Form) -> Result<Project, String> {
         next_id: 0,
         max_running: 5,
         max_fix: 3,
+        chief_check_minutes: crate::heartbeat::default_chief_minutes(),
+        lead_check_minutes: crate::heartbeat::default_lead_minutes(),
         lanes: model::default_lanes(),
         mode: Default::default(),
         queue: Vec::new(),
