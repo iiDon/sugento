@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod add_repo;
 mod chatlog;
 mod demo;
 mod events;
@@ -407,6 +408,8 @@ pub enum Message {
     RepoAdded(Option<PathBuf>),
     /// Pick another folder for one repo.
     ChangeFolder(usize),
+    /// Take back a repo the orchestrator added, by its team lead.
+    UndoRepo(AgentId),
     /// The folder picked for a repo (project, repo).
     FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
@@ -2297,6 +2300,7 @@ impl App {
                 Task::none()
             }
             Message::ChangeFolder(repo) => self.pick_folder_for(repo),
+            Message::UndoRepo(lead) => self.undo_repo(lead),
             Message::FolderChanged(pi, repo, path) => {
                 if let Some(path) = path {
                     self.change_folder(pi, repo, path);
@@ -2706,21 +2710,7 @@ impl App {
             return;
         }
         let name = rename::default_name(&path, project.repos.iter().map(|r| r.name.as_str()));
-        let index = project.repos.len();
-        let id = project.next();
-        let lead = format!("lead:{}", rename::slug(&name));
-        project.agents.push(Agent::new(
-            id,
-            lead.clone(),
-            Role::Lead { repo: index },
-            project.chief_spec.clone(),
-            path.clone(),
-        ));
-        project.repos.push(Repo {
-            name: name.clone(),
-            path,
-            max_workers: 0,
-        });
+        let (_, lead) = attach_repo(project, name.clone(), path);
         if let Some(chief) = project.chief().map(|a| a.id) {
             agent_note(
                 project,
@@ -2966,14 +2956,32 @@ impl App {
         let choice = question::pending(agent)
             .filter(|(_, open)| open.id == question)
             .and_then(|(entry, open)| {
-                question::choices(question::text(entry), &open.options)
+                let choice = question::choices(question::text(entry), &open.options)
                     .into_iter()
-                    .nth(button)
+                    .nth(button)?;
+                Some((choice, entry.repo_line.clone()))
             });
-        let Some(choice) = choice else {
+        let Some((choice, repo_line)) = choice else {
             return Task::none();
         };
         question::answer(agent, &choice.label);
+        // The app itself acts on the approval card of a new repo.
+        if let Some(add_repo::RepoLine::Asked(request)) = repo_line {
+            agent.needs_user = false;
+            resume::user_wrote(agent);
+            if button == 0 {
+                self.create_repo(pi, id, &request);
+            } else {
+                let text = format!(
+                    "[from system] The user said not to create the repo `{}`. Nothing was created.",
+                    request.name
+                );
+                if let Some(chief) = self.state.projects[pi].agent_mut(id) {
+                    chief.inbox.push_back(text);
+                }
+            }
+            return self.after_change(pi);
+        }
         self.answer(id, &choice.reply)
     }
 
@@ -2991,6 +2999,13 @@ impl App {
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
+            // A typed message is not a yes to creating a repo.
+            if question::pending(agent).is_some_and(|(entry, _)| entry.repo_line.is_some()) {
+                agent.notes.push(
+                    "[from system] The user typed instead of pressing Create, so no repo was created. Use `add_repo` again if they want it."
+                        .to_owned(),
+                );
+            }
             // A typed message answers an open question too.
             question::answer(agent, text);
             resume::user_wrote(agent);
@@ -3542,6 +3557,27 @@ impl App {
                     }
                 }
                 Action::AskUser { text, options } => ask_user(project, from, &text, options),
+                Action::AddRepo {
+                    name,
+                    folder,
+                    why,
+                    github,
+                } => {
+                    if role != Role::Chief {
+                        agent_note(project, from, "Only the orchestrator can add a repo.");
+                        continue;
+                    }
+                    if github.is_some_and(|g| !g.eq_ignore_ascii_case("none")) {
+                        agent_note(
+                            project,
+                            from,
+                            "The app cannot create GitHub repos yet; `add_repo` only makes the local one.",
+                        );
+                    }
+                    let name = name.trim().to_owned();
+                    let folder = folder.unwrap_or_else(|| name.clone());
+                    self.request_repo(pi, from, add_repo::Request { name, folder, why });
+                }
                 Action::Done { summary } => {
                     if let Role::Worker { card, .. } = role {
                         if queue::stale(project, card) {
@@ -3612,6 +3648,172 @@ impl App {
             }
         }
         tasks
+    }
+
+    /// The orchestrator asked for a new repo: in `Ask me` the user approves
+    /// it first, in Autopilot it is made at once.
+    fn request_repo(&mut self, pi: usize, chief: AgentId, request: add_repo::Request) {
+        let project = &mut self.state.projects[pi];
+        let path = match plan_repo(project, &request) {
+            Ok(path) => path,
+            Err(why) => return refuse_repo(project, chief, &why),
+        };
+        if project.mode == model::Mode::Autopilot {
+            return self.create_repo(pi, chief, &request);
+        }
+        let waiting = project.agent(chief).is_some_and(|agent| {
+            question::pending(agent).is_some_and(|(entry, _)| entry.repo_line.is_some())
+        });
+        if waiting {
+            let why = "another repo is waiting for the user's approval; ask for one at a time";
+            return refuse_repo(project, chief, why);
+        }
+        let mut text = format!(
+            "May I create the repo `{}` in the new folder {}?",
+            request.name,
+            path.display()
+        );
+        if !request.why.trim().is_empty() {
+            text = format!("{text} {}", request.why.trim());
+        }
+        let options = add_repo::OPTIONS.map(str::to_owned).to_vec();
+        ask_user(project, chief, &text, options);
+        if let Some(entry) = project
+            .agent_mut(chief)
+            .and_then(|a| a.transcript.last_mut())
+        {
+            entry.repo_line = Some(add_repo::RepoLine::Asked(request));
+        }
+    }
+
+    /// Makes the folder and the git repo, adds it with its team lead, and
+    /// tells the user and the orchestrator.
+    fn create_repo(&mut self, pi: usize, chief: AgentId, request: &add_repo::Request) {
+        let project = &mut self.state.projects[pi];
+        // Checked again: things may have changed while the user decided.
+        let made = plan_repo(project, request).and_then(|path| {
+            let print = add_repo::create(&path, &project.name)?;
+            Ok((path, print))
+        });
+        let (path, print) = match made {
+            Ok(made) => made,
+            Err(why) => {
+                refuse_repo(project, chief, &why);
+                // Wake it: after an approval it has no other news.
+                if let Some(agent) = project.agent_mut(chief) {
+                    agent.inbox.extend(agent.notes.pop());
+                }
+                return;
+            }
+        };
+        let name = request.name.clone();
+        let (id, lead) = attach_repo(project, name.clone(), path.clone());
+        let line = format!("Added repo {name} at {}, team lead {lead}", path.display());
+        if let Some(agent) = project.agent_mut(chief) {
+            agent.push(Who::System, line.clone());
+            if let Some(entry) = agent.transcript.last_mut() {
+                entry.repo_line = Some(add_repo::RepoLine::Added(add_repo::Added {
+                    lead: id,
+                    path,
+                    print,
+                    undone: false,
+                }));
+            }
+            agent.inbox.push_back(format!(
+                "[from system] {line}. It is a new local git repo with one commit and no GitHub address yet. Brief `{lead}` with `tell`."
+            ));
+        }
+        self.note_pulse(pi, chief, id);
+    }
+
+    /// The Undo button of an added repo. The repo and its lead leave the
+    /// project; the folder is deleted only if nothing in it changed.
+    fn undo_repo(&mut self, lead: AgentId) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let project = &self.state.projects[pi];
+        let found = project.chief().and_then(|chief| {
+            let at = chief.transcript.iter().position(|entry| {
+                matches!(&entry.repo_line,
+                    Some(add_repo::RepoLine::Added(added)) if added.lead == lead && !added.undone)
+            })?;
+            match &chief.transcript[at].repo_line {
+                Some(add_repo::RepoLine::Added(added)) => Some((chief.id, at, added.clone())),
+                _ => None,
+            }
+        });
+        let Some((chief, at, added)) = found else {
+            return Task::none();
+        };
+        let repo = match project.agent(lead).map(|a| &a.role) {
+            Some(Role::Lead { repo }) => *repo,
+            _ => return Task::none(),
+        };
+        // Other repos are known by their place in the list, which must not move.
+        let blocked = if repo + 1 != project.repos.len() {
+            Some("Cannot undo: undo or keep the repos added after this one first.")
+        } else if project.cards.iter().any(|c| c.repo == repo) {
+            Some("Cannot undo: this repo has tasks. Cancel or dismiss them first.")
+        } else {
+            None
+        };
+        if let Some(why) = blocked {
+            if let Some(agent) = self.state.projects[pi].agent_mut(chief) {
+                agent.push(Who::System, why);
+            }
+            self.save();
+            return Task::none();
+        }
+        // The user's Undo wins over a running turn.
+        if let Some(turn) = self.turns.remove(&(pi, lead)) {
+            turn.handle.abort();
+        }
+        let shared = self.state.projects.iter().enumerate().any(|(other, p)| {
+            p.repos
+                .iter()
+                .enumerate()
+                .any(|(index, r)| (other, index) != (pi, repo) && r.path == added.path)
+        });
+        let project = &mut self.state.projects[pi];
+        let gone = project.repos[repo].path == added.path
+            && !shared
+            && add_repo::remove_if_untouched(&added);
+        let name = project.repos.remove(repo).name;
+        project.agents.retain(|a| a.id != lead);
+        project.queue.retain(|item| item.repo != repo);
+        let folder = if gone {
+            "Its new folder was deleted."
+        } else {
+            "Its folder was kept, because it is no longer as it was made."
+        };
+        let line = format!("Removed repo {name} and its team lead. {folder}");
+        if let Some(agent) = project.agent_mut(chief) {
+            if let Some(add_repo::RepoLine::Added(added)) = &mut agent.transcript[at].repo_line {
+                added.undone = true;
+            }
+            // A briefing request that was not read yet is out of date.
+            let old = format!("[from system] Added repo {name} at ");
+            agent.inbox.retain(|mail| !mail.starts_with(&old));
+        }
+        agent_note(project, chief, &format!("The user pressed Undo. {line}"));
+        if self.focus == Some(repo) {
+            self.focus = None;
+        }
+        if self.selected == Some(lead) {
+            self.selected = Some(chief);
+        }
+        if self.agent_popup.is_some_and(|(id, _)| id == lead) {
+            self.agent_popup = None;
+        }
+        if let Some(settings) = &mut self.settings {
+            settings.repo_names.remove(&repo);
+        }
+        self.pulses.retain(|p| p.project != pi || p.lead != lead);
+        self.issues.remove(&repo);
+        self.issues_open.retain(|(r, _)| *r != repo);
+        self.lane_at.retain(|(r, _), _| *r != repo);
+        self.after_change(pi)
     }
 
     fn note_pulse(&mut self, pi: usize, from: AgentId, to: AgentId) {
@@ -3979,6 +4181,44 @@ fn build_project(form: &Form) -> Result<Project, String> {
         ));
     }
     Ok(project)
+}
+
+/// Puts a repo in the project, with its own team lead. Gives back the lead's
+/// id and address.
+fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, String) {
+    let index = project.repos.len();
+    let id = project.next();
+    let lead = format!("lead:{}", rename::slug(&name));
+    project.agents.push(Agent::new(
+        id,
+        lead.clone(),
+        Role::Lead { repo: index },
+        project.chief_spec.clone(),
+        path.clone(),
+    ));
+    project.repos.push(Repo {
+        name,
+        path,
+        max_workers: 0,
+    });
+    (id, lead)
+}
+
+/// The folder an `add_repo` request would create, if it is allowed.
+fn plan_repo(project: &Project, request: &add_repo::Request) -> Result<PathBuf, String> {
+    // Tests make their folders in the temp folder, which is not under the
+    // home folder everywhere.
+    let home = if cfg!(test) {
+        Some(std::env::temp_dir())
+    } else {
+        dirs::home_dir()
+    };
+    add_repo::plan(project, request, &home.ok_or("There is no home folder.")?)
+}
+
+fn refuse_repo(project: &mut Project, chief: AgentId, why: &str) {
+    let text = format!("`add_repo` was refused, nothing was created: {why}");
+    agent_note(project, chief, &text);
 }
 
 /// Says why a repo's folder cannot be changed right now, if a worker of
@@ -4581,6 +4821,150 @@ pub(crate) mod tests {
 
         let _ = app.on_run(0, id, new, RunEvent::Session("s".to_owned()));
         assert!(app.state.projects[0].agent(id).unwrap().unsent.is_none());
+    }
+
+    /// An app whose project lives in a temp folder, and its orchestrator.
+    fn repo_app(label: &str, mode: model::Mode) -> (App, PathBuf, AgentId) {
+        let mut app = test_app();
+        let (root, mut project) = add_repo::tests::project_in(label);
+        project.cards.clear();
+        project.queue.clear();
+        project
+            .agents
+            .retain(|a| matches!(a.role, Role::Chief | Role::Lead { .. }));
+        for agent in &mut project.agents {
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.transcript.clear();
+        }
+        project.mode = mode;
+        let chief = project.chief().unwrap().id;
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+        (app, root, chief)
+    }
+
+    fn ask_for_repo(app: &mut App, from: AgentId) {
+        let block =
+            "```sugento\n[{\"do\":\"add_repo\",\"name\":\"admin\",\"why\":\"For staff.\"}]\n```";
+        let (found, errors) = actions::parse(block);
+        assert!(errors.is_empty());
+        let _ = app.apply_actions(0, from, found);
+    }
+
+    fn open_question(app: &App, chief: AgentId) -> u64 {
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        question::pending(agent).expect("an approval card").1.id
+    }
+
+    fn added_lead(app: &App) -> Option<AgentId> {
+        app.state.projects[0].resolve("lead:admin")
+    }
+
+    #[test]
+    fn autopilot_adds_a_repo_and_undo_takes_it_back() {
+        let (mut app, root, chief) = repo_app("auto", model::Mode::Autopilot);
+        let repos = app.state.projects[0].repos.len();
+        ask_for_repo(&mut app, chief);
+        let project = &app.state.projects[0];
+        assert_eq!(project.repos.len(), repos + 1);
+        assert_eq!(project.repos[repos].path, root.join("admin"));
+        assert!(root.join("admin").join(".git").is_dir());
+        let lead = added_lead(&app).unwrap();
+        let agent = project.agent(chief).unwrap();
+        assert!(agent.inbox[0].contains("Brief `lead:admin`"));
+        assert!(agent.transcript[0].text.starts_with("Added repo admin at "));
+
+        // The line and its Undo survive a restart.
+        let saved = serde_json::to_string(&app.state).unwrap();
+        app.state = serde_json::from_str(&saved).unwrap();
+        app.selected = Some(lead);
+        let _ = app.update(Message::UndoRepo(lead));
+        assert_eq!(app.state.projects[0].repos.len(), repos);
+        assert!(added_lead(&app).is_none());
+        assert!(!root.join("admin").exists());
+        assert_eq!(app.selected, Some(chief));
+        // A second press does nothing.
+        let _ = app.update(Message::UndoRepo(lead));
+        assert_eq!(app.state.projects[0].repos.len(), repos);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn undo_keeps_a_folder_that_got_files() {
+        let (mut app, root, chief) = repo_app("files", model::Mode::Autopilot);
+        ask_for_repo(&mut app, chief);
+        let work = root.join("admin").join("work.txt");
+        std::fs::write(&work, "kept").unwrap();
+        let lead = added_lead(&app).unwrap();
+        let _ = app.update(Message::UndoRepo(lead));
+        assert!(added_lead(&app).is_none());
+        assert_eq!(std::fs::read_to_string(work).unwrap(), "kept");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn undo_waits_while_the_repo_has_tasks() {
+        let (mut app, root, chief) = repo_app("tasks", model::Mode::Autopilot);
+        ask_for_repo(&mut app, chief);
+        let lead = added_lead(&app).unwrap();
+        let repo = app.state.projects[0].repos.len() - 1;
+        let mut card = demo::state().projects.remove(0).cards.remove(0);
+        card.repo = repo;
+        app.state.projects[0].cards.push(card);
+        let _ = app.update(Message::UndoRepo(lead));
+        assert_eq!(added_lead(&app), Some(lead));
+        assert!(root.join("admin").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ask_me_creates_only_after_the_user_says_so() {
+        let (mut app, root, chief) = repo_app("ask", model::Mode::AskMe);
+        // Declined: nothing is made.
+        ask_for_repo(&mut app, chief);
+        assert!(!root.join("admin").exists());
+        let question = open_question(&app, chief);
+        let _ = app.choose(chief, question, 1);
+        assert!(!root.join("admin").exists());
+        assert!(added_lead(&app).is_none());
+        // Typing instead of pressing the button is not a yes.
+        ask_for_repo(&mut app, chief);
+        let question = open_question(&app, chief);
+        let _ = app.answer(chief, "wait");
+        let _ = app.choose(chief, question, 0);
+        assert!(!root.join("admin").exists());
+        // Neither is a button pressed after Stop.
+        ask_for_repo(&mut app, chief);
+        let question = open_question(&app, chief);
+        app.stop_by_user(0, chief);
+        let _ = app.choose(chief, question, 0);
+        assert!(!root.join("admin").exists());
+        // Approved.
+        ask_for_repo(&mut app, chief);
+        let question = open_question(&app, chief);
+        let _ = app.choose(chief, question, 0);
+        assert!(root.join("admin").join("README.md").is_file());
+        assert!(added_lead(&app).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_the_orchestrator_adds_repos() {
+        let (mut app, root, _) = repo_app("lead", model::Mode::Autopilot);
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        ask_for_repo(&mut app, lead);
+        assert!(!root.join("admin").exists());
+        assert!(added_lead(&app).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn data_saved_before_added_repos_still_loads() {
+        let state: model::State =
+            serde_json::from_str(include_str!("testdata/state-0.10.13.json")).unwrap();
+        let mut entries = state.projects[0].agents.iter().flat_map(|a| &a.transcript);
+        assert!(entries.all(|e| e.repo_line.is_none()));
     }
 
     #[test]

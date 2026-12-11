@@ -150,6 +150,7 @@ mod tests {
             at,
             chips: Vec::new(),
             question: None,
+            repo_line: None,
         }
     }
 

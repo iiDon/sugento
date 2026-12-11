@@ -7,6 +7,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
+use crate::add_repo::RepoLine;
 use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
@@ -3534,6 +3535,20 @@ fn question_card<'a>(
     .into()
 }
 
+/// The Undo button on the line of a repo the orchestrator added.
+fn undo_button<'a>(entry: &Entry) -> Option<El<'a>> {
+    let Some(RepoLine::Added(added)) = &entry.repo_line else {
+        return None;
+    };
+    (!added.undone).then(|| {
+        button(text("Undo").size(12).font(bold()))
+            .padding([3, 9])
+            .style(ghost(true))
+            .on_press(Message::UndoRepo(added.lead))
+            .into()
+    })
+}
+
 /// One message in the chat.
 fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message) -> El<'a> {
     match &entry.who {
@@ -3596,6 +3611,7 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
                 icon(Icon::Alert, 13.0, ORANGE),
                 inline(&entry.text, 12.0, MUTED)
             ]
+            .push(undo_button(entry))
             .spacing(8),
         )
         .width(Fill)
