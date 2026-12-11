@@ -210,8 +210,10 @@ impl Agent {
     }
 }
 
+/// What a column means to the app's logic. Reminders, check-ins and "needs
+/// your answer" look at the kind, never at a column's name.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Column {
+pub enum Kind {
     Working,
     NeedsYou,
     InReview,
@@ -220,32 +222,27 @@ pub enum Column {
     Shipped,
 }
 
-impl Column {
-    pub const ALL: [Column; 4] = [
-        Column::Working,
-        Column::InReview,
-        Column::NeedsYou,
-        Column::Ready,
-    ];
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Working, Kind::InReview, Kind::NeedsYou, Kind::Ready];
 
     /// One line that says what a card in this column is waiting for.
     pub fn hint(self) -> &'static str {
         match self {
-            Column::Working => "An agent is writing the code",
-            Column::InReview => "Pull request is open; checks and review are running",
-            Column::NeedsYou => "Waiting for a decision from you",
-            Column::Ready => "All green; merge when you like",
-            Column::Shipped => "Merged pull requests show up here",
+            Kind::Working => "An agent is writing the code",
+            Kind::InReview => "Pull request is open; checks and review are running",
+            Kind::NeedsYou => "Waiting for a decision from you",
+            Kind::Ready => "All green; merge when you like",
+            Kind::Shipped => "Merged pull requests show up here",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Column::Working => "Building",
-            Column::NeedsYou => "Your call",
-            Column::InReview => "Checking",
-            Column::Ready => "Ready to ship",
-            Column::Shipped => "Shipped",
+            Kind::Working => "Building",
+            Kind::NeedsYou => "Your call",
+            Kind::InReview => "Checking",
+            Kind::Ready => "Ready to ship",
+            Kind::Shipped => "Shipped",
         }
     }
 }
@@ -269,27 +266,27 @@ pub struct PrInfo {
 impl PrInfo {
     /// The column and footer text for a card with this pull request.
     /// The bool says "this is a problem the worker should try to fix".
-    pub fn placement(&self) -> (Column, String, bool) {
+    pub fn placement(&self) -> (Kind, String, bool) {
         if self.state == "CLOSED" {
-            return (Column::NeedsYou, "PR closed".into(), false);
+            return (Kind::NeedsYou, "PR closed".into(), false);
         }
         if self.checks_failed > 0 {
-            return (Column::NeedsYou, "CI failing".into(), true);
+            return (Kind::NeedsYou, "CI failing".into(), true);
         }
         if self.review == "CHANGES_REQUESTED" {
-            return (Column::NeedsYou, "Changes requested".into(), true);
+            return (Kind::NeedsYou, "Changes requested".into(), true);
         }
         if self.mergeable == "CONFLICTING" {
-            return (Column::NeedsYou, "Merge conflict".into(), true);
+            return (Kind::NeedsYou, "Merge conflict".into(), true);
         }
         if self.checks_passed < self.checks_total {
             let text = format!("{}/{} passed", self.checks_passed, self.checks_total);
-            return (Column::InReview, text, false);
+            return (Kind::InReview, text, false);
         }
         if self.review == "REVIEW_REQUIRED" {
-            return (Column::InReview, "Awaiting review".into(), false);
+            return (Kind::InReview, "Awaiting review".into(), false);
         }
-        (Column::Ready, "Mergeable".into(), false)
+        (Kind::Ready, "Mergeable".into(), false)
     }
 }
 
@@ -305,7 +302,9 @@ pub struct Card {
     #[serde(default)]
     pub issue: Option<u64>,
     pub pr: Option<PrInfo>,
-    pub column: Column,
+    /// Saved under its old name, so data from earlier versions loads as is.
+    #[serde(rename = "column")]
+    pub kind: Kind,
     pub label: String,
     /// Unix seconds of the last column change.
     pub updated: u64,
@@ -381,9 +380,10 @@ pub struct Project {
     /// Minutes between a lead's checks on its workers. 0 is off.
     #[serde(default = "crate::heartbeat::default_lead_minutes")]
     pub lead_check_minutes: u32,
-    /// The board's columns: their order, names, and which are shown.
-    #[serde(default = "default_lanes")]
-    pub lanes: Vec<LaneSetup>,
+    /// The board's columns, in board order. Empty until a new project's
+    /// columns are set up. Saved as `lanes`, as earlier versions did.
+    #[serde(rename = "lanes", default = "default_columns")]
+    pub columns: Vec<BoardColumn>,
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
@@ -399,26 +399,40 @@ pub enum Mode {
     Autopilot,
 }
 
-/// One column of the board, as the user set it up.
+/// One column of a project's board. The saved names `title` and `column`
+/// are the ones earlier versions wrote, so old data loads unchanged.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct LaneSetup {
-    pub column: Column,
-    pub title: String,
+pub struct BoardColumn {
+    /// Unique in its project. 0 in data from earlier versions, until
+    /// `ensure_columns` gives it one.
+    #[serde(default)]
+    pub id: u64,
+    #[serde(rename = "title")]
+    pub name: String,
+    /// One line that says what a card here is waiting for.
+    #[serde(default)]
+    pub meaning: String,
+    #[serde(rename = "column")]
+    pub kind: Kind,
     pub shown: bool,
 }
 
-pub fn default_lanes() -> Vec<LaneSetup> {
-    let lane = |column: Column, shown| LaneSetup {
-        column,
-        title: column.title().to_owned(),
+/// The columns every project had before they became its own data, and the
+/// hidden one for merged work.
+pub fn default_columns() -> Vec<BoardColumn> {
+    let column = |id, kind: Kind, shown| BoardColumn {
+        id,
+        name: kind.title().to_owned(),
+        meaning: kind.hint().to_owned(),
+        kind,
         shown,
     };
     vec![
-        lane(Column::Working, true),
-        lane(Column::InReview, true),
-        lane(Column::NeedsYou, true),
-        lane(Column::Ready, true),
-        lane(Column::Shipped, false),
+        column(1, Kind::Working, true),
+        column(2, Kind::InReview, true),
+        column(3, Kind::NeedsYou, true),
+        column(4, Kind::Ready, true),
+        column(5, Kind::Shipped, false),
     ]
 }
 
@@ -481,8 +495,8 @@ impl Project {
 
     /// Whether the board shows this column. Closed cards rest in Shipped, so
     /// it shows while there is one, or they would be out of sight.
-    pub fn shows(&self, lane: &LaneSetup) -> bool {
-        lane.shown || lane.column == Column::Shipped && self.cards.iter().any(|c| c.closed)
+    pub fn shows(&self, lane: &BoardColumn) -> bool {
+        lane.shown || lane.kind == Kind::Shipped && self.cards.iter().any(|c| c.closed)
     }
 
     /// A worker whose card closed itself. It keeps its chat but runs nothing.
@@ -508,31 +522,54 @@ impl Project {
         }
     }
 
-    /// The name the user gave a column.
-    pub fn lane_title(&self, column: Column) -> String {
-        self.lanes
-            .iter()
-            .find(|lane| lane.column == column)
-            .map(|lane| lane.title.clone())
-            .unwrap_or_else(|| column.title().to_owned())
+    /// The column a card of this kind sits in: the first one of that kind.
+    pub fn column_of(&self, kind: Kind) -> Option<&BoardColumn> {
+        self.columns.iter().find(|column| column.kind == kind)
     }
 
-    /// Makes sure every column is in the setup once, so data saved by an
-    /// older version keeps working.
-    pub fn ensure_lanes(&mut self) {
-        let mut seen = Vec::new();
-        self.lanes.retain(|lane| {
-            let first = !seen.contains(&lane.column);
-            seen.push(lane.column);
-            first
+    /// The name of that column.
+    pub fn column_title(&self, kind: Kind) -> String {
+        self.column_of(kind)
+            .map(|column| column.name.clone())
+            .unwrap_or_else(|| kind.title().to_owned())
+    }
+
+    /// Repairs the columns after loading: gives each an id and a meaning,
+    /// and makes sure every kind has one. A project with no columns at all
+    /// has not set them up yet and stays empty.
+    pub fn ensure_columns(&mut self) {
+        if self.columns.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut kinds = Vec::new();
+        self.columns.retain(|column| {
+            // Without an id the data is old, which had one column per kind.
+            let keep = match column.id {
+                0 => !kinds.contains(&column.kind),
+                id => !ids.contains(&id),
+            };
+            ids.push(column.id);
+            kinds.push(column.kind);
+            keep
         });
-        for lane in default_lanes() {
-            if !self.lanes.iter().any(|l| l.column == lane.column) {
-                self.lanes.push(lane);
+        for column in default_columns() {
+            if self.column_of(column.kind).is_none() {
+                self.columns.push(BoardColumn { id: 0, ..column });
             }
         }
-        if !self.lanes.iter().any(|lane| lane.shown) {
-            self.lanes[0].shown = true;
+        let mut next = self.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        for column in &mut self.columns {
+            if column.id == 0 {
+                next += 1;
+                column.id = next;
+            }
+            if column.meaning.is_empty() {
+                column.meaning = column.kind.hint().to_owned();
+            }
+        }
+        if !self.columns.iter().any(|column| column.shown) {
+            self.columns[0].shown = true;
         }
     }
 
@@ -542,7 +579,7 @@ impl Project {
         for index in 0..self.cards.len() {
             let card = &self.cards[index];
             let (column, label) = if card.merged && !card.closed {
-                (Column::Shipped, "Merged".to_owned())
+                (Kind::Shipped, "Merged".to_owned())
             } else {
                 let state = status::of_card(self, card);
                 // The card adds the "last activity" time itself.
@@ -550,17 +587,17 @@ impl Project {
                     status::State::Working { step, .. } => step.clone(),
                     other => other.text(crate::resume::local_offset()),
                 };
-                (state.column(), label)
+                (state.kind(), label)
             };
             let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock:
             // not when it ends in Done, and not on the way back.
             let waiting =
-                |column| matches!(column, Column::InReview | Column::Ready) && card.pr.is_none();
-            if column != card.column && !(waiting(column) && waiting(card.column)) {
+                |column| matches!(column, Kind::InReview | Kind::Ready) && card.pr.is_none();
+            if column != card.kind && !(waiting(column) && waiting(card.kind)) {
                 card.updated = now();
             }
-            card.column = column;
+            card.kind = column;
             card.label = label;
         }
         crate::metrics::observe(self, now());
@@ -669,16 +706,8 @@ pub fn slug(raw: &str) -> String {
 mod lane_tests {
     use super::*;
 
-    #[test]
-    fn a_broken_column_setup_is_repaired() {
-        let mut lanes = default_lanes();
-        lanes.remove(4);
-        lanes.push(lanes[0].clone());
-        for lane in &mut lanes {
-            lane.shown = false;
-        }
-        lanes[1].title = "QA".to_owned();
-        let mut project = Project {
+    fn project(columns: Vec<BoardColumn>) -> Project {
+        Project {
             name: "p".to_owned(),
             repos: Vec::new(),
             agents: Vec::new(),
@@ -691,14 +720,59 @@ mod lane_tests {
             max_fix: 3,
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
-            lanes,
+            columns,
             mode: Mode::default(),
             queue: Vec::new(),
-        };
-        project.ensure_lanes();
-        assert_eq!(project.lanes.len(), 5);
-        assert!(project.lanes.iter().any(|lane| lane.shown));
-        assert_eq!(project.lane_title(Column::InReview), "QA");
-        assert_eq!(project.lane_title(Column::Shipped), "Shipped");
+        }
+    }
+
+    #[test]
+    fn a_broken_column_setup_is_repaired() {
+        let mut columns = default_columns();
+        columns.remove(4);
+        columns.push(columns[0].clone());
+        for column in &mut columns {
+            column.shown = false;
+        }
+        columns[1].name = "QA".to_owned();
+        let mut project = project(columns);
+        project.ensure_columns();
+        assert_eq!(project.columns.len(), 5);
+        assert!(project.columns.iter().any(|column| column.shown));
+        assert_eq!(project.column_title(Kind::InReview), "QA");
+        assert_eq!(project.column_title(Kind::Shipped), "Shipped");
+        let mut ids: Vec<u64> = project.columns.iter().map(|c| c.id).collect();
+        ids.sort();
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_kind_finds_its_first_column() {
+        let mut columns = default_columns();
+        columns.push(BoardColumn {
+            id: 6,
+            name: "Testing".to_owned(),
+            ..columns[0].clone()
+        });
+        let mut project = project(columns);
+        project.ensure_columns();
+        // Two columns of one kind are both kept.
+        assert_eq!(project.columns.len(), 6);
+        assert_eq!(project.column_of(Kind::Working).map(|c| c.id), Some(1));
+        assert_eq!(project.column_of(Kind::Ready).map(|c| c.id), Some(4));
+    }
+
+    #[test]
+    fn a_project_without_columns_stays_empty() {
+        let mut project = project(Vec::new());
+        project.ensure_columns();
+        project.refresh_cards();
+        assert!(project.columns.is_empty());
+        assert!(project.column_of(Kind::Working).is_none());
+        assert_eq!(project.column_title(Kind::Working), "Building");
+        // Saved empty, it does not turn into the four old columns on load.
+        let saved = serde_json::to_string(&project).unwrap();
+        let loaded: Project = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.columns.is_empty());
     }
 }

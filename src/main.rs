@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
-use model::{Agent, AgentId, Card, Column, ModelSpec, PrInfo, Project, Repo, Role, State, Who};
+use model::{Agent, AgentId, Card, Kind, ModelSpec, PrInfo, Project, Repo, Role, State, Who};
 use runner::{RunEvent, TurnRequest};
 
 /// How long the dot on a map line travels.
@@ -292,9 +292,9 @@ pub const BOARD: &str = "board";
 pub struct Ghost {
     project: usize,
     repo: usize,
-    column: Column,
+    column: Kind,
     /// The column it went to; `None` when the card was taken off the board.
-    to: Option<Column>,
+    to: Option<Kind>,
     card: u64,
     /// When the card last changed before it left, which decides its place
     /// in the old column.
@@ -447,7 +447,7 @@ pub enum Message {
     /// the map and the boards.
     Wheel(f32),
     /// The cards of one column (repo, column) were scrolled this far down.
-    LaneScrolled(usize, Column, f32),
+    LaneScrolled(usize, Kind, f32),
     /// Open a page of the settings.
     SettingsPage(usize),
     /// Pick the model of the orchestrator and leads; saved at once.
@@ -622,7 +622,7 @@ pub struct App {
     /// How far that list is unfolded (0 to 1), while it slides.
     pub tree: f32,
     /// How far each column's cards are scrolled down.
-    lane_at: HashMap<(usize, Column), f32>,
+    lane_at: HashMap<(usize, Kind), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
     panes: [f32; 2],
     /// Where the board area is scrolled to, kept so zooming does not scroll.
@@ -631,7 +631,7 @@ pub struct App {
     /// view goes back to its resting place.
     view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool)>,
     /// The column every card was in at the last look, to notice moves.
-    seen: HashMap<(usize, u64), Column>,
+    seen: HashMap<(usize, u64), Kind>,
     /// Repo and title of every card on the boards, so a card that is taken
     /// away can still fade out where it was.
     faces: HashMap<(usize, u64), (usize, String, u64)>,
@@ -673,7 +673,7 @@ impl App {
             }
         }
         for project in &mut state.projects {
-            project.ensure_lanes();
+            project.ensure_columns();
         }
         let mut app = Self {
             state,
@@ -1103,7 +1103,7 @@ impl App {
     }
 
     /// How far the cards of a column are scrolled down.
-    pub fn lane_offset(&self, repo: usize, column: Column) -> f32 {
+    pub fn lane_offset(&self, repo: usize, column: Kind) -> f32 {
         self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
     }
 
@@ -1127,11 +1127,7 @@ impl App {
     /// Cards that just left this column of this repo: id, the time that
     /// decides its place, title, seconds since it left, and whether it is
     /// on its way to another column.
-    pub fn ghosts(
-        &self,
-        repo: usize,
-        column: Column,
-    ) -> Vec<(u64, u64, String, f32, Option<Column>)> {
+    pub fn ghosts(&self, repo: usize, column: Kind) -> Vec<(u64, u64, String, f32, Option<Kind>)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1192,7 +1188,7 @@ impl App {
 
     /// Cards on their way to another column: repo, from, to, the card, how
     /// far the spark has flown and how far the card has opened (0 to 1).
-    pub fn hops(&self) -> Vec<(usize, Column, Column, u64, f32, f32)> {
+    pub fn hops(&self) -> Vec<(usize, Kind, Kind, u64, f32, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1200,7 +1196,7 @@ impl App {
             .filter_map(|g| {
                 let t = g.at.elapsed().as_secs_f32();
                 // A shipped card celebrates in its place instead of flying.
-                if g.to == Some(Column::Shipped) {
+                if g.to == Some(Kind::Shipped) {
                     return None;
                 }
                 Some((
@@ -1217,11 +1213,11 @@ impl App {
 
     /// Cards that were just merged: repo, the column they were in, the card
     /// and how far the celebration has come (0 to 1).
-    pub fn cheers(&self) -> Vec<(usize, Column, u64, f32)> {
+    pub fn cheers(&self) -> Vec<(usize, Kind, u64, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
-            .filter(|g| Some(g.project) == current && g.to == Some(Column::Shipped))
+            .filter(|g| Some(g.project) == current && g.to == Some(Kind::Shipped))
             .map(|g| {
                 (
                     g.repo,
@@ -1235,7 +1231,7 @@ impl App {
 
     /// How brightly a column's title is lit because a card just arrived
     /// there (1 down to 0).
-    pub fn lane_flash(&self, repo: usize, column: Column) -> f32 {
+    pub fn lane_flash(&self, repo: usize, column: Kind) -> f32 {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1251,13 +1247,13 @@ impl App {
             for card in &project.cards {
                 let key = (pi, card.id);
                 live.insert(key);
-                let before = self.seen.insert(key, card.column);
-                if self.watched && before != Some(card.column) {
+                let before = self.seen.insert(key, card.kind);
+                if self.watched && before != Some(card.kind) {
                     self.moved.insert(key, Instant::now());
                 }
                 if self.watched
                     && let Some(old) = before
-                    && old != card.column
+                    && old != card.kind
                 {
                     // The card shrinks into a spark in its old place.
                     let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
@@ -1265,7 +1261,7 @@ impl App {
                         project: pi,
                         repo: card.repo,
                         column: old,
-                        to: Some(card.column),
+                        to: Some(card.kind),
                         card: card.id,
                         updated,
                         title: card.title.clone(),
@@ -1365,7 +1361,7 @@ impl App {
             let working: Vec<&mut Card> = project
                 .cards
                 .iter_mut()
-                .filter(|c| c.column == Column::Working)
+                .filter(|c| c.kind == Kind::Working)
                 .collect();
             let many = working.len();
             for (index, card) in working.into_iter().enumerate() {
@@ -1377,7 +1373,7 @@ impl App {
             for card in project
                 .cards
                 .iter_mut()
-                .filter(|c| c.column == Column::InReview)
+                .filter(|c| c.kind == Kind::InReview)
             {
                 if let Some(pr) = &mut card.pr
                     && pr.checks_passed < pr.checks_total
@@ -1409,14 +1405,14 @@ impl App {
         project
             .cards
             .retain(|c| !c.merged || c.closed || now < c.updated + 3);
-        let count = |cards: &[Card], column: Column| {
+        let count = |cards: &[Card], column: Kind| {
             cards
                 .iter()
-                .filter(|c| c.column == column && !c.merged && !c.needs_user)
+                .filter(|c| c.kind == column && !c.merged && !c.needs_user)
                 .count()
         };
         let active = project.cards.iter().filter(|c| !c.merged).count();
-        let ready = count(&project.cards, Column::Ready);
+        let ready = count(&project.cards, Kind::Ready);
         // Pick what happens now. A full board merges more, an empty one
         // starts more workers.
         let pick = roll(12);
@@ -1436,16 +1432,16 @@ impl App {
         // The task that has waited longest in a column, if it has been
         // there for at least `age` seconds. Work takes time: nothing moves
         // on right after it arrived, and the oldest goes first.
-        let any = |cards: &mut Vec<Card>, column: Column, age: u64| -> Option<usize> {
+        let any = |cards: &mut Vec<Card>, column: Kind, age: u64| -> Option<usize> {
             cards
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
-                    c.column == column && !c.merged && !c.needs_user && now >= c.updated + age
+                    c.kind == column && !c.merged && !c.needs_user && now >= c.updated + age
                 })
                 // Checks must have finished before a pull request moves.
                 .filter(|(_, c)| {
-                    column != Column::InReview
+                    column != Kind::InReview
                         || c.pr
                             .as_ref()
                             .is_none_or(|pr| pr.checks_passed >= pr.checks_total)
@@ -1456,7 +1452,7 @@ impl App {
         match event {
             // A pull request opens: the task goes to checking.
             1 => {
-                if let Some(index) = any(&mut project.cards, Column::Working, 9) {
+                if let Some(index) = any(&mut project.cards, Kind::Working, 9) {
                     let card = &mut project.cards[index];
                     let total = 12 + (card.id % 5) as u32 * 8;
                     card.pr = Some(model::PrInfo {
@@ -1469,29 +1465,29 @@ impl App {
                         checks_passed: 0,
                         checks_failed: 0,
                     });
-                    card.column = Column::InReview;
+                    card.kind = Kind::InReview;
                     card.label = format!("0/{total} passed");
                     card.updated = now;
                 }
             }
             // Checks are green: ready to ship.
             2 => {
-                if let Some(index) = any(&mut project.cards, Column::InReview, 5) {
+                if let Some(index) = any(&mut project.cards, Kind::InReview, 5) {
                     let card = &mut project.cards[index];
                     if let Some(pr) = &mut card.pr {
                         pr.checks_passed = pr.checks_total;
                         pr.checks_failed = 0;
                         pr.review = "APPROVED".to_owned();
                     }
-                    card.column = Column::Ready;
+                    card.kind = Kind::Ready;
                     card.label = "Mergeable".to_owned();
                     card.updated = now;
                 }
             }
             // Something went wrong: the task needs a look.
             3 => {
-                if count(&project.cards, Column::NeedsYou) < 6
-                    && let Some(index) = any(&mut project.cards, Column::InReview, 5)
+                if count(&project.cards, Kind::NeedsYou) < 6
+                    && let Some(index) = any(&mut project.cards, Kind::InReview, 5)
                 {
                     let card = &mut project.cards[index];
                     let what =
@@ -1502,27 +1498,27 @@ impl App {
                             pr.review = "CHANGES_REQUESTED".to_owned();
                         }
                     }
-                    card.column = Column::NeedsYou;
+                    card.kind = Kind::NeedsYou;
                     card.label = what.to_owned();
                     card.updated = now;
                 }
             }
             // The worker picks the problem up again.
             5 => {
-                if let Some(index) = any(&mut project.cards, Column::NeedsYou, 7) {
+                if let Some(index) = any(&mut project.cards, Kind::NeedsYou, 7) {
                     let card = &mut project.cards[index];
-                    card.column = Column::Working;
+                    card.kind = Kind::Working;
                     card.label = "Fixing it".to_owned();
                     card.updated = now;
                 }
             }
             // A task is merged: it ships with a little celebration.
             4 => {
-                if let Some(index) = any(&mut project.cards, Column::Ready, 4) {
+                if let Some(index) = any(&mut project.cards, Kind::Ready, 4) {
                     let card = &mut project.cards[index];
                     let worker = card.worker;
                     card.merged = true;
-                    card.column = Column::Shipped;
+                    card.kind = Kind::Shipped;
                     card.label = "Merged".to_owned();
                     card.updated = now;
                     if let Some(issue) = card.issue {
@@ -1573,7 +1569,7 @@ impl App {
                     worker: worker_id,
                     issue: Some(card_id + 200),
                     pr: None,
-                    column: Column::Working,
+                    kind: Kind::Working,
                     label: "Setting up".to_owned(),
                     updated: now,
                     needs_user: false,
@@ -2281,30 +2277,30 @@ impl App {
                 self.heartbeat_issues(pi, id, found, issues)
             }
             Message::LaneTitle(index, title) => self.edit_project(|p| {
-                if let Some(lane) = p.lanes.get_mut(index) {
-                    lane.title = title;
+                if let Some(lane) = p.columns.get_mut(index) {
+                    lane.name = title;
                 }
             }),
             Message::LaneMove(index, step) => self.edit_project(|p| {
                 let target = index as i32 + step;
-                if index < p.lanes.len() && (0..p.lanes.len() as i32).contains(&target) {
-                    p.lanes.swap(index, target as usize);
+                if index < p.columns.len() && (0..p.columns.len() as i32).contains(&target) {
+                    p.columns.swap(index, target as usize);
                 }
             }),
             Message::LaneToggle(index) => self.edit_project(|p| {
                 // The board always keeps at least one column.
                 let others = p
-                    .lanes
+                    .columns
                     .iter()
                     .enumerate()
                     .any(|(at, lane)| at != index && lane.shown);
-                if let Some(lane) = p.lanes.get_mut(index)
+                if let Some(lane) = p.columns.get_mut(index)
                     && (others || !lane.shown)
                 {
                     lane.shown = !lane.shown;
                 }
             }),
-            Message::LanesReset => self.edit_project(|p| p.lanes = model::default_lanes()),
+            Message::LanesReset => self.edit_project(|p| p.columns = model::default_columns()),
             Message::Zoom(step) => {
                 let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
                 self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
@@ -3985,7 +3981,8 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
-        lanes: model::default_lanes(),
+        // TEMPORARY until #119/#120: the orchestrator will create the columns from the first prompt; remove this line then.
+        columns: model::default_columns(),
         mode: Default::default(),
         queue: Vec::new(),
     };
@@ -4253,7 +4250,7 @@ fn spawn_worker(
         worker: worker_id,
         issue,
         pr: None,
-        column: Column::Working,
+        kind: Kind::Working,
         label: "Setting up".to_owned(),
         updated: model::now(),
         needs_user: false,
@@ -4313,6 +4310,21 @@ pub(crate) mod tests {
         }];
         app.state.projects = vec![project];
         app
+    }
+
+    // TEMPORARY until #119/#120: a new project will then start with none.
+    #[test]
+    fn a_new_project_has_the_four_columns() {
+        let repo = std::env::temp_dir().join(format!("sugento-new-{}", std::process::id()));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let form = Form {
+            name: "p".to_owned(),
+            repos: vec![repo.display().to_string()],
+            ..Form::default()
+        };
+        let project = build_project(&form).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+        assert_eq!(project.columns, model::default_columns());
     }
 
     #[test]
@@ -4478,7 +4490,7 @@ pub(crate) mod tests {
         let project = &mut app.state.projects[0];
         let card = project.cards[0].id;
         let worker = project.cards[0].worker;
-        project.cards[0].column = model::Column::NeedsYou;
+        project.cards[0].kind = model::Kind::NeedsYou;
         project.cards[0].updated = 0;
         let agent = project.agent_mut(worker).unwrap();
         agent.ready = true;

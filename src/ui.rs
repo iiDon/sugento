@@ -12,8 +12,8 @@ use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
-use crate::model::{Agent, AgentId, Card, Column as Lane, Entry, Mode, Project, Role, Who, ago};
-use crate::model::{LaneSetup, Provider};
+use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
+use crate::model::{BoardColumn, Provider};
 use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
@@ -643,7 +643,7 @@ fn sidebar(app: &App) -> El<'_> {
         let waiting = project
             .cards
             .iter()
-            .filter(|c| c.column == Lane::NeedsYou)
+            .filter(|c| c.kind == Lane::NeedsYou)
             .count();
         let tasks = project.cards.iter().filter(|c| !c.merged).count();
         // A project with several repos opens up to show them. Clicking the
@@ -724,7 +724,7 @@ fn sidebar(app: &App) -> El<'_> {
             let asks = project
                 .cards
                 .iter()
-                .filter(|c| c.repo == place && c.column == Lane::NeedsYou)
+                .filter(|c| c.repo == place && c.kind == Lane::NeedsYou)
                 .count();
             let open = project
                 .cards
@@ -1091,7 +1091,7 @@ fn lane_items<'a>(
     let mut all: Vec<(u64, u64, Item<'a>)> = project
         .cards
         .iter()
-        .filter(|c| c.repo == repo && c.column == lane && app.reveal(c.id) > 0.0)
+        .filter(|c| c.repo == repo && c.kind == lane && app.reveal(c.id) > 0.0)
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for (id, updated, title, t, to) in app.ghosts(repo, lane) {
@@ -1143,10 +1143,10 @@ fn slot_of(
     card: Option<u64>,
 ) -> Option<iced::Rectangle> {
     let lanes: Vec<Lane> = project
-        .lanes
+        .columns
         .iter()
         .filter(|l| project.shows(l))
-        .map(|l| l.column)
+        .map(|l| l.kind)
         .collect();
     let (lane_width, _) = column_width(board_width - 2.0, lanes.len());
     let place = shown.iter().position(|&r| r == repo)? as f32;
@@ -1428,7 +1428,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let shown = shown_repos(app, project);
         let boards_count = shown.len().max(1) as f32;
         let lanes = project
-            .lanes
+            .columns
             .iter()
             .filter(|lane| project.shows(lane))
             .count()
@@ -1498,6 +1498,14 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     });
     let body: El<'a> = if app.page == Page::Plan {
         plan_view(app, project)
+    } else if project.columns.is_empty() {
+        center(
+            text("Describe your project and the columns will be set up")
+                .size(14)
+                .color(MUTED),
+        )
+        .padding(PAD)
+        .into()
     } else if !app.state.show_map {
         plain_board(app, project)
     } else {
@@ -1707,7 +1715,7 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let status: El<'a> = match (card, issue.open) {
                 (_, false) => pill("Done".to_owned(), VIOLET),
                 (Some(card), true) => {
-                    pill(project.lane_title(card.column), column_color(card.column))
+                    pill(project.column_title(card.kind), column_color(card.kind))
                 }
                 (None, true) if issue.sub_done > 0 => pill("In progress".to_owned(), ORANGE),
                 (None, true) => pill("Todo".to_owned(), GREEN),
@@ -1959,7 +1967,7 @@ fn map_canvas<'a>(
             .cards
             .iter()
             .filter(|c| c.repo == index && !c.merged)
-            .map(|c| column_color(c.column))
+            .map(|c| column_color(c.kind))
             .collect();
         let workers = project
             .cards
@@ -2058,16 +2066,16 @@ fn board<'a>(
         .lead_of(repo)
         .map(|lead| app.landing(lead.id))
         .unwrap_or(0.0);
-    let shown: Vec<&'a LaneSetup> = project
-        .lanes
+    let shown: Vec<&'a BoardColumn> = project
+        .columns
         .iter()
         .filter(|lane| project.shows(lane))
         .collect();
     let (lane_width, _) = column_width(board_width - 2.0, shown.len());
     // `corners` says which top corners of the board this lane touches, so
     // its title bar follows the round frame; `last` lanes take what is left.
-    let lane_view = |setup: &'a LaneSetup, corners: (bool, bool), last: bool| -> El<'a> {
-        let lane = setup.column;
+    let lane_view = |setup: &'a BoardColumn, corners: (bool, bool), last: bool| -> El<'a> {
+        let lane = setup.kind;
         let items = lane_items(app, project, repo, lane);
         let count = items
             .iter()
@@ -2095,7 +2103,7 @@ fn board<'a>(
                     tint.scale_alpha(0.45),
                     9.0
                 )),
-                lane_title(&setup.title, lane_width, mix(TEXT, tint, flash)),
+                lane_title(&setup.name, lane_width, mix(TEXT, tint, flash)),
                 space::horizontal(),
                 container(
                     text(count.to_string())
@@ -2142,7 +2150,7 @@ fn board<'a>(
         if items.is_empty() {
             list = list.push(
                 container(
-                    text(lane.hint())
+                    text(&setup.meaning)
                         .size(z(12.0))
                         .color(MUTED.scale_alpha(0.5))
                         .wrapping(text::Wrapping::None),
@@ -2271,7 +2279,7 @@ fn plain_items<'a>(
     let mut all: Vec<(u64, u64, Item<'a>)> = project
         .cards
         .iter()
-        .filter(|c| repos.contains(&c.repo) && c.column == lane && app.reveal(c.id) > 0.0)
+        .filter(|c| repos.contains(&c.repo) && c.kind == lane && app.reveal(c.id) > 0.0)
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for &repo in repos {
@@ -2294,8 +2302,8 @@ fn plain_items<'a>(
 fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     iced::widget::responsive(move |size| {
         let repos = shown_repos(app, project);
-        let shown: Vec<&'a LaneSetup> = project
-            .lanes
+        let shown: Vec<&'a BoardColumn> = project
+            .columns
             .iter()
             .filter(|lane| project.shows(lane))
             .collect();
@@ -2312,7 +2320,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         };
         let mut lanes = Row::new().width(wide).height(Fill);
         for (place, setup) in shown.iter().enumerate() {
-            let lane = setup.column;
+            let lane = setup.kind;
             let tint = column_color(lane);
             let items = plain_items(app, project, &repos, lane);
             let cards_here = items
@@ -2340,7 +2348,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                         tint.scale_alpha(0.45),
                         9.0
                     )),
-                    lane_title(&setup.title, lane_width, mix(TEXT, tint, flash)),
+                    lane_title(&setup.name, lane_width, mix(TEXT, tint, flash)),
                     space::horizontal(),
                     container(
                         text(cards_here.to_string())
@@ -2377,7 +2385,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             if items.is_empty() {
                 list = list.push(
                     container(
-                        text(lane.hint())
+                        text(&setup.meaning)
                             .size(z(12.0))
                             .color(MUTED.scale_alpha(0.6)),
                     )
@@ -2424,7 +2432,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         }
         // Where a card sits in this layout, measured before zoom.
         let slot = |lane: Lane, card: u64| -> Option<iced::Rectangle> {
-            let place = shown.iter().position(|setup| setup.column == lane)? as f32;
+            let place = shown.iter().position(|setup| setup.kind == lane)? as f32;
             let items = plain_items(app, project, &repos, lane);
             let index = items.iter().position(|(id, _)| *id == card)?;
             let above: f32 = items[..index]
@@ -2604,9 +2612,9 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
 }
 
 fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
-    let accent = column_color(item.column);
+    let accent = column_color(item.kind);
     let state = status::of_card(project, item);
-    let working = item.column == Lane::Working && matches!(state, Status::Working { .. });
+    let working = item.kind == Lane::Working && matches!(state, Status::Working { .. });
     let tool = tool_color(project.agent(item.worker));
     let avatar = container(icon(Icon::Cpu, z(15.0), tool))
         .center_x(z(28.0))
@@ -2672,7 +2680,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     // user knows nobody is waiting for them.
     let lead_busy = project.lead_of(item.repo).is_some_and(|lead| lead.busy);
     let worker_busy = project.agent(item.worker).is_some_and(|a| a.busy);
-    let ready = item.column == Lane::Ready;
+    let ready = item.kind == Lane::Ready;
     let reviewing = ready && (lead_busy || worker_busy);
     let label: String = if reviewing {
         "Lead is reviewing".to_owned()
@@ -2686,7 +2694,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         item.label.clone()
     };
     let mut foot = Row::new().spacing(z(8.0)).align_y(Center);
-    if working || reviewing || item.column == Lane::InReview {
+    if working || reviewing || item.kind == Lane::InReview {
         foot = foot.push(
             canvas(Spinner {
                 phase: app.phase,
@@ -2707,7 +2715,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         .clip(true),
     );
     foot = foot.push(numbers);
-    if item.column == Lane::Ready && item.pr.is_some() {
+    if item.kind == Lane::Ready && item.pr.is_some() {
         foot = foot.push(
             button({
                 let ink = if reviewing { MUTED } else { Color::BLACK };
@@ -2740,7 +2748,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                 .wrapping(text::Wrapping::None),
         );
     }
-    let divider = if item.column == Lane::NeedsYou {
+    let divider = if item.kind == Lane::NeedsYou {
         mix(crate::style::TASK_LINE, RED, 0.35)
     } else {
         crate::style::TASK_LINE
@@ -2873,7 +2881,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         .height(z(CARD_H))
         .padding(z(0.0))
         .style(card(
-            item.column,
+            item.kind,
             app.selected == Some(item.worker),
             glow,
             pulse,
@@ -2949,7 +2957,7 @@ fn card_popup<'a>(
     talk: &'a [(String, String)],
     cancel_ask: Option<u64>,
 ) -> El<'a> {
-    let accent = column_color(item.column);
+    let accent = column_color(item.kind);
     let worker = project.agent(item.worker);
     let repo = project
         .repos
@@ -2968,7 +2976,7 @@ fn card_popup<'a>(
     let head = row![
         column![
             row![
-                pill(project.lane_title(item.column), accent),
+                pill(project.column_title(item.kind), accent),
                 text(status::of_card(project, item).text(offset()))
                     .size(12)
                     .color(accent)
@@ -3144,7 +3152,7 @@ fn card_popup<'a>(
                 .on_press(Message::ChatWith(agent.id)),
         );
     }
-    if item.column == Lane::Ready && item.pr.is_some() {
+    if item.kind == Lane::Ready && item.pr.is_some() {
         actions = actions.push(
             button(labeled(Icon::Merge, "Merge", Color::BLACK))
                 .padding([9, 14])
@@ -4405,11 +4413,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     }
 
     let mut lanes = Column::new().spacing(8);
-    for (index, lane) in project.lanes.iter().enumerate() {
+    for (index, lane) in project.columns.iter().enumerate() {
         lanes = lanes.push(
             row![
-                dot(column_color(lane.column)),
-                text_field(lane.column.title(), &lane.title, move |title| {
+                dot(column_color(lane.kind)),
+                text_field(lane.kind.title(), &lane.name, move |title| {
                     Message::LaneTitle(index, title)
                 }),
                 icon_button(Icon::Up, Message::LaneMove(index, -1)),
