@@ -15,7 +15,7 @@ use crate::style::{BLUE, CARD, GREEN, LINE, MUTED, ORANGE, RED, TEXT, VIOLET, bo
 use crate::{App, Message};
 
 /// The room one counter takes; in a narrow pane they wrap to a second line.
-const COUNTER_WIDE: f32 = 70.0;
+const COUNTER_WIDE: f32 = 66.0;
 
 /// How long a chip lights up after its state changed.
 const PULSE: Duration = Duration::from_millis(900);
