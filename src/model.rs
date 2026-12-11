@@ -157,6 +157,9 @@ pub struct Agent {
     /// but a message from the user; see `resume::may_start`.
     #[serde(default)]
     pub stopped_by_user: bool,
+    /// Its last turn ended without any action.
+    #[serde(default)]
+    pub silent: bool,
     #[serde(default)]
     pub resume: crate::resume::Resume,
 }
@@ -187,6 +190,7 @@ impl Agent {
             rows: Vec::new(),
             turn_started: 0,
             stopped_by_user: false,
+            silent: false,
             resume: Default::default(),
         }
     }
