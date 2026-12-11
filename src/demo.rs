@@ -81,11 +81,12 @@ fn add_states(project: &mut Project) {
             pr: None,
             column,
             label: String::new(),
-            // The paused card stays put: the demo only moves older ones.
-            updated: if index == 4 {
-                now() + 3600
-            } else {
+            // These stay put (the demo only moves older ones), apart from the
+            // finished one, which must be old enough to count as done.
+            updated: if index == 3 {
                 now().saturating_sub(600)
+            } else {
+                now() + 3600
             },
             needs_user: index == 0,
             needs_label: String::new(),

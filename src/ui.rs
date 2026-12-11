@@ -2499,8 +2499,8 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else if ready && item.pr.is_some() {
         // The Merge button says it all; the room goes to the numbers.
         String::new()
-    } else if matches!(state, Status::Working { .. }) {
-        // With the time since its last activity.
+    } else if matches!(state, Status::Working { .. } | Status::Paused { .. }) {
+        // Short enough for a card, with the time that matters.
         state.card_text(offset())
     } else {
         item.label.clone()

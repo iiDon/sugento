@@ -232,13 +232,14 @@ impl State {
         }
     }
 
-    /// Like `text`, with the time first so a narrow card does not cut it off.
+    /// Like `text`, with the time where a narrow card does not cut it off.
     pub fn card_text(&self, offset: i64) -> String {
         match self {
             State::Working {
                 step,
                 quiet: Some(secs),
             } => format!("{} ago · {step}", span(*secs)),
+            State::Paused { until } => format!("Resumes at {}", clock(*until, offset)),
             other => other.text(offset),
         }
     }
@@ -258,12 +259,7 @@ impl State {
                 format!("Checks running: {passed} of {total} passed")
             }
             State::Paused { until } => {
-                let day = (*until as i64 + offset).rem_euclid(86_400);
-                format!(
-                    "Paused: continues by itself at {:02}:{:02}",
-                    day / 3600,
-                    day % 3600 / 60
-                )
+                format!("Paused: continues by itself at {}", clock(*until, offset))
             }
             State::Failed(why) => format!("Failed: {why}"),
             State::NeedsAnswer { .. } => "Needs your answer".to_owned(),
@@ -274,6 +270,12 @@ impl State {
             State::Idle => "Ready".to_owned(),
         }
     }
+}
+
+/// A time as HH:MM in the local zone.
+fn clock(at: u64, offset: i64) -> String {
+    let day = (at as i64 + offset).rem_euclid(86_400);
+    format!("{:02}:{:02}", day / 3600, day % 3600 / 60)
 }
 
 fn span(secs: u64) -> String {
