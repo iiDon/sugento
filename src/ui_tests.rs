@@ -898,9 +898,11 @@ fn a_title_names_a_card_and_an_unknown_card_stays_in_general() {
     let id = card_id(project, "Gift card purchase page");
     let chief = project.chief().unwrap().id;
     for (text, want) in [
+        ("Gift card purchase page is ready", model::Thread::Card(id)),
+        // Only a passing mention of the title: stays in General.
         (
             "The Gift card purchase page is ready",
-            model::Thread::Card(id),
+            model::Thread::General,
         ),
         ("card #999999 is ready", model::Thread::General),
         ("All quiet", model::Thread::General),
@@ -1006,13 +1008,58 @@ fn a_card_is_named_by_a_whole_number_or_its_longest_unique_title() {
     assert_eq!(project.card_named("card #1234 is done"), None);
     assert_eq!(project.card_named("the discard #12 pile"), None);
     // The longest title wins; two of the same length name nothing.
-    assert_eq!(project.card_named("the login page is up"), Some(12));
+    assert_eq!(project.card_named("login page is up"), Some(12));
     assert_eq!(project.card_named("login page for admins ok"), None);
     project.cards[2].title = "Other thing".to_owned();
     assert_eq!(project.card_named("login page for admins ok"), Some(123));
     // Whole words only.
-    assert_eq!(project.card_named("the other thinglike"), None);
-    assert_eq!(project.card_named("the other thing, done"), Some(234));
+    assert_eq!(project.card_named("other thinglike"), None);
+    assert_eq!(project.card_named("Other thing, done"), Some(234));
+    assert_eq!(project.card_named("\"Other thing\" is done"), Some(234));
+    // A title in the middle of a report is a passing mention.
+    assert_eq!(project.card_named("the login page is up"), None);
+    assert_eq!(project.card_named("we mention other thing here"), None);
+    assert_eq!(
+        project.card_named("the other thing, and card #12 too"),
+        Some(12)
+    );
+}
+
+#[test]
+fn a_running_turn_keeps_its_thread_when_mail_routes_a_card() {
+    use crate::runner::RunEvent;
+    let (mut app, chief, thread, number) = chief_in_a_card_turn();
+    // The turn began in General.
+    {
+        let agent = app.state.projects[0].agent_mut(chief).unwrap();
+        agent.turn_thread = model::Thread::General;
+        agent.reply_thread = model::Thread::General;
+    }
+    // A report naming the card arrives and routes while the turn runs.
+    let target = thread;
+    let model::Thread::Card(id) = target else {
+        panic!()
+    };
+    let text = format!("Card #{id} is merged.");
+    let project = &mut app.state.projects[0];
+    project.deliver_reply(chief, "lead:shop", &text, None);
+    crate::route_to_card(project, chief, &text);
+    assert_eq!(project.agent(chief).unwrap().reply_thread, target);
+    // The rest of this turn's reply still goes to General.
+    let _ = app.update(Message::Run(
+        0,
+        chief,
+        number,
+        RunEvent::Text("still talking".into()),
+    ));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    let said = agent
+        .transcript
+        .iter()
+        .rev()
+        .find(|e| e.text.contains("still talking"))
+        .unwrap();
+    assert_eq!(said.thread, model::Thread::General);
 }
 
 #[test]

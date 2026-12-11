@@ -135,15 +135,6 @@ pub enum Thread {
     Card(u64),
 }
 
-/// Whether `needle` is in `text` as whole words, not inside a longer word.
-fn has_words(text: &str, needle: &str) -> bool {
-    text.match_indices(needle).any(|(at, found)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + found.len()..].chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-    })
-}
-
 /// What follows the last `@` of a text being written, when that `@` starts a
 /// word: the start of a card's name, for the picker.
 pub fn mention_typed(input: &str) -> Option<(usize, &str)> {
@@ -154,6 +145,16 @@ pub fn mention_typed(input: &str) -> Option<(usize, &str)> {
         .next_back()
         .is_none_or(char::is_whitespace);
     (word_start && !typed.contains('\n') && typed.chars().count() <= 40).then_some((at, typed))
+}
+
+/// Whether `text` (ignoring a leading quote or space) begins with `needle` as whole words.
+fn starts_with_words(text: &str, needle: &str) -> bool {
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || "\"'`*_".contains(c));
+    text.starts_with(needle)
+        && !text[needle.len()..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
 }
 
 /// The cards that are still open; see `Project::homes`.
@@ -269,6 +270,11 @@ pub struct Agent {
     /// The thread the agent's next words go to: where the user last wrote.
     #[serde(skip)]
     pub reply_thread: Thread,
+    /// The thread the running turn's words go to: `reply_thread` as the turn
+    /// started (or as the user wrote into it), so mail that arrives while it
+    /// runs cannot move the rest of its reply.
+    #[serde(skip)]
+    pub turn_thread: Thread,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
     /// The mail the latest turn was told, so what it sends can answer it.
@@ -380,6 +386,7 @@ impl Agent {
             in_flight: false,
             seen: BTreeMap::new(),
             reply_thread: Thread::General,
+            turn_thread: Thread::General,
             busy: false,
             activity: String::new(),
             turn_text: String::new(),
@@ -861,9 +868,10 @@ impl Project {
         )
     }
 
-    /// The open card a text names: "card #12" (not inside another word, and
-    /// the whole number), else the longest exact title in it. Two titles of
-    /// the same length name nothing.
+    /// The open card a text is about: "card #12" (not inside another word,
+    /// and the whole number), else a text that starts with the card's title
+    /// (the longest; two of the same length name nothing). A title in the
+    /// middle of a text is a passing mention and names nothing.
     pub fn card_named(&self, text: &str) -> Option<u64> {
         let lower = text.to_lowercase();
         let open = || self.cards.iter().filter(|c| !c.is_over());
@@ -885,7 +893,7 @@ impl Project {
         by_number.or_else(|| {
             let named: Vec<(usize, u64)> = open()
                 .map(|c| (c.title.to_lowercase(), c.id))
-                .filter(|(t, _)| t.chars().count() >= 6 && has_words(&lower, t))
+                .filter(|(t, _)| t.chars().count() >= 6 && starts_with_words(&lower, t))
                 .map(|(t, id)| (t.chars().count(), id))
                 .collect();
             let longest = named.iter().map(|n| n.0).max()?;
@@ -973,6 +981,7 @@ impl Project {
         // Only what is still being said moves with it.
         if end == agent.transcript.len() && agent.busy {
             agent.reply_thread = thread;
+            agent.turn_thread = thread;
         }
         self.continued_line(chief, card);
         Ok(())

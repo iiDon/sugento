@@ -3889,6 +3889,7 @@ impl App {
             return;
         };
         agent.reply_thread = thread;
+        agent.turn_thread = thread;
         if let Some(entry) = agent
             .transcript
             .iter_mut()
@@ -4356,6 +4357,7 @@ impl App {
             let prompt = turn_prompt(preamble, steered, &notes, &mail);
             agent.busy = true;
             agent.in_flight = true;
+            agent.turn_thread = agent.reply_thread;
             agent.activity.clear();
             agent.turn_text.clear();
             agent.rows.clear();
@@ -4577,7 +4579,7 @@ impl App {
                 if !clean.is_empty() || !chips.is_empty() {
                     let reply_to = agent.answering();
                     agent.push(Who::Agent, clean);
-                    let thread = agent.reply_thread;
+                    let thread = agent.turn_thread;
                     if let Some(entry) = agent.transcript.last_mut() {
                         entry.thread = thread;
                         entry.chips = chips;
