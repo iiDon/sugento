@@ -10,6 +10,7 @@ use iced::{Center, Color, Element, Fill, Length, Padding};
 use crate::add_repo::RepoLine;
 use crate::card_design::{self, StepState};
 use crate::card_tools::Outcome;
+use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
@@ -17,8 +18,10 @@ use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
 use crate::model::{BoardColumn, EFFORTS, ModelSpec, Provider};
 use crate::question::{self, Answer, Question};
+use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, Attention, State as Status};
+use crate::stream::{Row as LiveRow, State as RowState};
 use crate::style::CLAUDE;
 use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
@@ -27,6 +30,7 @@ use crate::style::{
 use crate::table::{self, Align};
 use crate::words;
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
+use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
 use iced::widget::{rich_text, span};
 
@@ -3924,6 +3928,146 @@ fn step_icon(line: &str) -> Icon {
 }
 
 /// The steps an agent took in a row, as one compact list.
+fn steps<'a>(
+    app: &App,
+    entries: &'a [Entry],
+    rows: &'a [LiveRow],
+    running: bool,
+    open: bool,
+    toggle: Message,
+) -> El<'a> {
+    const SHOWN: usize = 8;
+    let count = entries.len();
+    let last_text = entries.last().map(|e| e.text.as_str()).unwrap_or_default();
+    let title = match entries {
+        [one] if running => one.text.clone(),
+        [one] => chatlog::plain(&one.text, false),
+        _ => chatlog::summary(entries.iter().map(|e| e.text.as_str())),
+    };
+    // One line that says how much happened; a click unfolds the steps.
+    // Steps with live rows stay open, so results are seen as they arrive.
+    let unfolded = open || running || !rows.is_empty();
+    let lead: El<'a> = if running {
+        spinner(app, BLUE)
+    } else {
+        icon(Icon::CheckCircle, 13.0, GREEN.scale_alpha(0.8))
+    };
+    let head = button(
+        row![
+            lead,
+            text(title)
+                .size(12)
+                .font(bold())
+                .color(if running { TEXT } else { MUTED }),
+            container(
+                text(if unfolded || !running { "" } else { last_text })
+                    .size(12)
+                    .font(iced::Font::MONOSPACE)
+                    .color(MUTED.scale_alpha(0.7))
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Fill)
+            .clip(true),
+            icon(
+                if unfolded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                13.0,
+                MUTED
+            ),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
+    .width(Fill)
+    .padding([7, 10])
+    .style(ghost(false))
+    .on_press(toggle);
+    let mut all = column![head];
+    if unfolded {
+        let hidden = count.saturating_sub(SHOWN);
+        let mut list = Column::new().spacing(7);
+        if hidden > 0 {
+            list = list.push(
+                text(format!("{hidden} earlier steps"))
+                    .size(11)
+                    .color(MUTED.scale_alpha(0.7)),
+            );
+        }
+        let last = count - hidden - 1;
+        for (index, entry) in entries[hidden..].iter().enumerate() {
+            // The last rows belong to the last steps.
+            let live = rows
+                .len()
+                .checked_sub(count - hidden - index)
+                .map(|at| &rows[at]);
+            let state = live.map(|r| r.state);
+            let active = match state {
+                Some(state) => state == RowState::Running,
+                None => running && index == last,
+            };
+            let lead: El<'a> = if active {
+                spinner(app, BLUE)
+            } else {
+                match state {
+                    Some(RowState::Failed) => icon(Icon::Close, 13.0, ORANGE),
+                    Some(RowState::Done) => icon(Icon::CheckCircle, 13.0, GREEN),
+                    _ => icon(step_icon(&entry.text), 13.0, MUTED),
+                }
+                .into()
+            };
+            let words = if active {
+                entry.text.clone()
+            } else {
+                chatlog::plain(&entry.text, state == Some(RowState::Failed))
+            };
+            list = list.push(
+                row![
+                    lead,
+                    text(words)
+                        .size(12)
+                        .font(iced::Font::MONOSPACE)
+                        .color(if active { TEXT } else { MUTED })
+                ]
+                .spacing(9)
+                .align_y(Center),
+            );
+            // What the tool gave back, as one short line under the step.
+            if let Some(preview) = live.and_then(LiveRow::result)
+                && !preview.is_empty()
+            {
+                let tint = if state == Some(RowState::Failed) {
+                    ORANGE
+                } else {
+                    MUTED.scale_alpha(0.7)
+                };
+                list = list.push(
+                    container(
+                        text(preview)
+                            .size(11)
+                            .font(iced::Font::MONOSPACE)
+                            .color(tint)
+                            .wrapping(text::Wrapping::None)
+                            .shaping(text::Shaping::Advanced),
+                    )
+                    .width(Fill)
+                    .padding(Padding::ZERO.left(22))
+                    .clip(true),
+                );
+            }
+        }
+        all = all.push(hline()).push(container(list).padding([9, 12]));
+    }
+    container(all)
+        .width(Fill)
+        .padding(1)
+        .clip(true)
+        .style(panel(BG, LINE, 10.0))
+        .into()
+}
+
 /// A small name line above a message.
 fn byline<'a>(which: Icon, name: String, color: Color) -> El<'a> {
     row![
@@ -3933,6 +4077,66 @@ fn byline<'a>(which: Icon, name: String, color: Color) -> El<'a> {
     .spacing(6)
     .align_y(Center)
     .into()
+}
+
+/// The look of one run of selectable text.
+#[derive(Clone, Copy)]
+struct Ink {
+    size: f32,
+    color: Color,
+    font: iced::Font,
+    line_height: f32,
+}
+
+fn mark_format(mark: &Mark, _: &iced::Theme) -> highlighter::Format<iced::Font> {
+    let (color, font) = match mark {
+        Mark::Bold => (TEXT, Some(bold())),
+        Mark::Code => (mix(VIOLET, TEXT, 0.45), Some(iced::Font::MONOSPACE)),
+        Mark::Bullet => (VIOLET, None),
+    };
+    highlighter::Format {
+        color: Some(color),
+        font,
+    }
+}
+
+/// Text that can be selected with the mouse and copied with Ctrl+C: a text
+/// editor with no frame, as tall as its words, that takes no edits.
+fn selectable<'a>(
+    key: u64,
+    at: usize,
+    part: &'a select::Part,
+    ink: Ink,
+) -> iced::widget::TextEditor<'a, Painter, Message> {
+    let marks = match &part.block {
+        Block::Text(_, marks) => marks.clone(),
+        _ => Default::default(),
+    };
+    selectable_words(key, at, &part.content, marks, ink)
+}
+
+fn selectable_words<'a>(
+    key: u64,
+    at: usize,
+    content: &'a iced::widget::text_editor::Content,
+    marks: select::Marks,
+    ink: Ink,
+) -> iced::widget::TextEditor<'a, Painter, Message> {
+    iced::widget::text_editor(content)
+        .on_action(move |action| Message::Select(key, at, action))
+        .highlight_with::<Painter>((key, at, marks), mark_format)
+        .size(ink.size)
+        .font(ink.font)
+        .line_height(ink.line_height)
+        .padding(0)
+        .style(move |theme, status| {
+            let mut look = iced::widget::text_editor::default(theme, status);
+            look.background = iced::Background::Color(Color::TRANSPARENT);
+            look.border = iced::Border::default();
+            look.value = ink.color;
+            look.selection = BLUE.scale_alpha(0.4);
+            look
+        })
 }
 
 /// How wide plain words are when wrapped at `most`.
@@ -3962,6 +4166,142 @@ fn copy_button<'a>(words: &str) -> El<'a> {
         .into()
 }
 
+/// A table whose cells can each be selected and copied.
+fn selectable_table<'a>(
+    key: u64,
+    at: usize,
+    part: &'a select::Part,
+    align: &'a [Align],
+    rows: &'a [Vec<select::Cell>],
+    ink: Ink,
+) -> El<'a> {
+    // Bold and code are wider than plain words, so they are measured as such.
+    let font = |row: usize, (_, marks): &select::Cell| {
+        let has = |wanted: Mark| marks.iter().flatten().any(|(_, mark)| *mark == wanted);
+        if has(Mark::Code) {
+            iced::Font::MONOSPACE
+        } else if row == 0 || has(Mark::Bold) {
+            bold()
+        } else {
+            iced::Font::DEFAULT
+        }
+    };
+    let natural = natural_widths(
+        align.len(),
+        rows.iter().enumerate().flat_map(|(row, cells)| {
+            cells
+                .iter()
+                .map(move |cell| (cell.0.as_str(), font(row, cell)))
+        }),
+    );
+    grid(
+        align.to_vec(),
+        natural,
+        rows.len(),
+        move |row, column, width| {
+            let index = row * align.len() + column;
+            let cell = &rows[row][column];
+            // A right or centred cell is only as wide as its words, so that
+            // the table can place it.
+            let width = match align[column] {
+                Align::Left => width,
+                _ => words_width(&cell.0, ink.size, font(row, cell), width).min(width),
+            };
+            let ink = if row == 0 {
+                Ink {
+                    color: TEXT,
+                    font: bold(),
+                    ..ink
+                }
+            } else {
+                ink
+            };
+            selectable_words(
+                key,
+                select::cell_id(at, index),
+                &part.cells[index],
+                cell.1.clone(),
+                ink,
+            )
+            .width(width)
+            .into()
+        },
+    )
+}
+
+/// A message's blocks, selectable, with a Copy button on each code block.
+fn chat_text<'a>(
+    texts: &'a Texts,
+    kind: Kind,
+    source: &str,
+    size: f32,
+    color: Color,
+) -> Option<El<'a>> {
+    let key = select::key(kind, source);
+    let parts = texts.get(key)?;
+    let words = Ink {
+        size,
+        color,
+        font: iced::Font::DEFAULT,
+        line_height: 1.45,
+    };
+    let blocks = parts
+        .iter()
+        .enumerate()
+        .map(|(at, part)| match &part.block {
+            Block::Heading(_) => selectable(
+                key,
+                at,
+                part,
+                Ink {
+                    size: 14.0,
+                    color: TEXT,
+                    font: bold(),
+                    ..words
+                },
+            )
+            .into(),
+            Block::Text(..) => selectable(key, at, part, words).into(),
+            Block::Table(align, rows) => selectable_table(key, at, part, align, rows, words),
+            Block::Code(code) => {
+                let ink = Ink {
+                    size: 12.0,
+                    color: mix(VIOLET, TEXT, 0.6),
+                    font: iced::Font::MONOSPACE,
+                    line_height: 1.3,
+                };
+                let area = container(selectable(key, at, part, ink))
+                    .width(Fill)
+                    .padding(Padding::new(10.0).right(36.0))
+                    .style(panel(BG, LINE, 8.0));
+                let copy = container(copy_button(code)).align_right(Fill).padding(6);
+                iced::widget::stack![area, copy].into()
+            }
+        });
+    Some(Column::with_children(blocks).spacing(6).into())
+}
+
+/// A message's words. A long one shows its first part until opened.
+fn long<'a>(texts: &'a Texts, words: &'a str, open: bool, toggle: Message) -> El<'a> {
+    let shown = |source: &'a str| {
+        chat_text(texts, Kind::Markdown, source, 13.0, TEXT).unwrap_or_else(|| rich(source))
+    };
+    let Some(first) = chatlog::cut(words) else {
+        return shown(words);
+    };
+    let link = button(
+        text(if open { "Show less" } else { "Show more" })
+            .size(12)
+            .color(BLUE),
+    )
+    .padding([3, 6])
+    .style(ghost(false))
+    .on_press(toggle);
+    column![shown(if open { words } else { first }), link]
+        .spacing(6)
+        .into()
+}
+
 /// What a reply asked the app to do.
 fn action_chips<'a>(chips: &[String]) -> El<'a> {
     Row::with_children(chips.iter().map(|chip| pill(chip.clone(), BLUE)))
@@ -3970,9 +4310,48 @@ fn action_chips<'a>(chips: &[String]) -> El<'a> {
         .into()
 }
 
+/// The hidden part of a finished turn, as one row that opens it.
+fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
+    let count = hidden.len();
+    let tools = hidden.iter().filter(|e| e.who == Who::Tool);
+    let done = chatlog::summary(tools.map(|e| e.text.as_str()));
+    let noun = if count == 1 { "step" } else { "steps" };
+    let mut label = format!("{count} {noun}");
+    if !done.is_empty() {
+        label = format!("{label}  ·  {done}");
+    }
+    let arrow = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    button(
+        row![
+            icon(Icon::CheckCircle, 13.0, GREEN.scale_alpha(0.8)),
+            container(
+                text(label)
+                    .size(12)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Fill)
+            .clip(true),
+            icon(arrow, 13.0, MUTED),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
+    .width(Fill)
+    .padding([7, 10])
+    .style(ghost(true))
+    .on_press(toggle)
+    .into()
+}
+
 /// A question in the chat: its buttons while open, then the receipt.
 fn question_card<'a>(
-    texts: &'a chat::Texts,
+    // The question, as the chat view it is part of shows words.
+    words: El<'a>,
     agent: AgentId,
     entry: &'a Entry,
     asked: &'a Question,
@@ -4036,7 +4415,7 @@ fn question_card<'a>(
                 copy_button(body),
             ]
             .align_y(Center),
-            texts.show(false, body, Default::default()),
+            words,
             foot
         ]
         .spacing(8),
@@ -4061,8 +4440,210 @@ fn undo_button<'a>(entry: &Entry) -> Option<El<'a>> {
     })
 }
 
+/// One message in the chat.
+fn message_view<'a>(
+    texts: &'a Texts,
+    entry: &'a Entry,
+    speaker: &str,
+    open: bool,
+    toggle: Message,
+) -> El<'a> {
+    match &entry.who {
+        Who::User => {
+            let key = select::key(Kind::Plain, &entry.text);
+            let bubble: El<'a> = match texts.get(key).and_then(<[_]>::first) {
+                // An editor alone is as wide as it may be, so it is told
+                // the width of its words.
+                Some(part) => selectable(
+                    key,
+                    0,
+                    part,
+                    Ink {
+                        size: 13.0,
+                        color: TEXT,
+                        font: iced::Font::DEFAULT,
+                        line_height: 1.3,
+                    },
+                )
+                .width(words_width(&entry.text, 13.0, iced::Font::DEFAULT, 394.0))
+                .into(),
+                None => text(&entry.text)
+                    .size(13)
+                    .shaping(text::Shaping::Advanced)
+                    .into(),
+            };
+            row![
+                space::horizontal(),
+                copy_button(&entry.text),
+                container(bubble)
+                    .max_width(420)
+                    .padding([9, 13])
+                    .style(panel(
+                        mix(CARD, VIOLET, 0.30),
+                        VIOLET.scale_alpha(0.5),
+                        14.0
+                    )),
+            ]
+            .spacing(4)
+            .into()
+        }
+        Who::Agent => {
+            let mut head = row![
+                byline(Icon::Cpu, speaker.to_owned(), GREEN),
+                space::horizontal(),
+            ]
+            .align_y(Center);
+            let mut all = Column::new().spacing(4);
+            // A reply can be nothing but its actions.
+            if !entry.text.is_empty() {
+                // Copy the answer.
+                head = head.push(copy_button(&entry.text));
+            }
+            all = all.push(head);
+            if !entry.text.is_empty() {
+                all = all.push(long(texts, &entry.text, open, toggle));
+            }
+            if !entry.chips.is_empty() {
+                all = all.push(action_chips(&entry.chips));
+            }
+            all.into()
+        }
+        Who::From(from) => container(
+            column![
+                row![
+                    byline(Icon::Chat, format!("{from} reports"), BLUE),
+                    space::horizontal(),
+                    copy_button(&entry.text),
+                ]
+                .align_y(Center),
+                long(texts, &entry.text, open, toggle)
+            ]
+            .spacing(6),
+        )
+        .width(Fill)
+        .padding(12)
+        .style(panel(mix(LANE, BLUE, 0.06), BLUE.scale_alpha(0.28), 12.0))
+        .into(),
+        Who::System => container(
+            row![
+                icon(Icon::Alert, 13.0, ORANGE),
+                container(
+                    chat_text(texts, Kind::Note, &entry.text, 12.0, MUTED)
+                        .unwrap_or_else(|| inline(&entry.text, 12.0, MUTED))
+                )
+                .width(Fill),
+                copy_button(&entry.text),
+            ]
+            .push(undo_button(entry))
+            .spacing(8),
+        )
+        .width(Fill)
+        .padding([8, 12])
+        .style(panel(
+            mix(LANE, ORANGE, 0.05),
+            ORANGE.scale_alpha(0.22),
+            10.0,
+        ))
+        .into(),
+        Who::Tool => fact(step_icon(&entry.text), entry.text.clone(), MUTED),
+    }
+}
+
 pub mod chat;
 pub mod strip;
+
+/// How many of the newest entries the chat shows.
+pub const CHAT_SHOWN: usize = 120;
+
+/// The messages of the chat: the new view, or the old one when the user asked
+/// for it in the settings.
+fn chat_log<'a>(
+    app: &'a App,
+    project: &'a Project,
+    agent: &'a Agent,
+    speaker: &str,
+    above: Option<El<'a>>,
+    below: Vec<El<'a>>,
+) -> El<'a> {
+    if !app.state.old_chat {
+        return chat::log(app, project, agent, speaker, above, below);
+    }
+    let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
+    let entries = &agent.transcript[skip..];
+    let live = chat::live_text(agent);
+    let mut log = Column::new().spacing(14).padding(PAD).extend(above);
+    // The tool calls of the running turn are the last steps of the chat.
+    let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
+    let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
+    let mut index = 0;
+    // The finished turns show their answer; the rest is behind one row each.
+    let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
+    let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
+    while index < entries.len() {
+        if let Some(first) = folds[index] {
+            let key = (skip + first) | chatlog::TURN;
+            if first == index {
+                let hidden: Vec<&Entry> = entries
+                    .iter()
+                    .zip(&folds)
+                    .filter(|(_, fold)| **fold == Some(first))
+                    .map(|(entry, _)| entry)
+                    .collect();
+                let toggle = Message::ToggleSteps(agent.id, key);
+                log = log.push(turn_fold(&hidden, opened(key), toggle));
+            }
+            if !opened(key) {
+                steps_left -= usize::from(entries[index].who == Who::Tool);
+                index += 1;
+                continue;
+            }
+        }
+        if entries[index].who == Who::Tool {
+            let from = index;
+            while index < entries.len()
+                && entries[index].who == Who::Tool
+                && folds[index] == folds[from]
+            {
+                index += 1;
+            }
+            let running = agent.busy && index == entries.len() && live.is_empty();
+            let key = (agent.id, skip + from);
+            steps_left -= index - from;
+            log = log.push(steps(
+                app,
+                &entries[from..index],
+                &rows[..rows.len().saturating_sub(steps_left)],
+                running,
+                app.steps_open.contains(&key),
+                Message::ToggleSteps(key.0, key.1),
+            ));
+        } else {
+            let entry = &entries[index];
+            let key = (skip + index) | chatlog::MORE;
+            log = log.push(match &entry.question {
+                Some(asked) => {
+                    let body = question::text(entry);
+                    let words = chat_text(&app.texts, Kind::Markdown, body, 13.0, TEXT)
+                        .unwrap_or_else(|| rich(body));
+                    question_card(words, agent.id, entry, asked, speaker)
+                }
+                None => message_view(
+                    &app.texts,
+                    entry,
+                    speaker,
+                    opened(key),
+                    Message::ToggleSteps(agent.id, key),
+                ),
+            });
+            index += 1;
+        }
+    }
+    scrollable(log.extend(below))
+        .height(Fill)
+        .width(Fill)
+        .anchor_bottom()
+        .into()
+}
 
 fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let chief_id = project.chief().map(|a| a.id);
@@ -4138,13 +4719,14 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill),
     );
 
+    // The lines around the messages: the same in both views.
     let help = agent.transcript.is_empty().then_some(if is_chief {
         "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests."
     } else {
         "No messages yet. Write below to talk to this agent directly."
     });
     let (above, below) = chat::extras(app, agent, &status, &speaker, help);
-    let log = chat::log(app, project, agent, &speaker, above, below);
+    let log = chat_log(app, project, agent, &speaker, above, below);
 
     // Jump between the orchestrator and the team leads without leaving
     // the chat.
@@ -4635,6 +5217,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Subscription usage",
                 "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
                 switch(app.state.show_usage, Message::ToggleUsage),
+            ),
+            setting(
+                "Use the old chat view",
+                "The chat as it looked before the rebuild. It will be removed in a later release.",
+                switch(app.state.old_chat, Message::ToggleOldChat),
             ),
             setting(
                 "Zoom",
@@ -5352,6 +5939,32 @@ mod tests {
                 Next::Retry
             )
         );
+    }
+
+    /// An app on the demo's chief, and whether its chat is the old view: that
+    /// one is a bare scrolling list, the new one has the chips above its list.
+    fn old_view_is_shown(old_chat: bool) -> bool {
+        let mut app = crate::tests::test_app();
+        let project = crate::demo::state().projects.remove(0);
+        app.selected = Some(project.agents[0].id);
+        app.state.projects = vec![project.clone()];
+        app.state.current = Some(0);
+        if old_chat {
+            let _ = app.update(Message::ToggleOldChat);
+        }
+        let chief = &project.agents[0];
+        let log = chat_log(&app, &project, chief, "Orchestrator", None, Vec::new());
+        log.as_widget().tag() != iced::advanced::widget::tree::Tag::stateless()
+    }
+
+    #[test]
+    fn the_new_chat_view_is_the_default() {
+        assert!(!old_view_is_shown(false));
+    }
+
+    #[test]
+    fn the_setting_brings_back_the_old_chat_view() {
+        assert!(old_view_is_shown(true));
     }
 
     #[test]

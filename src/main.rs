@@ -31,6 +31,7 @@ mod resume;
 mod review;
 mod roles;
 mod runner;
+mod select;
 mod setup;
 mod status;
 mod store;
@@ -530,6 +531,8 @@ pub enum Message {
     Usage(Vec<usage::ToolUsage>),
     /// Turn reading the subscriptions' usage on or off.
     ToggleUsage,
+    /// Switch between the chat view and the one it replaces.
+    ToggleOldChat,
     /// Show or hide the map with the orchestrator and team leads.
     ToggleMap,
     /// The window got a new size.
@@ -542,6 +545,8 @@ pub enum Message {
     Grab(Side),
     /// Put a text on the clipboard.
     Copy(String),
+    /// The mouse or keys moved in a message's text (message, block).
+    Select(u64, usize, iced::widget::text_editor::Action),
     LaneTitle(usize, String),
     /// Move a column one place left (-1) or right (1).
     LaneMove(usize, i32),
@@ -588,6 +593,8 @@ pub struct App {
     pub input: String,
     /// The message box of the chat: several lines, with a cursor.
     pub editor: iced::widget::text_editor::Content,
+    /// The selectable text of the messages, for the old chat view.
+    pub texts: select::Texts,
     /// What the chat keeps between frames: where it is scrolled to, how tall
     /// its messages came out and their selectable words.
     pub chat_rows: ui::chat::View,
@@ -724,6 +731,7 @@ impl App {
             selected: None,
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
+            texts: Default::default(),
             chat_rows: Default::default(),
             escaped: None,
             images: Vec::new(),
@@ -932,7 +940,7 @@ impl App {
         } else {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
-        ui::chat::sync(&mut app);
+        app.sync_texts();
         (app, Task::batch([serving, recovered, start, check]))
     }
 
@@ -1702,9 +1710,26 @@ impl App {
             self.strip.changed();
         }
         let task = self.apply(message);
-        ui::chat::sync(self);
+        self.sync_texts();
         let kept = ui::chat::keep(self);
         Task::batch([task, kept])
+    }
+
+    /// Keeps the chat's selectable text in step with the chat on screen.
+    fn sync_texts(&mut self) {
+        let agent = self
+            .state
+            .current
+            .and_then(|index| self.state.projects.get(index))
+            .zip(self.selected)
+            .and_then(|(project, id)| project.agent(id));
+        if self.state.old_chat {
+            let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
+            self.texts
+                .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
+        } else {
+            ui::chat::sync(self);
+        }
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
@@ -1715,6 +1740,7 @@ impl App {
                 Message::Tick
                     | Message::Quit
                     | Message::SelectAgent(_)
+                    | Message::Select(..)
                     | Message::Input(_)
                     | Message::Focus(_)
                     | Message::OpenCard(_)
@@ -2129,6 +2155,13 @@ impl App {
                 self.usage = usage;
                 Task::none()
             }
+            Message::ToggleOldChat => {
+                self.state.old_chat = !self.state.old_chat;
+                // Where the one view was scrolled means nothing to the other.
+                self.chat_rows = Default::default();
+                self.save();
+                Task::none()
+            }
             Message::ToggleUsage => {
                 self.state.show_usage = !self.state.show_usage;
                 self.save();
@@ -2196,6 +2229,10 @@ impl App {
             Message::Copy(text) => {
                 self.notice = Some("Copied.".to_owned());
                 iced::clipboard::write(text)
+            }
+            Message::Select(key, part, action) => {
+                self.texts.perform(key, part, action);
+                Task::none()
             }
             Message::Mouse(event) => {
                 use iced::mouse::{Button, Event};

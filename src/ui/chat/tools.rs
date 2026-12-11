@@ -250,7 +250,6 @@ pub fn fold<'a>(hidden: &[&Row], open: bool, toggle: Message) -> El<'a> {
 mod tests {
     use super::*;
     use crate::model::{Agent, ModelSpec, Role, Who};
-    use crate::question::{Answer, Question};
     use crate::ui::chat::row::rows;
 
     fn agent() -> Agent {
@@ -259,53 +258,26 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_turn_folds_to_its_answer() {
+    fn rows_fold_as_the_old_view_folds_its_entries() {
         let mut agent = agent();
         agent.push(Who::User, "do it");
-        agent.push(Who::Agent, "I will look.");
+        agent.push(Who::Agent, "On it.");
         agent.push(Who::Tool, "Reading a");
-        agent.push(Who::Agent, "I told the lead.");
+        agent.push(Who::Agent, "Telling the lead.");
         agent.transcript[3].chips = vec!["told lead:web".into()];
         agent.push(Who::System, "A note.");
         agent.push(Who::Agent, "Done.");
-        agent.push(Who::User, "again");
-        agent.push(Who::Tool, "Reading a");
-        agent.push(Who::Agent, "Still done.");
-        for entry in &mut agent.transcript[6..] {
-            entry.at += 5;
-        }
-        let since = agent.transcript[6].at;
-        let rows = rows(&agent, 0);
-        let one = Some(1);
-        assert_eq!(
-            folds(&rows, None),
-            [None, one, one, None, None, None, None, Some(7), None]
-        );
-        // The turn that runs now stays open.
-        assert_eq!(
-            folds(&rows, Some(since)),
-            [None, one, one, None, None, None, None, None, None]
-        );
-    }
-
-    #[test]
-    fn a_question_never_folds_and_is_not_the_answer() {
-        let mut agent = agent();
-        agent.push(Who::User, "do it");
-        agent.push(Who::Tool, "Reading a");
-        for words in ["May I?", "Done.", "Which one?"] {
-            agent.push(Who::Agent, words);
-        }
-        for at in [2, 4] {
-            agent.transcript[at].question = Some(Question {
-                id: at as u64,
-                options: Vec::new(),
-                answer: Answer::Pending,
-            });
+        agent.push(Who::From("lead:web".into()), "ok");
+        agent.push(Who::Tool, "Reading b");
+        for since in [None, Some(0), Some(u64::MAX)] {
+            assert_eq!(
+                folds(&rows(&agent, 0), since),
+                chatlog::folds(&agent.transcript, since)
+            );
         }
         assert_eq!(
             folds(&rows(&agent, 0), None),
-            [None, Some(1), None, None, None]
+            [None, Some(1), Some(1), None, None, None, None, None]
         );
     }
 
