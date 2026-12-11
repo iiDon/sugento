@@ -895,23 +895,28 @@ fn only_this_folder_starts_git_or_gh() {
             }
             // A program that comes from a variable could be git or gh: only
             // these files do it, and `setup.rs` sends git through the helper.
+            let rel = path
+                .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             let by_name = [
                 "setup.rs",
                 "update.rs",
                 "main.rs",
-                "leftovers.rs",
+                "runner/leftovers.rs",
+                "mcp/tests.rs",
                 "add_repo.rs",
-                "tests.rs",
             ];
             let hidden = text.lines().any(|line| {
                 line.contains("Command::new(")
                     && !line.contains("Command::new(\"")
                     && !line.contains("Command::new(\\\"")
             });
-            if hidden && !by_name.contains(&name.as_str()) {
+            if hidden && !by_name.contains(&rel.as_str()) {
                 bad("Command::new with a variable program");
             }
-            if name == "setup.rs"
+            if rel == "setup.rs"
                 && !(text.contains("safe_git::command") && text.contains("safe_git::gh"))
             {
                 bad("setup.rs must start git and gh through safe_git");
@@ -1464,8 +1469,12 @@ fn a_broken_include_fails_the_call_and_a_missing_one_is_ignored() {
     let dir = fx.dir.join("broken.cfg");
     std::fs::write(&dir, "[broken\n\tx = \n").unwrap();
     fx.append_config(&format!("[include]\n\tpath = {}\n", slashes(&dir)));
-    // Git itself fails on it, so nothing runs and nothing is read as clean.
-    let status = hardened(&fx.repo, false)
+    // Git itself fails on it, so nothing runs and nothing is read as clean:
+    // the app's call is refused too.
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    assert!(read_local(&fx.repo, &User::default(), &hooks, true).is_err());
+    let status = control(&fx.repo)
         .args(["status", "--porcelain"])
         .env("GIT_CONFIG_GLOBAL", NULL)
         .output()
@@ -1493,4 +1502,220 @@ fn include_targets_are_resolved_from_the_file_that_names_them() {
     assert_eq!(got[0], Path::new("/repo/.git").join("../x.cfg"));
     assert_eq!(got[1], Path::new("/abs/y.cfg"));
     assert_eq!(got.len(), 2);
+}
+
+/// The app's own calls run with the LFS filter off, so an app-side staging
+/// would store LFS-tracked files as raw bytes. Every source file (test code
+/// included, `safe_git/mod.rs` too) is searched; only `safe_git/tests.rs` is
+/// left out, as it is the file of attack fixtures that run these very words
+/// on purpose. Each allowed snippet must be there exactly as often as listed,
+/// and nothing else may use the words. It is searched for the words that stage: `add` (also as `.arg`),
+/// `stage`, `update-index` and `commit` with `-a`. What is allowed is listed
+/// here, with its place: `add_repo` stages only its own new `README.md`; the
+/// rest are other `add`s (`remote add`, `worktree add`) and test fixtures.
+#[test]
+fn nothing_but_the_readme_is_staged_by_the_app() {
+    // (file, text, how many times)
+    let allowed: [(&str, &str, usize); 8] = [
+        ("add_repo.rs", "[\"add\",\"README.md\"]", 1),
+        ("github.rs", "\"worktree\",\"add\"", 2),
+        ("keep.rs", "\"remote\",\"add\"", 1),
+        ("keep.rs", "\"worktree\",\"add\"", 1),
+        ("keep.rs", "[\"add\",\"-A\"]", 1), // a test fixture on plain git
+        ("keep.rs", "[\"add\",\"big.bin\"]", 1), // a test fixture
+        ("keep.rs", "[\"add\",\"real.bin\"]", 1), // a test fixture
+        ("prompts.rs", "[\"add\",\"-A\"]", 1), // a test fixture
+    ];
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, files);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && !path.ends_with("safe_git/tests.rs")
+            {
+                files.push(path);
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let mut found = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text: String = std::fs::read_to_string(&path)
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let allowed_count = |word: &str| {
+            allowed
+                .iter()
+                .filter(|(file, snippet, _)| *file == rel && snippet.contains(word))
+                .map(|(_, _, n)| n)
+                .sum::<usize>()
+        };
+        for (file, snippet, n) in allowed {
+            if file == rel && text.matches(snippet).count() != n {
+                found.push(format!("{rel}: {snippet} is not there {n} times"));
+            }
+        }
+        for word in ["\"add\"", "\"stage\"", "\"update-index\""] {
+            let n = text.matches(word).count();
+            if n != allowed_count(word) {
+                found.push(format!("{rel}: {n} of {word}"));
+            }
+        }
+        for (at, _) in text.match_indices("\"commit\"") {
+            let after: String = text[at..].chars().take(80).collect();
+            if ["\"-a\"", "\"-am\"", "\"--all\"", "\"-A\""]
+                .iter()
+                .any(|flag| after.contains(flag))
+            {
+                found.push(format!("{rel}: commit that stages"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Somebody else's folder must not be emptied before ownership is checked.
+#[test]
+fn a_hooks_folder_is_not_emptied_before_the_owner_is_checked() {
+    let dir = scratch("hookowner");
+    let theirs = dir.join("theirs");
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::write(theirs.join("precious"), "x").unwrap();
+    assert!(!use_if_ours_checked(&theirs, |_| false));
+    assert!(theirs.join("precious").exists(), "emptied before the check");
+    // Control: when it is ours, it is emptied.
+    assert!(use_if_ours_checked(&theirs, |_| true));
+    assert!(!theirs.join("precious").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read that fails inside a repo refuses the call; a folder that is no repo
+/// has nothing to read. Control: the same broken repo also fails under plain
+/// git, so no working call is lost.
+#[test]
+fn a_failed_read_in_a_repo_refuses_the_call() {
+    let user = User::default();
+    let fx = fixture("failclosed");
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    assert!(read_local(&fx.repo, &user, &hooks, true).is_ok());
+    // A broken index: `ls-files` fails.
+    std::fs::write(fx.repo.join(".git").join("index"), "garbage").unwrap();
+    assert!(read_local(&fx.repo, &user, &hooks, true).is_err());
+    let plain = control(&fx.repo)
+        .args(["ls-files", "--stage"])
+        .output()
+        .unwrap();
+    assert!(!plain.status.success());
+    // A broken config: `config --list` fails.
+    let fx2 = fixture("failclosed2");
+    fx2.append_config(
+        "[core
+	broken
+",
+    );
+    assert!(read_local(&fx2.repo, &user, &hooks, true).is_err());
+    assert!(
+        !control(&fx2.repo)
+            .args(["status"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // No repo at all: nothing to read, the call goes on.
+    let bare = fx.dir.join("not-a-repo");
+    std::fs::create_dir(&bare).unwrap();
+    assert!(read_local(&bare, &user, &hooks, true).is_ok());
+    let _ = std::fs::remove_dir_all(&fx.dir);
+    let _ = std::fs::remove_dir_all(&fx2.dir);
+}
+
+/// `extensions.worktreeConfig` counts as on for any spelling git accepts as
+/// true (a bare key, any non-zero number): a filter driver in
+/// `.git/config.worktree` must still be found and blanked.
+fn worktree_config_filter(fx: &Fixture, spelling: &str) {
+    let path = script(&fx.dir, "flt.sh", &fx.marker, "cat");
+    fx.append_config(&format!(
+        "[core]\n\trepositoryformatversion = 1\n[extensions]\n\t{spelling}\n"
+    ));
+    std::fs::write(
+        fx.repo.join(".git").join("config.worktree"),
+        format!("[filter \"evil\"]\n\tclean = {path}\n\tsmudge = {path}\n"),
+    )
+    .unwrap();
+    std::fs::write(fx.repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+}
+
+#[test]
+fn vector_worktree_config_enabled_with_the_value_two() {
+    vector(
+        "wtc-two",
+        false,
+        |fx| worktree_config_filter(fx, "worktreeConfig = 2"),
+        |run| run(&["add", "g"], ""),
+    );
+}
+
+#[test]
+fn vector_worktree_config_enabled_by_a_bare_key() {
+    vector(
+        "wtc-bare",
+        false,
+        |fx| worktree_config_filter(fx, "worktreeConfig"),
+        |run| run(&["add", "g"], ""),
+    );
+}
+
+/// An include cannot switch `extensions.worktreeConfig` off: git honours the
+/// key only from the repo's own config, so `config.worktree` is still loaded
+/// while a plain `--get` (which follows includes) would say "false".
+#[test]
+fn vector_worktree_config_not_switched_off_by_an_include() {
+    vector(
+        "wtc-include",
+        false,
+        |fx| {
+            let off = fx.dir.join("off.cfg");
+            std::fs::write(&off, "[extensions]\n\tworktreeConfig = false\n").unwrap();
+            worktree_config_filter(fx, "worktreeConfig = true");
+            fx.append_config(&format!("[include]\n\tpath = {}\n", slashes(&off)));
+        },
+        |run| run(&["add", "g"], ""),
+    );
+}
+
+/// The file is read whatever the extension says, and a linked worktree reads
+/// its own.
+#[test]
+fn a_linked_worktrees_own_config_worktree_is_read() {
+    let fx = fixture("wtc-linked");
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let tree = fx.dir.join("tree");
+    fx.git(&["worktree", "add", "-q", "-b", "other", &slashes(&tree)]);
+    let git_dir = fx.git(&["-C", &slashes(&tree), "rev-parse", "--absolute-git-dir"]);
+    std::fs::write(
+        Path::new(&git_dir).join("config.worktree"),
+        "[filter \"evil\"]\n\tclean = x\n",
+    )
+    .unwrap();
+    let local = read_local(&tree, &User::default(), &hooks, true).unwrap();
+    assert_eq!(local.filters, ["filter.evil.clean"]);
+    // The main worktree does not see the other one's file.
+    let local = read_local(&fx.repo, &User::default(), &hooks, true).unwrap();
+    assert!(local.filters.is_empty());
+    // A file that is there and cannot be read refuses the call.
+    std::fs::write(Path::new(&git_dir).join("config.worktree"), "[broken\n").unwrap();
+    assert!(read_local(&tree, &User::default(), &hooks, true).is_err());
+    let _ = std::fs::remove_dir_all(&fx.dir);
 }
