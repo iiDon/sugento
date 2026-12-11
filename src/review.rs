@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::model::{Agent, AgentId, Card, Mode, ModelSpec, PrInfo, Role, Who, now};
 use crate::runner::{self, RunEvent, Tree, TurnRequest};
-use crate::{App, Message, github, prompts, queue, resume};
+use crate::{App, Message, github, prompts, queue, resume, words};
 
 /// Seconds between two looks at the same pull request.
 const LOOK_EVERY: u64 = 30;
@@ -123,7 +123,7 @@ pub fn wants_look(card: &Card, author: Option<&Agent>) -> bool {
             && pr.mergeable != "CONFLICTING"
             && pr.review != "CHANGES_REQUESTED"
     };
-    !card.merged
+    !card.is_over()
         && !card.closed
         && !card.review.running
         && card.pr.as_ref().is_some_and(green)
@@ -561,8 +561,13 @@ impl App {
             session: None,
             prompt: prompts::reviewer(facts.number, card.issue),
             full_access: project.full_access,
+            mcp: None,
         };
-        let note = format!("{} is reviewing #{}.", spec.label(), facts.number);
+        let note = format!(
+            "{} is reviewing #{}.",
+            words::full_model(&spec),
+            facts.number
+        );
         if let Some(agent) = project.agent_mut(author) {
             agent.push(Who::System, note);
         }

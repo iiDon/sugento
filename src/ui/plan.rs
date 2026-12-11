@@ -18,11 +18,11 @@ fn send(msg: Msg) -> Message {
     Message::Plan(msg)
 }
 
-/// The card on an issue: the newest one that is not merged yet.
+/// The card on an issue: the newest one that is not merged or ended yet.
 fn card_of<'a>(project: &'a Project, repo: usize, issue: &Issue) -> Option<&'a Card> {
     let on_it = |card: &&Card| card.repo == repo && card.issue == Some(issue.number);
     let mut cards = project.cards.iter().rev().filter(on_it);
-    cards.find(|card| !card.merged)
+    cards.find(|card| !card.is_over())
 }
 
 fn work(project: &Project, repo: usize, issue: &Issue) -> Work {
@@ -425,7 +425,9 @@ fn tags<'a>(project: &Project, repo: usize, issue: &Issue) -> Vec<El<'a>> {
 fn card_button<'a>(project: &'a Project, card: &'a Card) -> El<'a> {
     let color = column_color(card.kind);
     let who = project.agents.iter().find(|agent| agent.id == card.worker);
-    let column = project.column_title(card.kind);
+    let column = project
+        .column_for(card)
+        .map_or_else(String::new, |at| at.name.clone());
     let label = match who {
         Some(agent) => format!("{} · {column}", agent.name),
         None => column,

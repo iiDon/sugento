@@ -2,12 +2,12 @@
 //! the saved transcript and the live tool rows each time, and nothing of them
 //! is saved.
 
-// Some of this is only read by the next steps of the rebuild: the header, the
-// reply quote and the threads.
+// Some of this is only read by the next steps of the rebuild: tool rows and
+// the threads.
 #![allow(dead_code)]
 
 use crate::add_repo::RepoLine;
-use crate::model::{Agent, Entry, MailId, Project, Thread, Who};
+use crate::model::{Agent, AgentId, Entry, MailId, Project, Thread, Who};
 use crate::question::Question;
 use crate::stream;
 
@@ -15,6 +15,8 @@ use crate::stream;
 pub enum Id {
     /// The id of the transcript entry.
     Entry(u64),
+    /// Mail this agent sent: its entry is in the receiver's chat.
+    Sent(MailId),
     /// The temporary row for the words still being written.
     Streaming,
 }
@@ -75,9 +77,16 @@ pub struct Row<'a> {
 }
 
 /// What a reply quotes.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Quote<'a> {
-    Message(&'a str),
+    Message {
+        words: &'a str,
+        from: Party<'a>,
+        /// Whose chat keeps it, and as which entry.
+        holder: AgentId,
+        entry: u64,
+        at: u64,
+    },
     /// The message it answers was dropped from its chat.
     Earlier,
 }
@@ -85,7 +94,7 @@ pub enum Quote<'a> {
 impl<'a> Quote<'a> {
     pub fn words(&self) -> &'a str {
         match self {
-            Quote::Message(words) => words,
+            Quote::Message { words, .. } => words,
             Quote::Earlier => "earlier message",
         }
     }
@@ -97,9 +106,54 @@ pub fn quote(project: &Project, reply_to: MailId) -> Quote<'_> {
     project
         .agents
         .iter()
-        .flat_map(|agent| &agent.transcript)
-        .find(|entry| entry.mail == Some(reply_to))
-        .map_or(Quote::Earlier, |entry| Quote::Message(&entry.text))
+        .flat_map(|agent| agent.transcript.iter().map(move |entry| (agent, entry)))
+        .find(|(_, entry)| entry.mail == Some(reply_to))
+        .map_or(Quote::Earlier, |(agent, entry)| Quote::Message {
+            words: &entry.text,
+            from: match &entry.who {
+                Who::From(other) => Party::Agent(other),
+                Who::System => Party::App,
+                _ => Party::User,
+            },
+            holder: agent.id,
+            entry: entry.id,
+            at: entry.at,
+        })
+}
+
+/// The mail this agent sent, oldest first. Rows are a view: each is read from
+/// the chat of the agent that received it.
+pub fn sent<'a>(project: &'a Project, agent: &'a Agent) -> Vec<Row<'a>> {
+    let me = Party::Agent(&agent.name);
+    let mut rows: Vec<Row> = project
+        .agents
+        .iter()
+        .filter(|other| other.id != agent.id)
+        .flat_map(|other| other.transcript.iter().map(move |entry| (other, entry)))
+        .filter_map(|(other, entry)| {
+            let mail = entry.mail?;
+            if !matches!(&entry.who, Who::From(from) if *from == agent.name) {
+                return None;
+            }
+            Some(Row {
+                id: Id::Sent(mail),
+                kind: Kind::Mail,
+                blocks: vec![Block::Text(&entry.text)],
+                state: stream::State::Done,
+                call: None,
+                turn: 0,
+                mail: Some(mail),
+                reply_to: entry.reply_to,
+                thread: entry.thread,
+                sender: me,
+                receiver: Party::Agent(&other.name),
+                at: entry.at,
+                entry: Some(entry),
+            })
+        })
+        .collect();
+    rows.sort_by_key(|row| (row.at, row.mail));
+    rows
 }
 
 /// What the agent is writing right now, without its action block.
@@ -270,5 +324,33 @@ mod tests {
         }
         assert_eq!(quote(&project, 1), Quote::Earlier);
         assert_eq!(quote(&project, 1).words(), "earlier message");
+    }
+
+    #[test]
+    fn mail_sent_to_others_and_what_it_answers() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let (chief, lead) = (project.agents[0].id, project.agents[1].id);
+        let name = project.agents[1].name.clone();
+        project.deliver(lead, "chief", "Build it");
+        let asked = project.last_mail;
+        project.deliver_reply(chief, &name, "Built.", Some(asked));
+        let sent = sent(&project, &project.agents[1]);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].id, Id::Sent(project.last_mail));
+        assert_eq!(sent[0].receiver, Party::Agent("chief"));
+        assert_eq!(sent[0].reply_to, Some(asked));
+        let Quote::Message {
+            words,
+            from,
+            holder,
+            ..
+        } = quote(&project, asked)
+        else {
+            panic!("no quote");
+        };
+        assert_eq!(
+            (words, from, holder),
+            ("Build it", Party::Agent("chief"), lead)
+        );
     }
 }

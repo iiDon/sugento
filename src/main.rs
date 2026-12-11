@@ -8,6 +8,7 @@
 mod actions;
 mod add_repo;
 mod card_design;
+mod card_tools;
 mod chatlog;
 mod demo;
 mod events;
@@ -16,6 +17,7 @@ mod heartbeat;
 mod icons;
 mod keep;
 mod map;
+mod mcp;
 mod metrics;
 mod model;
 mod outbox;
@@ -50,7 +52,8 @@ use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
 use model::{
-    Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Repo, Role, State, Who,
+    Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Provider, Repo, Role, State,
+    Who,
 };
 use roles::{Caller, Verb};
 use runner::{RunEvent, Tree, TurnRequest};
@@ -306,9 +309,11 @@ pub const BOARD: &str = "board";
 pub struct Ghost {
     project: usize,
     repo: usize,
-    column: Kind,
+    column: u64,
     /// The column it went to; `None` when the card was taken off the board.
-    to: Option<Kind>,
+    to: Option<u64>,
+    /// The card was just merged or ended: it celebrates where it was.
+    shipped: bool,
     card: u64,
     /// When the card last changed before it left, which decides its place
     /// in the old column.
@@ -465,7 +470,7 @@ pub enum Message {
     /// the map and the boards.
     Wheel(f32),
     /// The cards of one column (repo, column) were scrolled this far down.
-    LaneScrolled(usize, Kind, f32),
+    LaneScrolled(usize, u64, f32),
     /// Open a page of the settings.
     SettingsPage(usize),
     /// Pick the model of the orchestrator and leads; saved at once.
@@ -485,6 +490,8 @@ pub enum Message {
     ChatScrolled(f32, f32),
     /// One of the new chat rows came out this tall.
     ChatMeasured(AgentId, ui::chat::Key, f32),
+    /// Something inside the new chat.
+    Chat(ui::chat::Event),
     /// Show the boards or the plan and issues.
     ShowPage(Page),
     /// The issues of the repo in this folder arrived.
@@ -568,6 +575,8 @@ pub enum Message {
     MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
     CancelCard(u64),
+    /// An agent called a tool of the MCP server.
+    Mcp(mcp::Call),
 }
 
 pub struct App {
@@ -647,7 +656,7 @@ pub struct App {
     /// How far that list is unfolded (0 to 1), while it slides.
     pub tree: f32,
     /// How far each column's cards are scrolled down.
-    lane_at: HashMap<(usize, Kind), f32>,
+    lane_at: HashMap<(usize, u64), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
     panes: [f32; 2],
     /// Where the board area is scrolled to, kept so zooming does not scroll.
@@ -656,7 +665,7 @@ pub struct App {
     /// view goes back to its resting place.
     view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool)>,
     /// The column every card was in at the last look, to notice moves.
-    seen: HashMap<(usize, u64), Kind>,
+    seen: HashMap<(usize, u64), (u64, Kind)>,
     /// Repo and title of every card on the boards, so a card that is taken
     /// away can still fade out where it was.
     faces: HashMap<(usize, u64), (usize, String, u64)>,
@@ -678,6 +687,8 @@ pub struct App {
     pub watch: heartbeat::Watch,
     /// `--demo`: sample data, nothing runs and nothing is saved.
     demo: bool,
+    /// The MCP server, when it is switched on (`SUGENTO_MCP=1`).
+    mcp: Option<mcp::Server>,
 }
 
 impl App {
@@ -765,7 +776,10 @@ impl App {
             missing: HashMap::new(),
             looking: false,
             demo,
+            mcp: None,
         };
+        // Before any turn starts, so each one gets its tools.
+        let serving = app.start_mcp();
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
         // The demo runs no checks; show what the line looks like.
         if demo {
@@ -782,6 +796,13 @@ impl App {
             if let Some(id) = asking {
                 app.selected = Some(id);
             }
+        }
+        // `--ended` shows cards that a lead ended, one for each outcome, on the
+        // board without the map and the side panes, so the done column fits.
+        if demo && std::env::args().any(|arg| arg == "--ended") {
+            demo::end_cards(&mut app.state.projects[0]);
+            (app.state.show_map, app.state.chat_open) = (false, false);
+            app.state.sidebar_open = false;
         }
         if demo && std::env::args().any(|arg| arg == "--popup") {
             let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
@@ -907,7 +928,7 @@ impl App {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
         app.sync_texts();
-        (app, Task::batch([recovered, start, check]))
+        (app, Task::batch([serving, recovered, start, check]))
     }
 
     /// Zoom of the whole window. Set `SUGENTO_SCALE=0.8` to fit more on screen.
@@ -917,6 +938,26 @@ impl App {
             .and_then(|raw| raw.parse::<f32>().ok())
             .unwrap_or(self.state.scale)
             .clamp(0.6, 1.6)
+    }
+
+    /// Starts the MCP server if it is switched on. Without it, agents use the
+    /// action block only.
+    fn start_mcp(&mut self) -> Task<Message> {
+        let wanted = std::env::var_os("SUGENTO_MCP").is_some_and(|set| set == "1");
+        let Some(folder) = store::folder().filter(|_| wanted && !self.demo) else {
+            return Task::none();
+        };
+        match mcp::Server::bind(folder.join("mcp")) {
+            Ok((server, listener)) => {
+                let serving = Task::run(server.serve(listener), Message::Mcp);
+                self.mcp = Some(server);
+                serving
+            }
+            Err(error) => {
+                self.notice = Some(format!("The MCP server did not start: {error}"));
+                Task::none()
+            }
+        }
     }
 
     fn theme(&self) -> Theme {
@@ -1137,7 +1178,7 @@ impl App {
     }
 
     /// How far the cards of a column are scrolled down.
-    pub fn lane_offset(&self, repo: usize, column: Kind) -> f32 {
+    pub fn lane_offset(&self, repo: usize, column: u64) -> f32 {
         self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
     }
 
@@ -1161,7 +1202,12 @@ impl App {
     /// Cards that just left this column of this repo: id, the time that
     /// decides its place, title, seconds since it left, and whether it is
     /// on its way to another column.
-    pub fn ghosts(&self, repo: usize, column: Kind) -> Vec<(u64, u64, String, f32, Option<Kind>)> {
+    #[allow(clippy::type_complexity)]
+    pub fn ghosts(
+        &self,
+        repo: usize,
+        column: u64,
+    ) -> Vec<(u64, u64, String, f32, Option<u64>, bool)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1173,6 +1219,7 @@ impl App {
                     g.title.clone(),
                     g.at.elapsed().as_secs_f32(),
                     g.to,
+                    g.shipped,
                 )
             })
             .collect()
@@ -1222,7 +1269,7 @@ impl App {
 
     /// Cards on their way to another column: repo, from, to, the card, how
     /// far the spark has flown and how far the card has opened (0 to 1).
-    pub fn hops(&self) -> Vec<(usize, Kind, Kind, u64, f32, f32)> {
+    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1230,7 +1277,7 @@ impl App {
             .filter_map(|g| {
                 let t = g.at.elapsed().as_secs_f32();
                 // A shipped card celebrates in its place instead of flying.
-                if g.to == Some(Kind::Shipped) {
+                if g.shipped {
                     return None;
                 }
                 Some((
@@ -1247,11 +1294,11 @@ impl App {
 
     /// Cards that were just merged: repo, the column they were in, the card
     /// and how far the celebration has come (0 to 1).
-    pub fn cheers(&self) -> Vec<(usize, Kind, u64, f32)> {
+    pub fn cheers(&self) -> Vec<(usize, u64, u64, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
-            .filter(|g| Some(g.project) == current && g.to == Some(Kind::Shipped))
+            .filter(|g| Some(g.project) == current && g.shipped)
             .map(|g| {
                 (
                     g.repo,
@@ -1265,7 +1312,7 @@ impl App {
 
     /// How brightly a column's title is lit because a card just arrived
     /// there (1 down to 0).
-    pub fn lane_flash(&self, repo: usize, column: Kind) -> f32 {
+    pub fn lane_flash(&self, repo: usize, column: u64) -> f32 {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1281,13 +1328,14 @@ impl App {
             for card in &project.cards {
                 let key = (pi, card.id);
                 live.insert(key);
-                let before = self.seen.insert(key, card.kind);
-                if self.watched && before != Some(card.kind) {
+                let at = project.column_for(card).map_or(0, |column| column.id);
+                let before = self.seen.insert(key, (at, card.kind));
+                if self.watched && before.map(|before| before.0) != Some(at) {
                     self.moved.insert(key, Instant::now());
                 }
                 if self.watched
-                    && let Some(old) = before
-                    && old != card.kind
+                    && let Some((old, kind)) = before
+                    && old != at
                 {
                     // The card shrinks into a spark in its old place.
                     let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
@@ -1295,7 +1343,8 @@ impl App {
                         project: pi,
                         repo: card.repo,
                         column: old,
-                        to: Some(card.kind),
+                        to: Some(at),
+                        shipped: card.kind == Kind::Shipped && kind != Kind::Shipped,
                         card: card.id,
                         updated,
                         title: card.title.clone(),
@@ -1318,12 +1367,13 @@ impl App {
         for key in gone {
             let column = self.seen.remove(&key);
             let face = self.faces.remove(&key);
-            if let (Some(column), Some((repo, title, updated))) = (column, face) {
+            if let (Some((column, _)), Some((repo, title, updated))) = (column, face) {
                 self.ghosts.push(Ghost {
                     project: key.0,
                     repo,
                     column,
                     to: None,
+                    shipped: false,
                     card: key.1,
                     updated,
                     title,
@@ -1619,6 +1669,7 @@ impl App {
                     told: Vec::new(),
                     metrics: Default::default(),
                     design: Default::default(),
+                    marks: Default::default(),
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -1647,6 +1698,7 @@ impl App {
         let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
         self.texts
             .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
+        ui::chat::sync(self);
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
@@ -1696,6 +1748,7 @@ impl App {
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
                     | Message::ChatMeasured(..)
+                    | Message::Chat(_)
                     | Message::PrTalk(..)
                     | Message::FitBoard
                     | Message::Zoom(_)
@@ -2527,8 +2580,9 @@ impl App {
                 if let Some(view) = &mut self.chat_rows {
                     view.measured(agent, key, height);
                 }
-                Task::none()
+                ui::chat::follow(self)
             }
+            Message::Chat(event) => ui::chat::update(self, event),
             Message::Send => self.send(),
             Message::Answer(id, text) => self.answer(id, &text),
             Message::Choose(id, question, button) => self.choose(id, question, button),
@@ -2566,6 +2620,7 @@ impl App {
                 }
                 self.poll_project(pi)
             }
+            Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
                 self.halt_all();
                 iced::exit()
@@ -3125,6 +3180,8 @@ impl App {
         }
         // Without its entry, late output of the turn is ignored.
         if let Some(turn) = self.turns.remove(&(pi, id)) {
+            // First, so nothing it calls from here on is carried out.
+            drop(turn.pass);
             // The tree dies before the task, which holds the pipes.
             turn.tree.kill();
             turn.handle.abort();
@@ -3381,6 +3438,10 @@ impl App {
             if project.archived(agent) {
                 continue;
             }
+            // An ended task runs again only when the user writes to it.
+            if project.rests(agent) {
+                continue;
+            }
             // No turn is started in a folder the last look did not find.
             if self.missing.contains_key(&agent.cwd) {
                 let why = format!("Its folder is missing: {}", agent.cwd.display());
@@ -3432,6 +3493,25 @@ impl App {
             let id = agent.id;
             resume::started(project, id, &notes, &mail);
             let agent = &project.agents[index];
+            self.last_turn += 1;
+            let number = self.last_turn;
+            // Only Claude Code is attached so far.
+            let server = self
+                .mcp
+                .as_ref()
+                .filter(|_| agent.spec.provider == Provider::Claude);
+            let owner = mcp::Owner {
+                project: pi,
+                agent: id,
+                turn: number,
+            };
+            let pass = match server.map(|server| server.pass(owner)).transpose() {
+                Ok(pass) => pass,
+                Err(error) => {
+                    self.notice = Some(format!("{} runs without tools: {error}", agent.name));
+                    None
+                }
+            };
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
@@ -3439,9 +3519,8 @@ impl App {
                 session: agent.session.clone(),
                 prompt,
                 full_access,
+                mcp: pass.as_ref().map(mcp::Pass::attach),
             };
-            self.last_turn += 1;
-            let number = self.last_turn;
             let tree = Tree::default();
             let (task, handle) = Task::run(runner::run(request, tree.clone()), move |event| {
                 Message::Run(pi, id, number, event)
@@ -3455,6 +3534,7 @@ impl App {
                     handle,
                     tree,
                     instructions,
+                    pass,
                 },
             );
             tasks.push(task);
@@ -3684,6 +3764,9 @@ impl App {
                 };
                 let target = agent.id;
                 roles::may_send(role, &agent.role)?;
+                if project.ended(agent) {
+                    return Err(format!("`{to}` has ended; use `reopen_card` first.").into());
+                }
                 if project.archived(agent) {
                     return Err(format!("`{to}` is closed: its folder was removed.").into());
                 }
@@ -3811,6 +3894,31 @@ impl App {
                     ..Default::default()
                 };
                 queue::add(project, item)?;
+            }
+            Action::FinishCard {
+                card,
+                outcome,
+                column,
+                summary,
+            } => {
+                let column = column.as_deref();
+                let worker = card_tools::finish(project, from, card, outcome, column, &summary)?;
+                self.halt(pi, worker, Halt::App);
+                self.reviews.abort(pi, card);
+            }
+            Action::ReopenCard {
+                card,
+                column,
+                reason,
+            } => {
+                card_tools::reopen(project, from, card, column.as_deref(), &reason)?;
+            }
+            Action::MoveCard {
+                card,
+                column,
+                reason,
+            } => {
+                card_tools::move_card(project, from, card, &column, reason.as_deref())?;
             }
             action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
                 card_design::apply(project, from, &action)?;
@@ -4149,7 +4257,7 @@ impl App {
             }
             card.pr = Some(pr.clone());
             let (_, label, fixable) = pr.placement();
-            if !fixable {
+            if !fixable || card.marks.ended.is_some() {
                 card.last_alert.clear();
             } else if card.last_alert != label && card.fix_attempts < max_fix {
                 card.last_alert = label.clone();
@@ -4331,7 +4439,8 @@ impl App {
             .cards
             .iter()
             // Closed cards keep their chat, so they are never trimmed.
-            .filter(|c| c.merged && !c.closed && c.repo == repo)
+            // Nor are the ones a lead ended.
+            .filter(|c| c.merged && !c.closed && c.marks.ended.is_none() && c.repo == repo)
             .map(|c| (c.updated, c.id))
             .collect();
         shipped.sort();
@@ -4670,6 +4779,8 @@ struct Turn {
     handle: iced::task::Handle,
     /// The tool's process and everything it starts.
     tree: Tree,
+    /// The turn's right to call the MCP server; dropped with the turn.
+    pass: Option<mcp::Pass>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
 }
@@ -4849,6 +4960,7 @@ fn spawn_worker(
         told: Vec::new(),
         metrics: metrics::Metrics::start(model::now()),
         design: Default::default(),
+        marks: Default::default(),
     });
     agent_note(
         project,
@@ -5048,6 +5160,73 @@ pub(crate) mod tests {
                 "[from system] worker:{card} finished when PR #5 merged; start a new worker to continue."
             )
         );
+    }
+
+    #[test]
+    fn an_ended_task_is_not_started_again_by_the_app() {
+        let (mut app, card, worker) = merged_app();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Cancelled,
+            column: None,
+            summary: "not needed".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        let project = &mut app.state.projects[0];
+        assert!(project.cards[0].marks.ended.is_some());
+        assert!(project.queue[0].cancelled);
+
+        let address = project.agent(worker).unwrap().name.clone();
+        let tell = Action::Tell {
+            to: address,
+            text: "go on".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![tell]);
+        let project = &mut app.state.projects[0];
+        assert!(project.agent(worker).unwrap().inbox.is_empty());
+        project.deliver(worker, "system", "fix the checks");
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, worker)));
+
+        // The user may still talk to it.
+        app.state.projects[0].deliver(worker, "user", "why?");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, worker)));
+    }
+
+    #[test]
+    fn an_ended_card_takes_no_alert_review_or_slot() {
+        let (mut app, card, worker) = merged_app();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        // Ended before its folder was made.
+        app.state.projects[0].agent_mut(worker).unwrap().ready = false;
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Failed,
+            column: None,
+            summary: "no".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        let mut pr = found(keep::Work::None, None).pr;
+        pr.branch = app.state.projects[0].cards[0].branch.clone();
+        pr.state = "OPEN".to_owned();
+        let _ = app.on_prs(0, 0, std::slice::from_ref(&pr));
+        let project = &mut app.state.projects[0];
+        let agent = project.agent_mut(worker).unwrap();
+        agent.ready = true;
+        assert!(agent.inbox.is_empty());
+        assert!(!review::wants_look(
+            &project.cards[0],
+            project.agent(worker)
+        ));
+        // A failing check asks nobody to fix it.
+        pr.checks_total = 1;
+        pr.checks_failed = 1;
+        let _ = app.on_prs(0, 0, &[pr]);
+        let project = &app.state.projects[0];
+        assert!(project.agent(worker).unwrap().inbox.is_empty());
+        assert_eq!(project.cards[0].fix_attempts, 0);
     }
 
     #[test]
