@@ -126,6 +126,12 @@ pub struct Agent {
     /// Extra info added to the next turn without starting one.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// What the running turn was told, until the tool is known to have it.
+    #[serde(default)]
+    pub unsent: Option<crate::outbox::Unsent>,
+    /// Actions that are still to be carried out.
+    #[serde(default)]
+    pub outbox: crate::outbox::Outbox,
     #[serde(skip)]
     pub busy: bool,
     #[serde(skip)]
@@ -163,6 +169,8 @@ impl Agent {
             transcript: Vec::new(),
             inbox: VecDeque::new(),
             notes: Vec::new(),
+            unsent: None,
+            outbox: Default::default(),
             busy: false,
             activity: String::new(),
             turn_text: String::new(),
