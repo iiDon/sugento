@@ -871,7 +871,7 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
         let name = folder_name(folder);
         let title = if ask.commands {
             format!(
-                "{name}: approve shell commands that run on this computer, env variables and `.claude` files?"
+                "{name}: approve shell commands, env variables, permission rules and `.claude` files?"
             )
         } else {
             format!("{name}: approve `.claude` skills, commands and agents?")
