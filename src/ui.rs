@@ -438,26 +438,34 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
         .into()
 }
 
+/// The folded usage line: each tool with its fullest meter. A tool with no
+/// meters (not read yet, or failed) shows only its name, never "0%".
+fn folded_usage(usage: &[crate::usage::ToolUsage]) -> String {
+    let parts: Vec<String> = usage
+        .iter()
+        .map(
+            |u| match u.meters.iter().map(|m| m.percent).reduce(f32::max) {
+                Some(top) => format!("{} {}%", u.tool, top.clamp(0.0, 100.0).round()),
+                None => u.tool.to_owned(),
+            },
+        )
+        .collect();
+    parts.join(" · ")
+}
+
 /// How full each subscription is: one bar per limit, and when it resets.
 fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
     if folded {
         // One line: the fullest meter of each tool, cut with an ellipsis
         // (never silently clipped) when the sidebar is narrow.
-        let all: Vec<String> = app
-            .usage
-            .iter()
-            .map(|u| {
-                let top = u.meters.iter().map(|m| m.percent).fold(0.0, f32::max);
-                format!("{} {}%", u.tool, top.clamp(0.0, 100.0).round())
-            })
-            .collect();
+        let all = folded_usage(&app.usage);
         // Room beside the clock, the "PLAN USAGE" label and the padding.
         let room = (((app.state.sidebar - 190.0) / 6.0) as usize).max(6);
         let line = row![
             icon(Icon::Clock, 12.0, MUTED),
             text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED),
             space::horizontal(),
-            text(cut_cells(&all.join(" · "), room).into_owned())
+            text(cut_cells(&all, room).into_owned())
                 .size(SMALL)
                 .color(MUTED)
                 .wrapping(text::Wrapping::None),
@@ -981,6 +989,9 @@ fn mcp_card<'a>(
 /// The least height the project list keeps when cards are pinned under it.
 const MIN_LIST: f32 = 220.0;
 
+/// Spare pixels asked for on top of `MIN_LIST` to cover wrong card guesses.
+const ESTIMATE_MARGIN: f32 = 40.0;
+
 /// How the sidebar spends its height.
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum SideLayout {
@@ -993,22 +1004,26 @@ enum SideLayout {
 }
 
 /// Picks the layout from the free height and the height of the cards.
-/// The list keeps `MIN_LIST`; the cards give way first.
+/// The list keeps `MIN_LIST`; the cards give way first. The card heights are
+/// guesses, so `ESTIMATE_MARGIN` extra room is asked for before pinning: a
+/// card that renders a little taller than its guess still leaves the list its
+/// minimum, and when in doubt the whole sidebar scrolls instead.
 fn side_layout(height: f32, cards: f32, cards_folded: f32) -> SideLayout {
-    if height - cards >= MIN_LIST {
+    let need = MIN_LIST + ESTIMATE_MARGIN;
+    if height - cards >= need {
         SideLayout::Pinned
-    } else if height - cards_folded >= MIN_LIST {
+    } else if height - cards_folded >= need {
         SideLayout::PinnedFolded
     } else {
         SideLayout::Scroll
     }
 }
 
-// Card heights in pixels. They are measured once by eye and rounded UP on
-// purpose: a too-big guess only folds the usage card a little early, while a
-// too-small one would squeeze the project list. The test
-// `the_list_keeps_its_minimum_for_every_mix_of_cards` fails if the guesses
-// ever let the list drop under `MIN_LIST`.
+// Card heights in pixels. They are guesses made by eye and rounded UP: a
+// too-big guess only folds the usage card a little early. A guess that is
+// too small is absorbed by `ESTIMATE_MARGIN` in `side_layout`. The test
+// `the_list_keeps_its_minimum_for_every_mix_of_cards` checks only the
+// arithmetic on these numbers, not how tall a card really renders.
 const CARD_GAP: f32 = 10.0;
 const UPDATE_CARD: f32 = 120.0;
 const DEMO_CARD: f32 = 130.0;
@@ -1201,7 +1216,6 @@ fn min_board(columns: usize) -> f32 {
     columns.max(1) as f32 * (MIN_COLUMN + 1.0) + 1.0
 }
 
-/// `title` cut to at most `max` characters, ending in an ellipsis if cut.
 /// How many text cells a character takes: wide characters (CJK, Hangul,
 /// full-width forms, emoji) take two, joiners and marks take none.
 fn cells(c: char) -> usize {
@@ -1274,6 +1288,7 @@ fn cut_cells(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
     format!("{}\u{2026}", title[..end].trim_end()).into()
 }
 
+/// `title` cut to at most `max` characters, ending in an ellipsis if cut.
 fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
     if title.chars().count() <= max {
         return title.into();
@@ -6172,12 +6187,17 @@ mod tests {
     #[test]
     fn the_sidebar_list_keeps_its_height_and_the_cards_give_way() {
         assert_eq!(side_layout(900.0, 300.0, 100.0), SideLayout::Pinned);
+        // The margin: exactly MIN_LIST of room is not enough to pin.
+        assert_eq!(side_layout(520.0, 300.0, 100.0), SideLayout::PinnedFolded);
         assert_eq!(side_layout(500.0, 300.0, 100.0), SideLayout::PinnedFolded);
         assert_eq!(side_layout(300.0, 300.0, 100.0), SideLayout::Scroll);
         // Never pins when the list would get less than MIN_LIST.
         for h in [100.0, 250.0, 400.0, 700.0, 1200.0] {
             if side_layout(h, 350.0, 80.0) != SideLayout::Scroll {
-                assert!(h - 350.0 >= MIN_LIST || h - 80.0 >= MIN_LIST);
+                assert!(
+                    h - 350.0 >= MIN_LIST + ESTIMATE_MARGIN
+                        || h - 80.0 >= MIN_LIST + ESTIMATE_MARGIN
+                );
             }
         }
     }
@@ -6203,9 +6223,11 @@ mod tests {
                     for h in (0..1600).step_by(10) {
                         let h = h as f32;
                         match side_layout(h, whole, folded) {
-                            SideLayout::Pinned => assert!(h - whole >= MIN_LIST),
-                            SideLayout::PinnedFolded => assert!(h - folded >= MIN_LIST),
-                            SideLayout::Scroll => assert!(h - folded < MIN_LIST),
+                            SideLayout::Pinned => assert!(h - whole >= MIN_LIST + ESTIMATE_MARGIN),
+                            SideLayout::PinnedFolded => {
+                                assert!(h - folded >= MIN_LIST + ESTIMATE_MARGIN)
+                            }
+                            SideLayout::Scroll => assert!(h - folded < MIN_LIST + ESTIMATE_MARGIN),
                         }
                     }
                 }
@@ -6214,13 +6236,38 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_without_meters_shows_no_percent_when_folded() {
+        let meter = |percent| crate::usage::Meter {
+            label: "5h".to_owned(),
+            percent,
+            resets: None,
+        };
+        let tool = |tool, meters| crate::usage::ToolUsage {
+            tool,
+            plan: String::new(),
+            meters,
+            note: None,
+        };
+        let line = folded_usage(&[
+            tool("Claude", vec![meter(12.0), meter(62.4)]),
+            tool("Codex", vec![]),
+        ]);
+        assert_eq!(line, "Claude 62% · Codex");
+        assert!(!line.contains("0%"));
+        assert_eq!(folded_usage(&[]), "");
+    }
+
+    #[test]
     fn no_cards_means_the_list_gets_all_the_room() {
         let (whole, folded) = cards_estimate(&CardsIn::default());
         assert_eq!((whole, folded), (0.0, 0.0));
         // Zero or one project: the list needs no more than MIN_LIST.
-        assert_eq!(side_layout(MIN_LIST, whole, folded), SideLayout::Pinned);
         assert_eq!(
-            side_layout(MIN_LIST - 1.0, whole, folded),
+            side_layout(MIN_LIST + ESTIMATE_MARGIN, whole, folded),
+            SideLayout::Pinned
+        );
+        assert_eq!(
+            side_layout(MIN_LIST + ESTIMATE_MARGIN - 1.0, whole, folded),
             SideLayout::Scroll
         );
         let lone = CardsIn {
@@ -6230,7 +6277,7 @@ mod tests {
         let (whole, folded) = cards_estimate(&lone);
         assert_eq!(whole, folded);
         assert_eq!(
-            side_layout(MIN_LIST + whole, whole, folded),
+            side_layout(MIN_LIST + ESTIMATE_MARGIN + whole, whole, folded),
             SideLayout::Pinned
         );
     }
