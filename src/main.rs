@@ -288,7 +288,12 @@ fn main() -> iced::Result {
                 .show();
             return Ok(());
         }
-        Some(Ok(lock)) => lock,
+        Some(Ok(lock::Taken::Without(text))) => {
+            // Shown in the app after it starts.
+            let _ = lock::NOTICE.set(text);
+            None
+        }
+        Some(Ok(taken)) => taken.lock(),
         None => None,
     };
     iced::application(App::boot, App::update, App::view)
@@ -835,6 +840,7 @@ impl App {
         for project in &mut state.projects {
             project.ensure_columns();
         }
+        let lock_notice = lock::NOTICE.get().cloned();
         let mut app = Self {
             state,
             form: None,
@@ -847,7 +853,7 @@ impl App {
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
-            notice: None,
+            notice: lock_notice,
             focus: None,
             settings: None,
             tools: setup::tools(),
