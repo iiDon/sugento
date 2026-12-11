@@ -153,21 +153,9 @@ fn every(minutes: u32) -> Duration {
 }
 
 /// True when the user stopped this agent and has not written to it since. A
-/// check never wakes it or reports it.
-///
-/// Stand-in, replaced by #86 (the shared stop rule). With `resume`'s `stopped`
-/// flag, the stuck interrupt below must clear it again.
+/// check never wakes it or reports it. #86 will make this the shared rule.
 fn stopped_by_user(agent: &Agent) -> bool {
-    agent
-        .transcript
-        .iter()
-        .rev()
-        .find_map(|entry| match entry.who {
-            Who::User => Some(false),
-            Who::System if entry.text == "Stopped by you." => Some(true),
-            _ => None,
-        })
-        .unwrap_or(false)
+    agent.resume.stopped
 }
 
 /// True when the user cancelled the task of this issue and has not written to
@@ -446,6 +434,8 @@ impl App {
             let turn = self.watch.busy.remove(&(pi, agent)).map_or(0, |b| b.0);
             self.interrupt(pi, agent);
             if let Some(agent) = self.state.projects[pi].agent_mut(agent) {
+                // This was the app's interrupt, not a stop by the user.
+                agent.resume.stopped = false;
                 agent.notes.push(
                     "The app stopped your last turn: it ran for over 10 minutes with mail waiting. Read the mail, then carry on.".to_owned(),
                 );
@@ -690,10 +680,7 @@ mod tests {
     }
 
     fn stop(project: &mut Project, id: AgentId) {
-        project
-            .agent_mut(id)
-            .unwrap()
-            .push(Who::System, "Stopped by you.");
+        project.agent_mut(id).unwrap().resume.stopped = true;
     }
 
     #[test]
@@ -705,7 +692,7 @@ mod tests {
                 "user wrote to the stopped lead since",
                 |p| {
                     stop(p, p.agents[1].id);
-                    p.agents[1].push(Who::User, "carry on");
+                    p.agents[1].resume.wake();
                 },
                 true,
             ),
@@ -722,7 +709,7 @@ mod tests {
                 "user wrote to it since",
                 |p| {
                     stop(p, WORKER);
-                    p.agents[2].push(Who::User, "carry on");
+                    p.agents[2].resume.wake();
                 },
                 true,
             ),
