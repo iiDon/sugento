@@ -1,6 +1,6 @@
 # Builds the downloads for every system and publishes them as a release.
 # Starts when a tag such as v0.10.10 is pushed. "Run workflow" by hand only
-# builds, to try the packaging without publishing anything.
+# builds and checks, to try the packaging without publishing anything.
 name: Release
 on:
   push:
@@ -108,18 +108,33 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Runs by hand too, to test the checksum list. Only the steps marked with
+  # the tag condition publish anything.
   publish:
-    if: startsWith(github.ref, 'refs/tags/')
     needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: git fetch --tags --force
+        if: startsWith(github.ref, 'refs/tags/')
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: List the checksums
+        run: |
+          # The app's updater checks its download against this list. It is
+          # written outside dist first, so it does not list itself.
+          (cd dist && sha256sum -- *) > SHA256SUMS.txt
+          mv SHA256SUMS.txt dist/
+          cat dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          # The files the updater downloads must all be listed.
+          for name in sugento-windows-x64.exe sugento-macos-arm64 sugento-macos-x64 Sugento-linux-x86_64.AppImage; do
+            grep -qE " \*?$name\$" dist/SHA256SUMS.txt || { echo "$name is not in SHA256SUMS.txt"; exit 1; }
+          done
       - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

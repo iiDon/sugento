@@ -30,6 +30,8 @@ raw-window-handle = "0.6"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 # Save pasted images as PNG files.
 png = "0.18"
+# Check an update's download against the release's SHA-256 list.
+sha2 = { version = "0.11", default-features = false }
 
 [build-dependencies]
 # Puts the app icon into the Windows executable.
