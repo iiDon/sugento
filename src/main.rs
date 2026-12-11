@@ -4103,6 +4103,16 @@ impl App {
                     .map_err(|why| format!("`move_column` was refused: {why}"))?;
                 column_actions::tell_leads(project);
             }
+            Action::SuggestColumn { spec, why } => {
+                let mail = column_actions::suggestion(&spec, &why)
+                    .map_err(|why| format!("`suggest_column` was refused: {why}"))?;
+                let chief = project
+                    .chief()
+                    .map(|a| a.id)
+                    .ok_or("There is no orchestrator.")?;
+                project.deliver(chief, &from_name, &mail);
+                self.note_pulse(pi, from, chief);
+            }
             Action::RemoveColumn { column } => {
                 column_actions::remove(project, &column)
                     .map_err(|why| format!("`remove_column` was refused: {why}"))?;

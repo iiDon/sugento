@@ -60,7 +60,7 @@ fn build(project: &Project, agent: &Agent, peers: &str) -> String {
     let role = match &agent.role {
         Role::Chief => format!("{}{HANDOUT}", chief(project)),
         Role::Lead { repo } => format!(
-            "{}{HANDOUT}{}",
+            "{}{HANDOUT}{LEAD_COLUMNS}{}",
             lead(project, *repo),
             worker_limit(project, *repo)
         ),
@@ -178,6 +178,12 @@ Repos:\n{repos}",
         project.name
     )
 }
+
+/// How a team lead asks for a column.
+const LEAD_COLUMNS: &str = "
+## The board
+The orchestrator owns the columns; you keep your cards in the column that matches what is happening. If one is missing, ask: {\"do\":\"suggest_column\",\"name\":\"Releasing\",\"meaning\":\"The release is being built.\",\"kind\":\"done\",\"why\":\"one line\"}. Kinds: needs-user, working, review, done.
+";
 
 fn lead(project: &Project, repo: usize) -> String {
     let Some(repo_info) = project.repos.get(repo) else {

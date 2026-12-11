@@ -319,6 +319,20 @@ pub fn remove(project: &mut Project, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `suggest_column`: a lead's idea as mail for the orchestrator.
+pub fn suggestion(spec: &Spec, why: &str) -> Result<String, String> {
+    if spec.name.trim().is_empty() || why.trim().is_empty() {
+        return Err("a suggestion needs a `name` and a `why`.".to_owned());
+    }
+    Ok(format!(
+        "I suggest a column `{}` (kind: {}): {} Why: {} Add it with `add_column`, or answer me with a short no and the reason.",
+        spec.name.trim(),
+        spec.kind.trim(),
+        spec.meaning.trim(),
+        why.trim()
+    ))
+}
+
 /// Tells the team leads what the columns are now, with their next message:
 /// it is not worth a turn of its own.
 pub fn tell_leads(project: &mut Project) {
@@ -555,6 +569,13 @@ mod tests {
                 .map(|c| c.name.as_str()),
             Some("Writing code")
         );
+    }
+
+    #[test]
+    fn a_suggestion_says_why() {
+        let mail = suggestion(&spec("Releasing", "done"), "Releases take an hour.").unwrap();
+        assert!(mail.contains("`Releasing` (kind: done)") && mail.contains("take an hour"));
+        assert!(suggestion(&spec("Releasing", "done"), " ").is_err());
     }
 
     #[test]

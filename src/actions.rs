@@ -84,6 +84,13 @@ pub enum Action {
     },
     /// Orchestrator only. Its cards move to a column of the same kind.
     RemoveColumn { column: String },
+    /// Team leads only: ask the orchestrator for a new column.
+    SuggestColumn {
+        #[serde(flatten)]
+        spec: Spec,
+        #[serde(default)]
+        why: String,
+    },
     /// A decision only the human can make.
     AskUser {
         text: String,
@@ -150,6 +157,7 @@ fn label(action: &Action) -> String {
         Action::RenameColumn { name, .. } => format!("renamed column: {name}"),
         Action::MoveColumn { column, .. } => format!("moved column: {column}"),
         Action::RemoveColumn { column } => format!("removed column: {column}"),
+        Action::SuggestColumn { spec, .. } => format!("suggested column: {}", spec.name),
         Action::FinishCard { card, outcome, .. } => {
             format!("ended card {card}: {}", outcome.word().to_lowercase())
         }
