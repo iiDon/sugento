@@ -2968,6 +2968,7 @@ impl App {
             // Its folder may still be gone, so it is made again.
             if let Some(agent) = project.agent_mut(id) {
                 agent.ready = false;
+                self.missing.remove(&agent.cwd);
             }
             let remake = self.retry(id);
             let carry_on = self.answer(id, "Please try again and finish your task.");
@@ -4072,6 +4073,31 @@ pub(crate) mod tests {
         let project = &app.state.projects[0];
         assert_eq!(project.cards.len(), 1);
         assert_eq!(project.queue[0].card, Some(project.cards[0].id));
+    }
+
+    #[test]
+    fn a_closed_card_runs_nothing_until_retry() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        app.state.current = Some(0);
+        let id = app.state.projects[0].cards[0].worker;
+        app.state.projects[0].cards[0].closed = true;
+        app.state.projects[0].cards[0].merged = true;
+        app.state.projects[0].agent_mut(id).unwrap().ready = true;
+
+        let cwd = app.state.projects[0].agent(id).unwrap().cwd.clone();
+        app.missing.insert(cwd.clone(), 0);
+        app.state.projects[0].deliver(id, "lead:web", "hello");
+        let _ = app.after_change(0);
+        assert!(!app.state.projects[0].agent(id).unwrap().busy);
+
+        let _ = app.update(Message::Retry(id));
+        let project = &app.state.projects[0];
+        assert!(!project.cards[0].closed && !project.cards[0].merged);
+        // Its folder is made first; the message waits for it.
+        let agent = project.agent(id).unwrap();
+        assert!(!agent.ready && !agent.inbox.is_empty());
+        assert!(!app.missing.contains_key(&cwd));
     }
 
     #[test]
