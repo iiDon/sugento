@@ -8,8 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::actions::Action;
-use crate::model::{AgentId, Card, Project, Role};
-use crate::queue;
+use crate::model::{Agent, AgentId, Card, Project, Role};
+use crate::{chatlog, metrics, queue, stream};
 
 pub const MAX_STEPS: usize = 12;
 pub const MAX_WORDS: usize = 6;
@@ -178,6 +178,92 @@ pub fn current(steps: &[Step]) -> String {
         ""
     };
     format!("Step {} of {count}{failed}: {}", index + 1, step.title)
+}
+
+/// A running agent that sent nothing for this long is quiet.
+pub const QUIET_AFTER: u64 = 10 * 60;
+
+/// How long the card's running agent has sent nothing, once that is long
+/// enough to say so. Only a marker: nudging is `heartbeat`'s work.
+pub fn quiet_for(card: &Card, agent: &Agent, now: u64) -> Option<u64> {
+    let over = card.is_finished() || card.merged || card.closed;
+    if over || !agent.busy || agent.stopped_by_user || agent.heard == 0 {
+        return None;
+    }
+    Some(now.saturating_sub(agent.heard)).filter(|&silent| silent >= QUIET_AFTER)
+}
+
+/// What the agent did last in the running turn, in the chat's words. Never
+/// what a tool was given or gave back: a command shows only its name.
+pub fn activity(agent: &Agent) -> Option<String> {
+    if !agent.busy || agent.stopped_by_user || agent.activity.is_empty() {
+        return None;
+    }
+    let step = match agent.activity.strip_prefix("Running ") {
+        Some(command) => format!("Running {}", command_name(command)),
+        None => agent.activity.clone(),
+    };
+    let over = agent
+        .rows
+        .last()
+        .filter(|row| row.state != stream::State::Running && agent.activity != "Thinking");
+    Some(match over {
+        Some(row) => chatlog::plain(&step, row.state == stream::State::Failed),
+        None => step,
+    })
+}
+
+/// The program a command runs, with its subcommand for a few well known
+/// ones. Arguments can hold secrets, so they are left out.
+fn command_name(command: &str) -> String {
+    const UNKNOWN: &str = "a command";
+    const WITH_SUBCOMMAND: [&str; 10] = [
+        "cargo", "dotnet", "docker", "gh", "git", "go", "make", "npm", "pnpm", "yarn",
+    ];
+    let plain = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    for part in command.trim_end_matches('\u{2026}').split(['&', ';', '|']) {
+        let mut words = part.split_whitespace().peekable();
+        while let Some(set) = words.next_if(|word| word.contains('=')) {
+            // A quoted value may go on in the next words.
+            if set.contains(['"', '\'']) {
+                return UNKNOWN.to_owned();
+            }
+        }
+        let Some(first) = words.next() else { continue };
+        // A quoted path may be cut in the middle.
+        if first.contains(['"', '\'']) {
+            break;
+        }
+        let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        let program = program.strip_suffix(".exe").unwrap_or(program);
+        if program == "cd" {
+            continue;
+        }
+        if !plain(program) {
+            break;
+        }
+        let sub = words.next().filter(|word| {
+            WITH_SUBCOMMAND.contains(&program)
+                && word.starts_with(|c: char| c.is_ascii_lowercase())
+                && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        });
+        return match sub {
+            Some(sub) => format!("{program} {sub}"),
+            None => program.to_owned(),
+        };
+    }
+    UNKNOWN.to_owned()
+}
+
+/// "in Building 12m": how long a card has been in its column. `since` is 0
+/// when that is not known.
+pub fn in_column(column: &str, since: u64, now: u64) -> Option<String> {
+    (since > 0).then(|| format!("in {column} {}", metrics::span(now.saturating_sub(since))))
 }
 
 /// The card the sender may change. Who the sender is decides; `card` only
@@ -406,6 +492,96 @@ mod tests {
         run(&mut app, RunEvent::Finished { error: None });
         let agent = app.state.projects[0].agent(t.worker).unwrap();
         assert!(agent.silent);
+    }
+
+    /// A running worker that was last heard at second 1000.
+    fn running(t: &mut Team) -> (Card, Agent) {
+        let mut card = t.project.cards[0].clone();
+        (card.done, card.finished) = (false, Some(false));
+        (card.merged, card.closed) = (false, false);
+        let mut agent = t.project.agent(t.worker).unwrap().clone();
+        (agent.busy, agent.stopped_by_user, agent.heard) = (true, false, 1000);
+        (card, agent)
+    }
+
+    #[test]
+    fn ten_silent_minutes_make_a_running_card_quiet() {
+        let (card, agent) = running(&mut team());
+        assert_eq!(quiet_for(&card, &agent, 1000 + QUIET_AFTER - 1), None);
+        assert_eq!(
+            quiet_for(&card, &agent, 1000 + QUIET_AFTER),
+            Some(QUIET_AFTER)
+        );
+    }
+
+    #[test]
+    fn a_finished_closed_or_stopped_card_is_never_quiet() {
+        let (card, agent) = running(&mut team());
+        let late = 1000 + QUIET_AFTER;
+        for change in [
+            |c: &mut Card| c.done = true,
+            |c: &mut Card| c.finished = Some(true),
+            |c: &mut Card| c.merged = true,
+            |c: &mut Card| c.closed = true,
+        ] {
+            let mut card = card.clone();
+            change(&mut card);
+            assert_eq!(quiet_for(&card, &agent, late), None);
+        }
+        for change in [
+            |a: &mut Agent| a.busy = false,
+            |a: &mut Agent| a.stopped_by_user = true,
+            // Loaded from disk: nothing was heard yet.
+            |a: &mut Agent| a.heard = 0,
+        ] {
+            let mut agent = agent.clone();
+            change(&mut agent);
+            assert_eq!(quiet_for(&card, &agent, late), None);
+        }
+    }
+
+    #[test]
+    fn the_activity_follows_the_stream_and_ends_with_the_turn() {
+        let (_, mut agent) = running(&mut team());
+        agent.activity = "Editing ui.rs".to_owned();
+        agent.rows = stream::parse(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Edit","input":{}}]}}"#,
+        );
+        assert_eq!(activity(&agent).as_deref(), Some("Editing ui.rs"));
+        agent.rows[0].state = stream::State::Done;
+        assert_eq!(activity(&agent).as_deref(), Some("Edited ui.rs"));
+        agent.rows[0].state = stream::State::Failed;
+        assert_eq!(activity(&agent).as_deref(), Some("Tried to edit ui.rs"));
+        agent.activity = "Thinking".to_owned();
+        assert_eq!(activity(&agent).as_deref(), Some("Thinking"));
+        agent.busy = false;
+        assert_eq!(activity(&agent), None);
+    }
+
+    #[test]
+    fn a_command_shows_its_name_and_nothing_it_was_given() {
+        for (command, shown) in [
+            ("cargo test --all", "cargo test"),
+            ("cd \"C:/a b\" && git push -u origin x", "git push"),
+            ("TOKEN=abc123 curl https://x.test", "curl"),
+            ("$env:KEY=1; npm run build", "npm run"),
+            ("mytool login hunter2", "mytool"),
+            ("PASSWORD=\"my secret\" deploy", "a command"),
+            ("git -C /srv/secret status", "git"),
+            ("\"C:/Program Files/x.exe\" key", "a command"),
+            ("", "a command"),
+        ] {
+            assert_eq!(command_name(command), shown, "{command}");
+        }
+    }
+
+    #[test]
+    fn the_time_in_a_column_is_said_in_words() {
+        assert_eq!(
+            in_column("Building", 100, 100 + 12 * 60).as_deref(),
+            Some("in Building 12m")
+        );
+        assert_eq!(in_column("Building", 0, 100), None);
     }
 
     #[test]
