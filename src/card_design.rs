@@ -303,7 +303,7 @@ fn card_for(project: &mut Project, from: AgentId, card: Option<u64>) -> Result<&
 
 /// One plain line: no control characters, nothing that reorders or hides
 /// text, single spaces.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let kept: String = text
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
