@@ -19,6 +19,9 @@ pub struct PastedImage {
     pub rgba: Vec<u8>,
     /// A small copy for the message box, made once.
     pub thumb: Handle,
+    /// The file it was saved to, when it came back from a held message.
+    /// Such an image is sent from that file, not saved again.
+    pub saved: Option<PathBuf>,
 }
 
 /// The longest side of the small copy: twice what is shown, for sharp screens.
@@ -41,6 +44,7 @@ impl PastedImage {
             height,
             rgba,
             thumb: Handle::from_rgba(small_width, small_height, small),
+            saved: None,
         }
     }
 }
@@ -152,7 +156,17 @@ pub fn load_saved(path: &Path, folder: &Path) -> Option<PastedImage> {
         return None;
     }
     bytes.truncate(info.buffer_size());
-    Some(PastedImage::new(info.width, info.height, bytes))
+    let mut image = PastedImage::new(info.width, info.height, bytes);
+    image.saved = Some(path.to_path_buf());
+    Some(image)
+}
+
+/// Deletes a saved image file. Only the app's own images in `folder` are
+/// touched; anything else is left alone.
+pub fn discard(path: &Path, folder: &Path) {
+    if is_saved_image(path, folder) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The small picture of a saved image, read back from its file (for images
