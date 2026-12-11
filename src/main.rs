@@ -7,6 +7,7 @@
 
 mod actions;
 mod add_repo;
+mod card_design;
 mod chatlog;
 mod demo;
 mod events;
@@ -1594,6 +1595,7 @@ impl App {
                     review: Default::default(),
                     told: Vec::new(),
                     metrics: Default::default(),
+                    design: Default::default(),
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -3442,6 +3444,14 @@ impl App {
                     }
                 }
                 agent.activity = "Thinking".to_owned();
+                // Steps show while the agent works. The end of the turn does
+                // them again, in order, and reports what was refused.
+                for action in actions::parse(&text).0 {
+                    let _ = card_design::apply(project, id, &action);
+                }
+                let Some(agent) = project.agent_mut(id) else {
+                    return Task::none();
+                };
                 // Save its actions at once; they are carried out when the turn ends.
                 let stored = agent.outbox.store(actions::parse(&agent.turn_text).0);
                 project.refresh_cards();
@@ -3493,7 +3503,10 @@ impl App {
                     resume::succeeded(project, id);
                 }
                 let (found, problems) = actions::parse(&text);
-                let silent = broke.is_none() && found.is_empty() && problems.is_empty();
+                // Showing steps is no last word.
+                let silent = broke.is_none()
+                    && found.iter().all(card_design::is_step)
+                    && problems.is_empty();
                 for problem in problems {
                     agent_note(project, id, &problem);
                 }
@@ -3569,6 +3582,12 @@ impl App {
                         Some(target) if target != from => {
                             let reply_to = answers(project, from, target);
                             project.deliver_reply(target, &from_name, &text, reply_to);
+                            // It now waits for the one it reports to.
+                            if project.parent_of(from) == Some(target)
+                                && let Some(agent) = project.agent_mut(from)
+                            {
+                                agent.reported = true;
+                            }
                             self.note_pulse(pi, from, target);
                         }
                         _ => {
@@ -3691,6 +3710,11 @@ impl App {
                     };
                     if let Err(note) = queue::add(project, item) {
                         agent_note(project, from, &note);
+                    }
+                }
+                Action::SetSteps { .. } | Action::UpdateStep { .. } => {
+                    if let Err(why) = card_design::apply(project, from, &action) {
+                        agent_note(project, from, &why);
                     }
                 }
             }
@@ -4538,6 +4562,7 @@ fn spawn_worker(
         review: Default::default(),
         told: Vec::new(),
         metrics: metrics::Metrics::start(model::now()),
+        design: Default::default(),
     });
     agent_note(
         project,
@@ -4657,6 +4682,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn telling_the_lead_means_waiting_for_the_lead() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let worker = project.cards[0].worker;
+        let lead = project.lead_of(0).unwrap().name.clone();
+        let agent = project.agent_mut(worker).unwrap();
+        agent.ready = true;
+        agent.inbox.clear();
+        let tell = actions::Action::Tell {
+            to: lead.clone(),
+            text: "Which API?".into(),
+        };
+        let _ = app.apply_actions(0, worker, vec![tell]);
+        let project = &app.state.projects[0];
+        assert!(matches!(
+            status::of_card(project, &project.cards[0]),
+            status::State::WaitingFor { name, .. } if name == lead
+        ));
+    }
+
+    #[test]
     fn a_report_finishes_the_task_for_good() {
         let mut app = queue_app(0);
         let _ = app.start_queued(0);
@@ -4727,7 +4774,7 @@ pub(crate) mod tests {
         let worker = project.agent(project.cards[0].worker).unwrap();
         let state = status::of_card(project, &project.cards[0]);
         assert!(worker.error.contains("failed 3 times"));
-        assert!(state.needs_you());
+        assert_eq!(state.attention(), Some(status::Attention::Problem));
         let _ = app.on_worktree(0, last, Err("again".to_owned()));
         assert_eq!(breaker_mail(&app), 1);
     }

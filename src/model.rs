@@ -430,6 +430,9 @@ pub struct Card {
     /// Time and tokens spent on the task.
     #[serde(default)]
     pub metrics: crate::metrics::Metrics,
+    /// What the agents put on the card: steps and more.
+    #[serde(default)]
+    pub design: crate::card_design::Design,
 }
 
 impl Card {
