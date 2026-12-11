@@ -694,3 +694,22 @@ fn ask_refuses_an_empty_or_endless_question_and_a_stopped_agent() {
     assert!(crate::question::pending(agent).is_none());
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_worker_gets_the_repo_servers_unless_the_project_says_sugento_only() {
+    for only in [false, true] {
+        let (mut app, folder) = app(if only { "only" } else { "repo" });
+        let (_, worker, _) = team(&mut app);
+        let repo = folder.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let file = r#"{"mcpServers": {"db": {"command": "x"}}}"#;
+        std::fs::write(repo.join(".mcp.json"), file).unwrap();
+        let project = &mut app.state.projects[0];
+        project.full_access = true;
+        project.sugento_tools_only = only;
+        project.repos[0].path = repo.clone();
+        let _ = start(&mut app, worker);
+        assert_eq!(app.mcp_asks.contains_key(&repo), !only);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}

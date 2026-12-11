@@ -407,6 +407,8 @@ pub enum Message {
     SetWorkers(String),
     SaveSettings,
     ToggleAccess,
+    /// Whether workers also get their repo's `.mcp.json`.
+    ToggleProjectTools,
     /// The user's yes to a repo's `.mcp.json`: the repo folder and SHA-256.
     ApproveMcp(PathBuf, String),
     /// Show all of a long `.mcp.json` before it can be approved: its hash.
@@ -1049,6 +1051,11 @@ impl App {
         if !self.demo {
             self.save_failed.set(!store::save(&self.state));
         }
+    }
+
+    /// Is Sugento's MCP server running?
+    pub fn has_tools(&self) -> bool {
+        self.mcp.is_some()
     }
 
     pub fn project(&self) -> Option<&Project> {
@@ -2386,6 +2393,10 @@ impl App {
                 Task::none()
             }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
+            Message::ToggleProjectTools => {
+                self.mcp_asks.clear();
+                self.edit_project(|p| p.sugento_tools_only = !p.sugento_tools_only)
+            }
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
@@ -3613,6 +3624,7 @@ impl App {
             // A worker also gets its repo's own servers.
             if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
                 && let Some(found) = project.repos.get(*repo)
+                && !project.sugento_tools_only
             {
                 let approved = found.mcp_approved.as_deref();
                 let load = mcp::project::check(&found.path, approved, full_access);
@@ -4745,6 +4757,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         cards: Vec::new(),
         chief_spec: chief_spec.clone(),
         worker_specs,
+        sugento_tools_only: false,
         full_access: form.full_access,
         next_id: 0,
         last_mail: 0,

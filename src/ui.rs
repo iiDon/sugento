@@ -5319,7 +5319,14 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             "Full access",
             "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
             switch(project.full_access, Message::ToggleAccess),
-        )],
+        )]
+        .extend(app.has_tools().then(|| {
+            setting(
+                "Project tools for workers",
+                "On: a worker with full access also gets the MCP servers of its repo's `.mcp.json`, after you approve the file. The orchestrator and team leads never do, and nobody gets your own servers.",
+                switch(!project.sugento_tools_only, Message::ToggleProjectTools),
+            )
+        })),
         5 => column![
             metrics_table(project),
             text("Message: waiting to start, for a message or for you. Review: waiting for review or merge. A + after tokens means some replies gave no count, so the real number is higher. Team leads and the orchestrator are not counted.")

@@ -187,6 +187,7 @@ pub fn state() -> State {
         chief_spec: spec("fable"),
         worker_specs: vec![spec("haiku"), spec("sonnet")],
         full_access: false,
+        sugento_tools_only: false,
         next_id: 0,
         last_mail: 0,
         max_running: 5,

@@ -535,6 +535,10 @@ pub struct Project {
     pub worker_specs: Vec<ModelSpec>,
     /// Let agents run any command without asking.
     pub full_access: bool,
+    /// Workers get Sugento's server only, not their repo's `.mcp.json` too.
+    /// The orchestrator and the leads never get anything else.
+    #[serde(default)]
+    pub sugento_tools_only: bool,
     pub next_id: u64,
     /// The last mail id given out. Not `next_id`, which numbers the cards.
     #[serde(default)]
@@ -1067,6 +1071,7 @@ mod lane_tests {
             chief_spec: ModelSpec::parse("claude:fable").unwrap(),
             worker_specs: Vec::new(),
             full_access: false,
+            sugento_tools_only: false,
             next_id: 0,
             last_mail: 0,
             max_running: 5,
