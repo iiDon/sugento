@@ -15,13 +15,22 @@
 //! - ssh: the user's global or system `core.sshCommand` (else `ssh`); the
 //!   repo's value is never used. `GIT_SSH_COMMAND` and `GIT_SSH` from the
 //!   app's own environment are kept.
-//! - uploadpack / receivepack on a local remote, `git://` and `ext::`: the
-//!   `protocol.<name>.allow=never` limits, on network calls (`ls-remote`).
-//!   An ssh remote runs uploadpack on the server, not here.
+//! - uploadpack / receivepack on a local remote, `git://` and `ext::`: on
+//!   network calls (`ls-remote`) `protocol.allow=never` and only https and ssh
+//!   are allowed. A local-path remote is therefore not reached by those calls
+//!   (the answer is "unknown" and the work is kept); `file` stays allowed only
+//!   for calls that stay on this computer (worktree add, first commit). An
+//!   ssh remote runs uploadpack on the server, not here.
+//! - filter drivers in submodules: their own config is listed too.
 //! - credentials: `credential.helper` is reset, then the user's global and
-//!   system helpers are added back. Helpers named for one URL in the repo's
-//!   own config are blanked. `core.askPass` and `core.gitProxy` are blank
-//!   unless the user's global config sets them.
+//!   system helpers (also the ones named for one URL, such as what
+//!   `gh auth setup-git` writes, and any set through include files) are added
+//!   back. Helpers named for one URL in the repo's own config are blanked.
+//!   `core.askPass` is blank unless the user's global config sets it.
+//! - `core.gitProxy`: blanking it does nothing, so it is left alone. A proxy
+//!   command only runs for `git://`, which the protocol limit refuses.
+//! - signatures: `log.showSignature` and `merge.verifySignatures` are off, so
+//!   a repo's `gpg.program` is never started by `git log`.
 //! - filter drivers: every `filter.<name>.clean/smudge/process` in the repo's
 //!   own config is blanked. The user's global ones (git-lfs) are kept.
 //! - pager and editor: off.
@@ -39,7 +48,8 @@ struct User {
     ssh: Option<String>,
     helpers: Vec<String>,
     ask_pass: Option<String>,
-    git_proxy: Option<String>,
+    /// `(credential.<url>.helper, value)` from the user's own config.
+    url_helpers: Vec<(String, String)>,
 }
 
 /// A git started for reading config, with no repo around it.
@@ -62,49 +72,135 @@ fn user() -> &'static User {
     static USER: OnceLock<User> = OnceLock::new();
     USER.get_or_init(|| {
         let here = std::env::temp_dir();
+        // `--includes`: values from included files count too.
         let one = |key: &str| {
             ["--global", "--system"].iter().find_map(|scope| {
-                plain(&["config", scope, "--get", key], &here)
+                plain(&["config", scope, "--includes", "--get", key], &here)
                     .map(|text| text.trim().to_owned())
                     .filter(|text| !text.is_empty())
             })
         };
         let mut helpers = Vec::new();
+        let mut url_helpers = Vec::new();
         for scope in ["--system", "--global"] {
-            if let Some(text) = plain(&["config", scope, "--get-all", "credential.helper"], &here) {
-                helpers.extend(text.lines().map(str::to_owned).filter(|l| !l.is_empty()));
+            let args = [
+                "config",
+                scope,
+                "--includes",
+                "--get-regexp",
+                r"^credential\.",
+            ];
+            if let Some(text) = plain(&args, &here) {
+                let (plain_ones, per_url) = parse_helpers(&text);
+                helpers.extend(plain_ones);
+                url_helpers.extend(per_url);
             }
         }
         User {
             ssh: one("core.sshCommand"),
             helpers,
             ask_pass: one("core.askPass"),
-            git_proxy: one("core.gitProxy"),
+            url_helpers,
         }
     })
 }
 
+/// From `--get-regexp` output (`key value` per line) to the plain helpers and
+/// the ones named for one URL.
+fn parse_helpers(text: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let mut plain_ones = Vec::new();
+    let mut per_url = Vec::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || !key.ends_with(".helper") {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("credential.helper") {
+            plain_ones.push(value.to_owned());
+        } else if key.matches('.').count() > 1 {
+            per_url.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    (plain_ones, per_url)
+}
+
 /// The empty folder that `core.hooksPath` points at. It is in the app's data
 /// folder, only the owner can use it, and anything found in it is removed.
+/// When that folder cannot be made or does not check out (owner, rights, not a
+/// link), a new folder with an unused name in the temp folder is made, so a
+/// folder somebody else prepared is never used.
 fn hooks_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
+        // Tests never touch the real data folder.
         let base = if cfg!(test) {
-            // Tests never touch the real data folder.
-            std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()))
+            None
         } else {
-            crate::store::folder().unwrap_or_else(|| std::env::temp_dir().join("Sugento"))
+            crate::store::folder()
         };
-        let base = if base.is_absolute() {
-            base
-        } else {
-            std::env::current_dir().map_or(base.clone(), |cwd| cwd.join(&base))
-        };
-        let dir = base.join("no-hooks");
-        make_empty_private(&dir);
-        dir
+        if let Some(base) = base {
+            let base = if base.is_absolute() {
+                base
+            } else {
+                std::env::current_dir().map_or(base.clone(), |cwd| cwd.join(&base))
+            };
+            let dir = base.join("no-hooks");
+            make_empty_private(&dir);
+            if owned_and_private(&dir) {
+                return dir;
+            }
+        }
+        fresh_private()
     })
     .clone()
+}
+
+/// A new folder that did not exist before, made by this process.
+fn fresh_private() -> PathBuf {
+    let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    for n in 0..100u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let dir = tmp.join(format!("sugento-hooks-{}-{nanos}-{n}", std::process::id()));
+        // `create_dir` fails when the name is taken.
+        if std::fs::create_dir(&dir).is_ok() {
+            make_empty_private(&dir);
+            return dir;
+        }
+    }
+    // Nothing else can be trusted: a name that is not a folder at all.
+    tmp.join("sugento-no-hooks-unavailable")
+}
+
+/// Is `dir` a real folder (not a link) that is ours and closed to others?
+fn owned_and_private(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // The owner of a file made just now is this user.
+        let probe = dir.join(format!(".owner-{}", std::process::id()));
+        let Ok(file) = std::fs::File::create(&probe) else {
+            return false;
+        };
+        let mine = file.metadata().map(|m| m.uid()).ok();
+        let _ = std::fs::remove_file(&probe);
+        mine == Some(meta.uid()) && meta.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows: made with only the owner's rights by `make_empty_private`.
+        true
+    }
 }
 
 fn make_empty_private(dir: &Path) {
@@ -163,7 +259,8 @@ impl Setup {
         set("core.pager", "cat");
         set("core.editor", ":");
         set("core.askPass", user.ask_pass.as_deref().unwrap_or(""));
-        set("core.gitProxy", user.git_proxy.as_deref().unwrap_or(""));
+        set("log.showSignature", "false");
+        set("merge.verifySignatures", "false");
         set("credential.helper", "");
         for helper in &user.helpers {
             set("credential.helper", helper);
@@ -171,8 +268,14 @@ impl Setup {
         for key in &local.credential_keys {
             set(key, "");
         }
+        for (key, value) in &user.url_helpers {
+            set(key, value);
+        }
         set("protocol.ext.allow", "never");
         if network {
+            set("protocol.allow", "never");
+            set("protocol.https.allow", "always");
+            set("protocol.ssh.allow", "always");
             set("protocol.file.allow", "never");
             set("protocol.git.allow", "never");
         } else {
@@ -260,26 +363,66 @@ fn parse_local(keys: &str) -> Local {
     local
 }
 
-/// Reads the repo's own config, through the hardened setup itself (reading
-/// config runs nothing).
+/// Reads the repo's own config, and the config of its submodules, through the
+/// hardened setup itself (reading config runs nothing).
 fn read_local(folder: &Path, user: &User, hooks: &Path) -> Local {
     let setup = Setup::new(user, hooks, false, &Local::default());
     let mut all = String::new();
-    for scope in ["--local", "--worktree"] {
+    let mut seen = 0;
+    collect(folder, &setup, 0, &mut seen, &mut all);
+    parse_local(&all)
+}
+
+fn collect(folder: &Path, setup: &Setup, depth: u32, seen: &mut u32, all: &mut String) {
+    let ask = |args: &[&str]| {
         let mut command = Command::new("git");
-        command
-            .args(["config", scope, "--includes", "--name-only", "--get-regexp"])
-            .arg(r"^(filter|credential)\.")
-            .current_dir(folder);
+        command.args(args).current_dir(folder);
         setup.apply(&mut command);
-        if let Ok(out) = command.output()
-            && out.status.success()
-        {
-            all.push_str(&String::from_utf8_lossy(&out.stdout));
+        command
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    for scope in ["--local", "--worktree"] {
+        let args = [
+            "config",
+            scope,
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            r"^(filter|credential)\.",
+        ];
+        if let Some(text) = ask(&args) {
+            all.push_str(&text);
             all.push('\n');
         }
     }
-    parse_local(&all)
+    // A status that looks inside submodules reads their config too.
+    if depth >= 3 {
+        return;
+    }
+    let args = [
+        "config",
+        "--file",
+        ".gitmodules",
+        "--get-regexp",
+        r"^submodule\..*\.path$",
+    ];
+    for path in ask(&args).iter().flat_map(|text| text.lines()) {
+        let Some((_, path)) = path.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let path = Path::new(path.trim());
+        let safe = path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        let inner = folder.join(path);
+        if safe && *seen < 50 && inner.join(".git").exists() {
+            *seen += 1;
+            collect(&inner, setup, depth + 1, seen, all);
+        }
+    }
 }
 
 fn make(folder: &Path, network: bool) -> Command {

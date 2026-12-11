@@ -51,6 +51,20 @@ struct Fixture {
     marker: PathBuf,
 }
 
+/// Plain git for setting up a fixture; only the user's own config is hidden.
+fn setup_git(folder: &Path, args: &[&str]) -> String {
+    let done = control(folder)
+        .args(["-c", "user.email=a@b", "-c", "user.name=n"])
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .env("GIT_CONFIG_SYSTEM", NULL)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{args:?}: {done:?}");
+    String::from_utf8_lossy(&done.stdout).trim().to_owned()
+}
+
 /// A repo with one commit, a bare remote `origin` and a file `g` to add.
 fn fixture(name: &str) -> Fixture {
     let dir = scratch(name);
@@ -58,14 +72,7 @@ fn fixture(name: &str) -> Fixture {
     let remote = dir.join("rem.git");
     std::fs::create_dir(&repo).unwrap();
     let git = |folder: &Path, args: &[&str]| {
-        let done = control(folder)
-            .args(["-c", "user.email=a@b", "-c", "user.name=n"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", NULL)
-            .env("GIT_CONFIG_SYSTEM", NULL)
-            .output()
-            .unwrap();
-        assert!(done.status.success(), "{args:?}: {done:?}");
+        setup_git(folder, args);
     };
     git(&repo, &["init", "-q", "-b", "task"]);
     std::fs::write(repo.join("f"), "a").unwrap();
@@ -81,6 +88,10 @@ fn fixture(name: &str) -> Fixture {
 }
 
 impl Fixture {
+    fn git(&self, args: &[&str]) -> String {
+        setup_git(&self.repo, args)
+    }
+
     fn append_config(&self, text: &str) {
         let config = self.repo.join(".git").join("config");
         let mut old = std::fs::read_to_string(&config).unwrap();
@@ -107,6 +118,8 @@ fn vector(name: &str, network: bool, prepare: fn(&Fixture), act: Act) {
                 .args(args)
                 .env("GIT_CONFIG_GLOBAL", NULL)
                 .env("GIT_CONFIG_SYSTEM", NULL)
+                .env_remove("GIT_ASKPASS")
+                .env_remove("SSH_ASKPASS")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -273,6 +286,172 @@ fn vector_filter_driver() {
 }
 
 #[test]
+fn vector_receivepack_on_a_local_remote() {
+    vector(
+        "receivepack",
+        true,
+        |fx| {
+            std::fs::write(fx.repo.join("h"), "c").unwrap();
+            fx.git(&["add", "h"]);
+            fx.git(&["commit", "-q", "-m", "two"]);
+            let path = script(&fx.dir, "rp.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!("[remote \"origin\"]\n\treceivepack = {path}\n"));
+        },
+        |run| run(&["push", "origin", "task"], ""),
+    );
+}
+
+#[test]
+fn vector_ask_pass() {
+    vector(
+        "askPass",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "ask.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!("[core]\n\taskPass = {path}\n"));
+        },
+        |run| {
+            run(
+                &["credential", "fill"],
+                "protocol=https\nhost=example.com\n\n",
+            )
+        },
+    );
+}
+
+#[test]
+fn vector_smudge_on_worktree_add() {
+    vector(
+        "smudge",
+        false,
+        |fx| {
+            std::fs::write(fx.repo.join(".gitattributes"), "f filter=evil\n").unwrap();
+            fx.git(&["add", ".gitattributes"]);
+            fx.git(&["commit", "-q", "-m", "attrs"]);
+            let path = script(&fx.dir, "smudge.sh", &fx.marker, "cat");
+            fx.append_config(&format!("[filter \"evil\"]\n\tsmudge = {path}\n"));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt3-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn vector_signature_check_in_log() {
+    vector(
+        "showSignature",
+        false,
+        |fx| {
+            let tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+            let parent = fx.git(&["rev-parse", "HEAD"]);
+            let object = format!(
+                "tree {tree}\nparent {parent}\nauthor n <a@b> 1 +0000\ncommitter n <a@b> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nsigned\n"
+            );
+            let mut child = control(&fx.repo)
+                .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(object.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            assert_eq!(id.len(), 40, "{out:?}");
+            fx.git(&["update-ref", "HEAD", &id]);
+            let path = script(&fx.dir, "gpg.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!(
+                "[log]\n\tshowSignature = true\n[gpg]\n\tprogram = {path}\n"
+            ));
+        },
+        |run| run(&["log", "-g", "--format=%gs", "HEAD"], ""),
+    );
+}
+
+/// A repo whose submodule `sub` has `extra` in its own config, with a tracked
+/// file that a filter would see on `status`.
+fn submodule(fx: &Fixture, extra: &str) {
+    let src = fx.dir.join("subsrc");
+    std::fs::create_dir(&src).unwrap();
+    setup_git(&src, &["init", "-q", "-b", "main"]);
+    std::fs::write(src.join("f"), "a").unwrap();
+    std::fs::write(src.join(".gitattributes"), "* filter=evil\n").unwrap();
+    setup_git(&src, &["add", "-A"]);
+    setup_git(&src, &["commit", "-q", "-m", "one"]);
+    fx.git(&["submodule", "add", "-q", &slashes(&src), "sub"]);
+    fx.git(&["commit", "-q", "-m", "sub"]);
+    let config = fx
+        .repo
+        .join(".git")
+        .join("modules")
+        .join("sub")
+        .join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(extra);
+    std::fs::write(&config, text).unwrap();
+    std::fs::write(fx.repo.join("sub").join("f"), "changed, longer").unwrap();
+}
+
+#[test]
+fn vector_filter_in_a_submodule() {
+    vector(
+        "submodulefilter",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "flt.sh", &fx.marker, "cat");
+            submodule(
+                fx,
+                &format!("[filter \"evil\"]\n\tclean = {path}\n\tsmudge = {path}\n"),
+            );
+        },
+        |run| {
+            run(
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+                "",
+            );
+        },
+    );
+}
+
+#[test]
+fn vector_fsmonitor_in_a_submodule() {
+    vector(
+        "submodulefsmonitor",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "fsm.sh", &fx.marker, "exit 0");
+            submodule(fx, &format!("[core]\n\tfsmonitor = {path}\n"));
+        },
+        |run| {
+            run(
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+                "",
+            );
+        },
+    );
+}
+
+#[test]
 fn the_network_setup_refuses_other_transports() {
     let fx = fixture("proto");
     let local = hardened(&fx.repo, true)
@@ -315,11 +494,19 @@ fn the_setup_has_every_override() {
     assert_eq!(value(&setup, "core.pager"), ["cat"]);
     assert_eq!(value(&setup, "core.editor"), [":"]);
     assert_eq!(value(&setup, "core.askPass"), [""]);
-    assert_eq!(value(&setup, "core.gitProxy"), [""]);
+    assert!(
+        value(&setup, "core.gitProxy").is_empty(),
+        "blanking it does nothing"
+    );
+    assert_eq!(value(&setup, "log.showSignature"), ["false"]);
+    assert_eq!(value(&setup, "merge.verifySignatures"), ["false"]);
     assert_eq!(value(&setup, "credential.helper"), [""]);
     assert_eq!(value(&setup, "protocol.ext.allow"), ["never"]);
     assert_eq!(value(&setup, "protocol.file.allow"), ["user"]);
     let net = Setup::new(&User::default(), hooks, true, &Local::default());
+    assert_eq!(value(&net, "protocol.allow"), ["never"]);
+    assert_eq!(value(&net, "protocol.https.allow"), ["always"]);
+    assert_eq!(value(&net, "protocol.ssh.allow"), ["always"]);
     assert_eq!(value(&net, "protocol.file.allow"), ["never"]);
     assert_eq!(value(&net, "protocol.git.allow"), ["never"]);
     assert_eq!(value(&net, "protocol.ext.allow"), ["never"]);
@@ -347,14 +534,53 @@ fn the_users_own_setup_is_kept() {
         ssh: Some("ssh -i key".into()),
         helpers: vec!["manager".into(), "store".into()],
         ask_pass: Some("askme".into()),
-        git_proxy: Some("proxy".into()),
+        url_helpers: vec![(
+            "credential.https://github.com.helper".into(),
+            "!gh auth git-credential".into(),
+        )],
     };
     let setup = Setup::new(&user, Path::new("/h"), false, &Local::default());
     assert_eq!(value(&setup, "core.sshCommand"), ["ssh -i key"]);
     // Reset first, then the user's, in order.
     assert_eq!(value(&setup, "credential.helper"), ["", "manager", "store"]);
     assert_eq!(value(&setup, "core.askPass"), ["askme"]);
-    assert_eq!(value(&setup, "core.gitProxy"), ["proxy"]);
+    assert_eq!(
+        value(&setup, "credential.https://github.com.helper"),
+        ["!gh auth git-credential"]
+    );
+}
+
+#[test]
+fn the_users_url_helpers_are_read_apart_from_the_plain_ones() {
+    let (plain_ones, per_url) = parse_helpers(
+        "credential.helper manager\ncredential.https://github.com.helper !gh auth git-credential\ncredential.useHttpPath true\ncredential.https://x.username bob",
+    );
+    assert_eq!(plain_ones, ["manager"]);
+    assert_eq!(
+        per_url,
+        [(
+            "credential.https://github.com.helper".to_owned(),
+            "!gh auth git-credential".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_fresh_hooks_folder_is_new_and_a_link_is_refused() {
+    let one = fresh_private();
+    let two = fresh_private();
+    assert_ne!(one, two);
+    assert!(one.is_absolute() && owned_and_private(&one));
+    let _ = std::fs::remove_dir_all(&one);
+    #[cfg(unix)]
+    {
+        let link = two.with_extension("link");
+        std::os::unix::fs::symlink(&two, &link).unwrap();
+        assert!(!owned_and_private(&link), "a link was accepted");
+        let _ = std::fs::remove_file(&link);
+    }
+    assert!(!owned_and_private(&two.join("missing")));
+    let _ = std::fs::remove_dir_all(&two);
 }
 
 #[test]
@@ -437,6 +663,16 @@ fn only_this_folder_starts_git_or_gh() {
                     format!(".arg(\"{program}\")"),
                 ] {
                     if text.contains(&pattern) {
+                        bad(&pattern);
+                    }
+                }
+            }
+            // The same through a shell: `cmd /C git`.
+            let squeezed: String = text.split_whitespace().collect();
+            for program in ["git", "gh"] {
+                for shell in ["/C", "/c", "-c"] {
+                    let pattern = format!("\"{shell}\",\"{program}\"");
+                    if squeezed.contains(&pattern) && name != "safe_git" {
                         bad(&pattern);
                     }
                 }

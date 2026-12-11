@@ -71,15 +71,27 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         crate::safe_git::command(folder)
     };
-    let output = command
+    let result = command
         .args(args)
         .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        .map_err(|error| error.to_string())
+        .and_then(|output| {
+            if output.status.success() {
+                Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            } else {
+                Err(String::from_utf8_lossy(&output.stderr).into_owned())
+            }
+        });
+    if network && let Err(error) = &result {
+        // Not silent: the work is kept, and this says why.
+        eprintln!(
+            "sugento: git {} failed in {}, work is kept: {}",
+            args.first().unwrap_or(&""),
+            folder.display(),
+            error.trim()
+        );
     }
+    result
 }
 
 /// Looks at the worker's folder. `others` are the branches of other cards.
