@@ -5129,28 +5129,37 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
 
     let mut lanes = Column::new().spacing(8);
     for (index, lane) in project.columns.iter().enumerate() {
-        lanes = lanes.push(
-            row![
-                dot(column_color(lane.kind)),
-                text_field(lane.kind.title(), &lane.name, move |title| {
-                    Message::LaneTitle(index, title)
-                }),
-                icon_button(Icon::Up, Message::LaneMove(index, -1)),
-                icon_button(Icon::Down, Message::LaneMove(index, 1)),
-                toggle(lane.shown, Message::LaneToggle(index)),
-                // The column for merged work cannot be removed.
-                if lane.kind == Lane::Shipped {
-                    El::from(Space::new().width(32))
-                } else {
-                    tip(
-                        icon_button(Icon::Trash, Message::LaneRemove(index)),
-                        "Remove; its cards move to another column of its kind",
-                    )
-                },
-            ]
+        let id = lane.id;
+        let typed = settings.column_names.get(&id);
+        let name = text_input(lane.kind.title(), typed.unwrap_or(&lane.name))
+            .on_input(move |name| Message::LaneTitle(id, name))
+            .on_submit(Message::LaneRename(id))
+            .padding(10)
+            .size(14)
+            .style(input);
+        let mut line = row![dot(column_color(lane.kind)), name]
             .spacing(8)
-            .align_y(Center),
-        );
+            .align_y(Center);
+        if typed.is_some_and(|typed| *typed != lane.name) {
+            line = line.push(
+                button(text("Save").size(13).font(bold()))
+                    .padding([7, 12])
+                    .style(ghost(true))
+                    .on_press(Message::LaneRename(id)),
+            );
+        }
+        // The column for merged work stays where it is and as it is.
+        if lane.kind != Lane::Shipped {
+            line = line
+                .push(icon_button(Icon::Up, Message::LaneMove(index, -1)))
+                .push(icon_button(Icon::Down, Message::LaneMove(index, 1)))
+                .push(toggle(lane.shown, Message::LaneToggle(index)))
+                .push(tip(
+                    icon_button(Icon::Trash, Message::LaneRemove(index)),
+                    "Remove; its cards move to another column of its kind",
+                ));
+        }
+        lanes = lanes.push(line);
     }
     let mut add = row![text("Add a column for:").size(13).color(MUTED)]
         .spacing(8)
@@ -5169,15 +5178,16 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         );
     }
     lanes = lanes.push(add);
+    let reset_label = if settings.confirm_reset {
+        "Click again: your names are lost"
+    } else {
+        "Back to the standard columns"
+    };
     lanes = lanes.push(
-        button(labeled(
-            Icon::Refresh,
-            "Back to the standard columns",
-            MUTED,
-        ))
-        .padding([7, 12])
-        .style(ghost(true))
-        .on_press(Message::LanesReset),
+        button(labeled(Icon::Refresh, reset_label, MUTED))
+            .padding([7, 12])
+            .style(ghost(true))
+            .on_press(Message::LanesReset),
     );
 
     let delete_label = if settings.confirm_delete {

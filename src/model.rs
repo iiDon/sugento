@@ -606,6 +606,9 @@ pub struct Project {
     /// that still names a removed column would jump into a new one.
     #[serde(default)]
     pub last_column_id: u64,
+    /// The user ordered the columns by hand: `set_columns` keeps that order.
+    #[serde(default)]
+    pub user_order: bool,
     /// The columns the leads asked for.
     #[serde(default)]
     pub suggested: Vec<Suggested>,
@@ -654,6 +657,9 @@ pub struct BoardColumn {
     /// it collapses by itself when empty and the columns do not fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folded: Option<bool>,
+    /// The user added, renamed or hid it by hand: `set_columns` keeps it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_user: bool,
 }
 
 /// The columns every project had before they became its own data, and the
@@ -666,6 +672,7 @@ pub fn default_columns() -> Vec<BoardColumn> {
         kind,
         shown,
         folded: None,
+        by_user: false,
     };
     vec![
         column(1, Kind::Working, true),
@@ -1173,6 +1180,7 @@ mod lane_tests {
             bad_column_sets: 0,
             profile: Profile::Auto,
             last_column_id: 0,
+            user_order: false,
             suggested: Vec::new(),
             mode: Mode::default(),
             queue: Vec::new(),

@@ -50,9 +50,26 @@ fn own(project: &Project) -> impl Iterator<Item = &BoardColumn> {
     project.columns.iter().filter(|c| c.kind != Kind::Shipped)
 }
 
-/// Checks a column's name and meaning. `plain` is for a user who does not
-/// write code, who must not read "PR".
-fn check_words(name: &str, meaning: &str, plain: bool) -> Result<(), String> {
+/// Refuses words only the app's insides use. `plain` is for a user who does
+/// not write code, who must not read "PR".
+fn check_known(name: &str, used: &str, plain: bool) -> Result<(), String> {
+    let internal: &[&str] = if plain {
+        &["worker", "workers", "lead", "leads", "pr", "prs", "mr"]
+    } else {
+        &["worker", "workers", "lead", "leads"]
+    };
+    if let Some(word) = used
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|word| internal.contains(&word.to_lowercase().as_str()))
+    {
+        return Err(format!(
+            "`{name}`: the user does not know the word `{word}`; say it in their words."
+        ));
+    }
+    Ok(())
+}
+
+fn check_name(name: &str, plain: bool) -> Result<(), String> {
     let words = name.split_whitespace().count();
     if words == 0 || words > 3 {
         return Err(format!("the name `{name}` must be 1 to 3 words."));
@@ -62,6 +79,12 @@ fn check_words(name: &str, meaning: &str, plain: bool) -> Result<(), String> {
             "the name `{name}` is longer than {NAME} characters."
         ));
     }
+    check_known(name, name, plain)
+}
+
+/// Checks a column's name and meaning.
+fn check_words(name: &str, meaning: &str, plain: bool) -> Result<(), String> {
+    check_name(name, plain)?;
     if meaning.is_empty() {
         return Err(format!(
             "`{name}` needs a `meaning`: one line saying who acts next and what makes a card leave."
@@ -72,21 +95,7 @@ fn check_words(name: &str, meaning: &str, plain: bool) -> Result<(), String> {
             "the meaning of `{name}` must be under {MEANING} characters."
         ));
     }
-    let internal: &[&str] = if plain {
-        &["worker", "workers", "lead", "leads", "pr", "prs", "mr"]
-    } else {
-        &["worker", "workers", "lead", "leads"]
-    };
-    let used = format!("{name} {meaning}");
-    if let Some(word) = used
-        .split(|c: char| !c.is_alphanumeric())
-        .find(|word| internal.contains(&word.to_lowercase().as_str()))
-    {
-        return Err(format!(
-            "`{name}`: the user does not know the word `{word}`; say it in their words."
-        ));
-    }
-    Ok(())
+    check_known(name, meaning, plain)
 }
 
 /// A checked column from what the orchestrator wrote.
@@ -151,6 +160,7 @@ fn column(id: u64, name: String, meaning: String, kind: Kind) -> BoardColumn {
         kind,
         shown: true,
         folded: None,
+        by_user: false,
     }
 }
 
@@ -167,7 +177,6 @@ fn replace(project: &mut Project, list: Vec<(String, String, Kind)>) {
             Some(kept) => BoardColumn {
                 name,
                 meaning,
-                shown: true,
                 ..kept.clone()
             },
             None => {
@@ -183,6 +192,32 @@ fn replace(project: &mut Project, list: Vec<(String, String, Kind)>) {
     // Adds the column for merged work to a board that had none.
     project.ensure_columns();
     forget_dropped(project);
+}
+
+/// Refuses a set that would undo what the user did by hand.
+fn keeps_hand_changes(project: &Project, list: &[(String, String, Kind)]) -> Result<(), String> {
+    let listed = |c: &BoardColumn| {
+        list.iter()
+            .position(|(name, _, kind)| *kind == c.kind && same_name(name, &c.name))
+    };
+    if let Some(lost) = own(project).find(|c| c.by_user && listed(c).is_none()) {
+        return Err(format!(
+            "the user changed `{}` by hand, and their change wins: keep it in the set with the kind `{}`. If the user asks for another change, use `rename_column` or `remove_column`.",
+            lost.name,
+            kind_word(lost.kind)
+        ));
+    }
+    let kept: Vec<(&str, usize)> = own(project)
+        .filter_map(|c| listed(c).map(|at| (c.name.as_str(), at)))
+        .collect();
+    if project.user_order && !kept.is_sorted_by_key(|(_, at)| *at) {
+        let names: Vec<&str> = kept.iter().map(|(name, _)| *name).collect();
+        return Err(format!(
+            "the user ordered the columns by hand, and their change wins: keep this order: {}.",
+            names.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// `set_columns`: the whole list at once.
@@ -216,6 +251,7 @@ pub fn set(project: &mut Project, specs: &[Spec], plain: bool) -> Result<(), Str
             "no column has the kind `{word}`; there must be at least one of each kind."
         ));
     }
+    keeps_hand_changes(project, &list)?;
     replace(project, list);
     project.bad_column_sets = 0;
     Ok(())
@@ -377,10 +413,74 @@ pub fn add_by_hand(project: &mut Project, kind: Kind) -> Result<(), String> {
         .unwrap_or(project.columns.len());
     let id = project.new_column_id();
     let meaning = kind.hint().to_owned();
-    project.columns.insert(end, column(id, name, meaning, kind));
+    let added = BoardColumn {
+        by_user: true,
+        ..column(id, name, meaning, kind)
+    };
+    project.columns.insert(end, added);
     // A board that had no columns gets the rest it needs.
     project.ensure_columns();
     Ok(())
+}
+
+/// The user's own rename, with the same checks as the orchestrator's.
+pub fn rename_by_hand(
+    project: &mut Project,
+    at: usize,
+    name: &str,
+    plain: bool,
+) -> Result<(), String> {
+    let name = name.trim();
+    let Some(column) = project.columns.get(at) else {
+        return Err("there is no such column.".to_owned());
+    };
+    if column.name == name {
+        return Ok(());
+    }
+    check_name(name, plain)?;
+    taken(project, name, Some(at))?;
+    project.columns[at].name = name.to_owned();
+    project.columns[at].by_user = true;
+    Ok(())
+}
+
+/// The user's up and down. The column for merged work stays where it is, and
+/// the others step over it.
+pub fn move_by_hand(project: &mut Project, at: usize, step: i32) {
+    let mine = |c: &BoardColumn| c.kind != Kind::Shipped;
+    let columns = &project.columns;
+    if !columns.get(at).is_some_and(mine) {
+        return;
+    }
+    let other = if step < 0 {
+        columns[..at].iter().rposition(mine)
+    } else {
+        columns[at + 1..]
+            .iter()
+            .position(mine)
+            .map(|next| at + 1 + next)
+    };
+    if let Some(other) = other {
+        project.columns.swap(at, other);
+        project.user_order = true;
+    }
+}
+
+/// The user shows or hides a column. The board always keeps one, and the
+/// column for merged work is the app's.
+pub fn toggle_by_hand(project: &mut Project, at: usize) {
+    let others = project
+        .columns
+        .iter()
+        .enumerate()
+        .any(|(other, c)| other != at && c.shown);
+    if let Some(column) = project.columns.get_mut(at)
+        && column.kind != Kind::Shipped
+        && (others || !column.shown)
+    {
+        column.shown = !column.shown;
+        column.by_user = true;
+    }
 }
 
 /// Tells the orchestrator that the user changed the columns by hand, with its
@@ -415,6 +515,12 @@ pub fn reset(project: &mut Project) {
         .map(|c| (c.name, c.meaning, c.kind))
         .collect();
     replace(project, list);
+    // The standard board has nothing of the user's left on it.
+    project.user_order = false;
+    for column in &mut project.columns {
+        column.shown = column.kind != Kind::Shipped;
+        column.by_user = false;
+    }
 }
 
 /// `suggest_column`: a lead's idea as mail for the orchestrator. The same
@@ -745,6 +851,70 @@ mod tests {
         reset(&mut project);
         assert_eq!(project.cards[0].marks.placed, None);
         assert!(own(&project).all(|c| c.id > highest));
+    }
+
+    #[test]
+    fn a_rename_by_hand_is_checked() {
+        let mut project = set_up();
+        let mut rename = |name: &str, plain| rename_by_hand(&mut project, 0, name, plain);
+        assert!(rename(" ", false).is_err());
+        assert!(rename("being TESTED", false).is_err());
+        assert!(rename("one two three four", false).is_err());
+        assert!(rename(&"x".repeat(25), false).is_err());
+        assert!(rename("With a lead", false).is_err());
+        assert!(rename("PR review", true).is_err());
+        rename("PR review", false).unwrap();
+        assert_eq!(names(&project)[0], "PR review");
+        assert!(project.columns[0].by_user);
+    }
+
+    #[test]
+    fn a_later_set_keeps_what_the_user_did_by_hand() {
+        let mut project = set_up();
+        rename_by_hand(&mut project, 0, "Building", false).unwrap();
+        toggle_by_hand(&mut project, 1);
+        move_by_hand(&mut project, 3, -1);
+        let hidden = project.columns[1].id;
+
+        let why = set(&mut project, &four(), false).unwrap_err();
+        assert!(why.contains("`Building`"), "{why}");
+        let mut list = [
+            spec("Building", "working"),
+            spec("Being tested", "review"),
+            spec("Waiting for you", "needs-user"),
+            spec("Ready to merge", "done"),
+        ];
+        let why = set(&mut project, &list, false).unwrap_err();
+        assert!(why.contains("Ready to merge, Waiting for you"), "{why}");
+        list.swap(2, 3);
+        set(&mut project, &list, false).unwrap();
+        let kept = project.columns.iter().find(|c| c.id == hidden).unwrap();
+        assert!(!kept.shown);
+
+        reset(&mut project);
+        assert!(!project.user_order);
+        assert!(project.columns.iter().all(|c| !c.by_user));
+        assert!(own(&project).all(|c| c.shown));
+        set(&mut project, &four(), false).unwrap();
+    }
+
+    #[test]
+    fn the_merged_column_is_not_moved_or_hidden() {
+        let mut project = set_up();
+        let last = project.columns.len() - 1;
+        project.columns[last].shown = true;
+        let before = project.columns.clone();
+        move_by_hand(&mut project, last, -1);
+        move_by_hand(&mut project, last - 1, 1);
+        toggle_by_hand(&mut project, last);
+        assert_eq!(project.columns, before);
+        assert!(!project.user_order);
+        // Others step over it, wherever old data left it.
+        project.columns.swap(0, last);
+        move_by_hand(&mut project, 1, -1);
+        move_by_hand(&mut project, 1, 1);
+        assert_eq!(project.columns[0].kind, Kind::Shipped);
+        assert!(project.user_order);
     }
 
     #[test]

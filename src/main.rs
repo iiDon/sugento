@@ -386,6 +386,10 @@ pub struct Settings {
     pub repo_names: BTreeMap<usize, String>,
     /// The delete button was pressed once; the next press deletes.
     pub confirm_delete: bool,
+    /// Column names being typed, by column id, until the user saves them.
+    pub column_names: BTreeMap<u64, String>,
+    /// The reset button was pressed once; the next press resets.
+    pub confirm_reset: bool,
     /// Which page of the settings is open.
     pub page: usize,
 }
@@ -560,7 +564,9 @@ pub enum Message {
     Copy(String),
     /// The mouse or keys moved in a message's text (message, block).
     Select(u64, usize, iced::widget::text_editor::Action),
-    LaneTitle(usize, String),
+    /// A column's name as the user types it, by column id.
+    LaneTitle(u64, String),
+    LaneRename(u64),
     /// Move a column one place left (-1) or right (1).
     LaneMove(usize, i32),
     LaneToggle(usize),
@@ -1130,6 +1136,8 @@ impl App {
             saved: false,
             repo_names: BTreeMap::new(),
             confirm_delete: false,
+            column_names: BTreeMap::new(),
+            confirm_reset: false,
             page: 0,
         };
         change(&mut settings);
@@ -2389,6 +2397,8 @@ impl App {
                     saved: false,
                     repo_names: BTreeMap::new(),
                     confirm_delete: false,
+                    column_names: BTreeMap::new(),
+                    confirm_reset: false,
                     page: 0,
                 });
                 Task::none()
@@ -2465,30 +2475,20 @@ impl App {
             Message::HeartbeatIssues(pi, id, found, issues) => {
                 self.heartbeat_issues(pi, id, found, issues)
             }
-            Message::LaneTitle(index, title) => self.edit_columns(|p| {
-                if let Some(lane) = p.columns.get_mut(index) {
-                    lane.name = title.chars().take(24).collect();
-                }
+            Message::LaneTitle(column, title) => self.edit_settings(|s| {
+                s.column_names
+                    .insert(column, title.chars().take(24).collect());
             }),
-            Message::LaneMove(index, step) => self.edit_columns(|p| {
-                let target = index as i32 + step;
-                if index < p.columns.len() && (0..p.columns.len() as i32).contains(&target) {
-                    p.columns.swap(index, target as usize);
-                }
-            }),
-            Message::LaneToggle(index) => self.edit_columns(|p| {
-                // The board always keeps at least one column.
-                let others = p
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .any(|(at, lane)| at != index && lane.shown);
-                if let Some(lane) = p.columns.get_mut(index)
-                    && (others || !lane.shown)
-                {
-                    lane.shown = !lane.shown;
-                }
-            }),
+            Message::LaneRename(column) => {
+                self.rename_column_by_hand(column);
+                Task::none()
+            }
+            Message::LaneMove(index, step) => {
+                self.edit_columns(|p| column_actions::move_by_hand(p, index, step))
+            }
+            Message::LaneToggle(index) => {
+                self.edit_columns(|p| column_actions::toggle_by_hand(p, index))
+            }
             Message::LaneRemove(index) => {
                 let mut why = None;
                 let task = self.edit_columns(|p| {
@@ -2517,7 +2517,19 @@ impl App {
                 self.save();
                 Task::none()
             }
-            Message::LanesReset => self.edit_columns(column_actions::reset),
+            // The first press only asks: names and meanings are lost.
+            Message::LanesReset => {
+                if let Some(settings) = &mut self.settings
+                    && !std::mem::replace(&mut settings.confirm_reset, true)
+                {
+                    return Task::none();
+                }
+                if let Some(settings) = &mut self.settings {
+                    settings.confirm_reset = false;
+                    settings.column_names.clear();
+                }
+                self.edit_columns(column_actions::reset)
+            }
             Message::Zoom(step) => {
                 let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
                 self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
@@ -2912,8 +2924,36 @@ impl App {
             change(settings);
             settings.saved = false;
             settings.confirm_delete = false;
+            settings.confirm_reset = false;
         }
         Task::none()
+    }
+
+    /// Saves the name typed for a column, or says why it cannot be saved. A
+    /// refused name stays in the field.
+    fn rename_column_by_hand(&mut self, column: u64) {
+        let Some(name) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.column_names.get(&column).cloned())
+        else {
+            return;
+        };
+        let mut why = None;
+        let _ = self.edit_columns(|p| {
+            let plain = p.profile == model::Profile::NotCoder;
+            if let Some(at) = p.columns.iter().position(|c| c.id == column) {
+                why = column_actions::rename_by_hand(p, at, &name, plain).err();
+            }
+        });
+        match why {
+            Some(why) => self.notice = Some(format!("Not renamed: {why}")),
+            None => {
+                if let Some(settings) = &mut self.settings {
+                    settings.column_names.remove(&column);
+                }
+            }
+        }
     }
 
     /// A change the user makes to the columns: the orchestrator is told.
@@ -4837,6 +4877,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         bad_column_sets: 0,
         profile: Default::default(),
         last_column_id: 0,
+        user_order: false,
         suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
@@ -5471,6 +5512,63 @@ pub(crate) mod tests {
             &format!(
                 "[from system] worker:{card} finished when PR #5 merged; start a new worker to continue."
             )
+        );
+    }
+
+    #[test]
+    fn a_hand_rename_is_saved_only_when_it_passes_and_a_reset_asks_first() {
+        let mut app = test_app();
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let _ = app.update(Message::OpenSettings);
+        let first = app.state.projects[0].columns[0].clone();
+        let taken = app.state.projects[0].columns[1].name.clone();
+        let typed = |app: &App| {
+            app.settings
+                .as_ref()
+                .unwrap()
+                .column_names
+                .get(&first.id)
+                .cloned()
+        };
+
+        for refused in ["", &taken] {
+            let _ = app.update(Message::LaneTitle(first.id, refused.to_owned()));
+            let _ = app.update(Message::LaneRename(first.id));
+            assert_eq!(app.state.projects[0].columns[0].name, first.name);
+            assert_eq!(typed(&app).as_deref(), Some(refused));
+            assert!(app.notice.take().unwrap().starts_with("Not renamed"));
+        }
+        let _ = app.update(Message::LaneTitle(first.id, "Making it".to_owned()));
+        let _ = app.update(Message::LaneRename(first.id));
+        assert_eq!(app.state.projects[0].columns[0].name, "Making it");
+        assert_eq!(typed(&app), None);
+
+        let _ = app.update(Message::LanesReset);
+        assert_eq!(app.state.projects[0].columns[0].name, "Making it");
+        let _ = app.update(Message::LanesReset);
+        assert_ne!(app.state.projects[0].columns[0].name, "Making it");
+    }
+
+    #[test]
+    fn data_from_before_the_profile_loads_and_takes_the_answer() {
+        let mut state = serde_json::to_value(demo::state()).unwrap();
+        state.as_object_mut().unwrap().remove("profile");
+        for project in state["projects"].as_array_mut().unwrap() {
+            project.as_object_mut().unwrap().remove("profile");
+        }
+        let mut app = test_app();
+        app.state = serde_json::from_value(state).unwrap();
+        assert_eq!(app.state.profile, None);
+        assert_eq!(app.state.projects[0].profile, model::Profile::Auto);
+
+        let _ = app.update(Message::SetProfile(model::Profile::NotCoder));
+        assert_eq!(app.state.profile, Some(model::Profile::NotCoder));
+        assert!(
+            app.state
+                .projects
+                .iter()
+                .all(|p| p.profile == model::Profile::NotCoder)
         );
     }
 

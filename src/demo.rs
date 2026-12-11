@@ -206,6 +206,7 @@ pub fn columns(project: &mut Project, count: usize) {
                 kind,
                 shown: true,
                 folded: None,
+                by_user: false,
             }
         })
         .collect();
@@ -256,6 +257,7 @@ pub fn state() -> State {
         bad_column_sets: 0,
         profile: Default::default(),
         last_column_id: 0,
+        user_order: false,
         suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
