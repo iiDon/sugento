@@ -103,6 +103,8 @@ Want to see it first? Click **Watch the demo** on the first screen. It shows a b
 
 For scripts: `sugento --new-project <repo folder>` creates a project, `sugento --say "<text>"` sends a first message to the orchestrator, and the `SUGENTO_HOME` variable moves where Sugento keeps its data.
 
+Experimental: with `SUGENTO_MCP=1`, Sugento runs its own MCP server on this computer and Claude Code agents get it as their only MCP server. So far it has one tool, `whoami`; calls are logged in `mcp/calls.log` in Sugento's data folder.
+
 ## How it works
 
 ```
