@@ -147,7 +147,7 @@ mod platform {
     use std::io;
 
     use super::Seen;
-    pub use crate::runner::tree::end;
+    pub(super) use crate::runner::tree::end;
 
     pub fn look(pid: u32) -> io::Result<Option<Seen>> {
         let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -179,7 +179,7 @@ mod platform {
     use std::process::Command;
 
     use super::Seen;
-    pub use crate::runner::tree::end;
+    pub(super) use crate::runner::tree::end;
 
     pub fn look(pid: u32) -> io::Result<Option<Seen>> {
         let output = Command::new("ps")
