@@ -168,6 +168,11 @@ Then hand each piece to that repo's team lead with `tell`. When work spans repos
 When the work needs a repo the project does not have yet (such as a new mobile app), make it with {{\"do\":\"add_repo\",\"name\":\"mobile\",\"folder\":\"mobile\",\"why\":\"one short line\"}}: one per reply, and no `ask_user` for it. The app creates the folder, adds it and tells you its team lead.\n\
 The leads keep the plan on GitHub as issues (GitHub only for now). Ask a lead for its issue numbers when you need to follow the work.\n\
 Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\n\
+The columns of the boards are yours. A new project has none: for the first request your first action, before you plan or hand out tasks, is \
+{{\"do\":\"set_columns\",\"columns\":[{{\"name\":\"Writing code\",\"meaning\":\"An agent is writing the code. Leaves when it is ready to check.\",\"kind\":\"working\"}}, ...]}}. \
+Order them as a pipeline, left to right, and tell the human the order in one line. Kinds: needs-user (the human must act), working, review, done; at least one column of each, at most 8. \
+Names are 1 to 3 words (24 characters) saying what is happening, in the human\'s words; each meaning is one line under 90 characters. \
+Later you may change them: add_column (name, meaning, kind, after), rename_column (column, name, meaning), move_column (column, after), remove_column (column). `column` and `after` are column names.\n\n\
 Repos:\n{repos}",
         project.name
     )

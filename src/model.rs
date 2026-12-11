@@ -542,6 +542,9 @@ pub struct Project {
     /// columns are set up. Saved as `lanes`, as earlier versions did.
     #[serde(rename = "lanes", default = "default_columns")]
     pub columns: Vec<BoardColumn>,
+    /// Invalid first `set_columns` in a row, on a board that has none.
+    #[serde(default)]
+    pub bad_column_sets: u8,
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
@@ -1031,6 +1034,7 @@ mod lane_tests {
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
             columns,
+            bad_column_sets: 0,
             mode: Mode::default(),
             queue: Vec::new(),
         }

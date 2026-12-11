@@ -10,6 +10,7 @@ mod add_repo;
 mod board;
 mod card_design;
 mod chatlog;
+mod column_actions;
 mod demo;
 mod events;
 mod github;
@@ -4023,6 +4024,44 @@ impl App {
             action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
                 card_design::apply(project, from, &action)?;
             }
+            // The user's profile (#121) will say when to speak plainly.
+            Action::SetColumns { columns } => {
+                if let Err(why) = column_actions::set(project, &columns, false) {
+                    // On an empty board nothing else would make it try again.
+                    let wake = project.columns.is_empty();
+                    let mut why = format!("`set_columns` was refused: {why}");
+                    if let Some(made) = column_actions::refused_set(project) {
+                        column_actions::tell_leads(project);
+                        why = format!("{why} {made}");
+                    }
+                    return Err(Refused { why, wake });
+                }
+                column_actions::tell_leads(project);
+            }
+            Action::AddColumn { column, after } => {
+                column_actions::add(project, &column, after.as_deref(), false)
+                    .map_err(|why| format!("`add_column` was refused: {why}"))?;
+                column_actions::tell_leads(project);
+            }
+            Action::RenameColumn {
+                column,
+                name,
+                meaning,
+            } => {
+                column_actions::rename(project, &column, &name, meaning.as_deref(), false)
+                    .map_err(|why| format!("`rename_column` was refused: {why}"))?;
+                column_actions::tell_leads(project);
+            }
+            Action::MoveColumn { column, after } => {
+                column_actions::move_to(project, &column, after.as_deref())
+                    .map_err(|why| format!("`move_column` was refused: {why}"))?;
+                column_actions::tell_leads(project);
+            }
+            Action::RemoveColumn { column } => {
+                column_actions::remove(project, &column)
+                    .map_err(|why| format!("`remove_column` was refused: {why}"))?;
+                column_actions::tell_leads(project);
+            }
         }
         Ok(Applied(None))
     }
@@ -4675,8 +4714,9 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
-        // TEMPORARY until #119/#120: the orchestrator will create the columns from the first prompt; remove this line then.
-        columns: model::default_columns(),
+        // The orchestrator sets them up from the first prompt.
+        columns: Vec::new(),
+        bad_column_sets: 0,
         mode: Default::default(),
         queue: Vec::new(),
     };
@@ -4982,6 +5022,18 @@ fn spawn_worker(
     let Some(repo_info) = project.repos.get(repo).cloned() else {
         return Task::none();
     };
+    // Work started before the columns were set up: its card needs a place.
+    if project.columns.is_empty() {
+        column_actions::fallback(project);
+        if let Some(chief) = project.chief().map(|a| a.id) {
+            agent_note(
+                project,
+                chief,
+                "Work started on a board without columns, so the app made Needs you, Working, Review and Done. Rename them to fit this project with `rename_column`, or send `set_columns`.",
+            );
+        }
+        column_actions::tell_leads(project);
+    }
     let card_id = project.next();
     let worker_id = project.next();
     let mut branch = model::slug(branch.as_deref().unwrap_or(&title));
@@ -5110,9 +5162,46 @@ pub(crate) mod tests {
         app
     }
 
-    // TEMPORARY until #119/#120: a new project will then start with none.
     #[test]
-    fn a_new_project_has_the_four_columns() {
+    fn two_refused_sets_wake_the_orchestrator_and_then_make_columns() {
+        let mut app = queue_app(0);
+        app.state.projects[0].columns.clear();
+        let chief = app.state.projects[0].chief().unwrap().id;
+        for _ in 0..2 {
+            let bad = actions::Action::SetColumns {
+                columns: Vec::new(),
+            };
+            let _ = app.apply_actions(0, chief, vec![bad]);
+        }
+        let project = &app.state.projects[0];
+        assert_eq!(project.column_title(model::Kind::Working), "Working");
+        let inbox = &project.agent(chief).unwrap().inbox;
+        assert!(
+            inbox
+                .iter()
+                .any(|m| m.contains("`set_columns` was refused"))
+        );
+        assert!(inbox.iter().any(|m| m.contains("The app made the columns")));
+        let lead = project.lead_of(0).unwrap();
+        assert!(
+            lead.notes
+                .iter()
+                .any(|n| n.contains("Needs you (needs-user)"))
+        );
+    }
+
+    #[test]
+    fn work_on_a_board_without_columns_still_gets_a_place() {
+        let mut app = queue_app(0);
+        app.state.projects[0].columns.clear();
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        assert!(!project.cards.is_empty());
+        assert!(project.column_for(&project.cards[0]).is_some());
+    }
+
+    #[test]
+    fn a_new_project_has_no_columns_yet() {
         let repo = std::env::temp_dir().join(format!("sugento-new-{}", std::process::id()));
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let form = Form {
@@ -5122,7 +5211,7 @@ pub(crate) mod tests {
         };
         let project = build_project(&form).unwrap();
         std::fs::remove_dir_all(repo).unwrap();
-        assert_eq!(project.columns, model::default_columns());
+        assert!(project.columns.is_empty());
     }
 
     #[test]

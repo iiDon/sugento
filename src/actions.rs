@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::card_design::{Step, StepState};
+use crate::column_actions::Spec;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -55,6 +56,33 @@ pub enum Action {
         #[serde(default)]
         github: Option<String>,
     },
+    /// Orchestrator only: all the board's columns at once, in order.
+    SetColumns {
+        #[serde(default)]
+        columns: Vec<Spec>,
+    },
+    /// Orchestrator only: one more column, after another or at the end.
+    AddColumn {
+        #[serde(flatten)]
+        column: Spec,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// Orchestrator only. `column` is the name it has now.
+    RenameColumn {
+        column: String,
+        name: String,
+        #[serde(default)]
+        meaning: Option<String>,
+    },
+    /// Orchestrator only: after another column, or to the front.
+    MoveColumn {
+        column: String,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// Orchestrator only. Its cards move to a column of the same kind.
+    RemoveColumn { column: String },
     /// A decision only the human can make.
     AskUser {
         text: String,
@@ -93,6 +121,11 @@ fn label(action: &Action) -> String {
         Action::AddRepo { name, .. } => format!("add repo: {name}"),
         Action::AskUser { .. } => "asked you".into(),
         Action::Done { .. } => "done".into(),
+        Action::SetColumns { .. } => "set the columns".into(),
+        Action::AddColumn { column, .. } => format!("added column: {}", column.name),
+        Action::RenameColumn { name, .. } => format!("renamed column: {name}"),
+        Action::MoveColumn { column, .. } => format!("moved column: {column}"),
+        Action::RemoveColumn { column } => format!("removed column: {column}"),
         Action::SetSteps { .. } => "set steps".into(),
         Action::UpdateStep { index, .. } => format!("updated step {index}"),
     }

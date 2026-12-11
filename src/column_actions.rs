@@ -1,0 +1,569 @@
+//! The orchestrator's changes to the columns: set them all, add, rename,
+//! move and remove. A refused change says why.
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{BoardColumn, Kind, Project};
+
+/// Most columns a board may have, not counting the one for merged work.
+const MAX: usize = 8;
+const NAME: usize = 24;
+const MEANING: usize = 90;
+/// Invalid first sets after which the app makes the columns itself.
+const TRIES: u8 = 2;
+
+/// A column as the orchestrator writes it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Spec {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub meaning: String,
+    /// needs-user, working, review or done.
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// The four kinds the orchestrator knows, by their words.
+const KINDS: [(&str, Kind); 4] = [
+    ("needs-user", Kind::NeedsYou),
+    ("working", Kind::Working),
+    ("review", Kind::InReview),
+    ("done", Kind::Ready),
+];
+
+fn kind_word(kind: Kind) -> &'static str {
+    KINDS
+        .iter()
+        .find(|(_, k)| *k == kind)
+        .map_or("done", |(word, _)| word)
+}
+
+/// The columns the orchestrator may change: all but the one for merged work,
+/// which is the app's.
+fn own(project: &Project) -> impl Iterator<Item = &BoardColumn> {
+    project.columns.iter().filter(|c| c.kind != Kind::Shipped)
+}
+
+/// Checks a column's name and meaning. `plain` is for a user who does not
+/// write code, who must not read "PR".
+fn check_words(name: &str, meaning: &str, plain: bool) -> Result<(), String> {
+    let words = name.split_whitespace().count();
+    if words == 0 || words > 3 {
+        return Err(format!("the name `{name}` must be 1 to 3 words."));
+    }
+    if name.chars().count() > NAME {
+        return Err(format!(
+            "the name `{name}` is longer than {NAME} characters."
+        ));
+    }
+    if meaning.is_empty() {
+        return Err(format!(
+            "`{name}` needs a `meaning`: one line saying who acts next and what makes a card leave."
+        ));
+    }
+    if meaning.chars().count() >= MEANING {
+        return Err(format!(
+            "the meaning of `{name}` must be under {MEANING} characters."
+        ));
+    }
+    let internal: &[&str] = if plain {
+        &["worker", "workers", "lead", "leads", "pr", "prs", "mr"]
+    } else {
+        &["worker", "workers", "lead", "leads"]
+    };
+    let used = format!("{name} {meaning}");
+    if let Some(word) = used
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|word| internal.contains(&word.to_lowercase().as_str()))
+    {
+        return Err(format!(
+            "`{name}`: the user does not know the word `{word}`; say it in their words."
+        ));
+    }
+    Ok(())
+}
+
+/// A checked column from what the orchestrator wrote.
+fn read(spec: &Spec, plain: bool) -> Result<(String, String, Kind), String> {
+    let (name, meaning) = (spec.name.trim(), spec.meaning.trim());
+    check_words(name, meaning, plain)?;
+    let wanted = spec.kind.trim().to_lowercase().replace('_', "-");
+    let Some((_, kind)) = KINDS.iter().find(|(word, _)| *word == wanted) else {
+        return Err(format!(
+            "`{name}` has the kind `{}`; use needs-user, working, review or done.",
+            spec.kind
+        ));
+    };
+    Ok((name.to_owned(), meaning.to_owned(), *kind))
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// The place of a column the orchestrator may change, found by its name.
+fn find(project: &Project, name: &str) -> Result<usize, String> {
+    project
+        .columns
+        .iter()
+        .position(|c| c.kind != Kind::Shipped && same_name(&c.name, name))
+        .ok_or_else(|| {
+            let names: Vec<&str> = own(project).map(|c| c.name.as_str()).collect();
+            format!(
+                "there is no column `{name}`. The columns are: {}.",
+                names.join(", ")
+            )
+        })
+}
+
+fn next_id(columns: &[BoardColumn]) -> u64 {
+    columns.iter().map(|c| c.id).max().unwrap_or(0) + 1
+}
+
+fn column(id: u64, name: String, meaning: String, kind: Kind) -> BoardColumn {
+    BoardColumn {
+        id,
+        name,
+        meaning,
+        kind,
+        shown: true,
+        folded: None,
+    }
+}
+
+/// Replaces the columns with this list, in this order. A column that keeps
+/// its name and kind stays the same column, with its cards.
+fn replace(project: &mut Project, list: Vec<(String, String, Kind)>) {
+    let mut id = next_id(&project.columns);
+    let old = std::mem::take(&mut project.columns);
+    for (name, meaning, kind) in list {
+        let kept = old
+            .iter()
+            .find(|c| c.kind == kind && same_name(&c.name, &name));
+        project.columns.push(match kept {
+            Some(kept) => BoardColumn {
+                name,
+                meaning,
+                shown: true,
+                ..kept.clone()
+            },
+            None => {
+                id += 1;
+                column(id - 1, name, meaning, kind)
+            }
+        });
+    }
+    project
+        .columns
+        .extend(old.into_iter().filter(|c| c.kind == Kind::Shipped));
+    // Adds the column for merged work to a board that had none.
+    project.ensure_columns();
+}
+
+/// `set_columns`: the whole list at once.
+pub fn set(project: &mut Project, specs: &[Spec], plain: bool) -> Result<(), String> {
+    if specs.len() > MAX {
+        return Err(format!(
+            "at most {MAX} columns, and this set has {}.",
+            specs.len()
+        ));
+    }
+    let mut list: Vec<(String, String, Kind)> = Vec::new();
+    for spec in specs {
+        let (name, meaning, kind) = read(spec, plain)?;
+        if list.iter().any(|(other, ..)| same_name(other, &name)) {
+            return Err(format!("two columns are called `{name}`."));
+        }
+        list.push((name, meaning, kind));
+    }
+    if let Some((word, _)) = KINDS
+        .iter()
+        .find(|(_, kind)| !list.iter().any(|(.., k)| k == kind))
+    {
+        return Err(format!(
+            "no column has the kind `{word}`; there must be at least one of each kind."
+        ));
+    }
+    replace(project, list);
+    project.bad_column_sets = 0;
+    Ok(())
+}
+
+/// One plain column per kind, so work is never blocked.
+pub fn fallback(project: &mut Project) {
+    let list = [
+        ("Needs you", Kind::NeedsYou),
+        ("Working", Kind::Working),
+        ("Review", Kind::InReview),
+        ("Done", Kind::Ready),
+    ]
+    .map(|(name, kind)| (name.to_owned(), kind.hint().to_owned(), kind));
+    replace(project, list.to_vec());
+    project.bad_column_sets = 0;
+}
+
+/// Notes a refused `set_columns` on a board that has none yet. After the
+/// second one the app makes the columns, and this says so.
+pub fn refused_set(project: &mut Project) -> Option<&'static str> {
+    if !project.columns.is_empty() {
+        return None;
+    }
+    project.bad_column_sets += 1;
+    if project.bad_column_sets < TRIES {
+        return None;
+    }
+    fallback(project);
+    Some(
+        "The app made the columns Needs you, Working, Review and Done so work can go on. Rename them to fit this project with `rename_column`.",
+    )
+}
+
+/// The place after the column `after`, or `otherwise` when none is named.
+fn place(project: &Project, after: Option<&str>, otherwise: usize) -> Result<usize, String> {
+    match after.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => Ok(find(project, name)? + 1),
+        None => Ok(otherwise),
+    }
+}
+
+fn taken(project: &Project, name: &str, except: Option<usize>) -> Result<(), String> {
+    let used = project
+        .columns
+        .iter()
+        .enumerate()
+        .any(|(at, c)| Some(at) != except && same_name(&c.name, name));
+    if used {
+        return Err(format!("there is already a column called `{name}`."));
+    }
+    Ok(())
+}
+
+/// `add_column`: after the column named, or at the end.
+pub fn add(
+    project: &mut Project,
+    spec: &Spec,
+    after: Option<&str>,
+    plain: bool,
+) -> Result<(), String> {
+    if project.columns.is_empty() {
+        return Err("the board has no columns yet; use `set_columns` first.".to_owned());
+    }
+    if own(project).count() >= MAX {
+        return Err(format!("the board already has {MAX} columns."));
+    }
+    let (name, meaning, kind) = read(spec, plain)?;
+    taken(project, &name, None)?;
+    let end = project
+        .columns
+        .iter()
+        .position(|c| c.kind == Kind::Shipped)
+        .unwrap_or(project.columns.len());
+    let at = place(project, after, end)?;
+    let id = next_id(&project.columns);
+    project.columns.insert(at, column(id, name, meaning, kind));
+    Ok(())
+}
+
+/// `rename_column`: a new name, and a new meaning if one is given.
+pub fn rename(
+    project: &mut Project,
+    old: &str,
+    name: &str,
+    meaning: Option<&str>,
+    plain: bool,
+) -> Result<(), String> {
+    let at = find(project, old)?;
+    let name = name.trim();
+    let meaning = meaning
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(&project.columns[at].meaning)
+        .to_owned();
+    check_words(name, &meaning, plain)?;
+    taken(project, name, Some(at))?;
+    project.columns[at].name = name.to_owned();
+    project.columns[at].meaning = meaning;
+    Ok(())
+}
+
+/// `move_column`: after the column named, or to the front.
+pub fn move_to(project: &mut Project, name: &str, after: Option<&str>) -> Result<(), String> {
+    let from = find(project, name)?;
+    let mut to = place(project, after, 0)?;
+    if to > from {
+        to -= 1;
+    }
+    let moved = project.columns.remove(from);
+    project.columns.insert(to, moved);
+    Ok(())
+}
+
+/// `remove_column`: its cards move to another column of the same kind. None
+/// are deleted.
+pub fn remove(project: &mut Project, name: &str) -> Result<(), String> {
+    let at = find(project, name)?;
+    let (id, kind) = (project.columns[at].id, project.columns[at].kind);
+    if own(project).filter(|c| c.kind == kind).count() < 2 {
+        return Err(format!(
+            "`{name}` is the last column of the kind `{}`; add another one first.",
+            kind_word(kind)
+        ));
+    }
+    project.columns.remove(at);
+    for card in &mut project.cards {
+        if card.picked == Some(id) {
+            card.picked = None;
+        }
+    }
+    Ok(())
+}
+
+/// Tells the team leads what the columns are now, with their next message:
+/// it is not worth a turn of its own.
+pub fn tell_leads(project: &mut Project) {
+    const START: &str = "[from system] The board's columns are now";
+    let names: Vec<String> = own(project)
+        .map(|c| format!("{} ({})", c.name, kind_word(c.kind)))
+        .collect();
+    let note = format!("{START}: {}.", names.join(", "));
+    for agent in &mut project.agents {
+        if matches!(agent.role, crate::model::Role::Lead { .. }) {
+            // Only the newest list matters.
+            agent.notes.retain(|n| !n.starts_with(START));
+            agent.notes.push(note.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, kind: &str) -> Spec {
+        Spec {
+            name: name.to_owned(),
+            meaning: "An agent is on it.".to_owned(),
+            kind: kind.to_owned(),
+        }
+    }
+
+    fn four() -> Vec<Spec> {
+        vec![
+            spec("Writing code", "working"),
+            spec("Being tested", "review"),
+            spec("Waiting for you", "needs-user"),
+            spec("Ready to merge", "done"),
+        ]
+    }
+
+    /// A project with no columns yet.
+    fn empty() -> Project {
+        let mut project = crate::demo::state().projects.remove(0);
+        project.columns.clear();
+        project
+    }
+
+    fn names(project: &Project) -> Vec<&str> {
+        own(project).map(|c| c.name.as_str()).collect()
+    }
+
+    fn set_up() -> Project {
+        let mut project = empty();
+        set(&mut project, &four(), false).unwrap();
+        project
+    }
+
+    #[test]
+    fn a_set_keeps_its_order_and_adds_the_merged_column() {
+        let project = set_up();
+        assert_eq!(
+            names(&project),
+            [
+                "Writing code",
+                "Being tested",
+                "Waiting for you",
+                "Ready to merge"
+            ]
+        );
+        assert_eq!(project.columns.len(), 5);
+        assert!(!project.columns[4].shown);
+    }
+
+    #[test]
+    fn a_new_set_keeps_the_columns_that_stay() {
+        let mut project = set_up();
+        let id = project.columns[0].id;
+        let mut next = four();
+        next.reverse();
+        next.push(spec("Releasing", "done"));
+        set(&mut project, &next, false).unwrap();
+        assert_eq!(
+            project.column_of(Kind::Working).map(|c| c.id),
+            Some(id),
+            "same name and kind is the same column"
+        );
+        assert_eq!(project.columns.len(), 6);
+    }
+
+    #[test]
+    fn a_set_must_cover_the_four_kinds() {
+        for (at, word) in [
+            (0, "working"),
+            (1, "review"),
+            (2, "needs-user"),
+            (3, "done"),
+        ] {
+            let mut specs = four();
+            specs.remove(at);
+            let why = set(&mut empty(), &specs, false).unwrap_err();
+            assert!(why.contains(&format!("`{word}`")), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_set_has_at_most_eight_and_no_two_alike() {
+        let mut specs = four();
+        specs.extend(["A", "B", "C", "D"].map(|n| spec(n, "working")));
+        assert!(set(&mut empty(), &specs, false).is_ok());
+        specs.push(spec("E", "working"));
+        assert!(set(&mut empty(), &specs, false).is_err());
+        let mut specs = four();
+        specs.push(spec("writing CODE", "working"));
+        assert!(set(&mut empty(), &specs, false).is_err());
+    }
+
+    #[test]
+    fn names_and_meanings_are_checked() {
+        let bad = |name: &str, meaning: &str, plain| check_words(name, meaning, plain).is_err();
+        assert!(bad("", "x", false));
+        assert!(bad("one two three four", "x", false));
+        assert!(bad("abcdefghijklmnopqrstuvwxy", "x", false));
+        assert!(!bad("abcdefghijklmnopqrstuvwx", "x", false));
+        assert!(bad("Testing", "", false));
+        assert!(bad("Testing", &"x".repeat(90), false));
+        assert!(!bad("Testing", &"x".repeat(89), false));
+        assert!(bad("Worker busy", "x", false));
+        assert!(bad("Testing", "The lead checks it.", false));
+        assert!(!bad(
+            "Testing",
+            "Leaves when a PR is opened, please.",
+            false
+        ));
+        assert!(bad("Testing", "Leaves when a PR is opened.", true));
+        assert!(read(&spec("Testing", "later"), false).is_err());
+    }
+
+    #[test]
+    fn two_bad_sets_make_the_plain_columns() {
+        let mut project = empty();
+        assert_eq!(refused_set(&mut project), None);
+        assert!(project.columns.is_empty());
+        assert!(refused_set(&mut project).is_some());
+        assert_eq!(names(&project), ["Needs you", "Working", "Review", "Done"]);
+        // A board that has columns never falls back.
+        assert_eq!(refused_set(&mut project), None);
+        assert_eq!(project.bad_column_sets, 0);
+    }
+
+    #[test]
+    fn add_goes_after_the_named_column_or_last() {
+        let mut project = set_up();
+        add(
+            &mut project,
+            &spec("Testing", "working"),
+            Some("writing code"),
+            false,
+        )
+        .unwrap();
+        add(&mut project, &spec("Releasing", "done"), None, false).unwrap();
+        assert_eq!(
+            names(&project),
+            [
+                "Writing code",
+                "Testing",
+                "Being tested",
+                "Waiting for you",
+                "Ready to merge",
+                "Releasing"
+            ]
+        );
+        assert_eq!(project.columns.last().map(|c| c.kind), Some(Kind::Shipped));
+        assert!(add(&mut project, &spec("Testing", "working"), None, false).is_err());
+        assert!(add(&mut project, &spec("X", "working"), Some("Nowhere"), false).is_err());
+        for name in ["G", "H"] {
+            add(&mut project, &spec(name, "working"), None, false).unwrap();
+        }
+        assert!(add(&mut project, &spec("I", "working"), None, false).is_err());
+        assert!(add(&mut empty(), &spec("Testing", "working"), None, false).is_err());
+    }
+
+    #[test]
+    fn rename_checks_the_new_name() {
+        let mut project = set_up();
+        rename(&mut project, "Writing code", "Being built", None, false).unwrap();
+        assert_eq!(names(&project)[0], "Being built");
+        assert_eq!(project.columns[0].meaning, "An agent is on it.");
+        assert!(rename(&mut project, "Being built", "being tested", None, false).is_err());
+        assert!(rename(&mut project, "Shipped", "Live", None, false).is_err());
+        rename(
+            &mut project,
+            "Being built",
+            "Being Built",
+            Some("New."),
+            false,
+        )
+        .unwrap();
+        assert_eq!(project.columns[0].meaning, "New.");
+    }
+
+    #[test]
+    fn move_puts_a_column_after_another_or_first() {
+        let mut project = set_up();
+        move_to(&mut project, "Ready to merge", None).unwrap();
+        move_to(&mut project, "Ready to merge", Some("Being tested")).unwrap();
+        assert_eq!(
+            names(&project),
+            [
+                "Writing code",
+                "Being tested",
+                "Ready to merge",
+                "Waiting for you"
+            ]
+        );
+        assert!(move_to(&mut project, "Nope", None).is_err());
+    }
+
+    #[test]
+    fn removing_a_column_keeps_its_cards_and_one_of_each_kind() {
+        let mut project = set_up();
+        assert!(remove(&mut project, "Writing code").is_err());
+        add(&mut project, &spec("Testing", "working"), None, false).unwrap();
+        let testing = project.columns[find(&project, "Testing").unwrap()].id;
+        let cards = project.cards.len();
+        project.cards[0].kind = Kind::Working;
+        project.cards[0].picked = Some(testing);
+        remove(&mut project, "Testing").unwrap();
+        assert_eq!(project.cards.len(), cards);
+        assert_eq!(project.cards[0].picked, None);
+        assert_eq!(
+            project
+                .column_for(&project.cards[0])
+                .map(|c| c.name.as_str()),
+            Some("Writing code")
+        );
+    }
+
+    #[test]
+    fn leads_are_told_only_the_newest_list() {
+        let mut project = set_up();
+        tell_leads(&mut project);
+        remove(&mut project, "Writing code").unwrap_err();
+        rename(&mut project, "Writing code", "Building", None, false).unwrap();
+        tell_leads(&mut project);
+        let lead = project.lead_of(0).unwrap();
+        assert_eq!(lead.notes.len(), 1);
+        assert!(lead.notes[0].contains("Building (working)"));
+        assert!(project.chief().unwrap().notes.is_empty());
+    }
+}
