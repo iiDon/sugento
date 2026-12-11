@@ -52,12 +52,19 @@ pub fn model(spec: &ModelSpec) -> String {
             let Some(id) = model.strip_prefix("claude-") else {
                 return model.to_owned();
             };
-            let mut parts = id.split('-');
-            let family = capital(parts.next().unwrap_or_default());
-            let version: Vec<&str> = parts
-                .filter(|p| p.len() < 3 && p.chars().all(|c| c.is_ascii_digit()))
+            // The family and the version come in either order:
+            // `opus-5-5` and `3-5-sonnet`. A date is too long for either.
+            let digits = |p: &str| p.chars().all(|c| c.is_ascii_digit());
+            let Some(family) = id.split('-').find(|p| !p.is_empty() && !digits(p)) else {
+                return model.to_owned();
+            };
+            let version: Vec<&str> = id
+                .split('-')
+                .filter(|p| p.len() < 3 && !p.is_empty() && digits(p))
                 .collect();
-            format!("{family} {}", version.join(".")).trim().to_owned()
+            format!("{} {}", capital(family), version.join("."))
+                .trim()
+                .to_owned()
         }
         // "Pro" alone says nothing.
         Provider::Gemini if model.chars().all(char::is_alphabetic) => {
@@ -129,6 +136,8 @@ mod tests {
     #[test]
     fn unusual_names_fall_back_to_what_was_typed() {
         let spec = |raw| model(&ModelSpec::parse(raw).unwrap());
+        assert_eq!(spec("claude:claude-3-5-sonnet-20241022"), "Sonnet 3.5");
+        assert_eq!(spec("claude:claude-"), "claude-");
         // No model id: the tool alone.
         assert_eq!(spec("claude:"), "Claude");
         assert_eq!(spec("gemini:2.5-pro"), "2.5-pro");

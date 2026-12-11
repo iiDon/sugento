@@ -8,6 +8,7 @@ use iced::widget::{
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
 use crate::add_repo::RepoLine;
+use crate::board::MIN_COLUMN;
 use crate::card_design::{self, StepState};
 use crate::card_tools::Outcome;
 use crate::chatlog;
@@ -16,7 +17,7 @@ use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
-use crate::model::{BoardColumn, ModelSpec, Provider};
+use crate::model::{BoardColumn, EFFORTS, ModelSpec, Profile, Provider};
 use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
@@ -65,9 +66,6 @@ fn offset() -> i64 {
 const BAR: f32 = 64.0;
 const PAD: f32 = 20.0;
 const GAP: f32 = 20.0;
-/// A column is never narrower than this, so a card's title and model chip
-/// stay readable. When the columns do not fit, the board scrolls sideways.
-const MIN_COLUMN: f32 = 300.0;
 /// Width of the soft fade at an edge that hides more columns.
 const FADE: f32 = 36.0;
 /// "All" shows at most this many boards side by side.
@@ -206,12 +204,12 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 .push(field(
                     "Model of the orchestrator and team leads",
                     "",
-                    model_picker(app, 0, vec![chief.clone()], Message::QuickChief).into(),
+                    model_picker(app, false, vec![chief.clone()], Message::QuickChief).into(),
                 ))
                 .push(field(
                     "Worker models",
                     "",
-                    model_picker(app, 1, picked.clone(), Message::QuickWorker).into(),
+                    model_picker(app, true, picked.clone(), Message::QuickWorker).into(),
                 ))
                 .push(setting(
                     "Workers at the same time",
@@ -1046,20 +1044,7 @@ fn shown_repos(app: &App, project: &Project) -> Vec<usize> {
     }
 }
 
-/// How wide each column is when `columns` of them share `width`, with a
-/// one-pixel line between neighbours, and whether the board must scroll
-/// sideways because they would get narrower than `MIN_COLUMN`.
-fn column_width(width: f32, columns: usize) -> (f32, bool) {
-    let columns = columns.max(1) as f32;
-    let share = ((width - (columns - 1.0)) / columns).floor();
-    if share >= MIN_COLUMN {
-        (share, false)
-    } else {
-        (MIN_COLUMN, true)
-    }
-}
-
-/// The width of a board with all its columns at their narrowest.
+/// The width of a board with all its columns open at their narrowest.
 fn min_board(columns: usize) -> f32 {
     // One line between columns and two pixels for the frame.
     columns.max(1) as f32 * (MIN_COLUMN + 1.0) + 1.0
@@ -1072,20 +1057,6 @@ fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
     }
     let kept: String = title.chars().take(max.saturating_sub(1)).collect();
     format!("{}\u{2026}", kept.trim_end()).into()
-}
-
-/// A column's title on one line. One too long for a column this wide (before
-/// zoom) is cut, and shows whole in a tooltip.
-fn lane_title<'a>(title: &'a str, wide: f32, color: Color) -> El<'a> {
-    // The dot, the count badge and the gaps take about 140 pixels.
-    let shown = cut_title(title, ((wide - 140.0) / 8.0).max(1.0) as usize);
-    let cut = shown != title;
-    let label = text(shown.into_owned())
-        .size(z(13.0))
-        .font(bold())
-        .color(color)
-        .wrapping(text::Wrapping::None);
-    if cut { tip(label, title) } else { label.into() }
 }
 
 /// What the header of the column for questions counts, on the boards of
@@ -1113,15 +1084,34 @@ fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
     [needs, problems, stopped]
 }
 
+/// What a column's header counts besides its cards. With one column for
+/// questions it says the same as the sidebar; with several, each says its
+/// own problems and stopped cards.
+fn header_counts(project: &Project, repos: &[usize], column: &BoardColumn) -> [usize; 3] {
+    if column.kind != Lane::NeedsYou {
+        return [0; 3];
+    }
+    let of_kind = project.columns.iter().filter(|c| c.kind == column.kind);
+    if of_kind.count() < 2 {
+        return call_counts(project, repos);
+    }
+    let [mut needs, mut problems, mut stopped] = [0; 3];
+    for card in &project.cards {
+        let here = project.column_for(card).is_some_and(|c| c.id == column.id);
+        if card.merged || !here || !repos.contains(&card.repo) {
+            continue;
+        }
+        let state = status::of_card(project, card);
+        needs += usize::from(state.needs_you());
+        problems += usize::from(state.attention() == Some(Attention::Problem));
+        stopped += usize::from(state == Status::StoppedByUser);
+    }
+    [needs, problems, stopped]
+}
+
 /// The number in a column's header. The column for questions also holds
 /// problems, so it says which is which: "1 needs you · 1 problem".
-fn lane_count<'a>(
-    project: &Project,
-    repos: &[usize],
-    lane: Lane,
-    cards: usize,
-    plain: Color,
-) -> El<'a> {
+fn lane_count<'a>(counts: [usize; 3], cards: usize, plain: Color) -> El<'a> {
     let part = |words: String, color: Color| -> El<'a> {
         text(words)
             .size(z(12.0))
@@ -1130,11 +1120,7 @@ fn lane_count<'a>(
             .wrapping(text::Wrapping::None)
             .into()
     };
-    let [needs, problems, stopped] = if lane == Lane::NeedsYou {
-        call_counts(project, repos)
-    } else {
-        [0; 3]
-    };
+    let [needs, problems, stopped] = counts;
     let mut parts = Vec::new();
     if needs > 0 {
         let verb = if needs == 1 { "needs" } else { "need" };
@@ -1358,28 +1344,42 @@ enum Item<'a> {
 
 /// What a lane shows, top to bottom, each with its id. The newest arrival
 /// is on top.
-fn lane_items<'a>(app: &App, project: &'a Project, repo: usize, lane: u64) -> Vec<(u64, Item<'a>)> {
+fn lane_items<'a>(
+    app: &App,
+    project: &'a Project,
+    repo: usize,
+    column: u64,
+) -> Vec<(u64, Item<'a>)> {
+    plain_items(app, project, &[repo], column)
+}
+
+/// What a column shows for these repos, top to bottom, each with its id: the
+/// cards, newest on top, and the places of cards that just left.
+fn plain_items<'a>(
+    app: &App,
+    project: &'a Project,
+    repos: &[usize],
+    column: u64,
+) -> Vec<(u64, Item<'a>)> {
     let mut all: Vec<(u64, u64, Item<'a>)> = project
         .cards
         .iter()
-        .filter(|c| c.repo == repo && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
+        .filter(|c| repos.contains(&c.repo) && app.reveal(c.id) > 0.0)
+        .filter(|c| project.column_for(c).is_some_and(|l| l.id == column))
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
-    for (id, updated, title, t, to, shipped) in app.ghosts(repo, lane) {
-        let how = match to {
-            Some(_) if shipped => Left::Shipped,
-            Some(_) => Left::Moved,
-            None => Left::Removed,
-        };
-        all.push((updated, id, Item::Gone(title, t, how)));
+    for &repo in repos {
+        for (id, updated, title, t, to, shipped) in app.ghosts(repo, column) {
+            let how = match to {
+                Some(_) if shipped => Left::Shipped,
+                Some(_) => Left::Moved,
+                None => Left::Removed,
+            };
+            all.push((updated, id, Item::Gone(title, t, how)));
+        }
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     all.into_iter().map(|(_, id, item)| (id, item)).collect()
-}
-
-/// Whether the card sits in the column with this id.
-fn in_lane(project: &Project, card: &Card, lane: u64) -> bool {
-    project.column_for(card).is_some_and(|at| at.id == lane)
 }
 
 /// How far a card has opened in its place (0 to 1).
@@ -1407,28 +1407,22 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
 }
 
 /// Where a card sits, measured from the top-left corner of the map. `card`
-/// is its id; `None` means the top place of the lane.
+/// is its id; `None` means the top place of the column.
 fn slot_of(
     app: &App,
     project: &Project,
     shown: &[usize],
+    lanes: &[columns::Lane<'_>],
     board_width: f32,
     lane_h: f32,
     repo: usize,
-    lane: u64,
+    column: u64,
     card: Option<u64>,
 ) -> Option<iced::Rectangle> {
-    let lanes: Vec<u64> = project
-        .columns
-        .iter()
-        .filter(|l| project.shows(l))
-        .map(|l| l.id)
-        .collect();
-    let (lane_width, _) = column_width(board_width - 2.0, lanes.len());
     let place = shown.iter().position(|&r| r == repo)? as f32;
-    let at = lanes.iter().position(|l| *l == lane)?;
+    let lane = lanes.iter().find(|l| l.column.id == column && !l.folded)?;
     let top = map::HEIGHT + 1.0;
-    let items = lane_items(app, project, repo, lane);
+    let items = lane_items(app, project, repo, column);
     let index = match card {
         Some(id) => items.iter().position(|(other, _)| *other == id)?,
         None => 0,
@@ -1437,20 +1431,29 @@ fn slot_of(
         .iter()
         .map(|(id, item)| item_height(app, *id, item) + 10.0)
         .sum();
-    let y = top + 45.0 + 12.0 + above - app.lane_offset(repo, lane);
+    let y = top + 45.0 + 12.0 + above - app.lane_offset(repo, column);
     let height = card
         .and_then(|id| project.cards.iter().find(|c| c.id == id))
         .map_or(CARD_H, card_h);
-    // Not when the place is scrolled out of the lane's window.
+    // Not when the place is scrolled out of the column's window.
     if y + height / 2.0 < top + 45.0 || y + height / 2.0 > top + lane_h {
         return None;
     }
     Some(iced::Rectangle {
-        x: place * (board_width + GAP) + 1.0 + at as f32 * (lane_width + 1.0) + 12.0,
+        x: place * (board_width + GAP) + 1.0 + lane.x + 12.0,
         y,
-        width: lane_width - 24.0,
+        width: lane.width - 24.0,
         height,
     })
+}
+
+/// The colour of the column with this id.
+fn color_of(project: &Project, column: u64) -> Color {
+    project
+        .columns
+        .iter()
+        .find(|c| c.id == column)
+        .map_or(VIOLET, |c| column_color(c.kind))
 }
 
 /// The sparks that are flying into and across the boards right now.
@@ -1458,20 +1461,24 @@ fn sparks(
     app: &App,
     project: &Project,
     shown: &[usize],
+    lanes: &[columns::Lane<'_>],
     width: f32,
     board_width: f32,
     lane_h: f32,
 ) -> Sparks {
     let mut all = Vec::new();
+    // New workers land in the first column for work.
+    let working = project.column_of(Lane::Working).map_or(0, |c| c.id);
     for (repo, fly, open) in app.dives() {
         let Some(slot) = slot_of(
             app,
             project,
             shown,
+            lanes,
             board_width,
             lane_h,
             repo,
-            project.column_of(Lane::Working).map_or(0, |at| at.id),
+            working,
             None,
         ) else {
             continue;
@@ -1491,6 +1498,7 @@ fn sparks(
             app,
             project,
             shown,
+            lanes,
             board_width,
             lane_h,
             repo,
@@ -1501,6 +1509,7 @@ fn sparks(
             app,
             project,
             shown,
+            lanes,
             board_width,
             lane_h,
             repo,
@@ -1516,7 +1525,7 @@ fn sparks(
             slot,
             fly,
             open,
-            color: project.column(to).map_or(MUTED, |at| column_color(at.kind)),
+            color: color_of(project, to),
         });
     }
     let mut cheers = Vec::new();
@@ -1525,6 +1534,7 @@ fn sparks(
             app,
             project,
             shown,
+            lanes,
             board_width,
             lane_h,
             repo,
@@ -1731,17 +1741,18 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let width = (size.width - 2.0 * PAD) / z(1.0);
         let shown = shown_repos(app, project);
         let boards_count = shown.len().max(1) as f32;
-        let lanes = project
+        // Columns the user collapsed take little room.
+        let open = project
             .columns
             .iter()
-            .filter(|lane| project.shows(lane))
+            .filter(|c| project.shows(c) && c.folded != Some(true))
             .count()
             .max(1);
         // Remember the zoom at which every board would fit side by side
         // and in height, for the Fit button.
-        let needed = boards_count * min_board(lanes) + (boards_count - 1.0) * GAP;
+        let needed = boards_count * min_board(open) + (boards_count - 1.0) * GAP;
         let tall = map::HEIGHT + MIN_LANE_H + 8.0;
-        let all_lanes = lanes as f32;
+        let all_lanes = open as f32;
         let room_w = size.width - 2.0 * PAD;
         let room_h = size.height - 2.0 * PAD;
         // The widest the boards ever get, with every lane in one row.
@@ -1757,11 +1768,8 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let share = (width - (boards_count - 1.0) * GAP) / boards_count;
         // A board is as wide as its columns need at least, and stops growing
         // once they are wide enough.
-        let board_width = if column_width(share - 2.0, lanes).1 {
-            min_board(lanes)
-        } else {
-            share.min(lanes as f32 * (MAX_LANE + 1.0) + 1.0)
-        };
+        let (lanes, inner) = columns::lanes(app, project, &shown, share - 2.0, Some(MAX_LANE));
+        let board_width = inner + 2.0;
         let width = boards_count * board_width + (boards_count - 1.0) * GAP;
         // Lanes take the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
@@ -1770,21 +1778,29 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let boards = Row::with_children(
             shown
                 .iter()
-                .map(|&repo| board(app, project, repo, board_width, lane_h)),
+                .map(|&repo| board(app, project, repo, &lanes, board_width, lane_h)),
         )
         .spacing(z(GAP));
         // The map sits right on top of the boards, so each lead's line
         // runs straight into the frame of its own board.
         let content = column![map_canvas(app, project, &shown, width, board_width), boards];
-        let effects = canvas(sparks(app, project, &shown, width, board_width, lane_h))
-            .width(Fill)
-            .height(Fill);
+        let effects = canvas(sparks(
+            app,
+            project,
+            &shown,
+            &lanes,
+            width,
+            board_width,
+            lane_h,
+        ))
+        .width(Fill)
+        .height(Fill);
         // Boards narrower than the window sit in its middle. Around them is
         // some empty room, so the view can be dragged freely, but not far.
         let spare = ((size.width - 2.0 * PAD - z(width)) / 2.0).max(0.0);
         let (slack_x, slack_y) = crate::SLACK;
         let content = edge_fades(app, stack![content, effects].into());
-        scrollable(container(content).padding(Padding {
+        let boards = scrollable(container(content).padding(Padding {
             top: PAD + slack_y,
             bottom: PAD + slack_y,
             left: PAD + slack_x + spare,
@@ -1797,8 +1813,20 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             horizontal: scrollable::Scrollbar::new().width(4).scroller_width(4),
         })
         .width(Fill)
-        .height(Fill)
-        .into()
+        .height(Fill);
+        let origins: Vec<f32> = (0..shown.len())
+            .map(|place| slack_x + PAD + spare + place as f32 * z(board_width + GAP) + z(1.0))
+            .collect();
+        let spans = columns::spans(&lanes, &origins);
+        columns::around(
+            app,
+            project,
+            &shown,
+            &lanes,
+            spans,
+            size.width,
+            boards.into(),
+        )
     });
     let body: El<'a> = if app.page == Page::Plan {
         plan_view(app, project)
@@ -2019,10 +2047,10 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let status: El<'a> = match (card, issue.open) {
                 (_, false) => pill("Done".to_owned(), VIOLET),
                 (Some(card), true) => {
-                    let name = project
+                    let title = project
                         .column_for(card)
-                        .map_or_else(String::new, |at| at.name.clone());
-                    pill(name, column_color(card.kind))
+                        .map_or_else(|| card.kind.title().to_owned(), |c| c.name.clone());
+                    pill(title, column_color(card.kind))
                 }
                 (None, true) if issue.sub_done > 0 => pill("In progress".to_owned(), ORANGE),
                 (None, true) => pill("Todo".to_owned(), GREEN),
@@ -2404,11 +2432,97 @@ fn switcher<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .into()
 }
 
-/// One repo's board: four lanes in one frame with thin lines between them.
+/// A column's title bar: a dot, the name, the number of cards and the button
+/// that collapses it.
+#[allow(clippy::too_many_arguments)]
+fn head<'a>(
+    app: &'a App,
+    project: &'a Project,
+    repos: &[usize],
+    lane: &columns::Lane<'a>,
+    cards: usize,
+    flash: f32,
+    height: f32,
+    corners: (bool, bool),
+) -> El<'a> {
+    let column = lane.column;
+    let tint = column_color(column.kind);
+    let counts = header_counts(project, repos, column);
+    // A column with something to act on has a long count and stays open, so
+    // the button gives way.
+    let fold = if counts == [0; 3] {
+        columns::fold_button(column.id)
+    } else {
+        Space::new().width(0).into()
+    };
+    container(
+        row![
+            // A dot with a soft ring in the column's colour.
+            container(
+                container(Space::new().width(z(8.0)).height(z(8.0))).style(panel(
+                    mix(tint, Color::WHITE, flash),
+                    mix(tint, Color::WHITE, flash),
+                    4.0
+                ))
+            )
+            .center_x(z(18.0))
+            .center_y(z(18.0))
+            .style(panel(
+                tint.scale_alpha(0.16 + 0.3 * flash),
+                tint.scale_alpha(0.45),
+                9.0
+            )),
+            columns::title(app, column, lane.width, mix(TEXT, tint, flash)),
+            space::horizontal(),
+            container(lane_count(
+                counts,
+                cards,
+                mix(TEXT, tint, 0.5 + 0.5 * flash)
+            ))
+            .padding([z(1.0), z(7.0)])
+            .style(panel(
+                tint.scale_alpha(0.10 + 0.22 * flash),
+                tint.scale_alpha(0.25 + 0.6 * flash),
+                8.0
+            )),
+            fold,
+        ]
+        .spacing(z(10.0))
+        .align_y(Center),
+    )
+    .width(Fill)
+    .height(z(height))
+    .padding([z(0.0), z(12.0)])
+    .align_y(Center)
+    // The title bar has its own colour: the panel with a wash of the
+    // column's colour.
+    .style(move |_| container::Style {
+        background: Some(iced::Background::Color(mix(
+            PANEL,
+            tint,
+            0.09 + 0.16 * flash,
+        ))),
+        border: iced::Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: iced::border::Radius {
+                top_left: if corners.0 { 13.0 } else { 0.0 },
+                top_right: if corners.1 { 13.0 } else { 0.0 },
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// One repo's board: its columns in one frame with thin lines between them.
 fn board<'a>(
     app: &'a App,
     project: &'a Project,
     repo: usize,
+    lanes: &[columns::Lane<'a>],
     board_width: f32,
     lane_h: f32,
 ) -> El<'a> {
@@ -2417,86 +2531,25 @@ fn board<'a>(
         .lead_of(repo)
         .map(|lead| app.landing(lead.id))
         .unwrap_or(0.0);
-    let shown: Vec<&'a BoardColumn> = project
-        .columns
-        .iter()
-        .filter(|lane| project.shows(lane))
-        .collect();
-    let (lane_width, _) = column_width(board_width - 2.0, shown.len());
-    // `corners` says which top corners of the board this lane touches, so
-    // its title bar follows the round frame; `last` lanes take what is left.
-    let lane_view = |setup: &'a BoardColumn, corners: (bool, bool), last: bool| -> El<'a> {
-        let (lane, kind) = (setup.id, setup.kind);
-        let items = lane_items(app, project, repo, lane);
+    let working = project.column_of(Lane::Working).map(|c| c.id);
+    let slides = columns::slides(app, lanes);
+    // `corners` says which top corners of the board this column touches, so
+    // its title bar follows the round frame; `last` takes what is left.
+    let lane_view = |lane: &columns::Lane<'a>, corners: (bool, bool), last: bool| -> El<'a> {
+        let setup = lane.column;
+        let items = lane_items(app, project, repo, setup.id);
         let count = items
             .iter()
             .filter(|(_, item)| matches!(item, Item::Card(_)))
             .count();
-        let tint = column_color(kind);
+        let tint = column_color(setup.kind);
         // The title lights up when a card arrives in this column.
         let flash = app
-            .lane_flash(repo, lane)
-            .max(if kind == Lane::Working { lit } else { 0.0 });
-        let head = container(
-            row![
-                // A dot with a soft ring in the column's colour.
-                container(
-                    container(Space::new().width(z(8.0)).height(z(8.0))).style(panel(
-                        mix(tint, Color::WHITE, flash),
-                        mix(tint, Color::WHITE, flash),
-                        4.0
-                    ))
-                )
-                .center_x(z(18.0))
-                .center_y(z(18.0))
-                .style(panel(
-                    tint.scale_alpha(0.16 + 0.3 * flash),
-                    tint.scale_alpha(0.45),
-                    9.0
-                )),
-                lane_title(&setup.name, lane_width, mix(TEXT, tint, flash)),
-                space::horizontal(),
-                container(lane_count(
-                    project,
-                    &[repo],
-                    kind,
-                    count,
-                    mix(TEXT, tint, 0.5 + 0.5 * flash)
-                ))
-                .padding([z(1.0), z(7.0)])
-                .style(panel(
-                    tint.scale_alpha(0.10 + 0.22 * flash),
-                    tint.scale_alpha(0.25 + 0.6 * flash),
-                    8.0
-                )),
-            ]
-            .spacing(z(10.0))
-            .align_y(Center),
-        )
-        .width(Fill)
-        .height(z(44.0))
-        .padding([z(0.0), z(16.0)])
-        .align_y(Center)
-        // The title bar has its own colour: the panel with a wash of the
-        // column's colour.
-        .style(move |_| container::Style {
-            background: Some(iced::Background::Color(mix(
-                PANEL,
-                tint,
-                0.09 + 0.16 * flash,
-            ))),
-            border: iced::Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: iced::border::Radius {
-                    top_left: if corners.0 { 13.0 } else { 0.0 },
-                    top_right: if corners.1 { 13.0 } else { 0.0 },
-                    bottom_right: 0.0,
-                    bottom_left: 0.0,
-                },
-            },
-            ..container::Style::default()
-        });
+            .lane_flash(repo, setup.id)
+            .max(if working == Some(setup.id) { lit } else { 0.0 });
+        if lane.folded {
+            return columns::strip(lane, count, flash);
+        }
         let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
         if items.is_empty() {
             list = list.push(
@@ -2514,11 +2567,12 @@ fn board<'a>(
                 // A card that left: it shrinks into a spark right where it
                 // was. A moving one then flies off; a removed one fades.
                 Item::Gone(title, t, how) => {
-                    list = list.push(gone_view(title, t, how, tint, height, lane_width - 24.0));
+                    list = list.push(gone_view(title, t, how, tint, height, lane.width - 24.0));
                 }
             }
         }
         // The cards scroll inside the lane; the lane itself stays put.
+        let column_id = setup.id;
         let cards = scrollable(list)
             .width(Fill)
             .height(Fill)
@@ -2526,26 +2580,30 @@ fn board<'a>(
                 scrollable::Scrollbar::new().width(4).scroller_width(4),
             ))
             .on_scroll(move |view| {
-                Message::LaneScrolled(repo, lane, view.absolute_offset().y / z(1.0))
+                Message::LaneScrolled(repo, column_id, view.absolute_offset().y / z(1.0))
             });
+        let head = head(app, project, &[repo], lane, count, flash, 44.0, corners);
         column![head, hline(), cards]
             .width(if last {
                 Fill
             } else {
-                Length::Fixed(z(lane_width))
+                Length::Fixed(z(lane.width))
             })
             .height(Fill)
             .into()
     };
-    let mut lanes = Row::new().height(z(lane_h));
-    for (place, setup) in shown.iter().enumerate() {
+    let mut row = Row::new().height(z(lane_h));
+    let whole = lanes.iter().all(|l| l.grow >= 1.0);
+    for (place, (lane, slide)) in lanes.iter().zip(slides).enumerate() {
         if place > 0 {
-            lanes = lanes.push(vline());
+            row = row.push(vline());
         }
-        let last = place + 1 == shown.len();
-        lanes = lanes.push(lane_view(setup, (place == 0, last), last));
+        let last = whole && !lane.folded && place + 1 == lanes.len();
+        let corners = (place == 0, place + 1 == lanes.len());
+        let content = lane_view(lane, corners, last);
+        row = row.push(columns::frame(app, content, lane, slide));
     }
-    container(lanes)
+    container(row)
         .width(z(board_width))
         .height(Length::Shrink)
         .padding(z(1.0))
@@ -2614,119 +2672,53 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
         .into()
 }
 
-/// What a lane of the plain board shows: the cards of every shown repo,
-/// newest on top, and the places of cards that just left.
-fn plain_items<'a>(
-    app: &App,
-    project: &'a Project,
-    repos: &[usize],
-    lane: u64,
-) -> Vec<(u64, Item<'a>)> {
-    let mut all: Vec<(u64, u64, Item<'a>)> = project
-        .cards
-        .iter()
-        .filter(|c| repos.contains(&c.repo) && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
-        .map(|c| (c.updated, c.id, Item::Card(c)))
-        .collect();
-    for &repo in repos {
-        for (id, updated, title, t, to, shipped) in app.ghosts(repo, lane) {
-            let how = match to {
-                Some(_) if shipped => Left::Shipped,
-                Some(_) => Left::Moved,
-                None => Left::Removed,
-            };
-            all.push((updated, id, Item::Gone(title, t, how)));
-        }
-    }
-    all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    all.into_iter().map(|(_, id, item)| (id, item)).collect()
-}
-
 /// The board without the map: one plain column per lane across the whole
 /// window, holding the cards of every repo that is shown. A card that
 /// changes lane still shrinks into a spark and flies to its new place.
 fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     iced::widget::responsive(move |size| {
         let repos = shown_repos(app, project);
-        let shown: Vec<&'a BoardColumn> = project
-            .columns
-            .iter()
-            .filter(|lane| project.shows(lane))
-            .collect();
-        let count = shown.len().max(1) as f32;
-        // Width of one lane, before zoom; one pixel between lanes is a line.
-        let (lane_width, scrolls) = column_width(size.width / z(1.0), shown.len());
+        // Widths before zoom; one pixel between lanes is a line.
+        let room = size.width / z(1.0);
+        let (shown, total) = columns::lanes(app, project, &repos, room, None);
+        let scrolls = total > room + 0.5;
         // All lanes side by side: the window, or more when they do not fit.
         // Always a fixed width: "fill" has no meaning inside a view that
         // scrolls sideways.
-        let wide = if scrolls {
-            count * z(lane_width) + count - 1.0
-        } else {
-            size.width
-        };
+        let wide = if scrolls { z(total) } else { size.width };
+        let whole = shown.iter().all(|l| l.grow >= 1.0);
+        let slides = columns::slides(app, &shown);
         let mut lanes = Row::new().width(wide).height(Fill);
-        for (place, setup) in shown.iter().enumerate() {
-            let (lane, kind) = (setup.id, setup.kind);
-            let tint = column_color(kind);
-            let items = plain_items(app, project, &repos, lane);
+        for (place, (lane, slide)) in shown.iter().zip(slides).enumerate() {
+            let setup = lane.column;
+            let tint = column_color(setup.kind);
+            let items = plain_items(app, project, &repos, setup.id);
             let cards_here = items
                 .iter()
                 .filter(|(_, item)| matches!(item, Item::Card(_)))
                 .count();
             let flash = repos
                 .iter()
-                .map(|&repo| app.lane_flash(repo, lane))
+                .map(|&repo| app.lane_flash(repo, setup.id))
                 .fold(0.0, f32::max);
-            let head = container(
-                row![
-                    // A dot with a soft ring in the column's colour.
-                    container(
-                        container(Space::new().width(z(8.0)).height(z(8.0))).style(panel(
-                            mix(tint, Color::WHITE, flash),
-                            mix(tint, Color::WHITE, flash),
-                            4.0
-                        ))
-                    )
-                    .center_x(z(18.0))
-                    .center_y(z(18.0))
-                    .style(panel(
-                        tint.scale_alpha(0.16 + 0.3 * flash),
-                        tint.scale_alpha(0.45),
-                        9.0
-                    )),
-                    lane_title(&setup.name, lane_width, mix(TEXT, tint, flash)),
-                    space::horizontal(),
-                    container(lane_count(
-                        project,
-                        &repos,
-                        kind,
-                        cards_here,
-                        mix(TEXT, tint, 0.5 + 0.5 * flash)
-                    ))
-                    .padding([z(1.0), z(7.0)])
-                    .style(panel(
-                        tint.scale_alpha(0.10 + 0.22 * flash),
-                        tint.scale_alpha(0.25 + 0.6 * flash),
-                        8.0
-                    )),
-                ]
-                .spacing(z(10.0))
-                .align_y(Center),
-            )
-            .width(Fill)
-            .height(z(PLAIN_HEAD))
-            .padding([z(0.0), z(16.0)])
-            .align_y(Center)
-            // The panel with a wash of the column's colour, as on the
-            // boards under the map.
-            .style(move |_| container::Style {
-                background: Some(iced::Background::Color(mix(
-                    PANEL,
-                    tint,
-                    0.09 + 0.16 * flash,
-                ))),
-                ..container::Style::default()
-            });
+            if place > 0 {
+                lanes = lanes.push(vline());
+            }
+            if lane.folded {
+                let strip = columns::strip(lane, cards_here, flash);
+                lanes = lanes.push(columns::frame(app, strip, lane, slide));
+                continue;
+            }
+            let head = head(
+                app,
+                project,
+                &repos,
+                lane,
+                cards_here,
+                flash,
+                PLAIN_HEAD,
+                (false, false),
+            );
             let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
             if items.is_empty() {
                 list = list.push(
@@ -2747,10 +2739,10 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                         Left::Removed,
                         GREEN,
                         height,
-                        lane_width - 24.0,
+                        lane.width - 24.0,
                     )),
                     Item::Gone(title, t, how) => {
-                        list.push(gone_view(title, t, how, tint, height, lane_width - 24.0))
+                        list.push(gone_view(title, t, how, tint, height, lane.width - 24.0))
                     }
                 };
             }
@@ -2759,23 +2751,19 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 ),
             );
-            if place > 0 {
-                lanes = lanes.push(vline());
-            }
-            lanes = lanes.push(
-                column![head, hline(), cards]
-                    .width(if scrolls {
-                        Length::Fixed(z(lane_width))
-                    } else {
-                        Fill
-                    })
-                    .height(Fill),
-            );
+            let content = column![head, hline(), cards]
+                .width(if scrolls || !whole {
+                    Length::Fixed(z(lane.width))
+                } else {
+                    Fill
+                })
+                .height(Fill);
+            lanes = lanes.push(columns::frame(app, content.into(), lane, slide));
         }
         // Where a card sits in this layout, measured before zoom.
-        let slot = |lane: u64, card: u64| -> Option<iced::Rectangle> {
-            let place = shown.iter().position(|setup| setup.id == lane)? as f32;
-            let items = plain_items(app, project, &repos, lane);
+        let slot = |column: u64, card: u64| -> Option<iced::Rectangle> {
+            let lane = shown.iter().find(|l| l.column.id == column && !l.folded)?;
+            let items = plain_items(app, project, &repos, column);
             let index = items.iter().position(|(id, _)| *id == card)?;
             let above: f32 = items[..index]
                 .iter()
@@ -2792,9 +2780,9 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 return None;
             }
             Some(iced::Rectangle {
-                x: place * (lane_width + 1.0 / z(1.0)) + 12.0,
+                x: lane.x + 12.0,
                 y,
-                width: lane_width - 24.0,
+                width: lane.width - 24.0,
                 height,
             })
         };
@@ -2812,7 +2800,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 slot: end,
                 fly,
                 open,
-                color: project.column(to).map_or(MUTED, |at| column_color(at.kind)),
+                color: color_of(project, to),
             });
         }
         let effects = canvas(Sparks {
@@ -2823,13 +2811,24 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill)
         .height(Fill);
         let content = stack![lanes, effects].width(wide).height(Fill);
-        scrollable(edge_fades(app, content.into()))
+        let boards = scrollable(edge_fades(app, content.into()))
+            .id(BOARD)
+            .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new().width(4).scroller_width(4),
             ))
             .width(Fill)
-            .height(Fill)
-            .into()
+            .height(Fill);
+        let spans = columns::spans(&shown, &[0.0]);
+        columns::around(
+            app,
+            project,
+            &repos,
+            &shown,
+            spans,
+            size.width,
+            boards.into(),
+        )
     })
     .into()
 }
@@ -2867,10 +2866,21 @@ fn tool_mark<'a>(provider: Provider, size: f32) -> El<'a> {
     .into()
 }
 
+/// The words on a model chip. A long unknown id is cut, so the chip stays on
+/// its card; the hover shows it whole.
+fn chip_label(spec: &ModelSpec) -> String {
+    let name = words::model(spec);
+    let mut label = cut_title(&name, 24).into_owned();
+    if !spec.effort.is_empty() {
+        label = format!("{label} · {}", spec.effort);
+    }
+    label
+}
+
 /// A model as shown everywhere: its tool's initial and its short name. The
 /// full name is on hover.
 fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
-    let name = text(words::model(spec))
+    let name = text(chip_label(spec))
         .size(size)
         .color(TEXT)
         .wrapping(text::Wrapping::None);
@@ -4645,6 +4655,8 @@ fn message_view<'a>(
 }
 
 pub mod chat;
+mod columns;
+pub mod strip;
 
 /// How many of the newest entries the chat shows.
 pub const CHAT_SHOWN: usize = 120;
@@ -4744,7 +4756,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     });
     let (above, below) = chat::extras(app, agent, &status, &speaker, help);
     let log: El<'a> = if let Some(view) = &app.chat_rows {
-        chat::log(app, view, agent, &speaker, above, below)
+        chat::log(app, view, project, agent, &speaker, above, below)
     } else {
         let mut log = Column::new().spacing(14).padding(PAD).extend(above);
         // The tool calls of the running turn are the last steps of the chat.
@@ -4930,6 +4942,8 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         container(tabs.wrap()).padding([8, 14]),
         hline(),
+        strip::view(app),
+        hline(),
         log,
         hline(),
         container(foot).padding(14),
@@ -5039,6 +5053,30 @@ fn mode_picker<'a>(mode: Mode) -> El<'a> {
     row![
         choice("Ask me", Mode::AskMe),
         choice("Autopilot", Mode::Autopilot)
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn profile_choice<'a>(label: &'a str, value: Profile) -> El<'a> {
+    button(text(label).size(13).font(bold()))
+        .padding([7, 16])
+        .style(ghost(false))
+        .on_press(Message::SetProfile(value))
+        .into()
+}
+
+fn profile_picker<'a>(profile: Profile) -> El<'a> {
+    let choice = |label: &'a str, value: Profile| {
+        button(text(label).size(13).font(bold()))
+            .padding([7, 16])
+            .style(ghost(profile == value))
+            .on_press(Message::SetProfile(value))
+    };
+    row![
+        choice("A developer", Profile::Developer),
+        choice("Not a coder", Profile::NotCoder),
+        choice("Let the AI decide", Profile::Auto)
     ]
     .spacing(4)
     .into()
@@ -5154,29 +5192,65 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
 
     let mut lanes = Column::new().spacing(8);
     for (index, lane) in project.columns.iter().enumerate() {
-        lanes = lanes.push(
-            row![
-                dot(column_color(lane.kind)),
-                text_field(lane.kind.title(), &lane.name, move |title| {
-                    Message::LaneTitle(index, title)
-                }),
-                icon_button(Icon::Up, Message::LaneMove(index, -1)),
-                icon_button(Icon::Down, Message::LaneMove(index, 1)),
-                toggle(lane.shown, Message::LaneToggle(index)),
-            ]
+        let id = lane.id;
+        let typed = settings.column_names.get(&id);
+        let name = text_input(lane.kind.title(), typed.unwrap_or(&lane.name))
+            .on_input(move |name| Message::LaneTitle(id, name))
+            .on_submit(Message::LaneRename(id))
+            .padding(10)
+            .size(14)
+            .style(input);
+        let mut line = row![dot(column_color(lane.kind)), name]
             .spacing(8)
-            .align_y(Center),
+            .align_y(Center);
+        if typed.is_some_and(|typed| *typed != lane.name) {
+            line = line.push(
+                button(text("Save").size(13).font(bold()))
+                    .padding([7, 12])
+                    .style(ghost(true))
+                    .on_press(Message::LaneRename(id)),
+            );
+        }
+        // The column for merged work stays where it is and as it is.
+        if lane.kind != Lane::Shipped {
+            line = line
+                .push(icon_button(Icon::Up, Message::LaneMove(index, -1)))
+                .push(icon_button(Icon::Down, Message::LaneMove(index, 1)))
+                .push(toggle(lane.shown, Message::LaneToggle(index)))
+                .push(tip(
+                    icon_button(Icon::Trash, Message::LaneRemove(index)),
+                    "Remove; its cards move to another column of its kind",
+                ));
+        }
+        lanes = lanes.push(line);
+    }
+    let mut add = row![text("Add a column for:").size(13).color(MUTED)]
+        .spacing(8)
+        .align_y(Center);
+    for (kind, label) in [
+        (Lane::Working, "Work"),
+        (Lane::InReview, "Review"),
+        (Lane::NeedsYou, "Your answer"),
+        (Lane::Ready, "Done"),
+    ] {
+        add = add.push(
+            button(labeled(Icon::Plus, label, MUTED))
+                .padding([7, 12])
+                .style(ghost(true))
+                .on_press(Message::LaneAdd(kind)),
         );
     }
+    lanes = lanes.push(add);
+    let reset_label = if settings.confirm_reset {
+        "Click again: your names are lost"
+    } else {
+        "Back to the standard columns"
+    };
     lanes = lanes.push(
-        button(labeled(
-            Icon::Refresh,
-            "Back to the standard columns",
-            MUTED,
-        ))
-        .padding([7, 12])
-        .style(ghost(true))
-        .on_press(Message::LanesReset),
+        button(labeled(Icon::Refresh, reset_label, MUTED))
+            .padding([7, 12])
+            .style(ghost(true))
+            .on_press(Message::LanesReset),
     );
 
     let delete_label = if settings.confirm_delete {
@@ -5186,14 +5260,14 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     };
     let chief_chips = model_picker(
         app,
-        0,
+        false,
         vec![settings.chief.trim().to_owned()],
         Message::PickChief,
     );
     let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
     let worker_chips = model_picker(
         app,
-        1,
+        true,
         picked.iter().map(|s| s.to_string()).collect(),
         Message::ToggleWorker,
     );
@@ -5290,12 +5364,12 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         1 => column![
             field(
                 "Orchestrator and team leads",
-                "Your best model: it plans and manages. Click one to pick it.",
+                "One model. It plans and manages, so pick your best.",
                 chief_chips.into(),
             ),
             field(
                 "Workers",
-                "Models for the tasks. Click to add or drop one; team leads pick one per task. They can come from other tools than the orchestrator.",
+                "Pick one or more, from any company. Team leads choose one per task.",
                 worker_chips.into(),
             ),
             field(
@@ -5409,6 +5483,24 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     .font(bold())
                     .into(),
             ),
+            setting(
+                "You are",
+                "Sets the words on the boards. The orchestrator can judge it from how you write.",
+                profile_picker(app.state.profile.unwrap_or_default()),
+            ),
+            setting(
+                "Reduce motion",
+                "On: cards and columns appear, move and go at once, without animation.",
+                button(
+                    text(if app.state.reduce_motion { "On" } else { "Off" })
+                        .size(13)
+                        .font(bold())
+                )
+                .padding([7, 16])
+                .style(ghost(true))
+                .on_press(Message::ToggleMotion)
+                .into(),
+            ),
         ],
     };
     let mut content = column![
@@ -5447,50 +5539,103 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     .into()
 }
 
-/// Every model on offer, by tool: (tool key, tool name, models as
-/// (name, the text Sugento stores, what it is good at)).
-#[allow(clippy::type_complexity)]
-const CATALOG: [(&str, &str, &[(&str, &str, &str)]); 3] = [
+/// One model on offer.
+struct Offer {
+    /// The text Sugento stores.
+    spec: &'static str,
+    about: &'static str,
+    /// Speed and cost from 1 to 3; 0 when it depends on the user's setting.
+    speed: usize,
+    cost: usize,
+}
+
+const fn offer(spec: &'static str, about: &'static str, speed: usize, cost: usize) -> Offer {
+    Offer {
+        spec,
+        about,
+        speed,
+        cost,
+    }
+}
+
+/// Every model on offer, grouped by tool: (tool key, company, models).
+const CATALOG: [(&str, Provider, &[Offer]); 3] = [
     (
         "claude",
-        "Claude",
+        Provider::Claude,
         &[
-            ("Fable", "claude:fable", "Most powerful; best for planning"),
-            ("Opus", "claude:opus", "Deep reasoning for hard problems"),
-            ("Sonnet", "claude:sonnet", "Best for everyday tasks"),
-            ("Haiku", "claude:haiku", "Fastest and cheapest"),
+            offer("claude:fable", "Most powerful; best for planning", 1, 3),
+            offer("claude:opus", "Deep reasoning for hard problems", 2, 3),
+            offer("claude:sonnet", "Best for everyday tasks", 2, 2),
+            offer("claude:haiku", "Fastest and cheapest", 3, 1),
         ],
     ),
     (
         "codex",
-        "Codex",
-        &[("Codex", "codex", "The model your Codex is set to")],
+        Provider::Codex,
+        &[offer("codex", "The model your Codex is set to", 0, 0)],
     ),
     (
         "gemini",
-        "Gemini",
+        Provider::Gemini,
         &[
-            ("Pro", "gemini:pro", "Most capable"),
-            ("Flash", "gemini:flash", "Fast and cheap"),
+            offer("gemini:pro", "Most capable", 2, 2),
+            offer("gemini:flash", "Fast and cheap", 3, 1),
         ],
     ),
 ];
 
-/// A model picker: search on top, the tools on the left, and the chosen
-/// tool's models on the right. `which` is 0 for the orchestrator's picker
-/// and 1 for the workers', so each remembers its own tool.
+/// Three small dots, `filled` of them lit.
+fn rating<'a>(label: &'a str, filled: usize) -> El<'a> {
+    let mut line = row![text(label).size(12).color(MUTED)]
+        .spacing(3)
+        .align_y(Center);
+    for place in 0..3 {
+        let ink = if place < filled { TEXT } else { LINE };
+        line = line.push(container(Space::new().width(5).height(5)).style(panel(ink, ink, 3.0)));
+    }
+    line.into()
+}
+
+/// A picked model on top of the picker, with a button to drop it.
+fn picked_chip<'a>(spec: &ModelSpec, drop: Option<Message>) -> El<'a> {
+    let mut chip = row![model_chip(spec, 13.0)].spacing(8).align_y(Center);
+    if let Some(drop) = drop {
+        chip = chip.push(
+            button(icon(Icon::Close, 11.0, MUTED))
+                .padding(3)
+                .style(ghost(false))
+                .on_press(drop),
+        );
+    }
+    container(chip)
+        .padding([5, 10])
+        .style(panel(CARD, VIOLET.scale_alpha(0.6), 9.0))
+        .into()
+}
+
+/// A model picker: the picked models on top, then every model of every tool
+/// in one list, so a mix of companies shows at once. With `many` false there
+/// is always exactly one.
 fn model_picker<'a>(
     app: &'a App,
-    which: usize,
+    many: bool,
     picked: Vec<String>,
     pick: fn(String) -> Message,
 ) -> El<'a> {
-    let ready = |key: &str| app.tools.iter().any(|t| t.key == key && t.state.ready());
-    let tint = |key: &str| match key {
-        "claude" => CLAUDE,
-        "gemini" => BLUE,
-        _ => TEXT,
-    };
+    let chosen: Vec<(String, ModelSpec)> = picked
+        .iter()
+        .filter_map(|p| ModelSpec::parse(p).map(|spec| (p.clone(), spec)))
+        .collect();
+    let mut selected = Row::new().spacing(8).align_y(Center);
+    selected = selected.push(text("Selected").size(12).color(MUTED));
+    if chosen.is_empty() {
+        selected = selected.push(text("Nothing yet. Pick below.").size(12).color(ORANGE));
+    }
+    for (stored, spec) in &chosen {
+        selected = selected.push(picked_chip(spec, many.then(|| pick(stored.clone()))));
+    }
+
     let words = app.model_search.trim().to_lowercase();
     let search = row![
         icon(Icon::Eye, 14.0, MUTED),
@@ -5508,132 +5653,143 @@ fn model_picker<'a>(
     .spacing(8)
     .align_y(Center);
 
-    // Start on the tool of what is picked now.
-    let at = app.model_tool[which].unwrap_or_else(|| {
-        CATALOG
-            .iter()
-            .position(|(_, _, models)| {
-                models
-                    .iter()
-                    .any(|(_, spec, _)| picked.first().is_some_and(|p| p == spec))
-            })
-            .unwrap_or(0)
-    });
-    let mut tools = Column::new().spacing(2).width(150);
-    for (index, (key, name, models)) in CATALOG.iter().enumerate() {
-        let usable = ready(key);
-        let chosen = models
-            .iter()
-            .filter(|(_, spec, _)| picked.iter().any(|p| p == spec))
-            .count();
-        let mut face = row![
-            dot(if usable {
-                tint(key)
-            } else {
-                MUTED.scale_alpha(0.4)
-            }),
-            text(*name)
-                .size(13)
-                .color(if usable { TEXT } else { MUTED })
-                .width(Fill),
-        ]
-        .spacing(9)
-        .align_y(Center);
-        if chosen > 0 {
-            face = face.push(text(chosen.to_string()).size(SMALL).color(VIOLET));
-        }
-        tools = tools.push(
-            button(face)
-                .width(Fill)
-                .padding([8, 10])
-                .style(nav(index == at && words.is_empty()))
-                .on_press(Message::ModelTool(which, index)),
-        );
-    }
-
     let mut models = Column::new().spacing(2).width(Fill);
     let mut shown = 0;
-    for (index, (key, tool_name, list)) in CATALOG.iter().enumerate() {
-        if words.is_empty() && index != at {
+    for (key, provider, offers) in CATALOG.iter() {
+        let tool = app.tools.iter().find(|t| t.key == *key);
+        let usable = tool.is_some_and(|t| t.state.ready());
+        let found: Vec<(&Offer, ModelSpec)> = offers
+            .iter()
+            .filter_map(|o| ModelSpec::parse(o.spec).map(|spec| (o, spec)))
+            .filter(|(o, spec)| {
+                words.is_empty()
+                    || words::full_model(spec).to_lowercase().contains(&words)
+                    || o.spec.contains(words.as_str())
+            })
+            .collect();
+        if found.is_empty() {
             continue;
         }
-        let usable = ready(key);
-        if words.is_empty() {
-            models = models.push(
-                container(
-                    row![
-                        text(*tool_name).size(12).font(bold()).color(MUTED),
-                        space::horizontal(),
-                        text(if usable { "" } else { "not installed" })
-                            .size(SMALL)
-                            .color(ORANGE),
-                    ]
-                    .align_y(Center),
-                )
-                .padding([4, 10]),
-            );
-        }
-        for (name, spec, about) in list.iter() {
-            let full = format!("{tool_name} {name}");
-            if !words.is_empty()
-                && !full.to_lowercase().contains(&words)
-                && !spec.contains(words.as_str())
-            {
-                continue;
-            }
+        // A tool that cannot be used stays in the list and says what to do.
+        let missing = match tool.map(|t| (&t.state, t)) {
+            Some((ToolState::Missing, t)) => format!("Not installed. {}", t.install),
+            Some((ToolState::SignedOut, t)) => format!("Not signed in. {}", t.sign_in),
+            Some((ToolState::Checking, _)) => "Checking…".to_owned(),
+            _ => String::new(),
+        };
+        models = models.push(
+            container(
+                row![
+                    tool_mark(*provider, 18.0),
+                    text(words::tool(*provider)).size(13).font(bold()),
+                    text(missing).size(12).color(ORANGE).width(Fill),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .padding([6, 10]),
+        );
+        for (offered, spec) in found {
             shown += 1;
-            let on = picked.iter().any(|p| p == spec);
+            let current = chosen.iter().find(|(_, c)| c.same_model(&spec));
+            let on = current.is_some();
             let mut face = row![
-                dot(if usable {
-                    tint(key)
-                } else {
-                    MUTED.scale_alpha(0.4)
-                }),
-                text(if words.is_empty() {
-                    (*name).to_owned()
-                } else {
-                    full
-                })
-                .size(14)
-                .font(bold())
-                .color(if usable { TEXT } else { MUTED }),
-                text(*about)
-                    .size(12)
-                    .color(MUTED)
-                    .width(Fill)
-                    .wrapping(text::Wrapping::None),
+                text(words::model(&spec))
+                    .size(14)
+                    .font(bold())
+                    .color(if usable { TEXT } else { MUTED })
+                    .width(110),
+                text(offered.about).size(12).color(MUTED).width(Fill),
             ]
             .spacing(10)
             .align_y(Center);
-            if on {
-                face = face.push(icon(Icon::CheckCircle, 15.0, VIOLET));
+            if offered.speed > 0 {
+                face = face
+                    .push(rating("Speed", offered.speed))
+                    .push(rating("Cost", offered.cost));
             }
+            face = face.push(
+                container(if on {
+                    icon(Icon::CheckCircle, 15.0, VIOLET)
+                } else {
+                    Space::new().into()
+                })
+                .width(15),
+            );
+            // A second click on a worker model drops it; the orchestrator's
+            // model is only ever replaced.
+            let clicked = match current {
+                Some((stored, _)) => stored.clone(),
+                None => offered.spec.to_owned(),
+            };
             models = models.push(
                 button(face)
                     .width(Fill)
-                    .padding([9, 10])
+                    .padding(Padding {
+                        left: 36.0,
+                        ..Padding::from([8, 10])
+                    })
                     .style(nav(on))
-                    .on_press_maybe((usable || on).then(|| pick((*spec).to_owned()))),
+                    .on_press_maybe((usable || on).then(|| pick(clicked))),
             );
+            // Gemini has no effort setting.
+            if let Some((_, current)) = current
+                && *provider != Provider::Gemini
+            {
+                models = models.push(effort_row(current, pick));
+            }
         }
     }
     if shown == 0 {
         models = models
             .push(container(text("No model matches.").size(12).color(MUTED)).padding([9, 10]));
     }
-    container(column![
-        container(search).padding([6, 12]),
-        hline(),
-        row![
-            container(tools).padding(6),
-            container(rule::vertical(1).style(line)).height(170),
-            container(models).padding(6).width(Fill),
-        ],
-    ])
-    .width(Fill)
-    .clip(true)
-    .style(panel(BG, LINE, 12.0))
+    column![
+        selected.wrap(),
+        container(column![
+            container(search).padding([6, 12]),
+            hline(),
+            container(models).padding(6),
+        ])
+        .width(Fill)
+        .style(panel(BG, LINE, 12.0))
+    ]
+    .spacing(10)
     .into()
+}
+
+/// How hard the picked model thinks. "Default" leaves it to the tool.
+fn effort_row<'a>(spec: &ModelSpec, pick: fn(String) -> Message) -> El<'a> {
+    let mut line = row![text("Effort").size(12).color(MUTED)]
+        .spacing(6)
+        .align_y(Center);
+    for effort in std::iter::once("").chain(EFFORTS) {
+        let on = spec.effort == effort;
+        let name = match effort {
+            "" => "Default",
+            "low" => "Low",
+            "medium" => "Medium",
+            _ => "High",
+        };
+        let wanted = ModelSpec {
+            effort: effort.to_owned(),
+            ..spec.clone()
+        };
+        line = line.push(
+            button(text(name).size(12))
+                .padding([3, 10])
+                .style(ghost(on))
+                .on_press_maybe((!on).then(|| pick(wanted.label()))),
+        );
+    }
+    container(line)
+        .padding(Padding {
+            top: 2.0,
+            bottom: 6.0,
+            left: 36.0,
+            right: 10.0,
+        })
+        .into()
 }
 
 /// The four numbered steps at the top of the setup.
@@ -5835,14 +5991,14 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             ));
             let chiefs = model_picker(
                 app,
-                0,
+                false,
                 vec![form.chief.trim().to_owned()],
                 Message::FormChief,
             );
             let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
             let workers = model_picker(
                 app,
-                1,
+                true,
                 picked.iter().map(|s| s.to_string()).collect(),
                 Message::FormToggleWorker,
             );
@@ -5937,6 +6093,20 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
         content = content.push(fact(Icon::Alert, error.clone(), RED));
     }
     let mut nav = Row::new().spacing(10).align_y(Center);
+    // Asked once, before the first request.
+    if form.step == 3 && app.state.profile.is_none() {
+        content = content.push(setting(
+            "You are",
+            "Sets the words on your boards. You can change it in Settings.",
+            row![
+                profile_choice("A developer", Profile::Developer),
+                profile_choice("Not a coder", Profile::NotCoder),
+                profile_choice("Let the AI decide", Profile::Auto)
+            ]
+            .spacing(4)
+            .into(),
+        ));
+    }
     if form.step > 0 {
         nav = nav.push(
             button(labeled(Icon::Back, "Back", MUTED))
@@ -6096,32 +6266,6 @@ mod tests {
     }
 
     #[test]
-    fn four_columns_share_a_wide_window() {
-        assert_eq!(column_width(1603.0, 4), (400.0, false));
-        // Exactly the narrowest that fits.
-        assert_eq!(column_width(1203.0, 4), (MIN_COLUMN, false));
-        assert_eq!(column_width(1202.0, 4), (MIN_COLUMN, true));
-    }
-
-    #[test]
-    fn five_columns_in_a_narrow_window_scroll() {
-        assert_eq!(column_width(700.0, 5), (MIN_COLUMN, true));
-    }
-
-    #[test]
-    fn one_column_takes_the_window() {
-        assert_eq!(column_width(900.0, 1), (900.0, false));
-        assert_eq!(column_width(200.0, 1), (MIN_COLUMN, true));
-        assert_eq!(column_width(900.0, 0), (900.0, false));
-    }
-
-    #[test]
-    fn eight_columns_scroll_until_the_window_holds_them() {
-        assert_eq!(column_width(1480.0, 8), (MIN_COLUMN, true));
-        assert_eq!(column_width(2567.0, 8), (320.0, false));
-    }
-
-    #[test]
     fn a_long_step_title_ends_in_an_ellipsis() {
         let step = crate::card_design::Step {
             title: "Rewrite the whole checkout totals calculation".to_owned(),
@@ -6138,6 +6282,16 @@ mod tests {
         assert_eq!(
             cut_title("Waiting for the reviewer", 12),
             "Waiting for\u{2026}"
+        );
+    }
+
+    #[test]
+    fn a_long_model_id_is_cut_on_its_chip() {
+        let label = |raw| chip_label(&ModelSpec::parse(raw).unwrap());
+        assert_eq!(label("claude:sonnet@high"), "Sonnet 5.5 · high");
+        assert_eq!(
+            label("codex:some-very-long-unknown-model-name@low"),
+            "some-very-long-unknown-\u{2026} · low"
         );
     }
 
