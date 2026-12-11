@@ -6646,8 +6646,19 @@ pub(crate) mod tests {
             // The owner is read first, then the repo is made.
             assert_eq!(calls.len(), 2, "{label}");
             assert_eq!(calls[0][0], "api");
-            assert!(calls[1].contains(&"--private".to_owned()));
-            assert!(calls[1].ends_with(&["--".to_owned(), "admin".to_owned()]));
+            let exact = [
+                "repo",
+                "create",
+                "--private",
+                "--source",
+                ".",
+                "--remote",
+                "origin",
+                "--push",
+                "--",
+                "admin",
+            ];
+            assert_eq!(calls[1], exact, "{label}");
             let agent = app.state.projects[0].agent(chief).unwrap();
             // Nobody clicked, so the chat says what was made and under whom.
             let notice = &agent.transcript.last().unwrap().text;
