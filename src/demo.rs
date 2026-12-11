@@ -132,6 +132,7 @@ fn add_states(project: &mut Project) {
             merged: false,
             closed: false,
             reopen_issue: false,
+            review: Default::default(),
             told: Vec::new(),
             metrics: Default::default(),
         });
@@ -387,6 +388,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             merged: false,
             closed: false,
             reopen_issue: false,
+            review: Default::default(),
             told: Vec::new(),
             metrics: Default::default(),
             pr: (pr > 0).then(|| PrInfo {
