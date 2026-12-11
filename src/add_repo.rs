@@ -42,6 +42,27 @@ pub enum RepoLine {
     Added(Added),
 }
 
+/// News from the threads that talk to GitHub, picked up by the app.
+pub enum Event {
+    /// Whose account new repos would go to; the card waits for it.
+    Account {
+        project: usize,
+        chief: AgentId,
+        request: Request,
+        account: Result<String, String>,
+    },
+    /// The private GitHub repo was made, or not.
+    Published {
+        project: usize,
+        chief: AgentId,
+        lead: String,
+        result: Result<(), String>,
+    },
+}
+
+/// The most GitHub repos Autopilot makes without a click in one app run.
+pub const MAX_AUTO_GITHUB: u8 = 3;
+
 /// The buttons of the approval card; the first one creates.
 pub const OPTIONS: [&str; 2] = ["Create", "Don't create"];
 
@@ -131,6 +152,9 @@ pub fn plan(project: &Project, request: &Request, home: &Path) -> Result<PathBuf
             repo.display()
         ));
     }
+    if request.github {
+        github_name(folder)?;
+    }
     let path = parent.join(folder);
     // Whatever the name was, the result must be one step below the parent.
     if path.parent() != Some(parent) || path.file_name().and_then(|n| n.to_str()) != Some(folder) {
@@ -171,40 +195,115 @@ fn git(folder: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Runs `gh` with these arguments in a folder and gives back what it printed.
+/// The app uses the real one; tests give their own, so the real `gh` never
+/// runs in them.
+pub type Gh = std::sync::Arc<dyn Fn(&Path, &[String]) -> Result<String, String> + Send + Sync>;
+
+/// How long `gh` may take before it is given up on.
+const GH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The real `gh`, stopped after 30 seconds. It is never started again by
+/// itself.
+pub fn real_gh() -> Gh {
+    std::sync::Arc::new(|folder, args| {
+        use std::io::Read;
+        let mut command = std::process::Command::new("gh");
+        command
+            .args(args)
+            .current_dir(folder)
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("Could not start `gh`: {error}."))?;
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() < GH_WAIT => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "`gh` took longer than {} seconds",
+                        GH_WAIT.as_secs()
+                    ));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        let mut read = |pipe: Option<&mut dyn Read>| {
+            let mut text = String::new();
+            if let Some(pipe) = pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            text
+        };
+        let out = read(child.stdout.as_mut().map(|p| p as &mut dyn Read));
+        let err = read(child.stderr.as_mut().map(|p| p as &mut dyn Read));
+        if status.success() {
+            Ok(out)
+        } else {
+            Err(err.trim().to_owned())
+        }
+    })
+}
+
+/// A GitHub repo name: plain characters, not starting with a dash (`gh` would
+/// read that as an option), not long.
+pub fn github_name(name: &str) -> Result<(), String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    if name.is_empty() || name.len() > 100 || name.starts_with('-') || !name.chars().all(plain) {
+        return Err(format!(
+            "`{name}` cannot be a GitHub repo name: use up to 100 letters, digits, `-`, `_` or `.`, and do not start with `-`."
+        ));
+    }
+    Ok(())
+}
+
+/// The arguments that make the private GitHub repo. `--private` is always
+/// there, and the name comes after `--`.
+pub fn publish_args(name: &str) -> Vec<String> {
+    [
+        "repo",
+        "create",
+        "--private",
+        "--source",
+        ".",
+        "--remote",
+        "origin",
+        "--push",
+        "--",
+        name,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 /// Makes a private GitHub repo from the folder's repo and pushes the first
-/// commit, with the `gh` tool. Never public. The local repo is left as is if
-/// this fails.
-pub fn publish(path: &Path) -> Result<(), String> {
+/// commit. Never public. The local repo is left as is if this fails.
+pub fn publish(gh: &Gh, path: &Path) -> Result<(), String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("The folder has no name.")?;
-    let mut command = std::process::Command::new("gh");
-    command
-        .args([
-            "repo",
-            "create",
-            name,
-            "--private",
-            "--source",
-            ".",
-            "--remote",
-            "origin",
-            "--push",
-        ])
-        .current_dir(path)
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let done = command
-        .output()
-        .map_err(|error| format!("Could not start `gh`: {error}."))?;
-    if done.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&done.stderr).trim().to_owned())
-    }
+    github_name(name)?;
+    gh(path, &publish_args(name)).map(|_| ())
+}
+
+/// The GitHub account new repos would go to, from `gh`: the login only.
+pub fn account(gh: &Gh, folder: &Path) -> Result<String, String> {
+    let args = ["api", "user", "--jq", ".login"].map(str::to_owned);
+    let login = gh(folder, &args)?.trim().to_owned();
+    github_name(&login).map_err(|_| "gh gave no account name".to_owned())?;
+    Ok(login)
 }
 
 /// Makes the folder, with `git init` and a first commit of a README that
@@ -377,6 +476,34 @@ pub(crate) mod tests {
             assert_eq!(path.file_name().unwrap(), name);
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn github_names_are_plain_and_never_start_with_a_dash() {
+        for bad in ["", "-x", "--help", "a b", "a/b", "é", &"a".repeat(101)] {
+            assert!(github_name(bad).is_err(), "{bad:?}");
+        }
+        for good in ["admin", "api_v2.0", "My-App", &"a".repeat(100)] {
+            assert!(github_name(good).is_ok(), "{good:?}");
+        }
+        // A folder like that is fine locally, but not with a GitHub repo.
+        let (root, project) = project_in("dash");
+        let home = std::env::temp_dir();
+        assert!(plan(&project, &request("-x"), &home).is_ok());
+        let mut with_github = request("-x");
+        with_github.github = true;
+        assert!(plan(&project, &with_github, &home).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn publishing_is_always_private_and_puts_the_name_after_dashes() {
+        let args = publish_args("admin");
+        assert!(args.contains(&"--private".to_owned()));
+        assert!(!args.iter().any(|a| a == "--public"));
+        assert_eq!(args[args.len() - 2..], ["--", "admin"]);
+        let gh: Gh = std::sync::Arc::new(|_, _| panic!("gh must not run for a bad name"));
+        assert!(publish(&gh, Path::new("-bad")).is_err());
     }
 
     fn made(label: &str) -> (PathBuf, Added) {

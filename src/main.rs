@@ -639,6 +639,17 @@ pub struct App {
     agent_popup: Option<(AgentId, Instant)>,
     ticks: u64,
     pulses: Vec<Pulse>,
+    /// Runs `gh` for `add_repo`; tests give a fake one.
+    gh: add_repo::Gh,
+    /// News from the threads that talk to GitHub for `add_repo`.
+    repo_events: (
+        std::sync::mpsc::Sender<add_repo::Event>,
+        std::sync::mpsc::Receiver<add_repo::Event>,
+    ),
+    /// GitHub repos Autopilot made without a click in this run.
+    github_auto: u8,
+    /// A private GitHub repo is being made right now.
+    github_busy: bool,
     births: Vec<Birth>,
     ghosts: Vec<Ghost>,
     /// Where the pointer was last seen.
@@ -774,6 +785,10 @@ impl App {
             agent_popup: None,
             ticks: 0,
             pulses: Vec::new(),
+            gh: add_repo::real_gh(),
+            repo_events: std::sync::mpsc::channel(),
+            github_auto: 0,
+            github_busy: false,
             births: Vec::new(),
             ghosts: Vec::new(),
             motion: board::Motion::default(),
@@ -1861,6 +1876,7 @@ impl App {
         }
         match message {
             Message::Tick => {
+                self.take_repo_events();
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
@@ -3286,7 +3302,7 @@ impl App {
             agent.needs_user = false;
             resume::user_wrote(agent);
             if button == 0 {
-                if let Err(why) = self.create_repo(pi, id, &request) {
+                if let Err(why) = self.create_repo(pi, id, &request, false) {
                     let project = &mut self.state.projects[pi];
                     agent_note(project, id, &repo_refused(&why));
                     // Wake it: after an approval it has no other news.
@@ -4284,9 +4300,13 @@ impl App {
     ) -> Result<(), Refused> {
         let project = &mut self.state.projects[pi];
         let path = plan_repo(project, &request).map_err(|why| repo_refused(&why))?;
-        if project.mode == model::Mode::Autopilot {
+        // Autopilot makes GitHub repos without a click only a few at a time;
+        // past that the user is asked.
+        let capped =
+            request.github && (self.github_busy || self.github_auto >= add_repo::MAX_AUTO_GITHUB);
+        if project.mode == model::Mode::Autopilot && !capped {
             return self
-                .create_repo(pi, chief, &request)
+                .create_repo(pi, chief, &request, true)
                 .map_err(|why| Refused {
                     why: repo_refused(&why),
                     // Wake it: it was not asked, so it has no other news.
@@ -4300,19 +4320,59 @@ impl App {
             let why = "another repo is waiting for the user's approval; ask for one at a time";
             return Err(repo_refused(why).into());
         }
-        let also = if request.github {
-            " and a private GitHub repo for it"
-        } else {
-            ""
-        };
+        if request.github {
+            // The card names the account, which only `gh` knows.
+            let (gh, events) = (self.gh.clone(), self.repo_events.0.clone());
+            let folder = path.parent().map(Path::to_path_buf).unwrap_or(path);
+            std::thread::spawn(move || {
+                let account = add_repo::account(&gh, &folder);
+                let _ = events.send(add_repo::Event::Account {
+                    project: pi,
+                    chief,
+                    request,
+                    account,
+                });
+            });
+            return Ok(());
+        }
+        self.repo_card(pi, chief, request, &path, None);
+        Ok(())
+    }
+
+    /// The approval card of a new repo.
+    fn repo_card(
+        &mut self,
+        pi: usize,
+        chief: AgentId,
+        mut request: add_repo::Request,
+        path: &Path,
+        account: Option<Result<String, String>>,
+    ) {
+        let project = &mut self.state.projects[pi];
         let mut text = format!(
-            "May I create the repo `{}` in the new folder {}{also}?",
+            "May I create the repo `{}` in the new folder {}?",
             request.name,
             path.display()
         );
         let why = add_repo::tidy_why(&request.why);
         if !why.is_empty() {
             text = format!("{text} {why}");
+        }
+        if request.github {
+            match account {
+                Some(Ok(account)) => {
+                    text = format!(
+                        "{text} This also creates a PRIVATE GitHub repo named {} under {account}.",
+                        request.folder
+                    );
+                }
+                _ => {
+                    request.github = false;
+                    text = format!(
+                        "{text} The GitHub account could not be read, so no GitHub repo will be created."
+                    );
+                }
+            }
         }
         let options = add_repo::OPTIONS.map(str::to_owned).to_vec();
         ask_user(project, chief, &text, options);
@@ -4322,7 +4382,73 @@ impl App {
         {
             entry.repo_line = Some(add_repo::RepoLine::Asked(request));
         }
-        Ok(())
+    }
+
+    /// Picks up what the GitHub threads found.
+    fn take_repo_events(&mut self) {
+        while let Ok(event) = self.repo_events.1.try_recv() {
+            match event {
+                add_repo::Event::Account {
+                    project: pi,
+                    chief,
+                    request,
+                    account,
+                } => {
+                    let Some(project) = self.state.projects.get(pi) else {
+                        continue;
+                    };
+                    // Checked again: things may have changed meanwhile.
+                    let planned = plan_repo(project, &request).and_then(|path| {
+                        let waiting = project.agent(chief).is_some_and(|agent| {
+                            question::pending(agent).is_some_and(|(e, _)| e.repo_line.is_some())
+                        });
+                        if waiting {
+                            return Err("another repo is waiting for the user's approval".into());
+                        }
+                        Ok(path)
+                    });
+                    match planned {
+                        Ok(path) => self.repo_card(pi, chief, request, &path, Some(account)),
+                        Err(why) => self.tell_repo_refused(pi, chief, &why),
+                    }
+                }
+                add_repo::Event::Published {
+                    project: pi,
+                    chief,
+                    lead,
+                    result,
+                } => {
+                    self.github_busy = false;
+                    let Some(agent) = self
+                        .state
+                        .projects
+                        .get_mut(pi)
+                        .and_then(|p| p.agent_mut(chief))
+                    else {
+                        continue;
+                    };
+                    let news = match result {
+                        Ok(()) => format!(
+                            "The private GitHub repo of `{lead}` was made and the first commit pushed (origin)."
+                        ),
+                        Err(why) => format!(
+                            "The private GitHub repo of `{lead}` could not be made ({}); the local repo stays and has no GitHub address. It is not retried.",
+                            add_repo::tidy_why(&why)
+                        ),
+                    };
+                    agent.inbox.push_back(format!("[from system] {news}"));
+                }
+            }
+        }
+    }
+
+    /// Tells the orchestrator a repo request was refused and wakes it.
+    fn tell_repo_refused(&mut self, pi: usize, chief: AgentId, why: &str) {
+        let project = &mut self.state.projects[pi];
+        agent_note(project, chief, &repo_refused(why));
+        if let Some(agent) = project.agent_mut(chief) {
+            agent.inbox.extend(agent.notes.pop());
+        }
     }
 
     /// Makes the folder and the git repo, adds it with its team lead, and
@@ -4332,6 +4458,7 @@ impl App {
         pi: usize,
         chief: AgentId,
         request: &add_repo::Request,
+        auto: bool,
     ) -> Result<(), String> {
         let project = &mut self.state.projects[pi];
         // Checked again: things may have changed while the user decided.
@@ -4341,23 +4468,29 @@ impl App {
         });
         let (path, print) = made?;
         let name = request.name.clone();
-        // The local repo stays even if GitHub refuses.
-        let published = request.github.then(|| add_repo::publish(&path));
         let (id, lead) = attach_repo(project, name.clone(), path.clone());
         let line = format!("Added repo {name} at {}, team lead {lead}", path.display());
-        let remote = match published {
-            None => {
-                "It is a new local git repo with one commit and no GitHub address yet.".to_owned()
-            }
-            Some(Ok(())) => {
-                "It is a new git repo with one commit, now also a private GitHub repo (origin)."
-                    .to_owned()
-            }
-            Some(Err(why)) => format!(
-                "It is a new local git repo with one commit. The private GitHub repo could not be made ({}), so it has no GitHub address yet.",
-                add_repo::tidy_why(&why)
-            ),
+        let remote = if request.github {
+            // Off this thread, so a slow network never freezes the app. The
+            // local repo stays whatever GitHub says.
+            self.github_busy = true;
+            self.github_auto += u8::from(auto);
+            let (gh, events, folder) = (self.gh.clone(), self.repo_events.0.clone(), path.clone());
+            let lead = lead.clone();
+            std::thread::spawn(move || {
+                let result = add_repo::publish(&gh, &folder);
+                let _ = events.send(add_repo::Event::Published {
+                    project: pi,
+                    chief,
+                    lead,
+                    result,
+                });
+            });
+            "It is a new local git repo with one commit. Its private GitHub repo is being made; you will be told how it went."
+        } else {
+            "It is a new local git repo with one commit and no GitHub address yet."
         };
+        let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(chief) {
             agent.push(Who::System, line.clone());
             if let Some(entry) = agent.transcript.last_mut() {
@@ -6227,6 +6360,8 @@ pub(crate) mod tests {
         }
         project.mode = mode;
         let chief = project.chief().unwrap().id;
+        // The real `gh` never runs in tests.
+        app.gh = fake_gh(Ok(String::new())).0;
         app.state.projects = vec![project];
         app.state.current = Some(0);
         (app, root, chief)
@@ -6382,29 +6517,141 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn the_card_names_a_github_repo_and_cleans_the_reason() {
-        let (mut app, root, chief) = repo_app("gh", model::Mode::AskMe);
-        let long = "x".repeat(400);
+    type GhCalls = std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// A `gh` that never runs anything: it logs its arguments and answers
+    /// `api user` with `octo` and `repo create` with `made`.
+    fn fake_gh(made: Result<String, String>) -> (add_repo::Gh, GhCalls) {
+        let calls = GhCalls::default();
+        let log = calls.clone();
+        let gh: add_repo::Gh = std::sync::Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.to_vec());
+            if args[0] == "api" {
+                Ok("octo\n".to_owned())
+            } else {
+                made.clone()
+            }
+        });
+        (gh, calls)
+    }
+
+    /// Picks up the GitHub threads' news until `done` holds.
+    fn pump(app: &mut App, done: impl Fn(&App) -> bool) {
+        for _ in 0..500 {
+            app.take_repo_events();
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no news from the GitHub thread");
+    }
+
+    fn github_block(extra: &str) -> Vec<actions::Action> {
         let block = format!(
-            "```sugento\n[{{\"do\":\"add_repo\",\"name\":\"admin\",\"why\":\"a\\u001b[2Jb {long}\",\"github\":\"private\"}}]\n```"
+            "```sugento\n[{{\"do\":\"add_repo\",\"name\":\"admin\",\"why\":\"a\\u001b[2Jb {}\",\"github\":\"private\"{extra}}}]\n```",
+            "x".repeat(400)
         );
         let (found, errors) = actions::parse(&block);
         assert!(errors.is_empty());
-        let _ = app.apply_actions(0, chief, found);
+        found
+    }
+
+    fn has_card(app: &App, chief: AgentId) -> bool {
+        question::pending(app.state.projects[0].agent(chief).unwrap()).is_some()
+    }
+
+    #[test]
+    fn the_card_names_the_github_account_and_cleans_the_reason() {
+        let (mut app, root, chief) = repo_app("gh", model::Mode::AskMe);
+        let (gh, calls) = fake_gh(Ok(String::new()));
+        app.gh = gh;
+        let _ = app.apply_actions(0, chief, github_block(""));
+        pump(&mut app, |app| has_card(app, chief));
         let agent = app.state.projects[0].agent(chief).unwrap();
         let text = &question::pending(agent).unwrap().0.text;
-        assert!(text.contains("and a private GitHub repo"));
+        assert!(text.contains("This also creates a PRIVATE GitHub repo named admin under octo."));
         assert!(!text.chars().any(|c| c.is_control()));
-        assert!(text.chars().count() < 400);
         let Some(add_repo::RepoLine::Asked(request)) = &agent.transcript.last().unwrap().repo_line
         else {
             panic!("no card");
         };
         assert!(request.github);
-        // Nothing is made before the user presses Create.
+        // Only the account was asked, and nothing is made before Create.
+        assert_eq!(calls.lock().unwrap().len(), 1);
         assert!(!root.join("admin").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn no_github_repo_when_the_account_cannot_be_read() {
+        let (mut app, root, chief) = repo_app("gh-acct", model::Mode::AskMe);
+        app.gh = std::sync::Arc::new(|_, _| Err("not logged in".to_owned()));
+        let _ = app.apply_actions(0, chief, github_block(""));
+        pump(&mut app, |app| has_card(app, chief));
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        assert!(
+            question::pending(agent)
+                .unwrap()
+                .0
+                .text
+                .contains("account could not be read, so no GitHub repo")
+        );
+        let Some(add_repo::RepoLine::Asked(request)) = &agent.transcript.last().unwrap().repo_line
+        else {
+            panic!("no card");
+        };
+        assert!(!request.github);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn autopilot_publishes_privately_and_a_failure_keeps_the_local_repo() {
+        for (label, made) in [
+            ("ok", Ok(String::new())),
+            (
+                "timeout",
+                Err("`gh` took longer than 30 seconds".to_owned()),
+            ),
+        ] {
+            let (mut app, root, chief) = repo_app(&format!("gh-{label}"), model::Mode::Autopilot);
+            let (gh, calls) = fake_gh(made.clone());
+            app.gh = gh;
+            let _ = app.apply_actions(0, chief, github_block(""));
+            assert!(root.join("admin").join(".git").is_dir());
+            pump(&mut app, |app| !app.github_busy);
+            assert_eq!(app.github_auto, 1);
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{label}");
+            assert!(calls[0].contains(&"--private".to_owned()));
+            assert!(calls[0].ends_with(&["--".to_owned(), "admin".to_owned()]));
+            let agent = app.state.projects[0].agent(chief).unwrap();
+            let news = agent.inbox.back().unwrap();
+            if made.is_ok() {
+                assert!(news.contains("was made"), "{news}");
+            } else {
+                assert!(news.contains("could not be made"), "{news}");
+                assert!(news.contains("not retried"), "{news}");
+                assert!(added_lead(&app).is_some());
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn autopilot_asks_once_it_made_three_github_repos_or_one_is_running() {
+        for (made, busy) in [(add_repo::MAX_AUTO_GITHUB, false), (0, true)] {
+            let (mut app, root, chief) = repo_app("gh-cap", model::Mode::Autopilot);
+            let (gh, calls) = fake_gh(Ok(String::new()));
+            app.gh = gh;
+            app.github_auto = made;
+            app.github_busy = busy;
+            let _ = app.apply_actions(0, chief, github_block(""));
+            pump(&mut app, |app| has_card(app, chief));
+            assert!(!root.join("admin").exists());
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]
