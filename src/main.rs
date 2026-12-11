@@ -3437,11 +3437,7 @@ impl App {
                     continue;
                 }
             }
-            let preamble = if agent.primed {
-                String::new()
-            } else {
-                prompts::preamble(project, agent)
-            };
+            let (preamble, instructions) = instructions_for(project, agent);
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
             let notes: Vec<String> = agent.notes.drain(..).collect();
@@ -3485,6 +3481,7 @@ impl App {
                     number,
                     handle,
                     tree,
+                    instructions,
                 },
             );
             tasks.push(task);
@@ -3529,7 +3526,12 @@ impl App {
                 agent.session = Some(session);
                 agent.primed = true;
                 // The tool answered, so it has the prompt.
-                if agent.unsent.take().is_some() {
+                let given = turn.instructions.take();
+                let new = given.is_some();
+                if let Some(version) = given {
+                    agent.instructions = version;
+                }
+                if agent.unsent.take().is_some() || new {
                     self.save();
                 }
                 Task::none()
@@ -4652,6 +4654,8 @@ struct Turn {
     handle: iced::task::Handle,
     /// The tool's process and everything it starts.
     tree: Tree,
+    /// The version of the instructions in its prompt, if it has them.
+    instructions: Option<String>,
 }
 
 /// Why an agent's process is stopped.
@@ -4677,6 +4681,22 @@ fn may_start<'a>(
 
 /// Joins everything a turn is told. `interrupted`: the user stopped the
 /// turn before this one to say something.
+const UPDATED: &str = "Your instructions were updated. They replace the earlier ones:";
+
+/// The instructions a turn starting now must carry, and their version: all of
+/// them on the first turn, and once more after they changed.
+fn instructions_for(project: &Project, agent: &Agent) -> (String, Option<String>) {
+    let version = prompts::version(project, agent);
+    if agent.primed && agent.instructions == version {
+        return (String::new(), None);
+    }
+    let mut text = prompts::preamble(project, agent);
+    if agent.primed {
+        text = format!("{UPDATED}\n{text}");
+    }
+    (text, Some(version))
+}
+
 fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[String]) -> String {
     let mut prompt = preamble;
     if interrupted {
@@ -5261,6 +5281,78 @@ pub(crate) mod tests {
             turn_prompt("role\n\n".to_owned(), false, &[], &mail[..1]),
             "role\n\n[from user] one"
         );
+    }
+
+    #[test]
+    fn changed_instructions_are_sent_again_until_a_turn_has_them() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let chief = app.state.projects[0].agent_mut(id).unwrap();
+        chief.busy = false;
+        chief.inbox.clear();
+        // As loaded from data saved before the version was kept.
+        let mut saved = serde_json::to_value(&*chief).unwrap();
+        saved.as_object_mut().unwrap().remove("instructions");
+        saved["primed"] = true.into();
+        *chief = serde_json::from_value(saved).unwrap();
+        let sent = |app: &App| {
+            let project = &app.state.projects[0];
+            instructions_for(project, project.agent(id).unwrap())
+        };
+        let end = |app: &mut App, started: bool| {
+            let number = app.turns[&(0, id)].number;
+            if started {
+                let _ = app.on_run(0, id, number, RunEvent::Session("s".to_owned()));
+            }
+            let error = (!started).then(|| "no such tool".to_owned());
+            let _ = app.on_run(0, id, number, RunEvent::Finished { error });
+        };
+
+        let (text, version) = sent(&app);
+        assert!(text.starts_with(&format!("{UPDATED}\nYou are one agent")));
+        // A turn that never started changes nothing.
+        let _ = app.answer(id, "go");
+        end(&mut app, false);
+        assert_eq!(sent(&app), (text, version.clone()));
+
+        let _ = app.answer(id, "again");
+        assert_eq!(app.turns[&(0, id)].instructions, version);
+        end(&mut app, true);
+        assert_eq!(sent(&app), (String::new(), None));
+        let _ = app.answer(id, "more");
+        assert_eq!(app.turns[&(0, id)].instructions, None);
+        end(&mut app, true);
+
+        app.state.projects[0].name.push('!');
+        let (text, changed) = sent(&app);
+        assert!(text.starts_with(UPDATED));
+        assert_ne!(changed, version);
+    }
+
+    #[test]
+    fn a_new_agent_gets_its_instructions_once() {
+        let mut project = demo::state().projects.remove(0);
+        let mut agent = project.chief().unwrap().clone();
+        agent.primed = false;
+        let (text, version) = instructions_for(&project, &agent);
+        assert_eq!(text, prompts::preamble(&project, &agent));
+        agent.primed = true;
+        agent.instructions = version.unwrap();
+        assert_eq!(instructions_for(&project, &agent), (String::new(), None));
+
+        // Another worker coming or going is not an update.
+        let worker = |a: &&Agent| matches!(a.role, Role::Worker { .. });
+        let mut one = project.agents.iter().find(worker).unwrap().clone();
+        one.name = "worker:999".to_owned();
+        one.role = Role::Worker { repo: 0, card: 999 };
+        let first = project.agents.iter().find(worker).unwrap().clone();
+        let with = prompts::version(&project, &first);
+        project.agents.push(one);
+        assert_eq!(prompts::version(&project, &first), with);
+        assert!(prompts::preamble(&project, &first).contains("`worker:999`"));
     }
 
     /// The tasks are dropped here, so no real tool is started.
