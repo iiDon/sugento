@@ -196,6 +196,12 @@ impl Tree {
         !self.lock().stopping
     }
 
+    /// The CPU time all of the tree has used so far, where the system tells.
+    /// Only a rise matters: it shows something in the tree is working.
+    pub fn cpu_time(&self) -> Option<Duration> {
+        self.lock().held.as_ref().and_then(platform::Held::cpu_time)
+    }
+
     /// The tool ended by itself: what it left running on purpose stays.
     pub fn release(&self) {
         let mut inner = self.lock();
@@ -320,6 +326,24 @@ mod platform {
             Ok(())
         }
 
+        /// User and kernel time of every process the job ever had.
+        pub fn cpu_time(&self) -> Option<Duration> {
+            let mut info = Accounting::default();
+            // SAFETY: the pointer and size describe `info`.
+            let done = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    BASIC_ACCOUNTING,
+                    (&raw mut info).cast(),
+                    size_of::<Accounting>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            // Units of 100 nanoseconds.
+            let ticks = info.times[0].saturating_add(info.times[1]).max(0) as u64;
+            (done != 0).then(|| Duration::from_nanos(ticks.saturating_mul(100)))
+        }
+
         fn active(&self) -> u32 {
             let mut info = Accounting::default();
             // SAFETY: the pointer and size describe `info`.
@@ -428,6 +452,13 @@ mod platform {
     fn signal(pid: i32, number: i32) {
         // SAFETY: takes two numbers and touches no memory of ours.
         unsafe { kill(pid, number) };
+    }
+
+    impl Held {
+        /// Not read on this system: the tool-call limit alone applies.
+        pub fn cpu_time(&self) -> Option<Duration> {
+            None
+        }
     }
 
     /// Dropping it kills the tree.
