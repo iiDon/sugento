@@ -1506,7 +1506,10 @@ fn include_targets_are_resolved_from_the_file_that_names_them() {
 
 /// The app's own calls run with the LFS filter off, so an app-side staging
 /// would store LFS-tracked files as raw bytes. Every source file (test code
-/// included) is searched for the words that stage: `add` (also as `.arg`),
+/// included, `safe_git/mod.rs` too) is searched; only `safe_git/tests.rs` is
+/// left out, as it is the file of attack fixtures that run these very words
+/// on purpose. Each allowed snippet must be there exactly as often as listed,
+/// and nothing else may use the words. It is searched for the words that stage: `add` (also as `.arg`),
 /// `stage`, `update-index` and `commit` with `-a`. What is allowed is listed
 /// here, with its place: `add_repo` stages only its own new `README.md`; the
 /// rest are other `add`s (`remote add`, `worktree add`) and test fixtures.
@@ -1529,7 +1532,7 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
             if path.is_dir() {
                 walk(&path, files);
             } else if path.extension().is_some_and(|e| e == "rs")
-                && !path.components().any(|c| c.as_os_str() == "safe_git")
+                && !path.ends_with("safe_git/tests.rs")
             {
                 files.push(path);
             }
@@ -1556,6 +1559,11 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
                 .map(|(_, _, n)| n)
                 .sum::<usize>()
         };
+        for (file, snippet, n) in allowed {
+            if file == rel && text.matches(snippet).count() != n {
+                found.push(format!("{rel}: {snippet} is not there {n} times"));
+            }
+        }
         for word in ["\"add\"", "\"stage\"", "\"update-index\""] {
             let n = text.matches(word).count();
             if n != allowed_count(word) {
