@@ -7,7 +7,10 @@
 //! "identical lock bytes" also means the same process.
 
 #[cfg(windows)]
+// Opens a real window, so plain `cargo test` skips it. CI runs it with
+// `cargo test --test second_instance -- --ignored`.
 #[test]
+#[ignore = "opens a real app window; run with --ignored"]
 fn fifty_refused_second_instances() {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
