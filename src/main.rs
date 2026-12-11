@@ -29,6 +29,7 @@ mod status;
 mod store;
 mod stream;
 mod style;
+mod table;
 mod ui;
 mod update;
 mod usage;
