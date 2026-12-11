@@ -15,6 +15,10 @@ pub struct Request {
     pub folder: String,
     #[serde(default)]
     pub why: String,
+    /// Also make a private GitHub repo. Only ever set to true after the user
+    /// approved it, or in Autopilot.
+    #[serde(default)]
+    pub github: bool,
 }
 
 /// A repo this action made, as kept on its chat line for Undo.
@@ -37,11 +41,53 @@ pub enum RepoLine {
     Added(Added),
 }
 
+/// News from the threads that talk to GitHub, picked up by the app.
+pub enum Event {
+    /// Whose account new repos would go to; the card waits for it.
+    Account {
+        project: usize,
+        chief: AgentId,
+        request: Request,
+        account: Result<String, String>,
+    },
+    /// The private GitHub repo was made, or not.
+    Published {
+        project: usize,
+        chief: AgentId,
+        lead: String,
+        /// The GitHub repo's name and the account it was made under.
+        name: String,
+        account: Option<String>,
+        result: Result<(), String>,
+    },
+}
+
+/// The most GitHub repos Autopilot makes without a click in one app run.
+pub const MAX_AUTO_GITHUB: u8 = 3;
+
 /// The buttons of the approval card; the first one creates.
 pub const OPTIONS: [&str; 2] = ["Create", "Don't create"];
 
 /// Long enough for any real name.
 const MAX_NAME: usize = 60;
+
+/// The longest reason shown on the approval card.
+const MAX_WHY: usize = 200;
+
+/// The agent's reason as the user may see it: one line, no control
+/// characters, not long.
+pub fn tidy_why(raw: &str) -> String {
+    let one_line = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let one_line = one_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX_WHY {
+        return one_line;
+    }
+    let cut: String = one_line.chars().take(MAX_WHY - 1).collect();
+    format!("{}…", cut.trim_end())
+}
 
 /// A folder name must be one plain name that every system accepts.
 fn folder_name(raw: &str) -> Result<&str, String> {
@@ -108,7 +154,17 @@ pub fn plan(project: &Project, request: &Request, home: &Path) -> Result<PathBuf
             repo.display()
         ));
     }
+    if request.github {
+        github_name(folder)?;
+    }
     let path = parent.join(folder);
+    // Whatever the name was, the result must be one step below the parent.
+    if path.parent() != Some(parent) || path.file_name().and_then(|n| n.to_str()) != Some(folder) {
+        return Err(format!(
+            "{folder} would not be directly inside {}.",
+            parent.display()
+        ));
+    }
     if path.symlink_metadata().is_ok() {
         return Err(format!("{} already exists.", path.display()));
     }
@@ -126,6 +182,135 @@ fn git(folder: &Path, args: &[&str]) -> Result<(), String> {
     } else {
         Err(String::from_utf8_lossy(&done.stderr).trim().to_owned())
     }
+}
+
+/// Runs `gh` with these arguments in a folder and gives back what it printed.
+/// The app uses the real one; tests give their own, so the real `gh` never
+/// runs in them.
+pub type Gh = std::sync::Arc<dyn Fn(&Path, &[String]) -> Result<String, String> + Send + Sync>;
+
+/// How long `gh` may take before it is given up on.
+const GH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs a command and gives back what it printed. After `wait` the command
+/// and everything it started (`gh` starts git for `--push`) is killed, through
+/// the same process tree the agents' tools use.
+fn run_limited(
+    mut command: tokio::process::Command,
+    wait: std::time::Duration,
+) -> Result<String, String> {
+    command
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let tree = crate::runner::Tree::default();
+        let child = tree
+            .spawn(&mut command)
+            .map_err(|error| format!("Could not start `{}`: {error}.", "gh"))?;
+        match tokio::time::timeout(wait, child.wait_with_output()).await {
+            Ok(Ok(done)) => {
+                // It ended by itself.
+                tree.release();
+                if done.status.success() {
+                    Ok(String::from_utf8_lossy(&done.stdout).into_owned())
+                } else {
+                    Err(String::from_utf8_lossy(&done.stderr).trim().to_owned())
+                }
+            }
+            Ok(Err(error)) => {
+                tree.kill();
+                Err(error.to_string())
+            }
+            Err(_) => {
+                tree.kill();
+                Err(format!(
+                    "`gh` {TIMED_OUT} {} seconds",
+                    wait.as_secs().max(1)
+                ))
+            }
+        }
+    })
+}
+
+/// Whether this error from `gh` is the 30 second stop. GitHub may have made
+/// the repo before that.
+pub fn timed_out(why: &str) -> bool {
+    why.contains(TIMED_OUT)
+}
+
+const TIMED_OUT: &str = "took longer than";
+
+/// The real `gh`, stopped after 30 seconds. It is never started again by
+/// itself.
+pub fn real_gh() -> Gh {
+    std::sync::Arc::new(|folder, args| {
+        let mut command = tokio::process::Command::new("gh");
+        command.args(args).current_dir(folder);
+        run_limited(command, GH_WAIT)
+    })
+}
+
+/// A GitHub repo name: plain characters, not starting with a dash (`gh` would
+/// read that as an option) or a dot, not long.
+pub fn github_name(name: &str) -> Result<(), String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    if name.is_empty()
+        || name.len() > 100
+        || name.starts_with(['-', '.'])
+        || !name.chars().all(plain)
+    {
+        return Err(format!(
+            "`{name}` cannot be a GitHub repo name: use up to 100 letters, digits, `-`, `_` or `.`, and do not start with `-` or `.`."
+        ));
+    }
+    Ok(())
+}
+
+/// The arguments that make the private GitHub repo. `--private` is always
+/// there, and the name comes after `--`.
+pub fn publish_args(name: &str) -> Vec<String> {
+    [
+        "repo",
+        "create",
+        "--private",
+        "--source",
+        ".",
+        "--remote",
+        "origin",
+        "--push",
+        "--",
+        name,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// Makes a private GitHub repo from the folder's repo and pushes the first
+/// commit. Never public. The local repo is left as is if this fails.
+pub fn publish(gh: &Gh, path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("The folder has no name.")?;
+    github_name(name)?;
+    gh(path, &publish_args(name)).map(|_| ())
+}
+
+/// The GitHub account new repos would go to, from `gh`: the login only.
+pub fn account(gh: &Gh, folder: &Path) -> Result<String, String> {
+    let args = ["api", "user", "--jq", ".login"].map(str::to_owned);
+    let login = gh(folder, &args)?.trim().to_owned();
+    github_name(&login).map_err(|_| "gh gave no account name".to_owned())?;
+    Ok(login)
 }
 
 /// Makes the folder, with `git init` and a first commit of a README that
@@ -230,6 +415,7 @@ pub(crate) mod tests {
             name: name.to_owned(),
             folder: name.to_owned(),
             why: String::new(),
+            github: false,
         }
     }
 
@@ -274,6 +460,85 @@ pub(crate) mod tests {
         project.repos.clear();
         assert!(check(&project, "admin").is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_reason_is_one_short_clean_line() {
+        assert_eq!(tidy_why("  a\n\tb\x1b[31m c  "), "a b [31m c");
+        assert_eq!(tidy_why(""), "");
+        let long = "x".repeat(500);
+        let cut = tidy_why(&long);
+        assert_eq!(cut.chars().count(), MAX_WHY);
+        assert!(cut.ends_with('…'));
+        assert_eq!(tidy_why(&"y".repeat(MAX_WHY)).chars().count(), MAX_WHY);
+    }
+
+    #[test]
+    fn a_planned_folder_is_a_direct_child_of_the_parent() {
+        let (root, project) = project_in("child");
+        let home = std::env::temp_dir();
+        for name in ["a", "My App", "api_v2.0"] {
+            let path = plan(&project, &request(name), &home).unwrap();
+            assert_eq!(path.parent(), Some(root.as_path()));
+            assert_eq!(path.file_name().unwrap(), name);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_command_that_takes_too_long_is_killed() {
+        let mut slow = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        slow.current_dir(std::env::temp_dir());
+        let started = std::time::Instant::now();
+        let result = run_limited(slow, std::time::Duration::from_millis(300));
+        assert!(result.unwrap_err().contains("took longer"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn github_names_are_plain_and_never_start_with_a_dash() {
+        for bad in [
+            "",
+            "-x",
+            "--help",
+            ".x",
+            ".",
+            "a b",
+            "a/b",
+            "é",
+            &"a".repeat(101),
+        ] {
+            assert!(github_name(bad).is_err(), "{bad:?}");
+        }
+        for good in ["admin", "api_v2.0", "My-App", &"a".repeat(100)] {
+            assert!(github_name(good).is_ok(), "{good:?}");
+        }
+        // A folder like that is fine locally, but not with a GitHub repo.
+        let (root, project) = project_in("dash");
+        let home = std::env::temp_dir();
+        assert!(plan(&project, &request("-x"), &home).is_ok());
+        let mut with_github = request("-x");
+        with_github.github = true;
+        assert!(plan(&project, &with_github, &home).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn publishing_is_always_private_and_puts_the_name_after_dashes() {
+        let args = publish_args("admin");
+        assert!(args.contains(&"--private".to_owned()));
+        assert!(!args.iter().any(|a| a == "--public"));
+        assert_eq!(args[args.len() - 2..], ["--", "admin"]);
+        let gh: Gh = std::sync::Arc::new(|_, _| panic!("gh must not run for a bad name"));
+        assert!(publish(&gh, Path::new("-bad")).is_err());
     }
 
     fn made(label: &str) -> (PathBuf, Added) {
