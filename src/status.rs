@@ -582,16 +582,24 @@ pub fn folders(project: &Project) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-/// A card with a worker and a folder, whose task is still going on. Only such
-/// a card can be closed.
+/// A card with a worker and a folder, whose task is still going on, or whose
+/// worker was kept after the merge. Only such a card can be closed.
 fn unfinished(project: &Project, card: &Card) -> bool {
     !card.merged
-        && !card.is_finished()
-        && card.pr.as_ref().is_none_or(|pr| pr.state != "MERGED")
         && !card.worktree.as_os_str().is_empty()
         // A folder that is still being made is not "removed".
-        && project.agent(card.worker).is_some_and(|a| a.ready)
-        && !matches!(of_card(project, card), State::Done { .. })
+        && project.agent(card.worker).is_some_and(|a| {
+            a.ready
+                && if pr_merged(card) {
+                    !a.kept.is_empty()
+                } else {
+                    !card.is_finished() && !matches!(of_card(project, card), State::Done { .. })
+                }
+        })
+}
+
+fn pr_merged(card: &Card) -> bool {
+    card.pr.as_ref().is_some_and(|pr| pr.state == "MERGED")
 }
 
 /// Takes in what the last look at the folders found. A card closes when its
@@ -644,6 +652,11 @@ fn close(project: &mut Project, id: u64) {
     card.needs_user = false;
     card.updated = now();
     let (repo, issue, title) = (card.repo, card.issue, card.title.clone());
+    let (worker, done) = (card.worker, pr_merged(card));
+    // Why it was kept after the merge no longer matters.
+    if let Some(agent) = project.agent_mut(worker) {
+        agent.kept.clear();
+    }
     // Like a removed card: its queued task is not started again. Remember
     // whether that was our doing, to undo it later.
     let cancelled = |project: &Project| {
@@ -653,7 +666,10 @@ fn close(project: &mut Project, id: u64) {
             .any(|i| i.repo == repo && Some(i.issue) == issue && i.cancelled)
     };
     let before = cancelled(project);
-    crate::queue::cancel(project, id);
+    // A merged task is done, not cancelled.
+    if !done {
+        crate::queue::cancel(project, id);
+    }
     let ours = !before && cancelled(project);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.reopen_issue = ours;
@@ -671,7 +687,7 @@ pub fn reopen(project: &mut Project, id: u64) -> bool {
         return false;
     };
     let (repo, issue, title) = (card.repo, card.issue, card.title.clone());
-    let taken = card.pr.as_ref().is_some_and(|pr| pr.state == "MERGED")
+    let taken = pr_merged(card)
         || project.agent(card.worker).is_none()
         || project.cards.iter().any(|other| {
             other.id != id
@@ -1125,6 +1141,26 @@ mod tests {
         );
         // Its task is not counted as merged.
         assert!(!project.queue.iter().any(|i| i.card == Some(id) && i.merged));
+    }
+
+    #[test]
+    fn a_kept_worker_whose_folder_is_gone_closes() {
+        let (mut project, id) = board();
+        let worker = card(&project, id).worker;
+        let merged = pr(|p| p.state = "MERGED".into());
+        project.cards.iter_mut().find(|c| c.id == id).unwrap().pr = Some(merged);
+        let kept = "PR #1 merged; its folder could not be checked";
+        project.agent_mut(worker).unwrap().kept = kept.into();
+        let cancelled = |p: &Project| p.queue.iter().filter(|i| i.cancelled).count();
+        let before = cancelled(&project);
+
+        check_twice(&mut project);
+        project.refresh_cards();
+        let closed = card(&project, id);
+        assert!(closed.closed);
+        assert_eq!(closed.label, "Closed: its folder was removed");
+        assert!(project.agent(worker).is_some());
+        assert_eq!(cancelled(&project), before);
     }
 
     #[test]
