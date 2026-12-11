@@ -325,6 +325,11 @@ fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
             other_leads.join(", ")
         )
     };
+    let lfs = if project.repos.get(repo).is_some_and(|r| uses_lfs(&r.path)) {
+        "This repo uses Git LFS. The app's own git does not download LFS files, so they are pointer files in your folder until you run `git lfs pull` there; run it before you read or change them.\n"
+    } else {
+        ""
+    };
     format!(
         "## Your role: worker in the repo `{repo_name}`\n\
 You are in your own git worktree, already on the branch `{branch}`. Stay inside this folder. You report to `{lead}`.\n\
@@ -339,10 +344,18 @@ If you could not finish, do not use `done`: send one `report` that starts with \
 If you are sent more work after `done`, push it, answer the sender once with `tell`, and end your turn.\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {peers}.\n\
 {ask_leads}\
+{lfs}\
 If you are blocked on a decision only a human can make, use `ask_user` and stop.\n\
 Extra action for you:\n\
 - {{\"do\":\"done\",\"summary\":\"...\"}}  your task is finished and the pull request is open\n"
     )
+}
+
+/// Does the repo send files through Git LFS? A plain read of its
+/// `.gitattributes`: no git is started.
+fn uses_lfs(repo: &std::path::Path) -> bool {
+    std::fs::read_to_string(repo.join(".gitattributes"))
+        .is_ok_and(|text| text.lines().any(|line| line.contains("filter=lfs")))
 }
 
 /// Tells a team lead how many workers it may run at the same time.
@@ -436,6 +449,34 @@ mod tests {
             };
             assert!(worker.contains(&format!("your task id ({card})")));
         }
+    }
+
+    #[test]
+    fn only_a_repo_that_uses_lfs_gets_the_pull_line() {
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut project = demo();
+        let worker = project
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Worker { .. }))
+            .cloned()
+            .unwrap();
+        let Role::Worker { repo, .. } = worker.role else {
+            panic!("not a worker");
+        };
+        project.repos[repo].path = dir.clone();
+        assert!(!build(&project, &worker, "").contains("git lfs pull"));
+        std::fs::write(dir.join(".gitattributes"), "*.psd text\n").unwrap();
+        assert!(!build(&project, &worker, "").contains("git lfs pull"));
+        std::fs::write(
+            dir.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

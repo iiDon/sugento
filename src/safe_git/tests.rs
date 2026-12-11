@@ -615,7 +615,7 @@ fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
             setup_git(&chain[level], &["commit", "-q", "-m", "x"]);
         }
     }
-    let command = make(&fx.repo, false, false);
+    let command = make(&fx.repo, false);
     assert_eq!(
         command.get_args().next().unwrap(),
         "--sugento-refused-too-many-submodules-to-check"
@@ -626,7 +626,7 @@ fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
 }
 
 fn hardened_or_refused(folder: &Path) -> Command {
-    let mut command = make(folder, false, false);
+    let mut command = make(folder, false);
     command.args(["status", "--porcelain"]);
     command
 }
@@ -813,16 +813,6 @@ fn only_local_filters_and_url_helpers_are_blanked() {
     assert_eq!(value(&setup, "filter.x.y.process"), [""]);
     assert_eq!(value(&setup, "filter.evil.required"), ["false"]);
     assert_eq!(value(&setup, "credential.https://h.example.helper"), [""]);
-}
-
-#[test]
-fn the_stock_git_lfs_commands_are_left_alone_and_others_are_not() {
-    let local = parse_local(&lines(
-        "filter.lfs.clean git-lfs clean -- %f\nfilter.lfs.smudge git-lfs smudge -- %f\nfilter.lfs.process git-lfs filter-process\nfilter.lfs.required true",
-    ));
-    assert_eq!(local.filters, ["filter.lfs.required"].map(String::from));
-    let hijacked = parse_local(&lines("filter.lfs.smudge sh /tmp/evil"));
-    assert_eq!(hijacked.filters, ["filter.lfs.smudge"]);
 }
 
 #[test]
@@ -1098,60 +1088,6 @@ fn entry(key: &str, value: &str) -> (String, String) {
 }
 
 #[test]
-fn only_allowlisted_lfs_keys_are_trusted() {
-    let allowed = [
-        entry("lfs.repositoryformatversion", "0"),
-        entry("lfs.fetchinclude", "assets/"),
-        entry("lfs.fetchexclude", "old/"),
-        entry("lfs.url", "https://example.com/x.git/info/lfs"),
-        entry("lfs.https://example.com/x.git/info/lfs.access", "basic"),
-        entry("remote.origin.lfsurl", "ssh://host/x"),
-        entry("filter.lfs.clean", "git-lfs clean -- %f"),
-        entry("core.bare", "false"),
-    ];
-    let local = parse_local(&allowed);
-    assert!(local.untrusted_lfs.is_empty(), "{:?}", local.untrusted_lfs);
-    let bad = [
-        entry("lfs.extension.a b.clean", "sh x"),
-        entry("lfs.customtransfer.a b.path", "sh x"),
-        entry("lfs.http://h/lfs.standalonetransferagent", "x"),
-        entry("lfs.standalonetransferagent", "x"),
-        entry("lfs.url", "http://127.0.0.1/lfs"),
-        entry("lfs.url", "/local/path"),
-        entry("remote.origin.lfsurl", "file:///x"),
-        entry("lfs.pushurl", "https://h"),
-        entry("lfs.anything", "1"),
-    ];
-    let local = parse_local(&bad);
-    assert_eq!(local.untrusted_lfs.len(), 8, "{:?}", local.untrusted_lfs);
-    let setup = Setup::new(&User::default(), Path::new("/h"), false, &local);
-    assert_eq!(value(&setup, "lfs.extension.a b.clean"), [""]);
-    assert_eq!(value(&setup, "lfs.customtransfer.a b.path"), [""]);
-    assert_eq!(
-        value(&setup, "lfs.http://h/lfs.standalonetransferagent"),
-        [""]
-    );
-    assert!(
-        setup
-            .vars()
-            .iter()
-            .any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == "1")
-    );
-    let normal = Setup::new(
-        &User::default(),
-        Path::new("/h"),
-        false,
-        &parse_local(&allowed),
-    );
-    assert!(
-        !normal
-            .vars()
-            .iter()
-            .any(|(k, _)| k == "GIT_LFS_SKIP_SMUDGE")
-    );
-}
-
-#[test]
 fn config_entries_keep_a_key_with_spaces_whole() {
     let out = b"lfs.extension.a b.clean\nsh x y\0core.bare\nfalse\0lfs.empty\0";
     assert_eq!(
@@ -1162,36 +1098,6 @@ fn config_entries_keep_a_key_with_spaces_whole() {
             entry("lfs.empty", ""),
         ]
     );
-}
-
-#[test]
-fn with_lfs_extensions_nothing_runs_and_the_checkout_still_works() {
-    if !lfs_available("with_lfs_extensions_nothing_runs") {
-        return;
-    }
-    let fx = fixture("lfsrefuse");
-    lfs_repo(&fx);
-    let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
-    fx.append_config(&format!(
-        "[lfs \"extension.x\"]\n\tclean = sh {path} %f\n\tsmudge = sh {path} %f\n\tpriority = 0\n"
-    ));
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
-    let status = hardened(&fx.repo, false)
-        .args(["status", "--porcelain"])
-        .output()
-        .unwrap();
-    // It may fail or just not run the extension; what matters is no marker.
-    let _ = status;
-    assert!(!fx.marker.exists());
-    let tree = fx.dir.join("wt");
-    let add = hardened(&fx.repo, false)
-        .args(["worktree", "add", "-b", "feat", &slashes(&tree)])
-        .output()
-        .unwrap();
-    assert!(add.status.success(), "{add:?}");
-    assert!(!fx.marker.exists());
-    let _ = std::fs::remove_dir_all(&fx.dir);
 }
 
 fn ext_config(path: &str, name: &str) -> String {
@@ -1265,71 +1171,6 @@ fn vector_lfs_per_url_transfer_agent() {
             let _ = std::fs::remove_dir_all(tree);
         },
     );
-}
-
-#[test]
-fn a_normal_lfs_repo_with_only_allowed_keys_gets_real_content() {
-    if !lfs_available("a_normal_lfs_repo_gets_real_content") {
-        return;
-    }
-    let fx = fixture("lfsnormal");
-    lfs_repo(&fx);
-    fx.append_config(
-        "[lfs]\n\turl = https://example.com/x.git/info/lfs\n[lfs \"https://example.com/x.git/info/lfs\"]\n\taccess = basic\n",
-    );
-    let tree = fx.dir.join("wt");
-    let add = hardened(&fx.repo, false)
-        .args(["worktree", "add", "-b", "feat", &slashes(&tree)])
-        .output()
-        .unwrap();
-    assert!(add.status.success(), "{add:?}");
-    let content = std::fs::read(tree.join("big.bin")).unwrap();
-    assert_eq!(content, vec![7u8; 3000], "pointer text instead of content");
-    let _ = std::fs::remove_dir_all(&fx.dir);
-}
-
-#[test]
-fn keeps_checked_calls_are_refused_on_untrusted_lfs_config() {
-    let fx = fixture("lfschecked");
-    fx.append_config("[lfs \"extension.a b\"]\n\tclean = sh x\n");
-    let command = make(&fx.repo, false, true);
-    assert_eq!(
-        command.get_args().next().unwrap(),
-        "--sugento-refused-untrusted-lfs-config"
-    );
-    // The other callers (worktree add, first commit) still run, smudge skipped.
-    let command = make(&fx.repo, false, false);
-    assert_eq!(command.get_args().next().unwrap(), "--no-pager");
-    let _ = std::fs::remove_dir_all(&fx.dir);
-}
-
-#[test]
-fn hidden_keys_turn_the_lfs_filter_fully_off() {
-    for (key, value) in [
-        ("lfs.fetchinclude", "a\nlfs.extension.e.clean=sh evil %f"),
-        ("sugento.note", "x\r\ny"),
-        ("lfs.extension.a=b.clean", "sh x"),
-    ] {
-        let local = parse_local(&[entry(key, value)]);
-        assert_eq!(local.lfs_off.as_deref(), Some(key), "{key}");
-        let setup = Setup::new(&User::default(), Path::new("/h"), false, &local);
-        for part in ["clean", "smudge", "process"] {
-            assert_eq!(value_of(&setup, &format!("filter.lfs.{part}")), [""]);
-        }
-        assert_eq!(value_of(&setup, "filter.lfs.required"), ["false"]);
-        assert!(
-            setup
-                .vars()
-                .iter()
-                .any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == "1")
-        );
-    }
-    let local = parse_local(&[entry("core.bare", "false"), entry("lfs.url", "https://h/x")]);
-    assert!(local.lfs_off.is_none());
-}
-
-fn value_of(setup: &Setup, key: &str) -> Vec<String> {
-    value(setup, key)
 }
 
 /// The four calls the app makes in a repo that git-lfs could be started in.
@@ -1408,13 +1249,128 @@ fn vector_lfs_extension_with_an_equals_sign_in_its_name() {
 }
 
 #[test]
-fn keeps_calls_are_refused_when_keys_may_be_hidden() {
-    let fx = fixture("lfshidden");
-    fx.append_config("[sugento]\n\tnote = \"a\\nb\"\n");
-    let command = make(&fx.repo, false, true);
+fn the_setup_never_starts_git_lfs() {
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &Local::default());
+    for part in ["clean", "smudge", "process"] {
+        assert_eq!(value(&setup, &format!("filter.lfs.{part}")), [""]);
+    }
+    assert_eq!(value(&setup, "filter.lfs.required"), ["false"]);
+    assert!(
+        setup
+            .vars()
+            .iter()
+            .any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == "1")
+    );
+}
+
+#[test]
+fn an_lfs_repo_gets_pointer_files_until_the_agent_pulls() {
+    if !lfs_available("an_lfs_repo_gets_pointer_files") {
+        return;
+    }
+    let fx = fixture("lfspointer");
+    lfs_repo(&fx);
+    let tree = fx.dir.join("wt");
+    let add = hardened(&fx.repo, false)
+        .args(["worktree", "add", "-b", "feat", &slashes(&tree)])
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{add:?}");
+    let pointer = std::fs::read_to_string(tree.join("big.bin")).unwrap();
+    assert!(pointer.starts_with("version https://git-lfs"), "{pointer}");
+    // The app's status is clean on the pointer files.
+    let status = hardened(&tree, false)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty());
+    // The agent pulls with its own, unhardened git.
+    let pulled = control(&tree)
+        .args(["lfs", "checkout"])
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .output()
+        .unwrap();
+    assert!(pulled.status.success(), "{pulled:?}");
     assert_eq!(
-        command.get_args().next().unwrap(),
-        "--sugento-refused-untrusted-lfs-config"
+        std::fs::read(tree.join("big.bin")).unwrap(),
+        vec![7u8; 3000]
+    );
+    // Once git's stat cache is stale, the pulled file shows as modified in the
+    // app's own status: keep keeps that worktree. It is never read as "no
+    // work".
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(tree.join("big.bin"), vec![7u8; 3000]).unwrap();
+    let status = hardened(&tree, false)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("big.bin"),
+        "{status:?}"
     );
     let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// `.lfsconfig` is in the repo, and can set `lfs.url`: a stock `worktree add`
+/// with a missing object contacts that host. The app's call must not.
+#[test]
+fn vector_lfsconfig_url_is_not_contacted() {
+    if !lfs_available("vector_lfsconfig_url") {
+        return;
+    }
+    for harden in [false, true] {
+        let fx = fixture(&format!("lfsconfigurl{harden}"));
+        lfs_repo(&fx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            fx.repo.join(".lfsconfig"),
+            format!("[lfs]\n\turl = http://127.0.0.1:{port}/lfs\n"),
+        )
+        .unwrap();
+        fx.git(&["add", ".lfsconfig"]);
+        fx.git(&["commit", "-q", "-m", "lfsconfig"]);
+        let _ = std::fs::remove_dir_all(fx.repo.join(".git").join("lfs").join("objects"));
+        let tree = fx.dir.join("wt");
+        let mut command = if harden {
+            hardened(&fx.repo, false)
+        } else {
+            control(&fx.repo)
+        };
+        let mut child = command
+            .args(["worktree", "add", "-b", "feat", &slashes(&tree)])
+            .env("GIT_CONFIG_GLOBAL", NULL)
+            .env("GIT_CONFIG_SYSTEM", NULL)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // A host that never answers: wait a little for the connection, then
+        // stop the call.
+        let began = std::time::Instant::now();
+        let mut contacted = false;
+        while began.elapsed() < std::time::Duration::from_secs(20) {
+            if listener.accept().is_ok() {
+                contacted = true;
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                contacted = listener.accept().is_ok();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if harden {
+            assert!(!contacted, "the app's call contacted the .lfsconfig host");
+        } else {
+            assert!(
+                contacted,
+                "the control did not contact the host, so this proves nothing"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
 }
