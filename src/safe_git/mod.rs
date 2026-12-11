@@ -207,8 +207,8 @@ fn use_if_ours_checked(dir: &Path, mine: impl Fn(&Path) -> bool) -> bool {
     owned_and_private(dir)
 }
 
-/// Does `dir` not exist yet, or belong to this user? Nothing is written into
-/// it: the user id comes from a file made in the temp folder.
+/// Does `dir` not exist yet, or belong to this user? Read from the folder's
+/// own metadata: no file is made anywhere.
 fn owned_by_me(dir: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return true;
@@ -216,17 +216,12 @@ fn owned_by_me(dir: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let probe = std::env::temp_dir().join(format!(".sugento-owner-{}", std::process::id()));
-        let Ok(file) = std::fs::File::create(&probe) else {
-            return false;
-        };
-        let mine = file.metadata().map(|m| m.uid()).ok();
-        let _ = std::fs::remove_file(&probe);
-        mine == Some(meta.uid())
+        // SAFETY: `geteuid` has no arguments and cannot fail.
+        meta.uid() == unsafe { libc::geteuid() }
     }
     #[cfg(not(unix))]
     {
-        // Windows: the rights are set by `make_empty_private`.
+        // Windows: not checked (the rights are set by `make_empty_private`).
         let _ = meta;
         true
     }
@@ -261,14 +256,8 @@ fn owned_and_private(dir: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // The owner of a file made just now is this user.
-        let probe = dir.join(format!(".owner-{}", std::process::id()));
-        let Ok(file) = std::fs::File::create(&probe) else {
-            return false;
-        };
-        let mine = file.metadata().map(|m| m.uid()).ok();
-        let _ = std::fs::remove_file(&probe);
-        mine == Some(meta.uid()) && meta.permissions().mode() & 0o077 == 0
+        // SAFETY: `geteuid` has no arguments and cannot fail.
+        meta.uid() == unsafe { libc::geteuid() } && meta.permissions().mode() & 0o077 == 0
     }
     #[cfg(not(unix))]
     {
@@ -544,17 +533,24 @@ fn collect(
         ask(&args).map_err(|text| format!("config could not be read: {text}"))
     };
     direct.extend(parse_entries(&read("--local")?));
-    // `--worktree` fails (git says so) unless the extension is on; without it
-    // the worktree's config is the repo's own, already read.
-    let worktree_config = direct.iter().any(|(key, value)| {
-        key.eq_ignore_ascii_case("extensions.worktreeconfig")
-            && matches!(
-                value.to_ascii_lowercase().as_str(),
-                "true" | "yes" | "on" | "1"
-            )
-    });
-    if worktree_config {
-        direct.extend(parse_entries(&read("--worktree")?));
+    // `.git/config.worktree` is read by git when `extensions.worktreeConfig`
+    // is on, however it is spelled (`true`, a bare key, `2`): git is asked,
+    // the value is never parsed here. Not set is git's exit 1 with no
+    // message; every other failure refuses the call. Only then is
+    // `--worktree` read (git fails on it otherwise).
+    match ask(&[
+        "config",
+        "--type=bool",
+        "--get",
+        "extensions.worktreeConfig",
+    ]) {
+        Ok(out) => {
+            if String::from_utf8_lossy(&out).trim() == "true" {
+                direct.extend(parse_entries(&read("--worktree")?));
+            }
+        }
+        Err(text) if text.trim().is_empty() => {}
+        Err(text) => return Err(format!("config could not be read: {text}")),
     }
     // The files named by `include.path` and `includeIf.*.path`, whatever
     // their condition says here (it may be true where git runs).

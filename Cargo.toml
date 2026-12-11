@@ -39,6 +39,10 @@ getrandom = "0.4"
 serde_yaml = "0.9"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
+# The user id, to check who owns the hooks folder.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 # Puts the app icon into the Windows executable.
 winresource = { version = "0.1", default-features = false }

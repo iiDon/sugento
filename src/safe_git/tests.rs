@@ -1504,38 +1504,72 @@ fn include_targets_are_resolved_from_the_file_that_names_them() {
     assert_eq!(got.len(), 2);
 }
 
-/// The app's own calls run with the LFS filter off, so an app-side `git add`
-/// would store LFS-tracked files as raw bytes. Only `add_repo` stages, and
-/// only its own new `README.md`.
+/// The app's own calls run with the LFS filter off, so an app-side staging
+/// would store LFS-tracked files as raw bytes. Every source file (test code
+/// included) is searched for the words that stage: `add` (also as `.arg`),
+/// `stage`, `update-index` and `commit` with `-a`. What is allowed is listed
+/// here, with its place: `add_repo` stages only its own new `README.md`; the
+/// rest are other `add`s (`remote add`, `worktree add`) and test fixtures.
 #[test]
-fn only_add_repo_stages_and_only_its_readme() {
-    fn walk(dir: &Path, found: &mut Vec<String>) {
+fn nothing_but_the_readme_is_staged_by_the_app() {
+    // (file, text, how many times)
+    let allowed: [(&str, &str, usize); 6] = [
+        ("add_repo.rs", "[\"add\",\"README.md\"]", 1),
+        ("github.rs", "\"worktree\",\"add\"", 2),
+        ("keep.rs", "\"remote\",\"add\"", 1),
+        ("keep.rs", "\"worktree\",\"add\"", 1),
+        ("keep.rs", "[\"add\",\"-A\"]", 1), // a test fixture on plain git
+        ("prompts.rs", "[\"add\",\"-A\"]", 1), // a test fixture
+    ];
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
-                walk(&path, found);
-                continue;
-            }
-            let rel = path.to_string_lossy().replace('\\', "/");
-            if path.extension().is_none_or(|e| e != "rs") || rel.contains("/safe_git/") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            // Only the app's own code: test modules sit after this marker.
-            let code = text.split("#[cfg(test)]").next().unwrap();
-            let squeezed: String = code.split_whitespace().collect();
-            let adds = squeezed.matches("[\"add\"").count();
-            let readme = squeezed.matches("[\"add\",\"README.md\"]").count();
-            if adds != readme || (adds > 0 && !rel.ends_with("/add_repo.rs")) {
-                found.push(format!("{rel}: an app-side git add"));
+                walk(&path, files);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && !path.components().any(|c| c.as_os_str() == "safe_git")
+            {
+                files.push(path);
             }
         }
     }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
     let mut found = Vec::new();
-    walk(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut found,
-    );
+    for path in files {
+        let rel = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text: String = std::fs::read_to_string(&path)
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let allowed_count = |word: &str| {
+            allowed
+                .iter()
+                .filter(|(file, snippet, _)| *file == rel && snippet.contains(word))
+                .map(|(_, _, n)| n)
+                .sum::<usize>()
+        };
+        for word in ["\"add\"", "\"stage\"", "\"update-index\""] {
+            let n = text.matches(word).count();
+            if n != allowed_count(word) {
+                found.push(format!("{rel}: {n} of {word}"));
+            }
+        }
+        for (at, _) in text.match_indices("\"commit\"") {
+            let after: String = text[at..].chars().take(80).collect();
+            if ["\"-a\"", "\"-am\"", "\"--all\"", "\"-A\""]
+                .iter()
+                .any(|flag| after.contains(flag))
+            {
+                found.push(format!("{rel}: commit that stages"));
+            }
+        }
+    }
     assert!(found.is_empty(), "{found:#?}");
 }
 
@@ -1594,4 +1628,54 @@ fn a_failed_read_in_a_repo_refuses_the_call() {
     assert!(read_local(&bare, &user, &hooks, true).is_ok());
     let _ = std::fs::remove_dir_all(&fx.dir);
     let _ = std::fs::remove_dir_all(&fx2.dir);
+}
+
+/// `extensions.worktreeConfig` counts as on for any spelling git accepts as
+/// true (a bare key, any non-zero number): a filter driver in
+/// `.git/config.worktree` must still be found and blanked.
+fn worktree_config_filter(fx: &Fixture, spelling: &str) {
+    let path = script(&fx.dir, "flt.sh", &fx.marker, "cat");
+    fx.append_config(&format!(
+        "[core]\n\trepositoryformatversion = 1\n[extensions]\n\t{spelling}\n"
+    ));
+    std::fs::write(
+        fx.repo.join(".git").join("config.worktree"),
+        format!("[filter \"evil\"]\n\tclean = {path}\n\tsmudge = {path}\n"),
+    )
+    .unwrap();
+    std::fs::write(fx.repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+}
+
+#[test]
+fn vector_worktree_config_enabled_with_the_value_two() {
+    vector(
+        "wtc-two",
+        false,
+        |fx| worktree_config_filter(fx, "worktreeConfig = 2"),
+        |run| run(&["add", "g"], ""),
+    );
+}
+
+#[test]
+fn vector_worktree_config_enabled_by_a_bare_key() {
+    vector(
+        "wtc-bare",
+        false,
+        |fx| worktree_config_filter(fx, "worktreeConfig"),
+        |run| run(&["add", "g"], ""),
+    );
+}
+
+/// Not enabled (absent, or `false`): the repo is still read, with no error.
+#[test]
+fn worktree_config_off_is_not_an_error() {
+    let fx = fixture("wtc-off");
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    assert!(read_local(&fx.repo, &User::default(), &hooks, true).is_ok());
+    fx.append_config(
+        "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = false\n",
+    );
+    assert!(read_local(&fx.repo, &User::default(), &hooks, true).is_ok());
+    let _ = std::fs::remove_dir_all(&fx.dir);
 }
