@@ -4358,6 +4358,22 @@ impl App {
         if turn.number != number {
             return Task::none();
         }
+        // Any event is a sign of life; a tool call stays open until its result.
+        let now = Instant::now();
+        self.watch.heard((pi, id), number, now);
+        if let RunEvent::Row(row) = &event {
+            for block in &row.blocks {
+                match block {
+                    stream::Block::ToolCall { .. } => {
+                        self.watch.tool((pi, id), number, &row.id, true, now)
+                    }
+                    stream::Block::ToolResult(_) => {
+                        self.watch.tool((pi, id), number, &row.id, false, now)
+                    }
+                    stream::Block::Text(_) => {}
+                }
+            }
+        }
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -4374,6 +4390,7 @@ impl App {
             return Task::none();
         };
         agent.heard = model::now();
+        heartbeat::clear_quiet(agent);
         match event {
             RunEvent::Usage {
                 tokens,

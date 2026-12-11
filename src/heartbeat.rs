@@ -12,8 +12,35 @@ use crate::github::{self, Issue};
 use crate::model::{self, Agent, AgentId, Card, Kind, Mode, Project, Role, Who};
 use crate::{App, Message, resume};
 
-/// An open turn this old, with mail waiting, is stuck.
+/// An open turn with no tool call open and no stream event for this long,
+/// with mail waiting, is stuck.
 const STUCK: Duration = Duration::from_secs(10 * 60);
+
+/// A tool call open this long, with mail waiting, may be interrupted, but
+/// only if the tool and what it started also used no CPU for `STUCK`. A
+/// long command that works (a build, a test run) is busy, not stuck.
+const TOOL_CAP: Duration = Duration::from_secs(45 * 60);
+
+/// A quiet turn shows this on its card once it has been silent this long.
+const QUIET_SHOWN: Duration = Duration::from_secs(5 * 60);
+
+/// At most this many automatic stuck interrupts per agent per `INTERRUPT_SPAN`.
+const MAX_INTERRUPTS: usize = 3;
+const INTERRUPT_SPAN: Duration = Duration::from_secs(60 * 60);
+
+/// With mail waiting, a turn with no stream event for this long is stuck,
+/// whatever the CPU says: a tool in a busy loop must not run for ever.
+const NO_EVENT_CEILING: Duration = Duration::from_secs(90 * 60);
+
+/// A rise of CPU time at least this big between two looks is a sign of life.
+const CPU_LIFE: Duration = Duration::from_millis(50);
+
+/// What the card says after the app's own stuck interrupt.
+const RESTARTED_PREFIX: &str = "Restarted: ";
+
+/// What the card's activity line starts with while a turn is quiet.
+const QUIET_PREFIX: &str = "Quiet for ";
+const CAPPED_TEXT: &str = "Stuck, waiting for the lead or you";
 
 /// How often the orchestrator checks the leads, unless the user says otherwise.
 pub fn default_chief_minutes() -> u32 {
@@ -37,6 +64,19 @@ fn finding(key: String, text: String) -> Finding {
     Finding { key, text }
 }
 
+#[derive(Default)]
+struct Life {
+    /// The turn these events belong to.
+    turn: u64,
+    last_event: Option<Instant>,
+    /// The tree's CPU time at the last look, and when it last rose.
+    cpu: Option<Duration>,
+    cpu_rose: Option<Instant>,
+    /// Tool calls that got their result: a repeat does not open them again.
+    closed: HashSet<String>,
+    open: HashMap<String, Instant>,
+}
+
 /// What the checks remember between two looks. Nothing here is saved.
 #[derive(Default)]
 pub struct Watch {
@@ -44,6 +84,11 @@ pub struct Watch {
     checked: HashMap<(usize, AgentId), Instant>,
     /// The turn each agent is in, and since when.
     busy: HashMap<(usize, AgentId), (u64, Instant)>,
+    /// What each open turn showed of life: its last stream event and its
+    /// tool calls that have no result yet (by id, with when they began).
+    live: HashMap<(usize, AgentId), Life>,
+    /// When the app interrupted each agent for being stuck.
+    interrupts: HashMap<(usize, AgentId), Vec<Instant>>,
     /// Since when mail has been waiting for each agent.
     mail: HashMap<(usize, AgentId), Instant>,
     /// What each checker was already told.
@@ -65,10 +110,15 @@ impl Watch {
             Some(turn) => {
                 if self.busy.get(&key).is_none_or(|(known, _)| *known != turn) {
                     self.busy.insert(key, (turn, now));
+                    // Events of this turn may have come before this look.
+                    if self.live.get(&key).is_some_and(|l| l.turn != turn) {
+                        self.live.remove(&key);
+                    }
                 }
             }
             None => {
                 self.busy.remove(&key);
+                self.live.remove(&key);
             }
         }
         if mail {
@@ -78,12 +128,138 @@ impl Watch {
         }
     }
 
+    /// The turn of this agent showed a sign of life: a stream event.
+    pub fn heard(&mut self, key: (usize, AgentId), turn: u64, now: Instant) {
+        self.life(key, turn).last_event = Some(now);
+    }
+
+    fn life(&mut self, key: (usize, AgentId), turn: u64) -> &mut Life {
+        let life = self.live.entry(key).or_default();
+        if life.turn != turn {
+            *life = Life {
+                turn,
+                ..Life::default()
+            };
+        }
+        life
+    }
+
+    /// The app interrupted this agent just now.
+    fn interrupted(&mut self, key: (usize, AgentId), now: Instant) {
+        let list = self.interrupts.entry(key).or_default();
+        list.retain(|at| now.saturating_duration_since(*at) < INTERRUPT_SPAN);
+        list.push(now);
+    }
+
+    /// Too many stuck interrupts lately: no more automatic ones.
+    fn capped(&self, key: (usize, AgentId), now: Instant) -> bool {
+        self.interrupts.get(&key).is_some_and(|list| {
+            list.iter()
+                .filter(|at| now.saturating_duration_since(**at) < INTERRUPT_SPAN)
+                .count()
+                >= MAX_INTERRUPTS
+        })
+    }
+
+    /// The tree's CPU time, as read now. A rise is a sign of life.
+    pub fn cpu(&mut self, key: (usize, AgentId), turn: u64, total: Duration, now: Instant) {
+        let life = self.life(key, turn);
+        if life.cpu.is_some_and(|old| total >= old + CPU_LIFE) {
+            life.cpu_rose = Some(now);
+        }
+        if life.cpu.is_none_or(|old| total > old) {
+            life.cpu = Some(total);
+        }
+    }
+
+    /// A tool call began (`open`) or got its result.
+    pub fn tool(&mut self, key: (usize, AgentId), turn: u64, id: &str, open: bool, now: Instant) {
+        let life = self.life(key, turn);
+        if open {
+            if !life.closed.contains(id) {
+                life.open.entry(id.to_owned()).or_insert(now);
+            }
+        } else {
+            life.open.remove(id);
+            life.closed.insert(id.to_owned());
+        }
+    }
+
+    /// How long the turn has shown nothing, and since when a tool call is
+    /// open (the oldest one).
+    fn quiet(&self, key: (usize, AgentId), now: Instant) -> Option<(Duration, Option<Duration>)> {
+        let (_, start) = self.busy.get(&key)?;
+        let life = self.live.get(&key);
+        let last = life
+            .and_then(|l| l.last_event)
+            .max(life.and_then(|l| l.cpu_rose))
+            .map_or(*start, |e| e.max(*start));
+        let tool = life.and_then(|l| l.open.values().min());
+        Some((
+            now.saturating_duration_since(last),
+            tool.map(|since| now.saturating_duration_since(*since)),
+        ))
+    }
+
+    /// Mail waits and the turn shows no life: no event for `STUCK` and no tool
+    /// call open, or a tool call open for more than `TOOL_CAP`.
     fn stuck(&self, key: (usize, AgentId), now: Instant) -> bool {
+        self.looks_stuck(key, now) && !self.capped(key, now)
+    }
+
+    /// How long since the last stream event of the turn (CPU does not count).
+    fn no_event_for(&self, key: (usize, AgentId), now: Instant) -> Option<Duration> {
+        let (_, start) = self.busy.get(&key)?;
+        let last = self.live.get(&key).and_then(|l| l.last_event);
+        Some(now.saturating_duration_since(last.map_or(*start, |e| e.max(*start))))
+    }
+
+    fn looks_stuck(&self, key: (usize, AgentId), now: Instant) -> bool {
         self.mail.contains_key(&key)
-            && self
-                .busy
-                .get(&key)
-                .is_some_and(|(_, since)| now.saturating_duration_since(*since) > STUCK)
+            && (self
+                .no_event_for(key, now)
+                .is_some_and(|silent| silent > NO_EVENT_CEILING)
+                || self
+                    .quiet(key, now)
+                    .is_some_and(|(quiet, tool)| match tool {
+                        // Over the cap and nothing worked for a while: a hung tool.
+                        Some(open) => open > TOOL_CAP && quiet > STUCK,
+                        None => quiet > STUCK,
+                    }))
+    }
+
+    /// Puts the quiet text on the card, and takes it off again as soon as the
+    /// turn shows life (a stream event, CPU use) or the cap window ends.
+    fn show_quiet(&self, key: (usize, AgentId), agent: &mut Agent, now: Instant) {
+        match self.quiet_text(key, now) {
+            Some(text) => {
+                if agent.activity != text {
+                    agent.activity = text;
+                }
+            }
+            // The restart reason stays until the agent shows life again.
+            None => {
+                if agent.activity.starts_with(QUIET_PREFIX) || agent.activity == CAPPED_TEXT {
+                    agent.activity.clear();
+                }
+            }
+        }
+    }
+
+    /// The card's words for a turn that has been silent a while.
+    fn quiet_text(&self, key: (usize, AgentId), now: Instant) -> Option<String> {
+        let (quiet, tool) = self.quiet(key, now)?;
+        if self.looks_stuck(key, now) && self.capped(key, now) {
+            return Some(CAPPED_TEXT.to_owned());
+        }
+        if quiet < QUIET_SHOWN {
+            return None;
+        }
+        let minutes = quiet.as_secs() / 60;
+        Some(match tool {
+            Some(_) => format!("{QUIET_PREFIX}{minutes} min, tool still running"),
+            None => format!("{QUIET_PREFIX}{minutes} min"),
+        })
     }
 
     fn mail_age(&self, key: (usize, AgentId), now: Instant) -> Duration {
@@ -138,6 +314,16 @@ impl Watch {
             .map(|(_, count)| count)
             .sum();
         self.lines.insert(pi, line(time, found));
+    }
+}
+
+/// Any stream event ends what the card said about a quiet turn.
+pub fn clear_quiet(agent: &mut Agent) {
+    if agent.activity.starts_with(QUIET_PREFIX)
+        || agent.activity.starts_with(RESTARTED_PREFIX)
+        || agent.activity == CAPPED_TEXT
+    {
+        agent.activity.clear();
     }
 }
 
@@ -384,6 +570,26 @@ fn message(project: &Project, checker: &Agent, findings: &[Finding]) -> String {
     text
 }
 
+/// The one short note an agent gets after the app's own stuck interrupt.
+fn stuck_note(tool: bool) -> String {
+    let why = if tool {
+        "a tool call ran for over 45 minutes"
+    } else {
+        "it sent nothing for over 10 minutes"
+    };
+    format!(
+        "The app stopped your last turn: {why}, and mail was waiting. Read the mail, then carry on."
+    )
+}
+
+/// What the card says after a stuck interrupt, until output comes.
+fn restarted_text(tool: bool, quiet_minutes: u64) -> String {
+    match tool {
+        true => format!("{RESTARTED_PREFIX}tool idle for {quiet_minutes} min, mail was waiting"),
+        false => format!("{RESTARTED_PREFIX}quiet for {quiet_minutes} min, mail was waiting"),
+    }
+}
+
 /// It can be woken: it had a turn before and has none now or coming.
 fn free(agent: &Agent) -> bool {
     agent.primed && !agent.busy && agent.inbox.is_empty() && resume::may_start(agent)
@@ -402,6 +608,21 @@ impl App {
             }
         }
         for pi in 0..self.state.projects.len() {
+            // CPU used by the tool or what it started is a sign of life too.
+            for agent in &self.state.projects[pi].agents {
+                let key = (pi, agent.id);
+                if let Some(turn) = self.turns.get(&key)
+                    && let Some(total) = turn.tree.cpu_time()
+                {
+                    self.watch.cpu(key, turn.number, total, now);
+                }
+            }
+            // A quiet turn says so on its card instead of looking dead.
+            for agent in &mut self.state.projects[pi].agents {
+                if agent.busy && !agent.stopped_by_user {
+                    self.watch.show_quiet((pi, agent.id), agent, now);
+                }
+            }
             let project = &self.state.projects[pi];
             let checkers: Vec<(AgentId, u32)> = project
                 .agents
@@ -438,13 +659,24 @@ impl App {
         });
         let mut found = Vec::new();
         let mut tasks = Vec::new();
+        let mut reasons = Vec::new();
         for &agent in &stuck {
+            let tool = self
+                .watch
+                .quiet((pi, agent), now)
+                .is_some_and(|(_, tool)| tool.is_some());
+            let quiet = self
+                .watch
+                .quiet((pi, agent), now)
+                .map_or(0, |q| q.0.as_secs() / 60);
             let turn = self.watch.busy.remove(&(pi, agent)).map_or(0, |b| b.0);
+            self.watch.live.remove(&(pi, agent));
+            self.watch.interrupted((pi, agent), now);
             self.interrupt(pi, agent);
             if let Some(agent) = self.state.projects[pi].agent_mut(agent) {
-                agent.notes.push(
-                    "The app stopped your last turn: it ran for over 10 minutes with mail waiting. Read the mail, then carry on.".to_owned(),
-                );
+                // The mail follows in the same new turn; this is no user stop.
+                agent.notes.push(stuck_note(tool));
+                reasons.push((agent.id, restarted_text(tool, quiet)));
                 if agent.id != id {
                     found.push(finding(
                         format!("stuck:{}:{turn}", agent.id),
@@ -455,6 +687,12 @@ impl App {
         }
         if !stuck.is_empty() {
             tasks.push(self.after_change(pi));
+            // The new turn cleared the card's line: say why it was restarted.
+            for (agent, text) in reasons {
+                if let Some(agent) = self.state.projects[pi].agent_mut(agent) {
+                    agent.activity = text;
+                }
+            }
         }
 
         let project = &self.state.projects[pi];
@@ -586,6 +824,261 @@ mod tests {
         // A new turn starts its own clock.
         watch.observe((0, 1), Some(2), true, later);
         assert!(!watch.stuck((0, 1), later));
+    }
+
+    #[test]
+    fn a_long_open_tool_call_is_not_stuck() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        watch.tool((0, 1), 1, "t1", true, start + MINUTE);
+        assert!(!watch.stuck((0, 1), start + 11 * MINUTE));
+        assert!(!watch.stuck((0, 1), start + 40 * MINUTE));
+        assert_eq!(
+            watch.quiet_text((0, 1), start + 7 * MINUTE).as_deref(),
+            Some("Quiet for 7 min, tool still running")
+        );
+        // Open for 46 minutes and nothing worked: may be interrupted.
+        assert!(watch.stuck((0, 1), start + 47 * MINUTE));
+        // The result closes it; then quiet time counts again.
+        watch.tool((0, 1), 1, "t1", false, start + 20 * MINUTE);
+        watch.heard((0, 1), 1, start + 20 * MINUTE);
+        assert!(!watch.stuck((0, 1), start + 30 * MINUTE));
+        assert!(watch.stuck((0, 1), start + 31 * MINUTE));
+    }
+
+    #[test]
+    fn a_tool_opened_before_the_first_look_is_remembered() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        // The stream speaks first; the heartbeat looks later.
+        watch.tool((0, 1), 1, "t1", true, start);
+        watch.observe((0, 1), Some(1), true, start + Duration::from_secs(10));
+        assert!(!watch.stuck((0, 1), start + 21 * MINUTE));
+        // A new turn does not inherit it.
+        watch.observe((0, 1), Some(2), true, start + 22 * MINUTE);
+        assert!(!watch.stuck((0, 1), start + 22 * MINUTE));
+        assert!(watch.stuck((0, 1), start + 33 * MINUTE));
+    }
+
+    #[test]
+    fn a_working_tool_is_busy_until_the_ceiling_and_an_idle_one_is_stuck_after_the_cap() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        watch.tool((0, 1), 1, "t1", true, start);
+        let mut total = Duration::ZERO;
+        // A build that uses CPU and sends nothing: busy for 90 minutes.
+        for minute in 1..=90 {
+            total += Duration::from_secs(20);
+            watch.cpu((0, 1), 1, total, start + minute * MINUTE);
+            assert!(!watch.stuck((0, 1), start + minute * MINUTE), "{minute}");
+        }
+        // Whatever the CPU says, 90 minutes without a stream event is stuck.
+        total += Duration::from_secs(20);
+        watch.cpu((0, 1), 1, total, start + 91 * MINUTE);
+        assert!(watch.stuck((0, 1), start + 91 * MINUTE));
+
+        // It hangs: the CPU stops rising at minute 20.
+        let mut hung = Watch::default();
+        hung.observe((0, 3), Some(1), true, start);
+        hung.tool((0, 3), 1, "t", true, start);
+        hung.cpu((0, 3), 1, Duration::from_secs(1), start);
+        hung.cpu((0, 3), 1, Duration::from_secs(60), start + 20 * MINUTE);
+        assert!(!hung.stuck((0, 3), start + 44 * MINUTE));
+        assert!(hung.stuck((0, 3), start + 46 * MINUTE));
+
+        // Tiny ticks of an idle process are no life.
+        let mut idle = Watch::default();
+        idle.observe((0, 2), Some(1), true, start);
+        idle.tool((0, 2), 1, "t", true, start);
+        idle.cpu((0, 2), 1, Duration::from_secs(1), start);
+        let tick = Duration::from_secs(1) + Duration::from_millis(5);
+        idle.cpu((0, 2), 1, tick, start + 50 * MINUTE);
+        assert!(idle.stuck((0, 2), start + 50 * MINUTE));
+    }
+
+    #[test]
+    fn cpu_without_an_open_tool_is_life_until_the_ceiling() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        let mut total = Duration::ZERO;
+        for minute in 1..=89 {
+            total += Duration::from_secs(10);
+            watch.cpu((0, 1), 1, total, start + minute * MINUTE);
+            assert!(!watch.stuck((0, 1), start + minute * MINUTE), "{minute}");
+        }
+        total += Duration::from_secs(10);
+        watch.cpu((0, 1), 1, total, start + 91 * MINUTE);
+        assert!(watch.stuck((0, 1), start + 91 * MINUTE));
+    }
+
+    #[test]
+    fn a_result_closes_its_call_by_the_id_the_stream_gives() {
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_9","name":"Bash","input":{}}]},"uuid":"a"}"#;
+        let result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_9","content":"ok"}]},"uuid":"b"}"#;
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        let feed = |line: &str, at: Instant, watch: &mut Watch| {
+            for row in crate::stream::parse(line) {
+                for block in &row.blocks {
+                    match block {
+                        crate::stream::Block::ToolCall { .. } => {
+                            watch.tool((0, 1), 1, &row.id, true, at)
+                        }
+                        crate::stream::Block::ToolResult(_) => {
+                            watch.tool((0, 1), 1, &row.id, false, at)
+                        }
+                        crate::stream::Block::Text(_) => {}
+                    }
+                }
+            }
+        };
+        feed(call, start, &mut watch);
+        assert!(watch.quiet((0, 1), start + MINUTE).unwrap().1.is_some());
+        feed(result, start + MINUTE, &mut watch);
+        assert!(watch.quiet((0, 1), start + 2 * MINUTE).unwrap().1.is_none());
+        // The call sent again later does not open it again.
+        feed(call, start + 3 * MINUTE, &mut watch);
+        assert!(watch.quiet((0, 1), start + 4 * MINUTE).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn the_card_says_why_it_was_restarted() {
+        let mut app = stuck_app();
+        let lead = lead(&app.state.projects[0]).id;
+        let start = Instant::now();
+        app.watch.observe((0, WORKER), Some(1), true, start);
+        let _ = app.check(0, lead, start + STUCK + Duration::from_secs(1));
+        let worker = app.state.projects[0].agent(WORKER).unwrap();
+        assert!(
+            worker.activity.starts_with(RESTARTED_PREFIX),
+            "{}",
+            worker.activity
+        );
+        let mut worker = worker.clone();
+        clear_quiet(&mut worker);
+        assert!(worker.activity.is_empty());
+    }
+
+    #[test]
+    fn the_quiet_text_goes_when_cpu_shows_life_or_the_cap_window_ends() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        let mut agent = lead(&demo());
+        watch.observe((0, 1), Some(1), true, start);
+        watch.tool((0, 1), 1, "t", true, start);
+        watch.show_quiet((0, 1), &mut agent, start + 6 * MINUTE);
+        assert_eq!(agent.activity, "Quiet for 6 min, tool still running");
+        // No stream event, but the build uses CPU.
+        watch.cpu((0, 1), 1, Duration::from_secs(1), start + 6 * MINUTE);
+        watch.cpu((0, 1), 1, Duration::from_secs(9), start + 7 * MINUTE);
+        watch.show_quiet((0, 1), &mut agent, start + 7 * MINUTE);
+        assert!(agent.activity.is_empty(), "{}", agent.activity);
+
+        // The cap text goes once the hour has passed.
+        let mut watch = Watch::default();
+        watch.observe((0, 1), Some(1), true, start);
+        for n in 0..3 {
+            watch.interrupted((0, 1), start + n * MINUTE);
+        }
+        watch.show_quiet((0, 1), &mut agent, start + 12 * MINUTE);
+        assert_eq!(agent.activity, CAPPED_TEXT);
+        watch.show_quiet((0, 1), &mut agent, start + 70 * MINUTE);
+        assert_ne!(agent.activity, CAPPED_TEXT);
+    }
+
+    #[test]
+    fn the_restart_reason_stays_through_later_checks_until_output_comes() {
+        let mut app = stuck_app();
+        let lead = lead(&app.state.projects[0]).id;
+        let start = Instant::now();
+        let later = start + STUCK + Duration::from_secs(1);
+        app.watch.observe((0, WORKER), Some(1), true, start);
+        let _ = app.check(0, lead, later);
+        // The heartbeat looks again, twice.
+        for n in 1..=2 {
+            let mut worker = app.state.projects[0].agent(WORKER).unwrap().clone();
+            app.watch
+                .show_quiet((0, WORKER), &mut worker, later + n * MINUTE);
+            assert!(
+                worker.activity.starts_with(RESTARTED_PREFIX),
+                "{}",
+                worker.activity
+            );
+        }
+        // The first stream event ends it.
+        let mut worker = app.state.projects[0].agent(WORKER).unwrap().clone();
+        clear_quiet(&mut worker);
+        assert!(worker.activity.is_empty());
+    }
+
+    #[test]
+    fn parallel_tool_calls_have_their_own_ids() {
+        let calls = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a","name":"Bash","input":{}},{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}]},"uuid":"m"}"#;
+        let result_a = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"ok"}]},"uuid":"r"}"#;
+        let rows = crate::stream::parse(calls);
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].id, rows[1].id);
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        for row in &rows {
+            watch.tool((0, 1), 1, &row.id, true, start);
+        }
+        // One result closes only its own call: the other still runs.
+        for row in crate::stream::parse(result_a) {
+            watch.tool((0, 1), 1, &row.id, false, start + MINUTE);
+        }
+        assert!(watch.quiet((0, 1), start + 2 * MINUTE).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn a_stream_event_clears_the_quiet_text() {
+        let mut agent = lead(&demo());
+        agent.activity = "Quiet for 6 min, tool still running".to_owned();
+        clear_quiet(&mut agent);
+        assert!(agent.activity.is_empty());
+        agent.activity = CAPPED_TEXT.to_owned();
+        clear_quiet(&mut agent);
+        assert!(agent.activity.is_empty());
+        agent.activity = "Running cargo build".to_owned();
+        clear_quiet(&mut agent);
+        assert_eq!(agent.activity, "Running cargo build");
+    }
+
+    #[test]
+    fn three_stuck_interrupts_an_hour_is_the_most() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        for n in 0..3 {
+            assert!(watch.stuck((0, 1), start + (11 + n) * MINUTE));
+            watch.interrupted((0, 1), start + (11 + n) * MINUTE);
+        }
+        let at = start + 15 * MINUTE;
+        assert!(!watch.stuck((0, 1), at));
+        assert_eq!(watch.quiet_text((0, 1), at).as_deref(), Some(CAPPED_TEXT));
+        // After the hour it may be interrupted again.
+        assert!(watch.stuck((0, 1), start + 75 * MINUTE));
+    }
+
+    #[test]
+    fn no_events_and_no_open_tool_is_stuck() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        assert!(!watch.stuck((0, 1), start + 10 * MINUTE));
+        assert!(watch.stuck((0, 1), start + 11 * MINUTE));
+        // Any stream event in the last 10 minutes is a sign of life.
+        watch.heard((0, 1), 1, start + 5 * MINUTE);
+        assert!(!watch.stuck((0, 1), start + 11 * MINUTE));
+        assert!(watch.stuck((0, 1), start + 16 * MINUTE));
+        // No mail waiting: never stuck.
+        watch.observe((0, 1), Some(1), false, start + 16 * MINUTE);
+        assert!(!watch.stuck((0, 1), start + 16 * MINUTE));
     }
 
     #[test]
@@ -844,6 +1337,48 @@ mod tests {
     }
 
     #[test]
+    fn the_stuck_note_is_sent_once_and_a_user_stop_is_left_alone() {
+        let mut app = crate::tests::test_app();
+        app.demo = true;
+        let mut project = small();
+        project.max_running = 1;
+        let lead = lead(&project).id;
+        let worker = project.agent_mut(WORKER).unwrap();
+        worker.busy = true;
+        worker.inbox.push_back("[from lead] news".to_owned());
+        app.state.projects = vec![project];
+
+        let start = Instant::now();
+        let later = start + STUCK + Duration::from_secs(1);
+        app.watch.observe((0, WORKER), Some(1), true, start);
+        let _ = app.check(0, lead, later);
+        // The note went into the new turn's prompt; nothing is left to send.
+        let worker = app.state.projects[0].agent(WORKER).unwrap();
+        assert!(worker.notes.is_empty());
+        assert!(worker.busy);
+        // The watch forgot the old turn: a second check does not stop it again.
+        let before = worker.transcript.len();
+        let _ = app.check(0, lead, later + MINUTE);
+        let worker = app.state.projects[0].agent(WORKER).unwrap();
+        assert_eq!(worker.transcript.len(), before);
+
+        // A user stop is never stuck-interrupted nor continued.
+        let mut project = small();
+        let worker = project.agent_mut(WORKER).unwrap();
+        worker.busy = true;
+        worker.inbox.push_back("[from lead] news".to_owned());
+        stop(&mut project, WORKER);
+        app.state.projects = vec![project];
+        app.watch.observe((0, WORKER), Some(1), true, start);
+        let _ = app.check(0, lead, later);
+        let worker = app.state.projects[0].agent(WORKER).unwrap();
+        assert!(worker.stopped_by_user);
+        // Not interrupted, no note, no new turn.
+        assert!(worker.notes.is_empty());
+        assert_eq!(worker.inbox.len(), 1);
+    }
+
+    #[test]
     fn queued_work_needs_a_free_slot_and_a_free_issue() {
         let mut project = demo();
         let repo = project.cards[0].repo;
@@ -907,5 +1442,63 @@ mod tests {
         }
         assert!(text.contains("Free worker slots: 5"), "{text}");
         assert!(text.contains("Idle workers: worker:"), "{text}");
+    }
+
+    fn stuck_app() -> crate::App {
+        let mut app = crate::tests::test_app();
+        app.demo = true;
+        let mut project = small();
+        project.max_running = 1;
+        let worker = project.agent_mut(WORKER).unwrap();
+        worker.busy = true;
+        worker.inbox.push_back("[from lead] news".to_owned());
+        app.state.projects = vec![project];
+        app
+    }
+
+    #[test]
+    fn a_user_stop_right_after_the_stuck_interrupt_is_not_continued() {
+        let mut app = stuck_app();
+        let lead = lead(&app.state.projects[0]).id;
+        let start = Instant::now();
+        app.watch.observe((0, WORKER), Some(1), true, start);
+        let _ = app.check(0, lead, start + STUCK + Duration::from_secs(1));
+        assert!(app.state.projects[0].agent(WORKER).unwrap().busy);
+        app.stop_by_user(0, WORKER);
+        let _ = app.after_change(0);
+        let worker = app.state.projects[0].agent(WORKER).unwrap();
+        assert!(worker.stopped_by_user && !worker.busy);
+        assert!(!app.turns.contains_key(&(0, WORKER)));
+    }
+
+    #[test]
+    fn a_restart_after_the_interrupt_sends_the_note_once_and_the_stop_wins() {
+        // The note was saved; the app restarts (a fresh watch) before it is sent.
+        let note = stuck_note(false);
+        let mut app = stuck_app();
+        let worker = app.state.projects[0].agent_mut(WORKER).unwrap();
+        worker.busy = false;
+        worker.notes.push(note.clone());
+        let _ = app.after_change(0);
+        let worker = app.state.projects[0].agent(WORKER).unwrap();
+        assert!(worker.busy && worker.notes.is_empty());
+        let _ = app.after_change(0);
+        assert!(
+            app.state.projects[0]
+                .agent(WORKER)
+                .unwrap()
+                .notes
+                .is_empty()
+        );
+
+        // Stopped by the user before the restart: nothing is sent.
+        let mut app = stuck_app();
+        let worker = app.state.projects[0].agent_mut(WORKER).unwrap();
+        worker.busy = false;
+        worker.notes.push(note);
+        stop(&mut app.state.projects[0], WORKER);
+        let _ = app.after_change(0);
+        let worker = app.state.projects[0].agent(WORKER).unwrap();
+        assert!(!worker.busy && worker.notes.len() == 1);
     }
 }
