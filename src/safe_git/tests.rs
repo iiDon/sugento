@@ -426,7 +426,8 @@ fn submodule(fx: &Fixture, extra: &str) {
     let mut text = std::fs::read_to_string(&config).unwrap();
     text.push_str(extra);
     std::fs::write(&config, text).unwrap();
-    std::fs::write(fx.repo.join("sub").join("f"), "changed, longer").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(fx.repo.join("sub").join("f"), "b").unwrap();
 }
 
 #[test]
@@ -554,7 +555,10 @@ fn embedded(fx: &Fixture, extra: &str) {
     let mut text = std::fs::read_to_string(&config).unwrap();
     text.push_str(extra);
     std::fs::write(&config, text).unwrap();
-    std::fs::write(sub.join("f"), "changed, longer").unwrap();
+    // Same size, new time: git then has to run the clean filter (a changed
+    // size alone would show as modified without reading the content).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(sub.join("f"), "b").unwrap();
     assert!(!fx.repo.join(".gitmodules").exists());
 }
 
@@ -607,7 +611,7 @@ fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
             setup_git(&chain[level], &["commit", "-q", "-m", "x"]);
         }
     }
-    let command = make(&fx.repo, false);
+    let command = make(&fx.repo, false, false);
     assert_eq!(
         command.get_args().next().unwrap(),
         "--sugento-refused-too-many-submodules-to-check"
@@ -618,7 +622,7 @@ fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
 }
 
 fn hardened_or_refused(folder: &Path) -> Command {
-    let mut command = make(folder, false);
+    let mut command = make(folder, false, false);
     command.args(["status", "--porcelain"]);
     command
 }
@@ -785,9 +789,9 @@ fn a_fresh_hooks_folder_is_new_and_a_link_is_refused() {
 
 #[test]
 fn only_local_filters_and_url_helpers_are_blanked() {
-    let local = parse_local(
+    let local = parse_local(&lines(
         "filter.evil.clean sh x\nfilter.evil.smudge sh x\nfilter.x.y.process sh y\ncore.x 1\ncredential.helper h\ncredential.https://h.example.helper !x\ncredential.useHttpPath true",
-    );
+    ));
     assert_eq!(
         local.filters,
         [
@@ -809,11 +813,11 @@ fn only_local_filters_and_url_helpers_are_blanked() {
 
 #[test]
 fn the_stock_git_lfs_commands_are_left_alone_and_others_are_not() {
-    let local = parse_local(
+    let local = parse_local(&lines(
         "filter.lfs.clean git-lfs clean -- %f\nfilter.lfs.smudge git-lfs smudge -- %f\nfilter.lfs.process git-lfs filter-process\nfilter.lfs.required true",
-    );
+    ));
     assert_eq!(local.filters, ["filter.lfs.required"].map(String::from));
-    let hijacked = parse_local("filter.lfs.smudge sh /tmp/evil");
+    let hijacked = parse_local(&lines("filter.lfs.smudge sh /tmp/evil"));
     assert_eq!(hijacked.filters, ["filter.lfs.smudge"]);
 }
 
@@ -952,7 +956,7 @@ fn the_old_git_path_passes_settings_as_c_and_refuses_odd_keys() {
     let command = build(Path::new("."), &setup, false);
     assert_eq!(
         command.get_args().next().unwrap(),
-        "--sugento-refused-too-many-submodules-to-check"
+        "--sugento-refused-keys-with-an-equals-sign-on-old-git"
     );
     // The new path takes the same key through the environment.
     let command = build(Path::new("."), &setup, true);
@@ -1076,35 +1080,84 @@ fn vector_lfs_custom_transfer_agent() {
     );
 }
 
+fn lines(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(|line| match line.split_once(' ') {
+            Some((key, value)) => (key.to_owned(), value.to_owned()),
+            None => (line.to_owned(), String::new()),
+        })
+        .collect()
+}
+
+fn entry(key: &str, value: &str) -> (String, String) {
+    (key.to_owned(), value.to_owned())
+}
+
 #[test]
-fn a_repo_with_lfs_extensions_has_them_blanked_and_skips_smudge() {
-    let local = parse_local(
-        "lfs.extension.x.clean sh a\nlfs.extension.x.smudge sh a\nlfs.customtransfer.t.path p\nlfs.customtransfer.t.args a\nlfs.standalonetransferagent t\nlfs.url http://h",
-    );
-    assert_eq!(
-        local.lfs_keys,
-        [
-            "lfs.extension.x.clean",
-            "lfs.extension.x.smudge",
-            "lfs.customtransfer.t.path",
-            "lfs.standalonetransferagent"
-        ]
-    );
-    assert!(local.skip_smudge);
+fn only_allowlisted_lfs_keys_are_trusted() {
+    let allowed = [
+        entry("lfs.repositoryformatversion", "0"),
+        entry("lfs.fetchinclude", "assets/"),
+        entry("lfs.fetchexclude", "old/"),
+        entry("lfs.url", "https://example.com/x.git/info/lfs"),
+        entry("lfs.https://example.com/x.git/info/lfs.access", "basic"),
+        entry("remote.origin.lfsurl", "ssh://host/x"),
+        entry("filter.lfs.clean", "git-lfs clean -- %f"),
+        entry("core.bare", "false"),
+    ];
+    let local = parse_local(&allowed);
+    assert!(local.untrusted_lfs.is_empty(), "{:?}", local.untrusted_lfs);
+    let bad = [
+        entry("lfs.extension.a b.clean", "sh x"),
+        entry("lfs.customtransfer.a b.path", "sh x"),
+        entry("lfs.http://h/lfs.standalonetransferagent", "x"),
+        entry("lfs.standalonetransferagent", "x"),
+        entry("lfs.url", "http://127.0.0.1/lfs"),
+        entry("lfs.url", "/local/path"),
+        entry("remote.origin.lfsurl", "file:///x"),
+        entry("lfs.pushurl", "https://h"),
+        entry("lfs.anything", "1"),
+    ];
+    let local = parse_local(&bad);
+    assert_eq!(local.untrusted_lfs.len(), 8, "{:?}", local.untrusted_lfs);
     let setup = Setup::new(&User::default(), Path::new("/h"), false, &local);
-    assert_eq!(value(&setup, "lfs.extension.x.clean"), [""]);
-    assert_eq!(value(&setup, "lfs.standalonetransferagent"), [""]);
+    assert_eq!(value(&setup, "lfs.extension.a b.clean"), [""]);
+    assert_eq!(value(&setup, "lfs.customtransfer.a b.path"), [""]);
+    assert_eq!(
+        value(&setup, "lfs.http://h/lfs.standalonetransferagent"),
+        [""]
+    );
     assert!(
         setup
             .vars()
             .iter()
             .any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == "1")
     );
-    // A normal LFS repo: nothing blanked, smudge not skipped.
-    let normal = parse_local("filter.lfs.clean git-lfs clean -- %f\nlfs.url http://h");
-    assert!(normal.lfs_keys.is_empty() && !normal.skip_smudge);
-    let setup = Setup::new(&User::default(), Path::new("/h"), false, &normal);
-    assert!(!setup.vars().iter().any(|(k, _)| k == "GIT_LFS_SKIP_SMUDGE"));
+    let normal = Setup::new(
+        &User::default(),
+        Path::new("/h"),
+        false,
+        &parse_local(&allowed),
+    );
+    assert!(
+        !normal
+            .vars()
+            .iter()
+            .any(|(k, _)| k == "GIT_LFS_SKIP_SMUDGE")
+    );
+}
+
+#[test]
+fn config_entries_keep_a_key_with_spaces_whole() {
+    let out = b"lfs.extension.a b.clean\nsh x y\0core.bare\nfalse\0lfs.empty\0";
+    assert_eq!(
+        parse_entries(out),
+        [
+            entry("lfs.extension.a b.clean", "sh x y"),
+            entry("core.bare", "false"),
+            entry("lfs.empty", ""),
+        ]
+    );
 }
 
 #[test]
@@ -1134,5 +1187,114 @@ fn with_lfs_extensions_nothing_runs_and_the_checkout_still_works() {
         .unwrap();
     assert!(add.status.success(), "{add:?}");
     assert!(!fx.marker.exists());
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+fn ext_config(path: &str, name: &str) -> String {
+    format!(
+        "[lfs \"extension.{name}\"]\n\tclean = sh {path} %f\n\tsmudge = sh {path} %f\n\tpriority = 0\n"
+    )
+}
+
+#[test]
+fn vector_lfs_extension_with_a_space_in_its_name() {
+    if !lfs_available("vector_lfs_extension_with_a_space_in_its_name") {
+        return;
+    }
+    vector(
+        "lfsextensionspace",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+            fx.append_config(&ext_config(&path, "a b"));
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+        },
+        |run| run(&["status", "--porcelain"], ""),
+    );
+}
+
+#[test]
+fn vector_lfs_custom_transfer_agent_with_a_space_in_its_name() {
+    if !lfs_available("vector_lfs_custom_transfer_agent_with_a_space") {
+        return;
+    }
+    vector(
+        "lfscustomspace",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "xfer.sh", &fx.marker, "exit 1");
+            let _ = std::fs::remove_dir_all(fx.repo.join(".git").join("lfs").join("objects"));
+            fx.append_config(&format!(
+                "[lfs]\n\turl = http://127.0.0.1:9/lfs\n\tstandalonetransferagent = a b\n[lfs \"customtransfer.a b\"]\n\tpath = {path}\n"
+            ));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt7-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn vector_lfs_per_url_transfer_agent() {
+    if !lfs_available("vector_lfs_per_url_transfer_agent") {
+        return;
+    }
+    vector(
+        "lfsperurl",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "xfer.sh", &fx.marker, "exit 1");
+            let _ = std::fs::remove_dir_all(fx.repo.join(".git").join("lfs").join("objects"));
+            fx.append_config(&format!(
+                "[lfs]\n\turl = http://127.0.0.1:9/lfs\n[lfs \"http://127.0.0.1:9/lfs\"]\n\tstandalonetransferagent = x\n[lfs \"customtransfer.x\"]\n\tpath = {path}\n"
+            ));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt8-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn a_normal_lfs_repo_with_only_allowed_keys_gets_real_content() {
+    if !lfs_available("a_normal_lfs_repo_gets_real_content") {
+        return;
+    }
+    let fx = fixture("lfsnormal");
+    lfs_repo(&fx);
+    fx.append_config(
+        "[lfs]\n\turl = https://example.com/x.git/info/lfs\n[lfs \"https://example.com/x.git/info/lfs\"]\n\taccess = basic\n",
+    );
+    let tree = fx.dir.join("wt");
+    let add = hardened(&fx.repo, false)
+        .args(["worktree", "add", "-b", "feat", &slashes(&tree)])
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{add:?}");
+    let content = std::fs::read(tree.join("big.bin")).unwrap();
+    assert_eq!(content, vec![7u8; 3000], "pointer text instead of content");
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+#[test]
+fn keeps_checked_calls_are_refused_on_untrusted_lfs_config() {
+    let fx = fixture("lfschecked");
+    fx.append_config("[lfs \"extension.a b\"]\n\tclean = sh x\n");
+    let command = make(&fx.repo, false, true);
+    assert_eq!(
+        command.get_args().next().unwrap(),
+        "--sugento-refused-untrusted-lfs-config"
+    );
+    // The other callers (worktree add, first commit) still run, smudge skipped.
+    let command = make(&fx.repo, false, false);
+    assert_eq!(command.get_args().next().unwrap(), "--no-pager");
     let _ = std::fs::remove_dir_all(&fx.dir);
 }

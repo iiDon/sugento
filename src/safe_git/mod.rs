@@ -39,14 +39,15 @@
 //! - filter drivers: every `filter.<name>.clean/smudge/process` in the repo's
 //!   own config is blanked, except git-lfs's own stock commands. The user's
 //!   global ones are kept.
-//! - git-lfs: the repo's own `lfs.extension.*`, `lfs.customtransfer.<name>.path`
-//!   and `lfs.standalonetransferagent` are blanked through the same
-//!   environment (git-lfs reads its config through git; proven by run).
+//! - git-lfs: the repo's own config is read exactly (`git config -z --list`)
+//!   and only an allowlist of `lfs.*` keys is trusted: `lfs.repositoryformatversion`,
+//!   `lfs.fetchinclude`, `lfs.fetchexclude`, `lfs.<url>.access`, and `lfs.url`
+//!   or `remote.<name>.lfsurl` when the value is `https://` or `ssh://`.
+//!   Any other `lfs.*` key (an extension, a custom transfer agent, a
+//!   per-URL agent) is untrusted: it is blanked through the environment,
+//!   `GIT_LFS_SKIP_SMUDGE=1` is set (a worktree there holds pointer files),
+//!   one line is logged naming the key, and keep's calls are refused.
 //!   The stock lfs filter keeps running, so normal LFS repos are untouched.
-//!   A repo with `lfs.extension.*` cannot run them (the keys are blanked, so
-//!   git-lfs fails or leaves them out, and a file then shows as changed and
-//!   the work is kept) and `GIT_LFS_SKIP_SMUDGE=1` is set, so a worktree there
-//!   holds pointer files. One line is logged.
 //! - pager and editor: off.
 
 use std::path::{Path, PathBuf};
@@ -300,7 +301,7 @@ impl Setup {
             set(key, value);
         }
         // git-lfs reads these through git, so a blank here wins over the repo.
-        for key in &local.lfs_keys {
+        for key in &local.untrusted_lfs {
             set(key, "");
         }
         // No call of the app needs a transport except the network ones, and
@@ -342,7 +343,7 @@ impl Setup {
         }
         Setup {
             config,
-            skip_smudge: local.skip_smudge,
+            skip_smudge: !local.untrusted_lfs.is_empty(),
         }
     }
 
@@ -390,11 +391,10 @@ struct Local {
     filters: Vec<String>,
     /// Keys such as `credential.https://host.helper`.
     credential_keys: Vec<String>,
-    /// `lfs.extension.*`, `lfs.customtransfer.<name>.path` and
-    /// `lfs.standalonetransferagent` in the repo's own config.
-    lfs_keys: Vec<String>,
-    /// The repo has `lfs.extension.*`: they are blanked and smudge is skipped.
-    skip_smudge: bool,
+    /// Any `lfs.*` key (and `remote.<name>.lfsurl`) in the repo's own config
+    /// that is not on the allowlist: it could name a program or a transport.
+    /// Blanked, git-lfs smudge is skipped, and keep's calls are refused.
+    untrusted_lfs: Vec<String>,
 }
 
 /// The stock commands `git lfs install --local` writes. They only start
@@ -415,24 +415,35 @@ fn stock_lfs(key: &str, value: &str) -> bool {
     )
 }
 
-/// From config lines (`key value`, one per line) to what has to be blanked.
-fn parse_local(lines: &str) -> Local {
+/// Is this `lfs.*` (or `remote.<name>.lfsurl`) setting one that cannot name a
+/// program or a local or `ext` transport? Everything else is untrusted.
+fn lfs_allowed(key: &str, value: &str) -> bool {
+    let safe_url = |value: &str| value.starts_with("https://") || value.starts_with("ssh://");
+    if let Some(rest) = key.strip_prefix("lfs.") {
+        return matches!(rest, "repositoryformatversion" | "fetchinclude" | "fetchexclude")
+            || (rest == "url" && safe_url(value))
+            // `lfs.<url>.access`: how to sign in, no program.
+            || (rest.len() > ".access".len() && rest.ends_with(".access") && rest.contains("://"));
+    }
+    // `remote.<name>.lfsurl`
+    key.strip_prefix("remote.")
+        .is_some_and(|rest| rest.ends_with(".lfsurl") && safe_url(value))
+}
+
+/// From the repo's config entries (exact key, value) to what is blanked.
+fn parse_local(entries: &[(String, String)]) -> Local {
     let mut local = Local::default();
-    for line in lines.lines().map(str::trim) {
-        let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    for (key, value) in entries {
+        let key = key.as_str();
         if key.starts_with("filter.") && key.matches('.').count() >= 2 {
             if !stock_lfs(key, value) && !local.filters.iter().any(|k| k == key) {
                 local.filters.push(key.to_owned());
             }
-        } else if let Some(rest) = key.strip_prefix("lfs.") {
-            let program_key = rest.starts_with("extension.")
-                || (rest.starts_with("customtransfer.") && rest.ends_with(".path"))
-                || rest == "standalonetransferagent";
-            if program_key && !local.lfs_keys.iter().any(|k| k == key) {
-                local.lfs_keys.push(key.to_owned());
-            }
-            if rest.starts_with("extension.") {
-                local.skip_smudge = true;
+        } else if key.starts_with("lfs.")
+            || (key.starts_with("remote.") && key.ends_with(".lfsurl"))
+        {
+            if !lfs_allowed(key, value) && !local.untrusted_lfs.iter().any(|k| k == key) {
+                local.untrusted_lfs.push(key.to_owned());
             }
         } else if key.starts_with("credential.")
             && key.ends_with(".helper")
@@ -445,6 +456,21 @@ fn parse_local(lines: &str) -> Local {
     local
 }
 
+/// `git config -z --list` output to `(key, value)`: the key is cut at the
+/// first newline, so a name with spaces stays whole.
+fn parse_entries(out: &[u8]) -> Vec<(String, String)> {
+    out.split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let text = String::from_utf8_lossy(entry);
+            match text.split_once('\n') {
+                Some((key, value)) => (key.to_owned(), value.to_owned()),
+                None => (text.into_owned(), String::new()),
+            }
+        })
+        .collect()
+}
+
 const MAX_DEPTH: u32 = 3;
 const MAX_SUBMODULES: u32 = 50;
 
@@ -453,7 +479,7 @@ const MAX_SUBMODULES: u32 = 50;
 /// when there is too much to look at: the caller refuses the call.
 fn read_local(folder: &Path, user: &User, hooks: &Path, env_ok: bool) -> Result<Local, String> {
     let setup = Setup::new(user, hooks, false, &Local::default());
-    let mut all = String::new();
+    let mut all = Vec::new();
     let mut seen = 0;
     collect(folder, &setup, env_ok, 0, &mut seen, &mut all)?;
     Ok(parse_local(&all))
@@ -465,7 +491,7 @@ fn collect(
     env_ok: bool,
     depth: u32,
     seen: &mut u32,
-    all: &mut String,
+    all: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
     let ask = |args: &[&str]| {
         let mut command = Command::new("git");
@@ -483,16 +509,9 @@ fn collect(
             .map(|out| out.stdout)
     };
     for scope in ["--local", "--worktree"] {
-        let args = [
-            "config",
-            scope,
-            "--includes",
-            "--get-regexp",
-            r"^(filter|credential|lfs)\.",
-        ];
-        if let Some(text) = ask(&args) {
-            all.push_str(&String::from_utf8_lossy(&text));
-            all.push('\n');
+        let args = ["config", "-z", "--includes", scope, "--list"];
+        if let Some(out) = ask(&args) {
+            all.extend(parse_entries(&out));
         }
     }
     // A status that looks inside submodules runs git in every gitlink of the
@@ -522,30 +541,35 @@ fn collect(
     Ok(())
 }
 
-fn make(folder: &Path, network: bool) -> Command {
+/// `checked`: the caller is keep's check, which refuses a repo whose own
+/// config holds git-lfs settings that could name a program.
+fn make(folder: &Path, network: bool, checked: bool) -> Command {
     let user = user();
     let hooks = hooks_dir();
     let env_ok = env_config_works();
     match read_local(folder, user, &hooks, env_ok) {
         Ok(local) => {
-            if local.skip_smudge {
+            if let Some(key) = local.untrusted_lfs.first() {
                 eprintln!(
-                    "sugento: {} names git-lfs extensions in its own config; they are not run, and LFS files are not downloaded there",
+                    "sugento: {} has the git-lfs setting `{key}` in its own config; it is not used, and LFS files are not downloaded there",
                     folder.display()
                 );
+                if checked {
+                    return refused(folder, "untrusted-lfs-config");
+                }
             }
             build(folder, &Setup::new(user, &hooks, network, &local), env_ok)
         }
-        Err(_) => refused(folder),
+        Err(_) => refused(folder, "too-many-submodules-to-check"),
     }
 }
 
 /// A git command that always fails with a clear message: used when the repo
 /// cannot be checked, so the caller reports "unknown" and keeps its work.
-fn refused(folder: &Path) -> Command {
+fn refused(folder: &Path, why: &str) -> Command {
     let mut command = Command::new("git");
     command
-        .arg("--sugento-refused-too-many-submodules-to-check")
+        .arg(format!("--sugento-refused-{why}"))
         .current_dir(folder)
         .stdin(Stdio::null());
     #[cfg(windows)]
@@ -588,7 +612,7 @@ fn build(folder: &Path, setup: &Setup, env_ok: bool) -> Command {
     let mut command = Command::new("git");
     command.arg("--no-pager").current_dir(folder);
     if !env_ok && !add_c(&mut command, setup) {
-        return refused(folder);
+        return refused(folder, "keys-with-an-equals-sign-on-old-git");
     }
     setup.apply(&mut command);
     command
@@ -596,14 +620,21 @@ fn build(folder: &Path, setup: &Setup, env_ok: bool) -> Command {
 
 /// A git command for a call that stays on this computer.
 pub fn command(folder: &Path) -> Command {
-    make(folder, false)
+    make(folder, false, false)
+}
+
+/// Like `command`, for keep's check: a repo with untrusted git-lfs settings
+/// is refused, so the answer is "unknown" and the work is kept.
+#[cfg_attr(test, allow(dead_code))]
+pub fn checked(folder: &Path) -> Command {
+    make(folder, false, true)
 }
 
 /// A git command for a call that reaches a remote (`ls-remote`, `fetch`,
 /// `push`). A failure there is treated by the callers as "unknown".
 #[cfg_attr(test, allow(dead_code))]
 pub fn network(folder: &Path) -> Command {
-    make(folder, true)
+    make(folder, true, true)
 }
 
 /// A `gh` command with the same environment, because `gh` runs git itself.
