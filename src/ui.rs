@@ -622,11 +622,8 @@ fn bar<'a>(content: impl Into<El<'a>>) -> El<'a> {
 
 // --------------------------------------------------------------- sidebar
 
-fn sidebar(app: &App) -> El<'_> {
-    let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
-        .spacing(10)
-        .align_y(Center);
-
+/// The projects, and the repos of the open one.
+fn project_list(app: &App) -> El<'_> {
     let mut list = column![
         row![
             section("PROJECTS"),
@@ -812,6 +809,11 @@ fn sidebar(app: &App) -> El<'_> {
         .on_press(Message::NewProject),
     );
 
+    list.into()
+}
+
+/// What sits under the project list: update, usage, demo and notices.
+fn sidebar_cards(app: &App) -> Column<'_, Message> {
     let mut foot = Column::new().spacing(10);
     if let Some(release) = &app.update {
         foot = foot.push(update_card(app, release));
@@ -861,8 +863,36 @@ fn sidebar(app: &App) -> El<'_> {
                 )),
         );
     }
+    foot
+}
+
+/// The height under the brand that fits the list and the cards apart.
+const TALL_SIDEBAR: f32 = 800.0;
+
+fn sidebar(app: &App) -> El<'_> {
+    let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
+        .spacing(10)
+        .align_y(Center);
+    // A short window has no room for cards pinned under the list: they
+    // would squeeze it to half a row. Then everything scrolls as one.
+    let middle = iced::widget::responsive(move |size| {
+        let list = project_list(app);
+        let cards = sidebar_cards(app);
+        if size.height >= TALL_SIDEBAR {
+            column![scrollable(list).height(Fill), cards]
+                .spacing(12)
+                .into()
+        } else {
+            scrollable(column![list, cards].spacing(12))
+                .spacing(6)
+                .height(Fill)
+                .into()
+        }
+    });
+    let mut body = column![middle].spacing(12).padding(14);
+    // Settings stays in sight at every height.
     if app.project().is_some() {
-        foot = foot.push(hline()).push(
+        body = body.push(hline()).push(
             button(labeled(Icon::Settings, "Settings", MUTED))
                 .width(Fill)
                 .padding([9, 10])
@@ -870,9 +900,6 @@ fn sidebar(app: &App) -> El<'_> {
                 .on_press(Message::OpenSettings),
         );
     }
-    let body = column![scrollable(list).height(Fill), foot]
-        .spacing(12)
-        .padding(14);
     container(column![bar(brand), hline(), body])
         .width(app.state.sidebar)
         .height(Fill)
@@ -1270,8 +1297,8 @@ fn sparks(
 /// The top bar of a project: its name, the two pages, the counts, the repo
 /// buttons and the tools. `width` is the room it has.
 fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> {
-    // A narrow window drops the repo buttons, so nothing in the bar is ever
-    // squashed.
+    // A narrow window drops the repo buttons and the page names, so nothing
+    // in the bar is ever squashed or cut off.
     let repos_width = if project.repos.len() < 2 {
         0.0
     } else {
@@ -1283,6 +1310,24 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 .sum::<f32>()
     };
     let fixed = 640.0 + project.name.chars().count() as f32 * 10.0;
+    let compact = width < fixed;
+    let page = |which: Icon, label: &'static str, page: Page| -> El<'a> {
+        let go = button(if compact {
+            row![icon(which, 15.0, TEXT)]
+        } else {
+            labeled(which, label, TEXT)
+        })
+        .padding([6, 12])
+        .style(nav(app.page == page))
+        .on_press(Message::ShowPage(page));
+        // Without its name on it, a button says it on hover.
+        if compact { tip(go, label) } else { go.into() }
+    };
+    // The name gives way first: it is cut off before any button is.
+    let name = text(&project.name)
+        .size(17)
+        .font(bold())
+        .wrapping(text::Wrapping::None);
     let repos: El<'a> = if width >= fixed + repos_width {
         switcher(app, project)
     } else {
@@ -1329,24 +1374,26 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
             "Show or hide the projects"
         ),
-        text(&project.name).size(17).font(bold()),
+        if compact {
+            El::from(container(name).width(Fill).clip(true))
+        } else {
+            El::from(name)
+        },
         // Two pages: the boards, or the plan with every issue.
         container(
             row![
-                button(labeled(Icon::Grid, "Boards", TEXT))
-                    .padding([6, 12])
-                    .style(nav(app.page == Page::Board))
-                    .on_press(Message::ShowPage(Page::Board)),
-                button(labeled(Icon::Alert, "Plan & issues", TEXT))
-                    .padding([6, 12])
-                    .style(nav(app.page == Page::Plan))
-                    .on_press(Message::ShowPage(Page::Plan)),
+                page(Icon::Grid, "Boards", Page::Board),
+                page(Icon::Alert, "Plan & issues", Page::Plan),
             ]
             .spacing(4)
         )
         .padding(3)
         .style(panel(PANEL, LINE, 12.0)),
-        space::horizontal(),
+        if compact {
+            El::from(Space::new().width(0))
+        } else {
+            El::from(space::horizontal())
+        },
         repos,
         update,
         // Show or hide the map with the orchestrator and team leads.
@@ -1384,7 +1431,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             "Show or hide the chat"
         ),
     ]
-    .spacing(14)
+    .spacing(if compact { 8 } else { 14 })
     .align_y(Center))
 }
 
