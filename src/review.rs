@@ -332,8 +332,8 @@ pub struct Reviews {
     /// By project and card.
     turns: HashMap<(usize, u64), Run>,
     /// Looks on their way, by their token.
-    looking: HashMap<(usize, u64), u64>,
-    looked_at: HashMap<(usize, u64), u64>,
+    pub(crate) looking: HashMap<(usize, u64), u64>,
+    pub(crate) looked_at: HashMap<(usize, u64), u64>,
     /// Repos where a merge or an update is on its way: one at a time, so
     /// the next one sees the new base.
     merging: HashSet<(usize, usize)>,
@@ -441,6 +441,53 @@ impl App {
             ));
         }
         Task::batch(tasks)
+    }
+
+    /// A lead asks the app to look at a card's pull request now. The app's
+    /// own rules then decide what follows, including a review, or in
+    /// Autopilot an update or merge of a clean pull request, as polling would.
+    /// Looks are at least `LOOK_EVERY` seconds apart.
+    pub(crate) fn request_review(
+        &mut self,
+        pi: usize,
+        from: AgentId,
+        card_id: u64,
+    ) -> Result<Task<Message>, String> {
+        if self.demo {
+            return Err("There is no GitHub in the demo.".into());
+        }
+        let project = &self.state.projects[pi];
+        let card = crate::card_tools::target(project, from, card_id)?;
+        let repo = card.repo;
+        if card.is_over() {
+            return Err(format!("Card {card_id} is over; reopen it first."));
+        }
+        if card.pr.is_none() {
+            return Err(format!("Card {card_id} has no pull request yet."));
+        }
+        if card.review.running {
+            return Err(format!("Card {card_id} is being reviewed already."));
+        }
+        let author = project.agent(card.worker);
+        if author.is_some_and(|a| a.stopped_by_user) {
+            return Err(format!("The user stopped the worker of card {card_id}."));
+        }
+        if !wants_look(card, author) {
+            return Err(format!(
+                "Card {card_id} is not ready: its checks must be green and its worker idle."
+            ));
+        }
+        // The same pause as the polling: a lead cannot force a look each call.
+        if let Some(at) = self.reviews.looked_at.get(&(pi, card_id))
+            && now() < at + LOOK_EVERY
+        {
+            let ago = now().saturating_sub(*at);
+            return Err(format!(
+                "Card {card_id} was looked at {ago} seconds ago; try again in {} seconds.",
+                LOOK_EVERY - ago
+            ));
+        }
+        Ok(self.review_poll(pi, repo))
     }
 
     pub(crate) fn on_review(&mut self, message: Msg) -> Task<Message> {

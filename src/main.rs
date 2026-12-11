@@ -4628,6 +4628,9 @@ impl App {
             } => {
                 card_tools::move_card(project, from, card, &column, reason.as_deref())?;
             }
+            Action::RequestReview { card } => {
+                return Ok(Applied(Some(self.request_review(pi, from, card)?)));
+            }
             action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
                 card_design::apply(project, from, &action)?;
             }
