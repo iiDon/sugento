@@ -76,7 +76,7 @@ fn acquire_with(
     let temp = folder.join(format!("{NAME}.{me}"));
     let guard_path = folder.join(format!("{NAME}.takeover"));
     for _ in 0..6 {
-        match create(&path, &temp, &mine) {
+        match retry_once(|| create(&path, &temp, &mine)) {
             Ok(()) => return Ok(Some(held())),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
@@ -128,6 +128,19 @@ fn acquire_with(
     }
     eprintln!("Lock: the lock file keeps changing; starting without a lock.");
     Ok(None)
+}
+
+/// Runs `step`; on an error other than `AlreadyExists` it waits a moment and
+/// runs it once more. A brief sharing violation (antivirus on Windows) should
+/// not switch the lock off for the whole run.
+fn retry_once(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    match step() {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            std::thread::sleep(Duration::from_millis(100));
+            step()
+        }
+        other => other,
+    }
 }
 
 /// Makes the lock file with its text already in it, or fails with
@@ -391,6 +404,29 @@ mod tests {
             drop(results);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_brief_create_error_is_tried_once_more() {
+        let calls = Cell::new(0);
+        let result = retry_once(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls.get(), 2);
+        // "Already exists" is an answer, not a failure: no retry.
+        calls.set(0);
+        let result = retry_once(|| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
