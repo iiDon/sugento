@@ -69,7 +69,7 @@ pub fn attempt_failed(project: &mut Project, card_id: u64) -> Option<Failure> {
         .agent(card.worker)
         .is_some_and(|a| a.stopped_by_user);
     // With a pull request, "done" or a report there is work to keep.
-    if stopped || card.done || card.finished == Some(true) || card.merged || card.pr.is_some() {
+    if stopped || card.is_finished() || card.merged || card.pr.is_some() {
         return None;
     }
     let item = project.queue.iter_mut().find(|item| {
@@ -332,7 +332,13 @@ fn setup_failed(project: &Project, card: &Card) -> bool {
 
 /// A card whose task is still going on.
 fn live(project: &Project, card: &Card) -> bool {
-    !card.merged && !setup_failed(project, card)
+    // A cancelled or failed task may be given to a new worker.
+    let dropped = card
+        .marks
+        .ended
+        .as_ref()
+        .is_some_and(|e| e.outcome != crate::card_tools::Outcome::Success);
+    !card.merged && !dropped && !setup_failed(project, card)
 }
 
 /// The card of the unmerged task for this issue, if there is one.

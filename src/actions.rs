@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::card_design::{Step, StepState};
+use crate::card_tools::Outcome;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -67,6 +68,17 @@ pub enum Action {
         #[serde(default)]
         summary: String,
     },
+    /// Leads and the orchestrator: end a card's task.
+    FinishCard {
+        card: u64,
+        outcome: Outcome,
+        /// A done column; the first one when left out.
+        #[serde(default)]
+        column: Option<String>,
+        summary: String,
+    },
+    /// Leads and the orchestrator: take an ended task up again.
+    ReopenCard { card: u64, reason: String },
     /// The steps on a task card. A worker may leave out `card`.
     SetSteps {
         #[serde(default)]
@@ -93,6 +105,10 @@ fn label(action: &Action) -> String {
         Action::AddRepo { name, .. } => format!("add repo: {name}"),
         Action::AskUser { .. } => "asked you".into(),
         Action::Done { .. } => "done".into(),
+        Action::FinishCard { card, outcome, .. } => {
+            format!("ended card {card}: {}", outcome.word().to_lowercase())
+        }
+        Action::ReopenCard { card, .. } => format!("reopened card {card}"),
         Action::SetSteps { .. } => "set steps".into(),
         Action::UpdateStep { index, .. } => format!("updated step {index}"),
     }
@@ -254,6 +270,14 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(matches!(&actions[0], Action::SetSteps { card: None, steps } if steps.len() == 2));
         assert_eq!(chips(reply), ["set steps", "updated step 1"]);
+    }
+
+    #[test]
+    fn reads_the_card_actions() {
+        let reply = "```sugento\n[{\"do\":\"finish_card\",\"card\":3,\"outcome\":\"cancelled\",\"summary\":\"s\"},{\"do\":\"reopen_card\",\"card\":3,\"reason\":\"r\"},{\"do\":\"finish_card\",\"card\":3,\"outcome\":\"gone\",\"summary\":\"s\"}]\n```";
+        let (actions, errors) = parse(reply);
+        assert_eq!((actions.len(), errors.len()), (2, 1));
+        assert_eq!(chips(reply), ["ended card 3: cancelled", "reopened card 3"]);
     }
 
     #[test]

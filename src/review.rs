@@ -123,7 +123,7 @@ pub fn wants_look(card: &Card, author: Option<&Agent>) -> bool {
             && pr.mergeable != "CONFLICTING"
             && pr.review != "CHANGES_REQUESTED"
     };
-    !card.merged
+    !card.is_over()
         && !card.closed
         && !card.review.running
         && card.pr.as_ref().is_some_and(green)

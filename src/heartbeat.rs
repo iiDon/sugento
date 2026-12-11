@@ -254,7 +254,11 @@ fn action(project: &Project, card: &Card, name: &str) -> Option<Finding> {
 /// seconds.
 fn cards(project: &Project, repo: usize, now: u64, minutes: u32) -> Vec<Finding> {
     let mut found = Vec::new();
-    for card in project.cards.iter().filter(|c| c.repo == repo && !c.merged) {
+    for card in project
+        .cards
+        .iter()
+        .filter(|c| c.repo == repo && !c.is_over())
+    {
         let worker = project.agent(card.worker);
         let left_alone = worker
             .is_some_and(|a| a.busy || !a.inbox.is_empty() || a.needs_user || a.stopped_by_user);
@@ -347,7 +351,7 @@ pub fn status_text(project: &Project, repo: usize) -> String {
         .map(|a| a.name.clone())
         .collect();
     let waiting: Vec<String> = cards()
-        .filter(|c| !c.merged)
+        .filter(|c| !c.is_over())
         .filter_map(|c| c.pr.as_ref())
         .filter(|pr| pr.state == "OPEN" && pr.review != "APPROVED")
         .map(|pr| format!("#{}", pr.number))

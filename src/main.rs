@@ -8,6 +8,7 @@
 mod actions;
 mod add_repo;
 mod card_design;
+mod card_tools;
 mod chatlog;
 mod demo;
 mod events;
@@ -791,6 +792,13 @@ impl App {
             if let Some(id) = asking {
                 app.selected = Some(id);
             }
+        }
+        // `--ended` shows cards that a lead ended, one for each outcome, on the
+        // board without the map and the side panes, so the done column fits.
+        if demo && std::env::args().any(|arg| arg == "--ended") {
+            demo::end_cards(&mut app.state.projects[0]);
+            (app.state.show_map, app.state.chat_open) = (false, false);
+            app.state.sidebar_open = false;
         }
         if demo && std::env::args().any(|arg| arg == "--popup") {
             let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
@@ -1627,6 +1635,7 @@ impl App {
                     told: Vec::new(),
                     metrics: Default::default(),
                     design: Default::default(),
+                    marks: Default::default(),
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -3449,6 +3458,10 @@ impl App {
             if project.archived(agent) {
                 continue;
             }
+            // An ended task runs again only when the user writes to it.
+            if project.ended(agent) && !agent.inbox.iter().any(|m| m.starts_with("[from user]")) {
+                continue;
+            }
             // No turn is started in a folder the last look did not find.
             if self.missing.contains_key(&agent.cwd) {
                 let why = format!("Its folder is missing: {}", agent.cwd.display());
@@ -3752,6 +3765,9 @@ impl App {
                 };
                 let target = agent.id;
                 roles::may_send(role, &agent.role)?;
+                if project.ended(agent) {
+                    return Err(format!("`{to}` has ended; use `reopen_card` first.").into());
+                }
                 if project.archived(agent) {
                     return Err(format!("`{to}` is closed: its folder was removed.").into());
                 }
@@ -3879,6 +3895,20 @@ impl App {
                     ..Default::default()
                 };
                 queue::add(project, item)?;
+            }
+            Action::FinishCard {
+                card,
+                outcome,
+                column,
+                summary,
+            } => {
+                let column = column.as_deref();
+                let worker = card_tools::finish(project, from, card, outcome, column, &summary)?;
+                self.halt(pi, worker, Halt::App);
+                self.reviews.abort(pi, card);
+            }
+            Action::ReopenCard { card, reason } => {
+                card_tools::reopen(project, from, card, &reason)?;
             }
             action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
                 card_design::apply(project, from, &action)?;
@@ -4218,7 +4248,7 @@ impl App {
             }
             card.pr = Some(pr.clone());
             let (_, label, fixable) = pr.placement();
-            if !fixable {
+            if !fixable || card.marks.ended.is_some() {
                 card.last_alert.clear();
             } else if card.last_alert != label && card.fix_attempts < max_fix {
                 card.last_alert = label.clone();
@@ -4400,7 +4430,8 @@ impl App {
             .cards
             .iter()
             // Closed cards keep their chat, so they are never trimmed.
-            .filter(|c| c.merged && !c.closed && c.repo == repo)
+            // Nor are the ones a lead ended.
+            .filter(|c| c.merged && !c.closed && c.marks.ended.is_none() && c.repo == repo)
             .map(|c| (c.updated, c.id))
             .collect();
         shipped.sort();
@@ -4918,6 +4949,7 @@ fn spawn_worker(
         told: Vec::new(),
         metrics: metrics::Metrics::start(model::now()),
         design: Default::default(),
+        marks: Default::default(),
     });
     agent_note(
         project,
@@ -5117,6 +5149,39 @@ pub(crate) mod tests {
                 "[from system] worker:{card} finished when PR #5 merged; start a new worker to continue."
             )
         );
+    }
+
+    #[test]
+    fn an_ended_task_is_not_started_again_by_the_app() {
+        let (mut app, card, worker) = merged_app();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Cancelled,
+            column: None,
+            summary: "not needed".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        let project = &mut app.state.projects[0];
+        assert!(project.cards[0].marks.ended.is_some());
+        assert!(project.queue[0].cancelled);
+
+        let address = project.agent(worker).unwrap().name.clone();
+        let tell = Action::Tell {
+            to: address,
+            text: "go on".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![tell]);
+        let project = &mut app.state.projects[0];
+        assert!(project.agent(worker).unwrap().inbox.is_empty());
+        project.deliver(worker, "system", "fix the checks");
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, worker)));
+
+        // The user may still talk to it.
+        app.state.projects[0].deliver(worker, "user", "why?");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, worker)));
     }
 
     #[test]

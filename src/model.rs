@@ -487,12 +487,21 @@ pub struct Card {
     /// What the agents put on the card: steps and more.
     #[serde(default)]
     pub design: crate::card_design::Design,
+    /// How a lead ended the task, and what happened to the card.
+    #[serde(default)]
+    pub marks: crate::card_tools::Marks,
 }
 
 impl Card {
-    /// The worker's task is over: it said `done`, or sent its report.
+    /// The worker's task is over: it said `done`, sent its report, or its
+    /// lead ended it.
     pub fn is_finished(&self) -> bool {
-        self.done || self.finished == Some(true)
+        self.done || self.finished == Some(true) || self.marks.ended.is_some()
+    }
+
+    /// Nothing more happens to it by itself: merged, or ended by its lead.
+    pub fn is_over(&self) -> bool {
+        self.merged || self.marks.ended.is_some()
     }
 }
 
@@ -653,10 +662,21 @@ impl Project {
         names.join(", ")
     }
 
-    /// Whether the board shows this column. Closed cards rest in Shipped, so
-    /// it shows while there is one, or they would be out of sight.
+    /// Whether the board shows this column. Closed and ended cards rest in
+    /// Shipped, so it shows while there is one, or they would be out of sight.
     pub fn shows(&self, lane: &BoardColumn) -> bool {
-        lane.shown || lane.kind == Kind::Shipped && self.cards.iter().any(|c| c.closed)
+        let rests = |c: &Card| c.closed || c.marks.ended.is_some();
+        lane.shown || lane.kind == Kind::Shipped && self.cards.iter().any(rests)
+    }
+
+    /// A worker whose task its lead ended.
+    pub fn ended(&self, agent: &Agent) -> bool {
+        let Role::Worker { card, .. } = agent.role else {
+            return false;
+        };
+        self.cards
+            .iter()
+            .any(|c| c.id == card && c.marks.ended.is_some())
     }
 
     /// A worker whose card closed itself. It keeps its chat but runs nothing.
@@ -741,7 +761,9 @@ impl Project {
         status::clear_stale(self);
         for index in 0..self.cards.len() {
             let card = &self.cards[index];
-            let (column, label) = if card.merged && !card.closed {
+            let (column, label) = if let Some(ended) = &card.marks.ended {
+                (Kind::Shipped, ended.summary.clone())
+            } else if card.merged && !card.closed {
                 (Kind::Shipped, "Merged".to_owned())
             } else {
                 let state = status::of_card(self, card);
@@ -753,7 +775,10 @@ impl Project {
                 (state.kind(), label)
             };
             // A plain line from the app wins over the state's words.
-            let line = self.agent(card.worker).and_then(|worker| {
+            let worker = self
+                .agent(card.worker)
+                .filter(|_| card.marks.ended.is_none());
+            let line = worker.and_then(|worker| {
                 if worker.remove_warned {
                     Some("Unpushed work: Remove card again to remove it".to_owned())
                 } else {

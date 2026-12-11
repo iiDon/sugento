@@ -40,6 +40,8 @@ pub enum Verb {
     SetSteps,
     UpdateStep,
     AddRepo,
+    FinishCard,
+    ReopenCard,
 }
 
 impl Verb {
@@ -54,6 +56,8 @@ impl Verb {
             Action::SetSteps { .. } => Self::SetSteps,
             Action::UpdateStep { .. } => Self::UpdateStep,
             Action::AddRepo { .. } => Self::AddRepo,
+            Action::FinishCard { .. } => Self::FinishCard,
+            Action::ReopenCard { .. } => Self::ReopenCard,
         }
     }
 }
@@ -73,7 +77,7 @@ use Reach::{No, OwnCard, OwnRepo, Yes};
 
 /// Columns: orchestrator, team lead, worker.
 #[rustfmt::skip]
-pub const MAY: [(Verb, [Reach; 3]); 9] = [
+pub const MAY: [(Verb, [Reach; 3]); 11] = [
     (Verb::Tell,       [Yes, Yes,     Yes]),
     (Verb::AskUser,    [Yes, Yes,     Yes]),
     (Verb::Report,     [No,  Yes,     OwnCard]),
@@ -83,6 +87,8 @@ pub const MAY: [(Verb, [Reach; 3]); 9] = [
     (Verb::SetSteps,   [Yes, OwnRepo, OwnCard]),
     (Verb::UpdateStep, [Yes, OwnRepo, OwnCard]),
     (Verb::AddRepo,    [Yes, No,      No]),
+    (Verb::FinishCard, [Yes, OwnRepo, No]),
+    (Verb::ReopenCard, [Yes, OwnRepo, No]),
 ];
 
 /// Who may `tell` whom. Rows: the sender; columns: orchestrator, team lead,
@@ -122,6 +128,9 @@ pub fn may(role: &Role, verb: Verb) -> Result<(), &'static str> {
         Verb::Queue => "Only team leads can queue tasks.",
         Verb::AddRepo => "Only the orchestrator can add a repo.",
         Verb::Done => "Only workers use `done`.",
+        Verb::FinishCard | Verb::ReopenCard => {
+            "Only team leads and the orchestrator end or reopen cards."
+        }
         Verb::Report => {
             "You report to nobody. Answer the user in your reply, or `tell` another agent."
         }
@@ -158,6 +167,8 @@ mod tests {
             (Verb::SetSteps, Yes, OwnRepo, OwnCard),
             (Verb::UpdateStep, Yes, OwnRepo, OwnCard),
             (Verb::AddRepo, Yes, No, No),
+            (Verb::FinishCard, Yes, OwnRepo, No),
+            (Verb::ReopenCard, Yes, OwnRepo, No),
         ];
         assert_eq!(rows.len(), MAY.len());
         for (verb, chief, lead, worker) in rows {

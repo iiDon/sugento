@@ -9,6 +9,7 @@ use iced::{Center, Color, Element, Fill, Length, Padding};
 
 use crate::add_repo::RepoLine;
 use crate::card_design::{self, StepState};
+use crate::card_tools::Outcome;
 use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
@@ -36,11 +37,20 @@ use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
 
 /// The colour that goes with a state.
+fn outcome_color(outcome: Outcome) -> Color {
+    match outcome {
+        Outcome::Success => GREEN,
+        Outcome::Cancelled => MUTED,
+        Outcome::Failed => ORANGE,
+    }
+}
+
 fn status_color(state: &Status) -> Color {
     match state {
         Status::NeedsAnswer { .. } => RED,
         Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
+        Status::Ended(outcome) => outcome_color(*outcome),
         Status::WaitingFor { .. } | Status::StoppedByUser | Status::Closed => MUTED,
         Status::Done { .. } | Status::Idle => GREEN,
     }
@@ -643,7 +653,7 @@ fn project_list(app: &App) -> El<'_> {
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
         let waiting = status::needs_you_count(project, None);
-        let tasks = project.cards.iter().filter(|c| !c.merged).count();
+        let tasks = project.cards.iter().filter(|c| !c.is_over()).count();
         // A project with several repos opens up to show them. Clicking the
         // project shows all boards; clicking a repo shows only that one.
         let many = project.repos.len() > 1;
@@ -723,7 +733,7 @@ fn project_list(app: &App) -> El<'_> {
             let open = project
                 .cards
                 .iter()
-                .filter(|c| c.repo == place && !c.merged)
+                .filter(|c| c.repo == place && !c.is_over())
                 .count();
             // The dot says what the repo's team lead is doing.
             let state = project
@@ -1030,7 +1040,7 @@ fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
     };
     let (mut problems, mut stopped) = (0, 0);
     for card in &project.cards {
-        if card.merged || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
+        if card.is_over() || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
             continue;
         }
         let state = status::of_card(project, card);
@@ -1164,7 +1174,7 @@ fn card_h(item: &Card) -> f32 {
 }
 
 fn life_h(item: &Card) -> f32 {
-    if item.merged { 0.0 } else { LIFE_H }
+    if item.is_over() { 0.0 } else { LIFE_H }
 }
 
 /// One line cut with an ellipsis to what the width it gets can hold.
@@ -2239,13 +2249,13 @@ fn map_canvas<'a>(
         let moons = project
             .cards
             .iter()
-            .filter(|c| c.repo == index && !c.merged)
+            .filter(|c| c.repo == index && !c.is_over())
             .map(|c| column_color(c.kind))
             .collect();
         let workers = project
             .cards
             .iter()
-            .filter(|c| c.repo == index && !c.merged)
+            .filter(|c| c.repo == index && !c.is_over())
             .count();
         leads.push(Node {
             id: agent.id,
@@ -2959,6 +2969,10 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         item.label.clone()
     };
     let mut foot = Row::new().spacing(z(8.0)).align_y(Center);
+    let ended = item.marks.ended.as_ref();
+    if let Some(ended) = ended {
+        foot = foot.push(outcome_badge(ended.outcome));
+    }
     if working || reviewing || item.kind == Lane::InReview {
         foot = foot.push(
             canvas(Spinner {
@@ -3009,7 +3023,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             })
             .on_press(Message::Merge(item.id)),
         );
-    } else if item.pr.is_none() && item.issue.is_none() {
+    } else if item.pr.is_none() && item.issue.is_none() && ended.is_none() {
         // Room for the time only when there are no numbers to show.
         foot = foot.push(
             text(ago(item.updated))
@@ -3029,7 +3043,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             state.attention(),
             Some(Attention::NeedsYou | Attention::Problem)
         ) || state == Status::StoppedByUser;
-        stuck && !item.merged
+        stuck && !item.is_over()
     });
     let (top, foot) = match waiting_on_you {
         None => (top, foot),
@@ -3140,7 +3154,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(item, accent));
     }
-    if !item.merged {
+    if !item.is_over() {
         body = body.push(life_line(project, item));
     }
     let body = body
@@ -3184,6 +3198,21 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         face.into()
     }
+}
+
+/// "Success", "Cancelled" or "Failed" on an ended card.
+fn outcome_badge<'a>(outcome: Outcome) -> El<'a> {
+    let tint = outcome_color(outcome);
+    container(
+        text(outcome.word())
+            .size(z(11.0))
+            .font(bold())
+            .color(tint)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([z(1.0), z(6.0)])
+    .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 6.0))
+    .into()
 }
 
 // ----------------------------------------------------------- card popup
@@ -3321,6 +3350,7 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
         }
         Status::Done { .. } => say("Finished. Nothing for you to do.", Next::Chat),
         Status::Closed | Status::Idle => say("Nothing is running right now.", Next::Chat),
+        Status::Ended(_) => (item.label.clone(), Next::Chat),
     }
 }
 
@@ -3348,13 +3378,20 @@ fn card_popup<'a>(
         })
     };
 
+    let mut pills = Row::new()
+        .spacing(8)
+        .align_y(Center)
+        .push(pill(project.column_title(item.kind), accent));
+    if let Some(ended) = &item.marks.ended {
+        pills = pills.push(pill(
+            ended.outcome.word().to_owned(),
+            outcome_color(ended.outcome),
+        ));
+    }
     let head = row![
-        column![
-            row![pill(project.column_title(item.kind), accent)],
-            text(&item.title).size(20).font(bold()),
-        ]
-        .spacing(10)
-        .width(Fill),
+        column![pills, text(&item.title).size(20).font(bold()),]
+            .spacing(10)
+            .width(Fill),
         icon_button(Icon::Close, Message::ClosePopup),
     ]
     .spacing(12);
@@ -3517,6 +3554,14 @@ fn card_popup<'a>(
         body = body.push(hline()).push(thread);
     }
     body = body.push(hline()).push(activity);
+    if !item.marks.history.is_empty() {
+        let mut past = column![section("HISTORY")].spacing(6).padding([0, 10]);
+        for entry in item.marks.history.iter().rev().take(6) {
+            let line = format!("{} · {}", ago(entry.at), entry.text);
+            past = past.push(text(line).size(12).color(MUTED).width(Fill));
+        }
+        body = body.push(hline()).push(past);
+    }
 
     let state = status::of_card(project, item);
     let ready_pr = item.kind == Lane::Ready && item.pr.is_some();
@@ -3603,13 +3648,13 @@ fn card_popup<'a>(
 
     // Destructive actions sit apart at the bottom, with what they do.
     let mut actions = Row::new().spacing(10).align_y(Center);
-    let about = if item.merged {
+    let about = if item.is_over() {
         "Remove card clears it from the board."
     } else {
         "Cancel task stops the worker. Remove card clears it from the board."
     };
     actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
-    if !item.merged {
+    if !item.is_over() {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
         actions = actions.push(

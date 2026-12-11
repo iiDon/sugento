@@ -1,0 +1,317 @@
+//! How a lead ends a task and takes it up again. An ended card stays on the
+//! board with its outcome; nothing is removed and its worker is not started
+//! by the app.
+//!
+//! Reading an agent's request happens in `actions`; who may ask in `roles`.
+//! The caller stops the worker's running turn.
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{AgentId, BoardColumn, Card, Kind, Project, Role, Who, now};
+use crate::{card_design, question, queue};
+
+/// The most characters a summary or a reason may have.
+pub const MAX_NOTE: usize = 200;
+/// How many lines of history a card keeps.
+const MAX_HISTORY: usize = 30;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Success,
+    Cancelled,
+    Failed,
+}
+
+impl Outcome {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Success => "Success",
+            Self::Cancelled => "Cancelled",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// How a task ended.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub outcome: Outcome,
+    /// One line that says what came of it.
+    pub summary: String,
+    /// The column it rests in.
+    pub column: u64,
+}
+
+/// One thing that happened to a card.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// Unix seconds.
+    pub at: u64,
+    pub text: String,
+}
+
+/// What the card tools keep on a card.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Marks {
+    pub ended: Option<Ended>,
+    pub history: Vec<Entry>,
+}
+
+/// The card the sender may change.
+fn target(project: &Project, from: AgentId, id: u64) -> Result<&Card, String> {
+    let sender = project.agent(from).ok_or("Unknown agent.")?;
+    let card = project
+        .cards
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| format!("There is no card {id}."))?;
+    if let Role::Lead { repo } = sender.role
+        && card.repo != repo
+    {
+        return Err(format!("Card {id} belongs to another repo."));
+    }
+    if card.closed {
+        return Err(format!("Card {id} is closed: its folder was removed."));
+    }
+    if card.merged {
+        return Err(format!("Card {id} is merged; start a new worker instead."));
+    }
+    Ok(card)
+}
+
+/// One plain line, not empty and not too long.
+fn note(what: &str, text: &str) -> Result<String, String> {
+    let text = card_design::clean(text);
+    if text.is_empty() {
+        return Err(format!("Say a one line {what}."));
+    }
+    if text.chars().count() > MAX_NOTE {
+        return Err(format!(
+            "The {what} is too long: at most {MAX_NOTE} characters."
+        ));
+    }
+    Ok(text)
+}
+
+/// The done column with this name, or the first one.
+fn done_column<'a>(project: &'a Project, name: Option<&str>) -> Result<&'a BoardColumn, String> {
+    let done = || project.columns.iter().filter(|c| c.kind == Kind::Shipped);
+    let found = match name.map(str::trim) {
+        None | Some("") => done().next(),
+        Some(name) => done().find(|c| c.name.eq_ignore_ascii_case(name)),
+    };
+    found.ok_or_else(|| {
+        let known: Vec<&str> = done().map(|c| c.name.as_str()).collect();
+        format!(
+            "An ended card rests in a done column. Done columns: {}.",
+            known.join(", ")
+        )
+    })
+}
+
+fn record(card: &mut Card, text: String) {
+    let history = &mut card.marks.history;
+    history.push(Entry { at: now(), text });
+    let extra = history.len().saturating_sub(MAX_HISTORY);
+    history.drain(..extra);
+}
+
+/// Ends a card's task. Returns its worker, whose turn must be stopped.
+pub fn finish(
+    project: &mut Project,
+    from: AgentId,
+    id: u64,
+    outcome: Outcome,
+    column: Option<&str>,
+    summary: &str,
+) -> Result<AgentId, String> {
+    let card = target(project, from, id)?;
+    if card.marks.ended.is_some() {
+        return Err(format!(
+            "Card {id} has already ended; use `reopen_card` first."
+        ));
+    }
+    let worker = card.worker;
+    let summary = note("summary", summary)?;
+    let column = done_column(project, column)?;
+    let (column, name) = (column.id, column.name.clone());
+    let by = project
+        .agent(from)
+        .map_or("", |a| a.name.as_str())
+        .to_owned();
+    // The app must not start a cancelled issue again.
+    if outcome == Outcome::Cancelled {
+        queue::cancel(project, id);
+    }
+    if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
+        card.needs_user = false;
+        card.updated = now();
+        let word = outcome.word().to_lowercase();
+        record(
+            card,
+            format!("ended as {word} in {name} by {by}: {summary}"),
+        );
+        card.marks.ended = Some(Ended {
+            outcome,
+            summary,
+            column,
+        });
+    }
+    if let Some(agent) = project.agent_mut(worker) {
+        // Nothing that waits for it may start it again.
+        agent.inbox.clear();
+        agent.notes.clear();
+        agent.outbox.clear();
+        agent.unsent = None;
+        agent.busy = false;
+        agent.in_flight = false;
+        agent.activity.clear();
+        agent.error.clear();
+        agent.kept.clear();
+        question::cancel(agent);
+        agent.needs_user = false;
+        let word = outcome.word().to_lowercase();
+        agent.push(Who::System, format!("{by} ended this task as {word}."));
+    }
+    Ok(worker)
+}
+
+/// Takes an ended task up again and tells its worker why.
+pub fn reopen(project: &mut Project, from: AgentId, id: u64, reason: &str) -> Result<(), String> {
+    let card = target(project, from, id)?;
+    if card.marks.ended.is_none() {
+        return Err(format!("Card {id} has not ended."));
+    }
+    let worker = project
+        .agent(card.worker)
+        .ok_or_else(|| format!("The worker of card {id} is gone; start a new one."))?;
+    // The user's Stop wins.
+    if worker.stopped_by_user {
+        return Err(format!(
+            "The user stopped the worker of card {id}; only the user can start it again."
+        ));
+    }
+    let worker = worker.id;
+    let reason = note("reason", reason)?;
+    let by = project
+        .agent(from)
+        .map_or("", |a| a.name.as_str())
+        .to_owned();
+    queue::reopen(project, id);
+    if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
+        card.marks.ended = None;
+        card.done = false;
+        card.finished = Some(false);
+        card.updated = now();
+        record(card, format!("reopened by {by}: {reason}"));
+    }
+    project.deliver(worker, &by, &format!("Your task is open again: {reason}"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The demo project with its first worker's card and that repo's lead.
+    fn team() -> (Project, u64, AgentId, AgentId) {
+        let mut project = crate::demo::state().projects.remove(0);
+        let card = &mut project.cards[0];
+        (card.done, card.merged, card.closed) = (false, false, false);
+        let (id, worker, repo) = (card.id, card.worker, card.repo);
+        let lead = project.lead_of(repo).unwrap().id;
+        (project, id, worker, lead)
+    }
+
+    fn card(project: &Project, id: u64) -> &Card {
+        project.cards.iter().find(|c| c.id == id).unwrap()
+    }
+
+    #[test]
+    fn a_finished_card_stays_with_its_outcome() {
+        for outcome in [Outcome::Success, Outcome::Cancelled, Outcome::Failed] {
+            let (mut p, id, worker, lead) = team();
+            p.deliver(worker, "system", "fix it");
+            let cards = p.cards.len();
+            assert_eq!(
+                finish(&mut p, lead, id, outcome, None, " all\n good "),
+                Ok(worker)
+            );
+            p.refresh_cards();
+            assert_eq!(p.cards.len(), cards);
+            let card = card(&p, id);
+            assert!(card.is_finished());
+            assert_eq!(card.kind, Kind::Shipped);
+            assert_eq!(card.label, "all good");
+            assert_eq!(card.marks.history.len(), 1);
+            let done = p.column_of(Kind::Shipped).unwrap();
+            assert_eq!(card.marks.ended.as_ref().unwrap().column, done.id);
+            // The hidden done column shows while a card rests in it.
+            assert!(!done.shown && p.shows(done));
+            assert!(p.agent(worker).unwrap().inbox.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_done_column_takes_an_ended_card() {
+        let (mut p, id, _, lead) = team();
+        let why = finish(&mut p, lead, id, Outcome::Success, Some("Building"), "x").unwrap_err();
+        assert!(why.contains("done column"), "{why}");
+        let name = p.column_title(Kind::Shipped).to_uppercase();
+        assert!(finish(&mut p, lead, id, Outcome::Success, Some(&name), "x").is_ok());
+    }
+
+    #[test]
+    fn who_and_what_is_refused() {
+        let (mut p, id, _, lead) = team();
+        let other = p
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Lead { repo } if repo != card(&p, id).repo))
+            .unwrap()
+            .id;
+        let ok = Outcome::Success;
+        assert!(finish(&mut p, other, id, ok, None, "x").is_err());
+        assert!(finish(&mut p, lead, 9999, ok, None, "x").is_err());
+        assert!(finish(&mut p, lead, id, ok, None, "  ").is_err());
+        assert!(finish(&mut p, lead, id, ok, None, &"x".repeat(MAX_NOTE + 1)).is_err());
+        assert!(reopen(&mut p, lead, id, "x").is_err());
+        assert!(card(&p, id).marks.ended.is_none());
+        let chief = p.chief().unwrap().id;
+        assert!(finish(&mut p, chief, id, ok, None, "x").is_ok());
+        assert!(finish(&mut p, lead, id, ok, None, "x").is_err());
+    }
+
+    #[test]
+    fn reopening_tells_the_worker_why() {
+        let (mut p, id, worker, lead) = team();
+        finish(&mut p, lead, id, Outcome::Failed, None, "x").unwrap();
+        reopen(&mut p, lead, id, "try the other way").unwrap();
+        let card = card(&p, id);
+        assert!(!card.is_finished() && card.marks.ended.is_none());
+        let inbox = &p.agent(worker).unwrap().inbox;
+        assert!(inbox.back().unwrap().ends_with("try the other way"));
+    }
+
+    #[test]
+    fn a_user_stop_wins_over_reopening() {
+        let (mut p, id, worker, lead) = team();
+        finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
+        p.agent_mut(worker).unwrap().stopped_by_user = true;
+        let why = reopen(&mut p, lead, id, "again").unwrap_err();
+        assert!(why.contains("only the user"), "{why}");
+        assert!(card(&p, id).marks.ended.is_some());
+        assert!(p.agent(worker).unwrap().inbox.is_empty());
+    }
+
+    #[test]
+    fn a_card_saved_without_marks_loads_empty() {
+        let (p, id, _, _) = team();
+        let mut saved = serde_json::to_value(card(&p, id)).unwrap();
+        assert!(saved.as_object_mut().unwrap().remove("marks").is_some());
+        let loaded: Card = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.marks, Marks::default());
+    }
+}
