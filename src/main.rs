@@ -3035,6 +3035,8 @@ impl App {
                             card.needs_label = "Agent error".to_owned();
                         }
                     }
+                } else {
+                    resume::succeeded(project, id);
                 }
                 let (found, problems) = actions::parse(&text);
                 for problem in problems {

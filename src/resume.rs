@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::events::{self, Event};
 use crate::model::{AgentId, Project, Role, Who};
 
 /// Time between tries when a limit gives no reset time.
@@ -38,6 +39,8 @@ pub struct Resume {
     pub nudges: u32,
     /// Limits in a row that gave no reset time.
     pub tries: u32,
+    /// Paused by a limit and no turn has gone well since.
+    pub limited: bool,
     /// The user stopped its turn: no retry and no watchdog.
     pub stopped: bool,
     /// Since when the watchdog has seen it idle; 0 when it is not.
@@ -273,9 +276,28 @@ pub fn started(project: &mut Project, id: AgentId, notes: &[String], mail: &[Str
         for card in project.cards.iter_mut().filter(|c| c.worker == id) {
             card.needs_user = false;
         }
-    } else {
-        // The turn before this one went well.
-        agent.resume.tries = 0;
+    }
+}
+
+/// A turn went well. After a limit, the lead and orchestrator hear of it.
+pub fn succeeded(project: &mut Project, id: AgentId) {
+    let Some(agent) = project.agent_mut(id) else {
+        return;
+    };
+    agent.resume.tries = 0;
+    if std::mem::take(&mut agent.resume.limited) {
+        report(project, id, |worker| Event::Resumed { worker });
+    }
+}
+
+/// Tells about a worker's card. Other agents have no card and no event.
+fn report(project: &mut Project, id: AgentId, event: fn(String) -> Event) {
+    let Some(agent) = project.agent(id) else {
+        return;
+    };
+    if let Role::Worker { card, .. } = agent.role {
+        let event = event(agent.name.clone());
+        events::tell(project, card, &event);
     }
 }
 
@@ -305,6 +327,7 @@ fn pause(project: &mut Project, id: AgentId, error: &str, now: u64, offset: i64)
         retry_at(found.reset, now)
     };
     agent.resume.paused_until = until;
+    agent.resume.limited = true;
     let (notes, mail) = std::mem::take(&mut agent.resume.sent);
     agent.notes.splice(0..0, notes);
     for message in mail.into_iter().rev() {
@@ -323,6 +346,7 @@ fn pause(project: &mut Project, id: AgentId, error: &str, now: u64, offset: i64)
             card.needs_label = GAVE_UP.to_owned();
         }
     }
+    report(project, id, |worker| Event::Paused { worker });
     true
 }
 
@@ -620,15 +644,38 @@ mod tests {
         assert_eq!(agent.activity, GAVE_UP);
         assert_eq!(agent.inbox, mail);
         assert_eq!(needs_user(&project, id, card), (true, true));
-        assert!(!tick(&mut project, now + 30 * 86_400, 0));
+        tick(&mut project, now + 30 * 86_400, 0);
+        assert_eq!(project.agent(id).unwrap().resume.paused_until, HELD);
 
         // A turn that goes well starts the count again.
         let agent = project.agent_mut(id).unwrap();
         agent.resume.wake();
         agent.resume.tries = 3;
-        started(&mut project, id, &[], &mail);
-        started(&mut project, id, &[], &mail);
+        succeeded(&mut project, id);
         assert_eq!(project.agent(id).unwrap().resume.tries, 0);
+    }
+
+    #[test]
+    fn the_lead_hears_of_the_pause_and_the_resume_once() {
+        let (mut project, id, _) = working();
+        let lead = project.parent_of(id).unwrap();
+        project.agent_mut(lead).unwrap().inbox.clear();
+
+        // Limited twice in a row: one message.
+        pause(&mut project, id, "rate limit", NOW, 0);
+        pause(&mut project, id, "rate limit", NOW, 0);
+        succeeded(&mut project, id);
+        succeeded(&mut project, id);
+
+        let worker = project.agent(id).unwrap().name.clone();
+        let mail = &project.agent(lead).unwrap().inbox;
+        assert_eq!(
+            *mail,
+            [
+                format!("[from system] {worker} is paused by a usage limit"),
+                format!("[from system] {worker} resumed after a usage limit"),
+            ]
+        );
     }
 
     #[test]
