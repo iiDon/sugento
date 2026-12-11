@@ -25,6 +25,7 @@ mod model;
 mod outbox;
 mod paste;
 mod plan_cache;
+mod plan_view;
 mod prompts;
 mod question;
 mod queue;
@@ -371,8 +372,6 @@ pub struct Form {
     pub chief: String,
     pub workers: String,
     pub full_access: bool,
-    /// Whether the model and access settings are shown.
-    pub advanced: bool,
     pub error: Option<String>,
     /// Which setup step is on screen: tools, repos, team, first task.
     pub step: usize,
@@ -392,7 +391,6 @@ impl Default for Form {
             chief: "claude:fable".to_owned(),
             workers: "claude:haiku, claude:sonnet".to_owned(),
             full_access: false,
-            advanced: false,
             error: None,
             step: 0,
             checks: vec![setup::RepoCheck::Empty],
@@ -445,8 +443,6 @@ pub enum Message {
     SetName(String),
     SetRepoName(usize, String),
     SaveRepoName(usize),
-    SetChief(String),
-    SetWorkers(String),
     SaveSettings,
     ToggleAccess,
     SetMode(model::Mode),
@@ -486,9 +482,7 @@ pub enum Message {
     FormBrowse(usize),
     FormBrowsed(usize, Option<PathBuf>),
     FormChief(String),
-    FormWorkers(String),
     FormToggleAccess,
-    FormToggleAdvanced,
     FormCreate,
     FormCancel,
     FormStep(usize),
@@ -555,12 +549,8 @@ pub enum Message {
     ToggleTree,
     /// A screen frame passed while something slides; only redraws.
     Frame,
-    /// The issue filter changed.
-    IssueFilter(String),
-    /// Show the open (false) or the closed (true) issues.
-    IssueTab(bool),
-    /// Fold or unfold an issue's sub-issues.
-    ToggleIssue(usize, u64),
+    /// A filter, grouping or issue on the Plan tab was picked.
+    Plan(plan_view::Msg),
     /// Show or fold the older cards of a done column.
     ToggleOlder(u64),
     /// Show or hide the archive under a done column.
@@ -711,12 +701,8 @@ pub struct App {
     pub issues: HashMap<usize, Vec<github::Issue>>,
     /// Saved issues, and what is being asked of GitHub right now.
     pub plan: plan_cache::Plan,
-    /// The words typed into the issue filter.
-    pub issue_filter: String,
-    /// True to list closed issues instead of open ones.
-    pub issues_closed: bool,
-    /// Issues whose sub-issues are unfolded: (repo, number).
-    pub issues_open: std::collections::HashSet<(usize, u64)>,
+    /// What the user picked on the Plan tab.
+    pub plan_view: plan_view::View,
     /// Done columns that show their older cards: project and column.
     older_open: std::collections::HashSet<(usize, u64)>,
     /// Done columns that show their archive: project and column.
@@ -834,9 +820,7 @@ impl App {
             page: Page::Board,
             issues: HashMap::new(),
             plan: plan_cache::Plan::default(),
-            issue_filter: String::new(),
-            issues_closed: false,
-            issues_open: std::collections::HashSet::new(),
+            plan_view: plan_view::View::default(),
             older_open: std::collections::HashSet::new(),
             archive_open: std::collections::HashSet::new(),
             archive_search: String::new(),
@@ -940,6 +924,7 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--plan") {
             let _ = app.update(Message::ShowPage(Page::Plan));
+            demo::plan_options(&mut app);
         }
         if demo && std::env::args().any(|arg| arg == "--manage") {
             if let Some(id) = app.selected {
@@ -1836,7 +1821,8 @@ impl App {
         }
         let task = self.apply(message);
         self.sync_texts();
-        task
+        let kept = ui::chat::keep(self);
+        Task::batch([task, kept])
     }
 
     /// Keeps the chat's selectable text in step with the chat on screen.
@@ -1891,9 +1877,7 @@ impl App {
                     | Message::Updated(_)
                     | Message::Resized
                     | Message::ModelSearch(_)
-                    | Message::IssueFilter(_)
-                    | Message::IssueTab(_)
-                    | Message::ToggleIssue(..)
+                    | Message::Plan(_)
                     | Message::ToggleOlder(_)
                     | Message::ToggleArchive(_)
                     | Message::ArchiveSearch(_)
@@ -2140,54 +2124,7 @@ impl App {
                 let Some(project) = self.project() else {
                     return Task::none();
                 };
-                // Sample issues: one epic per repo, with the sample
-                // cards as its sub-issues.
-                let mut all: HashMap<usize, Vec<github::Issue>> = HashMap::new();
-                for card in &project.cards {
-                    let Some(number) = card.issue else { continue };
-                    all.entry(card.repo).or_default().push(github::Issue {
-                        number,
-                        title: card.title.clone(),
-                        open: !card.merged,
-                        labels: vec!["gift-cards".to_owned()],
-                        parent: Some(80 + card.repo as u64),
-                        prs: card.pr.iter().map(|pr| pr.number).collect(),
-                        ..github::Issue::default()
-                    });
-                }
-                for (repo, list) in &mut all {
-                    let parent = Some(80 + *repo as u64);
-                    list.push(github::Issue {
-                        number: 90 + *repo as u64,
-                        title: "Set up the gift card feature flag".to_owned(),
-                        open: false,
-                        labels: vec!["gift-cards".to_owned()],
-                        parent,
-                        prs: vec![300 + *repo as u64],
-                        ..github::Issue::default()
-                    });
-                    let total = list.len() as u32;
-                    let done = list.iter().filter(|issue| !issue.open).count() as u32;
-                    list.push(github::Issue {
-                        number: 80 + *repo as u64,
-                        title: "Epic: Gift cards".to_owned(),
-                        open: true,
-                        labels: vec!["epic".to_owned()],
-                        sub_total: total,
-                        sub_done: done,
-                        ..github::Issue::default()
-                    });
-                    list.push(github::Issue {
-                        number: 70 + *repo as u64,
-                        title: "Epic: Sign-in and session".to_owned(),
-                        open: false,
-                        labels: vec!["epic".to_owned()],
-                        sub_total: 6,
-                        sub_done: 6,
-                        ..github::Issue::default()
-                    });
-                }
-                self.issues = all;
+                self.issues = demo::issues(project);
                 // `--refreshing` shows the line as it is while GitHub is asked.
                 let refreshing = std::env::args().any(|arg| arg == "--refreshing");
                 let repos = self.project().map(|project| {
@@ -2340,14 +2277,7 @@ impl App {
                 self.model_search = words;
                 Task::none()
             }
-            Message::IssueFilter(words) => {
-                self.issue_filter = words;
-                Task::none()
-            }
-            Message::IssueTab(closed) => {
-                self.issues_closed = closed;
-                Task::none()
-            }
+            Message::Plan(msg) => self.plan_input(msg),
             Message::ToggleOlder(lane) => {
                 if let Some(project) = self.state.current
                     && !self.older_open.remove(&(project, lane))
@@ -2373,12 +2303,6 @@ impl App {
                 if let Some(project) = self.state.current {
                     card_tools::archive(&mut self.state.projects[project], id, away);
                     self.save();
-                }
-                Task::none()
-            }
-            Message::ToggleIssue(repo, number) => {
-                if !self.issues_open.remove(&(repo, number)) {
-                    self.issues_open.insert((repo, number));
                 }
                 Task::none()
             }
@@ -2455,6 +2379,8 @@ impl App {
                     self.popup = None;
                 } else if self.settings.is_some() {
                     self.settings = None;
+                } else if self.page == Page::Plan {
+                    self.plan_view.selected = None;
                 }
                 Task::none()
             }
@@ -2551,8 +2477,6 @@ impl App {
                 self.save_settings();
                 Task::none()
             }
-            Message::SetChief(value) => self.edit_settings(|s| s.chief = value),
-            Message::SetWorkers(value) => self.edit_settings(|s| s.workers = value),
             Message::SaveSettings => {
                 self.save_settings();
                 Task::none()
@@ -2794,14 +2718,9 @@ impl App {
                 form.chief = value;
                 form.touched = true;
             }),
-            Message::FormWorkers(value) => self.edit_form(|form| {
-                form.workers = value;
-                form.touched = true;
-            }),
             Message::FormToggleAccess => {
                 self.edit_form(|form| form.full_access = !form.full_access)
             }
-            Message::FormToggleAdvanced => self.edit_form(|form| form.advanced = !form.advanced),
             Message::FormCancel => {
                 self.form = None;
                 Task::none()
@@ -2855,6 +2774,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleSteps(agent, at) => {
+                ui::chat::hold(self, at);
                 if !self.steps_open.remove(&(agent, at)) {
                     self.steps_open.insert((agent, at));
                 }
@@ -3101,8 +3021,7 @@ impl App {
             .collect();
         let (Some(chief), false, false) = (chief, name.is_empty(), workers.is_empty()) else {
             settings.error = Some(
-                "Need a name, an orchestrator model like claude:fable, and at least one worker model."
-                    .to_owned(),
+                "Need a name, an orchestrator model and at least one worker model.".to_owned(),
             );
             return;
         };
@@ -4491,7 +4410,6 @@ impl App {
         }
         self.pulses.retain(|p| p.project != pi || p.lead != lead);
         self.issues.remove(&repo);
-        self.issues_open.retain(|(r, _)| *r != repo);
         self.lane_at.retain(|(r, _), _| *r != repo);
         self.after_change(pi)
     }
@@ -4951,15 +4869,14 @@ fn build_project(form: &Form) -> Result<Project, String> {
     if repos.is_empty() {
         return Err("Add at least one repo folder.".to_owned());
     }
-    let chief_spec = ModelSpec::parse(&form.chief)
-        .ok_or("Orchestrator model must look like claude:fable or codex.")?;
+    let chief_spec = ModelSpec::parse(&form.chief).ok_or("Pick a model for the orchestrator.")?;
     let worker_specs: Vec<ModelSpec> = form
         .workers
         .split(',')
         .filter_map(ModelSpec::parse)
         .collect();
     if worker_specs.is_empty() {
-        return Err("Add at least one worker model, such as claude:haiku.".to_owned());
+        return Err("Pick at least one worker model.".to_owned());
     }
 
     let mut project = Project {

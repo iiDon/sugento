@@ -1319,3 +1319,18 @@ mod effort_tests {
         assert_eq!(picked, ["codex"]);
     }
 }
+
+#[cfg(test)]
+mod typed_model_tests {
+    use super::*;
+
+    /// Models that could only be typed (the boxes are gone) still load.
+    #[test]
+    fn a_typed_model_survives_saving_and_loading() {
+        let old = r#"[{"provider":"Codex","model":"gpt-5"},{"provider":"Claude","model":"claude-opus-4-1"}]"#;
+        let specs: Vec<ModelSpec> = serde_json::from_str(old).unwrap();
+        let labels: Vec<String> = specs.iter().map(ModelSpec::label).collect();
+        assert_eq!(labels, ["codex:gpt-5", "claude:claude-opus-4-1"]);
+        assert_eq!(ModelSpec::parse(&labels[0]), Some(specs[0].clone()));
+    }
+}
