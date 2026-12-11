@@ -554,6 +554,15 @@ pub struct Repo {
     pub max_workers: usize,
 }
 
+/// A column a lead asked the orchestrator for.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Suggested {
+    pub lead: AgentId,
+    pub name: String,
+    /// The orchestrator has written to the lead since.
+    pub answered: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Project {
     pub name: String,
@@ -587,6 +596,22 @@ pub struct Project {
     /// columns are set up. Saved as `lanes`, as earlier versions did.
     #[serde(rename = "lanes", default = "default_columns")]
     pub columns: Vec<BoardColumn>,
+    /// Invalid first `set_columns` in a row, on a board that has none.
+    #[serde(default)]
+    pub bad_column_sets: u8,
+    /// A copy of the user's answer, for the instructions and name checks.
+    #[serde(default)]
+    pub profile: Profile,
+    /// The highest column id ever used. An id is never used twice, or a card
+    /// that still names a removed column would jump into a new one.
+    #[serde(default)]
+    pub last_column_id: u64,
+    /// The user ordered the columns by hand: `set_columns` keeps that order.
+    #[serde(default)]
+    pub user_order: bool,
+    /// The columns the leads asked for.
+    #[serde(default)]
+    pub suggested: Vec<Suggested>,
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
@@ -600,6 +625,16 @@ pub enum Mode {
     #[default]
     AskMe,
     Autopilot,
+}
+
+/// Who the board is written for, which decides the words on it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    /// The orchestrator judges from how the user writes.
+    #[default]
+    Auto,
+    Developer,
+    NotCoder,
 }
 
 /// One column of a project's board. The saved names `title` and `column`
@@ -618,6 +653,13 @@ pub struct BoardColumn {
     #[serde(rename = "column")]
     pub kind: Kind,
     pub shown: bool,
+    /// The user collapsed it (`true`) or opened it again (`false`). `None`:
+    /// it collapses by itself when empty and the columns do not fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded: Option<bool>,
+    /// The user added, renamed or hid it by hand: `set_columns` keeps it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_user: bool,
 }
 
 /// The columns every project had before they became its own data, and the
@@ -629,6 +671,8 @@ pub fn default_columns() -> Vec<BoardColumn> {
         meaning: kind.hint().to_owned(),
         kind,
         shown,
+        folded: None,
+        by_user: false,
     };
     vec![
         column(1, Kind::Working, true),
@@ -709,7 +753,12 @@ impl Project {
             (c.closed || c.marks.ended.is_some() || c.marks.placed.is_some())
                 && self.column_for(c).is_some_and(|at| at.id == lane.id)
         };
-        lane.shown || self.cards.iter().any(rests)
+        // With every column of its kind hidden, a card still needs a place.
+        // Merged cards stay out of sight until they close.
+        let homeless = |c: &Card| {
+            lane.kind != Kind::Shipped && self.column_for(c).is_some_and(|at| at.id == lane.id)
+        };
+        lane.shown || self.cards.iter().any(|c| rests(c) || homeless(c))
     }
 
     /// The column a card sits in: where its lead put it, else the first one
@@ -718,8 +767,10 @@ impl Project {
         let marks = &card.marks;
         let ended = marks.ended.as_ref().map(|ended| ended.column);
         let chosen = ended.or(marks.placed.map(|placed| placed.column));
+        let shown = || self.columns.iter().find(|c| c.kind == card.kind && c.shown);
         chosen
             .and_then(|id| self.column(id))
+            .or_else(shown)
             .or_else(|| self.column_of(card.kind))
     }
 
@@ -781,6 +832,19 @@ impl Project {
             .unwrap_or_else(|| kind.title().to_owned())
     }
 
+    /// Keeps the counter above every id in use.
+    pub fn remember_column_ids(&mut self) {
+        let used = self.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        self.last_column_id = self.last_column_id.max(used);
+    }
+
+    /// An id no column of this project has had.
+    pub fn new_column_id(&mut self) -> u64 {
+        self.remember_column_ids();
+        self.last_column_id += 1;
+        self.last_column_id
+    }
+
     /// Repairs the columns after loading: gives each an id and a meaning,
     /// and makes sure every kind has one. A project with no columns at all
     /// has not set them up yet and stays empty.
@@ -805,11 +869,11 @@ impl Project {
                 self.columns.push(BoardColumn { id: 0, ..column });
             }
         }
-        let mut next = self.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        self.remember_column_ids();
         for column in &mut self.columns {
             if column.id == 0 {
-                next += 1;
-                column.id = next;
+                self.last_column_id += 1;
+                column.id = self.last_column_id;
             }
             if column.meaning.is_empty() {
                 column.meaning = column.kind.hint().to_owned();
@@ -902,6 +966,12 @@ pub struct State {
     /// Width of the chat on the right.
     #[serde(default = "default_chat")]
     pub chat: f32,
+    /// True to move things on the board at once, without animation.
+    #[serde(default)]
+    pub reduce_motion: bool,
+    /// The user's answer to "developer or not"; `None` until asked.
+    #[serde(default)]
+    pub profile: Option<Profile>,
 }
 
 fn default_sidebar() -> f32 {
@@ -925,6 +995,8 @@ impl Default for State {
             show_map: true,
             sidebar: default_sidebar(),
             chat: default_chat(),
+            reduce_motion: false,
+            profile: None,
         }
     }
 }
@@ -1105,6 +1177,11 @@ mod lane_tests {
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
             columns,
+            bad_column_sets: 0,
+            profile: Profile::Auto,
+            last_column_id: 0,
+            user_order: false,
+            suggested: Vec::new(),
             mode: Mode::default(),
             queue: Vec::new(),
         }
@@ -1144,6 +1221,28 @@ mod lane_tests {
         assert_eq!(project.columns.len(), 6);
         assert_eq!(project.column_of(Kind::Working).map(|c| c.id), Some(1));
         assert_eq!(project.column_of(Kind::Ready).map(|c| c.id), Some(4));
+    }
+
+    #[test]
+    fn a_card_never_falls_into_a_hidden_column() {
+        let mut columns = default_columns();
+        columns.push(BoardColumn {
+            id: 6,
+            name: "Testing".to_owned(),
+            ..columns[0].clone()
+        });
+        columns[0].shown = false;
+        let mut project = project(columns);
+        let mut card = crate::demo::state().projects[0].cards[0].clone();
+        card.kind = Kind::Working;
+        card.marks = Default::default();
+        (card.closed, card.merged) = (false, false);
+        assert_eq!(project.column_for(&card).map(|c| c.id), Some(6));
+        // With every column of the kind hidden, the card still shows.
+        project.columns[5].shown = false;
+        project.cards = vec![card];
+        let at = project.column_for(&project.cards[0]).unwrap();
+        assert!(project.shows(at));
     }
 
     #[test]
