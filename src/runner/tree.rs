@@ -40,14 +40,9 @@ impl Tree {
         if inner.killed {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
-        let name = command
-            .as_std()
-            .get_program()
-            .to_string_lossy()
-            .into_owned();
         let (child, held) = platform::spawn(command)?;
         inner.held = Some(held);
-        inner.note = leftovers::note(child.id(), &name);
+        inner.note = leftovers::note(child.id());
         Ok(child)
     }
 
