@@ -73,6 +73,7 @@ pub fn start(folder: PathBuf, worktrees: &[PathBuf]) {
         &roots,
         platform::look,
         platform::end,
+        |line| eprintln!("{line}"),
     );
     let _ = FOLDER.set(folder);
 }
@@ -129,6 +130,7 @@ fn sweep(
     roots: &[PathBuf],
     look: impl Fn(u32) -> io::Result<Option<Seen>>,
     mut end: impl FnMut(u32),
+    mut log: impl FnMut(String),
 ) {
     let Ok(files) = fs::read_dir(folder) else {
         return;
@@ -137,66 +139,95 @@ fn sweep(
         if file.extension().is_none_or(|kind| kind != "json") {
             continue;
         }
-        if let Some(entry) = read(&file) {
-            // Another copy of the app is running it.
-            if matches!(look(entry.app), Ok(Some(app)) if app.started == entry.app_started) {
-                continue;
-            }
-            if may_end(&entry, me, roots, &look)
-                // Looked at again right before: the pid may just have moved on.
-                && matches!(look(entry.pid), Ok(Some(tool)) if tool.started == entry.started)
-            {
+        let Some(entry) = read(&file) else {
+            log(format!("Left {} alone: the file is odd.", file.display()));
+            let _ = fs::remove_file(&file);
+            continue;
+        };
+        // Another copy of the app is running it.
+        if matches!(look(entry.app), Ok(Some(app)) if app.started == entry.app_started) {
+            continue;
+        }
+        match may_end(&entry, me, roots, &look) {
+            // Looked at again right before: the pid may just have moved on.
+            Ok(()) if matches!(look(entry.pid), Ok(Some(tool)) if tool.started == entry.started) => {
                 end(entry.pid);
             }
+            Ok(()) => log(format!("Left process {} alone: it changed.", entry.pid)),
+            Err("gone") => {}
+            Err(why) => log(format!("Left process {} alone: {why}.", entry.pid)),
         }
         let _ = fs::remove_file(&file);
     }
 }
 
 /// Whether the live process is a leftover that may be ended, with its tree.
+/// The error says which doubt there was.
 fn may_end(
     entry: &Entry,
     me: u32,
     roots: &[PathBuf],
     look: &impl Fn(u32) -> io::Result<Option<Seen>>,
-) -> bool {
-    let (Ok(Some(app)), Ok(Some(tool))) = (look(me), look(entry.pid)) else {
-        return false;
+) -> Result<(), &'static str> {
+    let Ok(Some(app)) = look(me) else {
+        return Err("this app cannot be read");
     };
-    let ours = entry.pid > 1
-        && entry.pid != me
-        && entry.pid != app.group
-        && tool.started == entry.started
-        && tool.user == app.user
+    let tool = match look(entry.pid) {
+        Ok(Some(tool)) => tool,
+        Ok(None) => return Err("gone"),
+        Err(_) => return Err("it cannot be read"),
+    };
+    let checks = [
+        (
+            entry.pid > 1 && entry.pid != me && entry.pid != app.group,
+            "it is this app",
+        ),
+        // Not the process Sugento started: a pid that was used again.
+        (
+            tool.started == entry.started,
+            "its start time is not the recorded one",
+        ),
+        (tool.user == app.user, "it is another user's"),
         // Every tool is started at the head of a group of its own.
-        && tool.group == entry.pid
-        && is_agent(&tool.args)
+        (
+            tool.group == entry.pid,
+            "it is not at the head of its group",
+        ),
+        (is_agent(&tool.args), "it is not an agent tool"),
         // Inside a worktree, not a terminal that happens to run the same tool.
-        && tool.cwd.as_ref().is_some_and(|cwd| {
-            roots
-                .iter()
-                .any(|root| cwd.starts_with(root) && cwd != root)
-        });
-    // The app that started it is gone, so init or a service manager has it. A
-    // tool with a shell for a parent belongs to someone's terminal.
-    if !ours || !(tool.parent == 1 || manager(tool.parent, app.user, look)) {
-        return false;
+        (
+            tool.cwd.as_ref().is_some_and(|cwd| {
+                roots
+                    .iter()
+                    .any(|root| cwd.starts_with(root) && cwd != root)
+            }),
+            "its folder is not a worktree or cannot be read",
+        ),
+        // The app that started it is gone, so init or a service manager has
+        // it. A tool with a shell for a parent belongs to someone's terminal.
+        (
+            tool.parent == 1 || manager(tool.parent, app.user, look),
+            "it has a live parent",
+        ),
+    ];
+    if let Some((_, why)) = checks.iter().find(|(held, _)| !held) {
+        return Err(why);
     }
     // The app may itself run under one of these tools.
     let mut above = app.parent;
     for _ in 0..64 {
         if above == entry.pid {
-            return false;
+            return Err("this app runs under it");
         }
         if above <= 1 {
-            return true;
+            return Ok(());
         }
         let Ok(Some(next)) = look(above) else {
-            return false;
+            return Err("what runs this app cannot be read");
         };
         above = next.parent;
     }
-    false
+    Err("this app is nested too deep to tell")
 }
 
 /// Whether `pid` is the user's own service manager, which adopts orphans.
@@ -248,7 +279,13 @@ mod platform {
     pub fn look(pid: u32) -> io::Result<Option<Seen>> {
         match read(pid) {
             // It may end between two of the reads.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    // ESRCH: /proc says so for a process that is ending.
+                    || error.raw_os_error() == Some(3) =>
+            {
+                Ok(None)
+            }
             seen => seen.map(Some),
         }
     }
@@ -399,17 +436,31 @@ mod tests {
     /// Notes a tool while both run, then starts again with `now` running.
     /// Returns what was ended and whether the file is still there.
     fn restart(test: &str, now: Vec<(u32, Seen)>) -> (Vec<u32>, bool) {
+        let (ended, kept, _) = restart_logged(test, now);
+        (ended, kept)
+    }
+
+    /// The same, with the lines the cleanup wrote to the log.
+    fn restart_logged(test: &str, now: Vec<(u32, Seen)>) -> (Vec<u32>, bool, Vec<String>) {
         let folder = temp_folder(test);
         let before = table(vec![process(OLD, "a", "sugento"), tool("claude -p")]);
         let note = write(&folder, OLD, TOOL, before).unwrap();
         let file = note.0.clone();
         // A crash: the file is never removed.
         std::mem::forget(note);
-        let mut ended = Vec::new();
-        sweep(&folder, ME, &roots(), table(now), |pid| ended.push(pid));
+        let (mut ended, mut lines) = (Vec::new(), Vec::new());
+        let look = table(now);
+        sweep(
+            &folder,
+            ME,
+            &roots(),
+            look,
+            |pid| ended.push(pid),
+            |line| lines.push(line),
+        );
         let kept = file.exists();
         fs::remove_dir_all(folder).unwrap();
-        (ended, kept)
+        (ended, kept, lines)
     }
 
     #[test]
@@ -435,8 +486,18 @@ mod tests {
 
     #[test]
     fn on_any_doubt_the_process_is_left_alone() {
-        let left = |test, now| assert_eq!(restart(test, now), (vec![], false), "{test}");
-        left("exited", vec![me()]);
+        let left = |test, now| {
+            let (ended, kept, log) = restart_logged(test, now);
+            assert_eq!((ended, kept), (vec![], false), "{test}");
+            // One plain line says why nothing was done.
+            assert_eq!(log.len(), 1, "{test}: {log:?}");
+            assert!(log[0].starts_with("Left process 20 alone: "), "{log:?}");
+        };
+        // Already gone: nothing to leave alone.
+        assert_eq!(
+            restart_logged("exited", vec![me()]),
+            (vec![], false, vec![])
+        );
         left("later", vec![me(), process(TOOL, "u", "claude")]);
         for (test, line) in [
             ("sleep", "sleep 60"),
@@ -502,7 +563,14 @@ mod tests {
         let forged = text.replace("\"app\":11", "\"app\":99");
         assert_ne!(forged, text);
         fs::write(&note.0, forged).unwrap();
-        sweep(&folder, ME, &roots(), now(), |pid| panic!("ended {pid}"));
+        sweep(
+            &folder,
+            ME,
+            &roots(),
+            now(),
+            |pid| panic!("ended {pid}"),
+            drop,
+        );
         assert!(!note.0.exists());
         fs::remove_dir_all(folder).unwrap();
     }
@@ -517,7 +585,14 @@ mod tests {
         fs::write(folder.join("1.json"), "not json").unwrap();
         fs::write(folder.join("2.json"), huge).unwrap();
         let now = table(vec![me(), tool("claude")]);
-        sweep(&folder, ME, &roots(), now, |pid| panic!("ended {pid}"));
+        sweep(
+            &folder,
+            ME,
+            &roots(),
+            now,
+            |pid| panic!("ended {pid}"),
+            drop,
+        );
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
         fs::remove_dir_all(folder).unwrap();
     }
@@ -528,7 +603,14 @@ mod tests {
         let before = table(vec![process(OLD, "a", "sugento"), tool("claude")]);
         let note = write(&folder, OLD, TOOL, before).unwrap();
         let blind = |_| Err(io::ErrorKind::PermissionDenied.into());
-        sweep(&folder, ME, &roots(), blind, |pid| panic!("ended {pid}"));
+        sweep(
+            &folder,
+            ME,
+            &roots(),
+            blind,
+            |pid| panic!("ended {pid}"),
+            drop,
+        );
         assert!(!note.0.exists());
         fs::remove_dir_all(folder).unwrap();
     }
@@ -603,18 +685,21 @@ mod tests {
             let file = folder.join(format!("{pid}.json"));
             fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
         };
-        let run = || sweep(&folder, me, &roots, platform::look, platform::end);
+        let run = || sweep(&folder, me, &roots, platform::look, platform::end, drop);
         let stop = |pid: u32| {
             let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
         };
 
         let (mut wrong_name, mut live_parent) = (child("sleep", &inside), child("claude", &inside));
+        // Named claude, started by this test (a live parent), outside.
+        let mut stranger = child("claude", &outside);
         let (wrong_time, elsewhere) = (orphan("claude", &inside), orphan("claude", &outside));
         let renamed = orphan("sleep", &inside);
         let all = [wrong_time, elsewhere, renamed];
         let held = [wrong_name.id(), live_parent.id()];
         forge(wrong_name.id(), None);
         forge(live_parent.id(), None);
+        forge(stranger.id(), None);
         forge(wrong_time, Some("long ago"));
         forge(elsewhere, None);
         forge(renamed, None);
@@ -622,6 +707,7 @@ mod tests {
         run();
         assert!(wrong_name.try_wait().unwrap().is_none());
         assert!(live_parent.try_wait().unwrap().is_none());
+        assert!(stranger.try_wait().unwrap().is_none());
         assert!(all.iter().all(|pid| alive(*pid)));
         assert_eq!(
             fs::read_dir(&folder)
@@ -666,7 +752,7 @@ mod tests {
         for pid in all.into_iter().chain([target]) {
             stop(pid);
         }
-        for mut child in [wrong_name, live_parent] {
+        for mut child in [wrong_name, live_parent, stranger] {
             child.kill().unwrap();
             child.wait().unwrap();
         }
