@@ -5,9 +5,24 @@ on:
   pull_request:
 jobs:
   test:
-    runs-on: windows-latest
+    # Run the same steps on Windows, macOS and Linux.
+    # If one system fails, the others still finish.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Check the code formatting. Only once is enough, so Windows only.
+      - name: Check formatting
+        if: runner.os == 'Windows'
+        run: cargo fmt --check
+      # Linux needs these system libraries before it can build.
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
+      # Run the tests (this also builds the app).
       - run: cargo test
