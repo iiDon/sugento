@@ -173,6 +173,7 @@ fn the_old_chat_view_is_switched_on_and_off_in_settings() {
                 let b = c.bounds();
                 let button = matches!(c, Candidate::Container { .. })
                     && b.x > right
+                    && b.width > 76.0
                     && b.width < 100.0
                     && (b.center_y() - y).abs() < 20.0;
                 button.then_some(b)
@@ -484,4 +485,269 @@ fn columns_are_moved_and_removed_by_hand() {
     let gone = names(&app);
     assert_eq!(gone.len(), start.len() - 1);
     assert!(!gone.contains(&"New column".to_owned()));
+}
+
+/// Opens the setup on the Team step with a repo that passes and every tool
+/// ready, so the test does not depend on what is installed.
+fn team_step() -> App {
+    let mut app = test_app();
+    let _ = app.update(Message::NewProject);
+    for tool in &mut app.tools {
+        tool.state = ToolState::Ready("test".to_owned());
+    }
+    let form = app.form.as_mut().unwrap();
+    form.step = 2;
+    form.checks = vec![crate::setup::RepoCheck::Good("a/b".to_owned())];
+    app
+}
+
+#[test]
+fn setup_next_works_with_the_recommended_team_untouched() {
+    let mut app = team_step();
+    interact(&mut app, |screen| {
+        screen.find("Recommended team").expect("the summary");
+        screen.find("Plans the work").expect("who does what");
+        screen.find("Write the code").expect("who does what");
+        screen.click("Next").expect("the Next button");
+    });
+    // Next moved on; the team was not touched.
+    let form = app.form.as_ref().unwrap();
+    assert_eq!(form.step, 3);
+    assert!(!form.show_models);
+    assert_eq!(form.chief, "claude:fable");
+    assert_eq!(form.workers, "claude:haiku, claude:sonnet");
+}
+
+#[test]
+fn setup_change_models_opens_the_pickers_and_a_click_is_saved() {
+    let mut app = team_step();
+    interact(&mut app, |screen| {
+        screen.click("Change models").expect("the link");
+    });
+    assert!(app.form.as_ref().unwrap().show_models);
+    // A tall window, so the workers' list is in reach. The last "Opus 5.5"
+    // is the row of the workers' list.
+    interact_sized(&mut app, iced::Size::new(1024.0, 4000.0), |screen| {
+        let last = count_text(screen, "Opus 5.5") - 1;
+        click_nth(screen, "Opus 5.5", last);
+    });
+    let form = app.form.as_ref().unwrap();
+    assert_eq!(form.workers, "claude:haiku, claude:sonnet, claude:opus");
+    assert!(form.touched);
+}
+
+#[test]
+fn setup_warns_and_opens_the_pickers_when_the_tool_is_not_ready() {
+    for (state, words) in [
+        (ToolState::Missing, "Not installed"),
+        (ToolState::SignedOut, "Not signed in"),
+    ] {
+        let mut app = team_step();
+        for tool in &mut app.tools {
+            if tool.key == "claude" {
+                tool.state = state.clone();
+            }
+        }
+        interact(&mut app, |screen| {
+            let warned = screen.find(|c: Candidate<'_>| match c {
+                Candidate::Text { content, .. } if content.contains(words) => Some(()),
+                _ => None,
+            });
+            assert!(warned.is_ok(), "{words} should show");
+            // The pickers are open: there is no card.
+            assert!(screen.find("Recommended team").is_err());
+            assert!(screen.find("Workers").is_ok());
+        });
+    }
+}
+
+/// Saves the Team step as images when SUGENTO_EVIDENCE names a folder, at the
+/// smallest window. Next must be inside the window in the card version.
+#[test]
+fn setup_team_step_images_and_next_is_in_view() {
+    let size = iced::Size::new(1100.0, 640.0);
+    for (name, open) in [("before-pickers", true), ("after-card", false)] {
+        let mut app = team_step();
+        app.form.as_mut().unwrap().show_models = open;
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let next = screen.find("Next").expect("the Next button").bounds();
+        if !open {
+            assert!(
+                next.y + next.height <= size.height,
+                "Next ends at {}, below the window",
+                next.y + next.height
+            );
+        }
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+            snap.matches_image(std::path::Path::new(&dir).join(name))
+                .expect("save the image");
+        }
+    }
+}
+
+#[test]
+fn the_decision_mode_is_chosen_with_the_segmented_control() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let start = app.state.projects[0].mode;
+    let (click, want) = if start == model::Mode::Autopilot {
+        ("Ask me", model::Mode::AskMe)
+    } else {
+        ("Autopilot", model::Mode::Autopilot)
+    };
+    interact_sized(&mut app, iced::Size::new(1200.0, 1600.0), |screen| {
+        screen.click(click).expect("the other side of the control");
+    });
+    assert_eq!(app.state.projects[0].mode, want);
+}
+
+#[test]
+fn full_access_is_a_switch_that_shows_its_state() {
+    let mut app = demo_app();
+    app.state.projects[0].full_access = false;
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen.click("Permissions").expect("the Permissions page");
+    });
+    interact(&mut app, |screen| {
+        screen.click("Off").expect("the switch reads Off");
+    });
+    assert!(app.state.projects[0].full_access);
+    interact(&mut app, |screen| {
+        screen.click("On").expect("the switch now reads On");
+    });
+    assert!(!app.state.projects[0].full_access);
+}
+
+/// Clicks the "Save" that is on the same line as the name box showing `shown`.
+fn click_save_of(screen: &mut Simulator<'_, Message>, shown: &str) {
+    // The name box is a text input; the sidebar's copy of the name is not.
+    let y = screen
+        .find(move |c: Candidate<'_>| match c {
+            Candidate::TextInput { bounds, state, .. } if state.text() == shown => {
+                Some(bounds.center_y())
+            }
+            _ => None,
+        })
+        .expect("the repo name box");
+    let found = screen
+        .find(move |c: Candidate<'_>| match c {
+            Candidate::Text {
+                content: "Save",
+                bounds,
+                ..
+            } if (bounds.center_y() - y).abs() < 15.0 => Some(bounds),
+            _ => None,
+        })
+        .expect("the Save button of that repo");
+    screen.point_at(found.center());
+    let _ = screen.simulate(iced_test::simulator::click());
+}
+
+#[test]
+fn a_repo_is_saved_with_its_button_only_after_a_change() {
+    let mut app = demo_app();
+    let old = app.state.projects[0].repos[0].name.clone();
+    let other = app.state.projects[0].repos[1].name.clone();
+    let _ = app.update(Message::OpenSettings);
+    let tall = iced::Size::new(1200.0, 1600.0);
+    // Nothing changed: the repo's button is disabled and sends nothing.
+    interact_sized(&mut app, tall, |screen| click_save_of(screen, &old));
+    assert_eq!(app.state.projects[0].repos[0].name, old);
+    assert!(app.settings.as_ref().unwrap().saved.is_none());
+    let _ = app.update(Message::SetRepoName(0, "renamed-repo".into()));
+    // A change to the same row's workers keeps the Save button: the typed
+    // name is still unsaved, so "Saved" must not hide it.
+    let _ = app.update(Message::RepoWorkers(0, 1));
+    interact_sized(&mut app, tall, |screen| {
+        click_save_of(screen, "renamed-repo");
+    });
+    assert_eq!(app.state.projects[0].repos[0].name, "renamed-repo");
+    assert_eq!(app.state.projects[0].repos[1].name, other);
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Repo(0))
+    );
+}
+
+#[test]
+fn saved_shows_at_the_changed_field_only_and_does_not_move_the_page() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let saved_y = |app: &mut App| {
+        let mut found = Vec::new();
+        interact(app, |screen| {
+            let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+                if let Candidate::Text {
+                    content: "Saved",
+                    bounds,
+                    ..
+                } = c
+                {
+                    found.push(bounds.center_y());
+                }
+                None
+            });
+        });
+        found
+    };
+    let repos_y = |app: &mut App| {
+        let mut y = 0.0;
+        interact(app, |screen| {
+            y = screen.find("Repos").expect("the Repos label").bounds().y;
+        });
+        y
+    };
+    let before = repos_y(&mut app);
+    assert!(saved_y(&mut app).is_empty());
+    let mut name_y = 0.0;
+    interact(&mut app, |screen| {
+        let save = screen.find("Save").expect("the Name Save button").bounds();
+        name_y = save.center_y();
+        click_nth(screen, "Save", 0);
+    });
+    // One "Saved", on the line of the Name field, and the page stayed put.
+    let at = saved_y(&mut app);
+    assert_eq!(at.len(), 1);
+    assert!((at[0] - name_y).abs() < 10.0, "beside the Name field");
+    assert_eq!(repos_y(&mut app), before, "the page did not move");
+    // Another page shows none; a pick on it shows it there only.
+    interact(&mut app, |screen| {
+        screen.click("Team").expect("the Team page");
+    });
+    assert!(
+        saved_y(&mut app).is_empty(),
+        "Saved is cleared on a page switch"
+    );
+    let _ = app.update(Message::PickChief("claude:opus".into()));
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Chief)
+    );
+    assert_eq!(saved_y(&mut app).len(), 1);
+    // Another change on the same page moves it to that control.
+    let _ = app.update(Message::FixTries(1));
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Row(crate::Row::FixTries))
+    );
+    assert_eq!(saved_y(&mut app).len(), 1);
+    // Chief and FixTries are on one page: only the last one is marked, and
+    // it sits on the line of its own row.
+    let mut fix_y = 0.0;
+    interact(&mut app, |screen| {
+        fix_y = screen
+            .find("Self-fix tries")
+            .expect("the row")
+            .bounds()
+            .center_y();
+    });
+    assert!(
+        (saved_y(&mut app)[0] - fix_y).abs() < 40.0,
+        "beside Self-fix tries"
+    );
+    // Typing clears it.
+    let _ = app.update(Message::SetName("x".into()));
+    assert!(app.settings.as_ref().unwrap().saved.is_none());
 }

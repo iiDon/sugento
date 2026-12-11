@@ -31,7 +31,7 @@ use crate::style::{
 };
 use crate::table::{self, Align};
 use crate::words;
-use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
+use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Settings, Side};
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
 use iced::widget::{rich_text, span};
@@ -5007,17 +5007,24 @@ fn setting<'a>(label: &'a str, help: &'a str, control: El<'a>) -> El<'a> {
 }
 
 fn mode_picker<'a>(mode: Mode) -> El<'a> {
+    // A segmented control: the chosen side is filled, the other is plain.
     let choice = |label: &'a str, value: Mode| {
-        button(text(label).size(13).font(bold()))
-            .padding([7, 16])
-            .style(ghost(mode == value))
-            .on_press(Message::SetMode(value))
+        let b = button(text(label).size(13).font(bold())).padding([7, 16]);
+        if mode == value {
+            b.style(solid(VIOLET)).on_press(Message::SetMode(value))
+        } else {
+            b.style(ghost(false)).on_press(Message::SetMode(value))
+        }
     };
-    row![
-        choice("Ask me", Mode::AskMe),
-        choice("Autopilot", Mode::Autopilot)
-    ]
-    .spacing(4)
+    container(
+        row![
+            choice("Ask me", Mode::AskMe),
+            choice("Autopilot", Mode::Autopilot)
+        ]
+        .spacing(2),
+    )
+    .padding(3)
+    .style(panel(CARD, LINE, 11.0))
     .into()
 }
 
@@ -5045,13 +5052,56 @@ fn profile_picker<'a>(profile: Profile) -> El<'a> {
     .into()
 }
 
+/// An on / off switch: a track with a knob that sits at the end that is
+/// chosen, and the word next to it.
 fn switch<'a>(on: bool, message: Message) -> El<'a> {
     let (label, tint) = if on { ("On", ORANGE) } else { ("Off", MUTED) };
-    button(text(label).size(13).font(bold()))
-        .padding([7, 16])
-        .style(solid(tint))
-        .on_press(message)
+    let knob = container(Space::new().width(14).height(14)).style(panel(
+        if on { Color::WHITE } else { MUTED },
+        Color::TRANSPARENT,
+        7.0,
+    ));
+    let track = container(knob)
+        .width(38)
+        .height(22)
+        .padding(4)
+        .align_x(if on {
+            iced::alignment::Horizontal::Right
+        } else {
+            iced::alignment::Horizontal::Left
+        })
+        .style(panel(if on { tint } else { CARD }, LINE, 11.0));
+    button(
+        row![track, text(label).size(13).font(bold()).color(tint)]
+            .spacing(8)
+            .align_y(Center),
+    )
+    .padding([6, 10])
+    .style(ghost(false))
+    .on_press(message)
+    .into()
+}
+
+/// A control with "Saved" beside it, for a row that saves by itself.
+fn saved_row<'a>(settings: &Settings, which: Setting, control: El<'a>) -> El<'a> {
+    row![saved_note(settings, Saved::Row(which)), control]
+        .spacing(8)
+        .align_y(Center)
         .into()
+}
+
+/// The place for "Saved" beside a field. It always takes its room, so the
+/// page does not move when the word comes and goes.
+fn saved_note<'a>(settings: &Settings, which: Saved) -> El<'a> {
+    container(if settings.saved == Some(which) {
+        fact(Icon::CheckCircle, "Saved".into(), GREEN)
+    } else {
+        Space::new().into()
+    })
+    .width(72)
+    .height(24)
+    .align_y(Center)
+    .into()
 }
 
 /// A shown / hidden button for one board column.
@@ -5098,10 +5148,23 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     move |name| Message::SetRepoName(index, name),
                 ))
                 .width(150),
-                button(text("Save").size(13).font(bold()))
-                    .padding([7, 12])
-                    .style(ghost(true))
-                    .on_press(Message::SaveRepoName(index)),
+                {
+                    let changed = settings
+                        .repo_names
+                        .get(&index)
+                        .is_some_and(|typed| *typed != repo.name);
+                    // "Saved" takes the place of the button, but never while a typed name is unsaved.
+                    let beside: El<'a> = if !changed && settings.saved == Some(Saved::Repo(index)) {
+                        saved_note(settings, Saved::Repo(index))
+                    } else {
+                        button(text("Save").size(13).font(bold()))
+                            .padding([7, 12])
+                            .style(ghost(changed))
+                            .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
+                            .into()
+                    };
+                    container(beside).width(72).center_y(34)
+                },
                 container(
                     text(repo.path.display().to_string())
                         .size(12)
@@ -5188,7 +5251,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 .on_press(Message::LaneAdd(kind)),
         );
     }
-    lanes = lanes.push(add);
+    lanes = lanes.push(add.push(saved_note(settings, Saved::Row(Setting::Columns))));
     let reset_label = if settings.confirm_reset {
         "Click again: your names are lost"
     } else {
@@ -5274,7 +5337,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     button(text("Save").size(13).font(bold()))
                         .padding([8, 18])
                         .style(solid(VIOLET))
-                        .on_press(Message::SaveSettings)
+                        .on_press(Message::SaveSettings),
+                    saved_note(settings, Saved::Name),
                 ]
                 .spacing(8)
                 .align_y(Center)
@@ -5288,22 +5352,22 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             setting(
                 "Workers at the same time, whole project",
                 "The top limit for all repos together. The orchestrator and team leads are not counted and never wait. A lower number is gentler on your usage limits.",
-                stepper(project.max_running.to_string(), Message::Parallel),
+                saved_row(settings, Setting::Parallel, stepper(project.max_running.to_string(), Message::Parallel)),
             ),
             setting(
                 "Orchestrator checks the team leads",
                 "Every this many minutes. Sugento looks first, which costs nothing, and asks the orchestrator only when something needs doing. 0 turns it off.",
-                stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck),
+                saved_row(settings, Setting::ChiefCheck, stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck)),
             ),
             setting(
                 "Team leads check their workers",
                 "Every this many minutes, in the same way. 0 turns it off.",
-                stepper(project.lead_check_minutes.to_string(), Message::LeadCheck),
+                saved_row(settings, Setting::LeadCheck, stepper(project.lead_check_minutes.to_string(), Message::LeadCheck)),
             ),
             setting(
                 "Decisions",
                 "Ask me: agents bring decisions to you. Autopilot: they decide, review and merge by themselves, and ask only before something that cannot be undone.",
-                mode_picker(project.mode),
+                saved_row(settings, Setting::Mode, mode_picker(project.mode)),
             ),
             setting(
                 "Remove this project",
@@ -5319,17 +5383,23 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             field(
                 "Orchestrator and team leads",
                 "One model. It plans and manages, so pick your best.",
-                chief_chips.into(),
+                row![chief_chips, saved_note(settings, Saved::Chief)]
+                    .spacing(8)
+                    .align_y(Center)
+                    .into(),
             ),
             field(
                 "Workers",
                 "Pick one or more, from any company. Team leads choose one per task.",
-                worker_chips.into(),
+                row![worker_chips, saved_note(settings, Saved::Workers)]
+                    .spacing(8)
+                    .align_y(Center)
+                    .into(),
             ),
             setting(
                 "Self-fix tries",
                 "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
-                stepper(project.max_fix.to_string(), Message::FixTries),
+                saved_row(settings, Setting::FixTries, stepper(project.max_fix.to_string(), Message::FixTries)),
             ),
         ],
         2 => column![field(
@@ -5340,13 +5410,13 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         3 => column![setting(
             "Full access",
             "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
-            switch(project.full_access, Message::ToggleAccess),
+            saved_row(settings, Setting::Access, switch(project.full_access, Message::ToggleAccess)),
         )]
         .extend(app.has_tools().then(|| {
             setting(
                 "Project tools for workers",
                 "On: a worker with full access also gets the MCP servers of its repo's `.mcp.json`, after you approve the file. The orchestrator and team leads never do, and nobody gets your own servers.",
-                switch(!project.sugento_tools_only, Message::ToggleProjectTools),
+                saved_row(settings, Setting::Tools, switch(!project.sugento_tools_only, Message::ToggleProjectTools)),
             )
         })),
         5 => column![
@@ -5404,19 +5474,23 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             setting(
                 "Subscription usage",
                 "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
-                switch(app.state.show_usage, Message::ToggleUsage),
+                saved_row(settings, Setting::Usage, switch(app.state.show_usage, Message::ToggleUsage)),
             ),
             setting(
                 "Use the old chat view",
                 "The chat as it looked before the rebuild. It will be removed in a later release.",
-                switch(app.state.old_chat, Message::ToggleOldChat),
+                saved_row(settings, Setting::OldChat, switch(app.state.old_chat, Message::ToggleOldChat)),
             ),
             setting(
                 "Zoom",
                 "Makes the whole app smaller or bigger. Also: Ctrl with plus or minus.",
-                stepper(
-                    format!("{}%", (app.state.scale * 100.0).round()),
-                    Message::Zoom
+                saved_row(
+                    settings,
+                    Setting::Zoom,
+                    stepper(
+                        format!("{}%", (app.state.scale * 100.0).round()),
+                        Message::Zoom
+                    )
                 ),
             ),
             setting(
@@ -5430,20 +5504,24 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             setting(
                 "You are",
                 "Sets the words on the boards. The orchestrator can judge it from how you write.",
-                profile_picker(app.state.profile.unwrap_or_default()),
+                saved_row(settings, Setting::Profile, profile_picker(app.state.profile.unwrap_or_default())),
             ),
             setting(
                 "Reduce motion",
                 "On: cards and columns appear, move and go at once, without animation.",
-                button(
-                    text(if app.state.reduce_motion { "On" } else { "Off" })
-                        .size(13)
-                        .font(bold())
-                )
-                .padding([7, 16])
-                .style(ghost(true))
-                .on_press(Message::ToggleMotion)
-                .into(),
+                saved_row(
+                    settings,
+                    Setting::Motion,
+                    button(
+                        text(if app.state.reduce_motion { "On" } else { "Off" })
+                            .size(13)
+                            .font(bold())
+                    )
+                    .padding([7, 16])
+                    .style(ghost(true))
+                    .on_press(Message::ToggleMotion)
+                    .into()
+                ),
             ),
         ],
     };
@@ -5456,9 +5534,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     ]
     .spacing(18)
     .max_width(720);
-    if settings.saved {
-        content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
-    }
     if let Some(error) = &settings.error {
         content = content.push(text(error).size(12).color(RED));
     }
@@ -5615,12 +5690,7 @@ fn model_picker<'a>(
             continue;
         }
         // A tool that cannot be used stays in the list and says what to do.
-        let missing = match tool.map(|t| (&t.state, t)) {
-            Some((ToolState::Missing, t)) => format!("Not installed. {}", t.install),
-            Some((ToolState::SignedOut, t)) => format!("Not signed in. {}", t.sign_in),
-            Some((ToolState::Checking, _)) => "Checking…".to_owned(),
-            _ => String::new(),
-        };
+        let missing = tool.map(tool_warning).unwrap_or_default();
         models = models.push(
             container(
                 row![
@@ -5698,6 +5768,40 @@ fn model_picker<'a>(
     ]
     .spacing(10)
     .into()
+}
+
+/// What to tell the user about a tool that cannot be used yet, or nothing.
+fn tool_warning(tool: &Tool) -> String {
+    match &tool.state {
+        ToolState::Missing => format!("Not installed. {}", tool.install),
+        ToolState::SignedOut => format!("Not signed in. {}", tool.sign_in),
+        ToolState::Checking => "Checking…".to_owned(),
+        ToolState::Ready(_) => String::new(),
+    }
+}
+
+/// The tools the picked models run on that are missing or signed out, each
+/// with what to do, so the recommended team never hides a problem.
+fn team_problems(app: &App, form: &Form) -> Vec<(&'static str, String)> {
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let picked = std::iter::once(form.chief.trim()).chain(form.workers.split(',').map(str::trim));
+    for spec in picked.filter_map(ModelSpec::parse) {
+        let Some((key, ..)) = CATALOG.iter().find(|(_, p, _)| *p == spec.provider) else {
+            continue;
+        };
+        let Some(tool) = app.tools.iter().find(|t| t.key == *key) else {
+            continue;
+        };
+        if matches!(tool.state, ToolState::Missing | ToolState::SignedOut)
+            && !found.iter().any(|(k, _)| k == key)
+        {
+            found.push((
+                key,
+                format!("{}: {}", words::tool(spec.provider), tool_warning(tool)),
+            ));
+        }
+    }
+    found
 }
 
 /// What a tool's group lists: the catalog, then the team's other models of
@@ -5954,36 +6058,85 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 "Build your team",
                 "Your smartest model plans and manages. Cheaper, faster models do the tasks. They can come from different tools.",
             ));
-            let team: Vec<String> = std::iter::once(&*form.chief)
-                .chain(form.workers.split(','))
-                .map(|m| m.trim().to_owned())
-                .collect();
-            let chiefs = model_picker(
-                app,
-                false,
-                vec![form.chief.trim().to_owned()],
-                &team,
-                Message::FormChief,
-            );
-            let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
-            let workers = model_picker(
-                app,
-                true,
-                picked.iter().map(|s| s.to_string()).collect(),
-                &team,
-                Message::FormToggleWorker,
-            );
+            let problems = team_problems(app, form);
+            if form.show_models || !problems.is_empty() {
+                for (_, warning) in &problems {
+                    content = content.push(fact(Icon::Alert, warning.clone(), ORANGE));
+                }
+                let team: Vec<String> = std::iter::once(&*form.chief)
+                    .chain(form.workers.split(','))
+                    .map(|m| m.trim().to_owned())
+                    .collect();
+                let chiefs = model_picker(
+                    app,
+                    false,
+                    vec![form.chief.trim().to_owned()],
+                    &team,
+                    Message::FormChief,
+                );
+                let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
+                let workers = model_picker(
+                    app,
+                    true,
+                    picked.iter().map(|s| s.to_string()).collect(),
+                    &team,
+                    Message::FormToggleWorker,
+                );
+                content = content
+                    .push(field(
+                        "Orchestrator and team leads",
+                        "Pick one. It talks to you, writes the plan and manages the GitHub issues.",
+                        chiefs.into(),
+                    ))
+                    .push(field(
+                        "Workers",
+                        "Pick one or more. Team leads choose one per task; the first is the default.",
+                        workers.into(),
+                    ));
+            } else {
+                let mut chief = Row::new().spacing(8).align_y(Center);
+                if let Some(spec) = ModelSpec::parse(form.chief.trim()) {
+                    chief = chief.push(picked_chip(&spec, None));
+                }
+                let mut workers = Row::new().spacing(8).align_y(Center);
+                for spec in form
+                    .workers
+                    .split(',')
+                    .filter_map(|w| ModelSpec::parse(w.trim()))
+                {
+                    workers = workers.push(picked_chip(&spec, None));
+                }
+                content = content.push(
+                    container(
+                        column![
+                            row![
+                                icon(Icon::CheckCircle, 17.0, GREEN),
+                                text("Recommended team").size(15).font(bold())
+                            ]
+                            .spacing(8)
+                            .align_y(Center),
+                            text("A good balance of quality, speed and cost. You can change it later in Settings.")
+                                .size(12)
+                                .color(MUTED),
+                            row![text("Plans the work").size(13).color(MUTED).width(150), chief]
+                                .spacing(8)
+                                .align_y(Center),
+                            row![text("Write the code").size(13).color(MUTED).width(150), workers]
+                                .spacing(8)
+                                .align_y(Center),
+                            button(text("Change models").size(13).color(VIOLET))
+                                .padding([4, 0])
+                                .style(ghost(false))
+                                .on_press(Message::FormShowModels),
+                        ]
+                        .spacing(10),
+                    )
+                    .padding(16)
+                    .width(Fill)
+                    .style(panel(PANEL, LINE, 12.0)),
+                );
+            }
             content = content
-                .push(field(
-                    "Orchestrator and team leads",
-                    "Pick one. It talks to you, writes the plan and manages the GitHub issues.",
-                    chiefs.into(),
-                ))
-                .push(field(
-                    "Workers",
-                    "Pick one or more. Team leads choose one per task; the first is the default.",
-                    workers.into(),
-                ))
                 .push(setting(
                     "Full access",
                     "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
