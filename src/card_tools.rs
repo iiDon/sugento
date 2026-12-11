@@ -87,7 +87,7 @@ pub fn upgrade(project: &mut Project) {
 }
 
 /// The card the sender may change.
-fn target(project: &Project, from: AgentId, id: u64) -> Result<&Card, String> {
+pub(crate) fn target(project: &Project, from: AgentId, id: u64) -> Result<&Card, String> {
     let sender = project.agent(from).ok_or("Unknown agent.")?;
     let card = project
         .cards

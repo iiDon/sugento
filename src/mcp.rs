@@ -313,6 +313,10 @@ pub enum Tool {
     MoveCard,
     FinishCard,
     ReopenCard,
+    /// Team lead only: start or plan a worker, and ask for a review.
+    Spawn,
+    Queue,
+    RequestReview,
     /// The column tools.
     SetColumns,
     AddColumn,
@@ -328,7 +332,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 17] = [
+    pub const ALL: [Tool; 20] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -337,6 +341,9 @@ impl Tool {
         Tool::MoveCard,
         Tool::FinishCard,
         Tool::ReopenCard,
+        Tool::Spawn,
+        Tool::Queue,
+        Tool::RequestReview,
         Tool::SetColumns,
         Tool::AddColumn,
         Tool::RenameColumn,
@@ -358,6 +365,9 @@ impl Tool {
             Tool::MoveCard => "move_card",
             Tool::FinishCard => "finish_card",
             Tool::ReopenCard => "reopen_card",
+            Tool::Spawn => "spawn",
+            Tool::Queue => "queue",
+            Tool::RequestReview => "request_review",
             Tool::SetColumns => "set_columns",
             Tool::AddColumn => "add_column",
             Tool::RenameColumn => "rename_column",
@@ -384,6 +394,9 @@ impl Tool {
             Tool::MoveCard => Some(Verb::MoveCard),
             Tool::FinishCard => Some(Verb::FinishCard),
             Tool::ReopenCard => Some(Verb::ReopenCard),
+            Tool::Spawn => Some(Verb::Spawn),
+            Tool::Queue => Some(Verb::Queue),
+            Tool::RequestReview => Some(Verb::RequestReview),
             Tool::SetColumns
             | Tool::AddColumn
             | Tool::RenameColumn
@@ -464,6 +477,35 @@ impl Tool {
                     "column": {"type": "string", "description": "Where to put it."},
                 }),
                 json!(["card", "reason"]),
+            ),
+            Tool::Spawn => (
+                "Start a worker on one task now. Refused when the issue already has a running or queued worker.",
+                json!({
+                    "title": {"type": "string"},
+                    "task": {"type": "string", "description": "What the worker must do."},
+                    "issue": {"type": "integer", "description": "The GitHub issue it belongs to."},
+                    "branch": {"type": "string"},
+                    "model": {"type": "string"},
+                }),
+                json!(["title", "task"]),
+            ),
+            Tool::Queue => (
+                "Plan a task; the app starts it when it may. Refused when the issue already has a running or queued worker.",
+                json!({
+                    "title": {"type": "string"},
+                    "task": {"type": "string", "description": "What the worker must do."},
+                    "issue": {"type": "integer", "description": "The GitHub issue it belongs to."},
+                    "branch": {"type": "string"},
+                    "model": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "Files it will touch."},
+                    "after": {"type": "array", "items": {"type": "integer"}, "description": "Issues that must be merged first."},
+                }),
+                json!(["title", "task", "issue"]),
+            ),
+            Tool::RequestReview => (
+                "Asks the app to look at the card's pull request now; the app's own rules then decide, including Autopilot merge. At most one look per 30 seconds for a card.",
+                json!({"card": {"type": "integer"}}),
+                json!(["card"]),
             ),
             Tool::SetColumns => (
                 "Set all the board's columns at once, in order.",
