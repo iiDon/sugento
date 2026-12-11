@@ -34,6 +34,7 @@ mod resume;
 mod review;
 mod roles;
 mod runner;
+mod safe_git;
 mod select;
 mod setup;
 mod status;

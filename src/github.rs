@@ -14,10 +14,19 @@ use crate::plan_cache::Trouble;
 
 async fn run(program: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new(program);
+    command.current_dir(dir);
+    finish(program, command, args).await
+}
+
+/// Like `run`, for `git`: repo config and hooks are switched off.
+async fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    finish("git", Command::from(crate::safe_git::command(dir)), args).await
+}
+
+async fn finish(program: &str, mut command: Command, args: &[&str]) -> Result<String, String> {
     command
         .kill_on_drop(true)
         .args(args)
-        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -44,11 +53,11 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
     }
     let path = worktree.to_string_lossy().into_owned();
     // Git still lists a folder that was deleted by hand; forget that entry.
-    let _ = run("git", &repo, &["worktree", "remove", &path]).await;
+    let _ = run_git(&repo, &["worktree", "remove", &path]).await;
     // New branch first; if the branch already exists, check it out instead.
-    match run("git", &repo, &["worktree", "add", "-b", &branch, &path]).await {
+    match run_git(&repo, &["worktree", "add", "-b", &branch, &path]).await {
         Ok(_) => Ok(()),
-        Err(first) => run("git", &repo, &["worktree", "add", &path, &branch])
+        Err(first) => run_git(&repo, &["worktree", "add", &path, &branch])
             .await
             .map(|_| ())
             .map_err(|second| format!("{first}\n{second}")),
@@ -60,7 +69,7 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
 /// when the folder still has unsaved work, and then it is simply kept.
 pub async fn remove_worktree(repo: PathBuf, worktree: PathBuf) {
     let path = worktree.display().to_string();
-    let _ = run("git", &repo, &["worktree", "remove", &path]).await;
+    let _ = run_git(&repo, &["worktree", "remove", &path]).await;
 }
 
 pub async fn list_prs(repo: PathBuf) -> Result<Vec<PrInfo>, String> {

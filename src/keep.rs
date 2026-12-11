@@ -4,7 +4,6 @@
 //! folder. When git cannot say, everything is kept.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use crate::model::PrInfo;
 
@@ -63,15 +62,10 @@ pub fn fresh_task(sent: u64, ended: u64, now: u64) -> bool {
 }
 
 fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command
+    let output = crate::safe_git::command(folder)
         .args(args)
-        .current_dir(folder)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let output = command.output().map_err(|error| error.to_string())?;
+        .output()
+        .map_err(|error| error.to_string())?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
