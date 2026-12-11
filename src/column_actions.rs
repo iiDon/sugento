@@ -312,8 +312,8 @@ pub fn remove(project: &mut Project, name: &str) -> Result<(), String> {
     }
     project.columns.remove(at);
     for card in &mut project.cards {
-        if card.picked == Some(id) {
-            card.picked = None;
+        if card.marks.placed.is_some_and(|at| at.column == id) {
+            card.marks.placed = None;
         }
     }
     Ok(())
@@ -542,10 +542,13 @@ mod tests {
         let testing = project.columns[find(&project, "Testing").unwrap()].id;
         let cards = project.cards.len();
         project.cards[0].kind = Kind::Working;
-        project.cards[0].picked = Some(testing);
+        project.cards[0].marks.placed = Some(crate::card_tools::Placed {
+            column: testing,
+            over: Kind::Working,
+        });
         remove(&mut project, "Testing").unwrap();
         assert_eq!(project.cards.len(), cards);
-        assert_eq!(project.cards[0].picked, None);
+        assert_eq!(project.cards[0].marks.placed, None);
         assert_eq!(
             project
                 .column_for(&project.cards[0])

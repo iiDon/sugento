@@ -104,7 +104,11 @@ pub fn tell(project: &mut Project, card_id: u64, event: &Event) {
 /// What a GitHub answer says happened to the repo's cards.
 fn found(project: &Project, repo: usize, prs: &[PrInfo], now: u64) -> Vec<(u64, Event)> {
     let mut events = Vec::new();
-    for card in project.cards.iter().filter(|c| c.repo == repo && !c.merged) {
+    for card in project
+        .cards
+        .iter()
+        .filter(|c| c.repo == repo && !c.is_over())
+    {
         let Some(worker) = project.agent(card.worker) else {
             continue;
         };
@@ -212,7 +216,7 @@ mod tests {
             told: Vec::new(),
             metrics: Default::default(),
             design: Default::default(),
-            picked: None,
+            marks: Default::default(),
         }];
         project
     }

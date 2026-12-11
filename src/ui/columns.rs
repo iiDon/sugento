@@ -100,32 +100,29 @@ pub(super) fn lanes<'a>(
 }
 
 /// A column's content as it comes, goes or moves: clipped to what has grown,
-/// faded in, and `slide` pixels away from its place.
+/// faded in, and `slide` pixels away from its place. The wrapping is the same
+/// when nothing moves, so the cards keep their scroll position.
 pub(super) fn frame<'a>(app: &App, content: El<'a>, lane: &Lane<'_>, slide: f32) -> El<'a> {
-    let content: El<'a> = if lane.grow < 1.0 {
-        let alpha = 1.0 - lane.grow;
-        let cover =
-            container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
-                background: Some(iced::Background::Color(PANEL.scale_alpha(alpha))),
-                ..container::Style::default()
-            });
-        container(stack![content, cover])
-            .width(z(lane.now()))
-            .height(Fill)
-            .clip(true)
-            .into()
-    } else {
-        content
-    };
+    let growing = lane.grow < 1.0;
+    let alpha = 1.0 - lane.grow;
+    let cover = container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
+        background: Some(iced::Background::Color(PANEL.scale_alpha(alpha))),
+        ..container::Style::default()
+    });
+    let mut clipped = container(stack![content, cover]).height(Fill).clip(growing);
+    if growing {
+        clipped = clipped.width(z(lane.now()));
+    }
     // Floating things are drawn above everything, so a popup stops them.
     let covered = app.popup().is_some() || app.agent_popup().is_some();
-    if slide.abs() < 0.5 || covered {
-        content
+    let slide = if slide.abs() < 0.5 || covered {
+        0.0
     } else {
-        float(content)
-            .translate(move |_, _| iced::Vector::new(slide, 0.0))
-            .into()
-    }
+        slide
+    };
+    float(clipped)
+        .translate(move |_, _| iced::Vector::new(slide, 0.0))
+        .into()
 }
 
 /// How far each column is from its place after a reorder, in screen pixels.
@@ -286,6 +283,20 @@ pub(super) fn spans(lanes: &[Lane<'_>], origins: &[f32]) -> Vec<Span> {
         .collect()
 }
 
+/// The columns that wait for the user: those that hold cards, or all of them
+/// when none does.
+fn asking(project: &Project, repos: &[usize], lanes: &[Lane<'_>]) -> Vec<u64> {
+    let mut asking: Vec<u64> = lanes
+        .iter()
+        .filter(|l| !l.closing && l.column.kind == crate::model::Kind::NeedsYou)
+        .map(|l| l.column.id)
+        .collect();
+    if asking.iter().any(|&id| cards_in(project, repos, id) > 0) {
+        asking.retain(|&id| cards_in(project, repos, id) > 0);
+    }
+    asking
+}
+
 /// A chip for each column: name and count. The ones in the window are lit; a
 /// click jumps to one.
 fn chips<'a>(
@@ -386,15 +397,7 @@ pub(super) fn around<'a>(
     };
     let covered = app.popup().is_some() || app.agent_popup().is_some();
     let needs = call_counts(project, repos)[0];
-    // The columns that wait for the user, those that hold cards first.
-    let mut asking: Vec<u64> = lanes
-        .iter()
-        .filter(|l| !l.closing && l.column.kind == crate::model::Kind::NeedsYou)
-        .map(|l| l.column.id)
-        .collect();
-    if asking.iter().any(|&id| cards_in(project, repos, id) > 0) {
-        asking.retain(|&id| cards_in(project, repos, id) > 0);
-    }
+    let asking = asking(project, repos, lanes);
     let wanted: Vec<Span> = spans
         .iter()
         .filter(|s| asking.contains(&s.id))
@@ -447,4 +450,68 @@ pub(super) fn around<'a>(
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Kind, default_columns};
+
+    fn lanes(columns: &[BoardColumn]) -> Vec<Lane<'_>> {
+        columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| Lane {
+                column,
+                folded: false,
+                x: at as f32 * 301.0,
+                width: 300.0,
+                grow: 1.0,
+                closing: false,
+            })
+            .collect()
+    }
+
+    /// Two columns for questions, and one card in the second of them.
+    fn project() -> Project {
+        let mut project = crate::demo::state().projects.remove(0);
+        project.columns = default_columns();
+        project.columns.push(BoardColumn {
+            id: 6,
+            name: "Waiting for review".to_owned(),
+            ..project.columns[2].clone()
+        });
+        project.cards.truncate(1);
+        let card = &mut project.cards[0];
+        card.kind = Kind::NeedsYou;
+        card.marks = Default::default();
+        card.marks.placed = Some(crate::card_tools::Placed {
+            column: 6,
+            over: Kind::NeedsYou,
+        });
+        project
+    }
+
+    #[test]
+    fn the_marker_points_at_the_column_that_holds_the_cards() {
+        let mut project = project();
+        let repos = [project.cards[0].repo];
+        assert_eq!(cards_in(&project, &repos, 6), 1);
+        assert_eq!(cards_in(&project, &repos, 3), 0);
+        assert_eq!(cards_in(&project, &[], 6), 0);
+        assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [6]);
+        // Without cards, any column for questions will do.
+        project.cards.clear();
+        assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [3, 6]);
+    }
+
+    #[test]
+    fn each_board_has_a_span_for_each_column_that_stays() {
+        let columns = default_columns();
+        let mut lanes = lanes(&columns[..2]);
+        lanes[1].closing = true;
+        let spans = spans(&lanes, &[10.0, 1000.0]);
+        let found: Vec<(u64, f32, f32)> = spans.iter().map(|s| (s.id, s.left, s.right)).collect();
+        assert_eq!(found, [(1, 10.0, 310.0), (1, 1000.0, 1300.0)]);
+    }
 }

@@ -42,6 +42,9 @@ pub enum Verb {
     AddRepo,
     /// Any change to the board's columns.
     Columns,
+    FinishCard,
+    ReopenCard,
+    MoveCard,
 }
 
 impl Verb {
@@ -61,6 +64,9 @@ impl Verb {
             | Action::RenameColumn { .. }
             | Action::MoveColumn { .. }
             | Action::RemoveColumn { .. } => Self::Columns,
+            Action::FinishCard { .. } => Self::FinishCard,
+            Action::ReopenCard { .. } => Self::ReopenCard,
+            Action::MoveCard { .. } => Self::MoveCard,
         }
     }
 }
@@ -80,7 +86,7 @@ use Reach::{No, OwnCard, OwnRepo, Yes};
 
 /// Columns: orchestrator, team lead, worker.
 #[rustfmt::skip]
-pub const MAY: [(Verb, [Reach; 3]); 10] = [
+pub const MAY: [(Verb, [Reach; 3]); 13] = [
     (Verb::Tell,       [Yes, Yes,     Yes]),
     (Verb::AskUser,    [Yes, Yes,     Yes]),
     (Verb::Report,     [No,  Yes,     OwnCard]),
@@ -91,6 +97,9 @@ pub const MAY: [(Verb, [Reach; 3]); 10] = [
     (Verb::UpdateStep, [Yes, OwnRepo, OwnCard]),
     (Verb::AddRepo,    [Yes, No,      No]),
     (Verb::Columns,    [Yes, No,      No]),
+    (Verb::FinishCard, [Yes, OwnRepo, No]),
+    (Verb::ReopenCard, [Yes, OwnRepo, No]),
+    (Verb::MoveCard,   [Yes, OwnRepo, No]),
 ];
 
 /// Who may `tell` whom. Rows: the sender; columns: orchestrator, team lead,
@@ -131,6 +140,9 @@ pub fn may(role: &Role, verb: Verb) -> Result<(), &'static str> {
         Verb::AddRepo => "Only the orchestrator can add a repo.",
         Verb::Columns => "Only the orchestrator changes the columns.",
         Verb::Done => "Only workers use `done`.",
+        Verb::FinishCard | Verb::ReopenCard | Verb::MoveCard => {
+            "Only team leads and the orchestrator move, end or reopen cards."
+        }
         Verb::Report => {
             "You report to nobody. Answer the user in your reply, or `tell` another agent."
         }
@@ -168,6 +180,9 @@ mod tests {
             (Verb::UpdateStep, Yes, OwnRepo, OwnCard),
             (Verb::AddRepo, Yes, No, No),
             (Verb::Columns, Yes, No, No),
+            (Verb::FinishCard, Yes, OwnRepo, No),
+            (Verb::ReopenCard, Yes, OwnRepo, No),
+            (Verb::MoveCard, Yes, OwnRepo, No),
         ];
         assert_eq!(rows.len(), MAY.len());
         for (verb, chief, lead, worker) in rows {
