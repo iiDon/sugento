@@ -884,7 +884,10 @@ fn sidebar(app: &App) -> El<'_> {
                 .into()
         } else {
             scrollable(column![list, cards].spacing(12))
-                .spacing(6)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ))
+                .spacing(2)
                 .height(Fill)
                 .into()
         }
