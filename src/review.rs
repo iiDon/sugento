@@ -561,6 +561,7 @@ impl App {
             session: None,
             prompt: prompts::reviewer(facts.number, card.issue),
             full_access: project.full_access,
+            mcp: None,
         };
         let note = format!("{} is reviewing #{}.", spec.label(), facts.number);
         if let Some(agent) = project.agent_mut(author) {

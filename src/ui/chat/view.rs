@@ -17,9 +17,9 @@ use super::tools;
 use super::window::{self, Jump, Key, Reading, View};
 use crate::chatlog;
 use crate::icons::{Icon, icon};
-use crate::model::{Agent, AgentId, Entry, Project, Role, Who};
+use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Who};
 use crate::status::State as Status;
-use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, panel, solid};
+use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid};
 use crate::ui::{
     El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing,
 };
@@ -150,10 +150,10 @@ pub fn keep(app: &mut App) -> Task<Message> {
             })
         }
         // Just scrolled up, or the mark is gone: start from the newest.
-        _ => list.keys.last().map(|&mark| Reading {
+        _ => list.anchor().map(|at| Reading {
             agent: agent.id,
-            mark,
-            under: below,
+            mark: list.keys[at],
+            under: under(at),
         }),
     };
     let jumping = view.jumping(agent.id).is_some();
@@ -475,26 +475,26 @@ impl<'a> List<'a> {
             .collect()
     }
 
-    /// Where a click on a quote of this message goes, when it is listed.
-    fn target(&self, me: &Agent, quote: &Quote) -> Option<Key> {
-        let Quote::Message {
-            holder,
-            entry,
-            from,
-            ..
-        } = quote
-        else {
+    /// The newest item that never folds away: the agent's own replies and
+    /// steps can, once the turn ends.
+    fn anchor(&self) -> Option<usize> {
+        self.items.iter().rposition(|item| {
+            self.row(item)
+                .is_some_and(|row| row.kind != Kind::Message || row.sender == Party::User)
+        })
+    }
+
+    /// Where a click on a quote of the mail `mail` goes, when it is listed.
+    fn target(&self, me: &Agent, mail: MailId, quote: &Quote) -> Option<Key> {
+        let Quote::Message { holder, entry, .. } = quote else {
             return None;
         };
+        // Mail sent from here is another chat's entry, and entry ids are per
+        // chat: only its mail id names it.
         let key = if *holder == me.id {
             Key::Entry(*entry)
-        } else if *from == Party::Agent(&me.name) {
-            let sent = self.sent.iter().find(|row| {
-                row.entry.is_some_and(|e| e.id == *entry) && matches!(row.receiver, Party::Agent(_))
-            })?;
-            Key::Sent(sent.mail?)
         } else {
-            return None;
+            Key::Sent(mail)
         };
         self.keys.contains(&key).then_some(key)
     }
@@ -575,7 +575,7 @@ pub fn log<'a>(
                 };
                 let quote = said.reply_to.map(|mail| {
                     let quote = quoted(project, mail);
-                    let target = list.target(agent, &quote);
+                    let target = list.target(agent, mail, &quote);
                     (quote, target)
                 });
                 let above = at.checked_sub(1).and_then(|at| list.row(&list.items[at]));
@@ -648,7 +648,7 @@ pub fn log<'a>(
             .align_y(Center),
         )
         .padding([6, 12])
-        .style(solid(CARD))
+        .style(solid(mix(CARD, VIOLET, 0.4)))
         .on_press(Message::Chat(Event::Latest));
         container(back)
             .center_x(Fill)
@@ -758,11 +758,37 @@ mod tests {
         let _ = keep(&mut app);
         let _ = keep(&mut app);
         assert_eq!(from_end(&app), 500.0);
+        say(&mut app, Who::From("lead:web".to_owned()));
+        let _ = keep(&mut app);
+        let after = from_end(&app);
+        assert!(after > 500.0);
+        // A reply under that moves the place too.
         say(&mut app, Who::Agent);
         let _ = keep(&mut app);
-        assert!(from_end(&app) > 500.0);
+        assert!(from_end(&app) > after);
         say(&mut app, Who::User);
         let _ = keep(&mut app);
         assert_eq!(from_end(&app), 0.0);
+    }
+
+    #[test]
+    fn a_quote_of_sent_mail_goes_to_that_mail() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let (one, two) = (project.agents[1].id, project.agents[2].id);
+        project.deliver(one, "chief", "For the first");
+        let first = project.last_mail;
+        project.deliver(two, "chief", "For the second");
+        let second = project.last_mail;
+        // The two receivers number their entries alike.
+        let ids = [1, 2].map(|at| project.agents[at].transcript.last().unwrap().id);
+        assert_eq!(ids[0], ids[1]);
+        let mut app = crate::tests::test_app();
+        app.chat_rows = Some(View::default());
+        let chief = &project.agents[0];
+        let list = List::new(&app, &project, chief);
+        for mail in [first, second] {
+            let found = list.target(chief, mail, &quoted(&project, mail));
+            assert_eq!(found, Some(Key::Sent(mail)));
+        }
     }
 }
