@@ -85,7 +85,12 @@ fn acquire_with(
             }
         }
         // Only a readable "pid, start time" with that process alive counts.
-        let seen = std::fs::read_to_string(&path).ok();
+        let Ok(seen) = std::fs::read_to_string(&path) else {
+            // Gone (the owner just left) or not readable right now: nothing
+            // is removed; try to create it again.
+            continue;
+        };
+        let seen = Some(seen);
         let owner = seen.as_deref().and_then(|text| {
             let mut lines = text.lines();
             let pid: u32 = lines.next()?.trim().parse().ok()?;
@@ -288,12 +293,6 @@ mod tests {
 
     fn read(dir: &Path) -> String {
         std::fs::read_to_string(dir.join(NAME)).unwrap()
-    }
-
-    #[test]
-    fn dev_and_test_builds_use_the_dev_folder() {
-        let name = crate::store::folder_name();
-        assert_eq!(name, "Sugento-dev");
     }
 
     #[test]

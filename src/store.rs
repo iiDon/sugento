@@ -12,9 +12,13 @@ use crate::model::{self, State};
 /// away from the real data. A debug or test build without it uses
 /// `Sugento-dev`, never the real `Sugento` folder.
 pub fn folder() -> Option<PathBuf> {
-    match std::env::var_os("SUGENTO_HOME") {
+    folder_in(std::env::var_os("SUGENTO_HOME"), dirs::config_dir())
+}
+
+fn folder_in(home: Option<std::ffi::OsString>, config: Option<PathBuf>) -> Option<PathBuf> {
+    match home {
         Some(home) => Some(PathBuf::from(home)),
-        None => Some(dirs::config_dir()?.join(folder_name())),
+        None => Some(config?.join(folder_name())),
     }
 }
 
@@ -149,6 +153,21 @@ fn back_up(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::model::{Kind, Role, Who};
+
+    #[test]
+    fn debug_build_without_a_home_uses_the_dev_folder_never_the_real_one() {
+        let config = Some(PathBuf::from("cfg"));
+        assert_eq!(
+            folder_in(None, config.clone()),
+            Some(PathBuf::from("cfg").join("Sugento-dev"))
+        );
+        // An explicit folder is used as given.
+        assert_eq!(
+            folder_in(Some("mine".into()), config),
+            Some(PathBuf::from("mine"))
+        );
+        assert_eq!(folder_in(None, None), None);
+    }
 
     /// A new, empty folder for one test.
     fn temp_folder(name: &str) -> PathBuf {
