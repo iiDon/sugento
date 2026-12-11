@@ -3370,7 +3370,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     } else if matches!(agent.role, Role::Worker { .. })
         && agent.ready
         && !agent.inbox.is_empty()
-        && crate::resume::may_start(agent)
+        && !agent.resume.paused()
     {
         log = log.push(
             row![

@@ -127,10 +127,6 @@ pub struct Agent {
     /// The message being written right now, shown while it streams in.
     #[serde(skip)]
     pub live: String,
-    /// The user pressed Stop or cancelled its task. Nothing starts it again
-    /// but a message from the user; see `resume::may_start`.
-    #[serde(default)]
-    pub stopped_by_user: bool,
     #[serde(default)]
     pub resume: crate::resume::Resume,
 }
@@ -154,7 +150,6 @@ impl Agent {
             activity: String::new(),
             turn_text: String::new(),
             live: String::new(),
-            stopped_by_user: false,
             resume: Default::default(),
         }
     }

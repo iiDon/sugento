@@ -2405,7 +2405,7 @@ impl App {
                 let Some(pi) = self.state.current else {
                     return Task::none();
                 };
-                self.stop_by_user(pi, id);
+                self.stop_turn(pi, id, "Stopped by you.");
                 self.after_change(pi)
             }
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
@@ -2446,7 +2446,6 @@ impl App {
                     worker.busy = false;
                     worker.inbox.clear();
                     worker.activity.clear();
-                    resume::user_stopped(worker);
                     worker.push(Who::System, "Task cancelled by you. Stopped.");
                 }
                 // The lead checks whether that is safe and reports upward;
@@ -2858,7 +2857,7 @@ impl App {
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
-            resume::user_wrote(agent);
+            agent.resume.wake();
         }
         // An answer from the user clears "Needs you" on that worker's card.
         for card in project.cards.iter_mut().filter(|c| c.worker == id) {
@@ -2867,14 +2866,6 @@ impl App {
         }
         project.deliver(id, "user", text);
         self.after_change_steering(pi, steered.then_some(id))
-    }
-
-    /// The user pressed Stop.
-    fn stop_by_user(&mut self, pi: usize, id: AgentId) {
-        self.stop_turn(pi, id, "Stopped by you.");
-        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
-            resume::user_stopped(agent);
-        }
     }
 
     /// Stops an agent's running turn and says why in its chat.
@@ -2888,6 +2879,7 @@ impl App {
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
+            agent.resume.stopped = true;
             agent.resume.paused_until = 0;
             agent.push(Who::System, why);
         }
@@ -2933,7 +2925,7 @@ impl App {
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
-            if agent.busy || !agent.ready || agent.inbox.is_empty() || !resume::may_start(agent) {
+            if agent.busy || !agent.ready || agent.inbox.is_empty() || agent.resume.paused() {
                 continue;
             }
             let steered = first == Some(index);
