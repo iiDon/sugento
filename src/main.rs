@@ -282,10 +282,13 @@ fn main() -> iced::Result {
     let _lock = match folder.filter(|_| !demo).map(|f| lock::acquire(&f)) {
         Some(Err(message)) => {
             eprintln!("{message}");
-            rfd::MessageDialog::new()
-                .set_title("Sugento")
-                .set_description(&message)
-                .show();
+            // Tests set this so the refusal does not wait for a click.
+            if std::env::var_os("SUGENTO_NO_DIALOG").is_none() {
+                rfd::MessageDialog::new()
+                    .set_title("Sugento")
+                    .set_description(&message)
+                    .show();
+            }
             return Ok(());
         }
         Some(Ok(lock::Taken::Without(text))) => {
@@ -296,6 +299,14 @@ fn main() -> iced::Result {
         Some(Ok(taken)) => taken.lock(),
         None => None,
     };
+    // Only the app that holds the lock logs its end. A refused app returned above.
+    if !demo {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            store::log_exit(&format!("panic: {info}"));
+            before(info);
+        }));
+    }
     iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
@@ -3117,6 +3128,7 @@ impl App {
             }
             Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
+                store::log_exit("clean quit");
                 self.halt_all();
                 exit_when_ended()
             }
