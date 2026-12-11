@@ -1057,7 +1057,7 @@ fn slot_of(
     let lanes: Vec<Lane> = project
         .lanes
         .iter()
-        .filter(|l| l.shown)
+        .filter(|l| project.shows(l))
         .map(|l| l.column)
         .collect();
     let (lane_width, per_row) = lane_size(board_width, lanes.len());
@@ -1343,7 +1343,13 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // Remember the zoom at which every board would fit side by side
         // and in height, for the Fit button.
         let needed = boards_count * MIN_BOARD + (boards_count - 1.0) * GAP;
-        let rows = if project.lanes.iter().filter(|lane| lane.shown).count() > 2 {
+        let rows = if project
+            .lanes
+            .iter()
+            .filter(|lane| project.shows(lane))
+            .count()
+            > 2
+        {
             2.0
         } else {
             1.0
@@ -1352,7 +1358,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let all_lanes = project
             .lanes
             .iter()
-            .filter(|lane| lane.shown)
+            .filter(|lane| project.shows(lane))
             .count()
             .max(1) as f32;
         let room_w = size.width - 2.0 * PAD;
@@ -1373,7 +1379,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let lanes = project
             .lanes
             .iter()
-            .filter(|lane| lane.shown)
+            .filter(|lane| project.shows(lane))
             .count()
             .max(1);
         let (_, per_row) = lane_size(board_width, lanes);
@@ -1982,7 +1988,11 @@ fn board<'a>(
         .lead_of(repo)
         .map(|lead| app.landing(lead.id))
         .unwrap_or(0.0);
-    let shown: Vec<&'a LaneSetup> = project.lanes.iter().filter(|lane| lane.shown).collect();
+    let shown: Vec<&'a LaneSetup> = project
+        .lanes
+        .iter()
+        .filter(|lane| project.shows(lane))
+        .collect();
     let (lane_width, per_row) = lane_size(board_width, shown.len());
     // `corners` says which top corners of the board this lane touches, so
     // its title bar follows the round frame; `last` lanes take what is left.
@@ -2227,7 +2237,11 @@ fn plain_items<'a>(
 fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     iced::widget::responsive(move |size| {
         let repos = shown_repos(app, project);
-        let shown: Vec<&'a LaneSetup> = project.lanes.iter().filter(|lane| lane.shown).collect();
+        let shown: Vec<&'a LaneSetup> = project
+            .lanes
+            .iter()
+            .filter(|lane| project.shows(lane))
+            .collect();
         let count = shown.len().max(1) as f32;
         // Width of one lane, before zoom; one pixel between lanes is a line.
         let lane_width = ((size.width - (count - 1.0)) / count / z(1.0)).max(1.0);
@@ -2983,6 +2997,16 @@ fn card_popup<'a>(
                 .on_press(Message::Merge(item.id)),
         );
     }
+    if item.closed
+        && let Some(agent) = worker
+    {
+        actions = actions.push(
+            button(labeled(Icon::Refresh, "Retry", BLUE))
+                .padding([9, 12])
+                .style(ghost(true))
+                .on_press(Message::Retry(agent.id)),
+        );
+    }
     actions = actions.push(space::horizontal());
     if !item.merged {
         // Stops the worker and tells the team lead. Asks once before.
@@ -3468,7 +3492,10 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .align_y(Center),
         );
     }
-    if matches!(status, Status::Failed(_) | Status::StoppedEarly(_)) {
+    if matches!(
+        status,
+        Status::Failed(_) | Status::StoppedEarly(_) | Status::Closed
+    ) {
         log = log.push(
             column![
                 text(status.text(offset())).size(12).color(ORANGE),

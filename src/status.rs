@@ -3,9 +3,10 @@
 //! `derive` is pure: it only looks at the facts it is given. The rest of this
 //! file collects those facts from a project.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-use crate::model::{Agent, AgentId, Card, Column, PrInfo, Project, Role, Who, now};
+use crate::model::{Agent, Card, Column, PrInfo, Project, Role, Who, now};
 
 /// A finished worker's pull request is looked for this long before the task
 /// counts as done without one.
@@ -420,45 +421,172 @@ pub fn clear_stale(project: &mut Project) {
     }
 }
 
-/// Closes every card whose folder was removed and lets its worker go, so no
-/// turn is ever started there. Returns the workers that went.
-pub fn close_gone(project: &mut Project) -> Vec<AgentId> {
-    let mut gone = Vec::new();
-    for card in &mut project.cards {
-        if card.merged || card.worktree.as_os_str().is_empty() {
-            continue;
-        }
-        // A folder that is still being made is not "removed". A repo that is
-        // not reachable (say, a disconnected drive) says nothing either.
-        let made = project
-            .agents
-            .iter()
-            .any(|a| a.id == card.worker && a.ready);
-        let repo = project.repos.get(card.repo);
-        if !made || card.worktree.is_dir() || !repo.is_some_and(|r| Path::is_dir(&r.path)) {
-            continue;
-        }
-        card.closed = true;
-        // A closed card rests with the merged ones.
-        card.merged = true;
-        card.needs_user = false;
-        card.updated = now();
-        gone.push((card.worker, card.id, card.repo, card.title.clone()));
+/// A folder must stay missing this long, over two checks, to close its card.
+const GONE_AFTER: u64 = 180;
+
+/// What a look at a card's folder found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    There,
+    Missing,
+    /// The repo cannot be reached (say, an unplugged drive), so this says
+    /// nothing about the folder.
+    Unknown,
+}
+
+/// Looks at one folder. This reads the disk: never call it on the UI thread.
+pub fn look(worktree: &Path, repo: &Path) -> Seen {
+    match std::fs::metadata(worktree) {
+        Ok(found) if found.is_dir() => Seen::There,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Seen::Unknown,
+        _ if repo.is_dir() => Seen::Missing,
+        _ => Seen::Unknown,
     }
-    for (_, card, repo, title) in &gone {
-        // Like a removed card: its queued task is not started again.
-        crate::queue::cancel(project, *card);
-        if let Some(lead) = project.lead_of(*repo).map(|a| a.id) {
-            let text = format!("The task \"{title}\" was closed: its folder was removed.");
-            if let Some(lead) = project.agent_mut(lead) {
-                lead.notes.push(format!("[from system] {text}"));
-                lead.push(Who::System, text);
+}
+
+/// The folders to look at, as (worktree, repo): those of unfinished cards,
+/// and of closed ones, which may come back.
+pub fn folders(project: &Project) -> Vec<(PathBuf, PathBuf)> {
+    project
+        .cards
+        .iter()
+        .filter(|c| c.closed || unfinished(project, c))
+        .filter_map(|c| Some((c.worktree.clone(), project.repos.get(c.repo)?.path.clone())))
+        .collect()
+}
+
+/// A card with a worker and a folder, whose task is still going on. Only such
+/// a card can be closed.
+fn unfinished(project: &Project, card: &Card) -> bool {
+    !card.merged
+        && !card.done
+        && card.pr.as_ref().is_none_or(|pr| pr.state != "MERGED")
+        && !card.worktree.as_os_str().is_empty()
+        // A folder that is still being made is not "removed".
+        && project.agent(card.worker).is_some_and(|a| a.ready)
+        && !matches!(of_card(project, card), State::Done { .. })
+}
+
+/// Takes in what the last look at the folders found. A card closes when its
+/// folder was missing on two checks some minutes apart and its worker is not
+/// running; it opens again when the folder is back. The worker and its chat
+/// stay either way. `missing` remembers when each folder was first missed.
+pub fn check_folders(
+    project: &mut Project,
+    seen: &HashMap<PathBuf, Seen>,
+    missing: &mut HashMap<PathBuf, u64>,
+    now: u64,
+) {
+    for index in 0..project.cards.len() {
+        let card = &project.cards[index];
+        let (id, closed) = (card.id, card.closed);
+        match seen.get(&card.worktree) {
+            Some(Seen::There) => {
+                missing.remove(&card.worktree);
+                if closed {
+                    reopen(project, id);
+                }
+            }
+            Some(Seen::Unknown) => {
+                missing.remove(&card.worktree);
+            }
+            Some(Seen::Missing) => {
+                let first = *missing.entry(card.worktree.clone()).or_insert(now);
+                let running = project.agent(card.worker).is_some_and(|a| a.busy);
+                if !closed
+                    && !running
+                    && now.saturating_sub(first) >= GONE_AFTER
+                    && unfinished(project, card)
+                {
+                    close(project, id);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// Archives a card: it rests with the finished ones and runs no turns.
+fn close(project: &mut Project, id: u64) {
+    let Some(card) = project.cards.iter_mut().find(|c| c.id == id) else {
+        return;
+    };
+    card.closed = true;
+    // A closed card rests with the merged ones.
+    card.merged = true;
+    card.needs_user = false;
+    card.updated = now();
+    let (repo, issue, title) = (card.repo, card.issue, card.title.clone());
+    // Like a removed card: its queued task is not started again. Remember
+    // whether that was our doing, to undo it later.
+    let cancelled = |project: &Project| {
+        project
+            .queue
+            .iter()
+            .any(|i| i.repo == repo && Some(i.issue) == issue && i.cancelled)
+    };
+    let before = cancelled(project);
+    crate::queue::cancel(project, id);
+    let ours = !before && cancelled(project);
+    if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
+        card.reopen_issue = ours;
+    }
+    tell_lead(
+        project,
+        repo,
+        format!("The task \"{title}\" was closed: its folder was removed."),
+    );
+}
+
+/// Undoes a close. False when another worker has its task or folder now.
+pub fn reopen(project: &mut Project, id: u64) -> bool {
+    let Some(card) = project.cards.iter().find(|c| c.id == id && c.closed) else {
+        return false;
+    };
+    let (repo, issue, title) = (card.repo, card.issue, card.title.clone());
+    let taken = project.agent(card.worker).is_none()
+        || project.cards.iter().any(|other| {
+            other.id != id
+                && !other.merged
+                && (other.worktree == card.worktree
+                    || (other.repo == repo && issue.is_some() && other.issue == issue))
+        });
+    if taken {
+        return false;
+    }
+    let (worker, ours) = (card.worker, card.reopen_issue);
+    if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
+        card.closed = false;
+        card.merged = false;
+        card.reopen_issue = false;
+        card.updated = now();
+    }
+    if ours {
+        for item in &mut project.queue {
+            if item.repo == repo && Some(item.issue) == issue {
+                item.cancelled = false;
+                item.card = Some(id);
             }
         }
     }
-    let workers: Vec<AgentId> = gone.into_iter().map(|(worker, ..)| worker).collect();
-    project.agents.retain(|a| !workers.contains(&a.id));
-    workers
+    if let Some(agent) = project.agent_mut(worker) {
+        agent.error.clear();
+    }
+    tell_lead(
+        project,
+        repo,
+        format!("The task \"{title}\" is open again."),
+    );
+    true
+}
+
+fn tell_lead(project: &mut Project, repo: usize, text: String) {
+    if let Some(lead) = project.lead_of(repo).map(|a| a.id)
+        && let Some(lead) = project.agent_mut(lead)
+    {
+        lead.notes.push(format!("[from system] {text}"));
+        lead.push(Who::System, text);
+    }
 }
 
 #[cfg(test)]
@@ -773,28 +901,178 @@ mod tests {
         );
     }
 
-    // Rule 4, and the real case of #63: the folders of workers were removed.
-    #[test]
-    fn a_card_whose_folder_is_gone_closes_itself() {
-        let repo = std::env::temp_dir();
+    /// A real folder to stand for the repo, so it counts as reachable.
+    fn board() -> (Project, u64) {
         let mut project = crate::demo::state().projects.remove(0);
-        project.repos[0].path = repo.clone();
-        let card = &project.cards[0];
+        project.repos[0].path = std::env::temp_dir();
+        let card = &mut project.cards[0];
+        card.repo = 0;
+        card.pr = None;
+        card.done = false;
+        card.worktree = std::env::temp_dir().join("sugento-no-such-folder");
         let (id, worker) = (card.id, card.worker);
-        project.cards[0].worktree = repo.join("sugento-no-such-folder");
-        project.cards[0].needs_user = true;
+        let agent = project.agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.push(Who::Agent, "I read the code.");
+        (project, id)
+    }
 
-        assert_eq!(close_gone(&mut project), [worker]);
-        // No worker is left to start a turn in the missing folder.
-        assert!(project.agent(worker).is_none());
+    fn card(project: &Project, id: u64) -> &Card {
+        project.cards.iter().find(|c| c.id == id).unwrap()
+    }
+
+    /// One check of all folders at time `at`.
+    fn check(project: &mut Project, missing: &mut HashMap<PathBuf, u64>, at: u64) {
+        let seen = folders(project)
+            .into_iter()
+            .map(|(worktree, repo)| {
+                let found = look(&worktree, &repo);
+                (worktree, found)
+            })
+            .collect();
+        check_folders(project, &seen, missing, at);
+    }
+
+    /// Checks twice, far enough apart to close.
+    fn check_twice(project: &mut Project) -> HashMap<PathBuf, u64> {
+        let mut missing = HashMap::new();
+        check(project, &mut missing, NOW);
+        check(project, &mut missing, NOW + GONE_AFTER);
+        missing
+    }
+
+    #[test]
+    fn a_card_closes_only_after_two_checks_minutes_apart() {
+        let (mut project, id) = board();
+        let mut missing = HashMap::new();
+        for at in [NOW, NOW + 1, NOW + GONE_AFTER - 1] {
+            check(&mut project, &mut missing, at);
+            assert!(!card(&project, id).closed);
+        }
+        check(&mut project, &mut missing, NOW + GONE_AFTER);
+        assert!(card(&project, id).closed);
+
         project.refresh_cards();
-        let card = project.cards.iter().find(|c| c.id == id).unwrap();
-        assert!(!card.needs_user);
-        assert_eq!(card.column, Column::Shipped);
-        assert_eq!(card.label, "Closed: its folder was removed");
+        let closed = card(&project, id);
+        assert!(!closed.needs_user);
+        assert_eq!(closed.column, Column::Shipped);
+        assert_eq!(closed.label, "Closed: its folder was removed");
+        // The worker and its chat stay.
+        let agent = project.agent(closed.worker).unwrap();
+        assert!(
+            agent
+                .transcript
+                .iter()
+                .any(|e| e.text == "I read the code.")
+        );
         // Its task is not counted as merged.
         assert!(!project.queue.iter().any(|i| i.card == Some(id) && i.merged));
-        assert!(close_gone(&mut project).is_empty());
+    }
+
+    #[test]
+    fn a_running_worker_is_not_closed() {
+        let (mut project, id) = board();
+        let worker = card(&project, id).worker;
+        project.agent_mut(worker).unwrap().busy = true;
+        check_twice(&mut project);
+        assert!(!card(&project, id).closed);
+        project.agent_mut(worker).unwrap().busy = false;
+        check_twice(&mut project);
+        assert!(card(&project, id).closed);
+    }
+
+    #[test]
+    fn an_unreachable_repo_closes_nothing() {
+        let (mut project, id) = board();
+        let mut missing = HashMap::new();
+        check(&mut project, &mut missing, NOW);
+        project.repos[0].path = std::env::temp_dir().join("sugento-unplugged");
+        check(&mut project, &mut missing, NOW + GONE_AFTER);
+        assert!(!card(&project, id).closed);
+        // The drive is back: the count starts again.
+        project.repos[0].path = std::env::temp_dir();
+        check(&mut project, &mut missing, NOW + GONE_AFTER + 1);
+        assert!(!card(&project, id).closed);
+    }
+
+    #[test]
+    fn a_finished_card_is_left_alone() {
+        let finished: [fn(&mut Card); 3] = [
+            |c| c.done = true,
+            |c| c.merged = true,
+            |c| c.pr = Some(pr(|_| {})),
+        ];
+        for finish in finished {
+            let (mut project, id) = board();
+            finish(&mut project.cards[0]);
+            check_twice(&mut project);
+            assert!(!card(&project, id).closed);
+        }
+    }
+
+    #[test]
+    fn a_closed_card_opens_again_when_its_folder_is_back() {
+        let (mut project, id) = board();
+        let issue = card(&project, id).issue.unwrap();
+        crate::queue::started(&mut project, 0, issue, id);
+        let mut missing = check_twice(&mut project);
+        assert!(card(&project, id).closed);
+
+        let folder = card(&project, id).worktree.clone();
+        let seen = HashMap::from([(folder, Seen::There)]);
+        check_folders(&mut project, &seen, &mut missing, NOW + 999);
+        let open = card(&project, id);
+        assert!(!open.closed && !open.merged);
+        assert!(
+            !project
+                .queue
+                .iter()
+                .any(|i| i.issue == issue && i.cancelled)
+        );
+    }
+
+    // A state file of an older version, whose folders are all gone.
+    #[test]
+    fn no_chat_is_lost_when_old_cards_point_at_missing_folders() {
+        let mut state: crate::model::State =
+            serde_json::from_str(include_str!("testdata/state-0.10.13.json")).unwrap();
+        let mut closed = 0;
+        for project in &mut state.projects {
+            for repo in &mut project.repos {
+                repo.path = std::env::temp_dir();
+            }
+            let chats = |project: &Project| -> Vec<(u64, Vec<String>)> {
+                project
+                    .agents
+                    .iter()
+                    .map(|a| {
+                        let said = a.transcript.iter().map(|e| e.text.clone()).collect();
+                        (a.id, said)
+                    })
+                    .collect()
+            };
+            let before = chats(project);
+            let cards = project.cards.len();
+            // Its finished card is left alone.
+            check_twice(project);
+            assert!(!project.cards.iter().any(|c| c.closed));
+            // The same card, had it not been finished.
+            for card in &mut project.cards {
+                card.done = false;
+                card.pr = None;
+            }
+            check_twice(project);
+            project.refresh_cards();
+            closed += project.cards.iter().filter(|c| c.closed).count();
+            assert_eq!(project.cards.len(), cards);
+            // Only the leads got a new line about the closed cards.
+            for ((id, said), (after_id, after)) in before.iter().zip(chats(project)) {
+                assert_eq!(*id, after_id);
+                assert!(after.starts_with(said));
+            }
+            assert_eq!(project.agents.len(), before.len());
+        }
+        assert!(closed > 0, "the file must have cards that close");
     }
 
     // Rule 1: older versions flagged a failed turn as "needs your answer".

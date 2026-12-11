@@ -204,6 +204,7 @@ mod tests {
             fix_attempts: 0,
             merged: false,
             closed: false,
+            reopen_issue: false,
             told: Vec::new(),
         }];
         project

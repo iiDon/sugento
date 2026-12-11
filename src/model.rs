@@ -295,6 +295,9 @@ pub struct Card {
     /// rests with the finished cards.
     #[serde(default)]
     pub closed: bool,
+    /// Closing it cancelled its queued issue; opening it again undoes that.
+    #[serde(default)]
+    pub reopen_issue: bool,
     /// Events the lead and the orchestrator already heard about.
     #[serde(default)]
     pub told: Vec<String>,
@@ -432,6 +435,20 @@ impl Project {
     pub fn addresses(&self) -> String {
         let names: Vec<&str> = self.agents.iter().map(|a| a.name.as_str()).collect();
         names.join(", ")
+    }
+
+    /// Whether the board shows this column. Closed cards rest in Shipped, so
+    /// it shows while there is one, or they would be out of sight.
+    pub fn shows(&self, lane: &LaneSetup) -> bool {
+        lane.shown || lane.column == Column::Shipped && self.cards.iter().any(|c| c.closed)
+    }
+
+    /// A worker whose card closed itself. It keeps its chat but runs nothing.
+    pub fn archived(&self, agent: &Agent) -> bool {
+        let Role::Worker { card, .. } = agent.role else {
+            return false;
+        };
+        self.cards.iter().any(|c| c.id == card && c.closed)
     }
 
     /// Puts a message in an agent's inbox. Its next turn starts when it is free.

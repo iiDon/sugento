@@ -368,6 +368,8 @@ pub enum Message {
     Answer(AgentId, String),
     /// Try again after a failed or unfinished turn.
     Retry(AgentId),
+    /// A look at the cards' folders is done.
+    Folders(Vec<(PathBuf, status::Seen)>),
     OpenSettings,
     CloseSettings,
     SetName(String),
@@ -630,6 +632,10 @@ pub struct App {
     turns: HashMap<(usize, AgentId), Turn>,
     /// Number of the last turn started, so every turn has its own.
     last_turn: u64,
+    /// Card folders that are missing, and when each was first missed.
+    missing: HashMap<PathBuf, u64>,
+    /// The folders are being looked at right now.
+    looking: bool,
     /// What the scheduled check-ins remember.
     pub watch: heartbeat::Watch,
     /// `--demo`: sample data, nothing runs and nothing is saved.
@@ -712,6 +718,8 @@ impl App {
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
             last_turn: 0,
+            missing: HashMap::new(),
+            looking: false,
             demo,
         };
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
@@ -729,6 +737,9 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--plan") {
             app.page = Page::Plan;
+        }
+        if demo && std::env::args().any(|arg| arg == "--closed") {
+            app.selected = demo::close_one(&mut app.state.projects[0]);
         }
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
@@ -1358,7 +1369,9 @@ impl App {
         self.demo_step += 1;
         // Merged tasks leave the board a moment after their celebration.
         let now = model::now();
-        project.cards.retain(|c| !c.merged || now < c.updated + 3);
+        project
+            .cards
+            .retain(|c| !c.merged || c.closed || now < c.updated + 3);
         let count = |cards: &[Card], column: Column| {
             cards
                 .iter()
@@ -1533,6 +1546,7 @@ impl App {
                     fix_attempts: 0,
                     merged: false,
                     closed: false,
+                    reopen_issue: false,
                     told: Vec::new(),
                 });
                 self.births.push(Birth {
@@ -1617,9 +1631,8 @@ impl App {
                 }
                 // Some card states depend on time passing, so look again now and then.
                 if self.ticks.is_multiple_of(60) && !self.demo {
-                    for pi in 0..self.state.projects.len() {
-                        self.close_gone(pi);
-                        self.state.projects[pi].refresh_cards();
+                    for project in &mut self.state.projects {
+                        project.refresh_cards();
                     }
                 }
                 self.watch_cards();
@@ -1629,6 +1642,10 @@ impl App {
                     if task.units() > 0 {
                         return task;
                     }
+                }
+                // About twice a minute: are the cards' folders still there?
+                if self.ticks % 900 == 45 && !self.demo && !self.looking {
+                    return self.look_at_folders();
                 }
                 if self.ticks == 2 {
                     // Colour the window's title bar like the app.
@@ -2454,6 +2471,7 @@ impl App {
             Message::Send => self.send(),
             Message::Answer(id, text) => self.answer(id, &text),
             Message::Retry(id) => self.retry(id),
+            Message::Folders(seen) => self.on_folders(seen),
             Message::Stop(id) => {
                 let Some(pi) = self.state.current else {
                     return Task::none();
@@ -2941,6 +2959,23 @@ impl App {
         let Some(agent) = project.agent(id) else {
             return Task::none();
         };
+        if project.archived(agent) {
+            let card = project.cards.iter().find(|c| c.worker == id).map(|c| c.id);
+            if !card.is_some_and(|card| status::reopen(project, card)) {
+                self.notice = Some("Another worker has this task now.".to_owned());
+                return Task::none();
+            }
+            // Its folder may still be gone, so it is made again.
+            if let Some(agent) = project.agent_mut(id) {
+                agent.ready = false;
+            }
+            let remake = self.retry(id);
+            let carry_on = self.answer(id, "Please try again and finish your task.");
+            return Task::batch([remake, carry_on]);
+        }
+        let Some(agent) = project.agent(id) else {
+            return Task::none();
+        };
         let pr = project
             .cards
             .iter()
@@ -3085,25 +3120,56 @@ impl App {
         worktree
     }
 
-    /// Closes the cards whose folder was removed.
-    fn close_gone(&mut self, pi: usize) {
-        let Some(project) = self.state.projects.get_mut(pi) else {
-            return;
+    /// Looks at the cards' folders away from the UI thread: a slow or
+    /// unplugged drive must not freeze the window.
+    fn look_at_folders(&mut self) -> Task<Message> {
+        let folders: Vec<_> = self
+            .state
+            .projects
+            .iter()
+            .flat_map(status::folders)
+            .collect();
+        if folders.is_empty() {
+            return Task::none();
+        }
+        self.looking = true;
+        let look = move || {
+            folders
+                .into_iter()
+                .map(|(worktree, repo)| {
+                    let seen = status::look(&worktree, &repo);
+                    (worktree, seen)
+                })
+                .collect()
         };
-        for worker in status::close_gone(project) {
-            if let Some(turn) = self.turns.remove(&(pi, worker)) {
-                turn.handle.abort();
-            }
-            if self.selected == Some(worker) {
-                self.selected = self.state.projects[pi].chief().map(|a| a.id);
+        Task::perform(tokio::task::spawn_blocking(look), |seen| {
+            Message::Folders(seen.unwrap_or_default())
+        })
+    }
+
+    /// Closes or reopens cards by what the look at their folders found.
+    fn on_folders(&mut self, seen: Vec<(PathBuf, status::Seen)>) -> Task<Message> {
+        self.looking = false;
+        let seen: HashMap<_, _> = seen.into_iter().collect();
+        self.missing.retain(|folder, _| seen.contains_key(folder));
+        let now = model::now();
+        let mut tasks = Vec::new();
+        for pi in 0..self.state.projects.len() {
+            let project = &mut self.state.projects[pi];
+            let closed =
+                |project: &Project| project.cards.iter().map(|c| c.closed).collect::<Vec<_>>();
+            let before = closed(project);
+            status::check_folders(project, &seen, &mut self.missing, now);
+            if closed(project) != before {
+                tasks.push(self.after_change(pi));
             }
         }
+        Task::batch(tasks)
     }
 
     /// Starts a turn for every free agent that has messages waiting.
     /// An interrupted agent (`steered`) goes first and never waits.
     fn pump(&mut self, pi: usize, steered: Option<AgentId>) -> Task<Message> {
-        self.close_gone(pi);
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -3114,8 +3180,11 @@ impl App {
             if agent.busy || !agent.ready || agent.inbox.is_empty() || !resume::may_start(agent) {
                 continue;
             }
-            // No turn is ever started in a missing folder.
-            if !agent.cwd.as_os_str().is_empty() && !agent.cwd.is_dir() {
+            if project.archived(agent) {
+                continue;
+            }
+            // No turn is started in a folder the last look did not find.
+            if self.missing.contains_key(&agent.cwd) {
                 let why = format!("Its folder is missing: {}", agent.cwd.display());
                 project.agents[index].error = why;
                 continue;
@@ -3297,6 +3366,12 @@ impl App {
                         continue;
                     }
                     match project.resolve(&to) {
+                        Some(target)
+                            if project.agent(target).is_some_and(|a| project.archived(a)) =>
+                        {
+                            let note = format!("`{to}` is closed: its folder was removed.");
+                            agent_note(project, from, &note);
+                        }
                         Some(target) if target != from => {
                             project.deliver(target, &from_name, &text);
                             self.note_pulse(pi, from, target);
@@ -3577,7 +3652,8 @@ impl App {
         let mut shipped: Vec<(u64, u64)> = project
             .cards
             .iter()
-            .filter(|c| c.merged && c.repo == repo)
+            // Closed cards keep their chat, so they are never trimmed.
+            .filter(|c| c.merged && !c.closed && c.repo == repo)
             .map(|c| (c.updated, c.id))
             .collect();
         shipped.sort();
@@ -3938,6 +4014,7 @@ fn spawn_worker(
         fix_attempts: 0,
         merged: false,
         closed: false,
+        reopen_issue: false,
         told: Vec::new(),
     });
     agent_note(

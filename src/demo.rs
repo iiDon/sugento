@@ -95,9 +95,33 @@ fn add_states(project: &mut Project) {
             fix_attempts: 0,
             merged: false,
             closed: false,
+            reopen_issue: false,
             told: Vec::new(),
         });
     }
+}
+
+/// For `--demo --closed`: closes one card as if its folder was removed, and
+/// returns its worker, whose chat stays readable.
+pub fn close_one(project: &mut Project) -> Option<u64> {
+    let card = project.cards.first_mut()?;
+    card.closed = true;
+    card.merged = true;
+    card.needs_user = false;
+    card.pr = None;
+    let (worker, title) = (card.worker, card.title.clone());
+    let agent = project.agent_mut(worker)?;
+    agent.busy = false;
+    agent.needs_user = false;
+    agent.activity.clear();
+    agent.push(Who::From("lead".to_owned()), format!("Your task: {title}."));
+    agent.push(Who::Tool, "Reading the code");
+    agent.push(
+        Who::Agent,
+        "I found where the change goes and made the first half. The tests pass so far.",
+    );
+    project.refresh_cards();
+    Some(worker)
 }
 
 pub fn state() -> State {
@@ -302,6 +326,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             issue: Some(100 + card_id),
             merged: false,
             closed: false,
+            reopen_issue: false,
             told: Vec::new(),
             pr: (pr > 0).then(|| PrInfo {
                 number: pr,

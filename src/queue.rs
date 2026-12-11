@@ -161,6 +161,9 @@ fn slots(project: &Project) -> Slots {
             let Role::Worker { repo, card } = agent.role else {
                 return None;
             };
+            if project.archived(agent) {
+                return None;
+            }
             let failed = project
                 .cards
                 .iter()
