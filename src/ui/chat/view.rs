@@ -9,6 +9,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Fill, Size, Task};
 
+use super::filter::{self, Filter};
 use super::message::{self, Look};
 use super::row::{
     Id, Kind, Party, Quote, Row, live_text, quote as quoted, rows as rows_of, sent as sent_of,
@@ -46,6 +47,8 @@ pub enum Event {
     Jump(Key),
     /// Back to the newest message.
     Latest,
+    /// A click on a chip, to read one conversation.
+    Filter(Filter),
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -56,6 +59,16 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             Task::none()
         }
         Event::Latest => {
+            view.jump = None;
+            view.reading = None;
+            view.from_end = 0.0;
+            scroll_to(0.0)
+        }
+        Event::Filter(filter) => {
+            let Some(agent) = app.selected else {
+                return Task::none();
+            };
+            view.filter = (agent, filter);
             view.jump = None;
             view.reading = None;
             view.from_end = 0.0;
@@ -476,13 +489,26 @@ impl<'a> List<'a> {
         // Mail from before the entries that were dropped has nowhere to go.
         let dropped = entries.first().is_some_and(|entry| entry.id > 1);
         let before = places(entries, &mut sent, dropped);
-        let folds = tools::folds(&rows, agent.busy.then_some(agent.turn_started));
+        let filter = app.chat_rows.filter_of(agent.id);
+        // One conversation is only its messages: nothing to fold.
+        let folds = if *filter == Filter::All {
+            tools::folds(&rows, agent.busy.then_some(agent.turn_started))
+        } else {
+            vec![None; rows.len()]
+        };
         // What the user unfolded is remembered by entry id.
         let opened = |first: usize| {
             let key = entries[first].id as usize | chatlog::TURN;
             app.steps_open.contains(&(agent.id, key))
         };
-        let items = items(&rows, &before, &folds, opened);
+        let mut items = items(&rows, &before, &folds, opened);
+        if *filter != Filter::All {
+            items.retain(|item| match *item {
+                Item::Entry(at) => filter.shows(&rows[at]),
+                Item::Sent(at) => filter.shows(&sent[at]),
+                Item::Fold(_) | Item::Steps { .. } => false,
+            });
+        }
         let keys = items
             .iter()
             .map(|item| match *item {
@@ -570,6 +596,9 @@ pub fn log<'a>(
 ) -> El<'a> {
     let view = &app.chat_rows;
     let list = List::new(app, project, agent);
+    let partners = filter::partners(&list.rows, &list.sent);
+    let chips =
+        filter::chips(&partners, view.filter_of(agent.id)).unwrap_or_else(|| Space::new().into());
     let key_of = |at: usize| list.entry_key(at);
     let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
     let heights = list.heights(view, agent.id);
@@ -723,7 +752,7 @@ pub fn log<'a>(
     } else {
         Space::new().into()
     };
-    stack![list, over].into()
+    column![chips, stack![list, over]].into()
 }
 
 #[cfg(test)]

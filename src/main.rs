@@ -3135,6 +3135,7 @@ impl App {
                 let text = paste::with_images(&text, &paths);
                 self.images.clear();
                 self.input.clear();
+                self.chat_rows.show_mine();
                 self.editor = iced::widget::text_editor::Content::new();
                 self.answer(id, &text)
             }

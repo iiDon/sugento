@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
 
+use super::filter::Filter;
 use super::text::Texts;
 
 use crate::model::AgentId;
@@ -44,6 +45,8 @@ pub struct View {
     pub reading: Option<Reading>,
     /// What the words were last made for.
     pub synced: Option<(AgentId, u64, usize, u64)>,
+    /// The conversation picked with a chip, and in which agent's chat.
+    pub filter: (AgentId, Filter),
     /// The room under the newest item, as the last drawing had it.
     pub under: Cell<f32>,
 }
@@ -77,6 +80,7 @@ impl Default for View {
             jump: None,
             reading: None,
             synced: None,
+            filter: (0, Filter::All),
             under: Cell::new(0.0),
         }
     }
@@ -94,6 +98,21 @@ impl View {
 
     pub fn measured(&mut self, agent: AgentId, key: Key, height: f32) {
         self.heights.insert((agent, key), height);
+    }
+
+    /// What this chat is narrowed to.
+    pub fn filter_of(&self, agent: AgentId) -> &Filter {
+        match &self.filter {
+            (id, filter) if *id == agent => filter,
+            _ => &Filter::All,
+        }
+    }
+
+    /// The user wrote: a conversation with another agent would hide it.
+    pub fn show_mine(&mut self) {
+        if matches!(self.filter.1, Filter::With(_)) {
+            self.filter.1 = Filter::All;
+        }
     }
 
     pub fn forget(&mut self, agent: AgentId, key: Key) {
