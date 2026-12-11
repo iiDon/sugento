@@ -59,4 +59,15 @@ mod tests {
         assert_eq!(agent("lead:web"), "web team lead");
         assert_eq!(agent("worker:15"), "Worker 15");
     }
+
+    #[test]
+    fn unusual_names_fall_back_to_what_was_typed() {
+        let spec = |raw| model(&ModelSpec::parse(raw).unwrap());
+        // No model id: the tool alone.
+        assert_eq!(spec("claude:"), "Claude");
+        assert_eq!(spec("gemini:2.5-pro"), "Gemini 2.5-pro");
+        // An agent name the glossary does not know stays as it is.
+        assert_eq!(agent("reviewer:3"), "reviewer:3");
+        assert_eq!(agent(""), "");
+    }
 }

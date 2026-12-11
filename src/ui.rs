@@ -4228,7 +4228,7 @@ fn entry_view(entry: &Entry, limit: usize) -> El<'_> {
     let (name, color, fill) = match &entry.who {
         Who::User => ("You".to_owned(), VIOLET, mix(CARD, VIOLET, 0.16)),
         Who::Agent => ("Agent".to_owned(), GREEN, CARD),
-        Who::From(from) => (format!("From {}", words::agent(from)), BLUE, LANE),
+        Who::From(from) => (format!("from {from}"), BLUE, LANE),
         Who::System => ("App".to_owned(), ORANGE, LANE),
         Who::Tool => return fact(step_icon(&entry.text), entry.text.clone(), MUTED),
     };
