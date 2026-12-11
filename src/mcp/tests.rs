@@ -99,7 +99,18 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["whoami", "send", "check_mail", "ask"]);
+    assert_eq!(
+        names,
+        [
+            "whoami",
+            "send",
+            "check_mail",
+            "ask",
+            "move_card",
+            "finish_card",
+            "reopen_card"
+        ]
+    );
 
     let (_, reply) = post(port, &token, &rpc("tools/call", json!({"name": "whoami"})));
     assert_eq!(reply["result"]["isError"], false);
@@ -211,6 +222,9 @@ fn the_who_may_call_table() {
         (Tool::ReportDone, false, false, true),
         (Tool::CheckMail, true, true, true),
         (Tool::Ask, true, true, true),
+        (Tool::MoveCard, true, true, false),
+        (Tool::FinishCard, true, true, false),
+        (Tool::ReopenCard, true, true, false),
     ];
     assert_eq!(rows.len(), Tool::ALL.len());
     for (tool, by_chief, by_lead, by_worker) in rows {
@@ -442,6 +456,55 @@ fn report_done_finishes_the_card_once() {
     let report = json!({"outcome": "success", "did": "x"});
     let why = tool(&mut app, &token, "3", Tool::ReportDone, report).unwrap_err();
     assert_eq!(why, "Only workers use `done`.");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_lead_ends_moves_and_reopens_a_card_through_tools() {
+    let (mut app, folder) = app("cards");
+    let (lead, worker, card) = team(&mut app);
+    let token = start(&mut app, lead);
+    let found = |app: &App| {
+        let cards = &app.state.projects[0].cards;
+        cards.iter().find(|c| c.id == card).unwrap().marks.clone()
+    };
+    let moved = json!({"card": card, "column": "Checking", "reason": ""});
+    tool(&mut app, &token, "1", Tool::MoveCard, moved).unwrap();
+    assert!(found(&app).placed.is_some());
+
+    // A refusal says why and changes nothing.
+    let bad = json!({"card": card, "outcome": "gone", "summary": "x"});
+    let why = tool(&mut app, &token, "2", Tool::FinishCard, bad).unwrap_err();
+    assert!(why.contains("gone"), "{why}");
+    let short = json!({"card": card, "outcome": "success"});
+    let why = tool(&mut app, &token, "3", Tool::FinishCard, short).unwrap_err();
+    assert!(why.contains("summary"), "{why}");
+    assert!(found(&app).ended.is_none());
+
+    let end_it = json!({"card": card, "outcome": "success", "summary": "shipped", "column": null});
+    for _ in 0..2 {
+        let answer = tool(&mut app, &token, "4", Tool::FinishCard, end_it.clone());
+        assert_eq!(answer.unwrap(), "Done.");
+    }
+    assert!(found(&app).ended.is_some());
+    // The same in the block is not tried again, so nothing is refused.
+    let block = format!(
+        "```sugento\n[{{\"do\":\"finish_card\",\"card\":{card},\"outcome\":\"success\",\"summary\":\"shipped\"}}]\n```"
+    );
+    end(&mut app, lead, &block);
+    assert_eq!(told(&app, lead, "has already ended"), 0);
+    let token = start(&mut app, lead);
+    let back = json!({"card": card, "reason": "one more thing"});
+    tool(&mut app, &token, "5", Tool::ReopenCard, back.clone()).unwrap();
+    assert!(found(&app).ended.is_none());
+
+    // The user's stop wins.
+    let finish = json!({"card": card, "outcome": "cancelled", "summary": "x"});
+    tool(&mut app, &token, "6", Tool::FinishCard, finish).unwrap();
+    let agent = app.state.projects[0].agent_mut(worker).unwrap();
+    agent.stopped_by_user = true;
+    let why = tool(&mut app, &token, "7", Tool::ReopenCard, back).unwrap_err();
+    assert!(why.contains("user stopped"), "{why}");
     let _ = std::fs::remove_dir_all(folder);
 }
 

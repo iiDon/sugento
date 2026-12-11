@@ -4054,6 +4054,9 @@ impl App {
                     }
                     None => Vec::new(),
                 };
+                // A card action done through a tool is not tried again.
+                let mut found = found;
+                found.retain(|action| !used.iter().any(|u| did(u, action)));
                 let mut tasks = self.apply_actions(pi, id, found);
                 // A worker may just have opened a pull request: look right away.
                 if let Role::Worker { repo, card } = role {

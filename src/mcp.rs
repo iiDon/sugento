@@ -220,15 +220,22 @@ pub enum Tool {
     CheckMail,
     /// `ask_user`, during the turn.
     Ask,
+    /// The card tools: the block's actions of the same names.
+    MoveCard,
+    FinishCard,
+    ReopenCard,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] = [
+    pub const ALL: [Tool; 8] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
         Tool::CheckMail,
         Tool::Ask,
+        Tool::MoveCard,
+        Tool::FinishCard,
+        Tool::ReopenCard,
     ];
 
     pub fn name(self) -> &'static str {
@@ -238,6 +245,9 @@ impl Tool {
             Tool::ReportDone => "report_done",
             Tool::CheckMail => "check_mail",
             Tool::Ask => "ask",
+            Tool::MoveCard => "move_card",
+            Tool::FinishCard => "finish_card",
+            Tool::ReopenCard => "reopen_card",
         }
     }
 
@@ -245,13 +255,16 @@ impl Tool {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
-    /// The action of the block this tool stands in for.
+    /// The action of the block this tool does.
     pub fn replaces(self) -> Option<Verb> {
         match self {
             Tool::Whoami | Tool::CheckMail => None,
             Tool::Send => Some(Verb::Tell),
             Tool::ReportDone => Some(Verb::Done),
             Tool::Ask => Some(Verb::AskUser),
+            Tool::MoveCard => Some(Verb::MoveCard),
+            Tool::FinishCard => Some(Verb::FinishCard),
+            Tool::ReopenCard => Some(Verb::ReopenCard),
         }
     }
 
@@ -296,6 +309,34 @@ impl Tool {
                 }),
                 json!(["question"]),
             ),
+            Tool::MoveCard => (
+                "Put an open card in another column. The app still moves it when its state really changes.",
+                json!({
+                    "card": {"type": "integer"},
+                    "column": {"type": "string", "description": "The column's name."},
+                    "reason": {"type": "string", "description": "One line."},
+                }),
+                json!(["card", "column"]),
+            ),
+            Tool::FinishCard => (
+                "End a card's task. Its worker is stopped and the card rests in a done column.",
+                json!({
+                    "card": {"type": "integer"},
+                    "outcome": {"type": "string", "enum": ["success", "cancelled", "failed"]},
+                    "summary": {"type": "string", "description": "One line on what came of it."},
+                    "column": {"type": "string", "description": "A done column; the first one when left out."},
+                }),
+                json!(["card", "outcome", "summary"]),
+            ),
+            Tool::ReopenCard => (
+                "Take an ended card's task up again and tell its worker why.",
+                json!({
+                    "card": {"type": "integer"},
+                    "reason": {"type": "string", "description": "One line."},
+                    "column": {"type": "string", "description": "Where to put it."},
+                }),
+                json!(["card", "reason"]),
+            ),
         };
         json!({
             "name": self.name(),
@@ -319,6 +360,15 @@ impl Tool {
         if let Some(extra) = given.keys().find(|key| known.get(key.as_str()).is_none()) {
             return Err(format!("`{}` has no argument `{extra}`.", self.name()));
         }
+        if let Tool::MoveCard | Tool::FinishCard | Tool::ReopenCard = self {
+            // Read exactly as in the block, so the two cannot drift apart.
+            let mut call = given.clone();
+            call.retain(|_, value| !value.is_null() && value.as_str() != Some(""));
+            call.insert("do".to_owned(), self.name().into());
+            return serde_json::from_value(Value::Object(call))
+                .map(Some)
+                .map_err(|why| format!("`{}`: {why}.", self.name()));
+        }
         let optional = |name: &str| match given.get(name) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.trim()).filter(|t| !t.is_empty())),
@@ -326,7 +376,12 @@ impl Tool {
         };
         let needed = |name: &str| optional(name)?.ok_or(format!("`{name}` is missing."));
         Ok(match self {
-            Tool::Whoami | Tool::CheckMail => None,
+            // The card tools returned above.
+            Tool::Whoami
+            | Tool::CheckMail
+            | Tool::MoveCard
+            | Tool::FinishCard
+            | Tool::ReopenCard => None,
             Tool::Ask => {
                 let options = match given.get("options") {
                     None | Some(Value::Null) => Vec::new(),

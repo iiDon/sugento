@@ -103,7 +103,7 @@ Want to see it first? Click **Watch the demo** on the first screen. It shows a b
 
 For scripts: `sugento --new-project <repo folder>` creates a project, `sugento --say "<text>"` sends a first message to the orchestrator, and the `SUGENTO_HOME` variable moves where Sugento keeps its data.
 
-Experimental: with `SUGENTO_MCP=1`, Sugento runs its own MCP server on this computer and Claude Code agents get it as their only MCP server. A worker with full access also gets the servers of the repo's `.mcp.json`, after you approve the file in the sidebar; a changed file is asked about again. Project settings can limit workers to Sugento's server only. So far its tools are `whoami`, `send`, `report_done`, `check_mail` and `ask`; calls are logged in `mcp/calls.log` in Sugento's data folder.
+Experimental: with `SUGENTO_MCP=1`, Sugento runs its own MCP server on this computer and Claude Code agents get it as their only MCP server. A worker with full access also gets the servers of the repo's `.mcp.json`, after you approve the file in the sidebar; a changed file is asked about again. Project settings can limit workers to Sugento's server only. So far its tools are `whoami`, `send`, `report_done`, `check_mail`, `ask` and, for leads and the orchestrator, `move_card`, `finish_card` and `reopen_card`; calls are logged in `mcp/calls.log` in Sugento's data folder.
 
 ## How it works
 
