@@ -7,6 +7,7 @@
 
 mod actions;
 mod demo;
+mod events;
 mod github;
 mod icons;
 mod map;
@@ -1499,6 +1500,7 @@ impl App {
                     last_alert: String::new(),
                     fix_attempts: 0,
                     merged: false,
+                    told: Vec::new(),
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -3276,6 +3278,7 @@ impl App {
             );
             project.deliver(worker, "system", &text);
         }
+        events::after_poll(project, repo, prs, model::now());
         // A merged card leaves the board, and its worker's folder is removed.
         let mut tasks = Vec::new();
         for card_id in merged {
@@ -3696,6 +3699,7 @@ fn spawn_worker(
         last_alert: String::new(),
         fix_attempts: 0,
         merged: false,
+        told: Vec::new(),
     });
     agent_note(
         project,
