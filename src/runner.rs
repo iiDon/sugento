@@ -178,10 +178,10 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     } else {
         None
     };
-    let plugins = if request.provider == Provider::Claude {
+    let (plugins, plugin_notice) = if request.provider == Provider::Claude {
         crate::claude_files::write_all(&request.plugins)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let folders: Vec<PathBuf> = plugins.iter().map(|p| p.0.clone()).collect();
     let (program, mut command) =
@@ -222,7 +222,8 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         child,
         lines: BufReader::new(stdout).lines(),
         provider: request.provider,
-        pending: VecDeque::new(),
+        // Said at the start of the turn, so a missing file is not silent.
+        pending: plugin_notice.map(RunEvent::Tool).into_iter().collect(),
         error: None,
         stderr,
         partial: String::new(),

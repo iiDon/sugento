@@ -9,6 +9,9 @@
 //! servers and settings are never copied: the folder holds a manifest of
 //! Sugento's own and these files, nothing else.
 //!
+//! Settings (hooks, permissions, env) are not here yet: later slices of #243
+//! (follow-up issue linked in the pull request).
+//!
 //! Reviewer turns and other helper turns never ask for any of this.
 
 use std::collections::BTreeMap;
@@ -481,15 +484,32 @@ impl Drop for PluginDir {
 }
 
 /// Writes every bundle as a folder of its own in the private folder.
-/// Nothing is passed if the folder was not set up.
-pub fn write_all(bundles: &[Bundle]) -> Vec<PluginDir> {
+/// Nothing is passed if the folder was not set up, or a write failed; the
+/// second value says so, for the user.
+pub fn write_all(bundles: &[Bundle]) -> (Vec<PluginDir>, Option<String>) {
+    if bundles.is_empty() {
+        return (Vec::new(), None);
+    }
     let Some(folder) = FOLDER.get() else {
-        return Vec::new();
+        return (
+            Vec::new(),
+            Some("Repo skills, commands and agents not passed: no private folder.".to_owned()),
+        );
     };
-    bundles
-        .iter()
-        .filter_map(|bundle| write(folder, bundle).ok())
-        .collect()
+    let mut dirs = Vec::new();
+    let mut failed = None;
+    for bundle in bundles {
+        match write(folder, bundle) {
+            Ok(dir) => dirs.push(dir),
+            Err(error) => {
+                failed = Some(format!(
+                    "Repo skills, commands and agents of `{}` not passed: {error}",
+                    bundle.name
+                ));
+            }
+        }
+    }
+    (dirs, failed)
 }
 
 /// A new folder with a random name: a manifest of ours and the bundle's
@@ -858,6 +878,19 @@ mod tests {
         assert!(!path.exists(), "removed with the turn");
         let _ = std::fs::remove_dir_all(out);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_write_is_reported() {
+        // No private folder is set in tests, so nothing can be written.
+        let bundle = Bundle {
+            name: "sugplug".to_owned(),
+            files: vec![("commands/c.md".to_owned(), b"x".to_vec())],
+        };
+        let (dirs, why) = write_all(&[bundle]);
+        assert!(dirs.is_empty());
+        assert!(why.is_some_and(|w| w.contains("not passed")));
+        assert_eq!(write_all(&[]).1, None);
     }
 
     #[test]
