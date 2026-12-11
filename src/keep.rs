@@ -80,7 +80,7 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = if network {
         crate::safe_git::network(folder)
     } else {
-        crate::safe_git::checked(folder)
+        crate::safe_git::command(folder)
     };
     command.args(args);
     let result = run(command, GIT_LIMIT);

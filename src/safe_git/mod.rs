@@ -37,21 +37,19 @@
 //!   and `tag.gpgSign` are off for the same reason: the app's own first
 //!   commit is not signed.
 //! - filter drivers: every `filter.<name>.clean/smudge/process` in the repo's
-//!   own config is blanked, except git-lfs's own stock commands. The user's
-//!   global ones are kept.
-//! - git-lfs: the repo's own config is read exactly (`git config -z --list`)
-//!   and only an allowlist of `lfs.*` keys is trusted: `lfs.repositoryformatversion`,
-//!   `lfs.fetchinclude`, `lfs.fetchexclude`, `lfs.<url>.access`, and `lfs.url`
-//!   or `remote.<name>.lfsurl` when the value is `https://` or `ssh://`.
-//!   Any other `lfs.*` key (an extension, a custom transfer agent, a
-//!   per-URL agent) is untrusted: it is blanked through the environment,
-//!   `GIT_LFS_SKIP_SMUDGE=1` is set (a worktree there holds pointer files),
-//!   one line is logged naming the key, and keep's calls are refused.
-//!   The stock lfs filter keeps running, so normal LFS repos are untouched.
-//!   git-lfs reads config line by line: if any repo-level value holds a
-//!   newline or carriage return, or an `lfs.*` key holds an `=`, hidden keys
-//!   are possible, so the LFS filter is turned fully off for the app's calls
-//!   there (`filter.lfs.*` blank, `GIT_LFS_SKIP_SMUDGE=1`) and keep refuses.
+//!   own config is blanked. The user's global ones are kept (git-lfs is
+//!   handled below).
+//! - git-lfs: the app's own git calls never start it. `filter.lfs.clean`,
+//!   `smudge` and `process` are blank and `filter.lfs.required` is false, and
+//!   `GIT_LFS_SKIP_SMUDGE=1` is set, in every repo. git-lfs reads config its
+//!   own way (line by line, so a newline or `=` in a value or name hides keys
+//!   from git), has programs a repo can name (`lfs.extension.*`, custom
+//!   transfer agents, per-URL agents) and can contact a repo-chosen host
+//!   (`.lfsconfig`); not starting it closes all of that at once. Trade-offs:
+//!   a worktree the app makes holds pointer files until the agent runs
+//!   `git lfs pull` (the worker brief says so), and an LFS file the agent has
+//!   pulled shows as modified in the app's own `git status`, so keep keeps
+//!   that worktree (it never reads pointer-versus-content as "no work").
 //! - pager and editor: off.
 
 use std::path::{Path, PathBuf};
@@ -274,8 +272,6 @@ fn make_empty_private(dir: &Path) {
 /// The settings and environment for one call.
 struct Setup {
     config: Vec<(String, String)>,
-    /// The repo names `lfs.extension.*` in its own config: no smudge.
-    skip_smudge: bool,
 }
 
 impl Setup {
@@ -304,10 +300,6 @@ impl Setup {
         for (key, value) in &user.url_helpers {
             set(key, value);
         }
-        // git-lfs reads these through git, so a blank here wins over the repo.
-        for key in &local.untrusted_lfs {
-            set(key, "");
-        }
         // No call of the app needs a transport except the network ones, and
         // a repo can make a local call fetch (a partial-clone remote with its
         // own `uploadpack`), so every transport is off unless a network call
@@ -322,13 +314,11 @@ impl Setup {
         }
         set("maintenance.auto", "false");
         set("gc.auto", "0");
-        if local.lfs_off.is_some() {
-            // git-lfs is never started: no filter named `lfs` runs.
-            for key in ["clean", "smudge", "process"] {
-                set(&format!("filter.lfs.{key}"), "");
-            }
-            set("filter.lfs.required", "false");
+        // git-lfs is never started by the app's own calls (see the top).
+        for key in ["clean", "smudge", "process"] {
+            set(&format!("filter.lfs.{key}"), "");
         }
+        set("filter.lfs.required", "false");
         let mut names: Vec<&str> = Vec::new();
         for key in &local.filters {
             set(key, "");
@@ -352,10 +342,7 @@ impl Setup {
                 config.push((key, value));
             }
         }
-        Setup {
-            config,
-            skip_smudge: !local.untrusted_lfs.is_empty() || local.lfs_off.is_some(),
-        }
+        Setup { config }
     }
 
     /// The `GIT_CONFIG_*` variables and a few more.
@@ -370,9 +357,7 @@ impl Setup {
         vars.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
         // A missing object in a partial clone must not start a fetch.
         vars.push(("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()));
-        if self.skip_smudge {
-            vars.push(("GIT_LFS_SKIP_SMUDGE".to_owned(), "1".to_owned()));
-        }
+        vars.push(("GIT_LFS_SKIP_SMUDGE".to_owned(), "1".to_owned()));
         vars
     }
 
@@ -402,68 +387,16 @@ struct Local {
     filters: Vec<String>,
     /// Keys such as `credential.https://host.helper`.
     credential_keys: Vec<String>,
-    /// Any `lfs.*` key (and `remote.<name>.lfsurl`) in the repo's own config
-    /// that is not on the allowlist: it could name a program or a transport.
-    /// Blanked, git-lfs smudge is skipped, and keep's calls are refused.
-    untrusted_lfs: Vec<String>,
-    /// git-lfs reads config line by line, not key by key: a value with a
-    /// newline can add keys only it sees, and an `=` in an `lfs.*` key name is
-    /// split elsewhere. The first such key; then the LFS filter is off.
-    lfs_off: Option<String>,
-}
-
-/// The stock commands `git lfs install --local` writes. They only start
-/// `git-lfs`, so they are left alone.
-fn stock_lfs(key: &str, value: &str) -> bool {
-    let name = key.strip_prefix("filter.").and_then(|r| r.rsplit_once('.'));
-    matches!(
-        (name, value.trim()),
-        (Some(("lfs", "clean")), "git-lfs clean -- %f")
-            | (
-                Some(("lfs", "smudge")),
-                "git-lfs smudge -- %f" | "git-lfs smudge --skip -- %f"
-            )
-            | (
-                Some(("lfs", "process")),
-                "git-lfs filter-process" | "git-lfs filter-process --skip"
-            )
-    )
-}
-
-/// Is this `lfs.*` (or `remote.<name>.lfsurl`) setting one that cannot name a
-/// program or a local or `ext` transport? Everything else is untrusted.
-fn lfs_allowed(key: &str, value: &str) -> bool {
-    let safe_url = |value: &str| value.starts_with("https://") || value.starts_with("ssh://");
-    if let Some(rest) = key.strip_prefix("lfs.") {
-        return matches!(rest, "repositoryformatversion" | "fetchinclude" | "fetchexclude")
-            || (rest == "url" && safe_url(value))
-            // `lfs.<url>.access`: how to sign in, no program.
-            || (rest.len() > ".access".len() && rest.ends_with(".access") && rest.contains("://"));
-    }
-    // `remote.<name>.lfsurl`
-    key.strip_prefix("remote.")
-        .is_some_and(|rest| rest.ends_with(".lfsurl") && safe_url(value))
 }
 
 /// From the repo's config entries (exact key, value) to what is blanked.
 fn parse_local(entries: &[(String, String)]) -> Local {
     let mut local = Local::default();
-    for (key, value) in entries {
+    for (key, _) in entries {
         let key = key.as_str();
-        if (value.contains(['\n', '\r']) || (key.starts_with("lfs.") && key.contains('=')))
-            && local.lfs_off.is_none()
-        {
-            local.lfs_off = Some(key.to_owned());
-        }
         if key.starts_with("filter.") && key.matches('.').count() >= 2 {
-            if !stock_lfs(key, value) && !local.filters.iter().any(|k| k == key) {
+            if !local.filters.iter().any(|k| k == key) {
                 local.filters.push(key.to_owned());
-            }
-        } else if key.starts_with("lfs.")
-            || (key.starts_with("remote.") && key.ends_with(".lfsurl"))
-        {
-            if !lfs_allowed(key, value) && !local.untrusted_lfs.iter().any(|k| k == key) {
-                local.untrusted_lfs.push(key.to_owned());
             }
         } else if key.starts_with("credential.")
             && key.ends_with(".helper")
@@ -561,25 +494,12 @@ fn collect(
     Ok(())
 }
 
-/// `checked`: the caller is keep's check, which refuses a repo whose own
-/// config holds git-lfs settings that could name a program.
-fn make(folder: &Path, network: bool, checked: bool) -> Command {
+fn make(folder: &Path, network: bool) -> Command {
     let user = user();
     let hooks = hooks_dir();
     let env_ok = env_config_works();
     match read_local(folder, user, &hooks, env_ok) {
-        Ok(local) => {
-            if let Some(key) = local.untrusted_lfs.first().or(local.lfs_off.as_ref()) {
-                eprintln!(
-                    "sugento: {} has untrusted git-lfs config (`{key}`); LFS settings are not used there and LFS files are not downloaded",
-                    folder.display()
-                );
-                if checked {
-                    return refused(folder, "untrusted-lfs-config");
-                }
-            }
-            build(folder, &Setup::new(user, &hooks, network, &local), env_ok)
-        }
+        Ok(local) => build(folder, &Setup::new(user, &hooks, network, &local), env_ok),
         Err(_) => refused(folder, "too-many-submodules-to-check"),
     }
 }
@@ -640,21 +560,14 @@ fn build(folder: &Path, setup: &Setup, env_ok: bool) -> Command {
 
 /// A git command for a call that stays on this computer.
 pub fn command(folder: &Path) -> Command {
-    make(folder, false, false)
-}
-
-/// Like `command`, for keep's check: a repo with untrusted git-lfs settings
-/// is refused, so the answer is "unknown" and the work is kept.
-#[cfg_attr(test, allow(dead_code))]
-pub fn checked(folder: &Path) -> Command {
-    make(folder, false, true)
+    make(folder, false)
 }
 
 /// A git command for a call that reaches a remote (`ls-remote`, `fetch`,
 /// `push`). A failure there is treated by the callers as "unknown".
 #[cfg_attr(test, allow(dead_code))]
 pub fn network(folder: &Path) -> Command {
-    make(folder, true, true)
+    make(folder, true)
 }
 
 /// A `gh` command with the same environment, because `gh` runs git itself.
