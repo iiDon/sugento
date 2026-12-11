@@ -3660,7 +3660,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     settings.repo_names.get(&index).unwrap_or(&repo.name),
                     move |name| Message::SetRepoName(index, name),
                 ))
-                .width(180),
+                .width(150),
                 button(text("Save").size(13).font(bold()))
                     .padding([7, 12])
                     .style(ghost(true))
