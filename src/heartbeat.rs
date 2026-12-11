@@ -237,7 +237,12 @@ impl Watch {
                     agent.activity = text;
                 }
             }
-            None => clear_quiet(agent),
+            // The restart reason stays until the agent shows life again.
+            None => {
+                if agent.activity.starts_with(QUIET_PREFIX) || agent.activity == CAPPED_TEXT {
+                    agent.activity.clear();
+                }
+            }
         }
     }
 
@@ -983,6 +988,51 @@ mod tests {
         assert_eq!(agent.activity, CAPPED_TEXT);
         watch.show_quiet((0, 1), &mut agent, start + 70 * MINUTE);
         assert_ne!(agent.activity, CAPPED_TEXT);
+    }
+
+    #[test]
+    fn the_restart_reason_stays_through_later_checks_until_output_comes() {
+        let mut app = stuck_app();
+        let lead = lead(&app.state.projects[0]).id;
+        let start = Instant::now();
+        let later = start + STUCK + Duration::from_secs(1);
+        app.watch.observe((0, WORKER), Some(1), true, start);
+        let _ = app.check(0, lead, later);
+        // The heartbeat looks again, twice.
+        for n in 1..=2 {
+            let mut worker = app.state.projects[0].agent(WORKER).unwrap().clone();
+            app.watch
+                .show_quiet((0, WORKER), &mut worker, later + n * MINUTE);
+            assert!(
+                worker.activity.starts_with(RESTARTED_PREFIX),
+                "{}",
+                worker.activity
+            );
+        }
+        // The first stream event ends it.
+        let mut worker = app.state.projects[0].agent(WORKER).unwrap().clone();
+        clear_quiet(&mut worker);
+        assert!(worker.activity.is_empty());
+    }
+
+    #[test]
+    fn parallel_tool_calls_have_their_own_ids() {
+        let calls = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a","name":"Bash","input":{}},{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}]},"uuid":"m"}"#;
+        let result_a = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"ok"}]},"uuid":"r"}"#;
+        let rows = crate::stream::parse(calls);
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].id, rows[1].id);
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        for row in &rows {
+            watch.tool((0, 1), 1, &row.id, true, start);
+        }
+        // One result closes only its own call: the other still runs.
+        for row in crate::stream::parse(result_a) {
+            watch.tool((0, 1), 1, &row.id, false, start + MINUTE);
+        }
+        assert!(watch.quiet((0, 1), start + 2 * MINUTE).unwrap().1.is_some());
     }
 
     #[test]
