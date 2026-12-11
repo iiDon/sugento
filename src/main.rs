@@ -5312,7 +5312,8 @@ fn by_block(connected: bool, action: &Action) -> bool {
 }
 
 /// Did a tool already do this action of the block? A message has to match in
-/// target and text; a task ends once, in whatever words.
+/// target and text; a task ends once, in whatever words, and so does what is
+/// done to one card.
 fn did(used: &Action, wanted: &Action) -> bool {
     match (used, wanted) {
         (Action::Done { .. } | Action::Report { .. }, Action::Done { .. }) => true,
@@ -5326,6 +5327,9 @@ fn did(used: &Action, wanted: &Action) -> bool {
         (Action::AskUser { text, .. }, Action::AskUser { text: said, .. }) => {
             text.trim() == said.trim()
         }
+        (Action::FinishCard { card, .. }, Action::FinishCard { card: other, .. })
+        | (Action::ReopenCard { card, .. }, Action::ReopenCard { card: other, .. })
+        | (Action::MoveCard { card, .. }, Action::MoveCard { card: other, .. }) => card == other,
         _ => used == wanted,
     }
 }

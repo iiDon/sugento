@@ -487,12 +487,14 @@ fn a_lead_ends_moves_and_reopens_a_card_through_tools() {
         assert_eq!(answer.unwrap(), "Done.");
     }
     assert!(found(&app).ended.is_some());
-    // The same in the block is not tried again, so nothing is refused.
+    // The same card in the block is not tried again, whatever its words, so
+    // nothing is refused.
     let block = format!(
-        "```sugento\n[{{\"do\":\"finish_card\",\"card\":{card},\"outcome\":\"success\",\"summary\":\"shipped\"}}]\n```"
+        "```sugento\n[{{\"do\":\"finish_card\",\"card\":{card},\"outcome\":\"success\",\"summary\":\"all done\"}},{{\"do\":\"move_card\",\"card\":{card},\"column\":\"Building\"}}]\n```"
     );
     end(&mut app, lead, &block);
     assert_eq!(told(&app, lead, "has already ended"), 0);
+    assert_eq!(told(&app, lead, "has ended; use"), 0);
     let token = start(&mut app, lead);
     let back = json!({"card": card, "reason": "one more thing"});
     tool(&mut app, &token, "5", Tool::ReopenCard, back.clone()).unwrap();
@@ -505,6 +507,43 @@ fn a_lead_ends_moves_and_reopens_a_card_through_tools() {
     agent.stopped_by_user = true;
     let why = tool(&mut app, &token, "7", Tool::ReopenCard, back).unwrap_err();
     assert!(why.contains("user stopped"), "{why}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_card_tool_is_refused_for_a_worker_and_for_another_repo() {
+    let (mut app, folder) = app("cards-refused");
+    let (lead, worker, card) = team(&mut app);
+    let project = &app.state.projects[0];
+    let other = project.cards.iter().find(|c| c.repo != 0).unwrap().id;
+    let before = project.cards.clone();
+    let calls = |card: u64| {
+        [
+            (Tool::MoveCard, json!({"card": card, "column": "Checking"})),
+            (
+                Tool::FinishCard,
+                json!({"card": card, "outcome": "success", "summary": "x"}),
+            ),
+            (Tool::ReopenCard, json!({"card": card, "reason": "x"})),
+        ]
+    };
+    for (id, card, why) in [
+        (worker, card, "Only team leads and the orchestrator"),
+        (lead, other, "belongs to another repo"),
+    ] {
+        let token = start(&mut app, id);
+        for (at, (name, arguments)) in calls(card).into_iter().enumerate() {
+            let refused = tool(&mut app, &token, &at.to_string(), name, arguments).unwrap_err();
+            assert!(refused.contains(why), "{name:?}: {refused}");
+        }
+    }
+    let after = &app.state.projects[0].cards;
+    for (a, b) in after.iter().zip(&before) {
+        assert_eq!(
+            (&a.marks.ended, a.marks.placed),
+            (&b.marks.ended, b.marks.placed)
+        );
+    }
     let _ = std::fs::remove_dir_all(folder);
 }
 
