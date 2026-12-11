@@ -3427,6 +3427,14 @@ impl App {
                     }
                 }
                 agent.activity = "Thinking".to_owned();
+                // Steps show while the agent works. The end of the turn does
+                // them again, in order, and reports what was refused.
+                for action in actions::parse(&text).0 {
+                    let _ = card_design::apply(project, id, &action);
+                }
+                let Some(agent) = project.agent_mut(id) else {
+                    return Task::none();
+                };
                 // Save its actions at once; they are carried out when the turn ends.
                 let stored = agent.outbox.store(actions::parse(&agent.turn_text).0);
                 project.refresh_cards();
@@ -3478,7 +3486,10 @@ impl App {
                     resume::succeeded(project, id);
                 }
                 let (found, problems) = actions::parse(&text);
-                let silent = broke.is_none() && found.is_empty() && problems.is_empty();
+                // Showing steps is no last word.
+                let silent = broke.is_none()
+                    && found.iter().all(card_design::is_step)
+                    && problems.is_empty();
                 for problem in problems {
                     agent_note(project, id, &problem);
                 }
@@ -3675,13 +3686,8 @@ impl App {
                         agent_note(project, from, &note);
                     }
                 }
-                Action::SetSteps { card, steps } => {
-                    if let Err(why) = card_design::set_steps(project, from, card, &steps) {
-                        agent_note(project, from, &why);
-                    }
-                }
-                Action::UpdateStep { card, index, state } => {
-                    if let Err(why) = card_design::update_step(project, from, card, index, state) {
+                Action::SetSteps { .. } | Action::UpdateStep { .. } => {
+                    if let Err(why) = card_design::apply(project, from, &action) {
                         agent_note(project, from, &why);
                     }
                 }

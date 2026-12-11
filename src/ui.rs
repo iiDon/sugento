@@ -1086,87 +1086,48 @@ fn lead_x(project: &Project, shown: &[usize], index: usize, width: f32, board_wi
 /// Every card is this tall, so the place of each one is known and sparks
 /// can fly exactly from and to it.
 const CARD_H: f32 = 151.0;
-/// The steps list of a card: its counter line, one line per step, and how
-/// many steps it shows at once.
-const STEPS_HEAD: f32 = 20.0;
-const STEP_ROW: f32 = 17.0;
-const STEPS_SHOWN: usize = 5;
+/// The progress part of a card with steps: a bar and the current step.
+const STEPS_H: f32 = 34.0;
 
-/// A card with steps is taller by its steps list.
+/// A card with steps is taller by its progress part.
 fn card_h(item: &Card) -> f32 {
     CARD_H + steps_h(item)
 }
 
 fn steps_h(item: &Card) -> f32 {
-    match item.design.steps.len() {
-        0 => 0.0,
-        n => STEPS_HEAD + STEP_ROW * n.min(STEPS_SHOWN) as f32 + 8.0,
+    if item.design.steps.is_empty() {
+        0.0
+    } else {
+        STEPS_H
     }
 }
 
-/// The steps of a card: how many are done, a bar, and the lines around the
-/// step it is on.
-fn steps_list<'a>(item: &'a Card, accent: Color) -> El<'a> {
+/// One piece of the bar for each step, and "Step 3 of 5: Writing tests".
+fn steps_line<'a>(item: &'a Card, accent: Color) -> El<'a> {
     let steps = &item.design.steps;
-    let done = steps.iter().filter(|s| s.state == StepState::Done).count();
-    let part = |count: usize, color: Color| {
-        container(Space::new())
-            .width(Length::FillPortion(count as u16))
-            .height(z(4.0))
-            .style(panel(color, color, 2.0))
-    };
-    let mut bar = Row::new().width(Fill);
-    if done > 0 {
-        bar = bar.push(part(done, GREEN));
-    }
-    if done < steps.len() {
-        bar = bar.push(part(steps.len() - done, LINE));
-    }
-    let head = row![
-        bar,
-        text(format!("{done} of {} done", steps.len()))
-            .size(z(11.0))
-            .color(MUTED)
-            .wrapping(text::Wrapping::None),
-    ]
-    .spacing(z(8.0))
-    .align_y(Center);
-    let mut list = column![container(head).height(z(STEPS_HEAD)).align_y(Center)];
-    for step in &steps[card_design::window(steps, STEPS_SHOWN)] {
-        let dot = |fill: Color, edge: Color| -> El<'a> {
-            container(
-                container(Space::new())
-                    .width(z(9.0))
-                    .height(z(9.0))
-                    .style(panel(fill, edge, z(4.5))),
-            )
-            .center_x(z(12.0))
-            .into()
+    let mut bar = Row::new().spacing(z(3.0));
+    for step in steps {
+        let color = match step.state {
+            StepState::Done => GREEN,
+            StepState::Doing => accent,
+            StepState::Failed => RED,
+            StepState::Skipped => MUTED,
+            StepState::Todo => LINE,
         };
-        let (mark, ink) = match step.state {
-            StepState::Done => (icon(Icon::CheckCircle, z(12.0), GREEN), MUTED),
-            StepState::Doing => (dot(accent, accent), TEXT),
-            StepState::Todo => (dot(Color::TRANSPARENT, MUTED), MUTED),
-            StepState::Skipped => (icon(Icon::Minus, z(12.0), MUTED), MUTED),
-            StepState::Failed => (icon(Icon::Close, z(12.0), RED), RED),
-        };
-        let mut title = text(&step.title)
-            .size(z(12.0))
-            .color(ink)
-            .wrapping(text::Wrapping::None);
-        if step.state == StepState::Doing {
-            title = title.font(bold());
-        }
-        list = list.push(
-            row![mark, container(title).width(Fill).clip(true)]
-                .spacing(z(7.0))
-                .height(z(STEP_ROW))
-                .align_y(Center),
+        bar = bar.push(
+            container(Space::new())
+                .width(Fill)
+                .height(z(4.0))
+                .style(panel(color, color, 2.0)),
         );
     }
-    container(list)
+    let now = text(card_design::current(steps))
+        .size(z(12.0))
+        .color(TEXT)
+        .wrapping(text::Wrapping::None);
+    container(column![bar, container(now).width(Fill).clip(true)].spacing(z(6.0)))
         .padding([0.0, z(12.0)])
-        .height(z(steps_h(item)))
+        .height(z(STEPS_H))
         .clip(true)
         .into()
 }
@@ -3004,7 +2965,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     };
     let mut body = column![container(top).padding(z(12.0)).height(Fill).clip(true)];
     if !item.design.steps.is_empty() {
-        body = body.push(steps_list(item, accent));
+        body = body.push(steps_line(item, accent));
     }
     let body = body
         .push(rule::horizontal(1).style(move |theme| rule::Style {

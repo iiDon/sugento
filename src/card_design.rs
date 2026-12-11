@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::actions::Action;
 use crate::model::{AgentId, Card, Project, Role};
 use crate::queue;
 
@@ -87,6 +88,22 @@ pub enum Accent {
     Pink,
 }
 
+/// Whether an action only changes the steps on a card.
+pub fn is_step(action: &Action) -> bool {
+    matches!(action, Action::SetSteps { .. } | Action::UpdateStep { .. })
+}
+
+/// Does a step action; any other action is left alone.
+pub fn apply(project: &mut Project, from: AgentId, action: &Action) -> Result<(), String> {
+    match action {
+        Action::SetSteps { card, steps } => set_steps(project, from, *card, steps),
+        Action::UpdateStep { card, index, state } => {
+            update_step(project, from, *card, *index, *state)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Replaces the steps of a card. An empty list removes them.
 pub fn set_steps(
     project: &mut Project,
@@ -143,17 +160,24 @@ pub fn update_step(
     Ok(())
 }
 
-/// The steps a card shows when it has more than `most`: the ones around the
-/// step being done, else around the next one.
-pub fn window(steps: &[Step], most: usize) -> std::ops::Range<usize> {
+/// The line a card shows for its steps: the one being done, else the one
+/// that failed, else the next one.
+pub fn current(steps: &[Step]) -> String {
+    let count = steps.len();
     let at = |state| steps.iter().position(|s| s.state == state);
-    let current = at(StepState::Doing)
-        .or_else(|| at(StepState::Todo))
-        .unwrap_or(steps.len());
-    let start = current
-        .saturating_sub(most / 2)
-        .min(steps.len().saturating_sub(most));
-    start..steps.len().min(start + most)
+    let found = at(StepState::Doing)
+        .or_else(|| at(StepState::Failed))
+        .or_else(|| at(StepState::Todo));
+    let Some(index) = found else {
+        return format!("All {count} steps finished");
+    };
+    let step = &steps[index];
+    let failed = if step.state == StepState::Failed {
+        " failed"
+    } else {
+        ""
+    };
+    format!("Step {} of {count}{failed}: {}", index + 1, step.title)
 }
 
 /// The card the sender may change. Who the sender is decides; `card` only
@@ -212,6 +236,7 @@ fn invisible(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::RunEvent;
 
     /// The demo project with its first worker, that worker's card, its
     /// repo's lead, the other repo's lead and the orchestrator.
@@ -340,16 +365,47 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_shows_the_part_it_is_on() {
-        let mut list = vec![step("a"); 12];
-        assert_eq!(window(&list, 5), 0..5);
-        list[6].state = StepState::Doing;
-        assert_eq!(window(&list, 5), 4..9);
+    fn the_card_names_the_current_step() {
+        let mut list = vec![step("a"), step("b"), step("c")];
+        assert_eq!(current(&list), "Step 1 of 3: a");
+        list[1].state = StepState::Doing;
+        assert_eq!(current(&list), "Step 2 of 3: b");
+        list[1].state = StepState::Failed;
+        assert_eq!(current(&list), "Step 2 of 3 failed: b");
         for step in &mut list {
             step.state = StepState::Done;
         }
-        assert_eq!(window(&list, 5), 7..12);
-        assert_eq!(window(&list[..3], 5), 0..3);
+        assert_eq!(current(&list), "All 3 steps finished");
+    }
+
+    #[test]
+    fn steps_show_in_the_middle_of_a_turn_and_are_not_a_last_word() {
+        let mut app = crate::tests::test_app();
+        let mut t = team();
+        for agent in &mut t.project.agents {
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.needs_user = false;
+            agent.error.clear();
+            agent.resume = Default::default();
+            agent.cwd = Default::default();
+        }
+        app.state.projects = vec![t.project];
+        app.state.current = Some(0);
+        app.state.projects[0].deliver(t.worker, "lead", "go");
+        let _ = app.after_change(0);
+        let number = app.turns[&(0, t.worker)].number;
+        let run = |app: &mut crate::App, event| {
+            let _ = app.update(crate::Message::Run(0, t.worker, number, event));
+        };
+
+        let block = "```sugento\n[{\"do\":\"set_steps\",\"steps\":[{\"title\":\"a\",\"state\":\"doing\"}]}]\n```";
+        run(&mut app, RunEvent::Text(block.to_owned()));
+        assert_eq!(steps(&app.state.projects[0], t.card).len(), 1);
+
+        run(&mut app, RunEvent::Finished { error: None });
+        let agent = app.state.projects[0].agent(t.worker).unwrap();
+        assert!(agent.silent);
     }
 
     #[test]
