@@ -710,6 +710,10 @@ mod tests {
         };
         let (_, command) = command_for(&request);
         assert!(!format!("{:?}", command.as_std()).contains(&token));
+        let envs = command.as_std().get_envs();
+        for (name, value) in envs.filter_map(|(n, v)| Some((n, v?))) {
+            assert!(!value.to_string_lossy().contains(&token), "{name:?}");
+        }
         let args: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(args[0], "-p");
         assert_eq!(args[2..4], ["exec", "resume"]);
