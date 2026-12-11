@@ -834,7 +834,11 @@ impl App {
         };
         let mut start = Task::none();
         // What was cut off when the app last closed comes first.
-        let recovered = if demo { Task::none() } else { app.recover() };
+        let recovered = if demo {
+            Task::none()
+        } else {
+            app.restart_cut_turns()
+        };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.
         if demo && std::env::args().any(|arg| arg == "--paste") {
             start = app.update(Message::PasteKey);
@@ -2626,6 +2630,7 @@ impl App {
                 let project = &mut self.state.projects[pi];
                 if let Some(worker) = project.agent_mut(card.worker) {
                     worker.busy = false;
+                    worker.in_flight = false;
                     worker.inbox.clear();
                     worker.activity.clear();
                     question::cancel(worker);
@@ -3252,6 +3257,7 @@ impl App {
         self.halt(pi, id, Halt::App);
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.busy = false;
+            agent.in_flight = false;
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
@@ -3447,6 +3453,7 @@ impl App {
             agent.turn_mail = agent.mail_ids(told.iter());
             let prompt = turn_prompt(preamble, steered, &notes, &mail);
             agent.busy = true;
+            agent.in_flight = true;
             agent.activity.clear();
             agent.turn_text.clear();
             agent.rows.clear();
@@ -3584,6 +3591,7 @@ impl App {
             }
             RunEvent::Finished { error } => {
                 agent.busy = false;
+                agent.in_flight = false;
                 agent.turn_ended = model::now();
                 agent.rows.clear();
                 agent.live.clear();
@@ -4322,6 +4330,10 @@ impl App {
         card.needs_user = false;
         card.updated = model::now();
         let (worker, repo, closed) = (card.worker, card.repo, card.closed);
+        // Its turn ends below, so closing the app cuts nothing.
+        if let Some(agent) = project.agents.iter_mut().find(|a| a.id == worker) {
+            agent.in_flight = false;
+        }
         // A closed card keeps its worker and chat, and stays closed.
         if closed && let Some(pr) = &mut card.pr {
             pr.state = "MERGED".to_owned();
@@ -4860,6 +4872,7 @@ pub(crate) mod tests {
         // Other tests save to the same folder: always start empty.
         app.state = Default::default();
         app.selected = None;
+        app.turns.clear();
         app
     }
 

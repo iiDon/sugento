@@ -8,11 +8,14 @@
 //!   tried again after the reset time, or every 10 minutes. With no reset time
 //!   it gives up after 6 retries and waits for the user.
 //! - A watchdog starts an agent again when it has work but sat idle.
+//! - A turn cut by the app closing is continued once at the next start.
 
 use serde::{Deserialize, Serialize};
 
+use crate::actions::Action;
 use crate::events::{self, Event};
 use crate::model::{Agent, AgentId, Project, Role, Who};
+use crate::queue;
 
 /// Time between tries when a limit gives no reset time.
 const RETRY_EVERY: u64 = 600;
@@ -27,6 +30,10 @@ const MAX_TRIES: u32 = 6;
 /// `paused_until` of an agent that gave up: held until the user writes to it.
 const HELD: u64 = u64::MAX;
 const GAVE_UP: &str = "Failed: limit";
+
+const CUT: &str = "Turn was interrupted by a restart";
+const CONTINUE: &str = "[from system] The app was restarted in the middle of your turn. \
+                        Continue where you left off.";
 
 const NUDGE: &str = "Your task is not finished and you have been idle for a while. \
                      Carry on. If it is already finished, say so with `done`.";
@@ -45,6 +52,8 @@ pub struct Resume {
     pub tries: u32,
     /// Paused by a limit and no turn has gone well since.
     pub limited: bool,
+    /// Turns cut by the app closing since one last went well.
+    pub restarts: u32,
     /// Since when the watchdog has seen it idle; 0 when it is not.
     #[serde(skip)]
     idle_since: u64,
@@ -75,6 +84,7 @@ pub fn user_wrote(agent: &mut Agent) {
     agent.resume.paused_until = 0;
     agent.resume.nudges = 0;
     agent.resume.tries = 0;
+    agent.resume.restarts = 0;
 }
 
 /// A usage or rate limit, with the reset time if the text gives one.
@@ -297,6 +307,7 @@ pub fn succeeded(project: &mut Project, id: AgentId) {
         return;
     };
     agent.resume.tries = 0;
+    agent.resume.restarts = 0;
     if std::mem::take(&mut agent.resume.limited) {
         report(project, id, |worker| Event::Resumed { worker });
     }
@@ -360,6 +371,99 @@ fn pause(project: &mut Project, id: AgentId, error: &str, now: u64, offset: i64)
     }
     report(project, id, |worker| Event::Paused { worker });
     true
+}
+
+/// Notes every turn the app closing cut, and puts "continue" in the inbox of
+/// the agents that may carry on. The usual limits then decide when each one
+/// starts. True when there was a cut turn.
+fn cut_turns(project: &mut Project) -> bool {
+    let cut: Vec<AgentId> = project
+        .agents
+        .iter()
+        .filter(|a| a.in_flight)
+        .map(|a| a.id)
+        .collect();
+    for &id in &cut {
+        continue_cut(project, id);
+    }
+    !cut.is_empty()
+}
+
+fn continue_cut(project: &mut Project, id: AgentId) {
+    let Some(agent) = project.agent_mut(id) else {
+        return;
+    };
+    agent.in_flight = false;
+    agent.push(Who::System, CUT);
+    // The turn may have said its last word before the app closed. Such
+    // actions are still waiting and are carried out right after this.
+    let waiting = agent.outbox.take();
+    let over = waiting.iter().any(|action| {
+        matches!(
+            action,
+            Action::Done { .. } | Action::Report { .. } | Action::AskUser { .. }
+        )
+    });
+    agent.outbox.store(waiting);
+
+    let Some(agent) = project.agent(id) else {
+        return;
+    };
+    // A user's Stop or Cancel always wins.
+    if over || !may_start(agent) || project.archived(agent) {
+        return;
+    }
+    let card = match agent.role {
+        Role::Worker { card, .. } => Some(card),
+        _ => None,
+    };
+    let rests = project
+        .cards
+        .iter()
+        .any(|c| Some(c.id) == card && (c.is_finished() || c.merged || c.closed));
+    if rests {
+        return;
+    }
+    // The breaker of the task, if it is queued, and the agent's own count.
+    let was_broken = card.is_some_and(|card| queue::broken_card(project, card));
+    let opened = !was_broken && card.is_some_and(|card| queue::count_restart(project, card));
+    let Some(agent) = project.agent_mut(id) else {
+        return;
+    };
+    agent.resume.restarts += 1;
+    if was_broken || opened || agent.resume.restarts >= queue::MAX_FAILURES {
+        give_up(project, id);
+        return;
+    }
+    // Once is enough, also when the app closed again before it was read.
+    let sent = agent.unsent.as_ref().map(|(_, mail)| mail);
+    let waits = agent.inbox.iter().chain(sent.into_iter().flatten());
+    if !waits.into_iter().any(|m| m == CONTINUE) {
+        agent.inbox.push_back(CONTINUE.to_owned());
+    }
+}
+
+/// Too many cut turns: nothing starts by itself, and the lead hears of it.
+fn give_up(project: &mut Project, id: AgentId) {
+    let lead = project.parent_of(id);
+    let Some(agent) = project.agent_mut(id) else {
+        return;
+    };
+    // Waiting mail is kept for the next turn, but starts none.
+    let (notes, mail) = agent.unsent.take().unwrap_or_default();
+    agent.notes.extend(notes.into_iter().chain(mail));
+    agent.notes.extend(agent.inbox.drain(..));
+    agent.resume.nudges = MAX_NUDGES;
+    agent.error = "Its turn was cut by restarts too often, so it is not continued. \
+                   Press Retry to try once more."
+        .to_owned();
+    let text = format!(
+        "{}'s turn was cut by restarts too often. It is not continued until the user retries it.",
+        agent.name
+    );
+    if let Some(lead) = lead {
+        project.deliver(lead, "system", &text);
+    }
 }
 
 /// Ends pauses that are over and runs the watchdog. True when some agent
@@ -426,6 +530,19 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
 }
 
 impl crate::App {
+    /// Called once at the start: continues what was cut when the app closed,
+    /// then finishes the rest of it (`recover`).
+    pub(crate) fn restart_cut_turns(&mut self) -> iced::Task<crate::Message> {
+        let cut: Vec<usize> = (0..self.state.projects.len())
+            .filter(|&pi| cut_turns(&mut self.state.projects[pi]))
+            .collect();
+        let mut tasks = vec![self.recover()];
+        for pi in cut {
+            tasks.push(self.after_change(pi));
+        }
+        iced::Task::batch(tasks)
+    }
+
     /// Called from the app's tick.
     pub(crate) fn resume_tick(&mut self) -> iced::Task<crate::Message> {
         let (now, offset) = (crate::model::now(), local_offset());
@@ -867,6 +984,166 @@ mod tests {
                 "[from user] carry on"
             ]
         );
+    }
+
+    /// An app with a queued worker in the middle of a turn.
+    fn cut_app() -> (crate::App, AgentId, u64) {
+        let mut app = crate::tests::test_app();
+        let (mut project, id, card) = working();
+        for agent in &mut project.agents {
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.cwd = Default::default();
+        }
+        project.queue = vec![queue::Item {
+            issue: 7,
+            task: "t".to_owned(),
+            card: Some(card),
+            ..Default::default()
+        }];
+        let card_of = project.cards.iter_mut().find(|c| c.id == card).unwrap();
+        card_of.done = false;
+        card_of.finished = None;
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+        app.state.projects[0].deliver(id, "lead:web", "go");
+        let _ = app.after_change(0);
+        // The tool has the prompt.
+        let number = app.turns[&(0, id)].number;
+        let session = crate::runner::RunEvent::Session("s".to_owned());
+        let _ = app.update(crate::Message::Run(0, id, number, session));
+        (app, id, card)
+    }
+
+    /// Closes the app and starts it again from what it would have saved.
+    fn restart(app: &crate::App) -> crate::App {
+        let saved = serde_json::to_string(&app.state).unwrap();
+        let mut app = crate::tests::test_app();
+        app.state = serde_json::from_str(&saved).unwrap();
+        let _ = app.restart_cut_turns();
+        app
+    }
+
+    fn finish(app: &mut crate::App, id: AgentId) {
+        let number = app.turns[&(0, id)].number;
+        let end = crate::runner::RunEvent::Finished { error: None };
+        let _ = app.update(crate::Message::Run(0, id, number, end));
+    }
+
+    fn agent_of(app: &crate::App, id: AgentId) -> &Agent {
+        app.state.projects[0].agent(id).unwrap()
+    }
+
+    fn notes_of_cuts(app: &crate::App, id: AgentId) -> usize {
+        let entries = &agent_of(app, id).transcript;
+        entries.iter().filter(|e| e.text == CUT).count()
+    }
+
+    /// How often "continue" is in the running turn or waits for the next.
+    fn continues(app: &crate::App, id: AgentId) -> usize {
+        let agent = agent_of(app, id);
+        let sent = agent.unsent.iter().flat_map(|(_, mail)| mail);
+        agent
+            .inbox
+            .iter()
+            .chain(sent)
+            .filter(|m| *m == CONTINUE)
+            .count()
+    }
+
+    #[test]
+    fn a_cut_turn_is_noted_and_continued_once() {
+        let (app, id, _) = cut_app();
+        let mut app = restart(&app);
+        assert_eq!((notes_of_cuts(&app, id), continues(&app, id)), (1, 1));
+        assert!(app.turns.contains_key(&(0, id)));
+        assert_eq!(agent_of(&app, id).session.as_deref(), Some("s"));
+        assert_eq!(app.state.projects[0].queue[0].failed, 1);
+
+        // Closed again before the tool answered: still one "continue".
+        let again = restart(&app);
+        assert_eq!(continues(&again, id), 1);
+
+        // After a turn that ended, a second start continues nothing.
+        finish(&mut app, id);
+        let app = restart(&app);
+        assert_eq!(notes_of_cuts(&app, id), 1);
+        assert!(!app.turns.contains_key(&(0, id)));
+    }
+
+    #[test]
+    fn a_stop_or_a_rest_means_no_restart() {
+        type Change = fn(&mut Project, AgentId, u64);
+        let cases: [Change; 4] = [
+            |p, id, _| user_stopped(p.agent_mut(id).unwrap()),
+            |p, _, card| p.cards.iter_mut().find(|c| c.id == card).unwrap().done = true,
+            |p, _, card| p.cards.iter_mut().find(|c| c.id == card).unwrap().closed = true,
+            |p, _, _| p.queue[0].failed = queue::MAX_FAILURES,
+        ];
+        for (case, change) in cases.into_iter().enumerate() {
+            let (mut app, id, card) = cut_app();
+            change(&mut app.state.projects[0], id, card);
+            let app = restart(&app);
+            assert_eq!(notes_of_cuts(&app, id), 1);
+            assert_eq!(continues(&app, id), 0);
+            assert!(!app.turns.contains_key(&(0, id)), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_stop_in_the_app_leaves_no_cut_turn() {
+        let (mut app, id, _) = cut_app();
+        // Not demo mode, so Stop works.
+        let _ = app.update(crate::Message::Stop(id));
+        assert!(!agent_of(&app, id).in_flight);
+        assert_eq!(notes_of_cuts(&restart(&app), id), 0);
+    }
+
+    #[test]
+    fn a_turn_that_keeps_taking_the_app_down_is_given_up() {
+        let (app, id, _) = cut_app();
+        let app = restart(&restart(&app));
+        assert!(app.turns.contains_key(&(0, id)));
+        let app = restart(&app);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert_eq!(app.state.projects[0].queue[0].failed, 3);
+        assert!(!agent_of(&app, id).error.is_empty());
+        assert!(!restart(&app).turns.contains_key(&(0, id)));
+
+        // An agent with no queued task has its own count.
+        let (mut app, id, _) = cut_app();
+        app.state.projects[0].queue.clear();
+        let app = restart(&restart(&restart(&app)));
+        assert!(!app.turns.contains_key(&(0, id)));
+    }
+
+    #[test]
+    fn cut_turns_wait_for_a_free_slot() {
+        let (mut app, id, _) = cut_app();
+        let project = &mut app.state.projects[0];
+        project.queue.clear();
+        project.max_running = 2;
+        project.repos[0].max_workers = 0;
+        let mut worker = project.agent(id).unwrap().clone();
+        project
+            .agents
+            .retain(|a| !matches!(a.role, Role::Worker { .. }));
+        for n in 0..8 {
+            worker.id = 900 + n;
+            worker.name = format!("worker:{}", worker.id);
+            project.agents.push(worker.clone());
+        }
+        let app = restart(&app);
+        assert_eq!(app.turns.len(), 2);
+        // The others keep their "continue" for later.
+        assert!((900..908).all(|id| continues(&app, id) == 1));
+    }
+
+    #[test]
+    fn data_saved_before_the_marker_has_no_cut_turn() {
+        let old = include_str!("testdata/state-0.10.13.json");
+        let mut state: crate::model::State = serde_json::from_str(old).expect("old data loads");
+        assert!(!cut_turns(&mut state.projects[0]));
     }
 
     #[test]
