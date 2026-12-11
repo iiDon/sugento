@@ -49,7 +49,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-
 use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
