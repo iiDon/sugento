@@ -3575,6 +3575,12 @@ impl App {
                         }
                         Some(target) if target != from => {
                             project.deliver(target, &from_name, &text);
+                            // It now waits for the one it reports to.
+                            if project.parent_of(from) == Some(target)
+                                && let Some(agent) = project.agent_mut(from)
+                            {
+                                agent.reported = true;
+                            }
                             self.note_pulse(pi, from, target);
                         }
                         _ => {
@@ -4657,6 +4663,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn telling_the_lead_means_waiting_for_the_lead() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let worker = project.cards[0].worker;
+        let lead = project.lead_of(0).unwrap().name.clone();
+        let agent = project.agent_mut(worker).unwrap();
+        agent.ready = true;
+        agent.inbox.clear();
+        let tell = actions::Action::Tell {
+            to: lead.clone(),
+            text: "Which API?".into(),
+        };
+        let _ = app.apply_actions(0, worker, vec![tell]);
+        let project = &app.state.projects[0];
+        assert!(matches!(
+            status::of_card(project, &project.cards[0]),
+            status::State::WaitingFor { name, .. } if name == lead
+        ));
+    }
+
+    #[test]
     fn a_report_finishes_the_task_for_good() {
         let mut app = queue_app(0);
         let _ = app.start_queued(0);
@@ -4727,7 +4755,7 @@ pub(crate) mod tests {
         let worker = project.agent(project.cards[0].worker).unwrap();
         let state = status::of_card(project, &project.cards[0]);
         assert!(worker.error.contains("failed 3 times"));
-        assert!(state.needs_you());
+        assert_eq!(state.attention(), Some(status::Attention::Problem));
         let _ = app.on_worktree(0, last, Err("again".to_owned()));
         assert_eq!(breaker_mail(&app), 1);
     }
