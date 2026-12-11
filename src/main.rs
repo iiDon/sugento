@@ -436,13 +436,69 @@ impl Default for Form {
     }
 }
 
+/// A row of the settings that saves by itself when it is changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Row {
+    Parallel,
+    ChiefCheck,
+    LeadCheck,
+    Mode,
+    Access,
+    Tools,
+    FixTries,
+    Columns,
+    Usage,
+    OldChat,
+    Zoom,
+    Profile,
+    Motion,
+}
+
+/// The field that was saved last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Saved {
+    Name,
+    Chief,
+    Workers,
+    /// A repo row, by its place in the list.
+    Repo(usize),
+    Row(Row),
+}
+
+/// What a message saves, if it does.
+fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
+    let row = match message {
+        Message::RepoWorkers(index, _) => return Some(Saved::Repo(*index)),
+        Message::Parallel(_) => Row::Parallel,
+        Message::ChiefCheck(_) => Row::ChiefCheck,
+        Message::LeadCheck(_) => Row::LeadCheck,
+        Message::SetMode(_) => Row::Mode,
+        Message::ToggleAccess => Row::Access,
+        Message::ToggleProjectTools => Row::Tools,
+        Message::FixTries(_) => Row::FixTries,
+        Message::LaneMove(..)
+        | Message::LaneToggle(_)
+        | Message::LaneRemove(_)
+        | Message::LaneAdd(_) => Row::Columns,
+        Message::LanesReset if confirming_reset => Row::Columns,
+        Message::ToggleUsage => Row::Usage,
+        Message::ToggleOldChat => Row::OldChat,
+        Message::Zoom(_) => Row::Zoom,
+        Message::SetProfile(_) => Row::Profile,
+        Message::ToggleMotion => Row::Motion,
+        _ => return None,
+    };
+    Some(Saved::Row(row))
+}
+
 /// The text fields of the settings page, until the user saves them.
 pub struct Settings {
     pub name: String,
     pub chief: String,
     pub workers: String,
     pub error: Option<String>,
-    pub saved: bool,
+    /// Which field was saved last, so "Saved" shows beside that one only.
+    pub saved: Option<Saved>,
     /// Repo names being typed, by repo, until the user saves them.
     pub repo_names: BTreeMap<usize, String>,
     /// The delete button was pressed once; the next press deletes.
@@ -705,6 +761,8 @@ pub struct App {
     pub steps_open: std::collections::HashSet<(AgentId, usize)>,
     pub phase: f32,
     pub notice: Option<String>,
+    /// The last column add or remove was refused (for the "Saved" mark).
+    refused: bool,
     /// Why the app runs without a lock. Own slot, so other notices do not
     /// replace it; stays until the user dismisses it.
     pub lock_notice: Option<String>,
@@ -869,6 +927,7 @@ impl App {
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
             notice: None,
+            refused: false,
             lock_notice,
             focus: None,
             settings: None,
@@ -1283,7 +1342,7 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(", "),
             error: None,
-            saved: false,
+            saved: None,
             repo_names: BTreeMap::new(),
             confirm_delete: false,
             column_names: BTreeMap::new(),
@@ -1292,7 +1351,7 @@ impl App {
         };
         change(&mut settings);
         let open = self.settings.replace(settings);
-        self.save_settings();
+        self.save_settings(Saved::Name);
         self.settings = open;
     }
 
@@ -1930,6 +1989,37 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // "Saved" shows beside the control that saved, and only after it did.
+        let mark = saved_by(
+            &message,
+            self.settings.as_ref().is_some_and(|s| s.confirm_reset),
+        );
+        let repos = |app: &App| {
+            app.state
+                .projects
+                .iter()
+                .map(|p| p.repos.len())
+                .sum::<usize>()
+        };
+        let before = repos(self);
+        self.refused = false;
+        let task = self.update_inner(message);
+        let (refused, changed) = (self.refused, repos(self) != before);
+        if let Some(settings) = &mut self.settings {
+            if changed {
+                // Rows moved: typed names and the marker no longer fit them.
+                settings.repo_names.clear();
+                settings.saved = None;
+            } else if let Some(mark) = mark
+                && !refused
+            {
+                settings.saved = Some(mark);
+            }
+        }
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         // These alone change no card's state.
         if !matches!(
             message,
@@ -2573,7 +2663,7 @@ impl App {
                         .collect::<Vec<_>>()
                         .join(", "),
                     error: None,
-                    saved: false,
+                    saved: None,
                     repo_names: BTreeMap::new(),
                     confirm_delete: false,
                     column_names: BTreeMap::new(),
@@ -2597,6 +2687,7 @@ impl App {
             Message::SettingsPage(page) => {
                 if let Some(settings) = &mut self.settings {
                     settings.page = page;
+                    settings.saved = None;
                 }
                 Task::none()
             }
@@ -2604,7 +2695,7 @@ impl App {
                 if let Some(settings) = &mut self.settings {
                     settings.chief = spec;
                 }
-                self.save_settings();
+                self.save_settings(Saved::Chief);
                 Task::none()
             }
             Message::ToggleWorker(spec) => {
@@ -2623,11 +2714,11 @@ impl App {
                     }
                     settings.workers = picked.join(", ");
                 }
-                self.save_settings();
+                self.save_settings(Saved::Workers);
                 Task::none()
             }
             Message::SaveSettings => {
-                self.save_settings();
+                self.save_settings(Saved::Name);
                 Task::none()
             }
             Message::ApproveMcp(folder, hash) => {
@@ -2689,6 +2780,7 @@ impl App {
                     why = column_actions::remove_at(p, index).err();
                 });
                 if let Some(why) = why {
+                    self.refused = true;
                     self.notice = Some(format!("Not removed: {why}"));
                 }
                 task
@@ -2699,6 +2791,7 @@ impl App {
                     why = column_actions::add_by_hand(p, kind).err();
                 });
                 if let Some(why) = why {
+                    self.refused = true;
                     self.notice = Some(format!("Not added: {why}"));
                 }
                 task
@@ -3138,7 +3231,7 @@ impl App {
     fn edit_settings(&mut self, change: impl FnOnce(&mut Settings)) -> Task<Message> {
         if let Some(settings) = &mut self.settings {
             change(settings);
-            settings.saved = false;
+            settings.saved = None;
             settings.confirm_delete = false;
             settings.confirm_reset = false;
         }
@@ -3167,6 +3260,7 @@ impl App {
             None => {
                 if let Some(settings) = &mut self.settings {
                     settings.column_names.remove(&column);
+                    settings.saved = Some(Saved::Row(Row::Columns));
                 }
             }
         }
@@ -3197,7 +3291,7 @@ impl App {
     }
 
     /// Applies the name and model fields of the settings page.
-    fn save_settings(&mut self) {
+    fn save_settings(&mut self, which: Saved) {
         let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
             return;
         };
@@ -3233,7 +3327,7 @@ impl App {
         }
         project.chief_spec = chief;
         settings.error = None;
-        settings.saved = true;
+        settings.saved = Some(which);
         self.save();
     }
 
@@ -3251,6 +3345,9 @@ impl App {
         let result = rename::rename_repo(project, repo, name);
         settings.error = result.clone().err();
         if result.is_ok() {
+            if result == Ok(true) {
+                settings.saved = Some(Saved::Repo(repo));
+            }
             settings.repo_names.remove(&repo);
             self.save();
         }
@@ -4974,7 +5071,7 @@ impl App {
             self.agent_popup = None;
         }
         if let Some(settings) = &mut self.settings {
-            settings.repo_names.remove(&repo);
+            settings.repo_names.clear();
         }
         self.pulses.retain(|p| p.project != pi || p.lead != lead);
         self.issues.remove(&repo);
@@ -7018,6 +7115,40 @@ pub(crate) mod tests {
         // A second press does nothing.
         let _ = app.update(Message::UndoRepo(lead));
         assert_eq!(app.state.projects[0].repos.len(), repos);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn removing_a_repo_clears_typed_names_and_the_saved_mark() {
+        let (mut app, root, chief) = repo_app("typed", model::Mode::Autopilot);
+        ask_for_repo(&mut app, chief);
+        let lead = added_lead(&app).unwrap();
+        let names: Vec<String> = app.state.projects[0]
+            .repos
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let _ = app.update(Message::OpenSettings);
+        // Text typed on row 0 and a "Saved" on the removed row.
+        let _ = app.update(Message::SetRepoName(0, "typed".into()));
+        let last = names.len() - 1;
+        let _ = app.update(Message::RepoWorkers(last, 1));
+        assert_eq!(
+            app.settings.as_ref().unwrap().saved,
+            Some(Saved::Repo(last))
+        );
+        let _ = app.update(Message::UndoRepo(lead));
+        let settings = app.settings.as_ref().unwrap();
+        assert!(settings.repo_names.is_empty());
+        assert!(settings.saved.is_none());
+        // A Save now renames nothing.
+        let _ = app.update(Message::SaveRepoName(0));
+        let after: Vec<String> = app.state.projects[0]
+            .repos
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(after, names[..last]);
         let _ = std::fs::remove_dir_all(root);
     }
 
