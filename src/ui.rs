@@ -198,16 +198,17 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
         Role::Chief => {
             let chief = project.chief_spec.label();
             let picked: Vec<String> = project.worker_specs.iter().map(|s| s.label()).collect();
+            let team: Vec<String> = [chief.clone()].into_iter().chain(picked.clone()).collect();
             controls = controls
                 .push(field(
                     "Model of the orchestrator and team leads",
                     "",
-                    model_picker(app, false, vec![chief.clone()], Message::QuickChief).into(),
+                    model_picker(app, false, vec![chief.clone()], &team, Message::QuickChief).into(),
                 ))
                 .push(field(
                     "Worker models",
                     "",
-                    model_picker(app, true, picked.clone(), Message::QuickWorker).into(),
+                    model_picker(app, true, picked.clone(), &team, Message::QuickWorker).into(),
                 ))
                 .push(setting(
                     "Workers at the same time",
@@ -1722,7 +1723,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         )
     });
     let body: El<'a> = if app.page == Page::Plan {
-        plan_view(app, project)
+        plan::view(app, project)
     } else if project.columns.is_empty() {
         center(
             text("Describe your project and the columns will be set up")
@@ -1800,406 +1801,6 @@ fn queue_box<'a>(project: &'a Project) -> El<'a> {
         .padding(18)
         .style(panel(PANEL, LINE, 14.0))
         .into()
-}
-
-/// The plan and every GitHub issue of the project, so there is no need to
-/// open GitHub to see where things stand.
-fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
-    // The plan is the orchestrator's latest answer that reads like one.
-    let said: Vec<&Entry> = project
-        .chief()
-        .map(|chief| {
-            chief
-                .transcript
-                .iter()
-                .filter(|entry| entry.who == Who::Agent)
-                .collect()
-        })
-        .unwrap_or_default();
-    let plan = said
-        .iter()
-        .rev()
-        .find(|entry| entry.text.to_lowercase().contains("plan"))
-        .or(said.last());
-    let plan_box = container(
-        column![
-            row![
-                icon(Icon::Cpu, 15.0, VIOLET),
-                text("The plan").size(16).font(bold()),
-                space::horizontal(),
-                text("from the orchestrator").size(12).color(MUTED),
-            ]
-            .spacing(8)
-            .align_y(Center),
-            match plan {
-                Some(entry) => rich(&entry.text),
-                None => text(
-                    "No plan yet. Tell the orchestrator what you want to build, and its plan shows here."
-                )
-                .size(13)
-                .color(MUTED)
-                .into(),
-            },
-        ]
-        .spacing(12),
-    )
-    .width(Fill)
-    .padding(18)
-    .style(panel(mix(PANEL, VIOLET, 0.05), VIOLET.scale_alpha(0.3), 14.0));
-
-    // A table like the one on GitHub: filter, open or closed, and for each
-    // issue its status, linked pull requests and sub-issue progress.
-    let everything: Vec<&crate::github::Issue> = app.issues.values().flatten().collect();
-    let open_count = everything.iter().filter(|issue| issue.open).count();
-    let closed_count = everything.len() - open_count;
-    let tab = |label: String, which: Icon, closed: bool| {
-        button(
-            row![icon(which, 14.0, TEXT), text(label).size(13).color(TEXT)]
-                .spacing(7)
-                .align_y(Center),
-        )
-        .padding([6, 12])
-        .style(nav(app.issues_closed == closed))
-        .on_press(Message::IssueTab(closed))
-    };
-    let tools = row![
-        container(
-            row![
-                icon(Icon::Eye, 14.0, MUTED),
-                text_input("Filter by title, number or label", &app.issue_filter)
-                    .on_input(Message::IssueFilter)
-                    .padding(4)
-                    .size(13)
-                    .style(|theme, status| {
-                        let mut look = input(theme, status);
-                        look.background = iced::Background::Color(Color::TRANSPARENT);
-                        look.border = iced::Border::default();
-                        look
-                    }),
-            ]
-            .spacing(8)
-            .align_y(Center)
-        )
-        .width(Fill)
-        .padding([4, 12])
-        .style(panel(BG, LINE, 10.0)),
-        container(
-            row![
-                tab(format!("{open_count} Open"), Icon::Alert, false),
-                tab(format!("{closed_count} Closed"), Icon::CheckCircle, true),
-            ]
-            .spacing(4)
-        )
-        .padding(3)
-        .style(panel(PANEL, LINE, 12.0)),
-    ]
-    .spacing(12)
-    .align_y(Center);
-
-    const STATUS_W: f32 = 140.0;
-    const PRS_W: f32 = 130.0;
-    const PROGRESS_W: f32 = 210.0;
-    const LABEL_W: f32 = 120.0;
-    let cell = |label: &'a str, width: Length| {
-        container(text(label).size(SMALL).font(bold()).color(MUTED)).width(width)
-    };
-    let header = container(
-        row![
-            cell("Title", Fill),
-            cell("Status", Length::Fixed(STATUS_W)),
-            cell("Linked pull requests", Length::Fixed(PRS_W)),
-            cell("Sub-issues progress", Length::Fixed(PROGRESS_W)),
-            cell("Label", Length::Fixed(LABEL_W)),
-        ]
-        .spacing(12),
-    )
-    .padding([9, 14])
-    .style(panel(
-        mix(PANEL, Color::WHITE, 0.05),
-        Color::TRANSPARENT,
-        0.0,
-    ));
-
-    let words = app.issue_filter.trim().to_lowercase();
-    let matches = |issue: &crate::github::Issue| {
-        words.is_empty()
-            || issue.title.to_lowercase().contains(&words)
-            || format!("#{}", issue.number).contains(&words)
-            || issue
-                .labels
-                .iter()
-                .any(|l| l.to_lowercase().contains(&words))
-    };
-    // One line of the table. `depth` is 1 for a sub-issue.
-    let line =
-        |index: usize, issue: &'a crate::github::Issue, depth: usize, place: usize| -> El<'a> {
-            let card = project
-                .cards
-                .iter()
-                .find(|c| c.repo == index && c.issue == Some(issue.number));
-            let status: El<'a> = match (card, issue.open) {
-                (_, false) => pill("Done".to_owned(), VIOLET),
-                (Some(card), true) => {
-                    let title = project
-                        .column_for(card)
-                        .map_or_else(|| card.kind.title().to_owned(), |c| c.name.clone());
-                    pill(title, column_color(card.kind))
-                }
-                (None, true) if issue.sub_done > 0 => pill("In progress".to_owned(), ORANGE),
-                (None, true) => pill("Todo".to_owned(), GREEN),
-            };
-            let unfolded = app.issues_open.contains(&(index, issue.number));
-            let fold: El<'a> = if issue.sub_total > 0 && depth == 0 {
-                button(icon(
-                    if unfolded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    },
-                    13.0,
-                    TEXT,
-                ))
-                .padding([3, 4])
-                .style(nav(false))
-                .on_press(Message::ToggleIssue(index, issue.number))
-                .into()
-            } else {
-                Space::new().width(21).into()
-            };
-            let prs: El<'a> = if issue.prs.is_empty() {
-                text("").into()
-            } else {
-                row![
-                    icon(Icon::Merge, 13.0, if issue.open { GREEN } else { VIOLET }),
-                    text(
-                        issue
-                            .prs
-                            .iter()
-                            .map(|n| format!("#{n}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    )
-                    .size(12)
-                    .color(TEXT)
-                    .wrapping(text::Wrapping::None)
-                ]
-                .spacing(6)
-                .align_y(Center)
-                .into()
-            };
-            let progress: El<'a> = if issue.sub_total == 0 {
-                text("").into()
-            } else {
-                // One small block per sub-issue, like on GitHub.
-                let blocks = issue.sub_total.min(12) as usize;
-                let lit = (issue.sub_done as f32 / issue.sub_total as f32 * blocks as f32).round()
-                    as usize;
-                let wide = (84.0 - (blocks as f32 - 1.0) * 2.0) / blocks as f32;
-                let bar = Row::with_children((0..blocks).map(|at| {
-                    let ink = if at < lit {
-                        VIOLET
-                    } else {
-                        VIOLET.scale_alpha(0.22)
-                    };
-                    container(Space::new().width(wide).height(6))
-                        .style(panel(ink, ink, 2.0))
-                        .into()
-                }))
-                .spacing(2);
-                row![
-                    container(
-                        text(format!("{} / {}", issue.sub_done, issue.sub_total))
-                            .size(12)
-                            .color(TEXT)
-                    )
-                    .width(50)
-                    .align_x(iced::alignment::Horizontal::Right),
-                    bar,
-                    text(format!("{}%", issue.sub_done * 100 / issue.sub_total))
-                        .size(12)
-                        .color(MUTED),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .into()
-            };
-            let label: El<'a> = match issue.labels.first() {
-                Some(name) => pill(name.clone(), BLUE),
-                None => text("").into(),
-            };
-            let title = row![
-                container(
-                    text(if depth == 0 {
-                        place.to_string()
-                    } else {
-                        String::new()
-                    })
-                    .size(SMALL)
-                    .color(MUTED)
-                )
-                .width(26),
-                Space::new().width(depth as f32 * 22.0),
-                fold,
-                icon(
-                    if issue.open {
-                        Icon::Alert
-                    } else {
-                        Icon::CheckCircle
-                    },
-                    15.0,
-                    if issue.open { GREEN } else { VIOLET }
-                ),
-                text(&issue.title)
-                    .size(13)
-                    .color(TEXT)
-                    .wrapping(text::Wrapping::None),
-                text(format!("#{}", issue.number)).size(13).color(MUTED),
-            ]
-            .spacing(8)
-            .align_y(Center);
-            let action = match card {
-                Some(card) => Some(Message::OpenCard(card.id)),
-                None if issue.url.is_empty() => None,
-                None => Some(Message::Open(issue.url.clone())),
-            };
-            button(
-                row![
-                    container(title).width(Fill).clip(true),
-                    container(status).width(STATUS_W),
-                    container(prs).width(PRS_W).clip(true),
-                    container(progress).width(PROGRESS_W),
-                    container(label).width(LABEL_W).clip(true),
-                ]
-                .spacing(12)
-                .align_y(Center),
-            )
-            .width(Fill)
-            .padding([7, 14])
-            .style(nav(false))
-            .on_press_maybe(action)
-            .into()
-        };
-
-    let mut table = column![header].spacing(0);
-    let many = project.repos.len() > 1;
-    for (index, repo) in project.repos.iter().enumerate() {
-        let issues: &[crate::github::Issue] =
-            app.issues.get(&index).map(Vec::as_slice).unwrap_or(&[]);
-        if many {
-            table = table.push(hline()).push(
-                container(
-                    row![
-                        icon(Icon::Folder, 13.0, MUTED),
-                        text(&repo.name).size(13).font(bold()),
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                )
-                .width(Fill)
-                .padding([8, 14])
-                .style(panel(mix(PANEL, VIOLET, 0.06), Color::TRANSPARENT, 0.0)),
-            );
-        }
-        let known = |number: u64| issues.iter().any(|issue| issue.number == number);
-        // Top lines: issues that are not a sub-issue of a listed one.
-        let mut top: Vec<&crate::github::Issue> = issues
-            .iter()
-            .filter(|issue| !issue.parent.is_some_and(known))
-            .filter(|issue| issue.open != app.issues_closed)
-            .filter(|issue| {
-                matches(issue)
-                    || issues
-                        .iter()
-                        .any(|child| child.parent == Some(issue.number) && matches(child))
-            })
-            .collect();
-        // Epics first, then the newest.
-        top.sort_by(|a, b| {
-            (b.sub_total > 0)
-                .cmp(&(a.sub_total > 0))
-                .then(b.number.cmp(&a.number))
-        });
-        if top.is_empty() && !app.issues.contains_key(&index) && app.plan.loading(&repo.path) {
-            // Grey bars where the first answer will show.
-            for wide in [360.0, 280.0, 420.0, 310.0] {
-                let bar = mix(PANEL, Color::WHITE, 0.08);
-                table = table.push(hline()).push(
-                    container(
-                        container(Space::new().width(wide).height(10)).style(panel(bar, bar, 5.0)),
-                    )
-                    .padding([12, 14]),
-                );
-            }
-        } else if top.is_empty() {
-            let nothing = if app.issues.contains_key(&index) {
-                "Nothing here."
-            } else {
-                "No issues to show yet."
-            };
-            table = table
-                .push(hline())
-                .push(container(text(nothing).size(12).color(MUTED)).padding([12, 14]));
-        }
-        for (place, issue) in top.into_iter().enumerate() {
-            table = table.push(hline()).push(line(index, issue, 0, place + 1));
-            if app.issues_open.contains(&(index, issue.number)) {
-                let mut children: Vec<&crate::github::Issue> = issues
-                    .iter()
-                    .filter(|child| child.parent == Some(issue.number))
-                    .collect();
-                children.sort_by(|a, b| b.open.cmp(&a.open).then(a.number.cmp(&b.number)));
-                for child in children {
-                    table = table.push(hline()).push(line(index, child, 1, 0));
-                }
-            }
-        }
-    }
-    let table = container(table)
-        .width(Fill)
-        .padding(1)
-        .clip(true)
-        .style(panel(mix(PANEL, Color::WHITE, 0.02), LINE, 12.0));
-    let queue = (!project.queue.is_empty()).then(|| queue_box(project));
-    // Always there, so the table does not move or lose its scroll position.
-    let repos: Vec<(&str, &std::path::Path)> = project
-        .repos
-        .iter()
-        .map(|repo| (repo.name.as_str(), repo.path.as_path()))
-        .collect();
-    let status = app.plan.status(&repos, crate::model::now());
-    let updated = row![
-        text(status.text)
-            .size(12)
-            .color(if status.failed { ORANGE } else { MUTED })
-            .width(Fill),
-        button(
-            row![
-                icon(Icon::Refresh, 13.0, MUTED),
-                text(if status.refreshing {
-                    "Refreshing…"
-                } else {
-                    "Refresh"
-                })
-                .size(12)
-                .color(TEXT),
-            ]
-            .spacing(6)
-            .align_y(Center),
-        )
-        .padding([4, 10])
-        .style(nav(false))
-        .on_press_maybe((!status.refreshing).then_some(Message::RefreshPlan)),
-    ]
-    .spacing(12)
-    .align_y(Center);
-    scrollable(
-        column![plan_box, queue, updated, tools, table]
-            .spacing(14)
-            .padding(PAD),
-    )
-    .width(Fill)
-    .height(Fill)
-    .into()
 }
 
 fn map_canvas<'a>(
@@ -4550,6 +4151,7 @@ fn message_view<'a>(
 
 pub mod chat;
 mod columns;
+mod plan;
 pub mod strip;
 
 /// How many of the newest entries the chat shows.
@@ -4993,21 +4595,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         repos = repos.push(text(error).size(12).color(RED));
     }
 
-    let mut save_row = row![
-        button(text("Save").size(13).font(bold()))
-            .padding([8, 18])
-            .style(solid(VIOLET))
-            .on_press(Message::SaveSettings)
-    ]
-    .spacing(12)
-    .align_y(Center);
-    if settings.saved {
-        save_row = save_row.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
-    }
-    if let Some(error) = &settings.error {
-        save_row = save_row.push(text(error).size(12).color(RED));
-    }
-
     let mut lanes = Column::new().spacing(8);
     for (index, lane) in project.columns.iter().enumerate() {
         let id = lane.id;
@@ -5076,10 +4663,15 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     } else {
         "Remove project"
     };
+    let team: Vec<String> = std::iter::once(&*settings.chief)
+        .chain(settings.workers.split(','))
+        .map(|m| m.trim().to_owned())
+        .collect();
     let chief_chips = model_picker(
         app,
         false,
         vec![settings.chief.trim().to_owned()],
+        &team,
         Message::PickChief,
     );
     let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
@@ -5087,6 +4679,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         app,
         true,
         picked.iter().map(|s| s.to_string()).collect(),
+        &team,
         Message::ToggleWorker,
     );
 
@@ -5189,21 +4782,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Workers",
                 "Pick one or more, from any company. Team leads choose one per task.",
                 worker_chips.into(),
-            ),
-            field(
-                "Something else",
-                "Type any model as tool:model, such as claude:opus or gemini:pro. Several workers are separated by commas.",
-                column![
-                    text_field("claude:fable", &settings.chief, Message::SetChief),
-                    text_field(
-                        "claude:haiku, claude:sonnet",
-                        &settings.workers,
-                        Message::SetWorkers
-                    ),
-                    save_row,
-                ]
-                .spacing(8)
-                .into(),
             ),
             setting(
                 "Self-fix tries",
@@ -5328,13 +4906,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     ]
     .spacing(18)
     .max_width(720);
-    if page != 1 {
-        if settings.saved {
-            content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
-        }
-        if let Some(error) = &settings.error {
-            content = content.push(text(error).size(12).color(RED));
-        }
+    if settings.saved {
+        content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
+    }
+    if let Some(error) = &settings.error {
+        content = content.push(text(error).size(12).color(RED));
     }
     let content = content.push(body.spacing(16));
 
@@ -5437,6 +5013,9 @@ fn model_picker<'a>(
     app: &'a App,
     many: bool,
     picked: Vec<String>,
+    // Every model of the team: those not in the catalog were typed in an
+    // older version, and are listed too.
+    team: &[String],
     pick: fn(String) -> Message,
 ) -> El<'a> {
     let chosen: Vec<(String, ModelSpec)> = picked
@@ -5474,13 +5053,12 @@ fn model_picker<'a>(
     for (key, provider, offers) in CATALOG.iter() {
         let tool = app.tools.iter().find(|t| t.key == *key);
         let usable = tool.is_some_and(|t| t.state.ready());
-        let found: Vec<(&Offer, ModelSpec)> = offers
-            .iter()
-            .filter_map(|o| ModelSpec::parse(o.spec).map(|spec| (o, spec)))
-            .filter(|(o, spec)| {
+        let found: Vec<(ModelSpec, &str, usize, usize)> = listed(*provider, offers, team)
+            .into_iter()
+            .filter(|(spec, ..)| {
                 words.is_empty()
                     || words::full_model(spec).to_lowercase().contains(&words)
-                    || o.spec.contains(words.as_str())
+                    || spec.label().to_lowercase().contains(&words)
             })
             .collect();
         if found.is_empty() {
@@ -5505,7 +5083,7 @@ fn model_picker<'a>(
             )
             .padding([6, 10]),
         );
-        for (offered, spec) in found {
+        for (spec, about, speed, cost) in found {
             shown += 1;
             let current = chosen.iter().find(|(_, c)| c.same_model(&spec));
             let on = current.is_some();
@@ -5515,14 +5093,12 @@ fn model_picker<'a>(
                     .font(bold())
                     .color(if usable { TEXT } else { MUTED })
                     .width(110),
-                text(offered.about).size(12).color(MUTED).width(Fill),
+                text(about).size(12).color(MUTED).width(Fill),
             ]
             .spacing(10)
             .align_y(Center);
-            if offered.speed > 0 {
-                face = face
-                    .push(rating("Speed", offered.speed))
-                    .push(rating("Cost", offered.cost));
+            if speed > 0 {
+                face = face.push(rating("Speed", speed)).push(rating("Cost", cost));
             }
             face = face.push(
                 container(if on {
@@ -5536,7 +5112,7 @@ fn model_picker<'a>(
             // model is only ever replaced.
             let clicked = match current {
                 Some((stored, _)) => stored.clone(),
-                None => offered.spec.to_owned(),
+                None => spec.label(),
             };
             models = models.push(
                 button(face)
@@ -5572,6 +5148,29 @@ fn model_picker<'a>(
     ]
     .spacing(10)
     .into()
+}
+
+/// What a tool's group lists: the catalog, then the team's other models of
+/// that tool, as (model, what it is good at, speed, cost).
+fn listed(
+    provider: Provider,
+    offers: &'static [Offer],
+    team: &[String],
+) -> Vec<(ModelSpec, &'static str, usize, usize)> {
+    let mut list: Vec<(ModelSpec, &'static str, usize, usize)> = offers
+        .iter()
+        .filter_map(|o| Some((ModelSpec::parse(o.spec)?, o.about, o.speed, o.cost)))
+        .collect();
+    for spec in team.iter().filter_map(|raw| ModelSpec::parse(raw)) {
+        if spec.provider == provider && !list.iter().any(|(known, ..)| known.same_model(&spec)) {
+            let plain = ModelSpec {
+                effort: String::new(),
+                ..spec
+            };
+            list.push((plain, "Added by hand earlier", 0, 0));
+        }
+    }
+    list
 }
 
 /// How hard the picked model thinks. "Default" leaves it to the tool.
@@ -5805,10 +5404,15 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 "Build your team",
                 "Your smartest model plans and manages. Cheaper, faster models do the tasks. They can come from different tools.",
             ));
+            let team: Vec<String> = std::iter::once(&*form.chief)
+                .chain(form.workers.split(','))
+                .map(|m| m.trim().to_owned())
+                .collect();
             let chiefs = model_picker(
                 app,
                 false,
                 vec![form.chief.trim().to_owned()],
+                &team,
                 Message::FormChief,
             );
             let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
@@ -5816,6 +5420,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 app,
                 true,
                 picked.iter().map(|s| s.to_string()).collect(),
+                &team,
                 Message::FormToggleWorker,
             );
             content = content
@@ -5834,34 +5439,6 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
                     switch(form.full_access, Message::FormToggleAccess),
                 ));
-            let advanced_label = if form.advanced {
-                "Hide custom models"
-            } else {
-                "Type a custom model"
-            };
-            content = content.push(
-                button(labeled(Icon::Settings, advanced_label, MUTED))
-                    .padding([7, 12])
-                    .style(ghost(false))
-                    .on_press(Message::FormToggleAdvanced),
-            );
-            if form.advanced {
-                content = content
-                    .push(field(
-                        "Orchestrator model",
-                        "Written as tool:model, for example claude:opus or codex:gpt-5.",
-                        text_field("claude:fable", &form.chief, Message::FormChief),
-                    ))
-                    .push(field(
-                        "Worker models",
-                        "Separated by commas.",
-                        text_field(
-                            "claude:haiku, claude:sonnet",
-                            &form.workers,
-                            Message::FormWorkers,
-                        ),
-                    ));
-            }
         }
         _ => {
             const IDEAS: [&str; 3] = [
