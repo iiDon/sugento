@@ -10,7 +10,7 @@ use iced::Task;
 
 use crate::github::{self, Issue};
 use crate::model::{self, Agent, AgentId, Card, Column, Mode, Project, Role, Who};
-use crate::{App, Message};
+use crate::{App, Message, resume};
 
 /// An open turn this old, with mail waiting, is stuck.
 const STUCK: Duration = Duration::from_secs(10 * 60);
@@ -152,12 +152,6 @@ fn every(minutes: u32) -> Duration {
     Duration::from_secs(u64::from(minutes) * 60)
 }
 
-/// True when the user stopped this agent and has not written to it since. A
-/// check never wakes it or reports it. #86 will make this the shared rule.
-fn stopped_by_user(agent: &Agent) -> bool {
-    agent.resume.stopped
-}
-
 /// True when the user cancelled the task of this issue and has not written to
 /// the lead since: its open issue is not work to pick up.
 fn cancelled(lead: &Agent, issue: u64) -> bool {
@@ -195,7 +189,7 @@ fn waiting(
     minutes: u32,
 ) -> Vec<Finding> {
     let mut found = Vec::new();
-    for agent in team(project, checker).filter(|a| !stopped_by_user(a)) {
+    for agent in team(project, checker).filter(|a| !a.stopped_by_user) {
         let (id, name) = (agent.id, &agent.name);
         if agent.needs_user {
             found.push(finding(
@@ -263,7 +257,7 @@ fn cards(project: &Project, repo: usize, now: u64, minutes: u32) -> Vec<Finding>
     for card in project.cards.iter().filter(|c| c.repo == repo && !c.merged) {
         let worker = project.agent(card.worker);
         let left_alone = worker
-            .is_some_and(|a| a.busy || !a.inbox.is_empty() || a.needs_user || stopped_by_user(a));
+            .is_some_and(|a| a.busy || !a.inbox.is_empty() || a.needs_user || a.stopped_by_user);
         let age = now.saturating_sub(card.updated);
         if left_alone || card.needs_user || age < every(minutes).as_secs() {
             continue;
@@ -384,7 +378,7 @@ fn message(project: &Project, checker: &Agent, findings: &[Finding]) -> String {
 
 /// It can be woken: it had a turn before and has none now or coming.
 fn free(agent: &Agent) -> bool {
-    agent.primed && !agent.busy && agent.inbox.is_empty() && !stopped_by_user(agent)
+    agent.primed && !agent.busy && agent.inbox.is_empty() && resume::may_start(agent)
 }
 
 impl App {
@@ -431,7 +425,7 @@ impl App {
             stuck.push(id);
         }
         stuck.retain(|agent| {
-            project.agent(*agent).is_some_and(|a| !stopped_by_user(a))
+            project.agent(*agent).is_some_and(|a| !a.stopped_by_user)
                 && self.watch.stuck((pi, *agent), now)
         });
         let mut found = Vec::new();
@@ -440,8 +434,6 @@ impl App {
             let turn = self.watch.busy.remove(&(pi, agent)).map_or(0, |b| b.0);
             self.interrupt(pi, agent);
             if let Some(agent) = self.state.projects[pi].agent_mut(agent) {
-                // This was the app's interrupt, not a stop by the user.
-                agent.resume.stopped = false;
                 agent.notes.push(
                     "The app stopped your last turn: it ran for over 10 minutes with mail waiting. Read the mail, then carry on.".to_owned(),
                 );
@@ -686,7 +678,7 @@ mod tests {
     }
 
     fn stop(project: &mut Project, id: AgentId) {
-        project.agent_mut(id).unwrap().resume.stopped = true;
+        resume::user_stopped(project.agent_mut(id).unwrap());
     }
 
     #[test]
@@ -698,7 +690,7 @@ mod tests {
                 "user wrote to the stopped lead since",
                 |p| {
                     stop(p, p.agents[1].id);
-                    p.agents[1].resume.wake();
+                    resume::user_wrote(&mut p.agents[1]);
                 },
                 true,
             ),
@@ -715,7 +707,7 @@ mod tests {
                 "user wrote to it since",
                 |p| {
                     stop(p, WORKER);
-                    p.agents[2].resume.wake();
+                    resume::user_wrote(&mut p.agents[2]);
                 },
                 true,
             ),
@@ -799,6 +791,28 @@ mod tests {
         app.state.projects = vec![busy];
         let _ = app.check(0, lead, Instant::now());
         assert!(app.turns.contains_key(&(0, lead)));
+    }
+
+    #[test]
+    fn the_stuck_interrupt_is_not_a_stop_by_the_user() {
+        let mut app = crate::tests::test_app();
+        // Demo mode: nothing is saved.
+        app.demo = true;
+        let mut project = small();
+        project.max_running = 1;
+        let lead = lead(&project).id;
+        let worker = project.agent_mut(WORKER).unwrap();
+        worker.busy = true;
+        worker.inbox.push_back("[from lead] news".to_owned());
+        app.state.projects = vec![project];
+
+        let start = Instant::now();
+        app.watch.observe((0, WORKER), Some(1), true, start);
+        let _ = app.check(0, lead, start + STUCK + Duration::from_secs(1));
+        let worker = app.state.projects[0].agent(WORKER).unwrap();
+        assert!(!worker.stopped_by_user);
+        // So the mail is read in a new turn at once.
+        assert!(worker.busy && worker.inbox.is_empty());
     }
 
     #[test]
