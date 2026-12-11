@@ -284,11 +284,11 @@ pub struct Agent {
 
 impl Agent {
     /// How many messages in the thread the user has not seen yet.
-    pub fn unread(&self, thread: Thread) -> usize {
+    pub fn unread(&self, project: &Project, thread: Thread) -> usize {
         let seen = self.seen.get(&thread.key()).copied().unwrap_or(0);
         self.transcript
             .iter()
-            .filter(|e| e.thread == thread && e.id > seen)
+            .filter(|e| project.home(e.thread) == thread && e.id > seen)
             .filter(|e| matches!(e.who, Who::Agent | Who::From(_)))
             .count()
     }
@@ -776,6 +776,15 @@ impl Project {
 
     pub fn agent_mut(&mut self, id: AgentId) -> Option<&mut Agent> {
         self.agents.iter_mut().find(|a| a.id == id)
+    }
+
+    /// The thread a message is shown in: its card's, while the card is open;
+    /// General when the card is over or gone. Every message has one home.
+    pub fn home(&self, thread: Thread) -> Thread {
+        match thread {
+            Thread::Card(id) if self.cards.iter().any(|c| c.id == id && !c.is_over()) => thread,
+            _ => Thread::General,
+        }
     }
 
     pub fn chief(&self) -> Option<&Agent> {

@@ -696,6 +696,8 @@ pub struct App {
     pub chat_rows: ui::chat::View,
     /// The thread the orchestrator chat shows.
     pub thread: model::Thread,
+    /// The key of the project `thread` belongs to: card ids are per project.
+    pub thread_project: u64,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
@@ -865,6 +867,7 @@ impl App {
             texts: Default::default(),
             chat_rows: Default::default(),
             thread: Default::default(),
+            thread_project: 0,
             escaped: None,
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
@@ -1974,6 +1977,42 @@ impl App {
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
+        let task = self.apply_message(message);
+        self.fix_thread();
+        task
+    }
+
+    /// The thread the orchestrator chat shows: General when it is of another
+    /// project, or its card is over or gone.
+    pub fn open_thread(&self) -> model::Thread {
+        match self.project() {
+            Some(p) if p.key == self.thread_project => p.home(self.thread),
+            _ => model::Thread::General,
+        }
+    }
+
+    /// Goes back to General when the open thread went away, and marks the
+    /// one that was open as read, in the project it belonged to.
+    fn fix_thread(&mut self) {
+        let key = self.project().map(|p| p.key);
+        if key == Some(self.thread_project) && self.open_thread() == self.thread {
+            return;
+        }
+        let old = (self.thread_project, self.thread);
+        self.thread = model::Thread::General;
+        self.thread_project = key.unwrap_or(0);
+        if let Some(chief) = self
+            .state
+            .projects
+            .iter_mut()
+            .find(|p| p.key == old.0)
+            .and_then(|p| p.agents.iter_mut().find(|a| a.role == model::Role::Chief))
+        {
+            chief.mark_read(old.1);
+        }
+    }
+
+    fn apply_message(&mut self, message: Message) -> Task<Message> {
         // The demo only shows the screen: picking things works, nothing else.
         if self.demo
             && !matches!(
@@ -2921,6 +2960,7 @@ impl App {
             }
             Message::OpenThread(thread) => {
                 let before = std::mem::replace(&mut self.thread, thread);
+                self.thread_project = self.project().map_or(0, |p| p.key);
                 let current = self.state.current;
                 if let Some(chief) = current
                     .and_then(|at| self.state.projects.get_mut(at))
@@ -3520,6 +3560,9 @@ impl App {
         let text = self.input.trim().to_owned();
         match self.selected {
             Some(id) if !text.is_empty() || !self.images.is_empty() => {
+                // Messages go to General until they are routed to cards, so
+                // show where the message went.
+                self.thread = model::Thread::General;
                 // Save first: the box is only cleared if every image is saved.
                 let paths = match self.save_images() {
                     Ok(paths) => paths,

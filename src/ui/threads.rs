@@ -27,7 +27,7 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
         if thread == open {
             0
         } else {
-            chief.unread(thread)
+            chief.unread(project, thread)
         }
     };
     let mut cards: Vec<(bool, u64, Line)> = project
@@ -64,8 +64,12 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
 }
 
 pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> {
+    // The old chat view has no threads.
+    if app.state.old_chat {
+        return iced::widget::Space::new().into();
+    }
     let mut list = Row::new().spacing(6);
-    for line in lines(project, chief, app.thread) {
+    for line in lines(project, chief, app.open_thread()) {
         let tint = match line.thread {
             Thread::General => MUTED,
             Thread::Card(id) => project
@@ -95,7 +99,7 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
         list = list.push(
             button(row![label])
                 .padding([5, 10])
-                .style(nav(line.thread == app.thread))
+                .style(nav(line.thread == app.open_thread()))
                 .on_press(Message::OpenThread(line.thread)),
         );
     }
@@ -105,81 +109,95 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Who;
+    use crate::model::{Role, Who};
+
+    fn talk(project: &mut Project, title: &str, who: Who) -> Thread {
+        let id = project.cards.iter().find(|c| c.title == title).unwrap().id;
+        let chief = project
+            .agents
+            .iter_mut()
+            .find(|a| a.role == Role::Chief)
+            .unwrap();
+        chief.push(who, "x");
+        chief.transcript.last_mut().unwrap().thread = Thread::Card(id);
+        Thread::Card(id)
+    }
+
+    fn demo() -> Project {
+        crate::demo::state().projects.remove(0)
+    }
 
     #[test]
-    fn general_is_first_and_needs_you_threads_come_next() {
-        let mut app = crate::tests::test_app();
-        app.state = crate::demo::state();
-        let project = &mut app.state.projects[0];
-        let ids: Vec<u64> = project.cards.iter().map(|c| c.id).collect();
-        let chief_at = project
-            .agents
-            .iter()
-            .position(|a| a.role == crate::model::Role::Chief);
-        let chief = &mut project.agents[chief_at.unwrap()];
-        // Talk in the first two cards; the later one is the newest.
-        for id in [ids[0], ids[1]] {
-            chief.push(Who::Agent, "hello");
-            chief.transcript.last_mut().unwrap().thread = Thread::Card(id);
-        }
+    fn general_is_first_then_needs_you_then_the_newest_talk() {
+        let mut project = demo();
+        let waiting = talk(&mut project, "Pick final card artwork layout", Who::Agent);
+        let old = talk(&mut project, "Gift card purchase page", Who::Agent);
+        let new = talk(&mut project, "Checkout accepts gift cards", Who::Agent);
         let chief = project.chief().unwrap();
-        let lines = lines(project, chief, Thread::General);
-        assert_eq!(lines[0].thread, Thread::General);
-        let order: Vec<(bool, Thread)> =
-            lines[1..].iter().map(|l| (l.needs_you, l.thread)).collect();
-        // Needs-you threads sort before the rest.
-        let first_calm = order.iter().position(|(n, _)| !n).unwrap_or(order.len());
-        assert!(order[first_calm..].iter().all(|(n, _)| !n));
-        // The newest talk is first among the calm ones.
-        let calm: Vec<Thread> = order[first_calm..].iter().map(|(_, t)| *t).collect();
-        if calm.contains(&Thread::Card(ids[0])) && calm.contains(&Thread::Card(ids[1])) {
-            let a = calm
-                .iter()
-                .position(|t| *t == Thread::Card(ids[1]))
-                .unwrap();
-            let b = calm
-                .iter()
-                .position(|t| *t == Thread::Card(ids[0]))
-                .unwrap();
-            assert!(a < b);
-        }
+        let list = lines(&project, chief, Thread::General);
+        assert_eq!(list[0].thread, Thread::General);
+        // Every needs-you thread comes before every calm one.
+        let calm_from = list[1..].iter().position(|l| !l.needs_you).unwrap() + 1;
+        assert!(list[1..calm_from].iter().all(|l| l.needs_you));
+        assert!(list[calm_from..].iter().all(|l| !l.needs_you));
+        let at = |t| list.iter().position(|l| l.thread == t).unwrap();
+        assert!(list[at(waiting)].needs_you && at(waiting) < calm_from);
+        // Among the calm ones the newest talk is first.
+        assert!(!list[at(new)].needs_you && !list[at(old)].needs_you);
+        assert!(at(new) < at(old));
     }
 
     #[test]
     fn unread_counts_the_agents_words_until_the_thread_is_opened() {
-        let mut app = crate::tests::test_app();
-        app.state = crate::demo::state();
-        let project = &mut app.state.projects[0];
-        let id = project.cards[0].id;
-        let chief_at = project
-            .agents
-            .iter()
-            .position(|a| a.role == crate::model::Role::Chief);
-        let chief = &mut project.agents[chief_at.unwrap()];
-        chief.mark_read(Thread::Card(id));
+        let mut project = demo();
+        let title = "Gift card purchase page";
+        let thread = talk(&mut project, title, Who::Agent);
+        let chief = project.agents.iter_mut().find(|a| a.role == Role::Chief);
+        chief.unwrap().mark_read(thread);
         for who in [Who::Agent, Who::User, Who::Agent] {
-            chief.push(who, "x");
-            chief.transcript.last_mut().unwrap().thread = Thread::Card(id);
+            talk(&mut project, title, who);
         }
-        // The user's own message is not unread.
-        assert_eq!(chief.unread(Thread::Card(id)), 2);
-        chief.mark_read(Thread::Card(id));
-        assert_eq!(chief.unread(Thread::Card(id)), 0);
-        chief.push(Who::Agent, "y");
-        chief.transcript.last_mut().unwrap().thread = Thread::Card(id);
-        assert_eq!(chief.unread(Thread::Card(id)), 1);
-        // On screen: shown as read.
         let chief = project.chief().unwrap();
-        let line = lines(project, chief, Thread::Card(id))
-            .into_iter()
-            .find(|l| l.thread == Thread::Card(id))
-            .unwrap();
-        assert_eq!(line.unread, 0);
-        let line = lines(project, chief, Thread::General)
-            .into_iter()
-            .find(|l| l.thread == Thread::Card(id))
-            .unwrap();
-        assert_eq!(line.unread, 1);
+        // The user's own message is not unread.
+        assert_eq!(chief.unread(&project, thread), 2);
+        let line = |open| {
+            lines(&project, chief, open)
+                .into_iter()
+                .find(|l| l.thread == thread)
+                .unwrap()
+        };
+        assert_eq!(line(Thread::General).unread, 2);
+        // On screen: shown as read.
+        assert_eq!(line(thread).unread, 0);
+        let chief = project.agents.iter_mut().find(|a| a.role == Role::Chief);
+        let chief = chief.unwrap();
+        chief.mark_read(thread);
+        assert_eq!(project.chief().unwrap().unread(&project, thread), 0);
+    }
+
+    #[test]
+    fn talk_of_a_card_that_is_over_or_gone_shows_in_general() {
+        let mut project = demo();
+        let title = "Gift card purchase page";
+        let thread = talk(&mut project, title, Who::Agent);
+        let Thread::Card(id) = thread else { panic!() };
+        assert_eq!(project.home(thread), thread);
+        project
+            .cards
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .merged = true;
+        assert_eq!(project.home(thread), Thread::General);
+        // It leaves the list, and its words count as General's.
+        let chief = project.chief().unwrap();
+        assert!(
+            lines(&project, chief, Thread::General)
+                .iter()
+                .all(|l| l.thread != thread)
+        );
+        assert!(chief.unread(&project, Thread::General) >= 1);
+        project.cards.retain(|c| c.id != id);
+        assert_eq!(project.home(thread), Thread::General);
     }
 }

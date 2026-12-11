@@ -504,10 +504,16 @@ struct List<'a> {
 }
 
 /// Keeps what belongs to one thread. The tool steps belong to General.
-fn in_thread(items: &mut Vec<Item>, rows: &[Row], sent: &[Row], thread: crate::model::Thread) {
+fn in_thread(
+    items: &mut Vec<Item>,
+    rows: &[Row],
+    sent: &[Row],
+    project: &Project,
+    thread: crate::model::Thread,
+) {
     items.retain(|item| match *item {
-        Item::Entry(at) => rows[at].thread == thread,
-        Item::Sent(at) => sent[at].thread == thread,
+        Item::Entry(at) => project.home(rows[at].thread) == thread,
+        Item::Sent(at) => project.home(sent[at].thread) == thread,
         Item::Fold(_) | Item::Steps { .. } => thread == crate::model::Thread::General,
     });
 }
@@ -553,7 +559,7 @@ impl<'a> List<'a> {
         // The orchestrator's chat shows one thread; the tool steps belong to
         // General.
         if agent.role == Role::Chief {
-            in_thread(&mut items, &rows, &sent, app.thread);
+            in_thread(&mut items, &rows, &sent, project, app.open_thread());
         }
         let keys = items
             .iter()
@@ -827,25 +833,36 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_shows_only_its_own_messages() {
+    fn a_thread_shows_only_its_own_messages_and_every_message_has_one_home() {
         use crate::model::Thread;
+        let mut project = crate::demo::state().projects.remove(0);
+        let (open, over) = (project.cards[0].id, project.cards[1].id);
+        project.cards[1].merged = true;
         let mut agent = agent();
-        agent.push(Who::User, "general talk");
-        agent.push(Who::Agent, "general answer");
-        agent.push(Who::User, "about the card");
-        agent.push(Who::Agent, "card answer");
-        agent.transcript[3].thread = Thread::Card(7);
+        // Users' messages, so no turn folds another away.
+        for words in ["general", "general 2", "card", "ended", "gone"] {
+            agent.push(Who::User, words);
+        }
+        agent.transcript[2].thread = Thread::Card(open);
+        agent.transcript[3].thread = Thread::Card(over);
+        agent.transcript[4].thread = Thread::Card(u64::MAX);
         let rows = rows_of(&agent, 0);
         let folds = tools::folds(&rows, None);
         let all = |keep| {
             let mut list = items(&rows, &[], &folds, |_| false);
-            in_thread(&mut list, &rows, &[], keep);
+            in_thread(&mut list, &rows, &[], &project, keep);
             list
         };
-        let general = all(Thread::General);
-        assert!(general.contains(&Item::Entry(0)) && general.contains(&Item::Entry(2)));
-        assert!(!general.contains(&Item::Entry(3)));
-        assert_eq!(all(Thread::Card(7)), [Item::Entry(3)]);
+        // The messages of an ended or deleted card are General's.
+        let entries = |a: Vec<Item>| {
+            a.into_iter()
+                .filter(|i| matches!(i, Item::Entry(_)))
+                .count()
+        };
+        assert_eq!(entries(all(Thread::General)), 4);
+        assert_eq!(all(Thread::Card(open)), [Item::Entry(2)]);
+        assert_eq!(entries(all(Thread::Card(over))), 0);
+        assert_eq!(entries(all(Thread::Card(open))) + 4, 5);
     }
 
     #[test]
