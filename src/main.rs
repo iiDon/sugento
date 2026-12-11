@@ -4774,6 +4774,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         // The orchestrator sets them up from the first prompt.
         columns: Vec::new(),
         bad_column_sets: 0,
+        last_column_id: 0,
         mode: Default::default(),
         queue: Vec::new(),
     };
