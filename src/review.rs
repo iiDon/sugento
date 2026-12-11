@@ -561,6 +561,11 @@ impl App {
             .filter(|a| a.busy && matches!(a.role, Role::Worker { .. }))
             .count();
         let card_id = project.cards[index].id;
+        // A reviewer stopped a moment ago may still be in the folder; a later
+        // look starts this one, as it does when no slot is free.
+        if !self.reviews.ending_of(pi, card_id).is_empty() {
+            return Task::none();
+        }
         if free_slots(project.max_running, busy, self.reviews.running(pi)) == 0 {
             // A later look starts it.
             return Task::none();
@@ -1105,22 +1110,36 @@ mod tests {
         use crate::runner::tree::tests::{ended, runtime, started};
         let mut app = app(2);
         let _ = app.review_step(0, 100, &facts("a"));
+        let tree = app.reviews.turns[&(0, 100)].tree.clone();
+        assert!(app.reviews.ending.is_empty());
         runtime().block_on(async {
-            let (_one, mut output) = started(&app.reviews.turns[&(0, 100)].tree).await;
-            // A stop that is still ending, as a tool in its grace.
-            let pending = Tree::default();
-            let _stuck = crate::runner::tree::pretend_stopping(&pending);
-            app.reviews.ending.push(((0, 100), pending.clone()));
+            let (_one, mut output) = started(&tree).await;
             app.reviews.abort(0, 100);
-            let listed = app.reviews.ending_of(0, 100);
-            assert!(listed.len() >= 1);
-            assert!(app.reviews.any_ending());
+            // The abort itself listed the tree it killed.
+            assert_eq!(app.reviews.ending.len(), 1);
             assert!(app.reviews.ending_of(0, 101).is_empty());
             assert!(ended(&mut output).await);
-            // Forgetting the other state keeps what is still ending.
+            crate::runner::tree::ended(vec![tree.clone()]).await;
+            assert!(tree.gone());
+            assert!(!app.reviews.any_ending());
+            // Forgetting the other state keeps what is listed.
+            app.reviews.ending.push(((0, 100), tree.clone()));
             app.reviews.clear();
-            assert!(app.reviews.ending_of(0, 100).len() >= 1);
+            assert_eq!(app.reviews.ending.len(), 1);
         });
+    }
+
+    /// A reviewer asked for again within the grace of the last one waits.
+    #[test]
+    fn no_review_starts_while_the_last_one_is_ending() {
+        let mut app = app(2);
+        let _ = app.review_step(0, 100, &facts("a"));
+        let held = Tree::default();
+        let _stuck = crate::runner::tree::pretend_stopping(&held);
+        app.reviews.abort(0, 100);
+        app.reviews.ending.push(((0, 100), held));
+        let _ = app.review_step(0, 100, &facts("a"));
+        assert!(!app.reviews.turns.contains_key(&(0, 100)));
     }
 
     #[test]
