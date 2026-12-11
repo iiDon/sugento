@@ -19,6 +19,7 @@ mod metrics;
 mod model;
 mod outbox;
 mod paste;
+mod plan_cache;
 mod prompts;
 mod question;
 mod queue;
@@ -477,8 +478,10 @@ pub enum Message {
     ToggleSteps(AgentId, usize),
     /// Show the boards or the plan and issues.
     ShowPage(Page),
-    /// The issues of one repo (project, repo) arrived.
-    Issues(usize, usize, Result<Vec<github::Issue>, String>),
+    /// The issues of the repo in this folder arrived.
+    Issues(PathBuf, Result<github::Listed, String>),
+    /// The Plan tab's Refresh button.
+    RefreshPlan,
     /// Open the popup of the orchestrator or a team lead.
     OpenAgent(AgentId),
     /// Pick the orchestrator's model from its popup; saved at once.
@@ -623,8 +626,8 @@ pub struct App {
     pub page: Page,
     /// The GitHub issues of each repo of the open project.
     pub issues: HashMap<usize, Vec<github::Issue>>,
-    /// True while issues are being fetched.
-    pub issues_loading: bool,
+    /// Saved issues, and what is being asked of GitHub right now.
+    pub plan: plan_cache::Plan,
     /// The words typed into the issue filter.
     pub issue_filter: String,
     /// True to list closed issues instead of open ones.
@@ -730,7 +733,7 @@ impl App {
             cancel_ask: None,
             page: Page::Board,
             issues: HashMap::new(),
-            issues_loading: false,
+            plan: plan_cache::Plan::default(),
             issue_filter: String::new(),
             issues_closed: false,
             issues_open: std::collections::HashSet::new(),
@@ -1869,82 +1872,74 @@ impl App {
                 if page == Page::Board {
                     return Task::none();
                 }
+                if !self.demo {
+                    return self.load_plan(false);
+                }
                 self.issues.clear();
-                let (Some(pi), Some(project)) = (self.state.current, self.project()) else {
+                let Some(project) = self.project() else {
                     return Task::none();
                 };
-                if self.demo {
-                    // Sample issues: one epic per repo, with the sample
-                    // cards as its sub-issues.
-                    let mut all: HashMap<usize, Vec<github::Issue>> = HashMap::new();
-                    for card in &project.cards {
-                        let Some(number) = card.issue else { continue };
-                        all.entry(card.repo).or_default().push(github::Issue {
-                            number,
-                            title: card.title.clone(),
-                            open: !card.merged,
-                            labels: vec!["gift-cards".to_owned()],
-                            parent: Some(80 + card.repo as u64),
-                            prs: card.pr.iter().map(|pr| pr.number).collect(),
-                            ..github::Issue::default()
-                        });
-                    }
-                    for (repo, list) in &mut all {
-                        let parent = Some(80 + *repo as u64);
-                        list.push(github::Issue {
-                            number: 90 + *repo as u64,
-                            title: "Set up the gift card feature flag".to_owned(),
-                            open: false,
-                            labels: vec!["gift-cards".to_owned()],
-                            parent,
-                            prs: vec![300 + *repo as u64],
-                            ..github::Issue::default()
-                        });
-                        let total = list.len() as u32;
-                        let done = list.iter().filter(|issue| !issue.open).count() as u32;
-                        list.push(github::Issue {
-                            number: 80 + *repo as u64,
-                            title: "Epic: Gift cards".to_owned(),
-                            open: true,
-                            labels: vec!["epic".to_owned()],
-                            sub_total: total,
-                            sub_done: done,
-                            ..github::Issue::default()
-                        });
-                        list.push(github::Issue {
-                            number: 70 + *repo as u64,
-                            title: "Epic: Sign-in and session".to_owned(),
-                            open: false,
-                            labels: vec!["epic".to_owned()],
-                            sub_total: 6,
-                            sub_done: 6,
-                            ..github::Issue::default()
-                        });
-                    }
-                    self.issues = all;
-                    return Task::none();
+                // Sample issues: one epic per repo, with the sample
+                // cards as its sub-issues.
+                let mut all: HashMap<usize, Vec<github::Issue>> = HashMap::new();
+                for card in &project.cards {
+                    let Some(number) = card.issue else { continue };
+                    all.entry(card.repo).or_default().push(github::Issue {
+                        number,
+                        title: card.title.clone(),
+                        open: !card.merged,
+                        labels: vec!["gift-cards".to_owned()],
+                        parent: Some(80 + card.repo as u64),
+                        prs: card.pr.iter().map(|pr| pr.number).collect(),
+                        ..github::Issue::default()
+                    });
                 }
-                let paths: Vec<std::path::PathBuf> =
-                    project.repos.iter().map(|repo| repo.path.clone()).collect();
-                self.issues_loading = true;
-                Task::batch(paths.into_iter().enumerate().map(|(index, path)| {
-                    Task::perform(github::list_issues(path), move |found| {
-                        Message::Issues(pi, index, found)
-                    })
-                }))
-            }
-            Message::Issues(pi, repo, found) => {
-                self.issues_loading = false;
-                if self.state.current == Some(pi) {
-                    match found {
-                        Ok(list) => {
-                            self.issues.insert(repo, list);
-                        }
-                        Err(error) => self.notice = Some(format!("GitHub: {error}")),
-                    }
+                for (repo, list) in &mut all {
+                    let parent = Some(80 + *repo as u64);
+                    list.push(github::Issue {
+                        number: 90 + *repo as u64,
+                        title: "Set up the gift card feature flag".to_owned(),
+                        open: false,
+                        labels: vec!["gift-cards".to_owned()],
+                        parent,
+                        prs: vec![300 + *repo as u64],
+                        ..github::Issue::default()
+                    });
+                    let total = list.len() as u32;
+                    let done = list.iter().filter(|issue| !issue.open).count() as u32;
+                    list.push(github::Issue {
+                        number: 80 + *repo as u64,
+                        title: "Epic: Gift cards".to_owned(),
+                        open: true,
+                        labels: vec!["epic".to_owned()],
+                        sub_total: total,
+                        sub_done: done,
+                        ..github::Issue::default()
+                    });
+                    list.push(github::Issue {
+                        number: 70 + *repo as u64,
+                        title: "Epic: Sign-in and session".to_owned(),
+                        open: false,
+                        labels: vec!["epic".to_owned()],
+                        sub_total: 6,
+                        sub_done: 6,
+                        ..github::Issue::default()
+                    });
                 }
+                self.issues = all;
+                // `--refreshing` shows the line as it is while GitHub is asked.
+                let refreshing = std::env::args().any(|arg| arg == "--refreshing");
+                let repos = self.project().map(|project| {
+                    let paths = project.repos.iter().map(|repo| repo.path.clone());
+                    paths.collect::<Vec<_>>()
+                });
+                let age = if refreshing { 120 } else { 0 };
+                self.plan
+                    .sample(&repos.unwrap_or_default(), model::now() - age, refreshing);
                 Task::none()
             }
+            Message::Issues(path, found) => self.plan_arrived(path, found),
+            Message::RefreshPlan => self.load_plan(true),
             Message::OpenAgent(id) => {
                 self.selected = Some(id);
                 self.agent_popup = Some((id, Instant::now()));
@@ -1980,6 +1975,11 @@ impl App {
             Message::RefreshAll => Task::batch([
                 Task::done(Message::PollGithub),
                 Task::done(Message::CheckUpdate),
+                if self.page == Page::Plan {
+                    Task::done(Message::RefreshPlan)
+                } else {
+                    Task::none()
+                },
             ]),
             Message::CheckUpdate => {
                 if self.checking {
@@ -2581,6 +2581,14 @@ impl App {
                 match result {
                     Ok(()) => self.notice = None,
                     Err(error) => self.notice = Some(format!("Merge failed: {error}")),
+                }
+                // A merge can close issues, so the saved ones are out of date.
+                if let Some(project) = self.state.projects.get(pi) {
+                    let repos = project.repos.iter().map(|repo| repo.path.clone());
+                    self.plan.mark_stale(repos);
+                }
+                if self.page == Page::Plan && self.state.current == Some(pi) {
+                    return Task::batch([self.load_plan(false), self.poll_project(pi)]);
                 }
                 self.poll_project(pi)
             }
@@ -3396,6 +3404,7 @@ impl App {
             agent.turn_text.clear();
             agent.rows.clear();
             agent.turn_started = model::now();
+            agent.heard = agent.turn_started;
             agent.error.clear();
             agent.reported = false;
             agent.silent = false;
@@ -3452,6 +3461,7 @@ impl App {
         let Some(agent) = project.agent_mut(id) else {
             return Task::none();
         };
+        agent.heard = model::now();
         match event {
             RunEvent::Usage {
                 tokens,

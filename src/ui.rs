@@ -1154,10 +1154,71 @@ fn lead_x(project: &Project, shown: &[usize], index: usize, width: f32, board_wi
 const CARD_H: f32 = 151.0;
 /// The progress part of a card with steps: a bar and the current step.
 const STEPS_H: f32 = 34.0;
+/// The line that shows a card is alive: activity and time in its column.
+const LIFE_H: f32 = 20.0;
 
-/// A card with steps is taller by its progress part.
+/// A card with steps is taller by its progress part; a card still on its
+/// way, by its sign of life.
 fn card_h(item: &Card) -> f32 {
-    CARD_H + steps_h(item)
+    CARD_H + steps_h(item) + life_h(item)
+}
+
+fn life_h(item: &Card) -> f32 {
+    if item.merged { 0.0 } else { LIFE_H }
+}
+
+/// One line cut with an ellipsis to what the width it gets can hold.
+fn one_line<'a>(words: String, size: f32, color: Color) -> El<'a> {
+    iced::widget::responsive(move |space| {
+        // Letters are about this wide; clipping catches the wide ones.
+        let room = (space.width / z(size * 0.55)).max(1.0) as usize;
+        container(
+            text(cut_title(&words, room).into_owned())
+                .size(z(size))
+                .color(color)
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Fill)
+        .clip(true)
+        .into()
+    })
+    .into()
+}
+
+/// What the agent is doing, or that it went quiet, and how long the card has
+/// been in its column.
+fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
+    let now = crate::model::now();
+    let agent = project.agent(item.worker);
+    let quiet = agent.and_then(|agent| card_design::quiet_for(item, agent, now));
+    let (words, color) = match quiet {
+        Some(secs) => (format!("Quiet for {}", metrics::span(secs)), ORANGE),
+        None => (
+            agent.and_then(card_design::activity).unwrap_or_default(),
+            TEXT,
+        ),
+    };
+    let time = project
+        .column_of(item.kind)
+        .and_then(|column| card_design::in_column(&column.name, item.updated, now))
+        .unwrap_or_default();
+    container(
+        row![
+            container(one_line(words, SMALL, color))
+                .width(Fill)
+                .height(z(15.0)),
+            text(time)
+                .size(z(SMALL))
+                .color(MUTED)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(z(8.0))
+        .align_y(Center),
+    )
+    .padding([0.0, z(12.0)])
+    .height(z(LIFE_H))
+    .clip(true)
+    .into()
 }
 
 fn steps_h(item: &Card) -> f32 {
@@ -1187,11 +1248,8 @@ fn steps_line<'a>(item: &'a Card, accent: Color) -> El<'a> {
                 .style(panel(color, color, 2.0)),
         );
     }
-    let now = text(card_design::current(steps))
-        .size(z(12.0))
-        .color(TEXT)
-        .wrapping(text::Wrapping::None);
-    container(column![bar, container(now).width(Fill).clip(true)].spacing(z(6.0)))
+    let now = one_line(card_design::current(steps), 12.0, TEXT);
+    container(column![bar, container(now).width(Fill).height(z(17.0))].spacing(z(6.0)))
         .padding([0.0, z(12.0)])
         .height(z(STEPS_H))
         .clip(true)
@@ -2064,19 +2122,26 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .cmp(&(a.sub_total > 0))
                 .then(b.number.cmp(&a.number))
         });
-        if top.is_empty() {
-            table = table.push(hline()).push(
-                container(
-                    text(if app.issues_loading {
-                        "Loading from GitHub…"
-                    } else {
-                        "Nothing here."
-                    })
-                    .size(12)
-                    .color(MUTED),
-                )
-                .padding([12, 14]),
-            );
+        if top.is_empty() && !app.issues.contains_key(&index) && app.plan.loading(&repo.path) {
+            // Grey bars where the first answer will show.
+            for wide in [360.0, 280.0, 420.0, 310.0] {
+                let bar = mix(PANEL, Color::WHITE, 0.08);
+                table = table.push(hline()).push(
+                    container(
+                        container(Space::new().width(wide).height(10)).style(panel(bar, bar, 5.0)),
+                    )
+                    .padding([12, 14]),
+                );
+            }
+        } else if top.is_empty() {
+            let nothing = if app.issues.contains_key(&index) {
+                "Nothing here."
+            } else {
+                "No issues to show yet."
+            };
+            table = table
+                .push(hline())
+                .push(container(text(nothing).size(12).color(MUTED)).padding([12, 14]));
         }
         for (place, issue) in top.into_iter().enumerate() {
             table = table.push(hline()).push(line(index, issue, 0, place + 1));
@@ -2098,8 +2163,40 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .clip(true)
         .style(panel(mix(PANEL, Color::WHITE, 0.02), LINE, 12.0));
     let queue = (!project.queue.is_empty()).then(|| queue_box(project));
+    // Always there, so the table does not move or lose its scroll position.
+    let repos: Vec<(&str, &std::path::Path)> = project
+        .repos
+        .iter()
+        .map(|repo| (repo.name.as_str(), repo.path.as_path()))
+        .collect();
+    let status = app.plan.status(&repos, crate::model::now());
+    let updated = row![
+        text(status.text)
+            .size(12)
+            .color(if status.failed { ORANGE } else { MUTED })
+            .width(Fill),
+        button(
+            row![
+                icon(Icon::Refresh, 13.0, MUTED),
+                text(if status.refreshing {
+                    "Refreshing…"
+                } else {
+                    "Refresh"
+                })
+                .size(12)
+                .color(TEXT),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .padding([4, 10])
+        .style(nav(false))
+        .on_press_maybe((!status.refreshing).then_some(Message::RefreshPlan)),
+    ]
+    .spacing(12)
+    .align_y(Center);
     scrollable(
-        column![plan_box, queue, tools, table]
+        column![plan_box, queue, updated, tools, table]
             .spacing(14)
             .padding(PAD),
     )
@@ -3042,6 +3139,9 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let mut body = column![container(top).padding(z(12.0)).height(Fill).clip(true)];
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(item, accent));
+    }
+    if !item.merged {
+        body = body.push(life_line(project, item));
     }
     let body = body
         .push(rule::horizontal(1).style(move |theme| rule::Style {
@@ -5911,6 +6011,17 @@ mod tests {
     fn eight_columns_scroll_until_the_window_holds_them() {
         assert_eq!(column_width(1480.0, 8), (MIN_COLUMN, true));
         assert_eq!(column_width(2567.0, 8), (320.0, false));
+    }
+
+    #[test]
+    fn a_long_step_title_ends_in_an_ellipsis() {
+        let step = crate::card_design::Step {
+            title: "Rewrite the whole checkout totals calculation".to_owned(),
+            state: crate::card_design::StepState::Doing,
+        };
+        let line = card_design::current(&[step]);
+        assert!(line.starts_with("Step 1 of 1: Rewrite"));
+        assert_eq!(cut_title(&line, 24), "Step 1 of 1: Rewrite th\u{2026}");
     }
 
     #[test]

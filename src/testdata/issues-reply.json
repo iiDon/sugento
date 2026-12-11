@@ -1,0 +1,6 @@
+{"data":{"repository":{
+"open":{"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR1"},"nodes":[
+{"number":12,"title":"Epic: Gift cards","state":"OPEN","url":"https://github.com/example/shop/issues/12","labels":{"nodes":[{"name":"epic"},{"name":"area:shop"}]},"parent":null,"subIssuesSummary":{"total":2,"completed":1},"closedByPullRequestsReferences":{"nodes":[]}},
+{"number":14,"title":"Sell a gift card","state":"OPEN","url":"https://github.com/example/shop/issues/14","labels":{"nodes":[]},"parent":{"number":12},"subIssuesSummary":{"total":0,"completed":0},"closedByPullRequestsReferences":{"nodes":[{"number":15}]}}]},
+"closed":{"pageInfo":{"hasNextPage":false,"endCursor":"CURSOR2"},"nodes":[
+{"number":13,"title":"Add the feature flag","state":"CLOSED","url":"https://github.com/example/shop/issues/13","labels":{"nodes":[]},"parent":{"number":12},"subIssuesSummary":{"total":0,"completed":0},"closedByPullRequestsReferences":{"nodes":[]}}]}}}}
