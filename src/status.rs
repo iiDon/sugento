@@ -364,7 +364,7 @@ fn card_facts<'a>(card: &'a Card, worker: Option<&'a Agent>) -> Facts<'a> {
     facts.setting_up = worker.is_some_and(|a| !a.ready);
     facts.task = true;
     facts.pr = card.pr.as_ref();
-    facts.done = card.done;
+    facts.done = card.done || card.finished == Some(true);
     facts.done_at = card.updated;
     facts
 }
@@ -397,6 +397,44 @@ pub fn of_project(project: &Project) -> Vec<State> {
         .filter(|a| !matches!(a.role, Role::Worker { .. }))
         .map(|a| derive(&agent_facts(a)));
     cards.chain(bosses).collect()
+}
+
+/// Judges once, for cards saved before `finished` was kept, whether the
+/// worker had already sent its report: its lead's chat has a message from it,
+/// and no failure or open question came after.
+pub fn mark_finished(project: &mut Project) {
+    for index in 0..project.cards.len() {
+        let card = &project.cards[index];
+        if card.finished.is_some() {
+            continue;
+        }
+        let finished = !card.merged
+            && card.pr.is_none()
+            && project.agent(card.worker).is_some_and(|worker| {
+                let reported_at = project.lead_of(card.repo).and_then(|lead| {
+                    lead.transcript
+                        .iter()
+                        .rev()
+                        .find(|e| matches!(&e.who, Who::From(name) if *name == worker.name))
+                        .map(|e| e.at)
+                });
+                let failed_at = worker
+                    .transcript
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.who == Who::System
+                            && (e.text.starts_with("The turn failed: ")
+                                || e.text.starts_with("Failed: limit"))
+                    })
+                    .map(|e| e.at);
+                worker.error.is_empty()
+                    && question(worker).is_none()
+                    && (worker.reported
+                        || reported_at.is_some_and(|sent| failed_at.is_none_or(|at| at < sent)))
+            });
+        project.cards[index].finished = Some(finished);
+    }
 }
 
 /// Drops "needs your answer" flags that no real question stands behind, such
@@ -460,6 +498,7 @@ pub fn folders(project: &Project) -> Vec<(PathBuf, PathBuf)> {
 fn unfinished(project: &Project, card: &Card) -> bool {
     !card.merged
         && !card.done
+        && card.finished != Some(true)
         && card.pr.as_ref().is_none_or(|pr| pr.state != "MERGED")
         && !card.worktree.as_os_str().is_empty()
         // A folder that is still being made is not "removed".
@@ -544,7 +583,8 @@ pub fn reopen(project: &mut Project, id: u64) -> bool {
         return false;
     };
     let (repo, issue, title) = (card.repo, card.issue, card.title.clone());
-    let taken = project.agent(card.worker).is_none()
+    let taken = card.pr.as_ref().is_some_and(|pr| pr.state == "MERGED")
+        || project.agent(card.worker).is_none()
         || project.cards.iter().any(|other| {
             other.id != id
                 && !other.merged
@@ -1073,6 +1113,52 @@ mod tests {
             assert_eq!(project.agents.len(), before.len());
         }
         assert!(closed > 0, "the file must have cards that close");
+    }
+
+    // A state saved by an older version: the worker sent its report, and a
+    // later message made the app forget that.
+    #[test]
+    fn an_old_state_with_a_sent_report_loads_as_done() {
+        let load = |failed_after: bool| {
+            let mut saved: serde_json::Value =
+                serde_json::from_str(include_str!("testdata/state-0.10.13.json")).unwrap();
+            let project = &mut saved["projects"][0];
+            project["cards"][0]["done"] = false.into();
+            // Long enough ago that no pull request is still looked for.
+            project["cards"][0]["updated"] = 0.into();
+            project["cards"][0]["pr"] = serde_json::Value::Null;
+            let worker = project["cards"][0]["worker"].clone();
+            let agents = project["agents"].as_array_mut().unwrap();
+            let name = agents.iter().find(|a| a["id"] == worker).unwrap()["name"].clone();
+            let lead = agents
+                .iter_mut()
+                .find(|a| a["role"].to_string().contains("Lead"))
+                .unwrap();
+            lead["transcript"].as_array_mut().unwrap().push(
+                serde_json::json!({ "who": { "From": name }, "text": "All done.", "at": 100 }),
+            );
+            if failed_after {
+                let agent = agents.iter_mut().find(|a| a["id"] == worker).unwrap();
+                agent["transcript"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!(
+                        { "who": "System", "text": "The turn failed: no folder", "at": 200 }
+                    ));
+            }
+            let mut state: crate::model::State = serde_json::from_value(saved).unwrap();
+            let mut project = state.projects.remove(0);
+            assert_eq!(project.cards[0].finished, None);
+            mark_finished(&mut project);
+            project.refresh_cards();
+            project
+        };
+        let done = load(false);
+        assert_eq!(of_card(&done, &done.cards[0]), State::Done { ready: false });
+        assert_eq!(done.cards[0].column, Column::Ready);
+        // Judged once only, and a failure after the report does not count.
+        let failed = load(true);
+        assert_eq!(failed.cards[0].finished, Some(false));
     }
 
     // Rule 1: older versions flagged a failed turn as "needs your answer".

@@ -655,6 +655,7 @@ impl App {
         }
         if !demo {
             for project in &mut state.projects {
+                status::mark_finished(project);
                 project.refresh_cards();
             }
         }
@@ -1545,6 +1546,7 @@ impl App {
                     needs_user: false,
                     needs_label: String::new(),
                     done: false,
+                    finished: Some(false),
                     last_alert: String::new(),
                     fix_attempts: 0,
                     merged: false,
@@ -3406,6 +3408,12 @@ impl App {
                         if let Some(agent) = project.agent_mut(from) {
                             agent.reported = true;
                         }
+                        // A worker's report is the end of its task.
+                        if let Role::Worker { card, .. } = role
+                            && let Some(card) = project.cards.iter_mut().find(|c| c.id == card)
+                        {
+                            card.finished = Some(true);
+                        }
                         self.note_pulse(pi, from, parent);
                     }
                 }
@@ -3414,6 +3422,7 @@ impl App {
                     if let Role::Worker { card, .. } = role {
                         if let Some(item) = project.cards.iter_mut().find(|c| c.id == card) {
                             item.done = true;
+                            item.finished = Some(true);
                         }
                         if let Some(parent) = project.parent_of(from) {
                             let text = format!("Task finished. {summary}");
@@ -3657,12 +3666,18 @@ impl App {
         card.merged = true;
         card.needs_user = false;
         card.updated = model::now();
-        let (worker, repo) = (card.worker, card.repo);
+        let (worker, repo, closed) = (card.worker, card.repo, card.closed);
+        // A closed card keeps its worker and chat, and stays closed.
+        if closed && let Some(pr) = &mut card.pr {
+            pr.state = "MERGED".to_owned();
+        }
         if let Some(issue) = card.issue {
             let title = card.title.clone();
             queue::merged(project, repo, issue, &title);
         }
-        project.agents.retain(|a| a.id != worker);
+        if !closed {
+            project.agents.retain(|a| a.id != worker);
+        }
         let mut shipped: Vec<(u64, u64)> = project
             .cards
             .iter()
@@ -3676,7 +3691,7 @@ impl App {
         if let Some(turn) = self.turns.remove(&(pi, worker)) {
             turn.handle.abort();
         }
-        if self.selected == Some(worker) && self.state.current == Some(pi) {
+        if !closed && self.selected == Some(worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
         }
     }
@@ -4022,6 +4037,7 @@ fn spawn_worker(
         needs_user: false,
         needs_label: String::new(),
         done: false,
+        finished: Some(false),
         last_alert: String::new(),
         fix_attempts: 0,
         merged: false,
@@ -4109,6 +4125,46 @@ pub(crate) mod tests {
         let agent = project.agent(id).unwrap();
         assert!(!agent.ready && !agent.inbox.is_empty());
         assert!(!app.missing.contains_key(&cwd));
+    }
+
+    #[test]
+    fn shipping_a_closed_card_keeps_its_chat() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let card = &mut app.state.projects[0].cards[0];
+        let (id, worker) = (card.id, card.worker);
+        card.closed = true;
+        card.merged = true;
+        let said = app.state.projects[0]
+            .agent(worker)
+            .unwrap()
+            .transcript
+            .len();
+
+        app.ship_card(0, id);
+        let project = &mut app.state.projects[0];
+        assert_eq!(project.agent(worker).unwrap().transcript.len(), said);
+        assert!(project.cards[0].closed);
+    }
+
+    #[test]
+    fn a_report_finishes_the_task_for_good() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let report = actions::Action::Report {
+            text: "All done.".into(),
+        };
+        let _ = app.apply_actions(0, worker, vec![report]);
+        // A later turn forgets the report, not that the task is finished.
+        let project = &mut app.state.projects[0];
+        let agent = project.agent_mut(worker).unwrap();
+        agent.reported = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let state = status::of_card(project, &project.cards[0]);
+        assert!(!state.needs_you());
+        assert_eq!(project.cards[0].finished, Some(true));
     }
 
     #[test]

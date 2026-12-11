@@ -200,6 +200,7 @@ mod tests {
             needs_user: false,
             needs_label: String::new(),
             done: false,
+            finished: Some(false),
             last_alert: String::new(),
             fix_attempts: 0,
             merged: false,

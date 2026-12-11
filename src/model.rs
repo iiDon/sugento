@@ -293,6 +293,10 @@ pub struct Card {
     pub needs_label: String,
     /// The worker said it finished.
     pub done: bool,
+    /// The worker reported its task done or sent its report. Kept for good:
+    /// a new task gets a new card. None in data saved before this was kept.
+    #[serde(default)]
+    pub finished: Option<bool>,
     /// The last problem we already told the worker about, so we tell it once.
     pub last_alert: String,
     pub fix_attempts: u32,
