@@ -1,5 +1,9 @@
 //! Sugento's own MCP server: agents call tools on it during a turn
-//! (#124, #126). Off unless the app is started with `SUGENTO_MCP=1`.
+//! (#124, #126, #127). Off unless the app is started with `SUGENTO_MCP=1`.
+//!
+//! A tool call becomes the same `Action` as in the `sugento` block and is
+//! carried out the same way. When a turn's tools are connected, `tell` and
+//! `done` in its block are not carried out, so nothing happens twice.
 //!
 //! It listens on a loopback port and speaks the "streamable HTTP" form of
 //! MCP with plain JSON replies. Each turn gets its own token, written into a
@@ -20,14 +24,17 @@ use iced::Task;
 use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::{SinkExt, Stream};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::actions::Action;
 use crate::model::{AgentId, Project, Role};
-use crate::roles::Caller;
+use crate::roles::{self, Caller, Verb};
 
-mod private;
+pub(crate) mod private;
+pub mod project;
 
 /// The name the server has in the tools' config; tools show as `mcp__sugento__*`.
 pub const NAME: &str = "sugento";
@@ -68,6 +75,8 @@ impl fmt::Debug for Secret {
 pub struct Attach {
     /// The config file that names the server and holds the token.
     pub config: PathBuf,
+    /// The filtered copy of the repo's servers, loaded before ours.
+    pub project: Option<PathBuf>,
     pub token: Secret,
 }
 
@@ -81,9 +90,11 @@ pub struct Owner {
     pub turn: u64,
 }
 
-type Tokens = Arc<Mutex<HashMap<Secret, Owner>>>;
+/// A live token: whose it is, the role it had when the turn started, and
+/// whether the tool has asked for our tools with it.
+type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role, bool)>>>;
 
-fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, Owner>> {
+fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role, bool)>> {
     tokens.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -98,6 +109,14 @@ impl Pass {
     pub fn attach(&self) -> Attach {
         self.attach.clone()
     }
+
+    /// Adds the repo's servers to this turn.
+    pub fn add_project(&mut self, config: &str) -> io::Result<()> {
+        let path = self.attach.config.with_extension("project.json");
+        let mut file = private::create(&path)?;
+        self.attach.project = Some(path);
+        file.write_all(config.as_bytes())
+    }
 }
 
 impl Drop for Pass {
@@ -105,6 +124,9 @@ impl Drop for Pass {
         // Revoked first: the file is of no use from here on.
         lock(&self.tokens).remove(&self.attach.token);
         let _ = std::fs::remove_file(&self.attach.config);
+        if let Some(project) = &self.attach.project {
+            let _ = std::fs::remove_file(project);
+        }
     }
 }
 
@@ -113,7 +135,12 @@ pub struct Server {
     port: u16,
     folder: PathBuf,
     tokens: Tokens,
+    /// Where Codex keeps its config; see `use_codex_home`.
+    codex_home: Option<PathBuf>,
 }
+
+/// How a Codex profile of ours ends.
+pub const PROFILE: &str = ".config.toml";
 
 impl Server {
     /// Opens the port and clears the config files a crash left behind. Serve
@@ -135,6 +162,7 @@ impl Server {
             port: listener.local_addr()?.port(),
             folder,
             tokens: Tokens::default(),
+            codex_home: None,
         };
         Ok((server, listener))
     }
@@ -150,40 +178,122 @@ impl Server {
         iced::stream::channel(32, async move |calls| accept(listener, door, calls).await)
     }
 
-    /// A new token for one turn, and its config file.
-    pub fn pass(&self, owner: Owner) -> io::Result<Pass> {
+    /// Codex reads a named profile from its home folder only, so that is
+    /// where a turn's file goes. In that folder Sugento creates and deletes
+    /// its own profiles and touches nothing else.
+    ///
+    /// Profiles a crash left are removed here. The name keeps apart other
+    /// data folders, and the process id in it a second copy of the app on
+    /// the same one: its profiles stay while it runs. This process has none
+    /// yet, so one with its id is from an earlier process.
+    pub fn use_codex_home(&mut self, home: PathBuf) {
+        let ours = self.profiles();
+        for entry in std::fs::read_dir(&home).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let owner = profile_owner(&name.to_string_lossy(), &ours);
+            if owner.is_some_and(|pid| pid == std::process::id() || !private::running(pid)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        self.codex_home = Some(home);
+    }
+
+    /// How the names of this app's profiles start.
+    fn profiles(&self) -> String {
+        let hash = Sha256::digest(self.folder.as_os_str().as_encoded_bytes());
+        let tag: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("sugento-{tag}-")
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    /// A new token for one turn of Claude Code, and its config file.
+    pub fn pass(&self, owner: Owner, role: Role) -> io::Result<Pass> {
         let token = Secret::random()?;
         let config = self
             .folder
             .join(format!("{}-{}.json", std::process::id(), owner.turn));
         let text = json!({"mcpServers": {NAME: {
             "type": "http",
-            "url": format!("http://127.0.0.1:{}/mcp", self.port),
+            "url": self.url(),
             "headers": {"Authorization": format!("Bearer {}", token.0)},
         }}})
         .to_string();
+        self.issue(owner, role, token, config, &text)
+    }
+
+    /// The same for Codex: a profile that holds the header, so the token is
+    /// in no environment and on no command line.
+    pub fn pass_codex(&self, owner: Owner, role: Role) -> io::Result<Pass> {
+        let token = Secret::random()?;
+        let home = self
+            .codex_home
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Codex's folder is not known"))?;
+        // A folder that is not there is not made: only our own file is.
+        let (ours, pid) = (self.profiles(), std::process::id());
+        let config = home.join(format!("{ours}{pid}-{}{PROFILE}", owner.turn));
+        // The values are a local address and hex digits: nothing to escape.
+        let text = format!(
+            "[mcp_servers.{NAME}]\nurl = \"{}\"\n\
+             http_headers = {{ \"Authorization\" = \"Bearer {}\" }}\n\
+             default_tools_approval_mode = \"approve\"\n",
+            self.url(),
+            token.0
+        );
+        self.issue(owner, role, token, config, &text)
+    }
+
+    fn issue(
+        &self,
+        owner: Owner,
+        role: Role,
+        token: Secret,
+        config: PathBuf,
+        text: &str,
+    ) -> io::Result<Pass> {
         let mut file = private::create(&config)?;
         // Held from here on, so a failed write leaves no file behind.
         let pass = Pass {
             attach: Attach {
                 config,
+                project: None,
                 token: token.clone(),
             },
             tokens: self.tokens.clone(),
         };
         file.write_all(text.as_bytes())?;
-        lock(&self.tokens).insert(token, owner);
+        lock(&self.tokens).insert(token, (owner, role, false));
         Ok(pass)
     }
 
     /// Whose token this is now; `None` once it was revoked.
     pub fn owner(&self, token: &Secret) -> Option<Owner> {
-        lock(&self.tokens).get(token).copied()
+        lock(&self.tokens).get(token).map(|(owner, ..)| *owner)
     }
 
-    fn log(&self, line: &str) {
+    /// Did the tool ask for our tools with this token? For a tool that does
+    /// not report which servers connected, that is the sign.
+    pub fn listed(&self, token: &Secret) -> bool {
+        lock(&self.tokens)
+            .get(token)
+            .is_some_and(|(.., listed)| *listed)
+    }
+
+    pub(crate) fn log(&self, line: &str) {
         log(&self.folder, line);
     }
+}
+
+/// The process that made a profile with this name; `None` for any other file,
+/// also one of the user's that merely starts like ours.
+fn profile_owner(name: &str, ours: &str) -> Option<u32> {
+    let rest = name.strip_prefix(ours)?.strip_suffix(PROFILE)?;
+    let (pid, turn) = rest.split_once('-')?;
+    turn.parse::<u64>().ok()?;
+    pid.parse().ok()
 }
 
 /// The tools of the server.
@@ -191,14 +301,32 @@ impl Server {
 pub enum Tool {
     /// Says who the caller is.
     Whoami,
+    /// `tell`, during the turn.
+    Send,
+    /// `done` (or a `report` that the task failed), during the turn.
+    ReportDone,
+    /// The messages waiting for the caller, without ending its turn.
+    CheckMail,
+    /// `ask_user`, during the turn.
+    Ask,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 1] = [Tool::Whoami];
+    pub const ALL: [Tool; 5] = [
+        Tool::Whoami,
+        Tool::Send,
+        Tool::ReportDone,
+        Tool::CheckMail,
+        Tool::Ask,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Tool::Whoami => "whoami",
+            Tool::Send => "send",
+            Tool::ReportDone => "report_done",
+            Tool::CheckMail => "check_mail",
+            Tool::Ask => "ask",
         }
     }
 
@@ -206,22 +334,124 @@ impl Tool {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
-    /// Why this role may not call the tool. A tool that stands for an action
-    /// asks `roles::may` for it.
-    pub fn may(self, _role: &Role) -> Result<(), &'static str> {
+    /// The action of the block this tool stands in for.
+    pub fn replaces(self) -> Option<Verb> {
         match self {
-            Tool::Whoami => Ok(()),
+            Tool::Whoami | Tool::CheckMail => None,
+            Tool::Send => Some(Verb::Tell),
+            Tool::ReportDone => Some(Verb::Done),
+            Tool::Ask => Some(Verb::AskUser),
         }
     }
 
+    /// Why this role may not call the tool: the table of `roles`.
+    pub fn may(self, role: &Role) -> Result<(), &'static str> {
+        self.replaces()
+            .map_or(Ok(()), |verb| roles::may(role, verb))
+    }
+
     fn listing(self) -> Value {
-        match self {
-            Tool::Whoami => json!({
-                "name": self.name(),
-                "description": "Who you are in Sugento: your address, role, project, repo and task card.",
-                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-            }),
+        let (description, properties, required) = match self {
+            Tool::Whoami => (
+                "Who you are in Sugento: your address, role, project, repo and task card.",
+                json!({}),
+                json!([]),
+            ),
+            Tool::Send => (
+                "Send a message to another agent by address (or to `user`). It is delivered at once.",
+                json!({"to": {"type": "string"}, "text": {"type": "string"}}),
+                json!(["to", "text"]),
+            ),
+            Tool::ReportDone => (
+                "Say your task is finished, or that you could not finish it. Call it once.",
+                json!({
+                    "outcome": {"type": "string", "enum": ["success", "failed"]},
+                    "did": {"type": "string", "description": "What you did."},
+                    "found": {"type": "string", "description": "What you found."},
+                    "left": {"type": "string", "description": "What is left."},
+                }),
+                json!(["outcome", "did"]),
+            ),
+            Tool::CheckMail => (
+                "The messages that arrived for you since your turn began. They are not sent again.",
+                json!({}),
+                json!([]),
+            ),
+            Tool::Ask => (
+                "Ask the user for a decision only a human can make. It returns at once; the answer arrives later as a message.",
+                json!({
+                    "question": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}, "description": "Fixed answers to offer."},
+                }),
+                json!(["question"]),
+            ),
+        };
+        json!({
+            "name": self.name(),
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            },
+        })
+    }
+
+    /// The action a call asks for; `None` for a call that changes nothing.
+    /// The error says what is wrong with the arguments.
+    fn action(self, arguments: &Value) -> Result<Option<Action>, String> {
+        let given = arguments
+            .as_object()
+            .ok_or("`arguments` must be an object.")?;
+        let known = self.listing()["inputSchema"]["properties"].clone();
+        if let Some(extra) = given.keys().find(|key| known.get(key.as_str()).is_none()) {
+            return Err(format!("`{}` has no argument `{extra}`.", self.name()));
         }
+        let optional = |name: &str| match given.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.trim()).filter(|t| !t.is_empty())),
+            Some(_) => Err(format!("`{name}` must be text.")),
+        };
+        let needed = |name: &str| optional(name)?.ok_or(format!("`{name}` is missing."));
+        Ok(match self {
+            Tool::Whoami | Tool::CheckMail => None,
+            Tool::Ask => {
+                let options = match given.get("options") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(options) => serde_json::from_value(options.clone())
+                        .map_err(|_| "`options` must be a list of texts.")?,
+                };
+                Some(Action::AskUser {
+                    text: needed("question")?.to_owned(),
+                    options,
+                })
+            }
+            Tool::Send => Some(Action::Tell {
+                to: needed("to")?.to_owned(),
+                text: needed("text")?.to_owned(),
+            }),
+            Tool::ReportDone => {
+                let failed = match needed("outcome")? {
+                    "success" => false,
+                    "failed" => true,
+                    _ => return Err("`outcome` is `success` or `failed`.".to_owned()),
+                };
+                let mut text = needed("did")?.to_owned();
+                for (label, name) in [("Found", "found"), ("Left", "left")] {
+                    if let Some(more) = optional(name)? {
+                        text = format!("{text}\n{label}: {more}");
+                    }
+                }
+                Some(if failed {
+                    Action::Report {
+                        text: format!("failed: {text}"),
+                    }
+                } else {
+                    Action::Done { summary: text }
+                })
+            }
+        })
     }
 }
 
@@ -232,6 +462,8 @@ type Reply = oneshot::Sender<Result<String, String>>;
 #[derive(Clone, Debug)]
 pub struct Call {
     pub token: Secret,
+    /// The request's id: a repeat of it gets the first answer.
+    pub id: String,
     pub tool: Tool,
     pub arguments: Value,
     reply: Arc<Mutex<Option<Reply>>>,
@@ -240,12 +472,14 @@ pub struct Call {
 impl Call {
     fn new(
         token: Secret,
+        id: String,
         tool: Tool,
         arguments: Value,
     ) -> (Self, oneshot::Receiver<Result<String, String>>) {
         let (reply, answer) = oneshot::channel();
         let call = Call {
             token,
+            id,
             tool,
             arguments,
             reply: Arc::new(Mutex::new(Some(reply))),
@@ -457,9 +691,20 @@ async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u
             "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
         })),
         "ping" => Ok(json!({})),
-        // The app checks the role again for each call.
-        "tools/list" => Ok(json!({"tools": Tool::ALL.map(Tool::listing)})),
-        "tools/call" => call(params, token, calls).await,
+        // Only what the role may call; the app checks again for each call.
+        "tools/list" => {
+            let role = lock(&door.tokens).get_mut(&token).map(|(_, role, listed)| {
+                *listed = true;
+                role.clone()
+            });
+            let tools: Vec<Value> = Tool::ALL
+                .into_iter()
+                .filter(|tool| role.as_ref().is_some_and(|r| tool.may(r).is_ok()))
+                .map(Tool::listing)
+                .collect();
+            Ok(json!({"tools": tools}))
+        }
+        "tools/call" => call(params, token, id.to_string(), calls).await,
         _ => Err((-32601, "Method not found.".to_owned())),
     };
     let reply = match result {
@@ -477,6 +722,7 @@ fn failure(id: Value, code: i64, why: &str) -> Value {
 async fn call(
     params: &Value,
     token: Secret,
+    id: String,
     mut calls: mpsc::Sender<Call>,
 ) -> Result<Value, (i64, String)> {
     let name = params["name"].as_str().unwrap_or_default();
@@ -490,7 +736,7 @@ async fn call(
     if !arguments.is_object() {
         return Ok(outcome(Err("`arguments` must be an object.".to_owned())));
     }
-    let (call, answer) = Call::new(token, tool, arguments);
+    let (call, answer) = Call::new(token, id, tool, arguments);
     let busy = || Err("Sugento is busy. Nothing was done; call again.".to_owned());
     let result = timeout(ANSWER_LIMIT, async {
         calls.send(call).await.ok()?;
@@ -522,12 +768,12 @@ fn whoami(project: &Project, caller: &Caller) -> Value {
 }
 
 impl crate::App {
-    /// Carries out a tool call and answers it.
+    /// Carries out a tool call and answers it, after what it did is saved.
     pub(crate) fn on_call(&mut self, call: Call) -> Task<crate::Message> {
         let Some(reply) = call.take_reply() else {
             return Task::none();
         };
-        let (who, result) = self.carry_out(&call);
+        let (who, result, task) = self.carry_out(&call);
         if let Some(server) = &self.mcp {
             let how = match &result {
                 Ok(_) => "ok".to_owned(),
@@ -536,24 +782,24 @@ impl crate::App {
             server.log(&format!("{who} {} {how}", call.tool.name()));
         }
         let _ = reply.send(result);
-        Task::none()
+        task
     }
 
-    /// The caller's name for the log, and the answer. Everything is checked
-    /// here, when it happens, not only when the request came in.
-    fn carry_out(&mut self, call: &Call) -> (String, Result<String, String>) {
-        let over = || {
-            let why = "This turn is over, so nothing was done.";
-            ("?".to_owned(), Err(why.to_owned()))
-        };
+    /// The caller's name for the log, the answer, and the work the call
+    /// started. Everything is checked here, when it happens, not only when
+    /// the request came in.
+    fn carry_out(&mut self, call: &Call) -> (String, Result<String, String>, Task<crate::Message>) {
+        let refuse = |who: &str, why: &str| (who.to_owned(), Err(why.to_owned()), Task::none());
+        let over = || refuse("?", "This turn is over, so nothing was done.");
         let owner = self.mcp.as_ref().and_then(|s| s.owner(&call.token));
         let Some(owner) = owner else {
             return over();
         };
-        let current = self.turns.get(&(owner.project, owner.agent));
-        if current.is_none_or(|turn| turn.number != owner.turn) {
+        let key = (owner.project, owner.agent);
+        self.sync_connected(key);
+        let Some(turn) = self.turns.get(&key).filter(|t| t.number == owner.turn) else {
             return over();
-        }
+        };
         let Some(project) = self.state.projects.get(owner.project) else {
             return over();
         };
@@ -562,22 +808,87 @@ impl crate::App {
         };
         let who = agent.name.clone();
         if agent.stopped_by_user {
-            let why = "The user stopped you, so nothing was done.";
-            return (who, Err(why.to_owned()));
+            return refuse(&who, "The user stopped you, so nothing was done.");
         }
         let Some(caller) = Caller::of(owner.project, project, owner.agent) else {
             return over();
         };
-        if let Err(why) = call.tool.may(&caller.role) {
-            return (who, Err(why.to_owned()));
+        // The block is carried out instead.
+        if !turn.connected {
+            let why = "Sugento's tools are not connected in this turn; use the `sugento` block.";
+            return refuse(&who, why);
         }
-        let result = match call.tool {
-            Tool::Whoami => match call.arguments.as_object().and_then(|a| a.keys().next()) {
-                Some(extra) => Err(format!("`whoami` takes no arguments, but got `{extra}`.")),
-                None => Ok(whoami(project, &caller).to_string()),
-            },
+        // The id alone is not enough: a client that reconnects counts again.
+        let request = format!("{} {} {}", call.id, call.tool.name(), call.arguments);
+        if let Some(first) = turn.answers.get(&request) {
+            return (who, first.clone(), Task::none());
+        }
+        if let Err(why) = call.tool.may(&caller.role) {
+            return refuse(&who, why);
+        }
+        let action = match call.tool.action(&call.arguments) {
+            Ok(action) => action,
+            Err(why) => return refuse(&who, &why),
         };
-        (who, result)
+        if call.tool == Tool::CheckMail {
+            let (result, task) = self.read_mail(key);
+            if let Some(turn) = self.turns.get_mut(&key) {
+                turn.answers.insert(request, result.clone());
+            }
+            return (who, result, task);
+        }
+        let Some(action) = action else {
+            return (who, Ok(whoami(project, &caller).to_string()), Task::none());
+        };
+        // A task is done once; a second `done` would tell the lead again.
+        if let (Action::Done { .. }, Role::Worker { card, .. }) = (&action, &caller.role)
+            && project.cards.iter().any(|c| c.id == *card && c.done)
+        {
+            return (who, Ok("Already recorded.".to_owned()), Task::none());
+        }
+        let wanted = action.clone();
+        let (result, task) = match self.apply_action(&caller, action) {
+            Ok(crate::Applied(started)) => {
+                let changed = self.after_change(owner.project);
+                let task = Task::batch(started.into_iter().chain([changed]));
+                let result = if self.save_failed.get() {
+                    Err("It was done, but could not be saved. Do not repeat it.".to_owned())
+                } else if call.tool == Tool::Ask {
+                    Ok("Asked. The answer will arrive as a message.".to_owned())
+                } else {
+                    Ok("Done.".to_owned())
+                };
+                if let Some(turn) = self.turns.get_mut(&key) {
+                    turn.used.push(wanted);
+                    turn.answers.insert(request, result.clone());
+                }
+                (result, task)
+            }
+            Err(refused) => (Err(refused.why), Task::none()),
+        };
+        (who, result, task)
+    }
+
+    /// Hands the waiting messages to the turn that is running.
+    fn read_mail(
+        &mut self,
+        (pi, id): (usize, AgentId),
+    ) -> (Result<String, String>, Task<crate::Message>) {
+        let agent = self
+            .state
+            .projects
+            .get_mut(pi)
+            .and_then(|p| p.agent_mut(id));
+        let Some(agent) = agent.filter(|a| !a.inbox.is_empty()) else {
+            return (Ok("No new messages.".to_owned()), Task::none());
+        };
+        let mail: Vec<String> = agent.inbox.drain(..).collect();
+        // So a reply can name what it answers.
+        let ids = agent.mail_ids(mail.iter());
+        agent.turn_mail.extend(ids);
+        agent.reading.extend(mail.iter().cloned());
+        let task = self.after_change(pi);
+        (Ok(mail.join("\n\n")), task)
     }
 }
 

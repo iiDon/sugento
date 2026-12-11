@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
 
+use super::filter::Filter;
 use super::text::Texts;
 
 use crate::model::AgentId;
@@ -40,8 +41,25 @@ pub struct View {
     pub texts: Texts,
     /// The message a click on a quote went to, while it flashes.
     pub jump: Option<Jump>,
+    /// Where the user is reading while scrolled up.
+    pub reading: Option<Reading>,
+    /// What the words were last made for.
+    pub synced: Option<(AgentId, u64, usize, u64)>,
+    /// The conversation picked with a chip, for each chat that is narrowed.
+    pub filters: HashMap<AgentId, Filter>,
     /// The room under the newest item, as the last drawing had it.
     pub under: Cell<f32>,
+}
+
+/// The newest item when the user scrolled up, and how tall what is under it
+/// was.
+#[derive(Clone, Copy)]
+pub struct Reading {
+    pub agent: AgentId,
+    pub mark: Key,
+    pub under: f32,
+    /// The newest entry then, to tell what the user wrote since.
+    pub newest: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +78,9 @@ impl Default for View {
             heights: HashMap::new(),
             texts: Texts::default(),
             jump: None,
+            reading: None,
+            synced: None,
+            filters: HashMap::new(),
             under: Cell::new(0.0),
         }
     }
@@ -67,12 +88,40 @@ impl Default for View {
 
 impl View {
     pub fn scrolled(&mut self, from_end: f32, height: f32) {
+        // The user scrolled: where they read is somewhere else now.
+        if (from_end - self.from_end).abs() > 0.5 {
+            self.reading = None;
+        }
         self.from_end = from_end;
         self.height = height;
     }
 
     pub fn measured(&mut self, agent: AgentId, key: Key, height: f32) {
         self.heights.insert((agent, key), height);
+    }
+
+    /// What this chat is narrowed to.
+    pub fn filter_of(&self, agent: AgentId) -> &Filter {
+        self.filters.get(&agent).unwrap_or(&Filter::All)
+    }
+
+    pub fn narrow(&mut self, agent: AgentId, filter: Filter) {
+        if filter == Filter::All {
+            self.filters.remove(&agent);
+        } else {
+            self.filters.insert(agent, filter);
+        }
+    }
+
+    /// The user wrote: a conversation with another agent would hide it.
+    pub fn show_mine(&mut self, agent: AgentId) {
+        if matches!(self.filter_of(agent), Filter::With(_)) {
+            self.narrow(agent, Filter::All);
+        }
+    }
+
+    pub fn forget(&mut self, agent: AgentId, key: Key) {
+        self.heights.remove(&(agent, key));
     }
 
     /// The jump in this chat that is still going on.

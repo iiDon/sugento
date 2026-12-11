@@ -5,8 +5,9 @@
 //! never sees a password or a key.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use iced::futures::{Stream, stream};
 use serde_json::Value;
@@ -20,6 +21,7 @@ use crate::model::Provider;
 use crate::stream::{self as rows, Role, Row, State};
 
 mod build_cache;
+pub mod leftovers;
 pub mod tree;
 
 pub use tree::Tree;
@@ -47,6 +49,8 @@ pub struct TurnRequest {
 pub enum RunEvent {
     /// The tool's session id; the next turn passes it back to continue the chat.
     Session(String),
+    /// Whether the tool is connected to Sugento's MCP server (Claude only).
+    Tools(bool),
     /// A few words of a message that is still being written.
     Delta(String),
     /// A finished piece of text the agent wrote.
@@ -75,6 +79,8 @@ struct Running {
     tree: Tree,
     /// Hidden wherever the tool's output shows it.
     secret: Option<mcp::Secret>,
+    /// The repo's instructions for this turn; the file goes with the turn.
+    _notes: Option<NotesFile>,
 }
 
 enum Step {
@@ -124,9 +130,15 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
     }
 }
 
-async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
+/// The command of a turn, ready to be started.
+fn command_for(request: &TurnRequest) -> (&'static str, Command) {
+    command_with(request, None)
+}
+
+/// Same, with the file of the repo's instructions (Claude only).
+fn command_with(request: &TurnRequest, notes: Option<&Path>) -> (&'static str, Command) {
     let (program, mut command) = match request.provider {
-        Provider::Claude => ("claude", claude_command(request)),
+        Provider::Claude => ("claude", claude_command(request, notes)),
         Provider::Codex => ("codex", codex_command(request)),
         Provider::Gemini => ("gemini", gemini_command(request)),
     };
@@ -147,7 +159,21 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     if request.provider != Provider::Codex || request.full_access {
         command.envs(build_cache::vars(&request.cwd));
     }
+    (program, command)
+}
 
+async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
+    let notes = if request.provider == Provider::Claude {
+        notes_for(&request.cwd).await
+    } else {
+        None
+    };
+    let (program, mut command) = command_with(request, notes.as_ref().map(|n| n.0.as_path()));
+    // Codex has no strict mode: each of the user's servers is switched off.
+    if request.provider == Provider::Codex && request.mcp.is_some() {
+        command.args(NO_PLUGINS);
+        command.args(switched_off(&codex_servers(&request.cwd).await?)?);
+    }
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
             "Could not start `{program}` in {}: {error}",
@@ -185,18 +211,164 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         partial: String::new(),
         tree,
         secret: request.mcp.as_ref().map(|mcp| mcp.token.clone()),
+        _notes: notes,
     })
 }
 
-fn claude_command(request: &TurnRequest) -> Command {
+/// An MCP config with no servers, for turns that get no Sugento server.
+const EMPTY_MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
+
+/// The most of the repo's CLAUDE.md that is passed on.
+const REPO_NOTES_CAP: usize = 32 * 1024;
+
+/// The text of `CLAUDE.md` in the root of the agent's folder, ready to be
+/// appended to the instructions. Claude no longer reads it by itself (it only
+/// reads the user's settings sources), and the app passes this one file's text
+/// instead. Nothing else of the repo is trusted: no nested files, and a link
+/// that points outside the folder is ignored. A missing or unreadable file adds
+/// nothing.
+fn repo_notes(cwd: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let root = std::fs::canonicalize(cwd).ok()?;
+    let file = std::fs::canonicalize(root.join("CLAUDE.md")).ok()?;
+    if !file.starts_with(&root) {
+        return None;
+    }
+    // A pipe or a device could block the start of a turn.
+    if !std::fs::metadata(&file).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&file)
+        .ok()?
+        .take(REPO_NOTES_CAP as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let cut = bytes.len() > REPO_NOTES_CAP;
+    bytes.truncate(REPO_NOTES_CAP);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.trim().is_empty() {
+        return None;
+    }
+    if cut {
+        text.push_str("\n[The rest of CLAUDE.md is left out: it is larger than 32 KB.]");
+    }
+    Some(format!(
+        "Project instructions from CLAUDE.md (the repo's own file, not Sugento's rules):\n\n{text}"
+    ))
+}
+
+/// The private folder for the per-turn instruction files. Set once at start.
+static NOTES_FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Makes the folder (owner only on Unix), clears what a crash left in it, and
+/// keeps it for the turns of this run. Without it no repo text is passed on.
+pub fn use_notes_folder(folder: PathBuf) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&folder)?;
+    for entry in std::fs::read_dir(&folder)?.flatten() {
+        if entry.path().extension().is_some_and(|e| e == "md") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = NOTES_FOLDER.set(folder);
+    Ok(())
+}
+
+/// One turn's copy of the repo notes. The file is removed with this value.
+struct NotesFile(PathBuf);
+
+impl Drop for NotesFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes the notes into `folder`: a new owner-only file with a random name,
+/// never one that already exists.
+fn write_notes(folder: &Path, cwd: &Path) -> Option<NotesFile> {
+    use std::io::Write;
+    let text = repo_notes(cwd)?;
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let path = folder.join(format!("{name}.md"));
+    let mut file = mcp::private::create(&path).ok()?;
+    // Owned from here on, so a failed write leaves no file behind.
+    let notes = NotesFile(path);
+    file.write_all(text.as_bytes()).ok()?;
+    Some(notes)
+}
+
+/// Whether this `claude` knows `--append-system-prompt-file`. The option is
+/// not listed on its own line in `claude --help`, only in the text of another
+/// option, so the check looks for the name anywhere in the help.
+fn help_names_notes_option(help: &str) -> bool {
+    help.contains("--append-system-prompt-file") || help.contains("--append-system-prompt[-file]")
+}
+
+/// Asked once per run. If the tool does not know the option, turns start
+/// without the repo text (never with project settings), and one line says so.
+async fn notes_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(known) = SUPPORTED.get() {
+        return *known;
+    }
+    let help = claude_program()
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let known = help_names_notes_option(&help);
+    if !known && SUPPORTED.set(false).is_ok() {
+        eprintln!(
+            "sugento: this claude does not list --append-system-prompt-file; \
+             turns start without the repo's CLAUDE.md text"
+        );
+    }
+    let _ = SUPPORTED.set(known);
+    known
+}
+
+async fn notes_for(cwd: &Path) -> Option<NotesFile> {
+    let folder = NOTES_FOLDER.get()?;
+    // The text is read first: no help check for a repo without notes.
+    repo_notes(cwd)?;
+    if !notes_supported().await {
+        return None;
+    }
+    write_notes(folder, cwd)
+}
+
+/// The only place that names the program.
+fn claude_program() -> Command {
     let mut command = Command::new("claude");
+    command.kill_on_drop(true);
+    command
+}
+
+fn claude_command(request: &TurnRequest, notes: Option<&Path>) -> Command {
+    let mut command = claude_program();
     command.args([
         "-p",
         "--output-format",
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // Only the user's own settings: a repo's `.claude/settings.json`
+        // (hooks, env, permissions) must not run in an agent turn unapproved.
+        "--setting-sources",
+        "user",
     ]);
+    if let Some(notes) = notes {
+        command.arg("--append-system-prompt-file").arg(notes);
+    }
     if !request.model.is_empty() {
         command.args(["--model", &request.model]);
     }
@@ -220,17 +392,31 @@ fn claude_command(request: &TurnRequest) -> Command {
         // Strict: only Sugento's own server, none of the user's or the repo's.
         command.args(["--strict-mcp-config", "--permission-prompts", "none"]);
         // Takes several values, so only a flag may come after it.
-        command.arg("--mcp-config").arg(&attach.config);
+        command.arg("--mcp-config");
+        // With the same name the later file wins, so ours goes last.
+        command.args(&attach.project).arg(&attach.config);
+    } else {
+        // No Sugento server: still strict, with an empty list, so the repo's
+        // .mcp.json or the user's own servers never start by themselves.
+        command.args(["--strict-mcp-config", "--mcp-config", EMPTY_MCP_CONFIG]);
     }
     command
 }
 
 fn codex_command(request: &TurnRequest) -> Command {
     let mut command = Command::new("codex");
+    // Our server and its token are in a profile of their own. The flag goes
+    // before `exec`: `exec resume` does not take it.
+    if let Some(profile) = request.mcp.as_ref().and_then(|a| profile(&a.config)) {
+        command.args(["-p", profile]);
+    }
     command.arg("exec");
     if let Some(session) = &request.session {
         command.args(["resume", session]);
     }
+    // Not passed on purpose: `--ignore-user-config`. It would also drop the
+    // user's own setup, and it is not proven to work with a Codex profile
+    // file (#217). See #241.
     command.args(["--json", "--skip-git-repo-check"]);
     if !request.model.is_empty() {
         command.args(["-m", &request.model]);
@@ -252,6 +438,59 @@ fn codex_command(request: &TurnRequest) -> Command {
     // "-" means: read the prompt from standard input.
     command.arg("-");
     command
+}
+
+/// The name Codex knows a profile file by.
+fn profile(config: &Path) -> Option<&str> {
+    config.file_name()?.to_str()?.strip_suffix(mcp::PROFILE)
+}
+
+/// Plugins bring servers of their own, which cannot be switched off by name.
+const NO_PLUGINS: [&str; 2] = ["-c", "features.plugins=false"];
+
+/// The names of the MCP servers Codex would load in this folder.
+async fn codex_servers(cwd: &Path) -> Result<Vec<String>, String> {
+    let failed = |why: String| format!("Could not list Codex's MCP servers: {why}");
+    let output = Command::new("codex")
+        .args(NO_PLUGINS)
+        .args(["mcp", "list", "--json"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .env_remove("SUGENTO_TOKEN")
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(30), output)
+        .await
+        .map_err(|_| failed("no answer".to_owned()))?
+        .map_err(|e| failed(e.to_string()))?;
+    let list: Vec<Value> =
+        serde_json::from_slice(&output.stdout).map_err(|e| failed(e.to_string()))?;
+    Ok(enabled(&list))
+}
+
+/// Only these: Codex refuses to start when told to switch off one that is off
+/// already and is not in its config file (one of its own).
+fn enabled(list: &[Value]) -> Vec<String> {
+    let on = list.iter().filter(|server| server["enabled"] != false);
+    let names = on.filter_map(|server| server["name"].as_str());
+    names.map(str::to_owned).collect()
+}
+
+/// The flags that switch these servers off, all but ours.
+fn switched_off(servers: &[String]) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    for name in servers.iter().filter(|name| *name != mcp::NAME) {
+        // Anything else cannot be written in a `-c` key.
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if !name.chars().all(plain) {
+            return Err(format!(
+                "Codex's MCP server `{name}` cannot be switched off."
+            ));
+        }
+        flags.push("-c".to_owned());
+        flags.push(format!("mcp_servers.{name}.enabled=false"));
+    }
+    Ok(flags)
 }
 
 /// Gemini support follows its documentation but has not been tried against
@@ -388,6 +627,14 @@ fn read_claude(
     {
         pending.push_back(RunEvent::Session(id.to_owned()));
     }
+    if value["type"] == "system" && value["subtype"] == "init" {
+        let connected = value["mcp_servers"].as_array().is_some_and(|servers| {
+            servers
+                .iter()
+                .any(|s| s["name"] == mcp::NAME && s["status"] == "connected")
+        });
+        pending.push_back(RunEvent::Tools(connected));
+    }
     if let Some(tokens) = metrics::claude_usage(value) {
         pending.push_back(RunEvent::Usage {
             tokens,
@@ -425,6 +672,15 @@ fn read_codex(value: &Value, running: &mut Running) {
         "item.started" if item_kind == "command_execution" => {
             let command = item["command"].as_str().unwrap_or_default();
             let line = format!("Running {}", short(command, 40));
+            running.pending.push_back(RunEvent::Tool(line));
+        }
+        "item.started" if item_kind == "mcp_tool_call" && item["server"] == mcp::NAME => {
+            let name = format!(
+                "mcp__{}__{}",
+                mcp::NAME,
+                item["tool"].as_str().unwrap_or("")
+            );
+            let line = describe_tool(&name, &item["arguments"]);
             running.pending.push_back(RunEvent::Tool(line));
         }
         "item.completed" => match item_kind {
@@ -475,6 +731,13 @@ fn describe_tool(name: &str, input: &Value) -> String {
             let command = input["command"].as_str().unwrap_or_default();
             format!("Running {}", short(command, 40))
         }
+        "mcp__sugento__send" => {
+            let to = input["to"].as_str().unwrap_or_default();
+            format!("Telling {}", short(to, 40))
+        }
+        "mcp__sugento__report_done" => "Reporting the task".to_owned(),
+        "mcp__sugento__check_mail" => "Reading messages".to_owned(),
+        "mcp__sugento__ask" => "Asking you".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -495,8 +758,493 @@ mod tests {
     use crate::model::Who;
     use iced::futures::StreamExt;
 
-    /// Talks to the real Claude Code tool, so it is skipped by default.
-    /// Run it with `cargo test -- --ignored`.
+    #[test]
+    fn our_server_is_named_last_and_no_token_is_inherited() {
+        let folder = std::env::temp_dir().join(format!("sugento-order-{}", std::process::id()));
+        let (server, _listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let mut pass = server.pass(owner, crate::model::Role::Chief).unwrap();
+        pass.add_project("{}").unwrap();
+        let attach = pass.attach();
+        let request = TurnRequest {
+            provider: Provider::Claude,
+            model: String::new(),
+            effort: String::new(),
+            cwd: folder.clone(),
+            session: None,
+            prompt: String::new(),
+            full_access: true,
+            mcp: Some(attach.clone()),
+        };
+        let (_, command) = command_for(&request);
+        let command = command.as_std();
+        let args: Vec<_> = command.get_args().collect();
+        let at = args.iter().position(|a| *a == "--mcp-config").unwrap();
+        let files = [attach.project.unwrap(), attach.config];
+        assert_eq!(args[at + 1..], files.map(|f| f.into_os_string()));
+        assert_eq!(
+            args.iter().filter(|a| *a == &"--strict-mcp-config").count(),
+            1
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "SUGENTO_TOKEN" && value.is_none())
+        );
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn codex_gets_our_server_and_the_users_are_switched_off() {
+        let servers = ["jean", "sugento", "redis-local"].map(str::to_owned);
+        assert_eq!(
+            switched_off(&servers).unwrap(),
+            [
+                "-c",
+                "mcp_servers.jean.enabled=false",
+                "-c",
+                "mcp_servers.redis-local.enabled=false"
+            ]
+        );
+        assert!(switched_off(&["a.b".to_owned()]).is_err());
+        let list = [
+            serde_json::json!({"name": "a", "enabled": true}),
+            serde_json::json!({"name": "codex_app", "enabled": false}),
+        ];
+        assert_eq!(enabled(&list), ["a"]);
+    }
+
+    #[test]
+    fn codex_gets_its_token_from_a_file_only() {
+        let folder = std::env::temp_dir().join(format!("sugento-profile-{}", std::process::id()));
+        let home = folder.join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let (mut server, _listener) = mcp::Server::bind(folder.join("mcp")).unwrap();
+        server.use_codex_home(home.clone());
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let pass = server.pass_codex(owner, crate::model::Role::Chief).unwrap();
+        let attach = pass.attach();
+        let text = std::fs::read_to_string(&attach.config).unwrap();
+        let token = text.split("Bearer ").nth(1).unwrap();
+        let token = token.split('"').next().unwrap().to_owned();
+        let request = TurnRequest {
+            provider: Provider::Codex,
+            model: String::new(),
+            effort: String::new(),
+            cwd: folder.clone(),
+            session: Some("s1".to_owned()),
+            prompt: String::new(),
+            full_access: true,
+            mcp: Some(attach.clone()),
+        };
+        let (_, command) = command_for(&request);
+        assert!(!format!("{:?}", command.as_std()).contains(&token));
+        let envs = command.as_std().get_envs();
+        for (name, value) in envs.filter_map(|(n, v)| Some((n, v?))) {
+            assert!(!value.to_string_lossy().contains(&token), "{name:?}");
+        }
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args[0], "-p");
+        assert_eq!(args[2..4], ["exec", "resume"]);
+        // Nothing else holds the token: no file for Claude was written.
+        assert_eq!(std::fs::read_dir(folder.join("mcp")).unwrap().count(), 0);
+        // A crash leaves the file; the next start removes it, and only ours.
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        server.use_codex_home(home.clone());
+        assert!(!attach.config.exists());
+        assert!(home.join("config.toml").exists());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The Claude command of one turn, as text. `role` None means no Sugento
+    /// server (reviewer and helper turns, or any role with SUGENTO_MCP off).
+    fn claude_args(role: Option<crate::model::Role>, full_access: bool) -> Vec<String> {
+        claude_args_with(role, full_access, None, false)
+    }
+
+    /// Same, for a resumed turn and/or a worker whose repo `.mcp.json` was
+    /// approved (so a project file comes before ours).
+    fn claude_args_with(
+        role: Option<crate::model::Role>,
+        full_access: bool,
+        session: Option<&str>,
+        project: bool,
+    ) -> Vec<String> {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder =
+            std::env::temp_dir().join(format!("sugento-strict-{}-{n}", std::process::id()));
+        let (server, _listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let mcp = role.map(|role| {
+            let mut pass = server.pass(owner, role).unwrap();
+            if project {
+                pass.add_project("{}").unwrap();
+            }
+            pass.attach()
+        });
+        let request = TurnRequest {
+            provider: Provider::Claude,
+            model: "m".to_owned(),
+            effort: String::new(),
+            cwd: std::env::temp_dir(),
+            session: session.map(str::to_owned),
+            prompt: String::new(),
+            full_access,
+            mcp,
+        };
+        let (_, command) = command_for(&request);
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(folder);
+        args
+    }
+
+    /// No server of the repo or the user may start on its own: the strict
+    /// flag is there once, and the only config files are ours (or none).
+    fn assert_strict(args: &[String], ours: bool) {
+        let strict = args.iter().filter(|a| *a == "--strict-mcp-config");
+        assert_eq!(strict.count(), 1, "{args:?}");
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        if ours {
+            assert!(args[at + 1].ends_with(".json"), "{args:?}");
+        } else {
+            assert_eq!(args[at + 1..], [r#"{"mcpServers":{}}"#.to_owned()]);
+        }
+    }
+
+    /// Project and local settings (repo hooks, env, permissions) must never
+    /// load: the flag is there once, with only the user source.
+    fn assert_user_settings_only(args: &[String]) {
+        let at = args.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(args[at + 1], "user", "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--setting-sources").count(), 1);
+    }
+
+    /// Every access mode, with and without Sugento's server, for one role.
+    fn check_user_settings_only(role: crate::model::Role) {
+        for full in [true, false] {
+            for with_server in [None, Some(role.clone())] {
+                assert_user_settings_only(&claude_args(with_server, full));
+            }
+        }
+        assert_user_settings_only(&claude_args_with(Some(role), false, Some("s"), true));
+    }
+
+    #[test]
+    fn a_reviewer_turn_loads_user_settings_only() {
+        // Reviewer turns start with `mcp: None`.
+        for full in [true, false] {
+            assert_user_settings_only(&claude_args(None, full));
+        }
+    }
+
+    #[test]
+    fn a_helper_turn_loads_user_settings_only() {
+        for full in [true, false] {
+            assert_user_settings_only(&claude_args(None, full));
+        }
+    }
+
+    #[test]
+    fn a_worker_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Worker { repo: 0, card: 1 });
+    }
+
+    #[test]
+    fn a_lead_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Lead { repo: 0 });
+    }
+
+    #[test]
+    fn an_orchestrator_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Chief);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sugento-notes-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request_in(dir: &Path) -> TurnRequest {
+        TurnRequest {
+            provider: Provider::Claude,
+            model: String::new(),
+            effort: String::new(),
+            cwd: dir.to_path_buf(),
+            session: None,
+            prompt: String::new(),
+            full_access: false,
+            mcp: None,
+        }
+    }
+
+    #[test]
+    fn the_repo_notes_are_appended() {
+        let dir = scratch("append");
+        let folder = scratch("append-private");
+        std::fs::write(dir.join("CLAUDE.md"), "Use tabs.").unwrap();
+        let notes = write_notes(&folder, &dir).unwrap();
+        let (_, command) = command_with(&request_in(&dir), Some(&notes.0));
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let at = args
+            .iter()
+            .position(|a| *a == "--append-system-prompt-file")
+            .unwrap();
+        let file = std::fs::read_to_string(args[at + 1]).unwrap();
+        assert!(file.starts_with("Project instructions from CLAUDE.md"));
+        assert!(file.contains("Use tabs."));
+        // Without a file, the flag is not there (and no project settings).
+        let (_, command) = command_with(&request_in(&dir), None);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(!args.iter().any(|a| *a == "--append-system-prompt-file"));
+        assert!(args.iter().any(|a| *a == "--setting-sources"));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn each_turn_gets_its_own_private_file_that_goes_with_the_turn() {
+        let dir = scratch("private");
+        let folder = scratch("private-folder");
+        std::fs::write(dir.join("CLAUDE.md"), "Rules.").unwrap();
+        let one = write_notes(&folder, &dir).unwrap();
+        let two = write_notes(&folder, &dir).unwrap();
+        assert_ne!(one.0, two.0, "a name is never reused");
+        assert_eq!(one.0.parent().unwrap(), folder);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&one.0).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let path = one.0.clone();
+        drop(one);
+        assert!(!path.exists(), "removed when the turn ends");
+        assert!(two.0.exists());
+        // A file that is already there is never reused or overwritten.
+        let taken = folder.join("taken.md");
+        std::fs::write(&taken, "planted").unwrap();
+        assert!(mcp::private::create(&taken).is_err());
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "planted");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn leftover_files_are_cleared_at_start() {
+        let folder = scratch("leftover");
+        std::fs::write(folder.join("old.md"), "x").unwrap();
+        // The folder is only set once per run; clearing is what is tested.
+        use_notes_folder(folder.clone()).unwrap();
+        assert!(!folder.join("old.md").exists());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn the_help_check_looks_for_the_option() {
+        assert!(help_names_notes_option(
+            "x --append-system-prompt[-file], y"
+        ));
+        assert!(help_names_notes_option("--append-system-prompt-file <p>"));
+        assert!(!help_names_notes_option("--append-system-prompt <prompt>"));
+        assert!(!help_names_notes_option(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_claude_md_adds_nothing_and_does_not_hang() {
+        let dir = scratch("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("CLAUDE.md"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(repo_notes(&dir).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_repo_notes_are_cut_at_the_cap() {
+        let dir = scratch("cap");
+        std::fs::write(dir.join("CLAUDE.md"), "x".repeat(REPO_NOTES_CAP + 500)).unwrap();
+        let notes = repo_notes(&dir).unwrap();
+        assert_eq!(notes.matches('x').count(), REPO_NOTES_CAP);
+        assert!(notes.contains("larger than 32 KB"));
+        std::fs::write(dir.join("CLAUDE.md"), "x".repeat(REPO_NOTES_CAP)).unwrap();
+        assert!(!repo_notes(&dir).unwrap().contains("larger than"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_notes_file_adds_nothing() {
+        let dir = scratch("missing");
+        assert!(repo_notes(&dir).is_none());
+        // A folder with that name cannot be read as text.
+        std::fs::create_dir(dir.join("CLAUDE.md")).unwrap();
+        assert!(repo_notes(&dir).is_none());
+        std::fs::remove_dir(dir.join("CLAUDE.md")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), [0xff, 0xfe, 0x00]).unwrap();
+        let _ = repo_notes(&dir); // odd bytes must not panic
+        assert!(repo_notes(&dir.join("nope")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_notes_files_are_not_read() {
+        let dir = scratch("nested");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("CLAUDE.md"), "nested").unwrap();
+        assert!(repo_notes(&dir).is_none());
+        assert!(repo_notes(&dir.join("sub")).unwrap().contains("nested"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_notes_link_outside_the_folder_is_ignored() {
+        let outer = scratch("link");
+        let dir = outer.join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(outer.join("secret.md"), "outside").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outer.join("secret.md"), dir.join("CLAUDE.md"));
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(outer.join("secret.md"), dir.join("CLAUDE.md"));
+        if linked.is_ok() {
+            assert!(repo_notes(&dir).is_none());
+            // A link that stays inside the folder is fine.
+            std::fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+            std::fs::write(dir.join("real.md"), "inside").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(dir.join("real.md"), dir.join("CLAUDE.md")).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(dir.join("real.md"), dir.join("CLAUDE.md")).unwrap();
+            assert!(repo_notes(&dir).unwrap().contains("inside"));
+        } else {
+            eprintln!("no symlink rights here: link test skipped");
+        }
+        let _ = std::fs::remove_dir_all(outer);
+    }
+
+    #[test]
+    fn a_resumed_turn_is_strict() {
+        let role = crate::model::Role::Worker { repo: 0, card: 1 };
+        assert_strict(
+            &claude_args_with(Some(role), false, Some("s1"), false),
+            true,
+        );
+        assert_strict(&claude_args_with(None, false, Some("s1"), false), false);
+    }
+
+    #[test]
+    fn a_worker_with_an_approved_project_file_is_strict() {
+        let role = crate::model::Role::Worker { repo: 0, card: 1 };
+        for full in [true, false] {
+            let args = claude_args_with(Some(role.clone()), full, None, true);
+            assert_strict(&args, true);
+            let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+            assert_eq!(args.len() - at - 1, 2, "project file and ours: {args:?}");
+        }
+    }
+
+    /// Nothing else may start `claude`: a caller that did would skip the
+    /// strict flag. Only `claude_command` may name the program.
+    #[test]
+    fn only_claude_command_starts_claude() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    // Only code before the test module counts.
+                    let code = text.split("#[cfg(test)]").next().unwrap_or("");
+                    for (n, line) in code.lines().enumerate() {
+                        let starts = line.contains("Command::new(\"claude\")")
+                            || line.contains("Command::new(\"claude.");
+                        if starts
+                            && !(path.ends_with("runner.rs") && line.contains("let mut command"))
+                        {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "claude started outside claude_command: {found:?}"
+        );
+        // Inside runner.rs it is named once, in claude_command.
+        let runner = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runner.rs"),
+        )
+        .unwrap();
+        let code = runner.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches("Command::new(\"claude\")").count(), 1);
+    }
+
+    #[test]
+    fn a_reviewer_turn_is_strict_with_no_servers() {
+        // start_review sends `mcp: None`.
+        for full in [true, false] {
+            assert_strict(&claude_args(None, full), false);
+        }
+    }
+
+    #[test]
+    fn a_helper_turn_is_strict_with_no_servers() {
+        // Any other turn built without our server (SUGENTO_MCP off).
+        assert_strict(&claude_args(None, false), false);
+    }
+
+    #[test]
+    fn a_worker_turn_is_strict() {
+        for full in [true, false] {
+            let role = crate::model::Role::Worker { repo: 0, card: 1 };
+            assert_strict(&claude_args(Some(role), full), true);
+        }
+    }
+
+    #[test]
+    fn a_lead_turn_is_strict() {
+        for full in [true, false] {
+            let role = crate::model::Role::Lead { repo: 0 };
+            assert_strict(&claude_args(Some(role), full), true);
+        }
+    }
+
+    #[test]
+    fn an_orchestrator_turn_is_strict() {
+        for full in [true, false] {
+            assert_strict(&claude_args(Some(crate::model::Role::Chief), full), true);
+        }
+    }
+
     fn claude_events(lines: &[&str]) -> (Vec<RunEvent>, Option<String>) {
         let (mut pending, mut error) = (VecDeque::new(), None);
         for line in lines {
@@ -527,11 +1275,46 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        assert!(args("high", claude_command).contains("--effort high"));
-        assert!(!args("", claude_command).contains("--effort"));
+        assert!(args("high", |r| claude_command(r, None)).contains("--effort high"));
+        assert!(!args("", |r| claude_command(r, None)).contains("--effort"));
         let setting = "-c model_reasoning_effort=\"high\"";
         assert!(args("high", codex_command).contains(setting));
         assert!(!args("", codex_command).contains("model_reasoning_effort"));
+    }
+
+    /// Pins what Sugento passes to Codex on every start (#241): model, effort
+    /// and sandbox are explicit, so no user default is needed for them.
+    /// It does not forbid a later `--ignore-user-config` (see #241).
+    #[test]
+    fn codex_gets_model_effort_and_sandbox_explicitly() {
+        for session in [None, Some("s1".to_owned())] {
+            for full_access in [true, false] {
+                let request = TurnRequest {
+                    provider: Provider::Codex,
+                    model: "m".to_owned(),
+                    effort: "high".to_owned(),
+                    cwd: std::env::temp_dir(),
+                    session: session.clone(),
+                    prompt: String::new(),
+                    full_access,
+                    mcp: None,
+                };
+                let args: Vec<String> = codex_command(&request)
+                    .as_std()
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let text = args.join(" ");
+                assert!(text.contains("-m m"), "{text}");
+                assert!(text.contains("model_reasoning_effort=\"high\""), "{text}");
+                if full_access {
+                    assert!(text.contains("--dangerously-bypass-approvals-and-sandbox"));
+                } else {
+                    assert!(text.contains("sandbox_mode=\"workspace-write\""));
+                }
+                assert_eq!(args.last().map(String::as_str), Some("-"));
+            }
+        }
     }
 
     /// The live rows add to the chat; they must not change what is saved.
@@ -610,6 +1393,8 @@ mod tests {
         assert!(crate::resume::limit(&error, true, 1_800_000_000, 0).is_some());
     }
 
+    /// Talks to the real Claude Code tool, so it is skipped by default.
+    /// Run it with `cargo test -- --ignored`.
     #[test]
     #[ignore = "uses the real claude tool and a few tokens"]
     fn a_real_turn_gives_a_session_text_and_a_clean_finish() {
@@ -654,11 +1439,14 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("sugento-real-mcp-{}", std::process::id()));
         let (server, listener) = mcp::Server::bind(folder.clone()).unwrap();
         let pass = server
-            .pass(mcp::Owner {
-                project: 0,
-                agent: 1,
-                turn: 1,
-            })
+            .pass(
+                mcp::Owner {
+                    project: 0,
+                    agent: 1,
+                    turn: 1,
+                },
+                crate::model::Role::Lead { repo: 0 },
+            )
             .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -696,6 +1484,7 @@ mod tests {
             })
             .collect();
         println!("{said}");
+        assert!(events.iter().any(|e| matches!(e, RunEvent::Tools(true))));
         assert!(said.contains("tester-4711"), "{said}");
         assert!(matches!(
             events.last(),

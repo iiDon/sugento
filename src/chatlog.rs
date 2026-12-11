@@ -125,17 +125,24 @@ pub fn folds(entries: &[Entry], running_since: Option<u64>) -> Vec<Option<usize>
             .position(message)
             .map_or(entries.len(), |at| from + 1 + at);
         let over = |entry: &Entry| running_since.is_none_or(|since| entry.at < since);
-        let answer = (from..end).rev().find(|&at| {
+        let said = |at: usize| {
             let entry = &entries[at];
             entry.who == Who::Agent && !entry.text.is_empty() && entry.question.is_none()
-        });
+        };
+        // A status card is the answer only when there are no other words.
+        let answer = (from..end)
+            .rev()
+            .find(|&at| said(at) && entries[at].report.is_none())
+            .or_else(|| (from..end).rev().find(|&at| said(at)));
         if let Some(answer) = answer.filter(|_| entries[from..end].iter().all(over)) {
             let mut first = None;
             for at in from..answer {
                 let entry = &entries[at];
                 let hidden = match entry.who {
                     Who::Tool => true,
-                    Who::Agent => entry.chips.is_empty() && entry.question.is_none(),
+                    Who::Agent => {
+                        entry.chips.is_empty() && entry.question.is_none() && entry.report.is_none()
+                    }
                     _ => false,
                 };
                 if hidden {
@@ -161,6 +168,7 @@ mod tests {
             chips: Vec::new(),
             question: None,
             repo_line: None,
+            report: None,
             mail: None,
             reply_to: None,
             thread: Default::default(),

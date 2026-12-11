@@ -3,7 +3,7 @@
 //!
 //! - Windows: a job object. It also ends the tree when the app dies.
 //! - macOS and Linux: a process group, plus the descendants that left it.
-//!   Neither ends with a crashed app.
+//!   Neither ends with a crashed app; the next start does (see `leftovers`).
 //!
 //! Stopping on macOS and Linux is gentle first: the tree gets SIGTERM and is
 //! killed only if it is still there after `GRACE`. That wait happens on a
@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
+
+use super::leftovers;
+
+#[cfg(unix)]
+pub(super) use platform::end;
 
 /// How long a tool has to end by itself before it is killed.
 const GRACE: Duration = Duration::from_secs(2);
@@ -122,6 +127,8 @@ struct Inner {
     /// What `force` needs while the stop runs.
     root: Option<platform::Root>,
     held: Option<platform::Held>,
+    /// For the next start, should the app die now. Dropped after `held`.
+    note: Option<leftovers::Note>,
 }
 
 impl Tree {
@@ -138,6 +145,7 @@ impl Tree {
         }
         let (child, held) = platform::spawn(command)?;
         inner.held = Some(held);
+        inner.note = leftovers::note(child.id());
         Ok(child)
     }
 
@@ -150,6 +158,8 @@ impl Tree {
     fn kill_on(&self, thread: std::thread::Builder) {
         let mut inner = self.lock();
         inner.killed = true;
+        // The stop below is what kills now; no next start has to.
+        inner.note = None;
         let Some(mut held) = inner.held.take() else {
             return;
         };
@@ -178,9 +188,11 @@ impl Tree {
 
     /// The tool ended by itself: what it left running on purpose stays.
     pub fn release(&self) {
-        if let Some(held) = self.lock().held.take() {
+        let mut inner = self.lock();
+        if let Some(held) = inner.held.take() {
             held.release();
         }
+        inner.note = None;
     }
 }
 
@@ -607,6 +619,16 @@ mod platform {
             if std::thread::Builder::new().spawn(job.clone()).is_err() {
                 job();
             }
+        }
+    }
+
+    /// Ends the tree under `pid`, which the caller has proved is one of ours.
+    pub fn end(pid: u32) {
+        if let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 1) {
+            drop(Held {
+                group: pid,
+                shared: None,
+            });
         }
     }
 

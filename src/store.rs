@@ -3,7 +3,9 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
+use crate::card_tools;
 use crate::model::{self, State};
 
 /// Where the data lives. `SUGENTO_HOME` moves it, which keeps test runs
@@ -29,12 +31,11 @@ pub fn load() -> State {
         .unwrap_or_default()
 }
 
-pub fn save(state: &State) {
+/// Says whether the data reached the disk.
+pub fn save(state: &State) -> bool {
     // One backup for each start of the app.
     static BACKED_UP: AtomicBool = AtomicBool::new(false);
-    if let Some(path) = file() {
-        save_to(&path, state, &BLOCKED, &BACKED_UP);
-    }
+    file().is_some_and(|path| save_to(&path, state, &BLOCKED, &BACKED_UP))
 }
 
 /// Reads the data. A file that is there but cannot be read is copied aside
@@ -47,6 +48,10 @@ fn load_from(path: &Path, blocked: &AtomicBool, keep: impl Fn(&Path) -> bool) ->
         Err(error) if error.kind() == ErrorKind::NotFound => return State::default(),
         Err(_) => None,
     };
+    let state = state.map(|mut state: State| {
+        state.projects.iter_mut().for_each(card_tools::upgrade);
+        state
+    });
     state.unwrap_or_else(|| {
         if !keep(path) {
             eprintln!(
@@ -81,9 +86,9 @@ fn keep_bad_copy(path: &Path) -> bool {
     false
 }
 
-fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicBool) {
+fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicBool) -> bool {
     if blocked.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -95,13 +100,18 @@ fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicB
             Err(error) => eprintln!("Could not back up {}: {error}", path.display()),
         }
     }
-    if let Err(error) = write(path, state) {
+    let written = write(path, state);
+    if let Err(error) = &written {
         eprintln!("Could not save {}: {error}", path.display());
     }
+    written.is_ok()
 }
 
 fn write(path: &Path, state: &State) -> std::io::Result<()> {
     let text = serde_json::to_string(state)?;
+    // One write at a time: two would share the second file.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     // Write to a second file first, so a crash never leaves half a file.
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, text)?;
@@ -327,6 +337,19 @@ mod tests {
             ]
         );
         assert!(project.columns.iter().all(|c| !c.meaning.is_empty()));
+    }
+
+    #[test]
+    fn a_card_cancelled_before_the_upgrade_can_still_be_taken_up_again() {
+        let path = std::env::temp_dir().join(format!("sugento-ended-{}.json", std::process::id()));
+        std::fs::write(&path, include_str!("testdata/state-cancelled-card.json")).unwrap();
+        let mut state = load_from(&path, &AtomicBool::new(false), |_| true);
+        std::fs::remove_file(&path).unwrap();
+        let project = &mut state.projects[0];
+        assert!(project.queue[0].cancelled);
+        card_tools::reopen(project, 2, 4, None, "needed after all").unwrap();
+        assert!(!project.queue[0].cancelled);
+        assert_eq!(project.queue[0].card, Some(4));
     }
 
     #[test]

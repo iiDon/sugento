@@ -406,6 +406,7 @@ mod tests {
             outcome: Outcome::Failed,
             summary: "Not needed.".into(),
             column: 0,
+            cancelled_issue: false,
         });
         empty(&project);
     }
