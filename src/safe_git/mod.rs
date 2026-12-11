@@ -353,6 +353,7 @@ impl Setup {
             "GIT_WORK_TREE",
             "GIT_INDEX_FILE",
             "GIT_EXTERNAL_DIFF",
+            "GIT_ALLOW_PROTOCOL",
         ] {
             command.env_remove(key);
         }
@@ -415,23 +416,29 @@ const MAX_SUBMODULES: u32 = 50;
 /// Reads the repo's own config, and the config of every gitlink it holds,
 /// through the hardened setup itself (reading config runs nothing). `Err`
 /// when there is too much to look at: the caller refuses the call.
-fn read_local(folder: &Path, user: &User, hooks: &Path) -> Result<Local, String> {
+fn read_local(folder: &Path, user: &User, hooks: &Path, env_ok: bool) -> Result<Local, String> {
     let setup = Setup::new(user, hooks, false, &Local::default());
     let mut all = String::new();
     let mut seen = 0;
-    collect(folder, &setup, 0, &mut seen, &mut all)?;
+    collect(folder, &setup, env_ok, 0, &mut seen, &mut all)?;
     Ok(parse_local(&all))
 }
 
 fn collect(
     folder: &Path,
     setup: &Setup,
+    env_ok: bool,
     depth: u32,
     seen: &mut u32,
     all: &mut String,
 ) -> Result<(), String> {
     let ask = |args: &[&str]| {
         let mut command = Command::new("git");
+        // Old git ignores the environment form: the settings go in as `-c`
+        // here too, so a repo's fsmonitor does not run during these reads.
+        if !env_ok && !add_c(&mut command, setup) {
+            return None;
+        }
         command.args(args).current_dir(folder);
         setup.apply(&mut command);
         command
@@ -475,7 +482,7 @@ fn collect(
             return Err("too many or too deeply nested submodules to check".to_owned());
         }
         *seen += 1;
-        collect(&inner, setup, depth + 1, seen, all)?;
+        collect(&inner, setup, env_ok, depth + 1, seen, all)?;
     }
     Ok(())
 }
@@ -483,8 +490,9 @@ fn collect(
 fn make(folder: &Path, network: bool) -> Command {
     let user = user();
     let hooks = hooks_dir();
-    match read_local(folder, user, &hooks) {
-        Ok(local) => build(folder, &Setup::new(user, &hooks, network, &local)),
+    let env_ok = env_config_works();
+    match read_local(folder, user, &hooks, env_ok) {
+        Ok(local) => build(folder, &Setup::new(user, &hooks, network, &local), env_ok),
         Err(_) => refused(folder),
     }
 }
@@ -518,13 +526,26 @@ fn env_config_works() -> bool {
     })
 }
 
-fn build(folder: &Path, setup: &Setup) -> Command {
+/// Adds every setting as `-c key=value`. `false` when a key holds an `=`:
+/// git would split it at the wrong place, so it cannot be passed this way.
+fn add_c(command: &mut Command, setup: &Setup) -> bool {
+    if setup.config.iter().any(|(key, _)| key.contains('=')) {
+        return false;
+    }
+    for (key, value) in &setup.config {
+        command.arg("-c").arg(format!("{key}={value}"));
+    }
+    true
+}
+
+/// `env_ok` is whether this git reads the environment form (see
+/// `env_config_works`); when not, a repo that cannot be passed as `-c` is
+/// refused.
+fn build(folder: &Path, setup: &Setup, env_ok: bool) -> Command {
     let mut command = Command::new("git");
     command.arg("--no-pager").current_dir(folder);
-    if !env_config_works() {
-        for (key, value) in &setup.config {
-            command.arg("-c").arg(format!("{key}={value}"));
-        }
+    if !env_ok && !add_c(&mut command, setup) {
+        return refused(folder);
     }
     setup.apply(&mut command);
     command
@@ -547,7 +568,7 @@ pub fn gh(folder: &Path) -> Command {
     let user = user();
     let hooks = hooks_dir();
     // `gh` runs no status: a repo that cannot be read gets no extras.
-    let local = read_local(folder, user, &hooks).unwrap_or_default();
+    let local = read_local(folder, user, &hooks, true).unwrap_or_default();
     let mut command = Command::new("gh");
     command.current_dir(folder);
     Setup::new(user, &hooks, true, &local).apply(&mut command);

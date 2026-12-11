@@ -37,12 +37,29 @@ fn control(folder: &Path) -> Command {
     command
 }
 
+/// The path taken with a git older than 2.31, which ignores the environment
+/// form: settings as `-c`, config reads included.
+fn hardened_old_git(folder: &Path, network: bool) -> Command {
+    let user = User::default();
+    let hooks = folder.join("..").join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let local = read_local(folder, &user, &hooks, false).unwrap();
+    let mut command = build(folder, &Setup::new(&user, &hooks, network, &local), false);
+    // What an old git does: it never reads these.
+    for (key, _) in Setup::new(&user, &hooks, network, &local).vars() {
+        if key.starts_with("GIT_CONFIG_") {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
 fn hardened(folder: &Path, network: bool) -> Command {
     let user = User::default();
     let hooks = folder.join("..").join("empty-hooks");
     let _ = std::fs::create_dir_all(&hooks);
-    let local = read_local(folder, &user, &hooks).unwrap();
-    build(folder, &Setup::new(&user, &hooks, network, &local))
+    let local = read_local(folder, &user, &hooks, true).unwrap();
+    build(folder, &Setup::new(&user, &hooks, network, &local), true)
 }
 
 struct Fixture {
@@ -132,6 +149,16 @@ fn vector(name: &str, network: bool, prepare: fn(&Fixture), act: Act) {
             let _ = child.wait();
         };
         act(&mut run);
+        // Git can skip a content check it thinks it has done a moment ago
+        // (racy timestamps), most often when the machine is busy. The control
+        // is given three tries; the hardened run is not retried.
+        for _ in 0..2 {
+            if harden || fx.marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            act(&mut run);
+        }
         if harden {
             assert!(!fx.marker.exists(), "{name}: ran with the hardening");
         } else {
@@ -902,4 +929,73 @@ fn only_this_folder_starts_git_or_gh() {
         found.is_empty(),
         "git or gh started outside safe_git: {found:#?}"
     );
+}
+
+#[test]
+fn the_old_git_path_passes_settings_as_c_and_refuses_odd_keys() {
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &Local::default());
+    let command = build(Path::new("."), &setup, false);
+    let args: Vec<String> = command
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.windows(2)
+            .any(|p| p[0] == "-c" && p[1] == "core.fsmonitor=false")
+    );
+    // A key with an `=` would be split at the wrong place.
+    let odd = Local {
+        filters: vec!["filter.a=b.clean".into()],
+        credential_keys: Vec::new(),
+    };
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &odd);
+    let command = build(Path::new("."), &setup, false);
+    assert_eq!(
+        command.get_args().next().unwrap(),
+        "--sugento-refused-too-many-submodules-to-check"
+    );
+    // The new path takes the same key through the environment.
+    let command = build(Path::new("."), &setup, true);
+    assert_eq!(command.get_args().next().unwrap(), "--no-pager");
+}
+
+/// With git before 2.31 the config reads in `collect` must be hardened too:
+/// a repo's fsmonitor must not run on them.
+#[test]
+fn the_old_git_path_does_not_run_fsmonitor_in_the_config_reads() {
+    for harden in [false, true] {
+        let fx = fixture(&format!("oldgit-{harden}"));
+        let path = script(&fx.dir, "fsm.sh", &fx.marker, "exit 0");
+        fx.append_config(&format!("[core]\n\tfsmonitor = {path}\n"));
+        std::fs::create_dir(fx.repo.join("sub")).unwrap();
+        // `ls-files` in `collect` is a read that can start fsmonitor.
+        if harden {
+            let _ = hardened_old_git(&fx.repo, false)
+                .args(["status", "--porcelain"])
+                .output();
+        } else {
+            let _ = control(&fx.repo)
+                .args(["ls-files", "-z", "--stage"])
+                .output();
+            let _ = control(&fx.repo).args(["status", "--porcelain"]).output();
+        }
+        assert_eq!(fx.marker.exists(), !harden, "harden={harden}");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+}
+
+#[test]
+fn the_apps_own_environment_cannot_loosen_the_limits() {
+    let setup = Setup::new(&User::default(), Path::new("/h"), true, &Local::default());
+    let command = build(Path::new("."), &setup, true);
+    for gone in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_ALLOW_PROTOCOL",
+    ] {
+        let found = command.get_envs().find(|(key, _)| *key == gone);
+        assert!(matches!(found, Some((_, None))), "{gone} is not removed");
+    }
 }
