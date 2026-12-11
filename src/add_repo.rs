@@ -315,7 +315,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_folder_that_changed_is_kept() {
-        let changes: [(&str, fn(&Path)); 4] = [
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 4] = [
             ("file", |p| std::fs::write(p.join("a.txt"), "x").unwrap()),
             ("edit", |p| {
                 std::fs::write(p.join("README.md"), "x").unwrap()
