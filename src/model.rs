@@ -302,6 +302,9 @@ pub struct Agent {
     /// not mail: nothing sends them but the end of a good turn or the user.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<Held>,
+    /// A turn failed or the user stopped it: held messages wait for Resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_paused: bool,
     /// Its last turn ended without any action.
     #[serde(default)]
     pub silent: bool,
@@ -378,6 +381,7 @@ impl Agent {
             heard: 0,
             stopped_by_user: false,
             held: Vec::new(),
+            hold_paused: false,
             silent: false,
             resume: Default::default(),
             turn_ended: 0,
@@ -981,6 +985,16 @@ impl Project {
             .any(|c| c.id == card && c.marks.ended.is_some())
     }
 
+    /// A worker whose card ended, closed or merged: held messages are moot.
+    pub fn task_over(&self, agent: &Agent) -> bool {
+        let Role::Worker { card, .. } = agent.role else {
+            return false;
+        };
+        self.ended(agent)
+            || self.archived(agent)
+            || self.cards.iter().any(|c| c.id == card && c.merged)
+    }
+
     /// A worker whose card closed itself. It keeps its chat but runs nothing.
     pub fn archived(&self, agent: &Agent) -> bool {
         let Role::Worker { card, .. } = agent.role else {
@@ -1534,28 +1548,27 @@ mod typed_model_tests {
 pub struct Held {
     pub id: u64,
     pub text: String,
+    /// The chat thread it was typed in.
+    #[serde(default)]
+    pub thread: Thread,
 }
 
 impl Agent {
     /// Holds a message back. Returns its id.
-    pub fn hold(&mut self, text: String) -> u64 {
+    pub fn hold(&mut self, text: String, thread: Thread) -> u64 {
         let id = self.held.iter().map(|h| h.id).max().unwrap_or(0) + 1;
-        self.held.push(Held { id, text });
+        self.held.push(Held { id, text, thread });
         id
     }
 
     /// Takes one held message out, if it is still there.
-    pub fn unhold(&mut self, id: u64) -> Option<String> {
+    pub fn unhold(&mut self, id: u64) -> Option<Held> {
         let at = self.held.iter().position(|h| h.id == id)?;
-        Some(self.held.remove(at).text)
+        Some(self.held.remove(at))
     }
 
-    /// Takes all held messages out as one text, oldest first.
-    pub fn unhold_all(&mut self) -> Option<String> {
-        if self.held.is_empty() {
-            return None;
-        }
-        let all: Vec<String> = self.held.drain(..).map(|h| h.text).collect();
-        Some(all.join("\n\n"))
+    /// Takes all held messages out, oldest first.
+    pub fn unhold_all(&mut self) -> Vec<Held> {
+        self.held.drain(..).collect()
     }
 }

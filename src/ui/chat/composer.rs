@@ -118,7 +118,7 @@ fn chips<'a>(images: &'a [PastedImage]) -> El<'a> {
 /// The held messages, one small card each: Steer sends it now, interrupting;
 /// after a failed turn they wait and one Resume sends them all.
 fn held<'a>(agent: &'a Agent) -> El<'a> {
-    let failed = !agent.error.is_empty() && !agent.busy;
+    let failed = !agent.error.is_empty();
     let mut cards = column![].spacing(6);
     for held in &agent.held {
         let act = |label: &'static str, what| {
@@ -143,14 +143,16 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
             .style(panel(CARD, LINE, 8.0)),
         );
     }
-    if failed || (!agent.busy && agent.stopped_by_user) {
+    if !agent.busy {
         let first = agent.held.first().map_or(0, |h| h.id);
         cards = cards.push(
             row![
-                text(if failed {
+                text(if agent.stopped_by_user {
+                    "Paused: you stopped the agent."
+                } else if failed {
                     "Paused: the last turn failed."
                 } else {
-                    "Paused: you stopped the agent."
+                    "Waiting for you."
                 })
                 .size(SMALL)
                 .color(ORANGE),

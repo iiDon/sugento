@@ -1181,6 +1181,7 @@ fn a_held_message_becomes_a_card_and_is_not_mail() {
     let id = chief_id(&app);
     app.selected = Some(id);
     app.state.projects[0].agent_mut(id).unwrap().inbox.clear();
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
     app.input = "later".to_owned();
     let _ = app.update(Message::Hold);
     assert_eq!(held_texts(&app), ["later"]);
@@ -1193,6 +1194,7 @@ fn held_messages_can_be_edited_and_deleted() {
     let mut app = chief_app();
     let id = chief_id(&app);
     app.selected = Some(id);
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
     for words in ["one", "two"] {
         app.input = words.to_owned();
         let _ = app.update(Message::Hold);
@@ -1216,6 +1218,7 @@ fn steering_a_held_message_sends_it_now() {
     let mut app = chief_app();
     let id = chief_id(&app);
     app.selected = Some(id);
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
     app.input = "now".to_owned();
     let _ = app.update(Message::Hold);
     let held = app.state.projects[0].agent(id).unwrap().held[0].id;
@@ -1231,6 +1234,7 @@ fn a_user_stop_keeps_held_messages_unsent() {
     let id = chief_id(&app);
     app.selected = Some(id);
     app.state.projects[0].agent_mut(id).unwrap().inbox.clear();
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
     app.input = "wait".to_owned();
     let _ = app.update(Message::Hold);
     let _ = app.update(Message::Stop(id));
