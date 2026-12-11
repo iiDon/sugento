@@ -8,11 +8,20 @@ use std::sync::{Mutex, PoisonError};
 use crate::model::{self, State};
 
 /// Where the data lives. `SUGENTO_HOME` moves it, which keeps test runs
-/// away from the real data.
+/// away from the real data. A debug or test build without it uses
+/// `Sugento-dev`, never the real `Sugento` folder.
 pub fn folder() -> Option<PathBuf> {
     match std::env::var_os("SUGENTO_HOME") {
         Some(home) => Some(PathBuf::from(home)),
-        None => Some(dirs::config_dir()?.join("Sugento")),
+        None => Some(dirs::config_dir()?.join(folder_name())),
+    }
+}
+
+fn folder_name() -> &'static str {
+    if cfg!(debug_assertions) || cfg!(test) {
+        "Sugento-dev"
+    } else {
+        "Sugento"
     }
 }
 

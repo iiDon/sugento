@@ -18,6 +18,7 @@ mod github;
 mod heartbeat;
 mod icons;
 mod keep;
+mod lock;
 mod map;
 mod mcp;
 mod metrics;
@@ -262,6 +263,26 @@ fn main() -> iced::Result {
         }
         return Ok(());
     }
+    // One app for each data folder.
+    let folder = store::folder();
+    eprintln!(
+        "Sugento data folder: {}",
+        folder
+            .as_ref()
+            .map_or("none".into(), |f| f.display().to_string())
+    );
+    let _lock = match folder.map(|f| lock::acquire(&f)) {
+        Some(Err(message)) => {
+            eprintln!("{message}");
+            rfd::MessageDialog::new()
+                .set_title("Sugento")
+                .set_description(&message)
+                .show();
+            return Ok(());
+        }
+        Some(Ok(lock)) => Some(lock),
+        None => None,
+    };
     iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
