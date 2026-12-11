@@ -1762,7 +1762,8 @@ impl App {
         }
         let task = self.apply(message);
         self.sync_texts();
-        task
+        let kept = ui::chat::keep(self);
+        Task::batch([task, kept])
     }
 
     /// Keeps the chat's selectable text in step with the chat on screen.
@@ -2683,6 +2684,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleSteps(agent, at) => {
+                ui::chat::hold(self, at);
                 if !self.steps_open.remove(&(agent, at)) {
                     self.steps_open.insert((agent, at));
                 }
