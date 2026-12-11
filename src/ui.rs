@@ -1202,14 +1202,23 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     } else {
         Space::new().width(0).height(0).into()
     };
-    let show_stats = width >= fixed + repos_width + 420.0;
     let states = status::of_project(project);
     let tint = if states.iter().any(Status::needs_you) {
         RED
     } else {
         BLUE
     };
-    let mut stats = row![pill(status::summary(&states), tint)].spacing(8);
+    let mut stats = row![
+        container(
+            text(status::summary(&states))
+                .size(12)
+                .color(tint)
+                .wrapping(text::Wrapping::None)
+        )
+        .padding([4, 10])
+        .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 9.0))
+    ]
+    .spacing(8);
     if count(Lane::Ready) > 0 {
         stats = stats.push(pill(format!("{} ready to ship", count(Lane::Ready)), GREEN));
     }
@@ -1271,8 +1280,8 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         )
         .padding(3)
         .style(panel(PANEL, LINE, 12.0)),
-        if show_stats { stats } else { row![] },
-        space::horizontal(),
+        // The status line is always there; a narrow window cuts it short.
+        container(stats).width(Fill).clip(true),
         repos,
         update,
         // Show or hide the map with the orchestrator and team leads.
@@ -2427,7 +2436,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         String::new()
     } else if matches!(state, Status::Working { .. }) {
         // With the time since its last activity.
-        state.text(offset())
+        state.card_text(offset())
     } else {
         item.label.clone()
     };

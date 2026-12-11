@@ -150,7 +150,7 @@ pub fn derive(facts: &Facts) -> State {
         if facts.stopped_by_user {
             "You stopped it before it finished."
         } else {
-            "It ended its turn without saying the task is finished."
+            "It ended without saying it finished."
         }
         .to_owned(),
     )
@@ -229,6 +229,17 @@ impl State {
             }
             State::Done { .. } => Column::Ready,
             _ => Column::Working,
+        }
+    }
+
+    /// Like `text`, with the time first so a narrow card does not cut it off.
+    pub fn card_text(&self, offset: i64) -> String {
+        match self {
+            State::Working {
+                step,
+                quiet: Some(secs),
+            } => format!("{} ago · {step}", span(*secs)),
+            other => other.text(offset),
         }
     }
 
@@ -480,7 +491,7 @@ mod tests {
     }
 
     fn stopped() -> State {
-        State::StoppedEarly("It ended its turn without saying the task is finished.".into())
+        State::StoppedEarly("It ended without saying it finished.".into())
     }
 
     #[test]

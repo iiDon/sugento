@@ -34,8 +34,8 @@ fn add_states(project: &mut Project) {
     let cards = [
         (0, "Choose the gift card amounts", Column::NeedsYou),
         (0, "Send the gift card by email", Column::NeedsYou),
-        (1, "Search orders by name", Column::NeedsYou),
-        (1, "Check the store docs", Column::Ready),
+        (0, "Search orders by name", Column::NeedsYou),
+        (0, "Check the store docs", Column::Ready),
     ];
     for (index, (repo, title, column)) in cards.into_iter().enumerate() {
         let card_id = project.next();
