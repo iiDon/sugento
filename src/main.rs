@@ -4826,6 +4826,8 @@ impl App {
                 // A good turn lets held messages go, through the same path as
                 // a typed one. After a failed turn they wait for Resume, and
                 // after a stop nothing gets here.
+                // A finished task's cards are dropped first, never sent.
+                self.drop_moot_held(pi);
                 let project = &mut self.state.projects[pi];
                 let mut release = Vec::new();
                 if let Some(agent) = project.agent_mut(id) {
@@ -7503,6 +7505,38 @@ pub(crate) mod tests {
         // Typing after the stop lifts the pause, so a later good turn sends.
         let _ = app.answer(id, "carry on");
         assert!(!app.state.projects[0].agent(id).unwrap().hold_paused);
+    }
+
+    #[test]
+    fn a_clean_turn_end_of_a_finished_worker_drops_its_held_messages() {
+        let (mut app, _) = busy_with_held();
+        let project = &mut app.state.projects[0];
+        let (worker, card) = project
+            .agents
+            .iter()
+            .find_map(|a| match a.role {
+                Role::Worker { card, .. } => Some((a.id, card)),
+                _ => None,
+            })
+            .unwrap();
+        project.agent_mut(worker).unwrap().inbox.clear();
+        app.selected = Some(worker);
+        let _ = app.answer(worker, "go");
+        assert!(app.turns.contains_key(&(0, worker)));
+        let project = &mut app.state.projects[0];
+        project
+            .agent_mut(worker)
+            .unwrap()
+            .hold("late".to_owned(), model::Thread::General);
+        project
+            .cards
+            .iter_mut()
+            .find(|c| c.id == card)
+            .unwrap()
+            .merged = true;
+        end_turn(&mut app, worker, None);
+        assert!(!said_in_chat(&app, worker, "late"));
+        assert!(app.state.projects[0].agent(worker).unwrap().held.is_empty());
     }
 
     #[test]
