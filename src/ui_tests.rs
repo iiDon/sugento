@@ -12,17 +12,36 @@ use iced_test::Simulator;
 /// message it made to the app, like the real window does. The drawer is
 /// chosen in `.cargo/config.toml`.
 fn interact(app: &mut App, steps: impl FnOnce(&mut Simulator<'_, Message>)) {
+    let units = interact_units(app, steps);
+    // A Task is async work (agents, network, timers). These tests start none,
+    // so each one must come back empty; a test that needs one must say so.
+    assert_eq!(units, 0, "a click started async work");
+}
+
+/// Like `interact`, but gives back how many async jobs the clicks started,
+/// for a click that is meant to start one. The jobs themselves are not run:
+/// the simulator has no runtime for them.
+fn interact_units(app: &mut App, steps: impl FnOnce(&mut Simulator<'_, Message>)) -> usize {
+    interact_sized(app, iced::Size::new(1024.0, 768.0), steps)
+}
+
+/// Like `interact_units`, on a window of the given size. A tall one lets a
+/// click reach a control that a normal window would have to scroll to.
+fn interact_sized(
+    app: &mut App,
+    size: iced::Size,
+    steps: impl FnOnce(&mut Simulator<'_, Message>),
+) -> usize {
     let messages: Vec<Message> = {
-        let mut screen = Simulator::new(app.view());
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
         steps(&mut screen);
         screen.into_messages().collect()
     };
-    // A Task is async work (agents, network, timers). These tests start none,
-    // so each one must come back empty; a test that needs one must say so.
+    let mut units = 0;
     for message in messages {
-        let task = app.update(message);
-        assert_eq!(task.units(), 0, "a click started async work");
+        units += app.update(message).units();
     }
+    units
 }
 
 fn names(app: &App) -> Vec<String> {
@@ -78,4 +97,391 @@ fn a_column_is_added_by_hand_and_renamed() {
     assert_eq!(renamed.len(), added.len());
     // The typed text was used by the rename, so no half-typed name is kept.
     assert!(app.settings.as_ref().unwrap().column_names.is_empty());
+}
+
+// ---- The click points of the v0.11.6 smoke list (issue #235, part 2) ----
+
+use crate::github::Issue;
+use crate::plan_view::Group;
+use crate::{Page, setup::ToolState};
+use iced_test::selector::Candidate;
+
+/// A demo app with the first project open.
+fn demo_app() -> App {
+    let mut app = test_app();
+    app.state = demo::state();
+    app.state.current = Some(0);
+    app
+}
+
+/// Clicks the `nth` (from 0, left to right) 32 px icon button on the line
+/// whose text box shows `row`. The icon buttons have no text to find by.
+fn click_icon(screen: &mut Simulator<'_, Message>, row: &str, nth: usize) {
+    let line = screen.find(row).expect("the text on the line").bounds();
+    let y = line.center_y();
+    let (mut seen, mut last_x) = (0, f32::MIN);
+    let wanted = move |c: Candidate<'_>| {
+        let b = c.bounds();
+        let icon = matches!(c, Candidate::Container { .. })
+            && (b.width - 32.0).abs() < 0.5
+            && (b.height - 32.0).abs() < 0.5
+            && (b.center_y() - y).abs() < 2.0;
+        // A button and the box inside it have the same bounds: count one.
+        if icon && (b.x - last_x).abs() > 0.5 {
+            last_x = b.x;
+            seen += 1;
+            (seen == nth + 1).then_some(b)
+        } else {
+            None
+        }
+    };
+    let found = screen.find(wanted).expect("the icon button");
+    screen.point_at(found.center());
+    let _ = screen.simulate(iced_test::simulator::click());
+}
+
+#[test]
+fn the_old_chat_view_is_switched_on_and_off_in_settings() {
+    let mut app = demo_app();
+    // The chat of a lead with mail has chips above it in the new view only.
+    let lead = app.state.projects[0].agents[1].id;
+    app.state.projects[0].deliver(lead, "chief", "Build it");
+    app.selected = Some(lead);
+    let chips = |app: &mut App| {
+        let mut shown = false;
+        interact(app, |screen| shown = screen.find("With me").is_ok());
+        shown
+    };
+    assert!(!app.state.old_chat);
+    assert!(chips(&mut app), "the new view is the default");
+
+    let _ = app.update(Message::OpenSettings);
+    let open_app_page = |app: &mut App| {
+        interact(app, |screen| {
+            screen.click("App").expect("the App page button");
+        });
+        assert_eq!(app.settings.as_ref().unwrap().page, 4);
+    };
+    open_app_page(&mut app);
+    // The switch is the only control of the page that is not text: find its
+    // row by the label and click the switch at the right end of it.
+    let click_switch = |app: &mut App| {
+        interact(app, |screen| {
+            let label = screen.find("Use the old chat view").unwrap().bounds();
+            let (right, y) = (label.x + label.width, label.center_y());
+            let found = screen.find(|c: Candidate<'_>| {
+                let b = c.bounds();
+                let button = matches!(c, Candidate::Container { .. })
+                    && b.x > right
+                    && b.width < 100.0
+                    && (b.center_y() - y).abs() < 20.0;
+                button.then_some(b)
+            });
+            screen.point_at(found.expect("the switch").center());
+            let _ = screen.simulate(iced_test::simulator::click());
+        });
+    };
+    click_switch(&mut app);
+    assert!(app.state.old_chat);
+    let _ = app.update(Message::CloseSettings);
+    assert!(!chips(&mut app), "the old view has no chips");
+
+    let _ = app.update(Message::OpenSettings);
+    open_app_page(&mut app);
+    click_switch(&mut app);
+    assert!(!app.state.old_chat);
+    let _ = app.update(Message::CloseSettings);
+    assert!(chips(&mut app));
+}
+
+#[test]
+fn the_chat_chips_filter_the_rows() {
+    let mut app = demo_app();
+    let project = &mut app.state.projects[0];
+    let lead = project.agents[1].id;
+    let other = project.agents[2].name.clone();
+    project.agents[1].transcript.clear();
+    project.agents[1].push(model::Who::User, "do it");
+    project.deliver(lead, "chief", "Build it");
+    project.deliver(lead, &other, "Help");
+    app.selected = Some(lead);
+    let filter = |app: &App| format!("{:?}", app.chat_rows.filter_of(lead));
+    // The message bodies are not plain text to the simulator, but each
+    // message has a header line with one arrow ("You -> Team lead"): count
+    // those to know how many messages are drawn.
+    let drawn = |app: &mut App| {
+        let mut arrows = 0;
+        interact_units(app, |screen| {
+            let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+                if matches!(
+                    c,
+                    Candidate::Text {
+                        content: "\u{2192}",
+                        ..
+                    }
+                ) {
+                    arrows += 1;
+                }
+                None
+            });
+        });
+        arrows
+    };
+    assert_eq!(filter(&app), "All");
+    assert_eq!(drawn(&mut app), 3);
+
+    // A chip click also scrolls the list to the newest row. That is one Task,
+    // which the simulator cannot run, so only its count is checked.
+    let units = interact_units(&mut app, |screen| {
+        screen.click("With me").expect("the With me chip");
+    });
+    assert_eq!(units, 1, "one scroll");
+    assert_eq!(filter(&app), "Me");
+    assert_eq!(drawn(&mut app), 1);
+
+    let label = format!(
+        "With Team lead \u{b7} {}",
+        other.trim_start_matches("lead:")
+    );
+    let _ = interact_units(&mut app, |screen| {
+        screen.click(label.as_str()).expect("the agent chip");
+    });
+    assert_eq!(filter(&app), format!("With({other:?})"));
+    assert_eq!(drawn(&mut app), 1);
+
+    let _ = interact_units(&mut app, |screen| {
+        screen.click("All").expect("the All chip");
+    });
+    assert_eq!(filter(&app), "All");
+    assert_eq!(drawn(&mut app), 3);
+}
+
+#[test]
+fn the_plan_tab_groups_by_state_and_searches() {
+    let mut app = demo_app();
+    // No card is on any issue, so each open issue is a plain "Todo".
+    app.state.projects[0].cards.clear();
+    let issue = |number, title: &str, open| Issue {
+        number,
+        title: title.to_owned(),
+        open,
+        ..Issue::default()
+    };
+    // Opening the tab asks GitHub for the list: that is a Task, which the
+    // simulator cannot run, so only its count is checked. The list is then
+    // set by hand, as the answer would.
+    let asked = app.update(Message::ShowPage(Page::Plan));
+    assert!(asked.units() > 0, "the tab asks for the issues");
+    app.issues.insert(
+        0,
+        vec![
+            issue(11, "Checkout totals", true),
+            issue(12, "Gift card email", true),
+            issue(13, "Old banner", false),
+        ],
+    );
+    app.plan_view.closed = true;
+    let seen = |app: &mut App, words: &[&'static str]| {
+        let mut seen = Vec::new();
+        interact(app, |screen| {
+            for word in words {
+                if screen.find(*word).is_ok() {
+                    seen.push(*word);
+                }
+            }
+        });
+        seen
+    };
+    let titles = ["Checkout totals", "Gift card email", "Old banner"];
+    assert_eq!(app.plan_view.group, Group::Parent);
+    assert_eq!(seen(&mut app, &titles), titles);
+
+    interact(&mut app, |screen| {
+        screen.click("State").expect("the State chip");
+    });
+    assert_eq!(app.plan_view.group, Group::State);
+    // The section titles of this grouping are on screen now.
+    assert_eq!(
+        seen(&mut app, &["Todo \u{b7} 2", "Done \u{b7} 1"]),
+        ["Todo \u{b7} 2", "Done \u{b7} 1"]
+    );
+    assert_eq!(seen(&mut app, &titles), titles);
+
+    // Type in the search box: each key gives one message.
+    interact(&mut app, |screen| {
+        screen
+            .click("Search by title or number")
+            .expect("the search box");
+        screen.typewrite("gift");
+    });
+    assert_eq!(app.plan_view.search, "gift");
+    assert_eq!(seen(&mut app, &titles), ["Gift card email"]);
+    // The other two issues are gone, and so is the "Done" section.
+    assert_eq!(
+        seen(&mut app, &["Todo \u{b7} 1", "Done \u{b7} 1"]),
+        ["Todo \u{b7} 1"]
+    );
+}
+
+/// How many texts on screen read exactly `words`.
+fn count_text(screen: &mut Simulator<'_, Message>, words: &'static str) -> usize {
+    let mut count = 0;
+    let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+        if matches!(c, Candidate::Text { content, .. } if content == words) {
+            count += 1;
+        }
+        None
+    });
+    count
+}
+
+/// Clicks the `nth` (from 0) text on screen that reads exactly `words`.
+fn click_nth(screen: &mut Simulator<'_, Message>, words: &'static str, nth: usize) {
+    let mut seen = 0;
+    let found = screen
+        .find(move |c: Candidate<'_>| match c {
+            Candidate::Text {
+                content, bounds, ..
+            } if content == words => {
+                seen += 1;
+                (seen == nth + 1).then_some(bounds)
+            }
+            _ => None,
+        })
+        .expect("the text");
+    screen.point_at(found.center());
+    let _ = screen.simulate(iced_test::simulator::click());
+}
+
+#[test]
+fn a_model_and_an_effort_are_picked_in_the_team_page() {
+    let mut app = demo_app();
+    // The tools are looked for on this computer's PATH: treat all as ready,
+    // so the test does not depend on what is installed.
+    for tool in &mut app.tools {
+        tool.state = ToolState::Ready("test".to_owned());
+    }
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen.click("Team").expect("the Team page button");
+    });
+    assert_eq!(app.settings.as_ref().unwrap().page, 1);
+    assert_eq!(app.state.projects[0].chief_spec.label(), "claude:fable");
+
+    // The first picker is the orchestrator's: pick another model.
+    interact(&mut app, |screen| click_nth(screen, "Opus 5.5", 0));
+    assert_eq!(app.settings.as_ref().unwrap().chief, "claude:opus");
+    assert_eq!(app.state.projects[0].chief_spec.label(), "claude:opus");
+
+    // The effort chips sit under the picked model.
+    interact(&mut app, |screen| {
+        screen.click("High").expect("the High chip");
+    });
+    assert_eq!(app.settings.as_ref().unwrap().chief, "claude:opus@high");
+    assert_eq!(app.state.projects[0].chief_spec.label(), "claude:opus@high");
+
+    // The second picker is the workers': a click adds a model, and a second
+    // click on it would take it away again.
+    assert_eq!(app.state.projects[0].worker_specs.len(), 2);
+    // A tall window, so that the second list is in reach without scrolling.
+    let units = interact_sized(&mut app, iced::Size::new(1024.0, 4000.0), |screen| {
+        // The last one is the row of the workers' list.
+        let last = count_text(screen, "Opus 5.5") - 1;
+        click_nth(screen, "Opus 5.5", last);
+    });
+    assert_eq!(units, 0);
+    let workers: Vec<String> = app.state.projects[0]
+        .worker_specs
+        .iter()
+        .map(|s| s.label())
+        .collect();
+    assert_eq!(workers, ["claude:haiku", "claude:sonnet", "claude:opus"]);
+}
+
+#[test]
+fn the_mcp_box_shows_the_server_and_approve_records_it() {
+    let mut app = demo_app();
+    let folder = std::env::temp_dir().join(format!("sugento-ui-mcp-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = r#"{"mcpServers": {"db": {"command": "npx", "args": ["db-4711", "--ro"],
+        "env": {"DB_URL": "postgres://x"}, "url": "http://localhost:4711/mcp"}}}"#;
+    std::fs::write(folder.join(".mcp.json"), file).unwrap();
+    app.state.projects[0].repos[0].path = folder.clone();
+    app.state.projects[0].full_access = true;
+    // The real reader makes the question, as the app does when a repo opens.
+    let crate::mcp::project::Load::Unapproved(ask) =
+        crate::mcp::project::check(&folder, None, true)
+    else {
+        panic!("the file waits for a yes");
+    };
+    let hash = ask.hash.clone();
+    app.mcp_asks.insert(folder.clone(), ask);
+
+    // The box shows every line of the server: command, args, env and url.
+    let all = app.mcp_asks[&folder].lines.clone();
+    let mut shown = Vec::new();
+    interact(&mut app, |screen| {
+        for line in &all {
+            if screen.find(line.as_str()).is_ok() {
+                shown.push(line.clone());
+            }
+        }
+    });
+    assert_eq!(shown, all);
+    for part in [
+        "\"command\": \"npx\"",
+        "\"args\": [\"db-4711\"",
+        "DB_URL",
+        "\"url\": \"http://localhost:4711/mcp\"",
+    ] {
+        assert!(all.iter().any(|l| l.contains(part)), "{part}: {all:?}");
+    }
+    assert!(app.state.projects[0].repos[0].mcp_approved.is_none());
+
+    interact(&mut app, |screen| {
+        screen.click("Approve").expect("the Approve button");
+    });
+    // Recorded, and the box is gone. No server is started by this click: the
+    // reply to the approval is not a Task (`interact` checks that).
+    assert_eq!(
+        app.state.projects[0].repos[0].mcp_approved.as_deref(),
+        Some(hash.as_str())
+    );
+    assert!(app.mcp_asks.is_empty());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn columns_are_moved_and_removed_by_hand() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen.click("Board").expect("the Board page button");
+    });
+    // A second column of a kind, so that one of them may be removed.
+    interact(&mut app, |screen| {
+        screen.click("Work").expect("the Work button");
+    });
+    let start = names(&app);
+    assert!(start.len() >= 3 && start.last().unwrap() != "New column");
+    let new = start.iter().position(|n| n == "New column").unwrap();
+    assert!(new > 0);
+    let before = &start[new - 1];
+
+    // Up on the new column swaps it with the one above it.
+    interact(&mut app, |screen| click_icon(screen, "New column", 0));
+    let up = names(&app);
+    assert_eq!(up[new - 1], "New column");
+    assert_eq!(&up[new], before);
+    assert!(app.state.projects[0].user_order);
+
+    // Down puts it back.
+    interact(&mut app, |screen| click_icon(screen, "New column", 1));
+    assert_eq!(names(&app), start);
+
+    // The bin (the third icon button of the line) removes it.
+    interact(&mut app, |screen| click_icon(screen, "New column", 2));
+    let gone = names(&app);
+    assert_eq!(gone.len(), start.len() - 1);
+    assert!(!gone.contains(&"New column".to_owned()));
 }
