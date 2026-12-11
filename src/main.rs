@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use iced::futures::StreamExt;
+
 use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
@@ -447,7 +447,8 @@ pub enum Message {
     /// Take back a repo the orchestrator added, by its team lead.
     UndoRepo(AgentId),
     /// Undo of a repo, again once its stopped lead is gone, in project `.0`.
-    UndoAfter(usize, AgentId),
+    /// The project is named by its key: its index may have changed.
+    UndoAfter(u64, AgentId),
     /// The folder picked for a repo (project, repo).
     FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
@@ -2563,7 +2564,11 @@ impl App {
             }
             Message::ChangeFolder(repo) => self.pick_folder_for(repo),
             Message::UndoRepo(lead) => self.undo_repo(lead),
-            Message::UndoAfter(pi, lead) => {
+            Message::UndoAfter(key, lead) => {
+                // The project may have been deleted meanwhile.
+                let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
+                    return Task::none();
+                };
                 // The user may have gone to another project meanwhile.
                 let shown = std::mem::replace(&mut self.state.current, Some(pi));
                 let task = self.undo_repo(lead);
@@ -3142,7 +3147,9 @@ impl App {
         let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
             return;
         };
-        if !self.turns.is_empty() || self.reviews.any_running() {
+        // The keys of what is still ending are project numbers.
+        self.ending.retain(|(_, tree)| !tree.gone());
+        if !self.turns.is_empty() || !self.ending.is_empty() || self.reviews.any_running() {
             settings.error = Some("Stop the running agents first.".to_owned());
             return;
         }
@@ -3793,8 +3800,7 @@ impl App {
                 .map(|(_, tree)| tree.clone())
                 .collect();
             let run_tree = tree.clone();
-            let events = iced::futures::stream::once(runner::tree::ended(earlier))
-                .flat_map(move |()| runner::run(request.clone(), run_tree.clone()));
+            let events = runner::tree::after(earlier, move || runner::run(request, run_tree));
             let (task, handle) =
                 Task::run(events, move |event| Message::Run(pi, id, number, event)).abortable();
             project.agents[index].unsent = Some((notes, mail));
@@ -4390,8 +4396,9 @@ impl App {
         let earlier = self.ending_of(pi, lead);
         if !earlier.is_empty() {
             // It stays busy meanwhile, so no new turn starts in its folder.
+            let key = self.state.projects[pi].key;
             return Task::perform(runner::tree::ended(earlier), move |()| {
-                Message::UndoAfter(pi, lead)
+                Message::UndoAfter(key, lead)
             });
         }
         let shared = self.state.projects.iter().enumerate().any(|(other, p)| {
@@ -4922,6 +4929,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
     }
 
     let mut project = Project {
+        key: model::fresh_key(),
         name,
         repos,
         agents: Vec::new(),
@@ -6223,6 +6231,78 @@ pub(crate) mod tests {
         assert!(added_lead(&app).is_none());
         assert_eq!(std::fs::read_to_string(work).unwrap(), "kept");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn undo_after_a_stop_finds_its_project_by_key() {
+        let (mut app, root, chief) = repo_app("key", model::Mode::Autopilot);
+        ask_for_repo(&mut app, chief);
+        let lead = added_lead(&app).unwrap();
+        let key = app.state.projects[0].key;
+        // Another project in front: the index of ours changed.
+        let mut other = demo::state().projects.remove(0);
+        other.key = key + 1;
+        app.state.projects.insert(0, other);
+        app.state.current = Some(0);
+        let repos = app.state.projects[1].repos.len();
+        let _ = app.update(Message::UndoAfter(key, lead));
+        assert_eq!(app.state.projects[1].repos.len(), repos - 1);
+        assert_eq!(app.state.current, Some(0));
+        // Deleted meanwhile: nothing happens, nothing panics.
+        app.state.projects.clear();
+        app.state.current = None;
+        let _ = app.update(Message::UndoAfter(key, lead));
+        assert!(app.state.projects.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_project_cannot_go_while_a_stop_is_ending() {
+        use runner::tree::tests::{runtime, started};
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let _ = app.update(Message::OpenSettings);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        let _ = app.answer(id, "go");
+        let tree = app.turns[&(0, id)].tree.clone();
+        runtime().block_on(started(&tree));
+        app.halt(0, id, Halt::App);
+        let projects = app.state.projects.len();
+        // A stop that has not ended yet.
+        let other = Tree::default();
+        let _stop = runner::tree::pretend_stopping(&other);
+        app.ending.push(((0, id), other));
+        app.delete_project();
+        assert_eq!(app.state.projects.len(), projects);
+        assert!(app.settings.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn pump_does_not_restart_what_the_user_stopped() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        let _ = app.answer(id, "go");
+        app.demo = false;
+        let _ = app.update(Message::Stop(id));
+        // Autopilot and the heartbeat ask directly, with mail waiting.
+        app.state.projects[0].deliver(id, "user", "again?");
+        let _ = app.pump(0, None);
+        let _ = app.pump(0, Some(id));
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        let ending = app.ending_of(0, id);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
     }
 
     #[test]

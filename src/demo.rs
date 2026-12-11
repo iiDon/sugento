@@ -229,6 +229,7 @@ pub fn columns(project: &mut Project, count: usize) {
 pub fn state() -> State {
     let repos = ["web", "api", "mobile"];
     let mut project = Project {
+        key: crate::model::fresh_key(),
         name: "Acme Store".to_owned(),
         repos: repos
             .iter()

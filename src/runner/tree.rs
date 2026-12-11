@@ -5,11 +5,11 @@
 //! - macOS and Linux: a process group, plus the descendants that left it.
 //!   Neither ends with a crashed app.
 //!
-//! Stopping is gentle first: the tree is asked to end and killed only if it is
-//! still there after `GRACE`. That wait happens on a thread of its own.
-//! macOS and Linux send SIGTERM. Windows has no such signal for a process
-//! without a window or a console of ours, so there the caller closing the
-//! tool's pipes is the only hint it gets.
+//! Stopping on macOS and Linux is gentle first: the tree gets SIGTERM and is
+//! killed only if it is still there after `GRACE`. That wait happens on a
+//! thread of its own. Windows has no such signal for a process without a
+//! window or a console of ours, and a tool given a grace would only keep
+//! writing files, so there the job is terminated at once.
 
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,6 +38,28 @@ pub async fn ended(trees: Vec<Tree>) {
     while !trees.iter().all(Tree::gone) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// For tests: the tree counts as being stopped until this is dropped.
+#[cfg(test)]
+pub(crate) fn pretend_stopping(tree: &Tree) -> impl Sized + use<> {
+    Stopping::new(tree.clone(), None)
+}
+
+/// A stream that starts `next` only once these trees are gone.
+pub fn after<S>(
+    earlier: Vec<Tree>,
+    next: impl FnOnce() -> S + Send + 'static,
+) -> impl iced::futures::Stream<Item = S::Item>
+where
+    S: iced::futures::Stream + Send + 'static,
+{
+    use iced::futures::StreamExt;
+    iced::futures::stream::once(async move {
+        ended(earlier).await;
+        next()
+    })
+    .flatten()
 }
 
 /// Waits until every tree being stopped is gone, but never longer than
@@ -302,10 +324,10 @@ mod platform {
             }
         }
 
-        /// Gives the processes `grace` to end by themselves, then kills what
-        /// is left and waits for it.
-        pub fn stop(self, grace: Duration) {
-            self.wait(grace);
+        /// Windows has no gentle signal, so a stopped tool would only keep
+        /// working during a grace: the processes are killed at once, and
+        /// this waits until they are gone.
+        pub fn stop(self, _grace: Duration) {
             // SAFETY: the handle is ours until it is dropped.
             unsafe { TerminateJobObject(self.0, 1) };
             // Ending takes a moment; a folder cannot be removed before.
@@ -691,7 +713,25 @@ pub(crate) mod tests {
         });
     }
 
+    /// On Windows nothing gets a grace: right after a stop the tree is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_on_windows_kills_at_once() {
+        runtime().block_on(async {
+            let tree = Tree::default();
+            let (mut child, mut output) = started(&tree).await;
+            let asked = std::time::Instant::now();
+            tree.kill();
+            super::ended(vec![tree.clone()]).await;
+            assert!(asked.elapsed() < GRACE / 2);
+            assert!(tree.gone());
+            assert!(ended(&mut output).await);
+            assert!(!child.wait().await.unwrap().success());
+        });
+    }
+
     /// A tool that ends by itself in time is not killed.
+    #[cfg(unix)]
     #[test]
     fn a_stopped_tool_may_finish_what_it_does() {
         runtime().block_on(async {
@@ -752,6 +792,47 @@ pub(crate) mod tests {
             tree.kill_on(std::thread::Builder::new().stack_size(usize::MAX / 4));
             assert!(tree.gone());
             assert!(ended(&mut output).await);
+        });
+    }
+
+    #[test]
+    fn a_new_turn_starts_after_the_earlier_tree() {
+        use iced::futures::StreamExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        runtime().block_on(async {
+            let tree = Tree::default();
+            let (_child, mut output) = started(&tree).await;
+            // Stuck in its stop, like a tool in its grace.
+            let stuck = Stopping::new(tree.clone(), None);
+            let began = Arc::new(AtomicBool::new(false));
+            let flag = began.clone();
+            let mut events = Box::pin(super::after(vec![tree.clone()], move || {
+                flag.store(true, Ordering::SeqCst);
+                iced::futures::stream::iter([1])
+            }));
+            let waiting = tokio::time::timeout(Duration::from_millis(300), events.next()).await;
+            assert!(waiting.is_err());
+            assert!(!began.load(Ordering::SeqCst));
+            // The stop ends: the tree is killed and the new turn goes on.
+            tree.kill();
+            drop(stuck);
+            assert_eq!(events.next().await, Some(1));
+            assert!(began.load(Ordering::SeqCst));
+            assert!(ended(&mut output).await);
+        });
+    }
+
+    /// The window may not hang on a tree that never ends.
+    #[test]
+    fn closing_waits_five_seconds_at_most() {
+        runtime().block_on(async {
+            let tree = Tree::default();
+            let _stuck = Stopping::new(tree.clone(), None);
+            let asked = std::time::Instant::now();
+            super::all_ended().await;
+            let took = asked.elapsed();
+            assert!(took >= super::EXIT_CAP);
+            assert!(took < super::EXIT_CAP + Duration::from_secs(3));
         });
     }
 
