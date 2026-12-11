@@ -20,6 +20,7 @@ use crate::model::Provider;
 use crate::stream::{self as rows, Role, Row, State};
 
 mod build_cache;
+pub mod leftovers;
 pub mod tree;
 
 pub use tree::Tree;
