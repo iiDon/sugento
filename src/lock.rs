@@ -138,17 +138,10 @@ fn create(path: &Path, temp: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(temp, text)?;
     let made = std::fs::hard_link(temp, path);
     let _ = std::fs::remove_file(temp);
-    match made {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            // No hard links here: make the file directly.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?;
-            file.write_all(text.as_bytes())
-        }
-        other => other,
-    }
+    // No fallback for a folder without hard links: a file made empty and then
+    // written could be read half-done and taken for stale. The caller starts
+    // the app without a lock instead.
+    made
 }
 
 /// The right to remove a stale lock, held through a file made with
