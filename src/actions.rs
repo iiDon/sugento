@@ -3,10 +3,10 @@
 //! An agent ends its reply with a fenced block named `sugento` that holds a JSON
 //! list of actions. The app reads the block and carries the actions out.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Action {
     /// Send a message to another agent by address.
