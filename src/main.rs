@@ -14,6 +14,7 @@ mod events;
 mod github;
 mod heartbeat;
 mod icons;
+mod keep;
 mod map;
 mod metrics;
 mod model;
@@ -557,6 +558,10 @@ pub enum Message {
     Review(review::Msg),
     Merged(usize, Result<(), String>),
     DismissCard(u64),
+    /// The folder of a card to remove was looked at: has it unpushed work?
+    RemoveChecked(usize, u64, bool),
+    /// The folder of a card whose pull request merged was looked at.
+    MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
     CancelCard(u64),
 }
@@ -1837,6 +1842,12 @@ impl App {
                 Task::none()
             }
             Message::ClosePopup => {
+                for project in &mut self.state.projects {
+                    project
+                        .agents
+                        .iter_mut()
+                        .for_each(|a| a.remove_warned = false);
+                }
                 self.cancel_ask = None;
                 self.popup = None;
                 self.agent_popup = None;
@@ -2655,11 +2666,51 @@ impl App {
                 let Some(pi) = self.state.current else {
                     return Task::none();
                 };
-                self.popup = None;
-                queue::reopen(&mut self.state.projects[pi], card_id);
-                self.remove_card(pi, card_id);
-                self.after_change(pi)
+                // With work only its folder has, the user is warned first.
+                let project = &self.state.projects[pi];
+                let unwarned = project
+                    .cards
+                    .iter()
+                    .find(|c| c.id == card_id && c.worktree.exists())
+                    .filter(|c| project.agent(c.worker).is_some_and(|a| !a.remove_warned));
+                if !self.demo
+                    && let Some(card) = unwarned
+                {
+                    let (folder, branch) = (card.worktree.clone(), card.branch.clone());
+                    let others = other_branches(project, card);
+                    let prs: Vec<PrInfo> = card.pr.iter().cloned().collect();
+                    let look = move || keep::look(&folder, &branch, &others, &prs).0;
+                    return Task::perform(tokio::task::spawn_blocking(look), move |work| {
+                        let work = work.unwrap_or(keep::Work::Unknown);
+                        Message::RemoveChecked(pi, card_id, work != keep::Work::None)
+                    });
+                }
+                self.dismiss(pi, card_id)
             }
+            Message::RemoveChecked(pi, card_id, has_work) => {
+                if !has_work {
+                    return self.dismiss(pi, card_id);
+                }
+                let Some(project) = self.state.projects.get_mut(pi) else {
+                    return Task::none();
+                };
+                let worker = project.cards.iter().find(|c| c.id == card_id);
+                if let Some(agent) = worker
+                    .map(|c| c.worker)
+                    .and_then(|id| project.agent_mut(id))
+                {
+                    agent.remove_warned = true;
+                    // The card itself shows the warning.
+                    self.popup = None;
+                    self.notice = Some(
+                        "That card has unpushed work. Press Remove card again to remove it."
+                            .to_owned(),
+                    );
+                }
+                project.refresh_cards();
+                Task::none()
+            }
+            Message::MergedChecked(pi, card_id, found) => self.on_merged(pi, card_id, *found),
         }
     }
 
@@ -3531,6 +3582,7 @@ impl App {
             }
             RunEvent::Finished { error } => {
                 agent.busy = false;
+                agent.turn_ended = model::now();
                 agent.rows.clear();
                 agent.live.clear();
                 agent.activity.clear();
@@ -3649,12 +3701,11 @@ impl App {
                             self.note_pulse(pi, from, target);
                         }
                         _ => {
-                            let known = project.addresses();
-                            agent_note(
-                                project,
-                                from,
-                                &format!("There is no agent `{to}`. Addresses: {known}."),
-                            );
+                            let note = gone_note(project, &to).unwrap_or_else(|| {
+                                let known = project.addresses();
+                                format!("There is no agent `{to}`. Addresses: {known}.")
+                            });
+                            agent_note(project, from, &note);
                         }
                     }
                 }
@@ -4098,8 +4149,11 @@ impl App {
                 continue;
             };
             if pr.state == "MERGED" {
-                merged.push(card.id);
+                merged.push((card.id, pr.clone()));
                 continue;
+            }
+            if let Some(agent) = project.agents.iter_mut().find(|a| a.id == card.worker) {
+                agent.kept.clear();
             }
             card.pr = Some(pr.clone());
             let (_, label, fixable) = pr.placement();
@@ -4120,7 +4174,7 @@ impl App {
         // Before the events, so a task that is tried again is not reported.
         let now = model::now();
         let mut silent = queue::silent_exits(project, repo, now);
-        silent.retain(|card| !merged.contains(card));
+        silent.retain(|card| !merged.iter().any(|(id, _)| id == card));
         for card_id in silent {
             self.attempt_failed(pi, card_id, "the worker ended without a word");
         }
@@ -4128,21 +4182,101 @@ impl App {
             return Task::none();
         };
         events::after_poll(project, repo, prs, now);
-        // A merged card leaves the board, and its worker's folder is removed.
+        // A merged card's folder is looked at before anything is removed.
         let mut tasks = Vec::new();
-        for card_id in merged {
-            let folders = self.state.projects.get(pi).and_then(|project| {
-                let card = project.cards.iter().find(|c| c.id == card_id)?;
-                let repo = project.repos.get(card.repo)?;
-                Some((repo.path.clone(), card.worktree.clone()))
-            });
-            if let Some((repo, worktree)) = folders {
-                tasks.push(Task::future(github::remove_worktree(repo, worktree)).discard());
-            }
-            self.ship_card(pi, card_id);
+        for (card_id, pr) in merged {
+            let Some(project) = self.state.projects.get(pi) else {
+                break;
+            };
+            let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
+                continue;
+            };
+            let (folder, branch) = (card.worktree.clone(), card.branch.clone());
+            let others = other_branches(project, card);
+            let prs = prs.to_vec();
+            let started = model::now();
+            let look = move || {
+                let (work, other_pr) = keep::look(&folder, &branch, &others, &prs);
+                Merged {
+                    pr,
+                    work,
+                    other_pr,
+                    started,
+                }
+            };
+            tasks.push(Task::future(tokio::task::spawn_blocking(look)).then(
+                move |found| match found {
+                    Ok(found) => Task::done(Message::MergedChecked(pi, card_id, Box::new(found))),
+                    Err(_) => Task::none(),
+                },
+            ));
         }
         self.notice = None;
         tasks.push(self.review_poll(pi, repo));
+        tasks.push(self.after_change(pi));
+        Task::batch(tasks)
+    }
+
+    /// Ships a merged card, or keeps its worker and says why. A kept card is
+    /// looked at again with every answer from GitHub.
+    fn on_merged(&mut self, pi: usize, card_id: u64, found: Merged) -> Task<Message> {
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return Task::none();
+        };
+        let Some(card) = project.cards.iter().find(|c| c.id == card_id && !c.merged) else {
+            return Task::none();
+        };
+        let (worker, repo, issue) = (card.worker, card.repo, card.issue);
+        let (title, worktree) = (card.title.clone(), card.worktree.clone());
+        let lead = project.lead_of(repo).map(|a| a.name.clone());
+        let now = model::now();
+        let mut facts = keep::Facts {
+            work: found.work,
+            other_pr: found.other_pr,
+            ..Default::default()
+        };
+        if let Some(agent) = project.agent(worker) {
+            // A turn ended while git looked: the answer is already old.
+            if agent.turn_ended > found.started {
+                return Task::none();
+            }
+            let sent = agent
+                .transcript
+                .iter()
+                .rev()
+                .find(|e| matches!(&e.who, Who::From(name) if Some(name) == lead.as_ref()))
+                .map_or(0, |e| e.at);
+            // A failed turn leaves its mail in the notes.
+            facts.unread_mail = !agent.inbox.is_empty()
+                || agent
+                    .notes
+                    .iter()
+                    .any(|n| n.starts_with("[from ") && !n.starts_with("[from system]"));
+            facts.fresh_task = keep::fresh_task(sent, agent.turn_ended, now);
+            facts.busy = agent.busy;
+        }
+        let why = keep::reason(found.pr.number, facts);
+        if let Some(card) = project.cards.iter_mut().find(|c| c.id == card_id) {
+            card.pr = Some(found.pr);
+        }
+        let mut tasks = Vec::new();
+        match why {
+            Some(why) => {
+                if let Some(issue) = issue {
+                    queue::merged(project, repo, issue, &title);
+                }
+                if let Some(agent) = project.agent_mut(worker) {
+                    agent.kept = why;
+                }
+            }
+            None => {
+                if let Some(repo) = project.repos.get(repo) {
+                    let remove = github::remove_worktree(repo.path.clone(), worktree);
+                    tasks.push(Task::future(remove).discard());
+                }
+                self.ship_card(pi, card_id);
+            }
+        }
         tasks.push(self.after_change(pi));
         Task::batch(tasks)
     }
@@ -4213,6 +4347,17 @@ impl App {
         }
     }
 
+    /// The user's Remove card.
+    fn dismiss(&mut self, pi: usize, card_id: u64) -> Task<Message> {
+        self.popup = None;
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return Task::none();
+        };
+        queue::reopen(project, card_id);
+        self.remove_card(pi, card_id);
+        self.after_change(pi)
+    }
+
     /// Takes a card and its worker off the board.
     fn remove_card(&mut self, pi: usize, card_id: u64) {
         let Some(project) = self.state.projects.get_mut(pi) else {
@@ -4229,6 +4374,48 @@ impl App {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
         }
     }
+}
+
+/// What was found about a card whose pull request merged.
+#[derive(Debug, Clone)]
+pub struct Merged {
+    pr: PrInfo,
+    work: keep::Work,
+    other_pr: Option<u64>,
+    /// When the look started, in seconds.
+    started: u64,
+}
+
+/// The branches that belong to the repo's other cards.
+fn other_branches(project: &Project, card: &Card) -> Vec<String> {
+    project
+        .cards
+        .iter()
+        .filter(|c| c.repo == card.repo && c.id != card.id)
+        .map(|c| c.branch.clone())
+        .collect()
+}
+
+/// The answer to a message for a worker that is no longer there.
+fn gone_note(project: &Project, to: &str) -> Option<String> {
+    let name = to.trim().to_lowercase();
+    let id: u64 = name.strip_prefix("worker:")?.parse().ok()?;
+    // Card ids are never given out twice.
+    if id == 0 || id > project.next_id {
+        return None;
+    }
+    let merged = project
+        .cards
+        .iter()
+        .find(|c| c.id == id && c.merged)
+        .and_then(|c| c.pr.as_ref());
+    Some(match merged {
+        Some(pr) => format!(
+            "{name} finished when PR #{} merged; start a new worker to continue.",
+            pr.number
+        ),
+        None => format!("{name} has finished or was removed; start a new worker to continue."),
+    })
 }
 
 /// Checks the form and builds the project, or says what is wrong.
@@ -4742,6 +4929,111 @@ pub(crate) mod tests {
         let project = &mut app.state.projects[0];
         assert_eq!(project.agent(worker).unwrap().transcript.len(), said);
         assert!(project.cards[0].closed);
+    }
+
+    /// An app with one idle worker whose task arrived long ago.
+    fn merged_app() -> (App, u64, AgentId) {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let (card, worker) = (project.cards[0].id, project.cards[0].worker);
+        let agent = project.agent_mut(worker).unwrap();
+        agent.ready = true;
+        agent.inbox.clear();
+        agent.transcript.iter_mut().for_each(|e| e.at = 1);
+        agent.turn_ended = 2;
+        (app, card, worker)
+    }
+
+    fn found(work: keep::Work, other_pr: Option<u64>) -> Merged {
+        Merged {
+            pr: PrInfo {
+                number: 5,
+                branch: "b".to_owned(),
+                state: "MERGED".to_owned(),
+                review: String::new(),
+                mergeable: String::new(),
+                checks_total: 0,
+                checks_passed: 0,
+                checks_failed: 0,
+            },
+            work,
+            other_pr,
+            started: 10,
+        }
+    }
+
+    #[test]
+    fn a_merged_card_ships_only_a_worker_with_nothing_left() {
+        let kept = [
+            (keep::Work::Unpushed, None, false, "has unpushed work"),
+            (
+                keep::Work::Unknown,
+                None,
+                false,
+                "its folder could not be checked",
+            ),
+            (keep::Work::None, Some(6), false, "still has PR #6 open"),
+            (keep::Work::None, None, true, "has unread messages"),
+        ];
+        for (work, other, mail, why) in kept {
+            let (mut app, card, worker) = merged_app();
+            if mail {
+                app.state.projects[0].deliver(worker, "system", "look");
+                // Stopped by the user: it is kept, but nothing starts it.
+                resume::user_stopped(app.state.projects[0].agent_mut(worker).unwrap());
+            }
+            let _ = app.on_merged(0, card, found(work, other));
+            let project = &app.state.projects[0];
+            let line = format!("PR #5 merged; {why}");
+            assert_eq!(project.agent(worker).unwrap().kept, line);
+            assert!(!project.agent(worker).unwrap().busy);
+            assert_eq!(project.cards[0].label, line);
+            assert_eq!(project.cards[0].kind, Kind::Working);
+        }
+
+        let (mut app, card, worker) = merged_app();
+        let _ = app.on_merged(0, card, found(keep::Work::None, None));
+        let project = &app.state.projects[0];
+        assert!(project.agent(worker).is_none() && project.cards[0].merged);
+
+        // A message to it is answered in plain words.
+        let lead = project.lead_of(0).unwrap().id;
+        let tell = actions::Action::Tell {
+            to: format!("worker:{card}"),
+            text: "more".into(),
+        };
+        let _ = app.apply_actions(0, lead, vec![tell]);
+        let notes = &app.state.projects[0].agent(lead).unwrap().notes;
+        assert_eq!(
+            notes.last().unwrap(),
+            &format!(
+                "[from system] worker:{card} finished when PR #5 merged; start a new worker to continue."
+            )
+        );
+    }
+
+    #[test]
+    fn removing_a_card_with_unpushed_work_warns_first() {
+        let (mut app, card, worker) = merged_app();
+        app.state.current = Some(0);
+        let _ = app.update(Message::RemoveChecked(0, card, true));
+        let project = &app.state.projects[0];
+        assert!(project.agent(worker).unwrap().remove_warned);
+        assert!(project.cards[0].label.contains("Unpushed work"));
+        let _ = app.update(Message::DismissCard(card));
+        assert!(app.state.projects[0].cards.is_empty());
+    }
+
+    #[test]
+    fn data_saved_before_workers_could_be_kept_loads() {
+        let (app, _, worker) = merged_app();
+        let mut saved = serde_json::to_value(app.state.projects[0].agent(worker).unwrap()).unwrap();
+        let fields = saved.as_object_mut().unwrap();
+        fields.remove("turn_ended");
+        fields.remove("kept");
+        let agent: Agent = serde_json::from_value(saved).unwrap();
+        assert!(agent.kept.is_empty() && agent.turn_ended == 0);
     }
 
     #[test]
