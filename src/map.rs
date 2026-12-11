@@ -31,6 +31,8 @@ pub struct Node {
     pub state: String,
     /// A second, grey chip: the model, or how many tasks.
     pub info: String,
+    /// The tool the agent runs on: a badge on its circle.
+    pub mark: Option<(&'static str, Color)>,
     pub mood: Mood,
     pub selected: bool,
     /// Drawn fainter: the repo's board is not on screen right now.
@@ -507,6 +509,23 @@ fn draw_node(
                 .with_color(ORANGE.scale_alpha((1.0 - beat) * 0.8 * fade))
                 .with_width(2.0),
         );
+    }
+
+    if let Some((initial, tint)) = node.mark {
+        let size = if is_chief { 9.0 } else { 7.5 };
+        let at = center + Vector::new(radius * 0.72, radius * 0.72);
+        frame.fill(&Path::circle(at, size + 1.5), BG.scale_alpha(fade));
+        frame.fill(&Path::circle(at, size), tint.scale_alpha(fade));
+        frame.fill_text(canvas::Text {
+            content: initial.to_owned(),
+            position: at,
+            color: Color::BLACK.scale_alpha(fade),
+            size: (size * 1.15).into(),
+            font: bold(),
+            align_x: iced::alignment::Horizontal::Center.into(),
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
     }
 
     // The name, and under it one line in a fixed-width font: a status
