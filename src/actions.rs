@@ -168,9 +168,11 @@ fn label(action: &Action) -> String {
     }
 }
 
-/// The chips for a reply: one for each action that could be read.
-pub fn chips(text: &str) -> Vec<String> {
-    parse(text).0.iter().map(label).collect()
+/// The chips for a reply: one for each action that could be read and that
+/// `shown` keeps.
+pub fn chips(text: &str, shown: impl Fn(&Action) -> bool) -> Vec<String> {
+    let actions = parse(text).0;
+    actions.iter().filter(|a| shown(a)).map(label).collect()
 }
 
 const OPEN: &str = "```sugento";
@@ -285,7 +287,7 @@ mod tests {
     fn a_block_becomes_chips() {
         let reply = "Ok.\n```sugento\n[{\"do\":\"tell\",\"to\":\"lead:web\",\"text\":\"x\"},{\"do\":\"spawn\",\"title\":\"Login page\",\"task\":\"x\"},{\"do\":\"report\",\"text\":\"x\"},{\"do\":\"ask_user\",\"text\":\"x\"},{\"do\":\"done\"},{\"do\":\"nonsense\"}]\n```";
         assert_eq!(
-            chips(reply),
+            chips(reply, |_| true),
             [
                 "told lead:web",
                 "started worker: Login page",
@@ -294,7 +296,7 @@ mod tests {
                 "done"
             ]
         );
-        assert!(chips("No block.").is_empty());
+        assert!(chips("No block.", |_| true).is_empty());
     }
 
     #[test]
@@ -323,7 +325,7 @@ mod tests {
         assert_eq!(actions.len(), 2);
         assert_eq!(errors.len(), 2);
         assert!(matches!(&actions[0], Action::SetSteps { card: None, steps } if steps.len() == 2));
-        assert_eq!(chips(reply), ["set steps", "updated step 1"]);
+        assert_eq!(chips(reply, |_| true), ["set steps", "updated step 1"]);
     }
 
     #[test]
@@ -331,7 +333,10 @@ mod tests {
         let reply = "```sugento\n[{\"do\":\"finish_card\",\"card\":3,\"outcome\":\"cancelled\",\"summary\":\"s\"},{\"do\":\"reopen_card\",\"card\":3,\"reason\":\"r\"},{\"do\":\"finish_card\",\"card\":3,\"outcome\":\"gone\",\"summary\":\"s\"}]\n```";
         let (actions, errors) = parse(reply);
         assert_eq!((actions.len(), errors.len()), (2, 1));
-        assert_eq!(chips(reply), ["ended card 3: cancelled", "reopened card 3"]);
+        assert_eq!(
+            chips(reply, |_| true),
+            ["ended card 3: cancelled", "reopened card 3"]
+        );
     }
 
     #[test]

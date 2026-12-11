@@ -218,6 +218,10 @@ pub struct Agent {
     /// What the running turn was told, until the tool is known to have it.
     #[serde(default)]
     pub unsent: Option<crate::outbox::Unsent>,
+    /// Mail `check_mail` handed to the running turn. Kept until the turn
+    /// ends well, so a failed or cut turn does not lose it.
+    #[serde(default)]
+    pub reading: Vec<String>,
     /// Actions that are still to be carried out.
     #[serde(default)]
     pub outbox: crate::outbox::Outbox,
@@ -284,6 +288,7 @@ impl Agent {
             turn_mail: Vec::new(),
             notes: Vec::new(),
             unsent: None,
+            reading: Vec::new(),
             outbox: Default::default(),
             in_flight: false,
             busy: false,
@@ -557,6 +562,9 @@ pub struct Repo {
     /// time. 0 means no fixed number: the lead decides.
     #[serde(default)]
     pub max_workers: usize,
+    /// SHA-256 of the `.mcp.json` the user said yes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_approved: Option<String>,
 }
 
 /// A column a lead asked the orchestrator for.
@@ -580,6 +588,10 @@ pub struct Project {
     pub worker_specs: Vec<ModelSpec>,
     /// Let agents run any command without asking.
     pub full_access: bool,
+    /// Workers get Sugento's server only, not their repo's `.mcp.json` too.
+    /// The orchestrator and the leads never get anything else.
+    #[serde(default)]
+    pub sugento_tools_only: bool,
     pub next_id: u64,
     /// The last mail id given out. Not `next_id`, which numbers the cards.
     #[serde(default)]
@@ -1189,6 +1201,7 @@ mod lane_tests {
             chief_spec: ModelSpec::parse("claude:fable").unwrap(),
             worker_specs: Vec::new(),
             full_access: false,
+            sugento_tools_only: false,
             next_id: 0,
             last_mail: 0,
             max_running: 5,
