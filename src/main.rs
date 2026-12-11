@@ -488,6 +488,7 @@ pub enum Saved {
     Name,
     Chief,
     Workers,
+    Reviewer,
     /// A repo row, by the repo's path.
     Repo(PathBuf),
     Row(Row),
@@ -650,6 +651,8 @@ pub enum Message {
     PickChief(String),
     /// Add or drop a worker model; saved at once.
     ToggleWorker(String),
+    /// The model of every reviewer; an empty text means "automatic".
+    ReviewerModel(String),
     /// Zoom the boards so that all of them fit in the window.
     FitBoard,
     /// The conversation on a card's pull request arrived.
@@ -2813,6 +2816,17 @@ impl App {
                 }
                 self.save_settings(Saved::Chief);
                 Task::none()
+            }
+            Message::ReviewerModel(spec) => {
+                // Only a worker model, or Automatic; anything else is Automatic.
+                let task = self.edit_project(|p| {
+                    p.reviewer_spec = ModelSpec::parse(&spec)
+                        .filter(|s| p.worker_specs.iter().any(|w| w.same_model(s)));
+                });
+                if let Some(settings) = &mut self.settings {
+                    settings.saved = Some(Saved::Reviewer);
+                }
+                task
             }
             Message::ToggleWorker(spec) => {
                 if let Some(settings) = &mut self.settings {
@@ -5906,6 +5920,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         cards: Vec::new(),
         chief_spec: chief_spec.clone(),
         worker_specs,
+        reviewer_spec: None,
         sugento_tools_only: false,
         full_access: form.full_access,
         next_id: 0,

@@ -379,6 +379,7 @@ pub fn state() -> State {
         cards: Vec::new(),
         chief_spec: spec("fable"),
         worker_specs: vec![spec("haiku"), spec("sonnet")],
+        reviewer_spec: None,
         full_access: false,
         sugento_tools_only: false,
         next_id: 0,

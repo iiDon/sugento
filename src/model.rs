@@ -701,6 +701,10 @@ pub struct Project {
     pub chief_spec: ModelSpec,
     /// Models the leads may pick for workers. The first is the default.
     pub worker_specs: Vec<ModelSpec>,
+    /// The model every reviewer uses. None: the cheapest worker model that
+    /// is not the author's.
+    #[serde(default)]
+    pub reviewer_spec: Option<ModelSpec>,
     /// Let agents run any command without asking.
     pub full_access: bool,
     /// Workers get Sugento's server only, not their repo's `.mcp.json` too.
@@ -1545,6 +1549,7 @@ mod lane_tests {
             cards: Vec::new(),
             chief_spec: ModelSpec::parse("claude:fable").unwrap(),
             worker_specs: Vec::new(),
+            reviewer_spec: None,
             full_access: false,
             sugento_tools_only: false,
             next_id: 0,
@@ -1640,6 +1645,20 @@ mod lane_tests {
 #[cfg(test)]
 mod effort_tests {
     use super::*;
+
+    #[test]
+    fn data_saved_before_the_reviewer_setting_still_loads_as_automatic() {
+        let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
+            .expect("old data loads");
+        let project = &state.projects[0];
+        assert!(project.reviewer_spec.is_none());
+        // An unset reviewer is the old behaviour: the cheapest other model.
+        let author = project.worker_specs[0].clone();
+        assert_eq!(
+            crate::review::reviewer_model(project, &author),
+            crate::review::pick(&project.worker_specs, &author)
+        );
+    }
 
     #[test]
     fn data_saved_before_effort_still_loads() {
