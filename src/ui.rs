@@ -16,7 +16,7 @@ use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
-use crate::model::{BoardColumn, Provider};
+use crate::model::{BoardColumn, ModelSpec, Provider};
 use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
@@ -230,7 +230,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 .push(setting(
                     "Model",
                     "Team leads use the orchestrator's model. Change it in the orchestrator's popup.",
-                    pill(words::model(&agent.spec), tool_color(Some(agent))),
+                    model_chip(&agent.spec, 13.0),
                 ));
         }
         Role::Worker { .. } => {}
@@ -534,7 +534,7 @@ fn dot<'a>(color: Color) -> El<'a> {
 
 /// A square button that shows only an icon.
 /// Shows a small label under a control while the pointer rests on it.
-fn tip<'a>(control: impl Into<El<'a>>, label: &'a str) -> El<'a> {
+fn tip<'a>(control: impl Into<El<'a>>, label: impl text::IntoFragment<'a>) -> El<'a> {
     iced::widget::tooltip(
         control,
         container(text(label).size(12).color(TEXT))
@@ -2287,6 +2287,7 @@ fn map_canvas<'a>(
             mood: mood(agent),
             selected: app.selected == Some(agent.id),
             dim: !shown.contains(&index),
+            mark: Some(map_mark(agent)),
             drop_x: x,
             moons,
         });
@@ -2301,6 +2302,7 @@ fn map_canvas<'a>(
         title: "Orchestrator".to_owned(),
         state: state_word(agent).to_owned(),
         info: words::model(&agent.spec),
+        mark: Some(map_mark(agent)),
         mood: mood(agent),
         selected: app.selected == Some(agent.id),
         dim: false,
@@ -2776,13 +2778,49 @@ fn spinner<'a>(app: &App, color: Color) -> El<'a> {
     .into()
 }
 
-/// A small tag with the model an agent runs on, such as `claude:haiku`.
+/// The coloured initial of a tool, in place of its logo.
+fn tool_mark<'a>(provider: Provider, size: f32) -> El<'a> {
+    let tint = provider_color(provider);
+    container(
+        text(words::initial(provider))
+            .size(size * 0.65)
+            .font(bold())
+            .color(Color::BLACK),
+    )
+    .center_x(size)
+    .center_y(size)
+    .style(panel(tint, tint, size * 0.28))
+    .into()
+}
+
+/// A model as shown everywhere: its tool's initial and its short name. The
+/// full name is on hover.
+fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
+    let name = text(words::model(spec))
+        .size(size)
+        .color(TEXT)
+        .wrapping(text::Wrapping::None);
+    let chip = row![tool_mark(spec.provider, size + 3.0), name]
+        .spacing(size * 0.45)
+        .align_y(Center);
+    tip(chip, words::full_model(spec))
+}
+
+/// The tool badge on a map circle.
+fn map_mark(agent: &Agent) -> (&'static str, Color) {
+    (
+        words::initial(agent.spec.provider),
+        provider_color(agent.spec.provider),
+    )
+}
+
+/// A small boxed chip with the model an agent runs on, for cards.
 fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
     let Some(agent) = agent else {
         return Space::new().width(z(0.0)).height(z(0.0)).into();
     };
     let tint = tool_color(Some(agent));
-    container(text(words::model(&agent.spec)).size(z(SMALL)).color(tint))
+    container(model_chip(&agent.spec, z(SMALL)))
         .padding([z(2.0), z(7.0)])
         .style(panel(tint.scale_alpha(0.10), tint.scale_alpha(0.28), 6.0))
         .into()
@@ -2790,11 +2828,14 @@ fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
 
 /// The colour of the tool an agent runs on.
 fn tool_color(agent: Option<&Agent>) -> Color {
-    match agent.map(|a| &a.spec.provider) {
-        Some(Provider::Claude) => CLAUDE,
-        Some(Provider::Codex) => TEXT,
-        Some(Provider::Gemini) => BLUE,
-        None => MUTED,
+    agent.map_or(MUTED, |a| provider_color(a.spec.provider))
+}
+
+fn provider_color(provider: Provider) -> Color {
+    match provider {
+        Provider::Claude => CLAUDE,
+        Provider::Codex => TEXT,
+        Provider::Gemini => BLUE,
     }
 }
 
@@ -3442,7 +3483,7 @@ fn card_popup<'a>(
             format!(
                 "{}  ·  {}",
                 words::agent(&agent.name),
-                words::model(&agent.spec)
+                words::full_model(&agent.spec)
             ),
             tool_color(Some(agent)),
             Some((Icon::Chat, Message::ChatWith(agent.id))),
@@ -4575,7 +4616,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         column![
             text(title).size(15).font(bold()),
             row![
-                text(words::model(&agent.spec)).size(12).color(MUTED),
+                model_chip(&agent.spec, 12.0),
                 text("·").size(12).color(MUTED),
                 state
             ]
