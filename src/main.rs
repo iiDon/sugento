@@ -3768,7 +3768,7 @@ impl App {
                 // Left undone because the turn had tools, and not done
                 // through them either: wake the agent to use them.
                 let missed = calls.iter().any(|(_, action)| {
-                    !by_block(connected, action) && !used.contains(&Verb::of(action))
+                    !by_block(connected, action) && !used.iter().any(|u| did(u, action))
                 });
                 calls.retain(|(_, action)| by_block(connected, action));
                 if !missed {
@@ -4896,8 +4896,8 @@ struct Turn {
     pass: Option<mcp::Pass>,
     /// The tool said Sugento's server is connected.
     connected: bool,
-    /// The block actions this turn did through tools.
-    used: Vec<Verb>,
+    /// What this turn did through tools.
+    used: Vec<Action>,
     /// The answers given, by request, so a repeated request acts once.
     answers: HashMap<String, Result<String, String>>,
     /// The version of the instructions in its prompt, if it has them.
@@ -4965,6 +4965,22 @@ fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[St
 /// With tools connected, these two are not carried out from the block.
 fn by_block(connected: bool, action: &Action) -> bool {
     !(connected && matches!(action, Action::Tell { .. } | Action::Done { .. }))
+}
+
+/// Did a tool already do this action of the block? A message has to match in
+/// target and text; a task ends once, in whatever words.
+fn did(used: &Action, wanted: &Action) -> bool {
+    match (used, wanted) {
+        (Action::Done { .. } | Action::Report { .. }, Action::Done { .. }) => true,
+        (
+            Action::Tell { to, text },
+            Action::Tell {
+                to: other,
+                text: said,
+            },
+        ) => to.trim() == other.trim() && text.trim() == said.trim(),
+        _ => used == wanted,
+    }
 }
 
 const NOT_BY_BLOCK: &str = "A `tell` or `done` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send` or `mcp__sugento__report_done`.";
