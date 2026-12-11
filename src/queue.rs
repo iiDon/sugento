@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{self, Event};
-use crate::model::{Card, Project, Role};
+use crate::model::{Card, Column, Project, Role};
 
 /// One planned task.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -22,8 +22,11 @@ pub struct Item {
     pub files: Vec<String>,
     /// Issues that must be merged first.
     pub after: Vec<u64>,
-    /// The card of the worker that was started for it.
+    /// The card of the worker that was started for it. This is the id of the
+    /// active attempt: every start makes a new card, and ids are never reused.
     pub card: Option<u64>,
+    /// Attempts that failed. At `MAX_FAILURES` the breaker is open.
+    pub failed: u32,
     pub merged: bool,
     /// The user cancelled it; it is never started.
     pub cancelled: bool,
@@ -35,6 +38,117 @@ impl Item {
     pub fn waiting(&self) -> bool {
         self.card.is_none() && !self.merged && !self.cancelled
     }
+
+    /// It failed too often, so nothing but the user may try it again.
+    fn broken(&self) -> bool {
+        self.failed >= MAX_FAILURES && !self.merged && !self.cancelled
+    }
+}
+
+/// How many failed attempts open the breaker.
+pub const MAX_FAILURES: u32 = 3;
+
+/// How long a silent worker is left alone, as a poll that started before it
+/// opened a pull request may still be on its way.
+const SETTLE: u64 = 60;
+
+/// What follows a failed attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The task is ready again; the old card has to go.
+    Retry { tries: u32 },
+    /// The breaker opened; the card stays and waits for the user.
+    Broken,
+}
+
+/// Counts the attempt on this card as failed. None when it is not the active
+/// attempt of an open queued task, or the user stopped its worker.
+pub fn attempt_failed(project: &mut Project, card_id: u64) -> Option<Failure> {
+    let card = project.cards.iter().find(|c| c.id == card_id)?;
+    let stopped = project
+        .agent(card.worker)
+        .is_some_and(|a| a.stopped_by_user);
+    // With a pull request or a "done" there is work to keep.
+    if stopped || card.done || card.merged || card.pr.is_some() {
+        return None;
+    }
+    let item = project.queue.iter_mut().find(|item| {
+        item.card == Some(card_id) && !item.task.is_empty() && !item.broken() && !item.cancelled
+    })?;
+    item.failed += 1;
+    if item.broken() {
+        return Some(Failure::Broken);
+    }
+    item.card = None;
+    Some(Failure::Retry { tries: item.failed })
+}
+
+/// The cards whose worker ended its last turn without a word: no action, no
+/// pull request, no question.
+pub fn silent_exits(project: &Project, repo: usize, now: u64) -> Vec<u64> {
+    project
+        .cards
+        .iter()
+        .filter(|card| {
+            card.repo == repo
+                && card.column == Column::NeedsYou
+                && now >= card.updated + SETTLE
+                && project.agent(card.worker).is_some_and(|a| {
+                    a.silent
+                        && a.ready
+                        && !a.busy
+                        && a.inbox.is_empty()
+                        && a.error.is_empty()
+                        && !a.needs_user
+                        && crate::resume::may_start(a)
+                })
+        })
+        .map(|card| card.id)
+        .collect()
+}
+
+/// The refusal for an issue whose breaker is open.
+pub fn broken_note(project: &Project, repo: usize, issue: u64) -> Option<String> {
+    project
+        .queue
+        .iter()
+        .any(|item| item.repo == repo && item.issue == issue && item.broken())
+        .then(|| {
+            format!(
+                "Issue #{issue} failed {MAX_FAILURES} times, so nothing new was started. Only the user can try it again."
+            )
+        })
+}
+
+/// Is the breaker open for the task on this card?
+pub fn broken_card(project: &Project, card_id: u64) -> bool {
+    project
+        .queue
+        .iter()
+        .any(|item| item.card == Some(card_id) && item.broken())
+}
+
+/// The user acted on this card (Retry, a message, or removing it), which
+/// closes its breaker. Nothing is started by this.
+pub fn reopen(project: &mut Project, card_id: u64) {
+    for item in &mut project.queue {
+        if item.card == Some(card_id) && item.broken() {
+            item.failed = 0;
+        }
+    }
+}
+
+/// Is this card an old attempt? Its reports and results no longer count.
+pub fn stale(project: &Project, card_id: u64) -> bool {
+    let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
+        return false;
+    };
+    project.queue.iter().any(|item| {
+        item.repo == card.repo
+            && Some(item.issue) == card.issue
+            && item.card != Some(card_id)
+            && (item.card.is_some() || item.failed > 0)
+    })
 }
 
 /// A task a worker has now: it is not merged yet.
@@ -226,6 +340,9 @@ pub fn add(project: &mut Project, item: Item) -> Result<(), String> {
     if item.after.contains(&issue) {
         return Err(format!("Issue #{issue} cannot come after itself."));
     }
+    if let Some(note) = broken_note(project, repo, issue) {
+        return Err(note);
+    }
     if let Some(card) = live_card(project, repo, issue) {
         return Err(taken_note(project, card));
     }
@@ -241,7 +358,9 @@ pub fn add(project: &mut Project, item: Item) -> Result<(), String> {
             "Issue #{issue} is already merged, so it was not queued."
         )),
         Some(at) => {
-            project.queue[at] = item;
+            // Queueing again does not forget the failures.
+            let failed = project.queue[at].failed;
+            project.queue[at] = Item { failed, ..item };
             Ok(())
         }
         None => {
@@ -628,5 +747,6 @@ mod tests {
         let item: Item = serde_json::from_str("{\"issue\":4}").unwrap();
         assert_eq!(item.issue, 4);
         assert!(item.waiting());
+        assert_eq!(item.failed, 0);
     }
 }
