@@ -5153,10 +5153,17 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         .repo_names
                         .get(&index)
                         .is_some_and(|typed| *typed != repo.name);
-                    button(text("Save").size(13).font(bold()))
-                        .padding([7, 12])
-                        .style(ghost(changed))
-                        .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
+                    // "Saved" takes the place of the button, so the row keeps its width.
+                    let beside: El<'a> = if settings.saved == Some(Saved::Repo(index)) {
+                        saved_note(settings, Saved::Repo(index))
+                    } else {
+                        button(text("Save").size(13).font(bold()))
+                            .padding([7, 12])
+                            .style(ghost(changed))
+                            .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
+                            .into()
+                    };
+                    container(beside).width(72).center_y(34)
                 },
                 container(
                     text(repo.path.display().to_string())
@@ -5179,7 +5186,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 )
                 .center_x(104),
                 icon_button(Icon::Plus, Message::RepoWorkers(index, 1)),
-                saved_note(settings, Saved::Repo(index)),
             ]
             .spacing(10)
             .align_y(Center),
