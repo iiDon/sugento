@@ -3016,18 +3016,20 @@ impl App {
                 agent.busy = false;
                 agent.live.clear();
                 agent.activity.clear();
-                let text = std::mem::take(&mut agent.turn_text);
+                let mut text = std::mem::take(&mut agent.turn_text);
                 let role = agent.role.clone();
                 self.turns.remove(&(pi, id));
-                if let Some(error) = error
-                    && !resume::failed(project, id, &error)
-                    && let Some(agent) = project.agent_mut(id)
-                {
-                    agent.needs_user = true;
-                    agent.push(Who::System, format!("The turn failed: {error}"));
-                    for card in project.cards.iter_mut().filter(|c| c.worker == id) {
-                        card.needs_user = true;
-                        card.needs_label = "Agent error".to_owned();
+                if let Some(error) = error {
+                    if resume::failed(project, id, &error) {
+                        // The retry asks for these again.
+                        text.clear();
+                    } else if let Some(agent) = project.agent_mut(id) {
+                        agent.needs_user = true;
+                        agent.push(Who::System, format!("The turn failed: {error}"));
+                        for card in project.cards.iter_mut().filter(|c| c.worker == id) {
+                            card.needs_user = true;
+                            card.needs_label = "Agent error".to_owned();
+                        }
                     }
                 }
                 let (found, problems) = actions::parse(&text);

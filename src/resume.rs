@@ -1,7 +1,8 @@
 //! Keeps agents going after a failed turn.
 //!
 //! - A usage or rate limit pauses the agent. It keeps its mail and the turn is
-//!   tried again after the reset time, or every 10 minutes.
+//!   tried again after the reset time, or every 10 minutes. With no reset time
+//!   it gives up after 6 retries and waits for the user.
 //! - A watchdog starts an agent again when it has work but sat idle.
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,11 @@ const GRACE: u64 = 60;
 const IDLE_LIMIT: u64 = 600;
 /// How often a quiet worker is reminded of its task before it is left alone.
 const MAX_NUDGES: u32 = 3;
+/// How often a limit with no reset time is retried.
+const MAX_TRIES: u32 = 6;
+/// `paused_until` of an agent that gave up: held until the user writes to it.
+const HELD: u64 = u64::MAX;
+const GAVE_UP: &str = "Failed: limit";
 
 const NUDGE: &str = "Your task is not finished and you have been idle for a while. \
                      Carry on. If it is already finished, say so with `done`.";
@@ -30,7 +36,9 @@ pub struct Resume {
     pub failed: bool,
     /// Reminders sent since the user last wrote to this agent.
     pub nudges: u32,
-    /// The user stopped its turn: the watchdog leaves it alone.
+    /// Limits in a row that gave no reset time.
+    pub tries: u32,
+    /// The user stopped its turn: no retry and no watchdog.
     pub stopped: bool,
     /// Since when the watchdog has seen it idle; 0 when it is not.
     #[serde(skip)]
@@ -49,6 +57,7 @@ impl Resume {
     pub fn wake(&mut self) {
         self.paused_until = 0;
         self.nudges = 0;
+        self.tries = 0;
         self.stopped = false;
     }
 }
@@ -66,20 +75,40 @@ pub fn limit(text: &str, failed: bool, now: u64, offset: i64) -> Option<Limit> {
     }
     let text = text.to_lowercase();
     let has = |phrase: &str| text.contains(phrase);
-    let found = has("usage limit")
-        || has("rate limit")
-        || has("rate_limit")
-        || has("resets at")
-        || has("too many requests")
-        || has("resource_exhausted")
-        || (has("quota") && !has("disk quota"))
-        || (has("limit reached") && !has("context"))
-        || (has("hit your") && has("limit"))
-        || text
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word == "429");
+    const PHRASES: [&str; 8] = [
+        "usage limit",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "resource_exhausted",
+        "quota exceeded for",
+        "exceeded your current quota",
+        "quota will reset",
+    ];
+    // "5-hour limit reached ∙ resets 3am", "hit your limit · resets 3pm"
+    let resets = (has("limit reached") || (has("hit your") && has("limit"))) && has("reset");
+    let found = resets || PHRASES.into_iter().any(has) || status_429(&text);
     found.then(|| Limit {
         reset: reset_time(&text, now, offset),
+    })
+}
+
+/// Is 429 given as an HTTP status? A bare number may be a line or a size.
+fn status_429(text: &str) -> bool {
+    const BEFORE: [&str; 6] = [
+        "error: ",
+        "status ",
+        "status: ",
+        "status code ",
+        "http ",
+        "code\": ",
+    ];
+    BEFORE.iter().any(|before| {
+        text.match_indices(&format!("{before}429"))
+            .any(|(at, found)| {
+                let next = text[at + found.len()..].chars().next();
+                !next.is_some_and(|c| c.is_ascii_alphanumeric())
+            })
     })
 }
 
@@ -220,6 +249,9 @@ pub fn should_start(has_work: bool, busy: bool, idle_since: &mut u64, now: u64) 
 }
 
 fn paused_text(until: u64, offset: i64) -> String {
+    if until == HELD {
+        return GAVE_UP.to_owned();
+    }
     let day = (until as i64 + offset).rem_euclid(86_400);
     format!(
         "Paused: limit, resumes at {:02}:{:02}",
@@ -236,17 +268,19 @@ pub fn started(project: &mut Project, id: AgentId, notes: &[String], mail: &[Str
     };
     agent.resume.sent = (notes.to_vec(), mail.to_vec());
     agent.resume.paused_until = 0;
-    agent.resume.stopped = false;
     if std::mem::take(&mut agent.resume.failed) {
         agent.needs_user = false;
         for card in project.cards.iter_mut().filter(|c| c.worker == id) {
             card.needs_user = false;
         }
+    } else {
+        // The turn before this one went well.
+        agent.resume.tries = 0;
     }
 }
 
-/// A turn failed. True when it was a limit: the agent is paused and keeps its
-/// mail, so the user is not needed.
+/// A turn failed. True when it was a limit: the agent keeps its mail and the
+/// turn is to be run again, so nothing it asked for may be done now.
 pub fn failed(project: &mut Project, id: AgentId, error: &str) -> bool {
     pause(project, id, error, crate::model::now(), local_offset())
 }
@@ -259,7 +293,17 @@ fn pause(project: &mut Project, id: AgentId, error: &str, now: u64, offset: i64)
     let Some(found) = limit(error, true, now, offset) else {
         return false;
     };
-    let until = retry_at(found.reset, now);
+    if found.reset.is_some_and(|time| time > now) {
+        agent.resume.tries = 0;
+    } else {
+        agent.resume.tries += 1;
+    }
+    let gave_up = agent.resume.tries > MAX_TRIES;
+    let until = if gave_up {
+        HELD
+    } else {
+        retry_at(found.reset, now)
+    };
     agent.resume.paused_until = until;
     let (notes, mail) = std::mem::take(&mut agent.resume.sent);
     agent.notes.splice(0..0, notes);
@@ -267,8 +311,18 @@ fn pause(project: &mut Project, id: AgentId, error: &str, now: u64, offset: i64)
         agent.inbox.push_front(message);
     }
     agent.activity = paused_text(until, offset);
-    let line = format!("{}\n{error}", agent.activity);
+    let mut line = format!("{}\n{error}", agent.activity);
+    agent.needs_user |= gave_up;
+    if gave_up {
+        line = format!("{line}\nStill limited after {MAX_TRIES} retries. Write to try again.");
+    }
     agent.push(Who::System, line);
+    if gave_up {
+        for card in project.cards.iter_mut().filter(|c| c.worker == id) {
+            card.needs_user = true;
+            card.needs_label = GAVE_UP.to_owned();
+        }
+    }
     true
 }
 
@@ -279,6 +333,10 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
     let mut relabel = false;
     let mut nudge = Vec::new();
     for agent in &mut project.agents {
+        if agent.resume.stopped {
+            agent.resume.idle_since = 0;
+            continue;
+        }
         let until = agent.resume.paused_until;
         if until > 0 && !agent.busy {
             agent.resume.idle_since = 0;
@@ -303,8 +361,7 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
                     // Never push on a worker that asked the user something.
                     && (!card.needs_user || agent.resume.failed)
             });
-        let has_work =
-            agent.ready && !agent.resume.stopped && (!agent.inbox.is_empty() || unfinished);
+        let has_work = agent.ready && (!agent.inbox.is_empty() || unfinished);
         if should_start(has_work, agent.busy, &mut agent.resume.idle_since, now) {
             start = true;
             if agent.inbox.is_empty() {
@@ -388,6 +445,8 @@ mod tests {
             "You've hit your usage limit. Upgrade to Pro or try again in 3 hours 42 minutes.",
             "Quota exceeded for quota metric 'Gemini 2.5 Pro Requests'",
             "[429] RESOURCE_EXHAUSTED",
+            "unexpected status 429 Too Many Requests",
+            "request failed with HTTP 429",
         ] {
             assert!(limit(text, true, NOW, 0).is_some(), "{text}");
             assert_eq!(limit(text, false, NOW, 0), None, "no failure: {text}");
@@ -397,6 +456,11 @@ mod tests {
             "Context limit reached",
             "error at byte 14290",
             "Disk quota exceeded",
+            "error: file limit reached",
+            "src/main.rs: line 429",
+            "http 4290",
+            "the quota table is missing",
+            "the token resets at 3pm",
             "The agent's tool stopped with an error.",
         ] {
             assert_eq!(limit(text, true, NOW, 0), None, "{text}");
@@ -426,7 +490,7 @@ mod tests {
             reset_of("Your quota will reset after 4h32m10s."),
             Some(NOW + 4 * 3600 + 32 * 60 + 10)
         );
-        assert_eq!(reset_of("429 retry-after: 60"), Some(NOW + 60));
+        assert_eq!(reset_of("HTTP 429 retry-after: 60"), Some(NOW + 60));
         assert_eq!(reset_of("rate limit exceeded"), None);
         // 3pm in a zone three hours ahead of UTC is 12:00 UTC.
         let found = limit("usage limit, resets at 3pm", true, NOW, 3 * 3600);
@@ -519,6 +583,9 @@ mod tests {
         let number = app.turns[&(0, id)].number;
         // The tool has the prompt, then runs into the limit.
         let _ = app.on_run(0, id, number, RunEvent::Session("s".to_owned()));
+        // It had already asked for the user, which the retry will do again.
+        let asked = "```sugento\n[{\"do\":\"ask_user\",\"text\":\"Which one?\"}]\n```";
+        let _ = app.on_run(0, id, number, RunEvent::Text(asked.to_owned()));
         let error = Some("Claude AI usage limit reached".to_owned());
         let _ = app.on_run(0, id, number, RunEvent::Finished { error });
         let agent = app.state.projects[0].agent(id).unwrap();
@@ -533,6 +600,35 @@ mod tests {
         // Writing to the agent tries again right away.
         let _ = app.answer(id, "now");
         assert!(app.state.projects[0].agent(id).unwrap().busy);
+    }
+
+    #[test]
+    fn a_limit_with_no_reset_time_is_given_up_after_six_retries() {
+        let (mut project, id, card) = working();
+        let mail = ["[from lead] task".to_owned()];
+        let mut now = NOW;
+        for _ in 0..MAX_TRIES {
+            assert!(pause(&mut project, id, "rate limit", now, 0));
+            now += RETRY_EVERY;
+            assert!(tick(&mut project, now, 0));
+            project.agent_mut(id).unwrap().inbox.clear();
+            started(&mut project, id, &[], &mail);
+        }
+        assert!(pause(&mut project, id, "rate limit", now, 0));
+        let agent = project.agent(id).unwrap();
+        assert!(agent.resume.paused());
+        assert_eq!(agent.activity, GAVE_UP);
+        assert_eq!(agent.inbox, mail);
+        assert_eq!(needs_user(&project, id, card), (true, true));
+        assert!(!tick(&mut project, now + 30 * 86_400, 0));
+
+        // A turn that goes well starts the count again.
+        let agent = project.agent_mut(id).unwrap();
+        agent.resume.wake();
+        agent.resume.tries = 3;
+        started(&mut project, id, &[], &mail);
+        started(&mut project, id, &[], &mail);
+        assert_eq!(project.agent(id).unwrap().resume.tries, 0);
     }
 
     #[test]
@@ -570,6 +666,8 @@ mod tests {
         tick(project, NOW, 0);
         tick(project, NOW + 2 * IDLE_LIMIT, 0);
         assert!(project.agent(id).unwrap().inbox.is_empty());
+        project.agent_mut(id).unwrap().resume.paused_until = NOW;
+        assert!(!tick(project, NOW + 1, 0));
 
         // Writing to it puts it back under watch.
         let _ = app.answer(id, "carry on");
