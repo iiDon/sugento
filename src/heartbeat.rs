@@ -28,6 +28,10 @@ const QUIET_SHOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_INTERRUPTS: usize = 3;
 const INTERRUPT_SPAN: Duration = Duration::from_secs(60 * 60);
 
+/// With mail waiting, a turn with no stream event for this long is stuck,
+/// whatever the CPU says: a tool in a busy loop must not run for ever.
+const NO_EVENT_CEILING: Duration = Duration::from_secs(90 * 60);
+
 /// A rise of CPU time at least this big between two looks is a sign of life.
 const CPU_LIFE: Duration = Duration::from_millis(50);
 
@@ -203,15 +207,25 @@ impl Watch {
         self.looks_stuck(key, now) && !self.capped(key, now)
     }
 
+    /// How long since the last stream event of the turn (CPU does not count).
+    fn no_event_for(&self, key: (usize, AgentId), now: Instant) -> Option<Duration> {
+        let (_, start) = self.busy.get(&key)?;
+        let last = self.live.get(&key).and_then(|l| l.last_event);
+        Some(now.saturating_duration_since(last.map_or(*start, |e| e.max(*start))))
+    }
+
     fn looks_stuck(&self, key: (usize, AgentId), now: Instant) -> bool {
         self.mail.contains_key(&key)
-            && self
-                .quiet(key, now)
-                .is_some_and(|(quiet, tool)| match tool {
-                    // Over the cap and nothing worked for a while: a hung tool.
-                    Some(open) => open > TOOL_CAP && quiet > STUCK,
-                    None => quiet > STUCK,
-                })
+            && (self
+                .no_event_for(key, now)
+                .is_some_and(|silent| silent > NO_EVENT_CEILING)
+                || self
+                    .quiet(key, now)
+                    .is_some_and(|(quiet, tool)| match tool {
+                        // Over the cap and nothing worked for a while: a hung tool.
+                        Some(open) => open > TOOL_CAP && quiet > STUCK,
+                        None => quiet > STUCK,
+                    }))
     }
 
     /// Puts the quiet text on the card, and takes it off again as soon as the
@@ -843,21 +857,32 @@ mod tests {
     }
 
     #[test]
-    fn a_working_tool_is_never_stuck_but_an_idle_one_is_after_the_cap() {
+    fn a_working_tool_is_busy_until_the_ceiling_and_an_idle_one_is_stuck_after_the_cap() {
         let mut watch = Watch::default();
         let start = Instant::now();
         watch.observe((0, 1), Some(1), true, start);
         watch.tool((0, 1), 1, "t1", true, start);
         let mut total = Duration::ZERO;
-        // A build that uses CPU for 90 minutes.
+        // A build that uses CPU and sends nothing: busy for 90 minutes.
         for minute in 1..=90 {
             total += Duration::from_secs(20);
             watch.cpu((0, 1), 1, total, start + minute * MINUTE);
             assert!(!watch.stuck((0, 1), start + minute * MINUTE), "{minute}");
         }
-        // It hangs: no CPU rise for 11 minutes.
-        assert!(!watch.stuck((0, 1), start + 100 * MINUTE));
-        assert!(watch.stuck((0, 1), start + 101 * MINUTE));
+        // Whatever the CPU says, 90 minutes without a stream event is stuck.
+        total += Duration::from_secs(20);
+        watch.cpu((0, 1), 1, total, start + 91 * MINUTE);
+        assert!(watch.stuck((0, 1), start + 91 * MINUTE));
+
+        // It hangs: the CPU stops rising at minute 20.
+        let mut hung = Watch::default();
+        hung.observe((0, 3), Some(1), true, start);
+        hung.tool((0, 3), 1, "t", true, start);
+        hung.cpu((0, 3), 1, Duration::from_secs(1), start);
+        hung.cpu((0, 3), 1, Duration::from_secs(60), start + 20 * MINUTE);
+        assert!(!hung.stuck((0, 3), start + 44 * MINUTE));
+        assert!(hung.stuck((0, 3), start + 46 * MINUTE));
+
         // Tiny ticks of an idle process are no life.
         let mut idle = Watch::default();
         idle.observe((0, 2), Some(1), true, start);
@@ -866,6 +891,22 @@ mod tests {
         let tick = Duration::from_secs(1) + Duration::from_millis(5);
         idle.cpu((0, 2), 1, tick, start + 50 * MINUTE);
         assert!(idle.stuck((0, 2), start + 50 * MINUTE));
+    }
+
+    #[test]
+    fn cpu_without_an_open_tool_is_life_until_the_ceiling() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        watch.observe((0, 1), Some(1), true, start);
+        let mut total = Duration::ZERO;
+        for minute in 1..=89 {
+            total += Duration::from_secs(10);
+            watch.cpu((0, 1), 1, total, start + minute * MINUTE);
+            assert!(!watch.stuck((0, 1), start + minute * MINUTE), "{minute}");
+        }
+        total += Duration::from_secs(10);
+        watch.cpu((0, 1), 1, total, start + 91 * MINUTE);
+        assert!(watch.stuck((0, 1), start + 91 * MINUTE));
     }
 
     #[test]

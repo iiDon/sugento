@@ -201,7 +201,13 @@ impl Tree {
     /// The CPU time all of the tree has used so far, where the system tells.
     /// Only a rise matters: it shows something in the tree is working.
     pub fn cpu_time(&self) -> Option<Duration> {
-        let mut guard = self.lock();
+        // Not the UI thread's to wait for: `spawn` holds the lock meanwhile,
+        // and then there is no reading this time.
+        let mut guard = match self.0.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
         let inner = &mut *guard;
         let held = inner.held.as_ref()?;
         held.cpu_time(&mut inner.cpu)
