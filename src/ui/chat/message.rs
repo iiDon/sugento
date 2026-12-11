@@ -130,11 +130,13 @@ fn header<'a>(project: &Project, said: &Row) -> iced::widget::Row<'a, Message> {
 /// The first words of a message, on one line and without markdown signs.
 fn excerpt(words: &str) -> String {
     let mut line = String::new();
-    for word in words.split_whitespace().filter(|word| *word != "```") {
+    // Fences and heading marks say nothing; "#118" does.
+    let marks = |word: &str| word == "```" || word.chars().all(|c| c == '#');
+    for word in words.split_whitespace().filter(|word| !marks(word)) {
         if !line.is_empty() {
             line.push(' ');
         }
-        line.push_str(word.trim_start_matches('#'));
+        line.push_str(word);
         if line.chars().count() > QUOTED {
             break;
         }
@@ -345,6 +347,7 @@ mod tests {
     #[test]
     fn a_quote_is_the_start_of_the_message_on_one_line() {
         assert_eq!(excerpt("## Done\n\n**all** `good`"), "Done all good");
+        assert_eq!(excerpt("The PR is open: #118."), "The PR is open: #118.");
         let long = excerpt(&"word ".repeat(100));
         assert_eq!(long.chars().count(), QUOTED);
         assert!(long.ends_with('…'));
