@@ -3,6 +3,8 @@
 //! An agent ends its reply with a fenced block named `sugento` that holds a JSON
 //! list of actions. The app reads the block and carries the actions out.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -133,9 +135,26 @@ pub fn strip(text: &str) -> String {
     split(text).0
 }
 
+/// Names one call in a turn: the action's place in its block. The same block
+/// written again names the same calls; two equal actions in one turn do not.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct CallKey {
+    block: u64,
+    index: usize,
+}
+
 /// All actions in a reply, plus a note for each block or action that could
 /// not be read. A bad action does not stop the others.
 pub fn parse(text: &str) -> (Vec<Action>, Vec<String>) {
+    let (calls, errors) = parse_calls(text);
+    (
+        calls.into_iter().map(|(_, action)| action).collect(),
+        errors,
+    )
+}
+
+/// Like `parse`, with the key of each call.
+pub fn parse_calls(text: &str) -> (Vec<(CallKey, Action)>, Vec<String>) {
     let mut actions = Vec::new();
     let mut errors = Vec::new();
     for block in split(text).1 {
@@ -152,10 +171,15 @@ pub fn parse(text: &str) -> (Vec<Action>, Vec<String>) {
                 continue;
             }
         };
+        // Keys are only compared inside one run of the app, or are carried out
+        // before anything new is read, so this need not stay the same forever.
+        let mut hasher = DefaultHasher::new();
+        block.hash(&mut hasher);
+        let block = hasher.finish();
         for (index, value) in list.into_iter().enumerate() {
             let kind = value["do"].as_str().unwrap_or("?").to_owned();
             match serde_json::from_value::<Action>(value) {
-                Ok(action) => actions.push(action),
+                Ok(action) => actions.push((CallKey { block, index }, action)),
                 Err(error) => errors.push(format!(
                     "Action {} (`{kind}`) in your last block was skipped: {error}. The others were done.",
                     index + 1

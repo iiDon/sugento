@@ -26,6 +26,7 @@ mod queue;
 mod rename;
 mod resume;
 mod review;
+mod roles;
 mod runner;
 mod select;
 mod setup;
@@ -49,6 +50,7 @@ use actions::Action;
 use model::{
     Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Repo, Role, State, Who,
 };
+use roles::{Caller, Verb};
 use runner::{RunEvent, TurnRequest};
 
 /// How long the dot on a map line travels.
@@ -3019,7 +3021,14 @@ impl App {
             agent.needs_user = false;
             resume::user_wrote(agent);
             if button == 0 {
-                self.create_repo(pi, id, &request);
+                if let Err(why) = self.create_repo(pi, id, &request) {
+                    let project = &mut self.state.projects[pi];
+                    agent_note(project, id, &repo_refused(&why));
+                    // Wake it: after an approval it has no other news.
+                    if let Some(agent) = project.agent_mut(id) {
+                        agent.inbox.extend(agent.notes.pop());
+                    }
+                }
             } else {
                 let text = format!(
                     "[from system] The user said not to create the repo `{}`. Nothing was created.",
@@ -3464,7 +3473,7 @@ impl App {
                     return Task::none();
                 };
                 // Save its actions at once; they are carried out when the turn ends.
-                let stored = agent.outbox.store(actions::parse(&agent.turn_text).0);
+                let stored = agent.outbox.store(actions::parse_calls(&agent.turn_text).0);
                 project.refresh_cards();
                 if stored {
                     self.save();
@@ -3513,10 +3522,10 @@ impl App {
                 } else {
                     resume::succeeded(project, id);
                 }
-                let (found, problems) = actions::parse(&text);
+                let (calls, problems) = actions::parse_calls(&text);
                 // Showing steps is no last word.
                 let silent = broke.is_none()
-                    && found.iter().all(card_design::is_step)
+                    && calls.iter().all(|(_, a)| card_design::is_step(a))
                     && problems.is_empty();
                 for problem in problems {
                     agent_note(project, id, &problem);
@@ -3525,7 +3534,7 @@ impl App {
                 let found = match self.state.projects[pi].agent_mut(id) {
                     Some(agent) => {
                         agent.silent = silent;
-                        agent.outbox.store(found);
+                        agent.outbox.store(calls);
                         agent.outbox.take()
                     }
                     None => Vec::new(),
@@ -3548,7 +3557,8 @@ impl App {
         }
     }
 
-    /// Carries out what an agent asked for at the end of its turn.
+    /// Carries out what an agent asked for at the end of its turn. What is
+    /// refused is said in its chat and in its next turn.
     fn apply_actions(
         &mut self,
         pi: usize,
@@ -3557,175 +3567,19 @@ impl App {
     ) -> Vec<Task<Message>> {
         let mut tasks = Vec::new();
         for action in found {
-            let project = &mut self.state.projects[pi];
-            let Some(sender) = project.agent(from) else {
+            // Asked again for each action: who the sender is comes from the app.
+            let Some(caller) = Caller::of(pi, &self.state.projects[pi], from) else {
                 break;
             };
-            let from_name = sender.name.clone();
-            let role = sender.role.clone();
-            match action {
-                Action::Tell { to, text } => {
-                    if to.trim().eq_ignore_ascii_case("user") {
-                        ask_user(project, from, &text, Vec::new());
-                        continue;
-                    }
-                    match project.resolve(&to) {
-                        Some(target)
-                            if project.agent(target).is_some_and(|a| project.archived(a)) =>
-                        {
-                            let note = format!("`{to}` is closed: its folder was removed.");
-                            agent_note(project, from, &note);
-                        }
-                        Some(target)
-                            if project.agent(target).is_some_and(|a| {
-                                matches!(a.role, Role::Worker { card, .. }
-                                    if queue::broken_card(project, card))
-                            }) =>
-                        {
-                            agent_note(
-                                project,
-                                from,
-                                &format!(
-                                    "`{to}` failed too often. Only the user can try it again."
-                                ),
-                            );
-                        }
-                        Some(target) if target != from => {
-                            let reply_to = answers(project, from, target);
-                            project.deliver_reply(target, &from_name, &text, reply_to);
-                            // It now waits for the one it reports to.
-                            if project.parent_of(from) == Some(target)
-                                && let Some(agent) = project.agent_mut(from)
-                            {
-                                agent.reported = true;
-                            }
-                            self.note_pulse(pi, from, target);
-                        }
-                        _ => {
-                            let known = project.addresses();
-                            agent_note(
-                                project,
-                                from,
-                                &format!("There is no agent `{to}`. Addresses: {known}."),
-                            );
-                        }
-                    }
-                }
-                Action::Report { text } => {
-                    if let Role::Worker { card, .. } = role
-                        && queue::stale(project, card)
+            match self.apply_action(&caller, action) {
+                Ok(Applied(task)) => tasks.extend(task),
+                Err(refused) => {
+                    let project = &mut self.state.projects[pi];
+                    agent_note(project, from, &refused.why);
+                    if refused.wake
+                        && let Some(agent) = project.agent_mut(from)
                     {
-                        agent_note(project, from, OLD_ATTEMPT);
-                        continue;
-                    }
-                    if let Some(parent) = project.parent_of(from) {
-                        let reply_to = answers(project, from, parent);
-                        project.deliver_reply(parent, &from_name, &text, reply_to);
-                        if let Some(agent) = project.agent_mut(from) {
-                            agent.reported = true;
-                        }
-                        // A worker's report is the end of its task.
-                        if let Role::Worker { card, .. } = role
-                            && let Some(card) = project.cards.iter_mut().find(|c| c.id == card)
-                        {
-                            card.finished = Some(true);
-                        }
-                        self.note_pulse(pi, from, parent);
-                    }
-                }
-                Action::AskUser { text, options } => ask_user(project, from, &text, options),
-                Action::AddRepo {
-                    name,
-                    folder,
-                    why,
-                    github,
-                } => {
-                    if role != Role::Chief {
-                        agent_note(project, from, "Only the orchestrator can add a repo.");
-                        continue;
-                    }
-                    if github.is_some_and(|g| !g.eq_ignore_ascii_case("none")) {
-                        agent_note(
-                            project,
-                            from,
-                            "The app cannot create GitHub repos yet; `add_repo` only makes the local one.",
-                        );
-                    }
-                    let name = name.trim().to_owned();
-                    let folder = folder.unwrap_or_else(|| name.clone());
-                    self.request_repo(pi, from, add_repo::Request { name, folder, why });
-                }
-                Action::Done { summary } => {
-                    if let Role::Worker { card, .. } = role {
-                        if queue::stale(project, card) {
-                            agent_note(project, from, OLD_ATTEMPT);
-                            continue;
-                        }
-                        if let Some(item) = project.cards.iter_mut().find(|c| c.id == card) {
-                            item.done = true;
-                            item.finished = Some(true);
-                        }
-                        if let Some(parent) = project.parent_of(from) {
-                            let text = format!("Task finished. {summary}");
-                            let reply_to = answers(project, from, parent);
-                            project.deliver_reply(parent, &from_name, &text, reply_to);
-                        }
-                    }
-                }
-                Action::Spawn {
-                    title,
-                    task,
-                    branch,
-                    model,
-                    issue,
-                } => {
-                    let Role::Lead { repo } = role else {
-                        agent_note(project, from, "Only team leads can start workers.");
-                        continue;
-                    };
-                    if let Some(note) = issue.and_then(|n| queue::broken_note(project, repo, n)) {
-                        agent_note(project, from, &note);
-                        continue;
-                    }
-                    if let Some(card) = issue.and_then(|n| queue::live_card(project, repo, n)) {
-                        let note = queue::taken_note(project, card);
-                        agent_note(project, from, &note);
-                        continue;
-                    }
-                    tasks
-                        .push(self.start_worker(pi, from, repo, title, task, branch, model, issue));
-                }
-                Action::Queue {
-                    title,
-                    task,
-                    issue,
-                    branch,
-                    model,
-                    files,
-                    after,
-                } => {
-                    let Role::Lead { repo } = role else {
-                        agent_note(project, from, "Only team leads can queue tasks.");
-                        continue;
-                    };
-                    let item = queue::Item {
-                        repo,
-                        issue,
-                        title,
-                        task,
-                        branch,
-                        model,
-                        files,
-                        after,
-                        ..Default::default()
-                    };
-                    if let Err(note) = queue::add(project, item) {
-                        agent_note(project, from, &note);
-                    }
-                }
-                Action::SetSteps { .. } | Action::UpdateStep { .. } => {
-                    if let Err(why) = card_design::apply(project, from, &action) {
-                        agent_note(project, from, &why);
+                        agent.inbox.extend(agent.notes.pop());
                     }
                 }
             }
@@ -3733,23 +3587,194 @@ impl App {
         tasks
     }
 
+    /// The one way an action is carried out: done, or refused with a reason.
+    fn apply_action(&mut self, caller: &Caller, action: Action) -> Result<Applied, Refused> {
+        let (pi, from) = (caller.project, caller.agent);
+        let project = &mut self.state.projects[pi];
+        let sender = project.agent(from).ok_or("Unknown agent.")?;
+        // The user's Stop or Cancel wins over anything the agent wrote.
+        if sender.stopped_by_user {
+            return Err("The user stopped you, so nothing was done.".into());
+        }
+        let from_name = sender.name.clone();
+        let role = &caller.role;
+        roles::may(role, Verb::of(&action))?;
+        match action {
+            Action::Tell { to, text } => {
+                if to.trim().eq_ignore_ascii_case("user") {
+                    ask_user(project, from, &text, Vec::new());
+                    return Ok(Applied(None));
+                }
+                let target = project
+                    .resolve(&to)
+                    .filter(|&target| target != from)
+                    .and_then(|target| project.agent(target));
+                let Some(agent) = target else {
+                    let known = project.addresses();
+                    return Err(format!("There is no agent `{to}`. Addresses: {known}.").into());
+                };
+                let target = agent.id;
+                roles::may_send(role, &agent.role)?;
+                if project.archived(agent) {
+                    return Err(format!("`{to}` is closed: its folder was removed.").into());
+                }
+                if let Role::Worker { card, .. } = agent.role
+                    && queue::broken_card(project, card)
+                {
+                    return Err(format!(
+                        "`{to}` failed too often. Only the user can try it again."
+                    )
+                    .into());
+                }
+                let reply_to = answers(project, from, target);
+                project.deliver_reply(target, &from_name, &text, reply_to);
+                // It now waits for the one it reports to.
+                if project.parent_of(from) == Some(target)
+                    && let Some(agent) = project.agent_mut(from)
+                {
+                    agent.reported = true;
+                }
+                self.note_pulse(pi, from, target);
+            }
+            Action::Report { text } => {
+                if let Role::Worker { card, .. } = *role
+                    && queue::stale(project, card)
+                {
+                    return Err(OLD_ATTEMPT.into());
+                }
+                let parent = project
+                    .parent_of(from)
+                    .ok_or("There is nobody to report to.")?;
+                let reply_to = answers(project, from, parent);
+                project.deliver_reply(parent, &from_name, &text, reply_to);
+                if let Some(agent) = project.agent_mut(from) {
+                    agent.reported = true;
+                }
+                // A worker's report is the end of its task.
+                if let Role::Worker { card, .. } = *role
+                    && let Some(card) = project.cards.iter_mut().find(|c| c.id == card)
+                {
+                    card.finished = Some(true);
+                }
+                self.note_pulse(pi, from, parent);
+            }
+            Action::AskUser { text, options } => ask_user(project, from, &text, options),
+            Action::AddRepo {
+                name,
+                folder,
+                why,
+                github,
+            } => {
+                if github.is_some_and(|g| !g.eq_ignore_ascii_case("none")) {
+                    agent_note(
+                        project,
+                        from,
+                        "The app cannot create GitHub repos yet; `add_repo` only makes the local one.",
+                    );
+                }
+                let name = name.trim().to_owned();
+                let folder = folder.unwrap_or_else(|| name.clone());
+                self.request_repo(pi, from, add_repo::Request { name, folder, why })?;
+            }
+            Action::Done { summary } => {
+                let Role::Worker { card, .. } = *role else {
+                    return Err("Only workers use `done`.".into());
+                };
+                if queue::stale(project, card) {
+                    return Err(OLD_ATTEMPT.into());
+                }
+                let item = project
+                    .cards
+                    .iter_mut()
+                    .find(|c| c.id == card)
+                    .ok_or("Your task is not on the board any more.")?;
+                item.done = true;
+                item.finished = Some(true);
+                if let Some(parent) = project.parent_of(from) {
+                    let text = format!("Task finished. {summary}");
+                    let reply_to = answers(project, from, parent);
+                    project.deliver_reply(parent, &from_name, &text, reply_to);
+                }
+            }
+            Action::Spawn {
+                title,
+                task,
+                branch,
+                model,
+                issue,
+            } => {
+                let Role::Lead { repo } = *role else {
+                    return Err("Only team leads can start workers.".into());
+                };
+                if project.repos.get(repo).is_none() {
+                    return Err("Your repo is not in this project.".into());
+                }
+                if let Some(note) = issue.and_then(|n| queue::broken_note(project, repo, n)) {
+                    return Err(note.into());
+                }
+                if let Some(card) = issue.and_then(|n| queue::live_card(project, repo, n)) {
+                    return Err(queue::taken_note(project, card).into());
+                }
+                let task = self.start_worker(pi, from, repo, title, task, branch, model, issue);
+                return Ok(Applied(Some(task)));
+            }
+            Action::Queue {
+                title,
+                task,
+                issue,
+                branch,
+                model,
+                files,
+                after,
+            } => {
+                let Role::Lead { repo } = *role else {
+                    return Err("Only team leads can queue tasks.".into());
+                };
+                let item = queue::Item {
+                    repo,
+                    issue,
+                    title,
+                    task,
+                    branch,
+                    model,
+                    files,
+                    after,
+                    ..Default::default()
+                };
+                queue::add(project, item)?;
+            }
+            action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
+                card_design::apply(project, from, &action)?;
+            }
+        }
+        Ok(Applied(None))
+    }
+
     /// The orchestrator asked for a new repo: in `Ask me` the user approves
     /// it first, in Autopilot it is made at once.
-    fn request_repo(&mut self, pi: usize, chief: AgentId, request: add_repo::Request) {
+    fn request_repo(
+        &mut self,
+        pi: usize,
+        chief: AgentId,
+        request: add_repo::Request,
+    ) -> Result<(), Refused> {
         let project = &mut self.state.projects[pi];
-        let path = match plan_repo(project, &request) {
-            Ok(path) => path,
-            Err(why) => return refuse_repo(project, chief, &why),
-        };
+        let path = plan_repo(project, &request).map_err(|why| repo_refused(&why))?;
         if project.mode == model::Mode::Autopilot {
-            return self.create_repo(pi, chief, &request);
+            return self
+                .create_repo(pi, chief, &request)
+                .map_err(|why| Refused {
+                    why: repo_refused(&why),
+                    // Wake it: it was not asked, so it has no other news.
+                    wake: true,
+                });
         }
         let waiting = project.agent(chief).is_some_and(|agent| {
             question::pending(agent).is_some_and(|(entry, _)| entry.repo_line.is_some())
         });
         if waiting {
             let why = "another repo is waiting for the user's approval; ask for one at a time";
-            return refuse_repo(project, chief, why);
+            return Err(repo_refused(why).into());
         }
         let mut text = format!(
             "May I create the repo `{}` in the new folder {}?",
@@ -3767,28 +3792,24 @@ impl App {
         {
             entry.repo_line = Some(add_repo::RepoLine::Asked(request));
         }
+        Ok(())
     }
 
     /// Makes the folder and the git repo, adds it with its team lead, and
     /// tells the user and the orchestrator.
-    fn create_repo(&mut self, pi: usize, chief: AgentId, request: &add_repo::Request) {
+    fn create_repo(
+        &mut self,
+        pi: usize,
+        chief: AgentId,
+        request: &add_repo::Request,
+    ) -> Result<(), String> {
         let project = &mut self.state.projects[pi];
         // Checked again: things may have changed while the user decided.
         let made = plan_repo(project, request).and_then(|path| {
             let print = add_repo::create(&path, &project.name)?;
             Ok((path, print))
         });
-        let (path, print) = match made {
-            Ok(made) => made,
-            Err(why) => {
-                refuse_repo(project, chief, &why);
-                // Wake it: after an approval it has no other news.
-                if let Some(agent) = project.agent_mut(chief) {
-                    agent.inbox.extend(agent.notes.pop());
-                }
-                return;
-            }
-        };
+        let (path, print) = made?;
         let name = request.name.clone();
         let (id, lead) = attach_repo(project, name.clone(), path.clone());
         let line = format!("Added repo {name} at {}, team lead {lead}", path.display());
@@ -3807,6 +3828,7 @@ impl App {
             ));
         }
         self.note_pulse(pi, chief, id);
+        Ok(())
     }
 
     /// The Undo button of an added repo. The repo and its lead leave the
@@ -4303,9 +4325,8 @@ fn plan_repo(project: &Project, request: &add_repo::Request) -> Result<PathBuf, 
     add_repo::plan(project, request, &home.ok_or("There is no home folder.")?)
 }
 
-fn refuse_repo(project: &mut Project, chief: AgentId, why: &str) {
-    let text = format!("`add_repo` was refused, nothing was created: {why}");
-    agent_note(project, chief, &text);
+fn repo_refused(why: &str) -> String {
+    format!("`add_repo` was refused, nothing was created: {why}")
 }
 
 /// Says why a repo's folder cannot be changed right now, if a worker of
@@ -4415,6 +4436,29 @@ fn moved_path(old: &Path, new: &Path, path: &Path) -> PathBuf {
         new.to_path_buf()
     } else {
         new.join(rest)
+    }
+}
+
+/// An action that was carried out, with the work it started.
+struct Applied(Option<Task<Message>>);
+
+/// An action that was not carried out. The agent is told why.
+#[derive(Debug)]
+struct Refused {
+    why: String,
+    /// Start a turn to say so, instead of waiting for the next one.
+    wake: bool,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self { why, wake: false }
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
     }
 }
 
@@ -4690,6 +4734,47 @@ pub(crate) mod tests {
         let project = &mut app.state.projects[0];
         assert_eq!(project.agent(worker).unwrap().transcript.len(), said);
         assert!(project.cards[0].closed);
+    }
+
+    #[test]
+    fn what_is_refused_is_said_in_the_chat_and_the_next_turn() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let chief = app.state.projects[0].chief().unwrap().id;
+        let tell = |to: &str| Action::Tell {
+            to: to.to_owned(),
+            text: "hi".into(),
+        };
+        let refused = |app: &mut App, from: AgentId, action: Action| {
+            let _ = app.apply_actions(0, from, vec![action]);
+            let agent = app.state.projects[0].agent_mut(from).unwrap();
+            let note = agent.notes.pop()?;
+            let line = agent.transcript.last().unwrap();
+            assert_eq!(line.who, Who::System);
+            assert_eq!(note, format!("[from system] {}", line.text));
+            Some(line.text.clone())
+        };
+        let why = refused(&mut app, worker, tell("chief")).unwrap();
+        assert!(why.contains("cannot message the orchestrator"), "{why}");
+        let own = app.state.projects[0].agent(lead).unwrap().name.clone();
+        let why = refused(&mut app, lead, tell(&own)).unwrap();
+        assert!(why.starts_with("There is no agent"), "{why}");
+        // These did nothing without a word before.
+        let report = Action::Report { text: "x".into() };
+        assert!(refused(&mut app, chief, report).is_some());
+        let done = Action::Done {
+            summary: "x".into(),
+        };
+        assert!(refused(&mut app, lead, done.clone()).is_some());
+        assert_eq!(refused(&mut app, worker, tell(&own)), None);
+
+        // The user's Stop wins over anything in the block.
+        app.stop_by_user(0, worker);
+        let why = refused(&mut app, worker, done).unwrap();
+        assert!(why.starts_with("The user stopped you"), "{why}");
+        assert!(!app.state.projects[0].cards[0].done);
     }
 
     #[test]
@@ -5075,7 +5160,8 @@ pub(crate) mod tests {
         app.stop_by_user(0, chief);
         let _ = app.choose(chief, question, 0);
         assert!(!root.join("admin").exists());
-        // Approved.
+        // Approved, once the user has written to the stopped orchestrator.
+        let _ = app.answer(chief, "go on");
         ask_for_repo(&mut app, chief);
         let question = open_question(&app, chief);
         let _ = app.choose(chief, question, 0);

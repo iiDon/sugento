@@ -1,0 +1,193 @@
+//! Who may do what: one table for the actions, one for who may write to whom.
+//!
+//! The caller is always named by the app, from whose turn wrote the action
+//! block (later: from its token), never from anything the agent writes.
+
+use crate::actions::Action;
+use crate::model::{AgentId, Project, Role};
+
+/// Who asks for an action.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    /// Its project's place in the list.
+    pub project: usize,
+    pub agent: AgentId,
+    /// The role, which also holds the caller's own repo and card.
+    pub role: Role,
+}
+
+impl Caller {
+    /// The agent whose turn it is; `None` when it left the project.
+    pub fn of(index: usize, project: &Project, agent: AgentId) -> Option<Self> {
+        let role = project.agent(agent)?.role.clone();
+        Some(Self {
+            project: index,
+            agent,
+            role,
+        })
+    }
+}
+
+/// The kinds of action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    Tell,
+    Spawn,
+    Queue,
+    Report,
+    AskUser,
+    Done,
+    SetSteps,
+    UpdateStep,
+    AddRepo,
+}
+
+impl Verb {
+    pub fn of(action: &Action) -> Self {
+        match action {
+            Action::Tell { .. } => Self::Tell,
+            Action::Spawn { .. } => Self::Spawn,
+            Action::Queue { .. } => Self::Queue,
+            Action::Report { .. } => Self::Report,
+            Action::AskUser { .. } => Self::AskUser,
+            Action::Done { .. } => Self::Done,
+            Action::SetSteps { .. } => Self::SetSteps,
+            Action::UpdateStep { .. } => Self::UpdateStep,
+            Action::AddRepo { .. } => Self::AddRepo,
+        }
+    }
+}
+
+/// How far a role's right to an action goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    No,
+    Yes,
+    /// Only on cards and tasks of the caller's own repo.
+    OwnRepo,
+    /// Only on the caller's own card.
+    OwnCard,
+}
+
+use Reach::{No, OwnCard, OwnRepo, Yes};
+
+/// Columns: orchestrator, team lead, worker.
+#[rustfmt::skip]
+pub const MAY: [(Verb, [Reach; 3]); 9] = [
+    (Verb::Tell,       [Yes, Yes,     Yes]),
+    (Verb::AskUser,    [Yes, Yes,     Yes]),
+    (Verb::Report,     [No,  Yes,     OwnCard]),
+    (Verb::Done,       [No,  No,      OwnCard]),
+    (Verb::Spawn,      [No,  OwnRepo, No]),
+    (Verb::Queue,      [No,  OwnRepo, No]),
+    (Verb::SetSteps,   [Yes, OwnRepo, OwnCard]),
+    (Verb::UpdateStep, [Yes, OwnRepo, OwnCard]),
+    (Verb::AddRepo,    [Yes, No,      No]),
+];
+
+/// Who may `tell` whom. Rows: the sender; columns: orchestrator, team lead,
+/// worker. Writing to yourself is never allowed.
+#[rustfmt::skip]
+const SEND: [[bool; 3]; 3] = [
+    // orchestrator
+    [false, true,  true],
+    // team lead
+    [true,  false, true],
+    // worker: its own lead, other repos' leads and other workers
+    [false, true,  true],
+];
+
+fn column(role: &Role) -> usize {
+    match role {
+        Role::Chief => 0,
+        Role::Lead { .. } => 1,
+        Role::Worker { .. } => 2,
+    }
+}
+
+pub fn reach(role: &Role, verb: Verb) -> Reach {
+    let row = MAY.iter().find(|(v, _)| *v == verb);
+    row.map_or(No, |(_, by_role)| by_role[column(role)])
+}
+
+/// Why this role may not use this kind of action at all.
+pub fn may(role: &Role, verb: Verb) -> Result<(), &'static str> {
+    if reach(role, verb) != No {
+        return Ok(());
+    }
+    Err(match verb {
+        Verb::Spawn => "Only team leads can start workers.",
+        Verb::Queue => "Only team leads can queue tasks.",
+        Verb::AddRepo => "Only the orchestrator can add a repo.",
+        Verb::Done => "Only workers use `done`.",
+        Verb::Report => {
+            "You report to nobody. Answer the user in your reply, or `tell` another agent."
+        }
+        _ => "Your role may not do that.",
+    })
+}
+
+/// Why a message from one role to another is not allowed.
+pub fn may_send(from: &Role, to: &Role) -> Result<(), &'static str> {
+    if SEND[column(from)][column(to)] {
+        return Ok(());
+    }
+    Err(match from {
+        Role::Chief => "You cannot message yourself.",
+        Role::Lead { .. } => {
+            "A team lead cannot message another team lead. Tell the orchestrator (`chief`)."
+        }
+        Role::Worker { .. } => {
+            "A worker cannot message the orchestrator. Tell your team lead, or use `ask_user`."
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHIEF: Role = Role::Chief;
+    const LEAD: Role = Role::Lead { repo: 0 };
+    const WORKER: Role = Role::Worker { repo: 0, card: 1 };
+
+    #[test]
+    fn the_action_table_row_by_row() {
+        let rows = [
+            (Verb::Tell, Yes, Yes, Yes),
+            (Verb::AskUser, Yes, Yes, Yes),
+            (Verb::Report, No, Yes, OwnCard),
+            (Verb::Done, No, No, OwnCard),
+            (Verb::Spawn, No, OwnRepo, No),
+            (Verb::Queue, No, OwnRepo, No),
+            (Verb::SetSteps, Yes, OwnRepo, OwnCard),
+            (Verb::UpdateStep, Yes, OwnRepo, OwnCard),
+            (Verb::AddRepo, Yes, No, No),
+        ];
+        assert_eq!(rows.len(), MAY.len());
+        for (verb, chief, lead, worker) in rows {
+            for (role, wanted) in [(CHIEF, chief), (LEAD, lead), (WORKER, worker)] {
+                assert_eq!(reach(&role, verb), wanted, "{verb:?} by {role:?}");
+                assert_eq!(
+                    may(&role, verb).is_ok(),
+                    wanted != No,
+                    "{verb:?} by {role:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn who_may_send_row_by_row() {
+        let rows = [
+            (CHIEF, false, true, true),
+            (LEAD, true, false, true),
+            (WORKER, false, true, true),
+        ];
+        for (from, chief, lead, worker) in rows {
+            for (to, wanted) in [(CHIEF, chief), (LEAD, lead), (WORKER, worker)] {
+                assert_eq!(may_send(&from, &to).is_ok(), wanted, "{from:?} to {to:?}");
+            }
+        }
+    }
+}

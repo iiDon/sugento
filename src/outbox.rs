@@ -8,7 +8,7 @@
 use iced::Task;
 use serde::{Deserialize, Serialize};
 
-use crate::actions::Action;
+use crate::actions::{Action, CallKey};
 use crate::model::{Agent, AgentId, Role};
 
 /// The notes and messages of a turn.
@@ -20,6 +20,9 @@ pub struct Pending {
     /// Counts up per agent and is never used again.
     pub id: u64,
     pub action: Action,
+    /// Missing in files saved by an older version.
+    #[serde(default)]
+    pub key: Option<CallKey>,
 }
 
 /// An agent's actions that are still to be carried out.
@@ -31,16 +34,17 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    /// Stores the actions that are not waiting already, so a block that
-    /// arrives twice has one effect. True when something was added.
-    pub fn store(&mut self, found: Vec<Action>) -> bool {
+    /// Stores the calls that are not waiting already, so a block that arrives
+    /// twice has one effect. True when something was added.
+    pub fn store(&mut self, found: Vec<(CallKey, Action)>) -> bool {
         let before = self.pending.len();
-        for action in found {
-            if self.pending.iter().all(|p| p.action != action) {
+        for (key, action) in found {
+            if self.pending.iter().all(|p| p.key != Some(key)) {
                 self.next += 1;
                 self.pending.push(Pending {
                     id: self.next,
                     action,
+                    key: Some(key),
                 });
             }
         }
@@ -195,6 +199,48 @@ mod tests {
         run(&mut app, lead, RunEvent::Text(BLOCK.to_owned()));
         run(&mut app, lead, RunEvent::Finished { error: None });
         assert_eq!(reports(&app), 1);
+    }
+
+    /// How often the orchestrator was sent `text` by this lead.
+    fn told(app: &App, text: &str) -> usize {
+        let chief = app.state.projects[0].chief().unwrap();
+        let entries = chief.transcript.iter();
+        entries.filter(|entry| entry.text == text).count()
+    }
+
+    #[test]
+    fn two_equal_tells_in_one_turn_both_arrive() {
+        let tell = r#"{"do":"tell","to":"chief","text":"ok"}"#;
+        let one_block = format!("```sugento\n[{tell},{tell}]\n```");
+        let two_blocks = format!("```sugento\n[{tell}]\n```\n```sugento\n{tell}\n```");
+        for reply in [one_block, two_blocks] {
+            let (mut app, lead) = app_with_busy_lead();
+            let before = told(&app, "ok");
+            run(&mut app, lead, RunEvent::Text(reply.clone()));
+            // The same text again names the same calls.
+            run(&mut app, lead, RunEvent::Text(reply.clone()));
+            run(&mut app, lead, RunEvent::Finished { error: None });
+            assert_eq!(told(&app, "ok") - before, 2, "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_replay_after_a_restart_applies_nothing_twice() {
+        let tell = r#"{"do":"tell","to":"chief","text":"ok"}"#;
+        let (mut app, lead) = app_with_busy_lead();
+        let before = told(&app, "ok");
+        let reply = format!("```sugento\n[{tell},{tell}]\n```");
+        run(&mut app, lead, RunEvent::Text(reply));
+        let app = restart(&app);
+        assert_eq!(told(&app, "ok") - before, 2);
+        assert_eq!(told(&restart(&restart(&app)), "ok") - before, 2);
+    }
+
+    #[test]
+    fn an_outbox_saved_without_keys_loads() {
+        let saved = r#"{"next":1,"pending":[{"id":1,"action":{"do":"report","text":"x"}}]}"#;
+        let mut outbox: Outbox = serde_json::from_str(saved).unwrap();
+        assert_eq!(outbox.take(), [Action::Report { text: "x".into() }]);
     }
 
     #[test]
