@@ -5152,25 +5152,26 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 icon(Icon::Folder, 14.0, MUTED),
                 container(text_field(
                     "Repo name",
-                    settings.repo_names.get(&index).unwrap_or(&repo.name),
+                    settings.repo_names.get(&repo.path).unwrap_or(&repo.name),
                     move |name| Message::SetRepoName(index, name),
                 ))
                 .width(150),
                 {
                     let changed = settings
                         .repo_names
-                        .get(&index)
+                        .get(&repo.path)
                         .is_some_and(|typed| *typed != repo.name);
                     // "Saved" takes the place of the button, but never while a typed name is unsaved.
-                    let beside: El<'a> = if !changed && settings.saved == Some(Saved::Repo(index)) {
-                        saved_note(settings, Saved::Repo(index))
-                    } else {
-                        button(text("Save").size(13).font(bold()))
-                            .padding([7, 12])
-                            .style(ghost(changed))
-                            .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
-                            .into()
-                    };
+                    let beside: El<'a> =
+                        if !changed && settings.saved == Some(Saved::Repo(repo.path.clone())) {
+                            saved_note(settings, Saved::Repo(repo.path.clone()))
+                        } else {
+                            button(text("Save").size(13).font(bold()))
+                                .padding([7, 12])
+                                .style(ghost(changed))
+                                .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
+                                .into()
+                        };
                     container(beside).width(72).center_y(34)
                 },
                 container(

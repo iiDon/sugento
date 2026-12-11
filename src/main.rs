@@ -455,20 +455,19 @@ pub enum Row {
 }
 
 /// The field that was saved last.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Saved {
     Name,
     Chief,
     Workers,
-    /// A repo row, by its place in the list.
-    Repo(usize),
+    /// A repo row, by the repo's path.
+    Repo(PathBuf),
     Row(Row),
 }
 
 /// What a message saves, if it does.
 fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
     let row = match message {
-        Message::RepoWorkers(index, _) => return Some(Saved::Repo(*index)),
         Message::Parallel(_) => Row::Parallel,
         Message::ChiefCheck(_) => Row::ChiefCheck,
         Message::LeadCheck(_) => Row::LeadCheck,
@@ -499,8 +498,8 @@ pub struct Settings {
     pub error: Option<String>,
     /// Which field was saved last, so "Saved" shows beside that one only.
     pub saved: Option<Saved>,
-    /// Repo names being typed, by repo, until the user saves them.
-    pub repo_names: BTreeMap<usize, String>,
+    /// Repo names being typed, by repo path, until the user saves them.
+    pub repo_names: BTreeMap<PathBuf, String>,
     /// The delete button was pressed once; the next press deletes.
     pub confirm_delete: bool,
     /// Column names being typed, by column id, until the user saves them.
@@ -1998,10 +1997,13 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         // "Saved" shows beside the control that saved, and only after it did.
-        let mark = saved_by(
-            &message,
-            self.settings.as_ref().is_some_and(|s| s.confirm_reset),
-        );
+        let mark = match &message {
+            Message::RepoWorkers(index, _) => self.repo_path(*index).map(Saved::Repo),
+            _ => saved_by(
+                &message,
+                self.settings.as_ref().is_some_and(|s| s.confirm_reset),
+            ),
+        };
         let repos = |app: &App| {
             app.state
                 .projects
@@ -2013,18 +2015,40 @@ impl App {
         self.refused = false;
         let task = self.update_inner(message);
         let (refused, changed) = (self.refused, repos(self) != before);
+        if changed {
+            self.forget_gone_repos();
+        }
         if let Some(settings) = &mut self.settings {
-            if changed {
-                // Rows moved: typed names and the marker no longer fit them.
-                settings.repo_names.clear();
-                settings.saved = None;
-            } else if let Some(mark) = mark
+            if let Some(mark) = mark
                 && !refused
+                && !changed
             {
                 settings.saved = Some(mark);
             }
         }
         task
+    }
+
+    /// Drops typed names and the marker of repos that are no longer open.
+    fn forget_gone_repos(&mut self) {
+        let open: Vec<PathBuf> = self
+            .state
+            .current
+            .and_then(|pi| self.state.projects.get(pi))
+            .map(|p| p.repos.iter().map(|r| r.path.clone()).collect())
+            .unwrap_or_default();
+        if let Some(settings) = &mut self.settings {
+            settings.repo_names.retain(|path, _| open.contains(path));
+            if matches!(&settings.saved, Some(Saved::Repo(path)) if !open.contains(path)) {
+                settings.saved = None;
+            }
+        }
+    }
+
+    /// The path of a repo row of the open project.
+    fn repo_path(&self, index: usize) -> Option<PathBuf> {
+        let project = self.state.projects.get(self.state.current?)?;
+        project.repos.get(index).map(|r| r.path.clone())
     }
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
@@ -2716,9 +2740,14 @@ impl App {
                 Task::none()
             }
             Message::SetName(value) => self.edit_settings(|s| s.name = value),
-            Message::SetRepoName(repo, value) => self.edit_settings(|s| {
-                s.repo_names.insert(repo, value);
-            }),
+            Message::SetRepoName(repo, value) => {
+                let path = self.repo_path(repo);
+                self.edit_settings(|s| {
+                    if let Some(path) = path {
+                        s.repo_names.insert(path, value);
+                    }
+                })
+            }
             Message::SaveRepoName(repo) => {
                 self.save_repo_name(repo);
                 Task::none()
@@ -3382,12 +3411,15 @@ impl App {
 
     /// Applies the name typed for one repo. Says why on the page if not.
     fn save_repo_name(&mut self, repo: usize) {
+        let Some(path) = self.repo_path(repo) else {
+            return;
+        };
         let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
             return;
         };
         let (Some(project), Some(name)) = (
             self.state.projects.get_mut(pi),
-            settings.repo_names.get(&repo),
+            settings.repo_names.get(&path),
         ) else {
             return;
         };
@@ -3395,9 +3427,9 @@ impl App {
         settings.error = result.clone().err();
         if result.is_ok() {
             if result == Ok(true) {
-                settings.saved = Some(Saved::Repo(repo));
+                settings.saved = Some(Saved::Repo(path.clone()));
             }
-            settings.repo_names.remove(&repo);
+            settings.repo_names.remove(&path);
             self.save();
         }
     }
@@ -5128,9 +5160,6 @@ impl App {
         }
         if self.agent_popup.is_some_and(|(id, _)| id == lead) {
             self.agent_popup = None;
-        }
-        if let Some(settings) = &mut self.settings {
-            settings.repo_names.clear();
         }
         self.pulses.retain(|p| p.project != pi || p.lead != lead);
         self.issues.remove(&repo);
@@ -7178,39 +7207,106 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn removing_a_repo_clears_typed_names_and_the_saved_mark() {
+    fn removing_a_repo_keeps_the_other_typed_names_and_saved_marks() {
         let (mut app, root, chief) = repo_app("typed", model::Mode::Autopilot);
         ask_for_repo(&mut app, chief);
         let lead = added_lead(&app).unwrap();
-        let names: Vec<String> = app.state.projects[0]
-            .repos
-            .iter()
-            .map(|r| r.name.clone())
-            .collect();
+        let repos = |app: &App| app.state.projects[0].repos.clone();
+        let before = repos(&app);
+        let last = before.len() - 1;
         let _ = app.update(Message::OpenSettings);
-        // Text typed on row 0 and a "Saved" on the removed row.
+        // Text typed on row 0 and on the row about to be removed.
         let _ = app.update(Message::SetRepoName(0, "typed".into()));
-        let last = names.len() - 1;
+        let _ = app.update(Message::SetRepoName(last, "gone".into()));
         let _ = app.update(Message::RepoWorkers(last, 1));
         assert_eq!(
             app.settings.as_ref().unwrap().saved,
-            Some(Saved::Repo(last))
+            Some(Saved::Repo(before[last].path.clone()))
         );
         let _ = app.update(Message::UndoRepo(lead));
         let settings = app.settings.as_ref().unwrap();
-        assert!(settings.repo_names.is_empty());
+        assert_eq!(settings.repo_names.len(), 1);
+        assert_eq!(settings.repo_names[&before[0].path], "typed");
         assert!(settings.saved.is_none());
-        // A Save now renames nothing.
+        // Save on row 0 renames that repo only.
         let _ = app.update(Message::SaveRepoName(0));
-        let after: Vec<String> = app.state.projects[0]
-            .repos
-            .iter()
-            .map(|r| r.name.clone())
-            .collect();
-        assert_eq!(after, names[..last]);
+        let after = repos(&app);
+        assert_eq!(after[0].name, "typed");
+        for (now, old) in after[1..].iter().zip(&before[1..last]) {
+            assert_eq!(now.name, old.name);
+        }
+        assert_eq!(
+            app.settings.as_ref().unwrap().saved,
+            Some(Saved::Repo(before[0].path.clone()))
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn adding_a_repo_keeps_typed_names_and_a_name_never_lands_on_another_repo() {
+        let (mut app, root, chief) = repo_app("addkeep", model::Mode::Autopilot);
+        let before = app.state.projects[0].repos.clone();
+        let _ = app.update(Message::OpenSettings);
+        let _ = app.update(Message::SetRepoName(0, "typed".into()));
+        ask_for_repo(&mut app, chief);
+        assert!(app.state.projects[0].repos.len() > before.len());
+        let settings = app.settings.as_ref().unwrap();
+        assert_eq!(settings.repo_names[&before[0].path], "typed");
+        let _ = app.update(Message::SaveRepoName(0));
+        let repos = &app.state.projects[0].repos;
+        assert_eq!(repos[0].name, "typed");
+        for (now, old) in repos[1..].iter().zip(&before[1..]) {
+            assert_eq!(now.name, old.name);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn removing_a_middle_repo_keeps_both_neighbours_typed_names() {
+        let (mut app, root, chief) = repo_app("middle", model::Mode::Autopilot);
+        ask_for_repo(&mut app, chief);
+        while app.state.projects[0].repos.len() < 3 {
+            let mut extra = app.state.projects[0].repos[0].clone();
+            extra.path = root.join(format!("extra{}", app.state.projects[0].repos.len()));
+            extra.name = format!("extra{}", app.state.projects[0].repos.len());
+            app.state.projects[0].repos.push(extra);
+        }
+        let old = app.state.projects[0].repos.clone();
+        let (a, b, c) = (
+            old[0].path.clone(),
+            old[1].path.clone(),
+            old[2].path.clone(),
+        );
+        let _ = app.update(Message::OpenSettings);
+        let _ = app.update(Message::SetRepoName(0, "typed-a".into()));
+        let _ = app.update(Message::SetRepoName(1, "typed-b".into()));
+        let _ = app.update(Message::SetRepoName(2, "typed-c".into()));
+        // Row B goes away: C moves up to row 1.
+        app.state.projects[0].repos.remove(1);
+        app.forget_gone_repos();
+        let settings = app.settings.as_ref().unwrap();
+        assert_eq!(
+            settings.repo_names.get(&a).map(String::as_str),
+            Some("typed-a")
+        );
+        assert_eq!(
+            settings.repo_names.get(&c).map(String::as_str),
+            Some("typed-c")
+        );
+        assert!(!settings.repo_names.contains_key(&b));
+        let _ = app.update(Message::SaveRepoName(1));
+        let repos = &app.state.projects[0].repos;
+        assert_eq!(repos[1].path, c);
+        assert_eq!(repos[1].name, "typed-c");
+        assert_eq!(repos[0].name, old[0].name);
+        let settings = app.settings.as_ref().unwrap();
+        assert_eq!(
+            settings.repo_names.get(&a).map(String::as_str),
+            Some("typed-a")
+        );
+        assert_eq!(settings.saved, Some(Saved::Repo(c)));
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn undo_keeps_a_folder_that_got_files() {
         let (mut app, root, chief) = repo_app("files", model::Mode::Autopilot);
