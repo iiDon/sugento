@@ -472,6 +472,11 @@ pub enum Message {
     Edit(iced::widget::text_editor::Action),
     /// Fold or unfold a group of steps in the chat.
     ToggleSteps(AgentId, usize),
+    /// The new chat rows were scrolled: how far from the newest, and how tall
+    /// the chat is.
+    ChatScrolled(f32, f32),
+    /// One of the new chat rows came out this tall.
+    ChatMeasured(AgentId, ui::chat::Key, f32),
     /// Show the boards or the plan and issues.
     ShowPage(Page),
     /// The issues of the repo in this folder arrived.
@@ -566,6 +571,9 @@ pub struct App {
     pub editor: iced::widget::text_editor::Content,
     /// The selectable text of the messages in the open chat.
     pub texts: select::Texts,
+    /// Set when the new chat rows are switched on (`SUGENTO_CHAT_ROWS=1`):
+    /// where they are scrolled to and how tall they came out.
+    pub chat_rows: Option<ui::chat::View>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -696,6 +704,9 @@ impl App {
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
             texts: Default::default(),
+            chat_rows: std::env::var_os("SUGENTO_CHAT_ROWS")
+                .is_some_and(|set| set == "1")
+                .then(Default::default),
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -1676,6 +1687,8 @@ impl App {
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
                     | Message::ToggleSteps(..)
+                    | Message::ChatScrolled(..)
+                    | Message::ChatMeasured(..)
                     | Message::PrTalk(..)
                     | Message::FitBoard
                     | Message::Zoom(_)
@@ -2543,6 +2556,18 @@ impl App {
             Message::ToggleSteps(agent, at) => {
                 if !self.steps_open.remove(&(agent, at)) {
                     self.steps_open.insert((agent, at));
+                }
+                Task::none()
+            }
+            Message::ChatScrolled(from_end, height) => {
+                if let Some(view) = &mut self.chat_rows {
+                    view.scrolled(from_end, height);
+                }
+                Task::none()
+            }
+            Message::ChatMeasured(agent, key, height) => {
+                if let Some(view) = &mut self.chat_rows {
+                    view.measured(agent, key, height);
                 }
                 Task::none()
             }

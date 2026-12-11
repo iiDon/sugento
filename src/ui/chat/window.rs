@@ -1,0 +1,114 @@
+//! Which rows to build: only those near the part of the chat on screen. The
+//! others are each stood in for by empty space of their height.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use crate::model::AgentId;
+
+/// Names one thing in the chat's list, so that its height stays with it. The
+/// numbers are entry ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// The row that hides the steps of a finished turn.
+    Fold(u64),
+    /// A run of steps, by its first.
+    Steps(u64),
+    Entry(u64),
+    /// The lines under the messages, such as "Thinking".
+    Below,
+}
+
+/// Rows are built this far past both edges of the screen.
+pub const OVER: f32 = 600.0;
+
+/// What the app keeps for the new chat between frames.
+pub struct View {
+    /// How far the chat is scrolled up from its newest end.
+    pub from_end: f32,
+    /// How tall the chat is on screen.
+    pub height: f32,
+    /// The height each thing came out, once it was built.
+    heights: HashMap<(AgentId, Key), f32>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            from_end: 0.0,
+            // Until the first scroll report: more than any window is tall.
+            height: 2000.0,
+            heights: HashMap::new(),
+        }
+    }
+}
+
+impl View {
+    pub fn scrolled(&mut self, from_end: f32, height: f32) {
+        self.from_end = from_end;
+        self.height = height;
+    }
+
+    pub fn measured(&mut self, agent: AgentId, key: Key, height: f32) {
+        self.heights.insert((agent, key), height);
+    }
+
+    pub fn height_of(&self, agent: AgentId, key: Key) -> Option<f32> {
+        self.heights.get(&(agent, key)).copied()
+    }
+}
+
+/// The items to build. `heights` are the items' heights from the oldest to the
+/// newest, with `gap` between two. The screen is `view` tall and ends
+/// `from_end` above the end of the list.
+pub fn visible(heights: &[f32], gap: f32, from_end: f32, view: f32) -> Range<usize> {
+    // A scroll position left from a longer chat must not hide this one.
+    let from_end = from_end.min(space(heights, gap) - view).max(0.0);
+    let (low, high) = (from_end - OVER, from_end + view + OVER);
+    let mut below = 0.0;
+    let (mut start, mut end) = (0, 0);
+    for (at, height) in heights.iter().enumerate().rev() {
+        if below > high {
+            break;
+        }
+        if below + height >= low {
+            start = at;
+            end = end.max(at + 1);
+        }
+        below += height + gap;
+    }
+    start..end
+}
+
+/// How tall these items are together.
+fn space(heights: &[f32], gap: f32) -> f32 {
+    heights.iter().sum::<f32>() + gap * heights.len().saturating_sub(1) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_items_near_the_screen_are_built() {
+        let heights = [100.0; 100];
+        // At the newest end: the screen and the room above it.
+        assert_eq!(visible(&heights, 0.0, 0.0, 500.0), 88..100);
+        // Scrolled up: room on both sides.
+        assert_eq!(visible(&heights, 0.0, 5000.0, 500.0), 38..57);
+        // Past the oldest end: the oldest are built.
+        assert_eq!(visible(&heights, 0.0, 99_999.0, 500.0), 0..12);
+    }
+
+    #[test]
+    fn short_and_empty_lists_and_tall_items() {
+        assert_eq!(visible(&[], 14.0, 0.0, 500.0), 0..0);
+        // A stale scroll position does not hide a chat that fits.
+        assert_eq!(visible(&[50.0, 60.0], 14.0, 3000.0, 500.0), 0..2);
+        // The screen is inside one tall item.
+        let heights = [100.0, 5000.0, 100.0];
+        assert_eq!(visible(&heights, 0.0, 2000.0, 500.0), 1..2);
+        assert_eq!(space(&heights[..2], 14.0), 5114.0);
+        assert_eq!(space(&[], 14.0), 0.0);
+    }
+}

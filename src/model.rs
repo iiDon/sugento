@@ -104,6 +104,10 @@ impl Thread {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Entry {
+    /// Names this entry in its agent's chat, and stays when older ones are
+    /// dropped. See `Agent::last_entry`.
+    #[serde(default)]
+    pub id: u64,
     pub who: Who,
     pub text: String,
     /// When it was said, in seconds; 0 for messages from older versions.
@@ -154,7 +158,12 @@ pub struct Agent {
     /// The last turn ended with a report to the lead.
     #[serde(default)]
     pub reported: bool,
+    /// Entries saved without an id get one while they are read.
+    #[serde(deserialize_with = "numbered")]
     pub transcript: Vec<Entry>,
+    /// The id of the newest chat entry; ids are never given twice.
+    #[serde(default)]
+    pub last_entry: u64,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
     /// The mail the latest turn was told, so what it sends can answer it.
@@ -213,6 +222,7 @@ impl Agent {
             error: String::new(),
             reported: false,
             transcript: Vec::new(),
+            last_entry: 0,
             inbox: VecDeque::new(),
             turn_mail: Vec::new(),
             notes: Vec::new(),
@@ -232,7 +242,11 @@ impl Agent {
     }
 
     pub fn push(&mut self, who: Who, text: impl Into<String>) {
+        // The counter is behind after loading data from before it was kept.
+        let newest = self.transcript.last().map_or(0, |entry| entry.id);
+        self.last_entry = self.last_entry.max(newest) + 1;
         self.transcript.push(Entry {
+            id: self.last_entry,
             who,
             text: text.into(),
             at: now(),
@@ -295,6 +309,20 @@ impl Agent {
             _ => None,
         })
     }
+}
+
+/// Reads a transcript. Entries from older versions have no id: they get one
+/// by their place, once, and keep it from the next save on.
+fn numbered<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Entry>, D::Error> {
+    let mut entries = Vec::<Entry>::deserialize(from)?;
+    let mut last = 0;
+    for entry in &mut entries {
+        if entry.id <= last {
+            entry.id = last + 1;
+        }
+        last = entry.id;
+    }
+    Ok(entries)
 }
 
 /// Who wrote a message with this sender name.
@@ -875,6 +903,39 @@ mod mail_tests {
         let saved = serde_json::to_string(&card).unwrap();
         let loaded: Entry = serde_json::from_str(&saved).unwrap();
         assert_eq!(loaded.thread, Thread::Card(4));
+    }
+
+    #[test]
+    fn entry_ids_stay_when_saved_and_when_old_entries_are_dropped() {
+        let (mut project, _, lead) = two_agents();
+        let agent = project.agent_mut(lead).unwrap();
+        for _ in 0..401 {
+            agent.push(Who::Tool, "Reading a");
+        }
+        let ids = |agent: &Agent| agent.transcript.iter().map(|e| e.id).collect::<Vec<_>>();
+        let before = ids(agent);
+        assert_eq!((before[0], before.len()), (101, 301));
+        let saved = serde_json::to_string(agent).unwrap();
+        let mut loaded: Agent = serde_json::from_str(&saved).unwrap();
+        assert_eq!(ids(&loaded), before);
+        loaded.push(Who::User, "hi");
+        assert_eq!(loaded.transcript.last().unwrap().id, 402);
+    }
+
+    #[test]
+    fn entries_of_old_files_get_ids_on_load() {
+        for old in [
+            include_str!("testdata/state-0.10.13.json"),
+            include_str!("testdata/state-0.11.1.json"),
+        ] {
+            let mut state: State = serde_json::from_str(old).expect("old data loads");
+            for agent in &mut state.projects[0].agents {
+                let ids: Vec<u64> = agent.transcript.iter().map(|e| e.id).collect();
+                assert_eq!(ids, (1..=ids.len() as u64).collect::<Vec<_>>());
+                agent.push(Who::User, "hi");
+                assert_eq!(agent.last_entry, ids.len() as u64 + 1);
+            }
+        }
     }
 
     #[test]
