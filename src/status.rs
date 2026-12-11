@@ -750,4 +750,43 @@ mod tests {
             "Paused: continues by itself at 02:05"
         );
     }
+
+    // Rule 4, and the real case of #63: the folders of workers were removed.
+    #[test]
+    fn a_card_whose_folder_is_gone_closes_itself() {
+        let repo = std::env::temp_dir();
+        let mut project = crate::demo::state().projects.remove(0);
+        project.repos[0].path = repo.clone();
+        let card = &project.cards[0];
+        let (id, worker) = (card.id, card.worker);
+        project.cards[0].worktree = repo.join("sugento-no-such-folder");
+        project.cards[0].needs_user = true;
+
+        assert_eq!(close_gone(&mut project), [worker]);
+        // No worker is left to start a turn in the missing folder.
+        assert!(project.agent(worker).is_none());
+        project.refresh_cards();
+        let card = project.cards.iter().find(|c| c.id == id).unwrap();
+        assert!(!card.needs_user);
+        assert_eq!(card.column, Column::Shipped);
+        assert_eq!(card.label, "Closed: its folder was removed");
+        assert!(close_gone(&mut project).is_empty());
+    }
+
+    // Rule 1: older versions flagged a failed turn as "needs your answer".
+    #[test]
+    fn a_stale_needs_you_flag_is_dropped() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let worker = project.cards[2].worker;
+        let agent = project.agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.needs_user = true;
+        agent.push(Who::System, "The turn failed: directory name is invalid");
+        project.cards[2].needs_user = true;
+
+        project.refresh_cards();
+        assert!(!project.agent(worker).unwrap().needs_user);
+        assert!(!project.cards[2].needs_user);
+        assert_eq!(project.cards[2].label, "Failed: directory name is invalid");
+    }
 }

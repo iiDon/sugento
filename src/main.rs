@@ -1575,6 +1575,7 @@ impl App {
                 }
                 if self.demo {
                     self.demo_tick();
+                    demo::sync(&mut self.state.projects[0]);
                 }
                 // Some card states depend on time passing, so look again now and then.
                 if self.ticks.is_multiple_of(60) && !self.demo {
