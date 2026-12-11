@@ -4,10 +4,10 @@
 //! folder. When git cannot say, or takes too long, everything is kept.
 
 use std::collections::HashSet;
-use std::io::Read;
+use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -81,54 +81,50 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     run(command, GIT_LIMIT)
 }
 
-/// Runs a command and gives up on it after `limit`.
+/// Runs a command and gives up on it after `limit`. Its output goes to temp
+/// files, not pipes: a helper git started and left behind cannot hold anything
+/// of ours open, and no thread is left waiting.
 fn run(mut command: Command, limit: Duration) -> Result<String, String> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
     let deadline = Instant::now() + limit;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let out = drain(child.stdout.take());
-    let err = drain(child.stderr.take());
-    // A helper git started may hold the pipes open, so reading has the same
-    // deadline and its thread is left behind.
-    let read = |pipe: Receiver<Vec<u8>>| {
-        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| "took too long".to_owned())
-    };
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            break status;
+    let base = format!(
+        "sugento-git-{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    );
+    let [out, err] = ["out", "err"].map(|end| std::env::temp_dir().join(format!("{base}.{end}")));
+    let result = (|| {
+        let file = |path: &Path| File::create(path).map_err(|error| error.to_string());
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(file(&out)?)
+            .stderr(file(&err)?)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("took too long".to_owned());
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let path = if status.success() { &out } else { &err };
+        let text = std::fs::read(path).map_err(|error| error.to_string())?;
+        let text = String::from_utf8_lossy(&text).into_owned();
+        if status.success() {
+            Ok(text)
+        } else {
+            Err(text)
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("took too long".to_owned());
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    let (out, err) = (read(out)?, read(err)?);
-    if status.success() {
-        Ok(String::from_utf8_lossy(&out).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&err).into_owned())
-    }
-}
-
-/// Reads a pipe to its end on a thread, so a full pipe cannot stall git.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
-    let (send, receive) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe
-            && pipe.read_to_end(&mut bytes).is_ok()
-        {
-            let _ = send.send(bytes);
-        }
-    });
-    receive
+    })();
+    // A leftover helper may still hold a file on Windows; that is only litter.
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&err);
+    result
 }
 
 /// Looks at the worker's folder. `others` are the branches of other cards.
@@ -167,8 +163,14 @@ fn branches(folder: &Path, own: &str, others: &[String]) -> Result<Vec<String>, 
     }
     // The reflog of HEAD is the worktree's own.
     let log = git(folder, &["log", "-g", "--format=%H %gs", "HEAD"])?;
-    let (commits, moves): (HashSet<&str>, Vec<&str>) =
+    let (commits, moves): (Vec<&str>, Vec<&str>) =
         log.lines().filter_map(|line| line.split_once(' ')).unzip();
+    // The commit it started from is the user's: a branch there is theirs.
+    let start = commits.last().copied();
+    let commits: HashSet<&str> = commits
+        .into_iter()
+        .filter(|id| Some(*id) != start)
+        .collect();
     let mut been: Vec<&str> = moves
         .into_iter()
         .filter_map(|line| line.strip_prefix("checkout: moving from "))
@@ -390,6 +392,8 @@ mod tests {
         commit(&work, "the user's");
         let tree = root.join("tree");
         git(&work, &["worktree", "add", "-q", "-b", "card", "../tree"]).unwrap();
+        // Even when the user moves on, their unpushed branch is not the worker's.
+        git(&work, &["checkout", "-q", "-b", "elsewhere"]).unwrap();
         git(&tree, &["reset", "-q", "--hard", "origin/task"]).unwrap();
         assert_eq!(look(&tree, "card", &[], &[]).0, Work::None);
         let _ = std::fs::remove_dir_all(root);
