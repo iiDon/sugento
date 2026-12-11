@@ -41,6 +41,10 @@ pub struct Ended {
     pub summary: String,
     /// The column it rests in.
     pub column: u64,
+    /// Ending it cancelled its queued issue; reopening takes that back. Kept
+    /// apart from the card's `reopen_issue`, which belongs to closing it.
+    #[serde(default)]
+    pub cancelled_issue: bool,
 }
 
 /// One thing that happened to a card.
@@ -67,6 +71,19 @@ pub struct Marks {
     pub ended: Option<Ended>,
     pub placed: Option<Placed>,
     pub history: Vec<Entry>,
+    /// The user put it away: off the board, still found in the archive.
+    pub archived: bool,
+}
+
+/// Data saved by an earlier version marked the cancel of an ended card on the
+/// card itself; it belongs to the ending. A card that has ended is never
+/// closed, so the card's mark cannot be one from closing it.
+pub fn upgrade(project: &mut Project) {
+    for card in &mut project.cards {
+        if let Some(ended) = &mut card.marks.ended {
+            ended.cancelled_issue |= std::mem::take(&mut card.reopen_issue);
+        }
+    }
 }
 
 /// The card the sender may change.
@@ -184,7 +201,18 @@ pub fn move_card(
     Ok(())
 }
 
-fn record(card: &mut Card, text: String) {
+/// The user puts a finished card away, or brings it back. Nothing is removed
+/// and agents cannot ask for it.
+pub fn archive(project: &mut Project, id: u64, away: bool) {
+    let card = project.cards.iter_mut().find(|c| c.id == id);
+    if let Some(card) = card.filter(|c| c.is_over() && c.marks.archived != away) {
+        card.marks.archived = away;
+        let what = if away { "archived" } else { "unarchived" };
+        record(card, format!("{what} by you"));
+    }
+}
+
+pub(crate) fn record(card: &mut Card, text: String) {
     let history = &mut card.marks.history;
     history.push(Entry { at: now(), text });
     let extra = history.len().saturating_sub(MAX_HISTORY);
@@ -219,7 +247,6 @@ pub fn finish(
     let ours = outcome == Outcome::Cancelled && queue::cancel(project, id);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.needs_user = false;
-        card.reopen_issue = ours;
         card.updated = now();
         let word = outcome.word().to_lowercase();
         record(
@@ -231,6 +258,7 @@ pub fn finish(
             outcome,
             summary,
             column,
+            cancelled_issue: ours,
         });
     }
     if let Some(agent) = project.agent_mut(worker) {
@@ -297,6 +325,7 @@ pub fn reopen(
     queue::uncancel(project, id);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.marks.ended = None;
+        card.marks.archived = false;
         card.marks.placed = column.map(|column| Placed {
             column,
             over: Kind::Working,
@@ -429,6 +458,61 @@ mod tests {
     }
 
     #[test]
+    fn only_a_finished_card_is_archived_and_reopening_brings_it_back() {
+        let (mut p, id, _, lead) = team();
+        archive(&mut p, id, true);
+        assert!(!card(&p, id).is_archived());
+        finish(&mut p, lead, id, Outcome::Success, None, "x").unwrap();
+        archive(&mut p, id, true);
+        assert!(card(&p, id).is_archived());
+        let history = &card(&p, id).marks.history;
+        assert_eq!(history.last().unwrap().text, "archived by you");
+        reopen(&mut p, lead, id, None, "again").unwrap();
+        assert!(!card(&p, id).marks.archived);
+    }
+
+    #[test]
+    fn the_apps_own_moves_are_in_the_history() {
+        let (mut p, id, worker, _) = team();
+        p.agent_mut(worker).unwrap().busy = true;
+        p.refresh_cards();
+        let lines = card(&p, id).marks.history.len();
+        p.cards.iter_mut().find(|c| c.id == id).unwrap().merged = true;
+        p.refresh_cards();
+        p.refresh_cards();
+        let history = &card(&p, id).marks.history;
+        assert_eq!(history.len(), lines + 1);
+        let name = p.column_title(Kind::Shipped);
+        assert_eq!(history[lines].text, format!("moved to {name} by the app"));
+    }
+
+    #[test]
+    fn a_missing_folder_does_not_close_a_cancelled_card_or_lose_its_cancel() {
+        let (mut p, id, worker, lead) = team();
+        p.queue.clear();
+        let folder = std::path::PathBuf::from("gone");
+        let opened = p.cards.iter_mut().find(|c| c.id == id).unwrap();
+        (opened.worktree, opened.finished, opened.pr) = (folder.clone(), Some(false), None);
+        let issue = opened.issue.unwrap();
+        p.agent_mut(worker).unwrap().ready = true;
+        // Two looks that miss the folder, far enough apart to close a card.
+        let look = |p: &mut Project| {
+            let seen = [(folder.clone(), crate::status::Seen::Missing)].into();
+            let mut missing = Default::default();
+            crate::status::check_folders(p, &seen, &mut missing, 1000);
+            crate::status::check_folders(p, &seen, &mut missing, 5000);
+        };
+        let mut open = p.clone();
+        look(&mut open);
+        assert!(card(&open, id).closed, "an open card does close");
+        finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
+        look(&mut p);
+        assert!(!card(&p, id).closed);
+        reopen(&mut p, lead, id, None, "needed after all").unwrap();
+        assert!(!p.queue.iter().any(|i| i.issue == issue && i.cancelled));
+    }
+
+    #[test]
     fn a_newer_attempt_blocks_reopening() {
         let (mut p, id, _, lead) = team();
         finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
@@ -466,8 +550,14 @@ mod tests {
         p.refresh_cards();
         assert_eq!(p.column_for(card(&p, id)).unwrap().id, testing);
         let history = &card(&p, id).marks.history;
-        assert!(history[0].text.ends_with("tests started"));
-        assert!(history[0].text.starts_with("moved to Testing by "));
+        assert!(history.last().unwrap().text.ends_with("tests started"));
+        assert!(
+            history
+                .last()
+                .unwrap()
+                .text
+                .starts_with("moved to Testing by ")
+        );
         // A question to the user beats the lead's choice.
         let c = p.cards.iter_mut().find(|c| c.id == id).unwrap();
         c.marks.placed = Some(Placed {
