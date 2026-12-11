@@ -3459,7 +3459,7 @@ impl App {
                 continue;
             }
             // An ended task runs again only when the user writes to it.
-            if project.ended(agent) && !agent.inbox.iter().any(|m| m.starts_with("[from user]")) {
+            if project.rests(agent) {
                 continue;
             }
             // No turn is started in a folder the last look did not find.
@@ -5182,6 +5182,40 @@ pub(crate) mod tests {
         app.state.projects[0].deliver(worker, "user", "why?");
         let _ = app.pump(0, None);
         assert!(app.turns.contains_key(&(0, worker)));
+    }
+
+    #[test]
+    fn an_ended_card_takes_no_alert_review_or_slot() {
+        let (mut app, card, worker) = merged_app();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        // Ended before its folder was made.
+        app.state.projects[0].agent_mut(worker).unwrap().ready = false;
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Failed,
+            column: None,
+            summary: "no".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        let mut pr = found(keep::Work::None, None).pr;
+        pr.branch = app.state.projects[0].cards[0].branch.clone();
+        pr.state = "OPEN".to_owned();
+        let _ = app.on_prs(0, 0, std::slice::from_ref(&pr));
+        let project = &mut app.state.projects[0];
+        let agent = project.agent_mut(worker).unwrap();
+        agent.ready = true;
+        assert!(agent.inbox.is_empty());
+        assert!(!review::wants_look(
+            &project.cards[0],
+            project.agent(worker)
+        ));
+        // A failing check asks nobody to fix it.
+        pr.checks_total = 1;
+        pr.checks_failed = 1;
+        let _ = app.on_prs(0, 0, &[pr]);
+        let project = &app.state.projects[0];
+        assert!(project.agent(worker).unwrap().inbox.is_empty());
+        assert_eq!(project.cards[0].fix_attempts, 0);
     }
 
     #[test]

@@ -141,12 +141,12 @@ pub fn finish(
         .agent(from)
         .map_or("", |a| a.name.as_str())
         .to_owned();
-    // The app must not start a cancelled issue again.
-    if outcome == Outcome::Cancelled {
-        queue::cancel(project, id);
-    }
+    // The app must not start a cancelled issue again. Whether this cancelled
+    // it is kept, so that reopening can take that back.
+    let ours = outcome == Outcome::Cancelled && queue::cancel(project, id);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.needs_user = false;
+        card.reopen_issue = ours;
         card.updated = now();
         let word = outcome.word().to_lowercase();
         record(
@@ -195,11 +195,15 @@ pub fn reopen(project: &mut Project, from: AgentId, id: u64, reason: &str) -> Re
     }
     let worker = worker.id;
     let reason = note("reason", reason)?;
+    if queue::taken_over(project, id) {
+        return Err(format!("The task of card {id} has a newer attempt."));
+    }
     let by = project
         .agent(from)
         .map_or("", |a| a.name.as_str())
         .to_owned();
     queue::reopen(project, id);
+    queue::uncancel(project, id);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.marks.ended = None;
         card.done = false;
@@ -313,5 +317,31 @@ mod tests {
         assert!(saved.as_object_mut().unwrap().remove("marks").is_some());
         let loaded: Card = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded.marks, Marks::default());
+    }
+
+    #[test]
+    fn reopening_a_cancelled_card_takes_the_cancel_back() {
+        let (mut p, id, _, lead) = team();
+        let (repo, issue) = (card(&p, id).repo, card(&p, id).issue.unwrap());
+        p.queue.clear();
+        let cancelled = |p: &Project| p.queue.iter().any(|i| i.issue == issue && i.cancelled);
+        finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
+        assert!(cancelled(&p));
+        reopen(&mut p, lead, id, "needed after all").unwrap();
+        assert!(!cancelled(&p));
+        let item = p.queue.iter().find(|i| i.issue == issue).unwrap();
+        assert_eq!((item.repo, item.card), (repo, Some(id)));
+    }
+
+    #[test]
+    fn a_newer_attempt_blocks_reopening() {
+        let (mut p, id, _, lead) = team();
+        finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
+        let mut newer = card(&p, id).clone();
+        newer.id = 9999;
+        newer.marks = Marks::default();
+        p.cards.push(newer);
+        let why = reopen(&mut p, lead, id, "again").unwrap_err();
+        assert!(why.contains("newer attempt"), "{why}");
     }
 }

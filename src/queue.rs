@@ -156,6 +156,38 @@ pub fn reopen(project: &mut Project, card_id: u64) {
     }
 }
 
+/// Is there another card that works, or worked, on this card's issue and was
+/// not dropped?
+pub fn taken_over(project: &Project, card_id: u64) -> bool {
+    let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
+        return false;
+    };
+    card.issue.is_some()
+        && project.cards.iter().any(|other| {
+            other.id != card_id
+                && other.repo == card.repo
+                && other.issue == card.issue
+                && live(project, other)
+        })
+}
+
+/// Takes back the cancel that ending this card made.
+pub fn uncancel(project: &mut Project, card_id: u64) {
+    let Some(card) = project.cards.iter_mut().find(|c| c.id == card_id) else {
+        return;
+    };
+    let (repo, issue) = (card.repo, card.issue);
+    if !std::mem::take(&mut card.reopen_issue) {
+        return;
+    }
+    for item in &mut project.queue {
+        if item.repo == repo && Some(item.issue) == issue {
+            item.cancelled = false;
+            item.card = Some(card_id);
+        }
+    }
+}
+
 /// Is this card an old attempt? Its reports and results no longer count.
 pub fn stale(project: &Project, card_id: u64) -> bool {
     let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
@@ -293,7 +325,7 @@ fn slots(project: &Project) -> Slots {
             let Role::Worker { repo, card } = agent.role else {
                 return None;
             };
-            if project.archived(agent) {
+            if project.archived(agent) || project.rests(agent) {
                 return None;
             }
             let failed = project
@@ -430,12 +462,12 @@ pub fn merged(project: &mut Project, repo: usize, issue: u64, title: &str) {
 
 /// The user cancelled the task on this card. Cancelling a leftover card does
 /// not cancel an issue that another worker has now.
-pub fn cancel(project: &mut Project, card_id: u64) {
+pub fn cancel(project: &mut Project, card_id: u64) -> bool {
     let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
-        return;
+        return false;
     };
     let Some(issue) = card.issue else {
-        return;
+        return false;
     };
     let (repo, title) = (card.repo, card.title.clone());
     let replaced = project.cards.iter().any(|other| {
@@ -445,11 +477,13 @@ pub fn cancel(project: &mut Project, card_id: u64) {
             && live(project, other)
     });
     if replaced {
-        return;
+        return false;
     }
     let mut known = false;
+    let mut new = false;
     for item in &mut project.queue {
         if item.repo == repo && item.issue == issue {
+            new |= !item.cancelled;
             item.cancelled = true;
             known = true;
         }
@@ -464,6 +498,7 @@ pub fn cancel(project: &mut Project, card_id: u64) {
             ..Item::default()
         });
     }
+    new || !known
 }
 
 /// Why a waiting item can never start as things are, in plain words.
@@ -766,6 +801,28 @@ mod tests {
         let worker = &mut project.agents[0];
         worker.needs_user = false;
         crate::resume::user_stopped(worker);
+        assert_eq!(slots(&project).total, 1);
+    }
+
+    #[test]
+    fn an_ended_worker_holds_no_slot() {
+        let mut project = crate::demo::state().projects.remove(0);
+        project.max_running = 1;
+        project
+            .agents
+            .retain(|a| matches!(a.role, Role::Worker { .. }));
+        project.agents.truncate(1);
+        let id = project.agents[0].id;
+        // Ended before its folder was made.
+        project.agents[0].ready = false;
+        project.agents[0].busy = false;
+        assert_eq!(slots(&project).total, 0);
+        let card = project.cards.iter_mut().find(|c| c.worker == id).unwrap();
+        card.marks.ended = Some(crate::card_tools::Ended {
+            outcome: crate::card_tools::Outcome::Failed,
+            summary: "x".to_owned(),
+            column: 5,
+        });
         assert_eq!(slots(&project).total, 1);
     }
 
