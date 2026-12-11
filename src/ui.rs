@@ -3798,6 +3798,14 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 stepper(project.max_running.to_string(), Message::Parallel),
             ),
             setting(
+                "Heartbeat",
+                "Minutes a team lead may be idle while work is open before the app wakes it with a short status. 0 turns it off.",
+                stepper(
+                    project.heartbeat_minutes.to_string(),
+                    Message::HeartbeatMinutes
+                ),
+            ),
+            setting(
                 "Remove this project",
                 "Removes it from Sugento only. Your repos, branches and pull requests are not touched.",
                 button(labeled(Icon::Trash, delete_label, Color::BLACK))

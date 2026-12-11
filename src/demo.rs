@@ -38,6 +38,7 @@ pub fn state() -> State {
         next_id: 0,
         max_running: 5,
         max_fix: 3,
+        heartbeat_minutes: crate::heartbeat::default_minutes(),
         lanes: crate::model::default_lanes(),
     };
 

@@ -305,6 +305,10 @@ pub struct Project {
     /// card goes to "Your call".
     #[serde(default = "default_fix_tries")]
     pub max_fix: u32,
+    /// Minutes a lead may be quiet while work is open before the app wakes
+    /// it. 0 is off.
+    #[serde(default = "crate::heartbeat::default_minutes")]
+    pub heartbeat_minutes: u32,
     /// The board's columns: their order, names, and which are shown.
     #[serde(default = "default_lanes")]
     pub lanes: Vec<LaneSetup>,
@@ -597,6 +601,7 @@ mod lane_tests {
             next_id: 0,
             max_running: 5,
             max_fix: 3,
+            heartbeat_minutes: crate::heartbeat::default_minutes(),
             lanes,
         };
         project.ensure_lanes();

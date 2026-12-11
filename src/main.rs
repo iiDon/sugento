@@ -8,6 +8,7 @@
 mod actions;
 mod demo;
 mod github;
+mod heartbeat;
 mod icons;
 mod map;
 mod model;
@@ -369,6 +370,9 @@ pub enum Message {
     /// Change how many workers one repo's lead may run at once.
     RepoWorkers(usize, i32),
     FixTries(i32),
+    /// Change the minutes of quiet before a heartbeat.
+    HeartbeatMinutes(i32),
+    HeartbeatIssues(usize, usize, Result<Vec<github::Issue>, String>),
     Zoom(i32),
     AddRepo,
     RepoAdded(Option<PathBuf>),
@@ -606,6 +610,8 @@ pub struct App {
     turns: HashMap<(usize, AgentId), Turn>,
     /// Number of the last turn started, so every turn has its own.
     last_turn: u64,
+    /// Since when each lead has been quiet.
+    quiet: heartbeat::Quiet,
     /// `--demo`: sample data, nothing runs and nothing is saved.
     demo: bool,
 }
@@ -683,6 +689,7 @@ impl App {
             moved: HashMap::new(),
             started: Instant::now(),
             demo_step: 0,
+            quiet: heartbeat::Quiet::default(),
             turns: HashMap::new(),
             last_turn: 0,
             demo,
@@ -1623,7 +1630,7 @@ impl App {
                     return Task::perform(usage::fetch(), Message::Usage);
                 }
                 if self.ticks.is_multiple_of(self.poll_ticks()) && !self.demo {
-                    return self.poll_all();
+                    return Task::batch([self.poll_all(), self.heartbeat()]);
                 }
                 Task::none()
             }
@@ -2122,6 +2129,10 @@ impl App {
             Message::FixTries(step) => self.edit_project(|p| {
                 p.max_fix = (p.max_fix as i32 + step).clamp(0, 10) as u32;
             }),
+            Message::HeartbeatMinutes(step) => self.edit_project(|p| {
+                p.heartbeat_minutes = (p.heartbeat_minutes as i32 + step).clamp(0, 120) as u32;
+            }),
+            Message::HeartbeatIssues(pi, repo, found) => self.heartbeat_issues(pi, repo, found),
             Message::LaneTitle(index, title) => self.edit_project(|p| {
                 if let Some(lane) = p.lanes.get_mut(index) {
                     lane.title = title;
@@ -3398,6 +3409,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         next_id: 0,
         max_running: 5,
         max_fix: 3,
+        heartbeat_minutes: crate::heartbeat::default_minutes(),
         lanes: model::default_lanes(),
     };
     let chief_id = project.next();
