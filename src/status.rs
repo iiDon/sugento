@@ -364,7 +364,7 @@ fn card_facts<'a>(card: &'a Card, worker: Option<&'a Agent>) -> Facts<'a> {
     facts.setting_up = worker.is_some_and(|a| !a.ready);
     facts.task = true;
     facts.pr = card.pr.as_ref();
-    facts.done = card.done || card.finished == Some(true);
+    facts.done = card.is_finished();
     facts.done_at = card.updated;
     facts
 }
@@ -498,8 +498,7 @@ pub fn folders(project: &Project) -> Vec<(PathBuf, PathBuf)> {
 /// a card can be closed.
 fn unfinished(project: &Project, card: &Card) -> bool {
     !card.merged
-        && !card.done
-        && card.finished != Some(true)
+        && !card.is_finished()
         && card.pr.as_ref().is_none_or(|pr| pr.state != "MERGED")
         && !card.worktree.as_os_str().is_empty()
         // A folder that is still being made is not "removed".
