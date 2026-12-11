@@ -4416,6 +4416,8 @@ impl App {
                     project: pi,
                     chief,
                     lead,
+                    name,
+                    account,
                     result,
                 } => {
                     self.github_busy = false;
@@ -4427,6 +4429,13 @@ impl App {
                     else {
                         continue;
                     };
+                    // The notice, also in Autopilot where nobody clicked.
+                    let owner = account.map_or(String::new(), |a| format!(" under {a}"));
+                    let notice = match &result {
+                        Ok(()) => format!("Created the private GitHub repo {name}{owner}."),
+                        Err(_) => format!("The private GitHub repo {name}{owner} was not created."),
+                    };
+                    agent.push(Who::System, notice);
                     let news = match result {
                         Ok(()) => format!(
                             "The private GitHub repo of `{lead}` was made and the first commit pushed (origin)."
@@ -4478,11 +4487,23 @@ impl App {
             let (gh, events, folder) = (self.gh.clone(), self.repo_events.0.clone(), path.clone());
             let lead = lead.clone();
             std::thread::spawn(move || {
-                let result = add_repo::publish(&gh, &folder);
+                // Every GitHub repo is shown with its name and owner; without
+                // a readable owner nothing is made.
+                let name = folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let account = add_repo::account(&gh, folder.parent().unwrap_or(&folder));
+                let result = match &account {
+                    Ok(_) => add_repo::publish(&gh, &folder),
+                    Err(why) => Err(format!("the GitHub account could not be read: {why}")),
+                };
                 let _ = events.send(add_repo::Event::Published {
                     project: pi,
                     chief,
                     lead,
+                    name,
+                    account: account.ok(),
                     result,
                 });
             });
@@ -6622,10 +6643,22 @@ pub(crate) mod tests {
             pump(&mut app, |app| !app.github_busy);
             assert_eq!(app.github_auto, 1);
             let calls = calls.lock().unwrap();
-            assert_eq!(calls.len(), 1, "{label}");
-            assert!(calls[0].contains(&"--private".to_owned()));
-            assert!(calls[0].ends_with(&["--".to_owned(), "admin".to_owned()]));
+            // The owner is read first, then the repo is made.
+            assert_eq!(calls.len(), 2, "{label}");
+            assert_eq!(calls[0][0], "api");
+            assert!(calls[1].contains(&"--private".to_owned()));
+            assert!(calls[1].ends_with(&["--".to_owned(), "admin".to_owned()]));
             let agent = app.state.projects[0].agent(chief).unwrap();
+            // Nobody clicked, so the chat says what was made and under whom.
+            let notice = &agent.transcript.last().unwrap().text;
+            if made.is_ok() {
+                assert_eq!(notice, "Created the private GitHub repo admin under octo.");
+            } else {
+                assert!(
+                    notice.contains("admin under octo was not created"),
+                    "{notice}"
+                );
+            }
             let news = agent.inbox.back().unwrap();
             if made.is_ok() {
                 assert!(news.contains("was made"), "{news}");
@@ -6636,6 +6669,32 @@ pub(crate) mod tests {
             }
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn autopilot_makes_no_github_repo_when_the_owner_is_unknown() {
+        let (mut app, root, chief) = repo_app("gh-owner", model::Mode::Autopilot);
+        let calls = GhCalls::default();
+        let log = calls.clone();
+        app.gh = std::sync::Arc::new(move |_, args| {
+            log.lock().unwrap().push(args.to_vec());
+            Err("not logged in".to_owned())
+        });
+        let _ = app.apply_actions(0, chief, github_block(""));
+        pump(&mut app, |app| !app.github_busy);
+        // Only the owner was asked; the local repo stays.
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(added_lead(&app).is_some());
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        assert!(
+            agent
+                .transcript
+                .last()
+                .unwrap()
+                .text
+                .contains("was not created")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

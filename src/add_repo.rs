@@ -56,6 +56,9 @@ pub enum Event {
         project: usize,
         chief: AgentId,
         lead: String,
+        /// The GitHub repo's name and the account it was made under.
+        name: String,
+        account: Option<String>,
         result: Result<(), String>,
     },
 }
@@ -257,12 +260,16 @@ pub fn real_gh() -> Gh {
 }
 
 /// A GitHub repo name: plain characters, not starting with a dash (`gh` would
-/// read that as an option), not long.
+/// read that as an option) or a dot, not long.
 pub fn github_name(name: &str) -> Result<(), String> {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    if name.is_empty() || name.len() > 100 || name.starts_with('-') || !name.chars().all(plain) {
+    if name.is_empty()
+        || name.len() > 100
+        || name.starts_with(['-', '.'])
+        || !name.chars().all(plain)
+    {
         return Err(format!(
-            "`{name}` cannot be a GitHub repo name: use up to 100 letters, digits, `-`, `_` or `.`, and do not start with `-`."
+            "`{name}` cannot be a GitHub repo name: use up to 100 letters, digits, `-`, `_` or `.`, and do not start with `-` or `.`."
         ));
     }
     Ok(())
@@ -480,7 +487,17 @@ pub(crate) mod tests {
 
     #[test]
     fn github_names_are_plain_and_never_start_with_a_dash() {
-        for bad in ["", "-x", "--help", "a b", "a/b", "é", &"a".repeat(101)] {
+        for bad in [
+            "",
+            "-x",
+            "--help",
+            ".x",
+            ".",
+            "a b",
+            "a/b",
+            "é",
+            &"a".repeat(101),
+        ] {
             assert!(github_name(bad).is_err(), "{bad:?}");
         }
         for good in ["admin", "api_v2.0", "My-App", &"a".repeat(100)] {
