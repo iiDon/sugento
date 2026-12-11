@@ -832,11 +832,20 @@ impl Project {
         )
     }
 
-    /// The open card a text names: "card #12", or its exact title.
+    /// The open card a text names: "card #12" (not inside another word, and
+    /// the whole number), else the longest exact title in it. Two titles of
+    /// the same length name nothing.
     pub fn card_named(&self, text: &str) -> Option<u64> {
         let lower = text.to_lowercase();
         let open = || self.cards.iter().filter(|c| !c.is_over());
         let by_number = lower.match_indices("card #").find_map(|(at, tag)| {
+            if lower[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+            {
+                return None;
+            }
             let digits: String = lower[at + tag.len()..]
                 .chars()
                 .take_while(char::is_ascii_digit)
@@ -845,10 +854,17 @@ impl Project {
             open().find(|c| c.id == id).map(|c| c.id)
         });
         by_number.or_else(|| {
-            open()
-                .filter(|c| c.title.chars().count() >= 6)
-                .find(|c| lower.contains(&c.title.to_lowercase()))
-                .map(|c| c.id)
+            let named: Vec<(usize, u64)> = open()
+                .map(|c| (c.title.to_lowercase(), c.id))
+                .filter(|(t, _)| t.chars().count() >= 6 && lower.contains(t.as_str()))
+                .map(|(t, id)| (t.chars().count(), id))
+                .collect();
+            let longest = named.iter().map(|n| n.0).max()?;
+            let mut best = named.iter().filter(|n| n.0 == longest);
+            match (best.next(), best.next()) {
+                (Some(&(_, id)), None) => Some(id),
+                _ => None,
+            }
         })
     }
 
