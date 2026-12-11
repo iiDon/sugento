@@ -1238,6 +1238,7 @@ fn a_user_stop_keeps_held_messages_unsent() {
     assert!(agent.stopped_by_user);
     assert_eq!(agent.held.len(), 1);
     assert!(agent.inbox.is_empty());
+}
 
 /// A sent message shows its images as thumbnails, not as "Attached image"
 /// lines. Saves snapshots when SUGENTO_EVIDENCE names a folder.
