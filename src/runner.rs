@@ -552,6 +552,10 @@ mod tests {
         let at = args.iter().position(|a| *a == "--mcp-config").unwrap();
         let files = [attach.project.unwrap(), attach.config];
         assert_eq!(args[at + 1..], files.map(|f| f.into_os_string()));
+        assert_eq!(
+            args.iter().filter(|a| *a == &"--strict-mcp-config").count(),
+            1
+        );
         assert!(
             command
                 .get_envs()
