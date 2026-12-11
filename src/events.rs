@@ -1,7 +1,7 @@
 //! The app itself tells the repo's lead and the orchestrator what happened,
 //! so no agent has to poll.
 
-use crate::model::{AgentId, Column, PrInfo, Project};
+use crate::model::{AgentId, Kind, PrInfo, Project};
 
 /// How long a worker that did not say "done" is left alone before it counts
 /// as finished without a PR. A poll that started before it opened one may
@@ -135,8 +135,8 @@ fn found(project: &Project, repo: usize, prs: &[PrInfo], now: u64) -> Vec<(u64, 
                 && crate::resume::may_start(worker)
                 // One finished by its report alone: the lead has that report.
                 && (card.done || !card.is_finished())
-                && (card.column == Column::NeedsYou
-                    || card.done && card.column == Column::Ready)
+                && (card.kind == Kind::NeedsYou
+                    || card.done && card.kind == Kind::Ready)
                 && (card.done || now >= card.updated + SETTLE) =>
             {
                 Event::NoPr {
@@ -196,7 +196,7 @@ mod tests {
             worker: WORKER,
             issue: None,
             pr: None,
-            column: Column::Working,
+            kind: Kind::Working,
             label: String::new(),
             updated: 1000,
             needs_user: false,
@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn a_worker_the_user_stopped_is_not_reported_as_without_a_pr() {
         let mut project = project();
-        project.cards[0].column = Column::NeedsYou;
+        project.cards[0].kind = Kind::NeedsYou;
         crate::resume::user_stopped(&mut project.agents[2]);
         after_poll(&mut project, 0, &[], 3000);
         told(&project, &[]);
@@ -340,9 +340,9 @@ mod tests {
 
     #[test]
     fn a_task_finished_by_report_is_not_told_as_without_a_pr() {
-        for column in [Column::NeedsYou, Column::Ready] {
+        for column in [Kind::NeedsYou, Kind::Ready] {
             let mut project = project();
-            project.cards[0].column = column;
+            project.cards[0].kind = column;
             project.cards[0].finished = Some(true);
             after_poll(&mut project, 0, &[], 1000 + SETTLE);
             told(&project, &[]);
@@ -354,7 +354,7 @@ mod tests {
         let mut project = project();
         // Still working.
         after_poll(&mut project, 0, &[], 2000);
-        project.cards[0].column = Column::NeedsYou;
+        project.cards[0].kind = Kind::NeedsYou;
         // Just stopped: an older poll may be the one that answered.
         after_poll(&mut project, 0, &[], 1000 + SETTLE - 1);
         // There is a pull request after all.
