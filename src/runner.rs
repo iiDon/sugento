@@ -567,6 +567,17 @@ mod tests {
     /// The Claude command of one turn, as text. `role` None means no Sugento
     /// server (reviewer and helper turns, or any role with SUGENTO_MCP off).
     fn claude_args(role: Option<crate::model::Role>, full_access: bool) -> Vec<String> {
+        claude_args_with(role, full_access, None, false)
+    }
+
+    /// Same, for a resumed turn and/or a worker whose repo `.mcp.json` was
+    /// approved (so a project file comes before ours).
+    fn claude_args_with(
+        role: Option<crate::model::Role>,
+        full_access: bool,
+        session: Option<&str>,
+        project: bool,
+    ) -> Vec<String> {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let folder =
@@ -577,13 +588,19 @@ mod tests {
             agent: 1,
             turn: 1,
         };
-        let mcp = role.map(|role| server.pass(owner, role).unwrap().attach());
+        let mcp = role.map(|role| {
+            let mut pass = server.pass(owner, role).unwrap();
+            if project {
+                pass.add_project("{}").unwrap();
+            }
+            pass.attach()
+        });
         let request = TurnRequest {
             provider: Provider::Claude,
             model: "m".to_owned(),
             effort: String::new(),
             cwd: std::env::temp_dir(),
-            session: None,
+            session: session.map(str::to_owned),
             prompt: String::new(),
             full_access,
             mcp,
@@ -609,6 +626,70 @@ mod tests {
         } else {
             assert_eq!(args[at + 1..], [r#"{"mcpServers":{}}"#.to_owned()]);
         }
+    }
+
+    #[test]
+    fn a_resumed_turn_is_strict() {
+        let role = crate::model::Role::Worker { repo: 0, card: 1 };
+        assert_strict(
+            &claude_args_with(Some(role), false, Some("s1"), false),
+            true,
+        );
+        assert_strict(&claude_args_with(None, false, Some("s1"), false), false);
+    }
+
+    #[test]
+    fn a_worker_with_an_approved_project_file_is_strict() {
+        let role = crate::model::Role::Worker { repo: 0, card: 1 };
+        for full in [true, false] {
+            let args = claude_args_with(Some(role.clone()), full, None, true);
+            assert_strict(&args, true);
+            let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+            assert_eq!(args.len() - at - 1, 2, "project file and ours: {args:?}");
+        }
+    }
+
+    /// Nothing else may start `claude`: a caller that did would skip the
+    /// strict flag. Only `claude_command` may name the program.
+    #[test]
+    fn only_claude_command_starts_claude() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    // Only code before the test module counts.
+                    let code = text.split("#[cfg(test)]").next().unwrap_or("");
+                    for (n, line) in code.lines().enumerate() {
+                        let starts = line.contains("Command::new(\"claude\")")
+                            || line.contains("Command::new(\"claude.");
+                        if starts
+                            && !(path.ends_with("runner.rs") && line.contains("let mut command"))
+                        {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "claude started outside claude_command: {found:?}"
+        );
+        // Inside runner.rs it is named once, in claude_command.
+        let runner = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runner.rs"),
+        )
+        .unwrap();
+        let code = runner.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches("Command::new(\"claude\")").count(), 1);
     }
 
     #[test]
