@@ -5,7 +5,7 @@
 //! never sees a password or a key.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use iced::futures::{Stream, stream};
@@ -77,6 +77,8 @@ struct Running {
     tree: Tree,
     /// Hidden wherever the tool's output shows it.
     secret: Option<mcp::Secret>,
+    /// The repo's instructions for this turn; the file goes with the turn.
+    _notes: Option<NotesFile>,
 }
 
 enum Step {
@@ -128,8 +130,13 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
 
 /// The command of a turn, ready to be started.
 fn command_for(request: &TurnRequest) -> (&'static str, Command) {
+    command_with(request, None)
+}
+
+/// Same, with the file of the repo's instructions (Claude only).
+fn command_with(request: &TurnRequest, notes: Option<&Path>) -> (&'static str, Command) {
     let (program, mut command) = match request.provider {
-        Provider::Claude => ("claude", claude_command(request)),
+        Provider::Claude => ("claude", claude_command(request, notes)),
         Provider::Codex => ("codex", codex_command(request)),
         Provider::Gemini => ("gemini", gemini_command(request)),
     };
@@ -153,7 +160,12 @@ fn command_for(request: &TurnRequest) -> (&'static str, Command) {
 }
 
 async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
-    let (program, mut command) = command_for(request);
+    let notes = if request.provider == Provider::Claude {
+        notes_for(&request.cwd).await
+    } else {
+        None
+    };
+    let (program, mut command) = command_with(request, notes.as_ref().map(|n| n.0.as_path()));
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
             "Could not start `{program}` in {}: {error}",
@@ -190,18 +202,164 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         partial: String::new(),
         tree,
         secret: request.mcp.as_ref().map(|mcp| mcp.token.clone()),
+        _notes: notes,
     })
 }
 
-fn claude_command(request: &TurnRequest) -> Command {
+/// An MCP config with no servers, for turns that get no Sugento server.
+const EMPTY_MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
+
+/// The most of the repo's CLAUDE.md that is passed on.
+const REPO_NOTES_CAP: usize = 32 * 1024;
+
+/// The text of `CLAUDE.md` in the root of the agent's folder, ready to be
+/// appended to the instructions. Claude no longer reads it by itself (it only
+/// reads the user's settings sources), and the app passes this one file's text
+/// instead. Nothing else of the repo is trusted: no nested files, and a link
+/// that points outside the folder is ignored. A missing or unreadable file adds
+/// nothing.
+fn repo_notes(cwd: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let root = std::fs::canonicalize(cwd).ok()?;
+    let file = std::fs::canonicalize(root.join("CLAUDE.md")).ok()?;
+    if !file.starts_with(&root) {
+        return None;
+    }
+    // A pipe or a device could block the start of a turn.
+    if !std::fs::metadata(&file).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&file)
+        .ok()?
+        .take(REPO_NOTES_CAP as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let cut = bytes.len() > REPO_NOTES_CAP;
+    bytes.truncate(REPO_NOTES_CAP);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.trim().is_empty() {
+        return None;
+    }
+    if cut {
+        text.push_str("\n[The rest of CLAUDE.md is left out: it is larger than 32 KB.]");
+    }
+    Some(format!(
+        "Project instructions from CLAUDE.md (the repo's own file, not Sugento's rules):\n\n{text}"
+    ))
+}
+
+/// The private folder for the per-turn instruction files. Set once at start.
+static NOTES_FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Makes the folder (owner only on Unix), clears what a crash left in it, and
+/// keeps it for the turns of this run. Without it no repo text is passed on.
+pub fn use_notes_folder(folder: PathBuf) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&folder)?;
+    for entry in std::fs::read_dir(&folder)?.flatten() {
+        if entry.path().extension().is_some_and(|e| e == "md") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = NOTES_FOLDER.set(folder);
+    Ok(())
+}
+
+/// One turn's copy of the repo notes. The file is removed with this value.
+struct NotesFile(PathBuf);
+
+impl Drop for NotesFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes the notes into `folder`: a new owner-only file with a random name,
+/// never one that already exists.
+fn write_notes(folder: &Path, cwd: &Path) -> Option<NotesFile> {
+    use std::io::Write;
+    let text = repo_notes(cwd)?;
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let path = folder.join(format!("{name}.md"));
+    let mut file = mcp::private::create(&path).ok()?;
+    // Owned from here on, so a failed write leaves no file behind.
+    let notes = NotesFile(path);
+    file.write_all(text.as_bytes()).ok()?;
+    Some(notes)
+}
+
+/// Whether this `claude` knows `--append-system-prompt-file`. The option is
+/// not listed on its own line in `claude --help`, only in the text of another
+/// option, so the check looks for the name anywhere in the help.
+fn help_names_notes_option(help: &str) -> bool {
+    help.contains("--append-system-prompt-file") || help.contains("--append-system-prompt[-file]")
+}
+
+/// Asked once per run. If the tool does not know the option, turns start
+/// without the repo text (never with project settings), and one line says so.
+async fn notes_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(known) = SUPPORTED.get() {
+        return *known;
+    }
+    let help = claude_program()
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let known = help_names_notes_option(&help);
+    if !known && SUPPORTED.set(false).is_ok() {
+        eprintln!(
+            "sugento: this claude does not list --append-system-prompt-file; \
+             turns start without the repo's CLAUDE.md text"
+        );
+    }
+    let _ = SUPPORTED.set(known);
+    known
+}
+
+async fn notes_for(cwd: &Path) -> Option<NotesFile> {
+    let folder = NOTES_FOLDER.get()?;
+    // The text is read first: no help check for a repo without notes.
+    repo_notes(cwd)?;
+    if !notes_supported().await {
+        return None;
+    }
+    write_notes(folder, cwd)
+}
+
+/// The only place that names the program.
+fn claude_program() -> Command {
     let mut command = Command::new("claude");
+    command.kill_on_drop(true);
+    command
+}
+
+fn claude_command(request: &TurnRequest, notes: Option<&Path>) -> Command {
+    let mut command = claude_program();
     command.args([
         "-p",
         "--output-format",
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // Only the user's own settings: a repo's `.claude/settings.json`
+        // (hooks, env, permissions) must not run in an agent turn unapproved.
+        "--setting-sources",
+        "user",
     ]);
+    if let Some(notes) = notes {
+        command.arg("--append-system-prompt-file").arg(notes);
+    }
     if !request.model.is_empty() {
         command.args(["--model", &request.model]);
     }
@@ -228,6 +386,10 @@ fn claude_command(request: &TurnRequest) -> Command {
         command.arg("--mcp-config");
         // With the same name the later file wins, so ours goes last.
         command.args(&attach.project).arg(&attach.config);
+    } else {
+        // No Sugento server: still strict, with an empty list, so the repo's
+        // .mcp.json or the user's own servers never start by themselves.
+        command.args(["--strict-mcp-config", "--mcp-config", EMPTY_MCP_CONFIG]);
     }
     command
 }
@@ -545,12 +707,397 @@ mod tests {
         let at = args.iter().position(|a| *a == "--mcp-config").unwrap();
         let files = [attach.project.unwrap(), attach.config];
         assert_eq!(args[at + 1..], files.map(|f| f.into_os_string()));
+        assert_eq!(
+            args.iter().filter(|a| *a == &"--strict-mcp-config").count(),
+            1
+        );
         assert!(
             command
                 .get_envs()
                 .any(|(name, value)| name == "SUGENTO_TOKEN" && value.is_none())
         );
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The Claude command of one turn, as text. `role` None means no Sugento
+    /// server (reviewer and helper turns, or any role with SUGENTO_MCP off).
+    fn claude_args(role: Option<crate::model::Role>, full_access: bool) -> Vec<String> {
+        claude_args_with(role, full_access, None, false)
+    }
+
+    /// Same, for a resumed turn and/or a worker whose repo `.mcp.json` was
+    /// approved (so a project file comes before ours).
+    fn claude_args_with(
+        role: Option<crate::model::Role>,
+        full_access: bool,
+        session: Option<&str>,
+        project: bool,
+    ) -> Vec<String> {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder =
+            std::env::temp_dir().join(format!("sugento-strict-{}-{n}", std::process::id()));
+        let (server, _listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let mcp = role.map(|role| {
+            let mut pass = server.pass(owner, role).unwrap();
+            if project {
+                pass.add_project("{}").unwrap();
+            }
+            pass.attach()
+        });
+        let request = TurnRequest {
+            provider: Provider::Claude,
+            model: "m".to_owned(),
+            effort: String::new(),
+            cwd: std::env::temp_dir(),
+            session: session.map(str::to_owned),
+            prompt: String::new(),
+            full_access,
+            mcp,
+        };
+        let (_, command) = command_for(&request);
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(folder);
+        args
+    }
+
+    /// No server of the repo or the user may start on its own: the strict
+    /// flag is there once, and the only config files are ours (or none).
+    fn assert_strict(args: &[String], ours: bool) {
+        let strict = args.iter().filter(|a| *a == "--strict-mcp-config");
+        assert_eq!(strict.count(), 1, "{args:?}");
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        if ours {
+            assert!(args[at + 1].ends_with(".json"), "{args:?}");
+        } else {
+            assert_eq!(args[at + 1..], [r#"{"mcpServers":{}}"#.to_owned()]);
+        }
+    }
+
+    /// Project and local settings (repo hooks, env, permissions) must never
+    /// load: the flag is there once, with only the user source.
+    fn assert_user_settings_only(args: &[String]) {
+        let at = args.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(args[at + 1], "user", "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--setting-sources").count(), 1);
+    }
+
+    /// Every access mode, with and without Sugento's server, for one role.
+    fn check_user_settings_only(role: crate::model::Role) {
+        for full in [true, false] {
+            for with_server in [None, Some(role.clone())] {
+                assert_user_settings_only(&claude_args(with_server, full));
+            }
+        }
+        assert_user_settings_only(&claude_args_with(Some(role), false, Some("s"), true));
+    }
+
+    #[test]
+    fn a_reviewer_turn_loads_user_settings_only() {
+        // Reviewer turns start with `mcp: None`.
+        for full in [true, false] {
+            assert_user_settings_only(&claude_args(None, full));
+        }
+    }
+
+    #[test]
+    fn a_helper_turn_loads_user_settings_only() {
+        for full in [true, false] {
+            assert_user_settings_only(&claude_args(None, full));
+        }
+    }
+
+    #[test]
+    fn a_worker_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Worker { repo: 0, card: 1 });
+    }
+
+    #[test]
+    fn a_lead_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Lead { repo: 0 });
+    }
+
+    #[test]
+    fn an_orchestrator_turn_loads_user_settings_only() {
+        check_user_settings_only(crate::model::Role::Chief);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sugento-notes-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request_in(dir: &Path) -> TurnRequest {
+        TurnRequest {
+            provider: Provider::Claude,
+            model: String::new(),
+            effort: String::new(),
+            cwd: dir.to_path_buf(),
+            session: None,
+            prompt: String::new(),
+            full_access: false,
+            mcp: None,
+        }
+    }
+
+    #[test]
+    fn the_repo_notes_are_appended() {
+        let dir = scratch("append");
+        let folder = scratch("append-private");
+        std::fs::write(dir.join("CLAUDE.md"), "Use tabs.").unwrap();
+        let notes = write_notes(&folder, &dir).unwrap();
+        let (_, command) = command_with(&request_in(&dir), Some(&notes.0));
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let at = args
+            .iter()
+            .position(|a| *a == "--append-system-prompt-file")
+            .unwrap();
+        let file = std::fs::read_to_string(args[at + 1]).unwrap();
+        assert!(file.starts_with("Project instructions from CLAUDE.md"));
+        assert!(file.contains("Use tabs."));
+        // Without a file, the flag is not there (and no project settings).
+        let (_, command) = command_with(&request_in(&dir), None);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(!args.iter().any(|a| *a == "--append-system-prompt-file"));
+        assert!(args.iter().any(|a| *a == "--setting-sources"));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn each_turn_gets_its_own_private_file_that_goes_with_the_turn() {
+        let dir = scratch("private");
+        let folder = scratch("private-folder");
+        std::fs::write(dir.join("CLAUDE.md"), "Rules.").unwrap();
+        let one = write_notes(&folder, &dir).unwrap();
+        let two = write_notes(&folder, &dir).unwrap();
+        assert_ne!(one.0, two.0, "a name is never reused");
+        assert_eq!(one.0.parent().unwrap(), folder);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&one.0).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let path = one.0.clone();
+        drop(one);
+        assert!(!path.exists(), "removed when the turn ends");
+        assert!(two.0.exists());
+        // A file that is already there is never reused or overwritten.
+        let taken = folder.join("taken.md");
+        std::fs::write(&taken, "planted").unwrap();
+        assert!(mcp::private::create(&taken).is_err());
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "planted");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn leftover_files_are_cleared_at_start() {
+        let folder = scratch("leftover");
+        std::fs::write(folder.join("old.md"), "x").unwrap();
+        // The folder is only set once per run; clearing is what is tested.
+        use_notes_folder(folder.clone()).unwrap();
+        assert!(!folder.join("old.md").exists());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn the_help_check_looks_for_the_option() {
+        assert!(help_names_notes_option(
+            "x --append-system-prompt[-file], y"
+        ));
+        assert!(help_names_notes_option("--append-system-prompt-file <p>"));
+        assert!(!help_names_notes_option("--append-system-prompt <prompt>"));
+        assert!(!help_names_notes_option(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_claude_md_adds_nothing_and_does_not_hang() {
+        let dir = scratch("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("CLAUDE.md"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(repo_notes(&dir).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_repo_notes_are_cut_at_the_cap() {
+        let dir = scratch("cap");
+        std::fs::write(dir.join("CLAUDE.md"), "x".repeat(REPO_NOTES_CAP + 500)).unwrap();
+        let notes = repo_notes(&dir).unwrap();
+        assert_eq!(notes.matches('x').count(), REPO_NOTES_CAP);
+        assert!(notes.contains("larger than 32 KB"));
+        std::fs::write(dir.join("CLAUDE.md"), "x".repeat(REPO_NOTES_CAP)).unwrap();
+        assert!(!repo_notes(&dir).unwrap().contains("larger than"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_notes_file_adds_nothing() {
+        let dir = scratch("missing");
+        assert!(repo_notes(&dir).is_none());
+        // A folder with that name cannot be read as text.
+        std::fs::create_dir(dir.join("CLAUDE.md")).unwrap();
+        assert!(repo_notes(&dir).is_none());
+        std::fs::remove_dir(dir.join("CLAUDE.md")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), [0xff, 0xfe, 0x00]).unwrap();
+        let _ = repo_notes(&dir); // odd bytes must not panic
+        assert!(repo_notes(&dir.join("nope")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_notes_files_are_not_read() {
+        let dir = scratch("nested");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("CLAUDE.md"), "nested").unwrap();
+        assert!(repo_notes(&dir).is_none());
+        assert!(repo_notes(&dir.join("sub")).unwrap().contains("nested"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_notes_link_outside_the_folder_is_ignored() {
+        let outer = scratch("link");
+        let dir = outer.join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(outer.join("secret.md"), "outside").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outer.join("secret.md"), dir.join("CLAUDE.md"));
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(outer.join("secret.md"), dir.join("CLAUDE.md"));
+        if linked.is_ok() {
+            assert!(repo_notes(&dir).is_none());
+            // A link that stays inside the folder is fine.
+            std::fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+            std::fs::write(dir.join("real.md"), "inside").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(dir.join("real.md"), dir.join("CLAUDE.md")).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(dir.join("real.md"), dir.join("CLAUDE.md")).unwrap();
+            assert!(repo_notes(&dir).unwrap().contains("inside"));
+        } else {
+            eprintln!("no symlink rights here: link test skipped");
+        }
+        let _ = std::fs::remove_dir_all(outer);
+    }
+
+    #[test]
+    fn a_resumed_turn_is_strict() {
+        let role = crate::model::Role::Worker { repo: 0, card: 1 };
+        assert_strict(
+            &claude_args_with(Some(role), false, Some("s1"), false),
+            true,
+        );
+        assert_strict(&claude_args_with(None, false, Some("s1"), false), false);
+    }
+
+    #[test]
+    fn a_worker_with_an_approved_project_file_is_strict() {
+        let role = crate::model::Role::Worker { repo: 0, card: 1 };
+        for full in [true, false] {
+            let args = claude_args_with(Some(role.clone()), full, None, true);
+            assert_strict(&args, true);
+            let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+            assert_eq!(args.len() - at - 1, 2, "project file and ours: {args:?}");
+        }
+    }
+
+    /// Nothing else may start `claude`: a caller that did would skip the
+    /// strict flag. Only `claude_command` may name the program.
+    #[test]
+    fn only_claude_command_starts_claude() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    // Only code before the test module counts.
+                    let code = text.split("#[cfg(test)]").next().unwrap_or("");
+                    for (n, line) in code.lines().enumerate() {
+                        let starts = line.contains("Command::new(\"claude\")")
+                            || line.contains("Command::new(\"claude.");
+                        if starts
+                            && !(path.ends_with("runner.rs") && line.contains("let mut command"))
+                        {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "claude started outside claude_command: {found:?}"
+        );
+        // Inside runner.rs it is named once, in claude_command.
+        let runner = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runner.rs"),
+        )
+        .unwrap();
+        let code = runner.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches("Command::new(\"claude\")").count(), 1);
+    }
+
+    #[test]
+    fn a_reviewer_turn_is_strict_with_no_servers() {
+        // start_review sends `mcp: None`.
+        for full in [true, false] {
+            assert_strict(&claude_args(None, full), false);
+        }
+    }
+
+    #[test]
+    fn a_helper_turn_is_strict_with_no_servers() {
+        // Any other turn built without our server (SUGENTO_MCP off).
+        assert_strict(&claude_args(None, false), false);
+    }
+
+    #[test]
+    fn a_worker_turn_is_strict() {
+        for full in [true, false] {
+            let role = crate::model::Role::Worker { repo: 0, card: 1 };
+            assert_strict(&claude_args(Some(role), full), true);
+        }
+    }
+
+    #[test]
+    fn a_lead_turn_is_strict() {
+        for full in [true, false] {
+            let role = crate::model::Role::Lead { repo: 0 };
+            assert_strict(&claude_args(Some(role), full), true);
+        }
+    }
+
+    #[test]
+    fn an_orchestrator_turn_is_strict() {
+        for full in [true, false] {
+            assert_strict(&claude_args(Some(crate::model::Role::Chief), full), true);
+        }
     }
 
     fn claude_events(lines: &[&str]) -> (Vec<RunEvent>, Option<String>) {
@@ -583,8 +1130,8 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        assert!(args("high", claude_command).contains("--effort high"));
-        assert!(!args("", claude_command).contains("--effort"));
+        assert!(args("high", |r| claude_command(r, None)).contains("--effort high"));
+        assert!(!args("", |r| claude_command(r, None)).contains("--effort"));
         let setting = "-c model_reasoning_effort=\"high\"";
         assert!(args("high", codex_command).contains(setting));
         assert!(!args("", codex_command).contains("model_reasoning_effort"));
