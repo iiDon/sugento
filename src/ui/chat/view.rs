@@ -9,6 +9,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Fill, Size, Task};
 
+use super::filter::{self, Filter};
 use super::message::{self, Look};
 use super::row::{
     Id, Kind, Party, Quote, Row, live_text, quote as quoted, rows as rows_of, sent as sent_of,
@@ -46,6 +47,8 @@ pub enum Event {
     Jump(Key),
     /// Back to the newest message.
     Latest,
+    /// A click on a chip, to read one conversation.
+    Filter(Filter),
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -61,10 +64,29 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             view.from_end = 0.0;
             scroll_to(0.0)
         }
+        Event::Filter(filter) => {
+            let Some(agent) = app.selected else {
+                return Task::none();
+            };
+            view.narrow(agent, filter);
+            view.jump = None;
+            view.reading = None;
+            view.from_end = 0.0;
+            scroll_to(0.0)
+        }
         Event::Jump(key) => {
             let Some(agent) = app.selected else {
                 return Task::none();
             };
+            // A quoted message that the chip hides is shown in all of the chat.
+            let hidden = shown(app).is_some_and(|(project, agent)| {
+                !List::new(app, project, agent).keys.contains(&key)
+            });
+            let view = &mut app.chat_rows;
+            if hidden {
+                view.narrow(agent, Filter::All);
+                view.reading = None;
+            }
             view.jump = Some(Jump {
                 agent,
                 key,
@@ -216,6 +238,16 @@ pub fn keep(app: &mut App) -> Task<Message> {
 
 /// Keeps the selectable words in step with the chat on screen.
 pub fn sync(app: &mut App) {
+    // A chip whose conversation is gone has no way back: show everything. The
+    // list is only built while a chip is on.
+    let lost = shown(app).and_then(|(project, agent)| {
+        let narrowed = *app.chat_rows.filter_of(agent.id) != Filter::All;
+        let gone = narrowed && List::new(app, project, agent).filter == Filter::All;
+        gone.then_some(agent.id)
+    });
+    if let Some(id) = lost {
+        app.chat_rows.narrow(id, Filter::All);
+    }
     let view = &mut app.chat_rows;
     let found = app
         .state
@@ -466,6 +498,9 @@ struct List<'a> {
     folds: Vec<Option<usize>>,
     items: Vec<Item>,
     keys: Vec<Key>,
+    /// The agents with a chip, and what the chat is narrowed to.
+    partners: Vec<&'a str>,
+    filter: Filter,
 }
 
 impl<'a> List<'a> {
@@ -480,13 +515,32 @@ impl<'a> List<'a> {
         // Mail from before the entries that were dropped has nowhere to go.
         let dropped = entries.first().is_some_and(|entry| entry.id > 1);
         let before = places(entries, &mut sent, dropped);
-        let folds = tools::folds(&rows, agent.busy.then_some(agent.turn_started));
+        let partners = filter::partners(&rows, &sent);
+        // Without its chip a filter could not be left.
+        let filter = match app.chat_rows.filter_of(agent.id) {
+            _ if partners.is_empty() => Filter::All,
+            Filter::With(address) if !partners.contains(&address.as_str()) => Filter::All,
+            filter => filter.clone(),
+        };
+        // One conversation is only its messages: nothing to fold.
+        let folds = if filter == Filter::All {
+            tools::folds(&rows, agent.busy.then_some(agent.turn_started))
+        } else {
+            vec![None; rows.len()]
+        };
         // What the user unfolded is remembered by entry id.
         let opened = |first: usize| {
             let key = entries[first].id as usize | chatlog::TURN;
             app.steps_open.contains(&(agent.id, key))
         };
-        let items = items(&rows, &before, &folds, opened);
+        let mut items = items(&rows, &before, &folds, opened);
+        if filter != Filter::All {
+            items.retain(|item| match *item {
+                Item::Entry(at) => filter.shows(&rows[at]),
+                Item::Sent(at) => filter.shows(&sent[at]),
+                Item::Fold(_) | Item::Steps { .. } => false,
+            });
+        }
         let keys = items
             .iter()
             .map(|item| match *item {
@@ -502,6 +556,8 @@ impl<'a> List<'a> {
             folds,
             items,
             keys,
+            partners,
+            filter,
         }
     }
 
@@ -559,7 +615,13 @@ impl<'a> List<'a> {
         } else {
             Key::Sent(mail)
         };
-        self.keys.contains(&key).then_some(key)
+        // What the chip hides can still be jumped to.
+        let hidden = self.filter != Filter::All
+            && match key {
+                Key::Entry(id) => me.transcript.iter().any(|entry| entry.id == id),
+                _ => self.sent.iter().any(|row| row.mail == Some(mail)),
+            };
+        (hidden || self.keys.contains(&key)).then_some(key)
     }
 }
 
@@ -574,6 +636,7 @@ pub fn log<'a>(
 ) -> El<'a> {
     let view = &app.chat_rows;
     let list = List::new(app, project, agent);
+    let chips = filter::chips(&list.partners, &list.filter).unwrap_or_else(|| Space::new().into());
     let key_of = |at: usize| list.entry_key(at);
     let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
     let heights = list.heights(view, agent.id);
@@ -729,7 +792,7 @@ pub fn log<'a>(
     } else {
         Space::new().into()
     };
-    stack![list, over].into()
+    column![chips, stack![list, over]].into()
 }
 
 #[cfg(test)]
@@ -897,6 +960,64 @@ mod tests {
         // The steps showed under the row, so the view moved down with them, and
         // the older message of the user does not send it to the end.
         assert_eq!(app.chat_rows.from_end, 500.0 + 34.0 + GAP);
+    }
+
+    /// An app on a lead that has mail with the chief and with another lead.
+    fn lead_app() -> (App, AgentId, String) {
+        let mut app = crate::tests::test_app();
+        let mut project = crate::demo::state().projects.remove(0);
+        let lead = project.agents[1].id;
+        let other = project.agents[2].name.clone();
+        project.agents[1].transcript.clear();
+        project.deliver(lead, "chief", "Build it");
+        project.deliver(lead, &other, "Help");
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+        app.selected = Some(lead);
+        (app, lead, other)
+    }
+
+    fn listed(app: &App) -> usize {
+        let (project, agent) = shown(app).unwrap();
+        List::new(app, project, agent).items.len()
+    }
+
+    #[test]
+    fn each_chat_keeps_its_own_filter() {
+        let (mut app, lead, other) = lead_app();
+        let chief = app.state.projects[0].agents[0].id;
+        app.chat_rows.narrow(lead, Filter::With(other.clone()));
+        app.chat_rows.narrow(chief, Filter::Me);
+        assert_eq!(*app.chat_rows.filter_of(lead), Filter::With(other));
+        assert_eq!(listed(&app), 1);
+        app.chat_rows.show_mine(lead);
+        assert_eq!(*app.chat_rows.filter_of(lead), Filter::All);
+        assert_eq!(*app.chat_rows.filter_of(chief), Filter::Me);
+    }
+
+    #[test]
+    fn a_filter_without_its_chip_is_dropped() {
+        let (mut app, lead, _) = lead_app();
+        app.chat_rows
+            .narrow(lead, Filter::With("worker:99".to_owned()));
+        assert_eq!(listed(&app), 2);
+        sync(&mut app);
+        assert_eq!(*app.chat_rows.filter_of(lead), Filter::All);
+        // No mail at all, so no chips and nothing to narrow to.
+        app.state.projects[0].agents[1].transcript.clear();
+        app.chat_rows.narrow(lead, Filter::Me);
+        sync(&mut app);
+        assert_eq!(*app.chat_rows.filter_of(lead), Filter::All);
+    }
+
+    #[test]
+    fn a_quote_the_filter_hides_is_jumped_to_in_all() {
+        let (mut app, lead, other) = lead_app();
+        let asked = app.state.projects[0].agents[1].transcript[0].id;
+        app.chat_rows.narrow(lead, Filter::With(other));
+        let _ = update(&mut app, Event::Jump(Key::Entry(asked)));
+        assert_eq!(*app.chat_rows.filter_of(lead), Filter::All);
+        assert_eq!(app.chat_rows.jumping(lead), Some(Key::Entry(asked)));
     }
 
     #[test]

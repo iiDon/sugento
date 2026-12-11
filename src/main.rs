@@ -3429,6 +3429,9 @@ impl App {
                 let text = paste::with_images(&text, &paths);
                 self.images.clear();
                 self.input.clear();
+                if let Some(id) = self.selected {
+                    self.chat_rows.show_mine(id);
+                }
                 self.editor = iced::widget::text_editor::Content::new();
                 self.answer(id, &text)
             }
