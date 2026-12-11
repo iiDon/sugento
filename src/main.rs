@@ -1786,9 +1786,11 @@ impl App {
                     self.last_frame = Instant::now();
                 }
                 if self.demo {
-                    self.demo_tick();
-                    // `--ended`: after a moment, so the way there is seen.
-                    if self.ticks == END_AT && std::env::args().any(|arg| arg == "--ended") {
+                    // `--ended` holds the demo still, then ends its cards after a
+                    // moment, so only their way to the done column moves.
+                    if !std::env::args().any(|arg| arg == "--ended") {
+                        self.demo_tick();
+                    } else if self.ticks == END_AT {
                         demo::end_cards(&mut self.state.projects[0]);
                     }
                     demo::sync(&mut self.state.projects[0]);
@@ -5280,6 +5282,35 @@ pub(crate) mod tests {
         let project = &app.state.projects[0];
         assert!(project.agent(worker).unwrap().inbox.is_empty());
         assert_eq!(project.cards[0].fix_attempts, 0);
+    }
+
+    #[test]
+    fn an_ended_card_shows_its_outcome_and_then_travels() {
+        for outcome in [card_tools::Outcome::Success, card_tools::Outcome::Cancelled] {
+            let (mut app, card, _) = merged_app();
+            app.state.current = Some(0);
+            app.watch_cards();
+            let lead = app.state.projects[0].lead_of(0).unwrap().id;
+            let finish = Action::FinishCard {
+                card,
+                outcome,
+                column: None,
+                summary: "x".to_owned(),
+            };
+            let _ = app.apply_actions(0, lead, vec![finish]);
+            app.state.projects[0].refresh_cards();
+            app.watch_cards();
+            // First it stays where it was; only a success is celebrated.
+            assert!(app.hops().is_empty());
+            let cheered = outcome == card_tools::Outcome::Success;
+            assert_eq!(app.cheers().len(), usize::from(cheered));
+            assert_eq!(app.arrive(card), 0.0);
+            // Then it is on its way.
+            let hold = Left::Ended(outcome).hold() + 0.1;
+            app.ghosts[0].at -= Duration::from_secs_f32(hold);
+            assert!(app.cheers().is_empty());
+            assert!(matches!(app.hops()[..], [(.., Left::Ended(left))] if left == outcome));
+        }
     }
 
     #[test]
