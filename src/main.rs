@@ -307,7 +307,7 @@ fn main() -> iced::Result {
             before(info);
         }));
     }
-    iced::application(App::boot, App::update, App::view)
+    let result = iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
         .subscription(App::subscription)
@@ -321,7 +321,15 @@ fn main() -> iced::Result {
         })
         .antialiasing(true)
         .scale_factor(App::scale)
-        .run()
+        .run();
+    // Every end passes here, so the log says why even when nothing else did.
+    if !demo {
+        match &result {
+            Ok(()) => store::log_exit("event loop ended"),
+            Err(error) => store::log_exit(&format!("event loop failed: {error}")),
+        }
+    }
+    result
 }
 
 /// A dot travelling between the orchestrator and one lead.
