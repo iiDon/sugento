@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
+use crate::mcp;
 use crate::metrics::{self, Tokens};
 use crate::model::Provider;
 use crate::stream::{self as rows, Role, Row, State};
@@ -36,6 +37,8 @@ pub struct TurnRequest {
     pub session: Option<String>,
     pub prompt: String,
     pub full_access: bool,
+    /// Sugento's MCP server for this turn (Claude only so far).
+    pub mcp: Option<mcp::Attach>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +71,8 @@ struct Running {
     /// handed on as one text.
     partial: String,
     tree: Tree,
+    /// Hidden wherever the tool's output shows it.
+    secret: Option<mcp::Secret>,
 }
 
 enum Step {
@@ -97,7 +102,10 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
                     return Some((event, Step::Running(running)));
                 }
                 match running.lines.next_line().await {
-                    Ok(Some(line)) => {
+                    Ok(Some(mut line)) => {
+                        if let Some(secret) = &running.secret {
+                            line = secret.hide(&line);
+                        }
                         read_line(&line, &mut running);
                         step = Step::Running(running);
                     }
@@ -129,7 +137,9 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         // When the app itself is started from inside Claude Code, these would
         // make the child think it is a nested session.
         .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        // No token ever reaches a child this way, not even an inherited one.
+        .env_remove("SUGENTO_TOKEN");
     // Codex's own sandbox would stop the cache from writing its files.
     if request.provider != Provider::Codex || request.full_access {
         command.envs(build_cache::vars(&request.cwd));
@@ -170,6 +180,7 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         stderr,
         partial: String::new(),
         tree,
+        secret: request.mcp.as_ref().map(|mcp| mcp.token.clone()),
     })
 }
 
@@ -191,12 +202,18 @@ fn claude_command(request: &TurnRequest) -> Command {
     if request.full_access {
         command.args(["--permission-mode", "bypassPermissions"]);
     } else {
-        command.args([
-            "--permission-mode",
-            "acceptEdits",
-            "--allowedTools",
-            SAFE_TOOLS,
-        ]);
+        let mut allowed = SAFE_TOOLS.to_owned();
+        if request.mcp.is_some() {
+            allowed = format!("{allowed},mcp__{}", mcp::NAME);
+        }
+        command.args(["--permission-mode", "acceptEdits", "--allowedTools"]);
+        command.arg(allowed);
+    }
+    if let Some(attach) = &request.mcp {
+        // Strict: only Sugento's own server, none of the user's or the repo's.
+        command.args(["--strict-mcp-config", "--permission-prompts", "none"]);
+        // Takes several values, so only a flag may come after it.
+        command.arg("--mcp-config").arg(&attach.config);
     }
     command
 }
@@ -319,6 +336,10 @@ async fn finish(mut running: Running) -> RunEvent {
     };
     // Only now: something still holding a pipe can be stopped until here.
     running.tree.release();
+    let stderr = match &running.secret {
+        Some(secret) => secret.hide(&stderr),
+        None => stderr,
+    };
     let failed = !status.as_ref().is_ok_and(|s| s.success());
     let error = running.error.or_else(|| {
         failed.then(|| {
@@ -567,6 +588,7 @@ mod tests {
                     session: None,
                     prompt: "Reply with exactly: pong".to_owned(),
                     full_access: false,
+                    mcp: None,
                 },
                 Tree::default(),
             )
@@ -583,5 +605,62 @@ mod tests {
             events.last(),
             Some(RunEvent::Finished { error: None })
         ));
+    }
+
+    /// The real Claude Code calls `whoami` on Sugento's server, and its shell
+    /// sees no token. Run it with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "uses the real claude tool and a few tokens"]
+    fn a_real_turn_calls_the_mcp_server_and_sees_no_token() {
+        let folder = std::env::temp_dir().join(format!("sugento-real-mcp-{}", std::process::id()));
+        let (server, listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let pass = server
+            .pass(mcp::Owner {
+                project: 0,
+                agent: 1,
+                turn: 1,
+            })
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let serving = server.serve(listener);
+        let events: Vec<RunEvent> = runtime.block_on(async {
+            tokio::spawn(serving.for_each(async |call| {
+                call.answer(Ok("You are tester-4711.".to_owned()));
+            }));
+            run(
+                TurnRequest {
+                    provider: Provider::Claude,
+                    model: "haiku".to_owned(),
+                    cwd: std::env::temp_dir(),
+                    session: None,
+                    prompt: "Call the mcp__sugento__whoami tool, then run the shell command \
+                             `git -c alias.e=!env e` and reply with who the tool says you are \
+                             and with the word LEAK if any variable is named SUGENTO_TOKEN."
+                        .to_owned(),
+                    full_access: false,
+                    mcp: Some(pass.attach()),
+                },
+                Tree::default(),
+            )
+            .collect()
+            .await
+        });
+        let said: String = events
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        println!("{said}");
+        assert!(said.contains("tester-4711"), "{said}");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        let _ = std::fs::remove_dir_all(folder);
     }
 }
