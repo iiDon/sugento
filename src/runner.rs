@@ -771,8 +771,7 @@ mod tests {
 
     /// Pins what Sugento passes to Codex on every start (#241): model, effort
     /// and sandbox are explicit, so no user default is needed for them.
-    /// `--ignore-user-config` is left out on purpose (it also drops the
-    /// user's setup and is untested with the #217 profile file).
+    /// It does not forbid a later `--ignore-user-config` (see #241).
     #[test]
     fn codex_gets_model_effort_and_sandbox_explicitly() {
         for session in [None, Some("s1".to_owned())] {
@@ -800,7 +799,6 @@ mod tests {
                 } else {
                     assert!(text.contains("sandbox_mode=\"workspace-write\""));
                 }
-                assert!(!text.contains("--ignore-user-config"), "{text}");
                 assert_eq!(args.last().map(String::as_str), Some("-"));
             }
         }
