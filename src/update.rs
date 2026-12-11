@@ -316,6 +316,7 @@ mod tests {
     #[test]
     fn finds_no_hash_for_a_missing_name() {
         assert_eq!(listed_hash("11aa  app.exe.zip\n", "app.exe"), None);
+        assert_eq!(listed_hash("11aa  evil-app.exe\n", "app.exe"), None);
         assert_eq!(listed_hash("app.exe\n", "app.exe"), None);
         assert_eq!(listed_hash("", "app.exe"), None);
     }
@@ -332,6 +333,10 @@ mod tests {
         assert!(!matches_list(&list(ABC), "app", b"abd"));
         assert!(!matches_list(&list(ABC), "other", b"abc"));
         assert!(!matches_list("", "app", b"abc"));
+        // Not 64 hex characters: cut short, too long, or other text.
+        assert!(!matches_list(&list(&ABC[..63]), "app", b"abc"));
+        assert!(!matches_list(&list(&format!("{ABC}0")), "app", b"abc"));
+        assert!(!matches_list(&list("not-a-hash"), "app", b"abc"));
     }
 
     #[test]
