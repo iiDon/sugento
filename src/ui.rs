@@ -3651,6 +3651,10 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 )
                 .width(Fill)
                 .clip(true),
+                button(labeled(Icon::Folder, "Change folder", MUTED))
+                    .padding([7, 12])
+                    .style(ghost(true))
+                    .on_press(Message::ChangeFolder(index)),
                 icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
                 container(
                     text(limit)
@@ -3671,6 +3675,9 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             .style(ghost(true))
             .on_press(Message::AddRepo),
     );
+    if let Some(error) = &settings.error {
+        repos = repos.push(text(error).size(12).color(RED));
+    }
 
     let mut save_row = row![
         button(text("Save").size(13).font(bold()))
