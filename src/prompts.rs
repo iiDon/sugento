@@ -20,6 +20,7 @@ Actions:
 
 Rules:
 - Messages reach you as `[from <address>] text`.
+- Another agent asked you something: answer them with `tell` in that same turn, only what was asked. The app then shows your answer with their question quoted.
 - Keep messages short and concrete. Every message costs tokens.
 - Never send a message only to say thanks or "got it".
 - No block when there is nothing to do. Then your turn simply ends.
