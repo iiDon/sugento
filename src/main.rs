@@ -5979,7 +5979,7 @@ pub(crate) mod tests {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        store::TEST_FOLDER.with(|folder| *folder.borrow_mut() = Some(own));
+        store::TEST_FOLDER.with(|folder| *folder.borrow_mut() = Some(store::TestFolder(own)));
         let mut app = App::boot().0;
         // Start empty.
         app.state = Default::default();

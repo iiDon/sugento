@@ -13,7 +13,7 @@ use crate::model::{self, State};
 /// `Sugento-dev`, never the real `Sugento` folder.
 pub fn folder() -> Option<PathBuf> {
     #[cfg(test)]
-    if let Some(own) = TEST_FOLDER.with(|own| own.borrow().clone()) {
+    if let Some(own) = TEST_FOLDER.with(|own| own.borrow().as_ref().map(|own| own.0.clone())) {
         return Some(own);
     }
     folder_in(std::env::var_os("SUGENTO_HOME"), dirs::config_dir())
@@ -22,8 +22,19 @@ pub fn folder() -> Option<PathBuf> {
 #[cfg(test)]
 thread_local! {
     /// A test's own data folder, so tests never share one `state.json`.
-    pub(crate) static TEST_FOLDER: std::cell::RefCell<Option<PathBuf>> =
+    pub(crate) static TEST_FOLDER: std::cell::RefCell<Option<TestFolder>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Removes the folder when the test's thread ends.
+#[cfg(test)]
+pub(crate) struct TestFolder(pub(crate) PathBuf);
+
+#[cfg(test)]
+impl Drop for TestFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn folder_in(home: Option<std::ffi::OsString>, config: Option<PathBuf>) -> Option<PathBuf> {
