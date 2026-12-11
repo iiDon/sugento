@@ -550,6 +550,8 @@ pub enum Message {
     SelectAgent(AgentId),
     Input(String),
     Send,
+    /// Up (`true`) or Down in the message box: an earlier message of the user.
+    Recall(bool),
     /// Ctrl+V in the message box: attach an image, or paste text.
     PasteKey,
     /// The clipboard's text, for a normal paste.
@@ -1739,6 +1741,7 @@ impl App {
                     | Message::OpenAgent(_)
                     | Message::ShowPage(_)
                     | Message::Edit(_)
+                    | Message::Recall(_)
                     | Message::PasteKey
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
@@ -2234,6 +2237,8 @@ impl App {
                     self.popup = None;
                 } else if self.settings.is_some() {
                     self.settings = None;
+                } else if let Some(id) = self.stoppable() {
+                    return self.update(Message::Stop(id));
                 }
                 Task::none()
             }
@@ -2575,6 +2580,19 @@ impl App {
                 self.editor.perform(action);
                 self.input = self.editor.text().trim_end_matches('\n').to_owned();
                 Task::none()
+            }
+            Message::Recall(older) => {
+                let words = self
+                    .state
+                    .current
+                    .and_then(|index| self.state.projects.get(index))
+                    .zip(self.selected)
+                    .and_then(|(project, id)| project.agent(id))
+                    .and_then(|agent| ui::chat::recall(agent, &self.input, older));
+                match words {
+                    Some(words) => self.update(Message::Input(words)),
+                    None => Task::none(),
+                }
             }
             Message::PasteKey => match paste::clipboard_image() {
                 Some(image) => {
@@ -3073,6 +3091,16 @@ impl App {
 
     /// The user wrote to the picked agent.
     /// Sends what is typed in the chat box to the agent that is open there.
+    /// The agent Escape stops: the one whose chat is open, while it works.
+    fn stoppable(&self) -> Option<AgentId> {
+        if self.demo || self.form.is_some() || !self.state.chat_open {
+            return None;
+        }
+        let project = self.state.projects.get(self.state.current?)?;
+        let agent = project.agent(self.selected?)?;
+        agent.busy.then_some(agent.id)
+    }
+
     fn send(&mut self) -> Task<Message> {
         let text = self.input.trim().to_owned();
         match self.selected {

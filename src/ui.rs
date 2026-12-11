@@ -16,7 +16,6 @@ use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
 use crate::model::{BoardColumn, EFFORTS, ModelSpec, Provider};
-use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, Attention, State as Status};
@@ -29,7 +28,6 @@ use crate::table::{self, Align};
 use crate::words;
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::widget::text::Span;
-use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
 
 /// The colour that goes with a state.
@@ -569,48 +567,6 @@ fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
     row![icon(which, 15.0, tint), text(label).size(13)]
         .spacing(8)
         .align_y(Center)
-}
-
-/// The keys of the message box: Enter sends, and a paste is handled by the
-/// app, so an image can be attached. Every other key does its usual job.
-fn chat_key(press: KeyPress) -> Option<Binding<Message>> {
-    let enter = matches!(
-        press.key,
-        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-    );
-    if enter && !press.modifiers.shift() {
-        return Some(Binding::Custom(Message::Send));
-    }
-    match Binding::from_key_press(press) {
-        Some(Binding::Paste) => Some(Binding::Custom(Message::PasteKey)),
-        other => other,
-    }
-}
-
-/// One chip per image in the message box, each with a button to remove it.
-fn image_chips<'a>(images: &'a [PastedImage]) -> El<'a> {
-    let chips = Row::with_children(images.iter().enumerate().map(|(index, image)| {
-        let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
-            .width(20)
-            .height(20)
-            .padding(0)
-            .style(ghost(true))
-            .on_press(Message::RemoveImage(index));
-        container(
-            row![
-                icon(Icon::Image, 13.0, MUTED),
-                text(paste::label(index + 1, image)).size(12).color(TEXT),
-                remove,
-            ]
-            .spacing(7)
-            .align_y(Center),
-        )
-        .padding([3, 6])
-        .style(panel(CARD, LINE, 8.0))
-        .into()
-    }))
-    .spacing(6);
-    chips.wrap().into()
 }
 
 /// A small rounded tag, such as a status.
@@ -4123,23 +4079,15 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .into();
     };
     let is_chief = agent.role == Role::Chief;
-    let (title, speaker, hint) = match &agent.role {
-        Role::Chief => (
-            "Orchestrator".to_owned(),
-            "Orchestrator".to_owned(),
-            "Tell the orchestrator what to build…",
-        ),
+    let (title, speaker) = match &agent.role {
+        Role::Chief => ("Orchestrator".to_owned(), "Orchestrator".to_owned()),
         Role::Lead { repo } => {
             let name = project
                 .repos
                 .get(*repo)
                 .map(|r| r.name.as_str())
                 .unwrap_or_default();
-            (
-                format!("Team lead · {name}"),
-                format!("Lead of {name}"),
-                "Message this team lead…",
-            )
+            (format!("Team lead · {name}"), format!("Lead of {name}"))
         }
         Role::Worker { card, .. } => (
             project
@@ -4149,7 +4097,6 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .map(|c| c.title.clone())
                 .unwrap_or_else(|| "Worker".to_owned()),
             "Worker".to_owned(),
-            "Message this worker…",
         ),
     };
     let tool = tool_color(Some(agent));
@@ -4199,89 +4146,6 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let (above, below) = chat::extras(app, agent, &status, &speaker, help);
     let log = chat::log(app, project, agent, &speaker, above, below);
 
-    // One-click starters, so an empty box is never a dead end.
-    let starters: &[&str] = if is_chief {
-        &["What needs me?", "Status report", "Plan a feature: "]
-    } else {
-        &["What are you doing?", "What is blocking you?"]
-    };
-    let chips = Row::with_children(starters.iter().map(|&label| {
-        button(text(label.trim_end_matches(": ")).size(12))
-            .padding([5, 10])
-            .style(ghost(true))
-            .on_press(Message::Input(label.to_owned()))
-            .into()
-    }))
-    .spacing(6);
-    // The message box: several lines, Enter sends, Shift+Enter starts a new
-    // line. Stop and Send sit inside it.
-    let editor = iced::widget::text_editor(&app.editor)
-        .placeholder(match question::pending(agent) {
-            Some(_) => "Type your answer…",
-            None => hint,
-        })
-        .on_action(Message::Edit)
-        .key_binding(chat_key)
-        .padding(4)
-        .size(14)
-        .style(|theme, status| {
-            let mut look = iced::widget::text_editor::default(theme, status);
-            look.background = iced::Background::Color(Color::TRANSPARENT);
-            look.border = iced::Border::default();
-            look.placeholder = MUTED;
-            look.value = TEXT;
-            look
-        });
-    let mut buttons = row![
-        text("Enter sends  ·  Shift+Enter: new line")
-            .size(SMALL)
-            .color(MUTED),
-        space::horizontal(),
-    ]
-    .spacing(8)
-    .align_y(Center);
-    if agent.busy {
-        buttons = buttons.push(
-            button(labeled(Icon::Stop, "Stop", RED))
-                .padding([6, 10])
-                .style(ghost(true))
-                .on_press(Message::Stop(agent.id)),
-        );
-    }
-    let can_send = !app.input.trim().is_empty() || !app.images.is_empty();
-    buttons = buttons.push(
-        button(center(icon(
-            Icon::Send,
-            15.0,
-            if can_send { Color::BLACK } else { MUTED },
-        )))
-        .width(34)
-        .height(34)
-        .padding(0)
-        .style(solid(VIOLET))
-        .on_press_maybe(can_send.then_some(Message::Send)),
-    );
-    let mut writing = column![].spacing(8);
-    if !app.images.is_empty() {
-        writing = writing.push(image_chips(&app.images));
-    }
-    let composer = container(
-        writing
-            .push(container(editor).max_height(170).clip(true))
-            .push(buttons),
-    )
-    .padding(10)
-    .style(panel(
-        BG,
-        if can_send {
-            VIOLET.scale_alpha(0.6)
-        } else {
-            LINE
-        },
-        14.0,
-    ));
-    let foot = column![chips, composer].spacing(10);
-
     // Jump between the orchestrator and the team leads without leaving
     // the chat.
     let mut tabs = Row::new().spacing(6);
@@ -4318,7 +4182,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         log,
         hline(),
-        container(foot).padding(14),
+        container(chat::composer(app, agent)).padding(14),
     ];
     container(content)
         .width(app.state.chat)
@@ -5488,54 +5352,6 @@ mod tests {
                 Next::Retry
             )
         );
-    }
-    use iced::keyboard::key::{Code, Named, Physical};
-    use iced::keyboard::{Key, Modifiers};
-    use iced::widget::text_editor::Status;
-
-    /// A key press in the focused message box.
-    fn press(key: Key, code: Code, modifiers: Modifiers, text: &str) -> KeyPress {
-        KeyPress {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: Physical::Code(code),
-            modifiers,
-            text: Some(text.into()),
-            status: Status::Focused { is_hovered: false },
-        }
-    }
-
-    fn v(modifiers: Modifiers, text: &str) -> KeyPress {
-        press(Key::Character("v".into()), Code::KeyV, modifiers, text)
-    }
-
-    fn enter(modifiers: Modifiers) -> KeyPress {
-        press(Key::Named(Named::Enter), Code::Enter, modifiers, "\r")
-    }
-
-    #[test]
-    fn ctrl_v_asks_for_a_paste() {
-        // Windows sends a control character as the text of Ctrl+V.
-        let binding = chat_key(v(Modifiers::COMMAND, "\u{16}"));
-        assert!(matches!(binding, Some(Binding::Custom(Message::PasteKey))));
-    }
-
-    #[test]
-    fn plain_v_is_typed() {
-        let binding = chat_key(v(Modifiers::empty(), "v"));
-        assert!(matches!(binding, Some(Binding::Insert('v'))));
-    }
-
-    #[test]
-    fn enter_sends() {
-        let binding = chat_key(enter(Modifiers::empty()));
-        assert!(matches!(binding, Some(Binding::Custom(Message::Send))));
-    }
-
-    #[test]
-    fn shift_enter_does_not_send() {
-        let binding = chat_key(enter(Modifiers::SHIFT));
-        assert!(matches!(binding, Some(Binding::Enter)));
     }
 
     #[test]
