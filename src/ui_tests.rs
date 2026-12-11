@@ -1675,6 +1675,9 @@ fn a_turn_takes_its_thread_and_its_starter_when_it_starts() {
     let project = &mut app.state.projects[0];
     project.agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
     project.deliver(chief, "user", "later");
+    // As the send path files it: the message is in the card's thread.
+    let entry = chief_mut(project).transcript.last_mut().unwrap();
+    entry.thread = model::Thread::Card(card);
     finish(&mut app, number);
     // The next turn starts with that message, and in the card's thread.
     let agent = app.state.projects[0].agent(chief).unwrap();
@@ -1714,6 +1717,31 @@ fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
     assert_eq!(agent.turn_user_entry, None);
 }
 
+fn say(app: &mut App, chief: u64, thread: model::Thread, text: &str) {
+    let _ = app.answer_in(chief, text, Some(thread));
+}
+
+/// All the running turn was told.
+fn prompt_of(app: &App, chief: u64) -> String {
+    app.turns[&(0, chief)].prompt.clone()
+}
+
+fn end_turn(app: &mut App, chief: u64) {
+    let number = app.turns[&(0, chief)].number;
+    let end = crate::runner::RunEvent::Finished { error: None };
+    let _ = app.update(Message::Run(0, chief, number, end));
+}
+
+fn give_session(app: &mut App, chief: u64, session: &str) {
+    let number = app.turns[&(0, chief)].number;
+    let event = crate::runner::RunEvent::Session(session.to_owned());
+    let _ = app.update(Message::Run(0, chief, number, event));
+}
+
+fn chief_of(app: &App, chief: u64) -> &model::Agent {
+    app.state.projects[0].agent(chief).unwrap()
+}
+
 #[test]
 fn decisions_are_short_unique_and_capped() {
     let (mut app, _) = quiet_chief_app();
@@ -1734,7 +1762,7 @@ fn decisions_are_short_unique_and_capped() {
 }
 
 #[test]
-fn a_card_brief_names_the_card_and_shares_decisions() {
+fn a_card_brief_names_the_card_and_follows_its_title_state_steps_and_pr() {
     let (mut app, chief) = quiet_chief_app();
     let project = &mut app.state.projects[0];
     let card = project.cards[0].id;
@@ -1750,97 +1778,282 @@ fn a_card_brief_names_the_card_and_shares_decisions() {
     assert!(!text.contains("Login\n"), "titles are cleaned and quoted");
     assert!(text.contains("email only"));
     assert!(text.contains("Card news") && !text.contains("General news"));
+    // Each change shows in the brief.
+    let mut seen = vec![text];
+    let project = &mut app.state.projects[0];
+    project.cards[0].title = "Signup".to_owned();
+    seen.push(crate::thread_brief::brief(project, card).unwrap());
+    project.cards[0].kind = model::Kind::InReview;
+    seen.push(crate::thread_brief::brief(project, card).unwrap());
+    project.cards[0].design.steps = vec![crate::card_design::Step {
+        title: "Write tests".into(),
+        state: crate::card_design::StepState::Doing,
+    }];
+    seen.push(crate::thread_brief::brief(project, card).unwrap());
+    assert!(seen[3].contains("Write tests"), "{}", seen[3]);
+    project.cards[0].design.steps[0].state = crate::card_design::StepState::Done;
+    seen.push(crate::thread_brief::brief(project, card).unwrap());
+    project.cards[0].pr = Some(model::PrInfo {
+        number: 77,
+        branch: "b".into(),
+        state: "OPEN".into(),
+        review: String::new(),
+        mergeable: "MERGEABLE".into(),
+        checks_total: 2,
+        checks_passed: 1,
+        checks_failed: 0,
+    });
+    seen.push(crate::thread_brief::brief(project, card).unwrap());
+    assert!(seen[5].contains("#77"), "{}", seen[5]);
+    for (n, one) in seen.iter().enumerate() {
+        assert!(
+            seen[..n].iter().all(|other| other != one),
+            "change {n} is not shown"
+        );
+    }
     project.cards[0].merged = true;
     assert!(crate::thread_brief::brief(project, card).is_none());
 }
 
 #[test]
-fn a_card_thread_has_its_own_chat_and_general_keeps_its_own() {
-    use crate::runner::RunEvent;
+fn a_card_thread_has_its_own_chat_and_the_brief_is_said_when_it_changes() {
     let (mut app, chief) = quiet_chief_app();
     let card = app.state.projects[0].cards[0].id;
-    let finish = |app: &mut App| {
-        let number = app.turns[&(0, chief)].number;
-        let _ = app.update(Message::Run(
-            0,
-            chief,
-            number,
-            RunEvent::Finished { error: None },
-        ));
-    };
-    let session = |app: &mut App, text: &str| {
-        let number = app.turns[&(0, chief)].number;
-        let _ = app.update(Message::Run(
-            0,
-            chief,
-            number,
-            RunEvent::Session(text.into()),
-        ));
-    };
-    let told = |app: &App| {
-        let unsent = app.state.projects[0].agent(chief).unwrap().unsent.clone();
-        unsent.map(|u| u.0.join("\n")).unwrap_or_default()
-    };
-    // A talk in General starts the General chat.
-    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "plans"));
-    session(&mut app, "general-1");
-    finish(&mut app);
-    // A talk in the card's thread starts a chat of its own, with the brief.
-    let project = &mut app.state.projects[0];
-    project.agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
-    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "details"));
+    let (general, there) = (model::Thread::General, model::Thread::Card(card));
+    say(&mut app, chief, general, "plans");
+    assert!(!prompt_of(&app, chief).contains("only about card"));
+    give_session(&mut app, chief, "general-1");
+    end_turn(&mut app, chief);
+    say(&mut app, chief, there, "details");
+    let first = prompt_of(&app, chief);
     assert!(
-        told(&app).contains(&format!("card #{card}")),
-        "brief is sent"
+        first.contains(&format!("only about card #{card}")),
+        "{first}"
     );
-    session(&mut app, "card-1");
-    finish(&mut app);
-    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert!(first.contains("details") && !first.contains("plans"));
+    give_session(&mut app, chief, "card-1");
+    end_turn(&mut app, chief);
+    let agent = chief_of(&app, chief);
     assert_eq!(agent.session.as_deref(), Some("general-1"));
     assert_eq!(agent.chats[&card].session.as_deref(), Some("card-1"));
-    // The next turn there resumes it, and the same brief is not sent again.
-    app.state.projects[0].agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
-    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "more"));
-    assert!(app.state.projects[0].agent(chief).unwrap().unsent.is_some());
-    assert!(!told(&app).contains("only about card"), "{}", told(&app));
-    finish(&mut app);
-    // A changed decision list is sent again.
+    // Same brief: not said again.
+    say(&mut app, chief, there, "more");
+    assert!(!prompt_of(&app, chief).contains("only about card"));
+    end_turn(&mut app, chief);
+    // A change of state, a title and a decision: said again, once each turn.
+    // The board moved the card to another column name.
     let project = &mut app.state.projects[0];
-    crate::thread_brief::decide(project, card, "email only");
-    project.agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
-    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "again"));
-    assert!(told(&app).contains("email only"), "{}", told(&app));
-    finish(&mut app);
-    // A closed card's thread is archived: its chat is dropped.
+    let kind = project.cards[0].kind;
+    let column = project.columns.iter_mut().find(|c| c.kind == kind).unwrap();
+    column.name = "Being checked".to_owned();
+    say(&mut app, chief, there, "state");
+    assert!(prompt_of(&app, chief).contains("only about card"));
+    give_session(&mut app, chief, "card-1");
+    end_turn(&mut app, chief);
+    app.state.projects[0].cards[0].title = "New name".to_owned();
+    say(&mut app, chief, there, "title");
+    assert!(prompt_of(&app, chief).contains("New name"));
+    give_session(&mut app, chief, "card-1");
+    end_turn(&mut app, chief);
+    say(&mut app, chief, there, "same again");
+    assert!(!prompt_of(&app, chief).contains("only about card"));
+    end_turn(&mut app, chief);
+    // A closed card's chat is dropped.
     app.state.projects[0].cards[0].merged = true;
-    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "back"));
-    assert!(app.state.projects[0].agent(chief).unwrap().chats.is_empty());
-    // Saved and loaded again, the chats stay.
-    let mut agent = app.state.projects[0].agent(chief).unwrap().clone();
-    agent.chats.insert(card, model::ThreadChat::default());
-    let again: model::Agent =
-        serde_json::from_str(&serde_json::to_string(&agent).unwrap()).unwrap();
-    assert!(again.chats.contains_key(&card));
+    say(&mut app, chief, general, "back");
+    assert!(chief_of(&app, chief).chats.is_empty());
 }
 
-/// Counts the work, not the time: how much text each turn reads again.
 #[test]
-fn a_card_chat_reads_far_less_than_one_long_general_chat() {
+fn a_turn_takes_only_what_belongs_to_its_thread_and_nothing_is_lost_or_doubled() {
     let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let (general, there) = (model::Thread::General, model::Thread::Card(card));
     let project = &mut app.state.projects[0];
-    let card = project.cards[0].id;
-    let brief = crate::thread_brief::brief(project, card).unwrap().len();
-    let (cards, messages, size) = (10usize, 20usize, 200usize);
-    // One chat: every turn reads everything said before it, in all cards.
-    let all = cards * messages;
-    let before: usize = (0..all).map(|n| n * size).sum();
-    // Own chats: a turn reads the brief and what was said in its card.
-    let after: usize = (0..cards)
-        .map(|_| (0..messages).map(|n| brief + n * size).sum::<usize>())
-        .sum();
-    println!(
-        "per-message context, 10 cards x 20 messages: before {before} chars, after {after} chars"
+    // A system note (as a repo rename sends) and a lead's report on the card.
+    let note = "[from system] The repo `a` is now called `b`.";
+    chief_mut(project).notes.push(note.to_owned());
+    let report = format!("card #{card}: tests pass");
+    project.deliver(chief, "lead:web", &report);
+    crate::route_to_card(project, chief, &report);
+    say(&mut app, chief, general, "plans");
+    let one = prompt_of(&app, chief);
+    assert!(one.contains("now called `b`") && one.contains("plans"));
+    assert!(!one.contains("tests pass"), "{one}");
+    assert_eq!(chief_of(&app, chief).turn_thread, general);
+    end_turn(&mut app, chief);
+    // The report waited and is now handled by the card's own chat.
+    let agent = chief_of(&app, chief);
+    assert!(agent.busy, "the report starts the card's turn");
+    assert_eq!(agent.turn_thread, there);
+    let two = prompt_of(&app, chief);
+    assert!(two.contains("tests pass") && two.contains("only about card"));
+    assert!(
+        !two.contains("now called") && !two.contains("plans"),
+        "{two}"
     );
-    assert!(after * 4 < before, "{after} vs {before}");
-    let _ = chief;
+    end_turn(&mut app, chief);
+    let agent = chief_of(&app, chief);
+    assert!(agent.inbox.is_empty() && agent.notes.is_empty());
+    // A note that came while the user talked in the card waits for General.
+    chief_mut(&mut app.state.projects[0])
+        .notes
+        .push("[from system] Second note.".into());
+    say(&mut app, chief, there, "details");
+    let three = prompt_of(&app, chief);
+    assert!(three.contains("details") && !three.contains("Second note"));
+    end_turn(&mut app, chief);
+    assert_eq!(chief_of(&app, chief).notes.len(), 1);
+    say(&mut app, chief, general, "back");
+    let four = prompt_of(&app, chief);
+    assert_eq!(four.matches("Second note").count(), 1);
+    end_turn(&mut app, chief);
+    assert!(chief_of(&app, chief).notes.is_empty());
+}
+
+#[test]
+fn a_stop_in_one_thread_does_not_let_another_chat_continue_its_work() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let (general, there) = (model::Thread::General, model::Thread::Card(card));
+    say(&mut app, chief, there, "build the thing");
+    // The tool has not answered yet when the user stops it.
+    let _ = app.update(Message::Stop(chief));
+    assert!(!chief_of(&app, chief).busy);
+    assert!(!app.turns.contains_key(&(0, chief)));
+    // Nothing starts by itself; the user writes in General.
+    say(&mut app, chief, general, "something else");
+    let other = prompt_of(&app, chief);
+    assert!(other.contains("something else"));
+    assert!(!other.contains("build the thing"), "{other}");
+    assert!(!other.contains("only about card"));
+    assert!(
+        chief_of(&app, chief).chats.is_empty(),
+        "General made no card chat"
+    );
+    // A stopped turn is over: no chat takes its work up again by itself.
+    end_turn(&mut app, chief);
+    let agent = chief_of(&app, chief);
+    assert!(!agent.busy && agent.inbox.is_empty());
+    assert!(agent.chats.is_empty());
+}
+
+#[test]
+fn the_brief_is_not_said_twice_after_a_stop() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let there = model::Thread::Card(card);
+    // Stopped before the tool answered: the brief was not kept, said again once.
+    say(&mut app, chief, there, "first");
+    assert_eq!(prompt_of(&app, chief).matches("only about card").count(), 1);
+    let _ = app.update(Message::Stop(chief));
+    say(&mut app, chief, there, "second");
+    let again = prompt_of(&app, chief);
+    assert_eq!(again.matches("only about card").count(), 1, "{again}");
+    give_session(&mut app, chief, "card-1");
+    // Stopped after the tool answered: it has the brief, so it is not said.
+    let _ = app.update(Message::Stop(chief));
+    say(&mut app, chief, there, "third");
+    assert_eq!(prompt_of(&app, chief).matches("only about card").count(), 0);
+}
+
+#[test]
+fn a_restart_in_the_middle_of_a_card_turn_continues_in_the_card_chat() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let there = model::Thread::Card(card);
+    say(&mut app, chief, there, "build the thing");
+    give_session(&mut app, chief, "card-1");
+    assert_eq!(chief_of(&app, chief).cut_thread, there);
+    // Closed and opened again from what was saved.
+    let saved = serde_json::to_string(&app.state).unwrap();
+    let mut app = crate::tests::test_app();
+    app.state = serde_json::from_str(&saved).unwrap();
+    for agent in &mut app.state.projects[0].agents {
+        agent.cwd = Default::default();
+    }
+    app.state.current = Some(0);
+    assert!(chief_of(&app, chief).chats[&card].session.is_some());
+    let _ = app.restart_cut_turns();
+    let agent = chief_of(&app, chief);
+    assert_eq!(agent.turn_thread, there, "the card's chat carries on");
+    let text = prompt_of(&app, chief);
+    assert!(text.contains("restarted"), "{text}");
+    assert!(
+        !text.contains("only about card"),
+        "it has the brief already"
+    );
+    assert!(agent.session.is_none(), "General's chat was not used");
+}
+
+#[test]
+fn state_saved_before_card_chats_loads_and_keeps_working() {
+    let old = include_str!("testdata/state-0.11.1.json");
+    let state: model::State = serde_json::from_str(old).unwrap();
+    for project in &state.projects {
+        assert!(project.decisions.is_empty());
+        for agent in &project.agents {
+            assert!(agent.chats.is_empty());
+            assert_eq!(agent.cut_thread, model::Thread::General);
+        }
+    }
+    // And what is saved now loads again.
+    let (app, chief) = quiet_chief_app();
+    let mut agent = chief_of(&app, chief).clone();
+    agent.chats.insert(5, model::ThreadChat::default());
+    let again: model::Agent =
+        serde_json::from_str(&serde_json::to_string(&agent).unwrap()).unwrap();
+    assert!(again.chats.contains_key(&5));
+}
+
+/// Counts the text of real turns. A chat reads all of its own past again on
+/// each message (as the tool resumes it), so the cost of a message is the
+/// text of its chat so far plus what is sent now.
+fn read_while_talking(per_card: bool) -> (usize, usize) {
+    let (mut app, chief) = quiet_chief_app();
+    let cards: Vec<u64> = app.state.projects[0]
+        .cards
+        .iter()
+        .filter(|c| !c.is_over())
+        .map(|c| c.id)
+        .take(5)
+        .collect();
+    assert_eq!(cards.len(), 5);
+    let answer = 600;
+    let mut chats: std::collections::HashMap<u64, usize> = Default::default();
+    let (mut sent, mut read) = (0, 0);
+    for round in 0..8 {
+        for &card in &cards {
+            let thread = if per_card {
+                model::Thread::Card(card)
+            } else {
+                model::Thread::General
+            };
+            say(
+                &mut app,
+                chief,
+                thread,
+                &format!("message {round} about it. {}", "x".repeat(200)),
+            );
+            let text = prompt_of(&app, chief);
+            let key = if per_card { card } else { 0 };
+            let past = chats.entry(key).or_default();
+            sent += text.len();
+            read += *past + text.len();
+            *past += text.len() + answer;
+            give_session(&mut app, chief, &format!("s{key}"));
+            end_turn(&mut app, chief);
+        }
+    }
+    (sent, read)
+}
+
+#[test]
+fn per_card_chats_read_less_text_than_one_general_chat() {
+    let (sent_before, read_before) = read_while_talking(false);
+    let (sent_after, read_after) = read_while_talking(true);
+    println!("40 messages over 5 cards, from the real prompts:");
+    println!("  one General chat: sent {sent_before} chars, read {read_before} chars");
+    println!("  a chat per card:  sent {sent_after} chars, read {read_after} chars");
+    assert!(read_after < read_before, "{read_after} vs {read_before}");
 }

@@ -291,6 +291,10 @@ pub struct Agent {
     /// runs cannot move the rest of its reply.
     #[serde(skip)]
     pub turn_thread: Thread,
+    /// `turn_thread` of the turn in flight, saved: a restart that cuts the
+    /// turn continues it in the same thread.
+    #[serde(default, skip_serializing_if = "Thread::is_general")]
+    pub cut_thread: Thread,
     /// The message of the user that started the running turn, if one did
     /// (and not only mail).
     #[serde(skip)]
@@ -411,6 +415,7 @@ impl Agent {
             chats: BTreeMap::new(),
             reply_thread: Thread::General,
             turn_thread: Thread::General,
+            cut_thread: Thread::General,
             turn_user_entry: None,
             turn_mark: 0,
             busy: false,
@@ -516,7 +521,7 @@ fn numbered<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Entry>, D::
 }
 
 /// Who wrote a message with this sender name.
-fn sender(from: &str) -> Who {
+pub(crate) fn sender(from: &str) -> Who {
     match from {
         "user" => Who::User,
         "system" => Who::System,

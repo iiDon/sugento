@@ -8,6 +8,8 @@ use crate::model::{Project, Thread, Who};
 const KEEP_DECISIONS: usize = 12;
 /// Longest decision line, in characters.
 const DECISION_CHARS: usize = 160;
+/// Most steps named in a brief.
+const MAX_STEPS: usize = 8;
 /// Longest last report in a brief, in characters.
 const REPORT_CHARS: usize = 300;
 
@@ -103,6 +105,31 @@ pub fn brief(project: &Project, card: u64) -> Option<String> {
         crate::card_design::clean(state),
         found.worker,
     );
+    if let Some(pr) = &found.pr {
+        let (_, label, _) = pr.placement();
+        text.push_str(&format!(
+            " Pull request #{} ({}): {}.",
+            pr.number,
+            crate::card_design::clean(&pr.state),
+            crate::card_design::clean(&label)
+        ));
+    }
+    if !found.design.steps.is_empty() {
+        let steps: Vec<String> = found
+            .design
+            .steps
+            .iter()
+            .take(MAX_STEPS)
+            .map(|s| {
+                let title: String = crate::card_design::clean(&s.title)
+                    .chars()
+                    .take(40)
+                    .collect();
+                format!("{title} ({:?})", s.state)
+            })
+            .collect();
+        text.push_str(&format!(" Steps: {}.", steps.join(", ")));
+    }
     if !last.is_empty() {
         text.push_str(&format!(" Last report: {}", crate::quoted(&last)));
     }
@@ -112,4 +139,70 @@ pub fn brief(project: &Project, card: u64) -> Option<String> {
         "\nYou do not have the General chat. Talk about other cards or new work belongs in General.",
     );
     Some(text)
+}
+
+/// The thread one waiting message belongs to, by what it says. Mail is filed
+/// where its own chat entry was filed (a card named at the start of a report,
+/// or the thread the user wrote in); the note that says the user wrote in a
+/// card's thread goes with it; a "continue" goes to the thread it is for.
+/// Everything else, system notes included, is General's.
+pub fn thread_of(project: &Project, chief: &crate::model::Agent, text: &str) -> Thread {
+    if let Some(thread) = crate::resume::continue_thread(text) {
+        return project.home(thread);
+    }
+    const WROTE: &str = "[from system] The user wrote this in the thread of card #";
+    if let Some(rest) = text.strip_prefix(WROTE) {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        return digits
+            .parse()
+            .map_or(Thread::General, |n| project.home(Thread::Card(n)));
+    }
+    let Some((from, body)) = text
+        .strip_prefix("[from ")
+        .and_then(|rest| rest.split_once("] "))
+    else {
+        return Thread::General;
+    };
+    let who = crate::model::sender(from);
+    chief
+        .transcript
+        .iter()
+        .rev()
+        .find(|e| e.who == who && e.text == body)
+        .map_or(Thread::General, |e| project.home(e.thread))
+}
+
+/// What the next turn of the agent at `index` takes from its notes and its
+/// inbox. The orchestrator's turn takes only what belongs to the thread it
+/// runs in; the rest waits for the turn of its own thread, so no chat is told
+/// what another one handled and nothing is lost. Any other agent takes all.
+/// Sets the thread the turn replies in.
+pub fn take(project: &mut Project, index: usize) -> (Vec<String>, Vec<String>) {
+    let agent = &mut project.agents[index];
+    // Read by a turn that was stopped: said again.
+    agent.notes.append(&mut agent.reading);
+    if agent.role != crate::model::Role::Chief {
+        let notes = std::mem::take(&mut agent.notes);
+        let mail = std::mem::take(&mut agent.inbox).into();
+        return (notes, mail);
+    }
+    let project_ref: &Project = project;
+    let agent = &project_ref.agents[index];
+    let of = |text: &String| thread_of(project_ref, agent, text);
+    let wanted = project_ref.home(agent.reply_thread);
+    // The thread it was writing in, if mail waits there; else the oldest mail's.
+    let target = if agent.inbox.iter().any(|m| of(m) == wanted) {
+        wanted
+    } else {
+        agent.inbox.front().map_or(Thread::General, of)
+    };
+    let (mine, rest): (Vec<String>, Vec<String>) =
+        agent.notes.iter().cloned().partition(|n| of(n) == target);
+    let (mail, rest_mail): (Vec<String>, Vec<String>) =
+        agent.inbox.iter().cloned().partition(|m| of(m) == target);
+    let agent = &mut project.agents[index];
+    agent.notes = rest;
+    agent.inbox = rest_mail.into();
+    agent.reply_thread = target;
+    (mine, mail)
 }

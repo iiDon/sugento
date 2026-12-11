@@ -3840,9 +3840,8 @@ impl App {
                 if in_chief {
                     self.tell_card(id, thread);
                 }
-                let task = self.answer(id, &text);
+                let task = self.answer_in(id, &text, in_chief.then_some(thread));
                 if in_chief {
-                    self.file_message(id, thread);
                     if let Some(card) = mention {
                         let at = self.state.current;
                         if let Some(project) = at.and_then(|at| self.state.projects.get_mut(at)) {
@@ -3976,13 +3975,22 @@ impl App {
             thread_brief::decide(&mut self.state.projects[pi], card, &what);
         }
         self.tell_card(id, thread);
-        let task = self.answer(id, &choice.reply);
-        self.file_message(id, thread);
-        task
+        self.answer_in(id, &choice.reply, Some(thread))
     }
 
     /// Gives an agent a message from the user and lets it carry on.
     fn answer(&mut self, id: AgentId, text: &str) -> Task<Message> {
+        self.answer_in(id, text, None)
+    }
+
+    /// `answer`, filed in `thread` before the turn starts, so the turn runs
+    /// in that thread's chat.
+    fn answer_in(
+        &mut self,
+        id: AgentId,
+        text: &str,
+        thread: Option<model::Thread>,
+    ) -> Task<Message> {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
@@ -4021,6 +4029,9 @@ impl App {
             queue::reopen(project, card);
         }
         project.deliver(id, "user", text);
+        if let Some(thread) = thread {
+            self.file_message(id, thread);
+        }
         self.after_change_steering(pi, steered.then_some(id))
     }
 
@@ -4384,6 +4395,9 @@ impl App {
                 }
             };
             let wanted = server.is_some();
+            // The orchestrator's turn takes only what belongs to its thread.
+            let (notes, mail) = thread_brief::take(project, index);
+            let agent = &project.agents[index];
             let card = thread_card(project, agent);
             let (preamble, instructions) = opening_in(project, agent, wanted, pass.is_some(), card);
             // A card thread has its own short chat: it is told the card and
@@ -4395,15 +4409,14 @@ impl App {
                 held.is_none_or(|c| c.session.is_none() || c.brief != *brief)
                     .then_some(brief.clone())
             });
+            // The brief is part of the opening, not a note: a stopped turn
+            // leaves no copy of it behind to be said twice.
+            let preamble = match said {
+                Some(said) => format!("{said}\n\n{preamble}"),
+                None => preamble,
+            };
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
-            if let Some(said) = said {
-                agent.notes.insert(0, said);
-            }
-            // Read by a turn that was stopped: said again.
-            agent.notes.append(&mut agent.reading);
-            let notes: Vec<String> = agent.notes.drain(..).collect();
-            let mail: Vec<String> = agent.inbox.drain(..).collect();
             // Notes too: a failed turn leaves its mail there.
             let told: Vec<String> = notes.iter().chain(&mail).cloned().collect();
             agent.turn_mail = agent.mail_ids(told.iter());
@@ -4411,6 +4424,7 @@ impl App {
             agent.busy = true;
             agent.in_flight = true;
             agent.turn_thread = agent.reply_thread;
+            agent.cut_thread = agent.turn_thread;
             // Started by a message of the user, or only by mail?
             let mark = agent.turn_mark;
             agent.turn_user_entry = agent
@@ -4482,6 +4496,8 @@ impl App {
                 self.notice = Some(why);
             }
             let agent = &project.agents[index];
+            #[cfg(test)]
+            let said_prompt = prompt.clone();
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
@@ -4523,6 +4539,8 @@ impl App {
                     answers: HashMap::new(),
                     sent: Some(Instant::now()),
                     chat: brief,
+                    #[cfg(test)]
+                    prompt: said_prompt,
                 },
             );
             tasks.push(task);
@@ -6203,6 +6221,9 @@ struct Turn {
     /// Set when the turn runs in a card thread's own chat: the card, and the
     /// brief the turn was given (kept once the tool has the prompt).
     chat: Option<(u64, String)>,
+    /// All the turn was told, for tests that count the text sent.
+    #[cfg(test)]
+    prompt: String,
 }
 
 /// Why an agent's process is stopped.
