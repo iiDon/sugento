@@ -189,13 +189,9 @@ pub fn take(project: &mut Project, index: usize) -> (Vec<String>, Vec<String>) {
     let project_ref: &Project = project;
     let agent = &project_ref.agents[index];
     let of = |text: &String| thread_of(project_ref, agent, text);
-    let wanted = project_ref.home(agent.reply_thread);
-    // The thread it was writing in, if mail waits there; else the oldest mail's.
-    let target = if agent.inbox.iter().any(|m| of(m) == wanted) {
-        wanted
-    } else {
-        agent.inbox.front().map_or(Thread::General, of)
-    };
+    // The thread whose mail is oldest goes first, so a busy card thread cannot
+    // keep General waiting (nor the other way round).
+    let target = agent.inbox.front().map_or(Thread::General, of);
     let (mine, rest): (Vec<String>, Vec<String>) =
         agent.notes.iter().cloned().partition(|n| of(n) == target);
     let (mail, rest_mail): (Vec<String>, Vec<String>) =

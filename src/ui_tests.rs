@@ -897,7 +897,8 @@ fn sending_from_a_card_thread_stays_in_that_thread() {
     let chief = app.state.projects[0].chief().unwrap();
     let plans = chief.transcript.iter().find(|e| e.text == "plans").unwrap();
     assert_eq!(plans.thread, model::Thread::General);
-    assert_eq!(chief.reply_thread, model::Thread::General);
+    // The older card message goes first; General's turn follows it.
+    assert_eq!(chief.reply_thread, model::Thread::Card(id));
 }
 
 /// What the turn the message started was given: its notes and mail.
@@ -1956,21 +1957,22 @@ fn a_turn_takes_only_what_belongs_to_its_thread_and_nothing_is_lost_or_doubled()
     project.deliver(chief, "lead:web", &report);
     crate::route_to_card(project, chief, &report);
     say(&mut app, chief, general, "plans");
+    // The report is older, so the card's own chat takes it first.
+    assert_eq!(chief_of(&app, chief).turn_thread, there);
     let one = prompt_of(&app, chief);
-    assert!(one.contains("now called `b`") && one.contains("plans"));
-    assert!(!one.contains("tests pass"), "{one}");
-    assert_eq!(chief_of(&app, chief).turn_thread, general);
-    end_turn(&mut app, chief);
-    // The report waited and is now handled by the card's own chat.
-    let agent = chief_of(&app, chief);
-    assert!(agent.busy, "the report starts the card's turn");
-    assert_eq!(agent.turn_thread, there);
-    let two = prompt_of(&app, chief);
-    assert!(two.contains("tests pass") && two.contains("only about card"));
+    assert!(one.contains("tests pass") && one.contains("only about card"));
     assert!(
-        !two.contains("now called") && !two.contains("plans"),
-        "{two}"
+        !one.contains("now called") && !one.contains("plans"),
+        "{one}"
     );
+    end_turn(&mut app, chief);
+    // The note and the user's words waited and are General's.
+    let agent = chief_of(&app, chief);
+    assert!(agent.busy, "they start General's turn");
+    assert_eq!(agent.turn_thread, general);
+    let two = prompt_of(&app, chief);
+    assert!(two.contains("now called `b`") && two.contains("plans"));
+    assert!(!two.contains("tests pass"), "{two}");
     end_turn(&mut app, chief);
     let agent = chief_of(&app, chief);
     assert!(agent.inbox.is_empty() && agent.notes.is_empty());
@@ -2135,4 +2137,73 @@ fn per_card_chats_read_less_text_than_one_general_chat() {
     println!("  one General chat: sent {sent_before} chars, read {read_before} chars");
     println!("  a chat per card:  sent {sent_after} chars, read {read_after} chars");
     assert!(read_after < read_before, "{read_after} vs {read_before}");
+}
+
+#[test]
+fn general_does_not_wait_behind_a_busy_card_thread() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let (general, there) = (model::Thread::General, model::Thread::Card(card));
+    say(&mut app, chief, there, "card one");
+    // While it runs: General mail first, then more card mail.
+    let project = &mut app.state.projects[0];
+    project.deliver(chief, "lead:web", "General news");
+    let report = format!("card #{card}: zebra");
+    project.deliver(chief, "lead:web", &report);
+    crate::route_to_card(project, chief, &report);
+    end_turn(&mut app, chief);
+    // The oldest mail is General's: its turn comes first.
+    assert_eq!(chief_of(&app, chief).turn_thread, general);
+    let one = prompt_of(&app, chief);
+    assert!(
+        one.contains("General news") && !one.contains("zebra"),
+        "{one}"
+    );
+    end_turn(&mut app, chief);
+    assert_eq!(chief_of(&app, chief).turn_thread, there);
+    assert!(prompt_of(&app, chief).contains("zebra"));
+}
+
+#[test]
+fn a_stop_with_mail_waiting_for_another_thread_starts_nothing_until_the_user_writes() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let (general, there) = (model::Thread::General, model::Thread::Card(card));
+    say(&mut app, chief, there, "work");
+    app.state.projects[0].deliver(chief, "lead:web", "General news");
+    let _ = app.update(Message::Stop(chief));
+    let _ = app.after_change(0);
+    assert!(!chief_of(&app, chief).busy);
+    assert!(!app.turns.contains_key(&(0, chief)));
+    assert_eq!(chief_of(&app, chief).inbox.len(), 1, "the mail is kept");
+    say(&mut app, chief, general, "go on");
+    let text = prompt_of(&app, chief);
+    assert!(
+        text.contains("General news") && text.contains("go on"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_brief_stays_small_however_much_the_card_and_project_hold() {
+    let (mut app, chief) = quiet_chief_app();
+    let project = &mut app.state.projects[0];
+    let card = project.cards[0].id;
+    project.cards[0].title = "T".repeat(5000);
+    project.cards[0].design.steps = (0..200)
+        .map(|n| crate::card_design::Step {
+            title: format!("step {n} {}", "s".repeat(500)),
+            state: crate::card_design::StepState::Todo,
+        })
+        .collect();
+    for n in 0..100 {
+        crate::thread_brief::decide(project, card, &format!("{n} {}", "d".repeat(1000)));
+    }
+    let agent = project.agent_mut(chief).unwrap();
+    agent.push(model::Who::From("lead:web".into()), &"r".repeat(20_000));
+    let last = agent.transcript.len() - 1;
+    agent.transcript[last].thread = model::Thread::Card(card);
+    let text = crate::thread_brief::brief(project, card).unwrap();
+    println!("brief size: {} chars", text.chars().count());
+    assert!(text.chars().count() <= 4500, "{}", text.chars().count());
 }
