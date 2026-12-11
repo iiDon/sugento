@@ -3369,7 +3369,6 @@ fn build_project(form: &Form) -> Result<Project, String> {
     Ok(project)
 }
 
-/// Adds a line to the agent's next turn without starting a turn for it.
 /// One running turn of an agent.
 struct Turn {
     number: u64,
@@ -3405,6 +3404,7 @@ fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[St
     prompt
 }
 
+/// Adds a line to the agent's next turn without starting a turn for it.
 fn agent_note(project: &mut Project, id: AgentId, text: &str) {
     if let Some(agent) = project.agent_mut(id) {
         agent.notes.push(format!("[from system] {text}"));
@@ -3542,6 +3542,13 @@ mod tests {
         assert!(may_start(&chief, full.into_iter(), 2));
         assert!(may_start(&lead, full.into_iter(), 2));
         assert!(!may_start(&worker, full.into_iter(), 2));
+        // A limit of 0 means no worker may start. It does not mean "no limit".
+        assert!(!may_start(&worker, [].into_iter(), 0));
+        assert!(may_start(&chief, [].into_iter(), 0));
+        assert!(may_start(&lead, [].into_iter(), 0));
+        // A limit of 1: one worker at a time.
+        assert!(may_start(&worker, [].into_iter(), 1));
+        assert!(!may_start(&worker, [(&worker, true)].into_iter(), 1));
         // Busy chief and leads leave the worker slots free.
         let busy = [
             (&chief, true),
