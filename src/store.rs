@@ -3,6 +3,7 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::model::{self, State};
 
@@ -103,6 +104,9 @@ fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicB
 
 fn write(path: &Path, state: &State) -> std::io::Result<()> {
     let text = serde_json::to_string(state)?;
+    // One write at a time: two would share the second file.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     // Write to a second file first, so a crash never leaves half a file.
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, text)?;
