@@ -866,6 +866,13 @@ impl App {
             mcp_shown: Default::default(),
             nudged: Default::default(),
         };
+        // Before any turn starts: the private place for the repo's CLAUDE.md
+        // text, cleared of what a crash left.
+        if let Some(folder) = store::folder().filter(|_| !demo) {
+            if let Err(error) = runner::use_notes_folder(folder.join("notes")) {
+                eprintln!("sugento: no folder for the repo's CLAUDE.md text: {error}");
+            }
+        }
         // Before any turn starts, so each one gets its tools.
         let serving = app.start_mcp();
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
