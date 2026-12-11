@@ -225,6 +225,46 @@ mod tests {
     }
 
     #[test]
+    fn answers_link_to_their_mail_across_a_restart() {
+        let (mut app, lead) = app_with_busy_lead();
+        let asked = app.state.projects[0]
+            .agent(lead)
+            .unwrap()
+            .heard_from("user");
+        assert!(asked.is_some());
+        run(&mut app, lead, RunEvent::Text(format!("On it.\n{BLOCK}")));
+        // The report is still waiting when the app closes.
+        let app = restart(&app);
+        let project = &app.state.projects[0];
+        let said = |id: AgentId, text: &str| {
+            let entries = &project.agent(id).unwrap().transcript;
+            let found = entries.iter().rev().find(|e| e.text == text).unwrap();
+            (found.mail, found.reply_to)
+        };
+        // The reply to the user quotes the user's message.
+        assert_eq!(said(lead, "On it."), (None, asked));
+        // The orchestrator never wrote to the lead, so nothing is answered.
+        let chief = project.chief().unwrap().id;
+        let (mail, reply_to) = said(chief, "ready");
+        assert!(mail > asked);
+        assert_eq!(reply_to, None);
+    }
+
+    #[test]
+    fn a_report_answers_the_mail_that_started_the_turn() {
+        let (mut app, lead) = app_with_busy_lead();
+        app.state.projects[0].deliver(lead, "chief", "How is it?");
+        let asked = app.state.projects[0].last_mail;
+        run(&mut app, lead, RunEvent::Finished { error: None });
+        // The question started the next turn.
+        run(&mut app, lead, RunEvent::Text(BLOCK.to_owned()));
+        run(&mut app, lead, RunEvent::Finished { error: None });
+        let chief = app.state.projects[0].chief().unwrap();
+        let report = chief.transcript.iter().rev().find(|e| e.text == "ready");
+        assert_eq!(report.unwrap().reply_to, Some(asked));
+    }
+
+    #[test]
     fn data_saved_by_an_older_version_has_nothing_waiting() {
         let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
             .expect("old data loads");
