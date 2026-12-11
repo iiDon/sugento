@@ -291,6 +291,7 @@ mod tests {
         assert_eq!(state.current, Some(0));
         let project = &state.projects[0];
         assert_eq!(project.name, "shop");
+        assert!(project.queue.is_empty());
         assert_eq!(project.repos[0].name, "web");
         assert_eq!(project.agents.len(), 3);
         assert_eq!(project.agents[0].role, Role::Chief);

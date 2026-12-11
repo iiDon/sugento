@@ -399,7 +399,8 @@ pub fn of_project(project: &Project) -> Vec<State> {
 /// as the ones older versions set after a failed turn.
 pub fn clear_stale(project: &mut Project) {
     for agent in &mut project.agents {
-        if agent.needs_user && question(agent).is_none() {
+        // One that gave up on a usage limit really does wait for the user.
+        if agent.needs_user && agent.resume.paused_until != u64::MAX && question(agent).is_none() {
             agent.needs_user = false;
             if agent.error.is_empty()
                 && let Some(Err(error)) = last_stop(agent)
@@ -439,10 +440,11 @@ pub fn close_gone(project: &mut Project) -> Vec<AgentId> {
         card.merged = true;
         card.needs_user = false;
         card.updated = now();
-        gone.push((card.worker, card.repo, card.title.clone()));
+        gone.push((card.worker, card.id, card.repo, card.title.clone()));
     }
-    for (worker, repo, title) in &gone {
-        project.agents.retain(|a| a.id != *worker);
+    for (_, card, repo, title) in &gone {
+        // Like a removed card: its queued task is not started again.
+        crate::queue::cancel(project, *card);
         if let Some(lead) = project.lead_of(*repo).map(|a| a.id) {
             let text = format!("The task \"{title}\" was closed: its folder was removed.");
             if let Some(lead) = project.agent_mut(lead) {
@@ -451,7 +453,9 @@ pub fn close_gone(project: &mut Project) -> Vec<AgentId> {
             }
         }
     }
-    gone.into_iter().map(|(worker, ..)| worker).collect()
+    let workers: Vec<AgentId> = gone.into_iter().map(|(worker, ..)| worker).collect();
+    project.agents.retain(|a| !workers.contains(&a.id));
+    workers
 }
 
 #[cfg(test)]
@@ -785,6 +789,8 @@ mod tests {
         assert!(!card.needs_user);
         assert_eq!(card.column, Column::Shipped);
         assert_eq!(card.label, "Closed: its folder was removed");
+        // Its task is not counted as merged.
+        assert!(!project.queue.iter().any(|i| i.card == Some(id) && i.merged));
         assert!(close_gone(&mut project).is_empty());
     }
 
