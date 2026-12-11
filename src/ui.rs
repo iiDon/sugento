@@ -858,6 +858,31 @@ fn sidebar_cards(app: &App) -> Column<'_, Message> {
             )),
         );
     }
+    for (&(pi, repo), ask) in &app.mcp_asks {
+        let found = app.state.projects.get(pi).and_then(|p| p.repos.get(repo));
+        let Some(found) = found else { continue };
+        let title = format!("{}: new MCP servers in `.mcp.json`", found.name);
+        let mut body = column![text(title).size(13).font(bold())].spacing(8);
+        for server in &ask.servers {
+            body = body.push(
+                text(server)
+                    .size(12)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::Glyph),
+            );
+        }
+        body = body.push(
+            button(text("Approve").size(12).color(Color::BLACK))
+                .padding([6, 10])
+                .style(solid(VIOLET))
+                .on_press(Message::ApproveMcp(pi, repo, ask.hash.clone())),
+        );
+        foot = foot.push(container(body).width(Fill).padding(12).style(panel(
+            VIOLET.scale_alpha(0.07),
+            VIOLET.scale_alpha(0.3),
+            12.0,
+        )));
+    }
     if let Some(notice) = &app.notice {
         foot = foot.push(
             container(text(notice).size(12).color(ORANGE))

@@ -513,6 +513,9 @@ pub struct Repo {
     /// time. 0 means no fixed number: the lead decides.
     #[serde(default)]
     pub max_workers: usize,
+    /// SHA-256 of the `.mcp.json` the user said yes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_approved: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

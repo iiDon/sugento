@@ -160,6 +160,19 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
 }
 
 #[test]
+fn the_repo_servers_are_a_second_file_that_goes_with_the_turn() {
+    let folder = folder("project");
+    let (server, _listener) = Server::bind(folder.clone()).unwrap();
+    let mut pass = server.pass(owner(1), Role::Lead { repo: 0 }).unwrap();
+    pass.add_project("{}").unwrap();
+    let project = pass.attach().project.unwrap();
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), "{}");
+    drop(pass);
+    assert!(!project.exists());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn files_a_crash_left_are_removed_at_the_start() {
     let folder = folder("leftover");
     std::fs::create_dir_all(&folder).unwrap();

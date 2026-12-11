@@ -407,6 +407,8 @@ pub enum Message {
     SetWorkers(String),
     SaveSettings,
     ToggleAccess,
+    /// The user's yes to a repo's `.mcp.json`: project, repo, SHA-256.
+    ApproveMcp(usize, usize, String),
     SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once.
@@ -696,6 +698,8 @@ pub struct App {
     mcp: Option<mcp::Server>,
     /// The last save did not reach the disk.
     save_failed: std::cell::Cell<bool>,
+    /// Project and repo whose `.mcp.json` waits for the user's yes.
+    mcp_asks: std::collections::BTreeMap<(usize, usize), mcp::project::Ask>,
     /// Agents woken to use their tools, so that is not done twice in a row.
     nudged: std::collections::HashSet<(usize, AgentId)>,
 }
@@ -789,6 +793,7 @@ impl App {
             demo,
             mcp: None,
             save_failed: Default::default(),
+            mcp_asks: Default::default(),
             nudged: Default::default(),
         };
         // Before any turn starts, so each one gets its tools.
@@ -2362,6 +2367,15 @@ impl App {
                 self.save_settings();
                 Task::none()
             }
+            Message::ApproveMcp(pi, repo, hash) => {
+                self.mcp_asks.remove(&(pi, repo));
+                let found = self.state.projects.get_mut(pi);
+                if let Some(found) = found.and_then(|p| p.repos.get_mut(repo)) {
+                    found.mcp_approved = Some(hash);
+                    self.save();
+                }
+                Task::none()
+            }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
@@ -3575,7 +3589,7 @@ impl App {
                 agent: id,
                 turn: number,
             };
-            let pass = match server
+            let mut pass = match server
                 .map(|server| server.pass(owner, agent.role.clone()))
                 .transpose()
             {
@@ -3585,6 +3599,36 @@ impl App {
                     None
                 }
             };
+            // A worker also gets its repo's own servers.
+            if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
+                && let Some(found) = project.repos.get(*repo)
+            {
+                let approved = found.mcp_approved.as_deref();
+                let load = mcp::project::check(&found.path, approved, full_access);
+                self.mcp_asks.remove(&(pi, *repo));
+                match load {
+                    mcp::project::Load::Nothing => {}
+                    mcp::project::Load::Ready(config) => {
+                        if let Err(error) = pass.add_project(&config) {
+                            self.notice = Some(format!("Project tools not loaded: {error}"));
+                        }
+                    }
+                    mcp::project::Load::Unapproved(ask) => {
+                        self.mcp_asks.insert((pi, *repo), ask);
+                    }
+                    mcp::project::Load::Broken(why) => {
+                        let name = &found.name;
+                        self.notice = Some(format!("{name}: `.mcp.json` was skipped: {why}"));
+                    }
+                    mcp::project::Load::NeedsFullAccess => {
+                        let agent = &mut project.agents[index];
+                        if !agent.transcript.iter().any(|e| e.text == NO_PROJECT_TOOLS) {
+                            agent.push(Who::System, NO_PROJECT_TOOLS);
+                        }
+                    }
+                }
+            }
+            let agent = &project.agents[index];
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
@@ -4660,6 +4704,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         }
         let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
         repos.push(Repo {
+            mcp_approved: None,
             name: repo_name,
             path,
             max_workers: 0,
@@ -4735,6 +4780,7 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         path.clone(),
     ));
     project.repos.push(Repo {
+        mcp_approved: None,
         name,
         path,
         max_workers: 0,
@@ -4996,6 +5042,8 @@ fn did(used: &Action, wanted: &Action) -> bool {
 }
 
 const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
+
+const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
 

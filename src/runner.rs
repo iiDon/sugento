@@ -147,6 +147,8 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         command.envs(build_cache::vars(&request.cwd));
     }
 
+    // No child ever gets a token this way, not even an inherited one.
+    command.env_remove("SUGENTO_TOKEN");
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
             "Could not start `{program}` in {}: {error}",
@@ -215,7 +217,9 @@ fn claude_command(request: &TurnRequest) -> Command {
         // Strict: only Sugento's own server, none of the user's or the repo's.
         command.args(["--strict-mcp-config", "--permission-prompts", "none"]);
         // Takes several values, so only a flag may come after it.
-        command.arg("--mcp-config").arg(&attach.config);
+        command.arg("--mcp-config");
+        // With the same name the later file wins, so ours goes last.
+        command.args(&attach.project).arg(&attach.config);
     }
     command
 }

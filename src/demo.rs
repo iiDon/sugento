@@ -172,6 +172,7 @@ pub fn state() -> State {
         repos: repos
             .iter()
             .map(|name| Repo {
+                mcp_approved: None,
                 name: (*name).to_owned(),
                 path: PathBuf::from(format!("C:/code/acme/{name}")),
                 max_workers: match *name {

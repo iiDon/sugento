@@ -33,6 +33,7 @@ use crate::model::{AgentId, Project, Role};
 use crate::roles::{self, Caller, Verb};
 
 mod private;
+pub mod project;
 
 /// The name the server has in the tools' config; tools show as `mcp__sugento__*`.
 pub const NAME: &str = "sugento";
@@ -73,6 +74,8 @@ impl fmt::Debug for Secret {
 pub struct Attach {
     /// The config file that names the server and holds the token.
     pub config: PathBuf,
+    /// The filtered copy of the repo's servers, loaded before ours.
+    pub project: Option<PathBuf>,
     pub token: Secret,
 }
 
@@ -104,6 +107,14 @@ impl Pass {
     pub fn attach(&self) -> Attach {
         self.attach.clone()
     }
+
+    /// Adds the repo's servers to this turn.
+    pub fn add_project(&mut self, config: &str) -> io::Result<()> {
+        let path = self.attach.config.with_extension("project.json");
+        let mut file = private::create(&path)?;
+        self.attach.project = Some(path);
+        file.write_all(config.as_bytes())
+    }
 }
 
 impl Drop for Pass {
@@ -111,6 +122,9 @@ impl Drop for Pass {
         // Revoked first: the file is of no use from here on.
         lock(&self.tokens).remove(&self.attach.token);
         let _ = std::fs::remove_file(&self.attach.config);
+        if let Some(project) = &self.attach.project {
+            let _ = std::fs::remove_file(project);
+        }
     }
 }
 
@@ -173,6 +187,7 @@ impl Server {
         let pass = Pass {
             attach: Attach {
                 config,
+                project: None,
                 token: token.clone(),
             },
             tokens: self.tokens.clone(),
