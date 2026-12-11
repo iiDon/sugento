@@ -1,0 +1,28 @@
+{
+  "projects": [
+    {
+      "name": "shop",
+      "repos": [{ "name": "web", "path": "/home/sam/code/web", "max_workers": 0 }],
+      "agents": [
+        { "id": 2, "name": "lead:web", "role": { "Lead": { "repo": 0 } }, "spec": { "provider": "Claude", "model": "opus" }, "cwd": "/home/sam/code/web", "session": null, "primed": true, "ready": true, "needs_user": false, "transcript": [], "inbox": [], "notes": [] },
+        { "id": 3, "name": "worker:3", "role": { "Worker": { "repo": 0, "card": 4 } }, "spec": { "provider": "Claude", "model": "opus" }, "cwd": "/home/sam/w4", "session": null, "primed": true, "ready": true, "needs_user": false, "transcript": [], "inbox": [], "notes": [] }
+      ],
+      "cards": [
+        {"id": 4, "repo": 0, "title": "Cancelled card", "branch": "b4", "worktree": "/home/sam/w4", "worker": 3, "issue": 12, "pr": null, "column": "Shipped", "label": "Not needed", "updated": 1750000000, "needs_user": false, "needs_label": "", "done": false, "finished": false, "last_alert": "", "fix_attempts": 0, "merged": false, "closed": false, "reopen_issue": true, "told": [], "marks": {"ended": {"outcome": "cancelled", "summary": "Not needed", "column": 5}, "placed": null, "history": []}}
+      ],
+      "chief_spec": { "provider": "Claude", "model": "opus" },
+      "worker_specs": [],
+      "full_access": false,
+      "next_id": 20,
+      "max_running": 5,
+      "max_fix": 3,
+      "chief_check_minutes": 30,
+      "lead_check_minutes": 10,
+      "mode": "AskMe",
+      "queue": [
+        {"repo": 0, "issue": 12, "title": "Add a gift card page", "task": "Add it.", "branch": null, "model": null, "files": [], "after": [], "card": 4, "failed": 0, "merged": false, "cancelled": true, "told": ""}
+      ]
+    }
+  ],
+  "current": 0
+}

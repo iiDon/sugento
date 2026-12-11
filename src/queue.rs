@@ -177,7 +177,8 @@ pub fn uncancel(project: &mut Project, card_id: u64) {
         return;
     };
     let (repo, issue) = (card.repo, card.issue);
-    if !std::mem::take(&mut card.reopen_issue) {
+    let ended = card.marks.ended.as_mut();
+    if !ended.is_some_and(|ended| std::mem::take(&mut ended.cancelled_issue)) {
         return;
     }
     for item in &mut project.queue {
@@ -822,6 +823,7 @@ mod tests {
             outcome: crate::card_tools::Outcome::Failed,
             summary: "x".to_owned(),
             column: 5,
+            cancelled_issue: false,
         });
         assert_eq!(slots(&project).total, 1);
     }
