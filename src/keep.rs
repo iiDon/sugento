@@ -74,6 +74,9 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     // failure there is "unknown" and the work is kept. The tests use local
     // remotes, so they take the local setup.
     let network = !cfg!(test) && matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
+    #[cfg(test)]
+    let mut command = crate::safe_git::plain_for_tests(folder);
+    #[cfg(not(test))]
     let mut command = if network {
         crate::safe_git::network(folder)
     } else {
@@ -351,10 +354,10 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sugento-keep-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let mut command = Command::new("git");
+        let mut command = crate::safe_git::command(&base);
         command.arg("--version");
         assert!(run_in(&base, command, Duration::from_secs(30)).is_ok());
-        let mut command = Command::new("git");
+        let mut command = crate::safe_git::command(&base);
         command.arg("no-such-command-xyz");
         assert!(run_in(&base, command, Duration::from_secs(30)).is_err());
         let left = std::fs::read_dir(&base).unwrap().count();

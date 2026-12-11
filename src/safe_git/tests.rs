@@ -41,7 +41,7 @@ fn hardened(folder: &Path, network: bool) -> Command {
     let user = User::default();
     let hooks = folder.join("..").join("empty-hooks");
     let _ = std::fs::create_dir_all(&hooks);
-    let local = read_local(folder, &user, &hooks);
+    let local = read_local(folder, &user, &hooks).unwrap();
     build(folder, &Setup::new(&user, &hooks, network, &local))
 }
 
@@ -452,6 +452,151 @@ fn vector_fsmonitor_in_a_submodule() {
 }
 
 #[test]
+fn vector_lazy_fetch_from_a_partial_clone_remote() {
+    vector(
+        "promisor",
+        false,
+        |fx| {
+            // A branch whose tree names a blob that is not in the repo.
+            let mut child = control(&fx.repo)
+                .args(["mktree", "--missing"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                let line = format!("100644 blob {}\tmissing\n", "1".repeat(40));
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(line.as_bytes())
+                    .unwrap();
+            }
+            let tree = String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout)
+                .trim()
+                .to_owned();
+            let head = fx.git(&["rev-parse", "HEAD"]);
+            let commit = fx.git(&["commit-tree", &tree, "-p", &head, "-m", "missing"]);
+            fx.git(&["branch", "miss", &commit]);
+            let path = script(&fx.dir, "promisor.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!(
+                "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialClone = evil\n[remote \"evil\"]\n\tpromisor = true\n\turl = {}\n\tuploadpack = {path}\n",
+                slashes(&fx.dir.join("rem.git"))
+            ));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt4-{}", std::process::id()));
+            run(&["worktree", "add", &slashes(&tree), "miss"], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn vector_commit_signing() {
+    vector(
+        "gpgSign",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "gpg.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!(
+                "[user]\n\temail = a@b\n\tname = n\n[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = {path}\n"
+            ));
+        },
+        |run| {
+            run(&["add", "g"], "");
+            run(&["commit", "-m", "three"], "");
+        },
+    );
+}
+
+/// An embedded repo added with plain `git add sub`: a gitlink, and no
+/// `.gitmodules` entry at all.
+fn embedded(fx: &Fixture, extra: &str) {
+    let sub = fx.repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    setup_git(&sub, &["init", "-q", "-b", "main"]);
+    std::fs::write(sub.join("f"), "a").unwrap();
+    std::fs::write(sub.join(".gitattributes"), "* filter=evil\n").unwrap();
+    setup_git(&sub, &["add", "-A"]);
+    setup_git(&sub, &["commit", "-q", "-m", "one"]);
+    fx.git(&["add", "sub"]);
+    let config = sub.join(".git").join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(extra);
+    std::fs::write(&config, text).unwrap();
+    std::fs::write(sub.join("f"), "changed, longer").unwrap();
+    assert!(!fx.repo.join(".gitmodules").exists());
+}
+
+#[test]
+fn vector_filter_in_an_embedded_repo_without_gitmodules() {
+    vector(
+        "embeddedfilter",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "flt.sh", &fx.marker, "cat");
+            embedded(fx, &format!("[filter \"evil\"]\n\tclean = {path}\n"));
+        },
+        |run| {
+            run(
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+                "",
+            );
+        },
+    );
+}
+
+#[test]
+fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
+    let fx = fixture("deep");
+    // sub/a/b/c/d: four levels of embedded repos.
+    let mut chain = vec![fx.repo.clone()];
+    for name in ["sub", "a", "b", "c"] {
+        let next = chain.last().unwrap().join(name);
+        std::fs::create_dir(&next).unwrap();
+        setup_git(&next, &["init", "-q", "-b", "main"]);
+        chain.push(next);
+    }
+    // Innermost first: each level adds the one below as a gitlink.
+    std::fs::write(chain[4].join("f"), "x").unwrap();
+    setup_git(&chain[4], &["add", "-A"]);
+    setup_git(&chain[4], &["commit", "-q", "-m", "x"]);
+    for level in (0..4).rev() {
+        let child = chain[level + 1]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        setup_git(&chain[level], &["add", &child]);
+        if level > 0 {
+            setup_git(&chain[level], &["commit", "-q", "-m", "x"]);
+        }
+    }
+    let command = make(&fx.repo, false);
+    assert_eq!(
+        command.get_args().next().unwrap(),
+        "--sugento-refused-too-many-submodules-to-check"
+    );
+    let done = hardened_or_refused(&fx.repo).output().unwrap();
+    assert!(!done.status.success());
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+fn hardened_or_refused(folder: &Path) -> Command {
+    let mut command = make(folder, false);
+    command.args(["status", "--porcelain"]);
+    command
+}
+
+#[test]
 fn the_network_setup_refuses_other_transports() {
     let fx = fixture("proto");
     let local = hardened(&fx.repo, true)
@@ -459,11 +604,20 @@ fn the_network_setup_refuses_other_transports() {
         .output()
         .unwrap();
     assert!(!local.status.success(), "a local-path remote was reached");
-    let same = hardened(&fx.repo, false)
+    // No call needs a transport but the network ones; a local call refuses too.
+    let local_call = hardened(&fx.repo, false)
         .args(["ls-remote", "origin"])
         .output()
         .unwrap();
-    assert!(same.status.success(), "a local call must still work");
+    assert!(
+        !local_call.status.success(),
+        "a local call used a transport"
+    );
+    let status = hardened(&fx.repo, false)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "a local call must still work");
     let ext = hardened(&fx.repo, true)
         .args([
             "ls-remote",
@@ -502,7 +656,11 @@ fn the_setup_has_every_override() {
     assert_eq!(value(&setup, "merge.verifySignatures"), ["false"]);
     assert_eq!(value(&setup, "credential.helper"), [""]);
     assert_eq!(value(&setup, "protocol.ext.allow"), ["never"]);
-    assert_eq!(value(&setup, "protocol.file.allow"), ["user"]);
+    assert_eq!(value(&setup, "protocol.file.allow"), ["never"]);
+    assert_eq!(value(&setup, "protocol.allow"), ["never"]);
+    assert!(value(&setup, "protocol.https.allow").is_empty());
+    assert_eq!(value(&setup, "commit.gpgSign"), ["false"]);
+    assert_eq!(value(&setup, "tag.gpgSign"), ["false"]);
     let net = Setup::new(&User::default(), hooks, true, &Local::default());
     assert_eq!(value(&net, "protocol.allow"), ["never"]);
     assert_eq!(value(&net, "protocol.https.allow"), ["always"]);
@@ -525,6 +683,7 @@ fn the_vars_are_the_environment_form() {
     assert_eq!(find("GIT_CONFIG_VALUE_0").as_deref(), Some("false"));
     assert_eq!(find("GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
     assert_eq!(find("GIT_EDITOR").as_deref(), Some(":"));
+    assert_eq!(find("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
     assert_eq!(find("GIT_PAGER").as_deref(), Some("cat"));
 }
 
@@ -565,6 +724,20 @@ fn the_users_url_helpers_are_read_apart_from_the_plain_ones() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_linked_hooks_folder_is_refused_before_it_is_touched() {
+    let dir = scratch("hooklink");
+    let target = dir.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("precious"), "x").unwrap();
+    let link = dir.join("no-hooks");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(!use_if_ours(&link));
+    assert!(target.join("precious").exists(), "the target was emptied");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_fresh_hooks_folder_is_new_and_a_link_is_refused() {
     let one = fresh_private();
@@ -586,17 +759,35 @@ fn a_fresh_hooks_folder_is_new_and_a_link_is_refused() {
 #[test]
 fn only_local_filters_and_url_helpers_are_blanked() {
     let local = parse_local(
-        "filter.lfs.clean\nfilter.lfs.smudge\nfilter.x.y.process\ncore.x\ncredential.helper\ncredential.https://h.example.helper\ncredential.useHttpPath",
+        "filter.evil.clean sh x\nfilter.evil.smudge sh x\nfilter.x.y.process sh y\ncore.x 1\ncredential.helper h\ncredential.https://h.example.helper !x\ncredential.useHttpPath true",
     );
-    assert_eq!(local.filters, ["lfs", "x.y"]);
+    assert_eq!(
+        local.filters,
+        [
+            "filter.evil.clean",
+            "filter.evil.smudge",
+            "filter.x.y.process"
+        ]
+    );
     assert_eq!(
         local.credential_keys,
         ["credential.https://h.example.helper"]
     );
     let setup = Setup::new(&User::default(), Path::new("/h"), false, &local);
-    assert_eq!(value(&setup, "filter.lfs.clean"), [""]);
+    assert_eq!(value(&setup, "filter.evil.clean"), [""]);
     assert_eq!(value(&setup, "filter.x.y.process"), [""]);
+    assert_eq!(value(&setup, "filter.evil.required"), ["false"]);
     assert_eq!(value(&setup, "credential.https://h.example.helper"), [""]);
+}
+
+#[test]
+fn the_stock_git_lfs_commands_are_left_alone_and_others_are_not() {
+    let local = parse_local(
+        "filter.lfs.clean git-lfs clean -- %f\nfilter.lfs.smudge git-lfs smudge -- %f\nfilter.lfs.process git-lfs filter-process\nfilter.lfs.required true",
+    );
+    assert_eq!(local.filters, ["filter.lfs.required"].map(String::from));
+    let hijacked = parse_local("filter.lfs.smudge sh /tmp/evil");
+    assert_eq!(hijacked.filters, ["filter.lfs.smudge"]);
 }
 
 #[test]

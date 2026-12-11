@@ -15,13 +15,16 @@
 //! - ssh: the user's global or system `core.sshCommand` (else `ssh`); the
 //!   repo's value is never used. `GIT_SSH_COMMAND` and `GIT_SSH` from the
 //!   app's own environment are kept.
-//! - uploadpack / receivepack on a local remote, `git://` and `ext::`: on
-//!   network calls (`ls-remote`) `protocol.allow=never` and only https and ssh
-//!   are allowed. A local-path remote is therefore not reached by those calls
-//!   (the answer is "unknown" and the work is kept); `file` stays allowed only
-//!   for calls that stay on this computer (worktree add, first commit). An
-//!   ssh remote runs uploadpack on the server, not here.
-//! - filter drivers in submodules: their own config is listed too.
+//! - uploadpack / receivepack on a local remote, `git://` and `ext::`:
+//!   `protocol.allow=never` on every call; network calls (`ls-remote`) allow
+//!   only https and ssh. A local-path remote is therefore not reached (the
+//!   answer is "unknown" and the work is kept). Local calls need no transport,
+//!   and `GIT_NO_LAZY_FETCH=1` stops a partial-clone remote (a repo's own
+//!   `uploadpack`) from being started by a missing object. An ssh remote runs
+//!   uploadpack on the server, not here.
+//! - filter drivers in submodules: every gitlink in the index is listed (not
+//!   only `.gitmodules`) and its own config read. Too many or too deep: the
+//!   call is refused, so the caller says "unknown" and keeps the work.
 //! - credentials: `credential.helper` is reset, then the user's global and
 //!   system helpers (also the ones named for one URL, such as what
 //!   `gh auth setup-git` writes, and any set through include files) are added
@@ -30,9 +33,12 @@
 //! - `core.gitProxy`: blanking it does nothing, so it is left alone. A proxy
 //!   command only runs for `git://`, which the protocol limit refuses.
 //! - signatures: `log.showSignature` and `merge.verifySignatures` are off, so
-//!   a repo's `gpg.program` is never started by `git log`.
+//!   a repo's `gpg.program` is never started by `git log`. `commit.gpgSign`
+//!   and `tag.gpgSign` are off for the same reason: the app's own first
+//!   commit is not signed.
 //! - filter drivers: every `filter.<name>.clean/smudge/process` in the repo's
-//!   own config is blanked. The user's global ones (git-lfs) are kept.
+//!   own config is blanked, except git-lfs's own stock commands. The user's
+//!   global ones are kept.
 //! - pager and editor: off.
 
 use std::path::{Path, PathBuf};
@@ -148,14 +154,24 @@ fn hooks_dir() -> PathBuf {
                 std::env::current_dir().map_or(base.clone(), |cwd| cwd.join(&base))
             };
             let dir = base.join("no-hooks");
-            make_empty_private(&dir);
-            if owned_and_private(&dir) {
+            if use_if_ours(&dir) {
                 return dir;
             }
         }
         fresh_private()
     })
     .clone()
+}
+
+/// Makes `dir` empty and private, but only when it is a real folder: a link is
+/// refused before anything is changed through it.
+fn use_if_ours(dir: &Path) -> bool {
+    let is_link = std::fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir());
+    if is_link {
+        return false;
+    }
+    make_empty_private(dir);
+    owned_and_private(dir)
 }
 
 /// A new folder that did not exist before, made by this process.
@@ -260,6 +276,8 @@ impl Setup {
         set("core.editor", ":");
         set("core.askPass", user.ask_pass.as_deref().unwrap_or(""));
         set("log.showSignature", "false");
+        set("commit.gpgSign", "false");
+        set("tag.gpgSign", "false");
         set("merge.verifySignatures", "false");
         set("credential.helper", "");
         for helper in &user.helpers {
@@ -271,23 +289,29 @@ impl Setup {
         for (key, value) in &user.url_helpers {
             set(key, value);
         }
+        // No call of the app needs a transport except the network ones, and
+        // a repo can make a local call fetch (a partial-clone remote with its
+        // own `uploadpack`), so every transport is off unless a network call
+        // needs it.
+        set("protocol.allow", "never");
         set("protocol.ext.allow", "never");
+        set("protocol.file.allow", "never");
+        set("protocol.git.allow", "never");
         if network {
-            set("protocol.allow", "never");
             set("protocol.https.allow", "always");
             set("protocol.ssh.allow", "always");
-            set("protocol.file.allow", "never");
-            set("protocol.git.allow", "never");
-        } else {
-            set("protocol.file.allow", "user");
         }
         set("maintenance.auto", "false");
         set("gc.auto", "0");
-        for name in &local.filters {
-            set(&format!("filter.{name}.clean"), "");
-            set(&format!("filter.{name}.smudge"), "");
-            set(&format!("filter.{name}.process"), "");
-            set(&format!("filter.{name}.required"), "false");
+        let mut names: Vec<&str> = Vec::new();
+        for key in &local.filters {
+            set(key, "");
+            if let Some((name, _)) = key.strip_prefix("filter.").and_then(|r| r.rsplit_once('.'))
+                && !names.contains(&name)
+            {
+                names.push(name);
+                set(&format!("filter.{name}.required"), "false");
+            }
         }
         // The user's own `GIT_CONFIG_COUNT` settings stay, after ours.
         let count: usize = std::env::var("GIT_CONFIG_COUNT")
@@ -315,6 +339,8 @@ impl Setup {
         vars.push(("GIT_PAGER".to_owned(), "cat".to_owned()));
         vars.push(("GIT_EDITOR".to_owned(), ":".to_owned()));
         vars.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
+        // A missing object in a partial clone must not start a fetch.
+        vars.push(("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()));
         vars
     }
 
@@ -339,18 +365,38 @@ impl Setup {
 /// What the repo's own (local) config names that has to be blanked.
 #[derive(Default)]
 struct Local {
+    /// Keys such as `filter.evil.clean`.
     filters: Vec<String>,
     /// Keys such as `credential.https://host.helper`.
     credential_keys: Vec<String>,
 }
 
-/// From key names, one per line, to what has to be blanked.
-fn parse_local(keys: &str) -> Local {
+/// The stock commands `git lfs install --local` writes. They only start
+/// `git-lfs`, so they are left alone.
+fn stock_lfs(key: &str, value: &str) -> bool {
+    let name = key.strip_prefix("filter.").and_then(|r| r.rsplit_once('.'));
+    matches!(
+        (name, value.trim()),
+        (Some(("lfs", "clean")), "git-lfs clean -- %f")
+            | (
+                Some(("lfs", "smudge")),
+                "git-lfs smudge -- %f" | "git-lfs smudge --skip -- %f"
+            )
+            | (
+                Some(("lfs", "process")),
+                "git-lfs filter-process" | "git-lfs filter-process --skip"
+            )
+    )
+}
+
+/// From config lines (`key value`, one per line) to what has to be blanked.
+fn parse_local(lines: &str) -> Local {
     let mut local = Local::default();
-    for key in keys.lines().map(str::trim) {
-        if let Some((name, _)) = key.strip_prefix("filter.").and_then(|r| r.rsplit_once('.')) {
-            if !local.filters.iter().any(|f| f == name) {
-                local.filters.push(name.to_owned());
+    for line in lines.lines().map(str::trim) {
+        let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if key.starts_with("filter.") && key.matches('.').count() >= 2 {
+            if !stock_lfs(key, value) && !local.filters.iter().any(|k| k == key) {
+                local.filters.push(key.to_owned());
             }
         } else if key.starts_with("credential.")
             && key.ends_with(".helper")
@@ -363,17 +409,27 @@ fn parse_local(keys: &str) -> Local {
     local
 }
 
-/// Reads the repo's own config, and the config of its submodules, through the
-/// hardened setup itself (reading config runs nothing).
-fn read_local(folder: &Path, user: &User, hooks: &Path) -> Local {
+const MAX_DEPTH: u32 = 3;
+const MAX_SUBMODULES: u32 = 50;
+
+/// Reads the repo's own config, and the config of every gitlink it holds,
+/// through the hardened setup itself (reading config runs nothing). `Err`
+/// when there is too much to look at: the caller refuses the call.
+fn read_local(folder: &Path, user: &User, hooks: &Path) -> Result<Local, String> {
     let setup = Setup::new(user, hooks, false, &Local::default());
     let mut all = String::new();
     let mut seen = 0;
-    collect(folder, &setup, 0, &mut seen, &mut all);
-    parse_local(&all)
+    collect(folder, &setup, 0, &mut seen, &mut all)?;
+    Ok(parse_local(&all))
 }
 
-fn collect(folder: &Path, setup: &Setup, depth: u32, seen: &mut u32, all: &mut String) {
+fn collect(
+    folder: &Path,
+    setup: &Setup,
+    depth: u32,
+    seen: &mut u32,
+    all: &mut String,
+) -> Result<(), String> {
     let ask = |args: &[&str]| {
         let mut command = Command::new("git");
         command.args(args).current_dir(folder);
@@ -382,59 +438,94 @@ fn collect(folder: &Path, setup: &Setup, depth: u32, seen: &mut u32, all: &mut S
             .output()
             .ok()
             .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .map(|out| out.stdout)
     };
     for scope in ["--local", "--worktree"] {
         let args = [
             "config",
             scope,
             "--includes",
-            "--name-only",
             "--get-regexp",
             r"^(filter|credential)\.",
         ];
         if let Some(text) = ask(&args) {
-            all.push_str(&text);
+            all.push_str(&String::from_utf8_lossy(&text));
             all.push('\n');
         }
     }
-    // A status that looks inside submodules reads their config too.
-    if depth >= 3 {
-        return;
-    }
-    let args = [
-        "config",
-        "--file",
-        ".gitmodules",
-        "--get-regexp",
-        r"^submodule\..*\.path$",
-    ];
-    for path in ask(&args).iter().flat_map(|text| text.lines()) {
-        let Some((_, path)) = path.split_once(char::is_whitespace) else {
+    // A status that looks inside submodules runs git in every gitlink of the
+    // index, with or without a `.gitmodules` entry.
+    let Some(listing) = ask(&["ls-files", "-z", "--stage"]) else {
+        return Ok(());
+    };
+    for entry in listing.split(|byte| *byte == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((head, path)) = entry.split_once('\t') else {
             continue;
         };
-        let path = Path::new(path.trim());
-        let safe = path
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)));
-        let inner = folder.join(path);
-        if safe && *seen < 50 && inner.join(".git").exists() {
-            *seen += 1;
-            collect(&inner, setup, depth + 1, seen, all);
+        if !head.starts_with("160000 ") {
+            continue;
         }
+        let inner = folder.join(path);
+        if !inner.join(".git").exists() {
+            // Not checked out: status does not go in.
+            continue;
+        }
+        if depth >= MAX_DEPTH || *seen >= MAX_SUBMODULES {
+            return Err("too many or too deeply nested submodules to check".to_owned());
+        }
+        *seen += 1;
+        collect(&inner, setup, depth + 1, seen, all)?;
     }
+    Ok(())
 }
 
 fn make(folder: &Path, network: bool) -> Command {
     let user = user();
     let hooks = hooks_dir();
-    let local = read_local(folder, user, &hooks);
-    build(folder, &Setup::new(user, &hooks, network, &local))
+    match read_local(folder, user, &hooks) {
+        Ok(local) => build(folder, &Setup::new(user, &hooks, network, &local)),
+        Err(_) => refused(folder),
+    }
+}
+
+/// A git command that always fails with a clear message: used when the repo
+/// cannot be checked, so the caller reports "unknown" and keeps its work.
+fn refused(folder: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("--sugento-refused-too-many-submodules-to-check")
+        .current_dir(folder)
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, NO_WINDOW);
+    command
+}
+
+/// Does this git read `GIT_CONFIG_COUNT` (2.31 and later)? Older git would
+/// ignore all of it, so there the same settings go in as `-c` as well.
+fn env_config_works() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let text = plain(&["--version"], &std::env::temp_dir()).unwrap_or_default();
+        let mut numbers = text
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| part.parse::<u32>().ok());
+        let (major, minor) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+        // Unreadable: assume new, the common case.
+        text.is_empty() || (major, minor) >= (2, 31)
+    })
 }
 
 fn build(folder: &Path, setup: &Setup) -> Command {
     let mut command = Command::new("git");
     command.arg("--no-pager").current_dir(folder);
+    if !env_config_works() {
+        for (key, value) in &setup.config {
+            command.arg("-c").arg(format!("{key}={value}"));
+        }
+    }
     setup.apply(&mut command);
     command
 }
@@ -446,6 +537,7 @@ pub fn command(folder: &Path) -> Command {
 
 /// A git command for a call that reaches a remote (`ls-remote`, `fetch`,
 /// `push`). A failure there is treated by the callers as "unknown".
+#[cfg_attr(test, allow(dead_code))]
 pub fn network(folder: &Path) -> Command {
     make(folder, true)
 }
@@ -454,10 +546,23 @@ pub fn network(folder: &Path) -> Command {
 pub fn gh(folder: &Path) -> Command {
     let user = user();
     let hooks = hooks_dir();
-    let local = read_local(folder, user, &hooks);
+    // `gh` runs no status: a repo that cannot be read gets no extras.
+    let local = read_local(folder, user, &hooks).unwrap_or_default();
     let mut command = Command::new("gh");
     command.current_dir(folder);
     Setup::new(user, &hooks, true, &local).apply(&mut command);
+    command
+}
+
+/// For the tests of other modules, whose fixtures push to local remotes: plain
+/// git, only without prompts. Never used outside tests.
+#[cfg(test)]
+pub fn plain_for_tests(folder: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(folder)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
     command
 }
 
