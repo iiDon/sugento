@@ -3573,7 +3573,7 @@ impl App {
                     continue;
                 }
             }
-            let tools = self.mcp.is_some() && agent.spec.provider == Provider::Claude;
+            let tools = self.mcp.is_some() && has_mcp(agent.spec.provider);
             let (preamble, instructions) = instructions_for(project, agent, tools);
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
@@ -3601,11 +3601,7 @@ impl App {
             let agent = &project.agents[index];
             self.last_turn += 1;
             let number = self.last_turn;
-            // Only Claude Code is attached so far.
-            let server = self
-                .mcp
-                .as_ref()
-                .filter(|_| agent.spec.provider == Provider::Claude);
+            let server = self.mcp.as_ref().filter(|_| has_mcp(agent.spec.provider));
             let owner = mcp::Owner {
                 project: pi,
                 agent: id,
@@ -3625,6 +3621,8 @@ impl App {
             if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
                 && let Some(found) = project.repos.get(*repo)
                 && !project.sugento_tools_only
+                // Codex does not read the file.
+                && agent.spec.provider == Provider::Claude
             {
                 let approved = found.mcp_approved.as_deref();
                 let load = mcp::project::check(&found.path, approved, full_access);
@@ -3690,7 +3688,23 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Codex does not say which servers connected: it has our tools once it
+    /// asked for them. Claude Code says so itself.
+    fn sync_connected(&mut self, key: (usize, AgentId)) {
+        let agent = self.state.projects.get(key.0).and_then(|p| p.agent(key.1));
+        if agent.is_none_or(|a| a.spec.provider != Provider::Codex) {
+            return;
+        }
+        let Some(turn) = self.turns.get_mut(&key) else {
+            return;
+        };
+        if let (Some(server), Some(pass)) = (&self.mcp, &turn.pass) {
+            turn.connected |= server.listed(&pass.attach().token);
+        }
+    }
+
     fn on_run(&mut self, pi: usize, id: AgentId, number: u64, event: RunEvent) -> Task<Message> {
+        self.sync_connected((pi, id));
         // Events of a stopped turn can still arrive. They must not touch the
         // turn that runs now.
         let Some(turn) = self.turns.get_mut(&(pi, id)) else {
@@ -5069,6 +5083,12 @@ fn did(used: &Action, wanted: &Action) -> bool {
 }
 
 const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
+
+/// The tools that are given Sugento's server. Gemini takes it from a settings
+/// file only, which is not tried yet.
+fn has_mcp(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
 
 const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 

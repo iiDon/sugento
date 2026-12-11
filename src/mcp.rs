@@ -57,6 +57,11 @@ impl Secret {
         Ok(Self(bytes.iter().map(|b| format!("{b:02x}")).collect()))
     }
 
+    /// For the one tool that can only take a token from its environment.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
     /// The text with the token hidden.
     pub fn hide(&self, text: &str) -> String {
         text.replace(&self.0, "***")
@@ -72,6 +77,8 @@ impl fmt::Debug for Secret {
 /// What the tool needs to reach the server for one turn.
 #[derive(Clone, Debug)]
 pub struct Attach {
+    /// Where our server listens.
+    pub url: String,
     /// The config file that names the server and holds the token.
     pub config: PathBuf,
     /// The filtered copy of the repo's servers, loaded before ours.
@@ -89,10 +96,11 @@ pub struct Owner {
     pub turn: u64,
 }
 
-/// A live token: whose it is, and the role it had when the turn started.
-type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role)>>>;
+/// A live token: whose it is, the role it had when the turn started, and
+/// whether the tool has asked for our tools with it.
+type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role, bool)>>>;
 
-fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role)>> {
+fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role, bool)>> {
     tokens.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -176,9 +184,10 @@ impl Server {
         let config = self
             .folder
             .join(format!("{}-{}.json", std::process::id(), owner.turn));
+        let url = format!("http://127.0.0.1:{}/mcp", self.port);
         let text = json!({"mcpServers": {NAME: {
             "type": "http",
-            "url": format!("http://127.0.0.1:{}/mcp", self.port),
+            "url": url,
             "headers": {"Authorization": format!("Bearer {}", token.0)},
         }}})
         .to_string();
@@ -186,6 +195,7 @@ impl Server {
         // Held from here on, so a failed write leaves no file behind.
         let pass = Pass {
             attach: Attach {
+                url,
                 config,
                 project: None,
                 token: token.clone(),
@@ -193,13 +203,21 @@ impl Server {
             tokens: self.tokens.clone(),
         };
         file.write_all(text.as_bytes())?;
-        lock(&self.tokens).insert(token, (owner, role));
+        lock(&self.tokens).insert(token, (owner, role, false));
         Ok(pass)
     }
 
     /// Whose token this is now; `None` once it was revoked.
     pub fn owner(&self, token: &Secret) -> Option<Owner> {
-        lock(&self.tokens).get(token).map(|(owner, _)| *owner)
+        lock(&self.tokens).get(token).map(|(owner, ..)| *owner)
+    }
+
+    /// Did the tool ask for our tools with this token? For a tool that does
+    /// not report which servers connected, that is the sign.
+    pub fn listed(&self, token: &Secret) -> bool {
+        lock(&self.tokens)
+            .get(token)
+            .is_some_and(|(.., listed)| *listed)
     }
 
     fn log(&self, line: &str) {
@@ -604,7 +622,10 @@ async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u
         "ping" => Ok(json!({})),
         // Only what the role may call; the app checks again for each call.
         "tools/list" => {
-            let role = lock(&door.tokens).get(&token).map(|(_, role)| role.clone());
+            let role = lock(&door.tokens).get_mut(&token).map(|(_, role, listed)| {
+                *listed = true;
+                role.clone()
+            });
             let tools: Vec<Value> = Tool::ALL
                 .into_iter()
                 .filter(|tool| role.as_ref().is_some_and(|r| tool.may(r).is_ok()))
@@ -704,6 +725,7 @@ impl crate::App {
             return over();
         };
         let key = (owner.project, owner.agent);
+        self.sync_connected(key);
         let Some(turn) = self.turns.get(&key).filter(|t| t.number == owner.turn) else {
             return over();
         };

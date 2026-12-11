@@ -5,8 +5,10 @@
 //! never sees a password or a key.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 
 use iced::futures::{Stream, stream};
 use serde_json::Value;
@@ -143,6 +145,10 @@ fn command_for(request: &TurnRequest) -> (&'static str, Command) {
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         // No token ever reaches a child this way, not even an inherited one.
         .env_remove("SUGENTO_TOKEN");
+    // The one exception: Codex takes a token from its environment only.
+    if let (Provider::Codex, Some(attach)) = (request.provider, &request.mcp) {
+        command.env("SUGENTO_TOKEN", attach.token.expose());
+    }
     // Codex's own sandbox would stop the cache from writing its files.
     if request.provider != Provider::Codex || request.full_access {
         command.envs(build_cache::vars(&request.cwd));
@@ -152,6 +158,11 @@ fn command_for(request: &TurnRequest) -> (&'static str, Command) {
 
 async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     let (program, mut command) = command_for(request);
+    // Codex has no strict mode: each of the user's servers is switched off.
+    if request.provider == Provider::Codex && request.mcp.is_some() {
+        command.args(NO_PLUGINS);
+        command.args(switched_off(&codex_servers(&request.cwd).await?)?);
+    }
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
             "Could not start `{program}` in {}: {error}",
@@ -247,9 +258,63 @@ fn codex_command(request: &TurnRequest) -> Command {
             "sandbox_workspace_write.network_access=true",
         ]);
     }
+    if let Some(attach) = &request.mcp {
+        let set = |key: &str, value: &str| format!("mcp_servers.{}.{key}=\"{value}\"", mcp::NAME);
+        command.args(["-c", &set("url", &attach.url)]);
+        command.args(["-c", &set("bearer_token_env_var", "SUGENTO_TOKEN")]);
+        command.args(["-c", &set("default_tools_approval_mode", "approve")]);
+    }
     // "-" means: read the prompt from standard input.
     command.arg("-");
     command
+}
+
+/// Plugins bring servers of their own, which cannot be switched off by name.
+const NO_PLUGINS: [&str; 2] = ["-c", "features.plugins=false"];
+
+/// The names of the MCP servers Codex would load in this folder.
+async fn codex_servers(cwd: &Path) -> Result<Vec<String>, String> {
+    let failed = |why: String| format!("Could not list Codex's MCP servers: {why}");
+    let output = Command::new("codex")
+        .args(NO_PLUGINS)
+        .args(["mcp", "list", "--json"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .env_remove("SUGENTO_TOKEN")
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(30), output)
+        .await
+        .map_err(|_| failed("no answer".to_owned()))?
+        .map_err(|e| failed(e.to_string()))?;
+    let list: Vec<Value> =
+        serde_json::from_slice(&output.stdout).map_err(|e| failed(e.to_string()))?;
+    Ok(enabled(&list))
+}
+
+/// Only these: Codex refuses to start when told to switch off one that is off
+/// already and is not in its config file (one of its own).
+fn enabled(list: &[Value]) -> Vec<String> {
+    let on = list.iter().filter(|server| server["enabled"] != false);
+    let names = on.filter_map(|server| server["name"].as_str());
+    names.map(str::to_owned).collect()
+}
+
+/// The flags that switch these servers off, all but ours.
+fn switched_off(servers: &[String]) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    for name in servers.iter().filter(|name| *name != mcp::NAME) {
+        // Anything else cannot be written in a `-c` key.
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if !name.chars().all(plain) {
+            return Err(format!(
+                "Codex's MCP server `{name}` cannot be switched off."
+            ));
+        }
+        flags.push("-c".to_owned());
+        flags.push(format!("mcp_servers.{name}.enabled=false"));
+    }
+    Ok(flags)
 }
 
 /// Gemini support follows its documentation but has not been tried against
@@ -433,6 +498,15 @@ fn read_codex(value: &Value, running: &mut Running) {
             let line = format!("Running {}", short(command, 40));
             running.pending.push_back(RunEvent::Tool(line));
         }
+        "item.started" if item_kind == "mcp_tool_call" && item["server"] == mcp::NAME => {
+            let name = format!(
+                "mcp__{}__{}",
+                mcp::NAME,
+                item["tool"].as_str().unwrap_or("")
+            );
+            let line = describe_tool(&name, &item["arguments"]);
+            running.pending.push_back(RunEvent::Tool(line));
+        }
         "item.completed" => match item_kind {
             "agent_message" => {
                 if let Some(text) = item["text"].as_str() {
@@ -542,6 +616,69 @@ mod tests {
                 .get_envs()
                 .any(|(name, value)| name == "SUGENTO_TOKEN" && value.is_none())
         );
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn codex_gets_our_server_and_the_users_are_switched_off() {
+        let servers = ["jean", "sugento", "redis-local"].map(str::to_owned);
+        assert_eq!(
+            switched_off(&servers).unwrap(),
+            [
+                "-c",
+                "mcp_servers.jean.enabled=false",
+                "-c",
+                "mcp_servers.redis-local.enabled=false"
+            ]
+        );
+        assert!(switched_off(&["a.b".to_owned()]).is_err());
+        let list = [
+            serde_json::json!({"name": "a", "enabled": true}),
+            serde_json::json!({"name": "codex_app", "enabled": false}),
+        ];
+        assert_eq!(enabled(&list), ["a"]);
+    }
+
+    /// Needs the real `codex` tool. Run with `cargo test -- --ignored codex`.
+    #[test]
+    #[ignore = "uses the real codex tool and a few tokens"]
+    fn a_real_codex_turn_calls_the_mcp_server() {
+        let folder =
+            std::env::temp_dir().join(format!("sugento-real-codex-{}", std::process::id()));
+        let (server, listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let pass = server.pass(owner, crate::model::Role::Chief).unwrap();
+        let attach = pass.attach();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let events = runtime.block_on(async {
+            let calls = server.serve(listener);
+            tokio::spawn(calls.for_each(async |call| {
+                call.answer(Ok("tester-4711".to_owned()));
+            }));
+            let request = TurnRequest {
+                provider: Provider::Codex,
+                // The account's default may be one `exec` refuses.
+                model: std::env::var("CODEX_TEST_MODEL").unwrap_or_default(),
+                cwd: folder.clone(),
+                session: None,
+                prompt: "Call the `whoami` tool of the sugento MCP server and answer with \
+                         exactly what it returns."
+                    .to_owned(),
+                full_access: false,
+                mcp: Some(attach.clone()),
+            };
+            run(request, Tree::default()).collect::<Vec<_>>().await
+        });
+        println!("{events:?}");
+        assert!(server.listed(&attach.token));
+        assert!(format!("{events:?}").contains("tester-4711"));
         let _ = std::fs::remove_dir_all(folder);
     }
 
