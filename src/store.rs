@@ -12,7 +12,18 @@ use crate::model::{self, State};
 /// away from the real data. A debug or test build without it uses
 /// `Sugento-dev`, never the real `Sugento` folder.
 pub fn folder() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(own) = TEST_FOLDER.with(|own| own.borrow().clone()) {
+        return Some(own);
+    }
     folder_in(std::env::var_os("SUGENTO_HOME"), dirs::config_dir())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own data folder, so tests never share one `state.json`.
+    pub(crate) static TEST_FOLDER: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn folder_in(home: Option<std::ffi::OsString>, config: Option<PathBuf>) -> Option<PathBuf> {
