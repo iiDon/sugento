@@ -12,7 +12,6 @@
 //! tool's pipes is the only hint it gets.
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -21,8 +20,15 @@ use tokio::process::{Child, Command};
 /// How long a tool has to end by itself before it is killed.
 const GRACE: Duration = Duration::from_secs(2);
 
-/// How many trees are being stopped right now.
-static STOPPING: AtomicUsize = AtomicUsize::new(0);
+/// How long closing the app waits for stopped trees.
+const EXIT_CAP: Duration = Duration::from_secs(5);
+
+/// The trees that are being stopped right now.
+static STOPPING: Mutex<Vec<Tree>> = Mutex::new(Vec::new());
+
+fn stopping() -> MutexGuard<'static, Vec<Tree>> {
+    STOPPING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Waits until none of these trees has anything running.
 pub async fn ended(trees: Vec<Tree>) {
@@ -31,10 +37,44 @@ pub async fn ended(trees: Vec<Tree>) {
     }
 }
 
-/// Waits until every tree that was killed is gone.
+/// Waits until every tree being stopped is gone, but never longer than
+/// `EXIT_CAP`: what still runs then is killed.
 pub async fn all_ended() {
-    while STOPPING.load(Ordering::SeqCst) > 0 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let trees = stopping().clone();
+    ended_within(trees, EXIT_CAP).await;
+}
+
+async fn ended_within(trees: Vec<Tree>, longest: Duration) {
+    if tokio::time::timeout(longest, ended(trees.clone()))
+        .await
+        .is_err()
+    {
+        trees.iter().for_each(Tree::force);
+    }
+}
+
+/// Marks a tree as being stopped for as long as it lives, so the mark goes
+/// away also when the stop panics or never starts.
+struct Stopping(Tree);
+
+impl Stopping {
+    fn new(tree: Tree, root: Option<platform::Root>) -> Stopping {
+        let mut inner = tree.lock();
+        inner.stopping = true;
+        inner.root = root;
+        drop(inner);
+        stopping().push(tree.clone());
+        Stopping(tree)
+    }
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        let mut inner = self.0.lock();
+        inner.stopping = false;
+        inner.root = None;
+        drop(inner);
+        stopping().retain(|tree| !Arc::ptr_eq(&tree.0, &self.0.0));
     }
 }
 
@@ -48,6 +88,8 @@ struct Inner {
     killed: bool,
     /// Killed, but not all of it has ended yet.
     stopping: bool,
+    /// What `force` needs while the stop runs.
+    root: Option<platform::Root>,
     held: Option<platform::Held>,
 }
 
@@ -71,19 +113,31 @@ impl Tree {
     /// Ends the whole tree and returns at once; `ended` tells when it is
     /// gone. Nothing can be spawned in it afterwards.
     pub fn kill(&self) {
+        self.kill_on(std::thread::Builder::new());
+    }
+
+    fn kill_on(&self, thread: std::thread::Builder) {
         let mut inner = self.lock();
         inner.killed = true;
-        let Some(held) = inner.held.take() else {
+        let Some(mut held) = inner.held.take() else {
             return;
         };
-        inner.stopping = true;
-        STOPPING.fetch_add(1, Ordering::SeqCst);
-        let tree = self.clone();
-        std::thread::spawn(move || {
+        drop(inner);
+        let done = Stopping::new(self.clone(), Some(held.root()));
+        // If no thread can be had, the closure is dropped: that kills the
+        // tree at once and clears the mark.
+        let _ = thread.spawn(move || {
+            let _done = done;
             held.stop(GRACE);
-            tree.lock().stopping = false;
-            STOPPING.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+
+    /// Kills without grace what a stop has not finished with yet.
+    fn force(&self) {
+        let root = self.lock().root.clone();
+        if let Some(root) = root {
+            platform::force(&root);
+        }
     }
 
     /// Whether nothing is left of a kill still to finish.
@@ -174,6 +228,12 @@ mod platform {
     /// The job. Dropping it kills every process in it, without waiting.
     pub struct Held(Handle);
 
+    /// Nothing: when the app exits, the job closes and its processes die.
+    #[derive(Clone)]
+    pub struct Root;
+
+    pub fn force(_: &Root) {}
+
     // SAFETY: a job handle may be used from any thread.
     unsafe impl Send for Held {}
 
@@ -220,6 +280,10 @@ mod platform {
                 )
             };
             if done == 0 { 0 } else { info.active }
+        }
+
+        pub fn root(&mut self) -> Root {
+            Root
         }
 
         fn wait(&self, longest: Duration) {
@@ -286,8 +350,9 @@ mod platform {
 
 #[cfg(unix)]
 mod platform {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     use std::io;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
     use tokio::process::{Child, Command};
@@ -312,20 +377,35 @@ mod platform {
         unsafe { kill(pid, number) };
     }
 
-    /// The group's id, which is the tool's pid. Dropping it kills the tree.
-    pub struct Held(i32);
+    /// Dropping it kills the tree.
+    pub struct Held {
+        /// The group's id, which is the tool's pid.
+        group: i32,
+        /// Set once a stop began, for `force` to read.
+        shared: Option<Root>,
+    }
+
+    pub type Root = Arc<Mutex<Members>>;
+
+    fn lock(root: &Root) -> MutexGuard<'_, Members> {
+        root.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// One line of the process list.
-    struct Process {
-        pid: i32,
-        parent: i32,
+    pub(super) struct Process {
+        pub(super) pid: i32,
+        pub(super) parent: i32,
+        pub(super) group: i32,
         /// Ended, and only waiting to be collected.
-        zombie: bool,
+        pub(super) zombie: bool,
+        /// Tells this process from a later one with the same pid.
+        pub(super) started: String,
     }
 
     fn processes() -> Vec<Process> {
         let Ok(output) = std::process::Command::new("ps")
-            .args(["-A", "-o", "pid=,ppid=,stat="])
+            .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="])
+            .env("LC_ALL", "C")
             .output()
         else {
             return Vec::new();
@@ -337,47 +417,93 @@ mod platform {
                 Some(Process {
                     pid: words.next()?.parse().ok()?,
                     parent: words.next()?.parse().ok()?,
+                    group: words.next()?.parse().ok()?,
                     zombie: words.next()?.starts_with('Z'),
+                    started: words.collect::<Vec<_>>().join(" "),
                 })
             })
             .collect()
     }
 
-    /// Adds the children of what is in `found`, and theirs. Returns the new
-    /// ones.
-    fn grow(found: &mut BTreeSet<i32>, list: &[Process]) -> Vec<i32> {
-        let mut added = Vec::new();
-        loop {
-            let new: Vec<i32> = list
-                .iter()
-                .filter(|p| found.contains(&p.parent) && !found.contains(&p.pid))
-                .map(|p| p.pid)
-                .collect();
-            if new.is_empty() {
-                return added;
-            }
-            found.extend(&new);
-            added.extend(new);
-        }
+    /// What is known to belong to a tree.
+    #[derive(Clone)]
+    pub struct Members {
+        group: i32,
+        looked: bool,
+        /// When the tool itself started.
+        leader: Option<String>,
+        /// Each pid and when that process started.
+        pub(super) seen: BTreeMap<i32, String>,
     }
 
-    impl Held {
-        pub fn release(self) {
-            std::mem::forget(self);
+    impl Members {
+        pub(super) fn new(group: i32) -> Members {
+            Members {
+                group,
+                looked: false,
+                leader: None,
+                seen: BTreeMap::new(),
+            }
+        }
+
+        /// A group id is not given out again while the group has members, so
+        /// only a new process with the tool's pid shows it is another group.
+        pub(super) fn owns_group(&self, list: &[Process]) -> bool {
+            list.iter()
+                .find(|p| p.pid == self.group)
+                .is_none_or(|p| !self.looked || self.leader.as_ref() == Some(&p.started))
+        }
+
+        /// Forgets what ended, also if its pid is in use again, and adds the
+        /// members of the group and the children of what is known. Returns
+        /// the new ones.
+        pub(super) fn refresh(&mut self, list: &[Process]) -> Vec<i32> {
+            let owns = self.owns_group(list);
+            if !self.looked {
+                let leader = list.iter().find(|p| p.pid == self.group);
+                self.leader = leader.map(|p| p.started.clone());
+                self.looked = true;
+            }
+            self.seen
+                .retain(|pid, started| list.iter().any(|p| p.pid == *pid && p.started == *started));
+            let mut added = Vec::new();
+            loop {
+                let before = added.len();
+                for p in list {
+                    let ours = (owns && p.group == self.group) || self.seen.contains_key(&p.parent);
+                    if ours && !self.seen.contains_key(&p.pid) {
+                        self.seen.insert(p.pid, p.started.clone());
+                        added.push(p.pid);
+                    }
+                }
+                if added.len() == before {
+                    return added;
+                }
+            }
+        }
+
+        /// Signals what `list`, just read, shows is still ours.
+        fn signal_all(&self, list: &[Process], number: i32) {
+            if self.owns_group(list) {
+                signal(-self.group, number);
+            }
+            for &pid in self.seen.keys() {
+                signal(pid, number);
+            }
         }
 
         /// Freezes the group and every descendant, so nothing new starts
         /// while the tree is read. A shell the tool put in a group of its own
-        /// is found by parent.
-        fn freeze(&self, found: &mut BTreeSet<i32>) {
-            signal(-self.0, SIGSTOP);
-            for &pid in found.iter() {
-                signal(pid, SIGSTOP);
-            }
+        /// is found by parent. Returns the last list read.
+        fn freeze(&mut self) -> Vec<Process> {
+            let mut list = processes();
+            self.refresh(&list);
+            self.signal_all(&list, SIGSTOP);
             loop {
-                let new = grow(found, &processes());
+                list = processes();
+                let new = self.refresh(&list);
                 if new.is_empty() {
-                    break;
+                    return list;
                 }
                 for pid in new {
                     signal(pid, SIGSTOP);
@@ -385,43 +511,60 @@ mod platform {
             }
         }
 
-        fn signal_all(&self, found: &BTreeSet<i32>, number: i32) {
-            signal(-self.0, number);
-            for &pid in found {
-                signal(pid, number);
-            }
+        fn kill_all(&mut self) {
+            let list = self.freeze();
+            self.signal_all(&list, SIGKILL);
+        }
+    }
+
+    pub fn force(root: &Root) {
+        let mut members = lock(root).clone();
+        members.kill_all();
+    }
+
+    impl Held {
+        pub fn release(self) {
+            std::mem::forget(self);
         }
 
-        fn kill_all(&self, mut found: BTreeSet<i32>) {
-            self.freeze(&mut found);
-            self.signal_all(&found, SIGKILL);
+        pub fn root(&mut self) -> Root {
+            let group = self.group;
+            self.shared
+                .get_or_insert_with(|| Arc::new(Mutex::new(Members::new(group))))
+                .clone()
         }
 
         /// Asks the tree to end, gives it `grace`, then kills what is left.
-        pub fn stop(self, grace: Duration) {
+        pub fn stop(mut self, grace: Duration) {
+            let root = self.root();
+            let mut members = lock(&root).clone();
             // Read before asking: a child that outlives its parent can no
             // longer be found through it.
-            let mut found = BTreeSet::from([self.0]);
-            self.freeze(&mut found);
-            self.signal_all(&found, SIGTERM);
-            self.signal_all(&found, SIGCONT);
+            let list = members.freeze();
+            *lock(&root) = members.clone();
+            members.signal_all(&list, SIGTERM);
+            members.signal_all(&list, SIGCONT);
             let until = Instant::now() + grace;
             while Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(50));
                 let list = processes();
-                grow(&mut found, &list);
-                if !list.iter().any(|p| !p.zombie && found.contains(&p.pid)) {
+                members.refresh(&list);
+                *lock(&root) = members.clone();
+                let runs = |p: &Process| !p.zombie && members.seen.contains_key(&p.pid);
+                if !list.iter().any(runs) {
                     break;
                 }
             }
-            self.kill_all(found);
+            members.kill_all();
+            self.shared = None;
             std::mem::forget(self);
         }
     }
 
     impl Drop for Held {
         fn drop(&mut self) {
-            self.kill_all(BTreeSet::from([self.0]));
+            let root = self.root();
+            force(&root);
         }
     }
 
@@ -434,7 +577,11 @@ mod platform {
             // 0 and 1 would mean far more than this tree.
             .filter(|pid| *pid > 1)
             .ok_or_else(|| io::Error::other("the new process is already gone"))?;
-        Ok((child, Held(pid)))
+        let held = Held {
+            group: pid,
+            shared: None,
+        };
+        Ok((child, held))
     }
 }
 
@@ -570,6 +717,90 @@ pub(crate) mod tests {
             assert!(ended(&mut output).await);
             assert!(!child.wait().await.unwrap().success());
         });
+    }
+
+    #[test]
+    fn a_stop_without_a_thread_still_kills_and_ends_the_wait() {
+        runtime().block_on(async {
+            let tree = Tree::default();
+            let (_child, mut output) = started(&tree).await;
+            // No system gives a thread a stack this big.
+            tree.kill_on(std::thread::Builder::new().stack_size(usize::MAX / 4));
+            assert!(tree.gone());
+            assert!(ended(&mut output).await);
+        });
+    }
+
+    #[test]
+    fn a_stop_that_panics_ends_the_wait() {
+        let tree = Tree::default();
+        let done = Stopping::new(tree.clone(), None);
+        assert!(!tree.gone());
+        let thread = std::thread::spawn(move || {
+            let _done = done;
+            panic!("the stop failed");
+        });
+        assert!(thread.join().is_err());
+        assert!(tree.gone());
+    }
+
+    #[test]
+    fn a_stuck_stop_does_not_hold_up_closing() {
+        runtime().block_on(async {
+            let tree = Tree::default();
+            let _stuck = Stopping::new(tree.clone(), None);
+            let asked = std::time::Instant::now();
+            ended_within(vec![tree.clone()], Duration::from_millis(100)).await;
+            assert!(asked.elapsed() < Duration::from_secs(2));
+            assert!(!tree.gone());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_kills_what_is_still_in_its_grace() {
+        runtime().block_on(async {
+            let tree = Tree::default();
+            let mut command = Command::new("bash");
+            command
+                .args(["-c", "trap '' TERM; echo ready; sleep 60 & wait"])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = tree.spawn(&mut command).unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            output.read_line(&mut line).await.unwrap();
+            let asked = std::time::Instant::now();
+            tree.kill();
+            ended_within(vec![tree.clone()], Duration::from_millis(100)).await;
+            assert!(ended(&mut output).await);
+            assert!(asked.elapsed() < GRACE);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pid_in_use_again_is_not_part_of_the_tree() {
+        use super::platform::{Members, Process};
+        let process = |pid, parent, group, started: &str| Process {
+            pid,
+            parent,
+            group,
+            zombie: false,
+            started: started.to_owned(),
+        };
+        let mut members = Members::new(100);
+        members.refresh(&[process(100, 1, 100, "a"), process(101, 100, 101, "a")]);
+        assert_eq!(members.seen.len(), 2);
+        // Both ended and their pids went to strangers, who have children.
+        let later = [
+            process(100, 1, 100, "b"),
+            process(101, 1, 7, "b"),
+            process(102, 101, 7, "b"),
+        ];
+        assert!(!members.owns_group(&later));
+        assert!(members.refresh(&later).is_empty());
+        assert!(members.seen.is_empty());
     }
 
     #[test]
