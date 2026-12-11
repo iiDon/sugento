@@ -36,8 +36,14 @@ png = "0.18"
 sha2 = { version = "0.11", default-features = false }
 # Random tokens for the MCP server.
 getrandom = "0.4"
+# Marked unmaintained upstream, but it is the parser the header check was
+# written and tested against; it only reads a 64 KB header, never writes.
 serde_yaml = "0.9"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+
+# The user id, to check who owns the hooks folder.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 # Puts the app icon into the Windows executable.

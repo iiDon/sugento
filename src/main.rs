@@ -540,6 +540,15 @@ pub struct Settings {
     pub page: usize,
 }
 
+/// What a button on a held message does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HeldAct {
+    Steer,
+    Edit,
+    Delete,
+    Resume,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
@@ -750,6 +759,10 @@ pub enum Message {
     MoveTalk(u64, u64),
     Input(String),
     Send,
+    /// Hold the typed message as a card until the agent is free.
+    Hold,
+    /// A held message: send it now, edit it, delete it; or send all (resume).
+    Held(AgentId, u64, HeldAct),
     /// Up (`true`) or Down in the message box: an earlier message of the user.
     Recall(bool),
     /// Ctrl+V in the message box: attach an image, or paste text.
@@ -3267,6 +3280,8 @@ impl App {
             }
             Message::Chat(event) => ui::chat::update(self, event),
             Message::Send => self.send(),
+            Message::Hold => self.hold(),
+            Message::Held(id, held, act) => self.held(id, held, act),
             Message::Answer(id, text) => self.answer(id, &text),
             Message::Choose(id, question, button) => self.choose(id, question, button),
             Message::Retry(id) => self.retry(id),
@@ -3855,6 +3870,129 @@ impl App {
         }
     }
 
+    /// Keeps the typed message as a card instead of steering the agent. An
+    /// agent that is not working and not paused gets it at once, so a card
+    /// is never left without a turn end to send it.
+    fn hold(&mut self) -> Task<Message> {
+        let text = self.input.trim().to_owned();
+        let (Some(pi), Some(id)) = (self.state.current, self.selected) else {
+            return Task::none();
+        };
+        if text.is_empty() {
+            return Task::none();
+        }
+        let thread = self.thread;
+        let Some(agent) = self.state.projects[pi].agent_mut(id) else {
+            return Task::none();
+        };
+        if !agent.busy && !agent.hold_paused {
+            return self.send();
+        }
+        agent.hold(text, thread);
+        self.input.clear();
+        self.editor = iced::widget::text_editor::Content::new();
+        self.save();
+        Task::none()
+    }
+
+    /// A button on a held message. Only a click, or the end of a good turn,
+    /// sends one; a stop by the user leaves them all where they are.
+    fn held(&mut self, id: AgentId, held: u64, act: HeldAct) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let Some(agent) = self.state.projects[pi].agent_mut(id) else {
+            return Task::none();
+        };
+        match act {
+            HeldAct::Steer => match agent.unhold(held) {
+                Some(card) => self.say_held(pi, id, card, true),
+                None => Task::none(),
+            },
+            HeldAct::Resume => {
+                agent.hold_paused = false;
+                let all = agent.unhold_all();
+                let mut tasks = Vec::new();
+                for card in all {
+                    tasks.push(self.say_held(pi, id, card, false));
+                }
+                Task::batch(tasks)
+            }
+            HeldAct::Delete => {
+                agent.unhold(held);
+                self.save();
+                Task::none()
+            }
+            HeldAct::Edit => {
+                if !self.input.trim().is_empty() {
+                    self.notice = Some("Send or clear what you typed first.".to_owned());
+                    return Task::none();
+                }
+                match agent.unhold(held) {
+                    Some(card) => {
+                        let task = self.update(Message::Input(card.text));
+                        self.save();
+                        task
+                    }
+                    None => Task::none(),
+                }
+            }
+        }
+    }
+
+    /// Sends a held message as if it was typed now, in the thread it was
+    /// typed in. `steer` interrupts a running turn, like Enter does.
+    fn say_held(
+        &mut self,
+        pi: usize,
+        id: AgentId,
+        card: model::Held,
+        steer: bool,
+    ) -> Task<Message> {
+        let steered = steer && self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
+        if steered {
+            self.interrupt(pi, id);
+        }
+        self.put_held(pi, id, card);
+        self.after_change_steering(pi, steered.then_some(id))
+    }
+
+    /// Gives the agent a held message, filed in the thread it was typed in.
+    fn put_held(&mut self, pi: usize, id: AgentId, card: model::Held) {
+        self.chat_rows.show_mine(id);
+        self.deliver_user(pi, id, &card.text);
+        if let Some(entry) = self.state.projects[pi]
+            .agent_mut(id)
+            .and_then(|a| a.transcript.last_mut())
+        {
+            entry.thread = card.thread;
+        }
+    }
+
+    /// Held messages of a worker whose task is over are dropped, with a notice.
+    fn drop_moot_held(&mut self, pi: usize) {
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        let over: Vec<AgentId> = project
+            .agents
+            .iter()
+            .filter(|a| !a.held.is_empty() && project.task_over(a))
+            .map(|a| a.id)
+            .collect();
+        for id in over {
+            if let Some(agent) = project.agent_mut(id) {
+                let n = agent.held.len();
+                agent.held.clear();
+                agent.hold_paused = false;
+                self.notice = Some(format!(
+                    "Dropped {n} held message(s) for {}: its task is over.",
+                    agent.name
+                ));
+            }
+        }
+    }
+
     /// Writes the attached images to files. Stops at the first one that
     /// cannot be saved.
     fn save_images(&self) -> Result<Vec<PathBuf>, String> {
@@ -4000,6 +4138,16 @@ impl App {
         if steered {
             self.interrupt(pi, id);
         }
+        self.deliver_user(pi, id, text);
+        if let Some(thread) = thread {
+            self.file_message(id, thread);
+        }
+        self.after_change_steering(pi, steered.then_some(id))
+    }
+
+    /// Everything that a message from the user does to the agent and its
+    /// cards, before its turn starts.
+    fn deliver_user(&mut self, pi: usize, id: AgentId, text: &str) {
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
@@ -4012,6 +4160,10 @@ impl App {
             }
             // A typed message answers an open question too.
             question::answer(agent, text);
+            // After a Stop, a message from the user lifts the pause too.
+            if agent.stopped_by_user {
+                agent.hold_paused = false;
+            }
             resume::user_wrote(agent);
         }
         // An answer from the user clears "Needs you" on that worker's card.
@@ -4029,10 +4181,6 @@ impl App {
             queue::reopen(project, card);
         }
         project.deliver(id, "user", text);
-        if let Some(thread) = thread {
-            self.file_message(id, thread);
-        }
-        self.after_change_steering(pi, steered.then_some(id))
     }
 
     /// The only way an agent's process is stopped. It returns at once; the
@@ -4088,6 +4236,7 @@ impl App {
         self.stop_reviews(pi, id);
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.unsent = None;
+            agent.hold_paused = true;
             question::cancel(agent);
         }
     }
@@ -4190,6 +4339,7 @@ impl App {
 
     /// Like `after_change`, when the user just interrupted the agent `steered`.
     fn after_change_steering(&mut self, pi: usize, steered: Option<AgentId>) -> Task<Message> {
+        self.drop_moot_held(pi);
         let queued = self.start_queued(pi);
         if let Some(project) = self.state.projects.get_mut(pi) {
             project.refresh_cards();
@@ -4726,6 +4876,7 @@ impl App {
                 agent.live.clear();
                 agent.activity.clear();
                 let mut text = std::mem::take(&mut agent.turn_text);
+                let failed = error.is_some();
                 let mut broke = None;
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
@@ -4800,10 +4951,33 @@ impl App {
                     let over = self.state.projects[pi]
                         .agent(id)
                         .is_some_and(|a| a.inbox.is_empty() && !a.needs_user);
-                    if let Some(why) = broke.filter(|_| over) {
-                        self.attempt_failed(pi, card, &why);
+                    if let Some(why) = broke.as_ref().filter(|_| over) {
+                        self.attempt_failed(pi, card, why);
                     }
                     tasks.push(self.poll_repo(pi, repo));
+                }
+                // A good turn lets held messages go, through the same path as
+                // a typed one. After a failed turn they wait for Resume, and
+                // after a stop nothing gets here.
+                // A finished task's cards are dropped first, never sent.
+                self.drop_moot_held(pi);
+                let project = &mut self.state.projects[pi];
+                let mut release = Vec::new();
+                if let Some(agent) = project.agent_mut(id) {
+                    if failed {
+                        agent.hold_paused = true;
+                    }
+                    if !failed
+                        && broke.is_none()
+                        && !agent.stopped_by_user
+                        && !agent.hold_paused
+                        && !agent.busy
+                    {
+                        release = agent.unhold_all();
+                    }
+                }
+                for card in release {
+                    self.put_held(pi, id, card);
                 }
                 tasks.push(self.after_change(pi));
                 Task::batch(tasks)
@@ -7434,6 +7608,220 @@ pub(crate) mod tests {
         assert_eq!(
             turn_prompt("role\n\n".to_owned(), false, &[], &mail[..1]),
             "role\n\n[from user] one"
+        );
+    }
+
+    /// A busy chief with a turn running and two held messages.
+    fn busy_with_held() -> (App, AgentId) {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        app.selected = Some(id);
+        let chief = app.state.projects[0].agent_mut(id).unwrap();
+        chief.inbox.clear();
+        let _ = app.answer(id, "go");
+        assert!(app.turns.contains_key(&(0, id)));
+        app.state.projects[0].agent_mut(id).unwrap().inbox.clear();
+        for words in ["first", "second"] {
+            app.input = words.to_owned();
+            let _ = app.hold();
+        }
+        assert_eq!(app.state.projects[0].agent(id).unwrap().held.len(), 2);
+        (app, id)
+    }
+
+    fn end_turn(app: &mut App, id: AgentId, error: Option<&str>) {
+        if let Some(turn) = app.turns.get(&(0, id)) {
+            let number = turn.number;
+            let error = error.map(str::to_owned);
+            let _ = app.on_run(0, id, number, RunEvent::Finished { error });
+        }
+    }
+
+    fn said_in_chat(app: &App, id: AgentId, text: &str) -> bool {
+        let agent = app.state.projects[0].agent(id).unwrap();
+        agent
+            .transcript
+            .iter()
+            .any(|e| e.who == Who::User && e.text == text)
+    }
+
+    #[test]
+    fn held_messages_go_out_in_order_after_a_clean_turn() {
+        let (mut app, id) = busy_with_held();
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        // Each went through the normal path: in the chat, in order, and the
+        // next turn started with them.
+        let said: Vec<&str> = agent
+            .transcript
+            .iter()
+            .filter(|e| e.who == Who::User && (e.text == "first" || e.text == "second"))
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(said, ["first", "second"]);
+        assert!(agent.busy && app.turns.contains_key(&(0, id)));
+    }
+
+    #[test]
+    fn a_clean_turn_end_answers_an_open_question_like_a_typed_message() {
+        let (mut app, id) = busy_with_held();
+        app.state.projects[0].agent_mut(id).unwrap().needs_user = true;
+        end_turn(&mut app, id, None);
+        assert!(!app.state.projects[0].agent(id).unwrap().needs_user);
+    }
+
+    #[test]
+    fn a_turn_end_after_a_user_stop_sends_nothing() {
+        let (mut app, id) = busy_with_held();
+        // The stop mark is set while the turn's entry is still there, so the
+        // turn end gets all the way to the stop check.
+        resume::user_stopped(app.state.projects[0].agent_mut(id).unwrap());
+        let number = app.turns[&(0, id)].number;
+        let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.held.len(), 2);
+        assert!(!said_in_chat(&app, id, "first") && agent.stopped_by_user);
+        // The real Stop drops the turn, so its late end is ignored too.
+        let (mut app, id) = busy_with_held();
+        let number = app.turns[&(0, id)].number;
+        app.stop_by_user(0, id);
+        let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.held.len(), 2);
+        assert!(agent.inbox.is_empty() && !app.turns.contains_key(&(0, id)));
+        // Typing after the stop lifts the pause, so a later good turn sends.
+        let _ = app.answer(id, "carry on");
+        assert!(!app.state.projects[0].agent(id).unwrap().hold_paused);
+    }
+
+    #[test]
+    fn a_clean_turn_end_of_a_finished_worker_drops_its_held_messages() {
+        let (mut app, _) = busy_with_held();
+        let project = &mut app.state.projects[0];
+        let (worker, card) = project
+            .agents
+            .iter()
+            .find_map(|a| match a.role {
+                Role::Worker { card, .. } => Some((a.id, card)),
+                _ => None,
+            })
+            .unwrap();
+        project.agent_mut(worker).unwrap().inbox.clear();
+        app.selected = Some(worker);
+        let _ = app.answer(worker, "go");
+        assert!(app.turns.contains_key(&(0, worker)));
+        let project = &mut app.state.projects[0];
+        project
+            .agent_mut(worker)
+            .unwrap()
+            .hold("late".to_owned(), model::Thread::General);
+        project
+            .cards
+            .iter_mut()
+            .find(|c| c.id == card)
+            .unwrap()
+            .merged = true;
+        end_turn(&mut app, worker, None);
+        assert!(!said_in_chat(&app, worker, "late"));
+        assert!(app.state.projects[0].agent(worker).unwrap().held.is_empty());
+    }
+
+    #[test]
+    fn edit_saves_the_state() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        let first = app.state.projects[0].agent(id).unwrap().held[0].id;
+        let _ = app.held(id, first, HeldAct::Edit);
+        assert_eq!(app.input, "first");
+        let saved = store::load();
+        let agent = saved.projects[0].agent(id).unwrap();
+        assert_eq!(agent.held.len(), 1);
+        assert_eq!(agent.held[0].text, "second");
+    }
+
+    #[test]
+    fn a_failed_turn_keeps_them_until_resume_even_after_a_clean_retry() {
+        let (mut app, id) = busy_with_held();
+        end_turn(&mut app, id, Some("boom"));
+        assert_eq!(app.state.projects[0].agent(id).unwrap().held.len(), 2);
+        assert!(!said_in_chat(&app, id, "first"));
+        // A retry that ends well does not send them either.
+        let _ = app.answer(id, "retry");
+        assert!(app.turns.contains_key(&(0, id)), "the retry started a turn");
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.held.len(), 2);
+        // Resume sends all, in order.
+        let _ = app.held(id, 1, HeldAct::Resume);
+        assert!(said_in_chat(&app, id, "first") && said_in_chat(&app, id, "second"));
+        assert!(app.state.projects[0].agent(id).unwrap().held.is_empty());
+    }
+
+    #[test]
+    fn holding_on_an_idle_agent_sends_at_once() {
+        let (mut app, id) = busy_with_held();
+        end_turn(&mut app, id, None);
+        app.state.projects[0].agent_mut(id).unwrap().busy = false;
+        app.input = "now".to_owned();
+        let _ = app.hold();
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        assert!(agent.transcript.iter().any(|e| e.text == "now"));
+    }
+
+    #[test]
+    fn held_messages_survive_a_save_and_old_files_load() {
+        let (app, id) = busy_with_held();
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let json = serde_json::to_value(agent).unwrap();
+        let back: model::Agent = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.held, agent.held);
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("held");
+        old.as_object_mut().unwrap().remove("hold_paused");
+        let back: model::Agent = serde_json::from_value(old).unwrap();
+        assert!(back.held.is_empty() && !back.hold_paused);
+    }
+
+    #[test]
+    fn a_held_message_keeps_its_thread_and_dies_with_its_task() {
+        let (mut app, id) = busy_with_held();
+        app.state.projects[0].agent_mut(id).unwrap().held[0].thread = model::Thread::Card(5);
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let said = agent.transcript.iter().find(|e| e.text == "first").unwrap();
+        assert_eq!(said.thread, model::Thread::Card(5));
+
+        // A worker whose card merged drops its held messages, with a notice.
+        let project = &mut app.state.projects[0];
+        let (worker, card) = project
+            .agents
+            .iter()
+            .find_map(|a| match a.role {
+                Role::Worker { card, .. } => Some((a.id, card)),
+                _ => None,
+            })
+            .unwrap();
+        project
+            .agent_mut(worker)
+            .unwrap()
+            .hold("x".to_owned(), model::Thread::General);
+        project
+            .cards
+            .iter_mut()
+            .find(|c| c.id == card)
+            .unwrap()
+            .merged = true;
+        let _ = app.after_change(0);
+        assert!(app.state.projects[0].agent(worker).unwrap().held.is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Dropped 1"))
         );
     }
 
