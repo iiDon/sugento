@@ -140,11 +140,15 @@ fn check_for(
     } = found;
     let settings = settings.filter(|_| with_settings);
     // Scripts count only where hooks are passed: they are part of the approval.
-    let hooks: Vec<File> = if settings.as_ref().is_some_and(|s| s.has_hooks) {
-        left_out.extend(hook_left_out);
-        hook_files
-    } else {
-        Vec::new()
+    let hooks: Vec<File> = match &settings {
+        Some(settings) if settings.has_hooks => {
+            left_out.extend(hook_left_out);
+            hook_files
+                .into_iter()
+                .filter(|f| settings.used.contains(&f.rel))
+                .collect()
+        }
+        _ => Vec::new(),
     };
     if with_settings && let Some(why) = settings_refused {
         left_out.push(format!("settings.json: {why}"));
@@ -673,6 +677,8 @@ struct Settings {
     /// What the box shows: every hook command and every variable, in full.
     lines: Vec<String>,
     has_hooks: bool,
+    /// The hook scripts that a hook command really runs as checked copies.
+    used: std::collections::BTreeSet<String>,
 }
 
 /// The hook events that are passed. Any other is refused: an event that
@@ -692,7 +698,14 @@ const EVENTS: [&str; 9] = [
 /// Said above the hooks in the box.
 const HOOKS_WARNING: &str = "WARNING: hooks are shell commands. They run on this computer, as you, \
     on every matching step of an agent turn, and can read and change your files and this app's \
-    files. Only the scripts of `.claude/hooks` shown below are checked.";
+    files. Only the scripts of `.claude/hooks` shown below as checked are checked.";
+
+/// Said above the hooks in the box, once.
+const HOOKS_TRUST: &str = "Approving hooks means trusting this repo's code: commands like \
+    npm test or make run repo files that are not checked.";
+
+/// What stands in the box for the private folder, which is new every turn.
+const PRIVATE: &str = "<private folder>";
 
 /// Said above the env in the box.
 const ENV_WARNING: &str = "WARNING: env values can make tools load code or send data elsewhere. \
@@ -716,41 +729,96 @@ fn unchecked_repo_path(command: &str) -> Option<String> {
     Some(word)
 }
 
-/// A hook command's references to the repo's own `.claude/hooks` folder,
-/// pointed at the private copy at `dir` (forward slashes, no characters a
-/// shell would treat specially). Nothing else is changed.
-fn point_at_copy(command: &str, dir: &str) -> String {
-    let quoted = format!("\"{dir}");
-    let whole = format!("\"{dir}\"/");
-    let mut out = command.to_owned();
-    for var in ["$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}"] {
-        // "$VAR/.claude/hooks/x"   (the whole path is in quotes)
-        out = out.replace(&format!("\"{var}/.claude/hooks/"), &format!("{quoted}/"));
-        // "$VAR"/.claude/hooks/x
-        out = out.replace(&format!("\"{var}\"/.claude/hooks/"), &whole);
-        // $VAR/.claude/hooks/x
-        out = out.replace(&format!("{var}/.claude/hooks/"), &whole);
-    }
-    out
+/// Words that may start a hook command that runs a checked script.
+const INTERPRETERS: [&str; 6] = ["bash", "sh", "python", "python3", "node", "pwsh"];
+
+/// A folder name that goes into a shell command as it is: no space, quote,
+/// `$`, backslash or anything else a shell would read.
+fn shell_plain(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '.' | '_' | '-'))
 }
 
-/// The copy of the settings with every hook command pointed at the private
-/// scripts in `dir`.
-fn rewritten(json: &[u8], dir: &str) -> std::io::Result<Vec<u8>> {
-    let bad = |c: char| matches!(c, '"' | '$' | '`' | '\\' | '!' | '\n' | '\'');
-    if dir.chars().any(bad) {
-        return Err(std::io::Error::other(
-            "the private folder has a character a shell would read",
-        ));
+/// A hook command that is exactly one plain shape: an optional interpreter
+/// word, one script of the repo's `.claude/hooks` named through
+/// `$CLAUDE_PROJECT_DIR` (also `${...}`, also inside double quotes), and
+/// arguments of plain characters. Nothing else is read as such a command.
+/// Returns the command pointed at `dir`, without any quote added, and the
+/// script (`hooks/name`). `dir` must be `shell_plain`.
+fn point_at_copy(command: &str, dir: &str) -> Option<(String, String)> {
+    if !shell_plain(dir) || command.contains("  ") {
+        return None;
     }
+    let (word, rest) = command.split_once(' ').unwrap_or((command, ""));
+    let (interpreter, path, args) = if INTERPRETERS.contains(&word) {
+        let (path, args) = rest.split_once(' ').unwrap_or((rest, ""));
+        (Some(word), path, args)
+    } else {
+        (None, word, rest)
+    };
+    let inner = match path.strip_prefix('"') {
+        Some(quoted) => quoted.strip_suffix('"')?,
+        None => path,
+    };
+    let name = ["$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}"]
+        .iter()
+        .find_map(|var| inner.strip_prefix(&format!("{var}/.claude/hooks/")))?;
+    let name_plain = !name.is_empty()
+        && name.split('/').all(name_ok)
+        && !name.contains("//")
+        && !name.ends_with('/');
+    let args_plain = args
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '=' | '-' | ' '));
+    if !name_plain || !args_plain {
+        return None;
+    }
+    let mut out = String::new();
+    if let Some(word) = interpreter {
+        out.push_str(word);
+        out.push(' ');
+    }
+    out.push_str(&format!("{dir}/{name}"));
+    if !args.is_empty() {
+        out.push(' ');
+        out.push_str(args);
+    }
+    Some((out, format!("hooks/{name}")))
+}
+
+/// Where the checked copies of hook scripts go in the private folder, as
+/// the shell sees it, if that is a path that needs no quoting.
+fn private_hooks_dir(folder: &Path, name: &str) -> Option<String> {
+    let dir = format!(
+        "{}/{name}-hooks",
+        folder.to_string_lossy().replace('\\', "/")
+    );
+    shell_plain(&dir).then_some(dir)
+}
+
+/// Whether hook scripts can be run from a copy at all: the private folder's
+/// own path has to be plain. (Without a private folder nothing is written.)
+fn copies_possible() -> bool {
+    match FOLDER.get() {
+        Some(folder) => private_hooks_dir(folder, "x").is_some(),
+        None => cfg!(test),
+    }
+}
+
+/// The copy of the settings with every hook command of the plain shape
+/// pointed at the private scripts in `dir`. Others are left as they are.
+fn rewritten(json: &[u8], dir: &str) -> std::io::Result<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_slice(json)?;
     if let Some(events) = value.get_mut("hooks").and_then(|h| h.as_object_mut()) {
         for entries in events.values_mut().filter_map(|e| e.as_array_mut()) {
             for entry in entries {
                 let hooks = entry.get_mut("hooks").and_then(|h| h.as_array_mut());
                 for hook in hooks.into_iter().flatten() {
-                    if let Some(command) = hook.get("command").and_then(|c| c.as_str()) {
-                        hook["command"] = point_at_copy(command, dir).into();
+                    let command = hook.get("command").and_then(|c| c.as_str());
+                    if let Some((command, _)) = command.and_then(|c| point_at_copy(c, dir)) {
+                        hook["command"] = command.into();
                     }
                 }
             }
@@ -947,6 +1015,8 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
     else {
         return Err("it is not a JSON object".to_owned());
     };
+    let copies = copies_possible();
+    let mut used = std::collections::BTreeSet::new();
     let mut hook_lines = Vec::new();
     let mut env_lines = Vec::new();
     let mut notes = Vec::new();
@@ -1018,14 +1088,27 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
                                 item["timeout"] = json!(t);
                                 shown.push_str(&format!(" timeout {t}s"));
                             }
+                            // The command as it runs: a plain one is pointed at
+                            // the checked copy, any other is left as it is.
+                            let copy = if copies {
+                                point_at_copy(command, "/private")
+                            } else {
+                                None
+                            };
+                            let runs = match &copy {
+                                Some((text, _)) => text.replacen("/private", PRIVATE, 1),
+                                None => command.to_owned(),
+                            };
                             hook_lines.push(format!("{shown}, runs:"));
-                            for line in command.split('\n') {
+                            for line in runs.split('\n') {
                                 hook_lines.push(format!("    {line}"));
                             }
-                            // What stays after the checked scripts are
-                            // pointed at their copies.
-                            let after = point_at_copy(command, "/private");
-                            if let Some(word) = unchecked_repo_path(&after) {
+                            if let Some((_, script)) = copy {
+                                hook_lines.push(format!(
+                                    "  runs the checked copy of {script} (shown below)"
+                                ));
+                                used.insert(script);
+                            } else if let Some(word) = unchecked_repo_path(command) {
                                 hook_lines.push(format!(
                                     "  WARNING: runs a file from the repo that is not checked: {word}"
                                 ));
@@ -1043,6 +1126,7 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
                     }
                 }
                 if !clean.is_empty() {
+                    hook_lines.insert(0, HOOKS_TRUST.to_owned());
                     hook_lines.insert(0, HOOKS_WARNING.to_owned());
                     out.insert("hooks".to_owned(), Value::Object(clean));
                 }
@@ -1100,6 +1184,7 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
         json: Value::Object(out).to_string().into_bytes(),
         lines: hook_lines,
         has_hooks,
+        used,
     }))
 }
 
@@ -1223,7 +1308,9 @@ fn write_settings(
     make_dir(folder)?;
     let name = random_name()?;
     let mut json = json.to_vec();
-    if !scripts.is_empty() {
+    // A private path that needs quoting is not used: the commands stay as
+    // they are, as the box said.
+    if !scripts.is_empty() && private_hooks_dir(folder, &name).is_some() {
         let dir = PluginDir(folder.join(format!("{name}-hooks")));
         make_dir(&dir.0)?;
         for (rel, bytes) in scripts {
@@ -1245,7 +1332,7 @@ fn write_settings(
                 )?;
             }
         }
-        json = rewritten(&json, &dir.0.to_string_lossy().replace('\\', "/"))?;
+        json = rewritten(&json, &private_hooks_dir(folder, &name).unwrap_or_default())?;
         *copies = Some(dir);
     }
     let file = SettingsFile(folder.join(format!("{name}.settings.json")));
@@ -1985,7 +2072,7 @@ mod tests {
     fn hook_scripts_are_part_of_the_approval_and_run_from_a_private_copy() {
         let dir = hooked(
             "hook-script",
-            "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/check.sh",
+            "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/check.sh\" -x",
         );
         let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
             panic!("expected a question");
@@ -1995,7 +2082,11 @@ mod tests {
         assert!(shown.contains("hook script: hooks/check.sh"), "{shown}");
         assert!(shown.contains("    echo checked"), "{shown}");
         assert!(shown.contains("shell commands"), "{shown}");
-        assert!(!ask.lines.concat().contains("is not checked"), "{shown}");
+        assert!(!ask.lines.concat().contains("is not checked: "), "{shown}");
+        assert!(
+            shown.contains("bash <private folder>/check.sh -x"),
+            "{shown}"
+        );
         assert!(ask.approvals.contains_key("hooks/check.sh"));
         let approved = ask.approvals;
         let Load::Ready(bundle) = check(&dir, &approved, "sugplug") else {
@@ -2017,7 +2108,7 @@ mod tests {
             .as_str()
             .unwrap();
         let there = copies.to_string_lossy().replace('\\', "/");
-        assert_eq!(command, format!("bash \"{there}\"/check.sh"));
+        assert_eq!(command, format!("bash {there}/check.sh -x"));
         assert!(!command.contains("CLAUDE_PROJECT_DIR"));
         drop(written);
         assert!(!copies.exists(), "removed with the turn");
@@ -2043,53 +2134,127 @@ mod tests {
     }
 
     #[test]
-    fn commands_are_pointed_only_at_the_checked_scripts() {
+    fn only_one_plain_shape_is_pointed_at_the_copy() {
         let to = "C:/p/x";
-        for (from, wanted) in [
+        for (from, wanted, script) in [
+            (
+                "$CLAUDE_PROJECT_DIR/.claude/hooks/a.sh",
+                "C:/p/x/a.sh",
+                "hooks/a.sh",
+            ),
             (
                 "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh",
-                "bash \"C:/p/x\"/a.sh",
+                "bash C:/p/x/a.sh",
+                "hooks/a.sh",
             ),
             (
-                "bash ${CLAUDE_PROJECT_DIR}/.claude/hooks/a.sh",
-                "bash \"C:/p/x\"/a.sh",
+                "sh ${CLAUDE_PROJECT_DIR}/.claude/hooks/a.sh",
+                "sh C:/p/x/a.sh",
+                "hooks/a.sh",
             ),
             (
-                "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/a.sh",
-                "bash \"C:/p/x\"/a.sh",
+                "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/d/a.py\" --x=1 y:z",
+                "python3 C:/p/x/d/a.py --x=1 y:z",
+                "hooks/d/a.py",
             ),
             (
-                "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/a.sh\"",
-                "bash \"C:/p/x/a.sh\"",
-            ),
-            (
-                "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/a.sh\" x",
-                "bash \"C:/p/x/a.sh\" x",
+                "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/a.js\"",
+                "node C:/p/x/a.js",
+                "hooks/a.js",
             ),
         ] {
-            assert_eq!(point_at_copy(from, to), wanted, "{from}");
+            let (text, name) = point_at_copy(from, to).unwrap_or_else(|| panic!("{from}"));
+            assert_eq!((text.as_str(), name.as_str()), (wanted, script), "{from}");
+            // Never a quote, a backslash or a `$` that was not there.
+            assert!(!text.contains(['"', '\\', '$']), "{text}");
         }
-        // Everything else is left alone, and shown with a warning.
         for other in [
+            // The attack: a backslash makes the quote of the old rewrite plain text.
+            "echo \\$CLAUDE_PROJECT_DIR/.claude/hooks/x\" ; touch /tmp/pwned ; echo \"\\",
+            "bash \\$CLAUDE_PROJECT_DIR/.claude/hooks/a.sh",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh; touch x",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh && x",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh | x",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh > x",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh $HOME",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh `x`",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh \"x\"",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh\nx",
+            "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/a.sh",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/../a.sh",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/",
+            "ruby $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh",
+            "echo hi $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh",
+            // The relative form runs the repo's own copy.
+            "bash .claude/hooks/a.sh",
             "bash ./tools/x.sh",
             "bash $CLAUDE_PROJECT_DIR/scripts/x.sh",
+            "bash ../x.sh",
+        ] {
+            assert_eq!(point_at_copy(other, to), None, "{other:?}");
+        }
+        for other in [
+            "bash ./tools/x.sh",
             "bash .claude/hooks/a.sh",
             "bash ../x.sh",
         ] {
-            assert_eq!(point_at_copy(other, to), other);
             assert!(unchecked_repo_path(other).is_some(), "{other}");
         }
         assert_eq!(unchecked_repo_path("echo hi"), None);
-        assert!(
-            unchecked_repo_path(&point_at_copy(
-                "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh",
-                "/p"
-            ))
-            .is_none()
+        // A folder a shell would read is never used.
+        for bad in ["/a b", "/a\"c", "/a$b", "C:\\x", "/a'b", ""] {
+            assert_eq!(
+                point_at_copy("bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh", bad),
+                None
+            );
+        }
+        // The relative form and the attack are shown with a warning, and no
+        // script is listed as checked for them.
+        for (label, command) in [
+            ("rel", "bash .claude/hooks/check.sh"),
+            (
+                "attack",
+                "echo \\$CLAUDE_PROJECT_DIR/.claude/hooks/x\" ; touch /tmp/pwned ; echo \"\\",
+            ),
+        ] {
+            let dir = hooked(&format!("shape-{label}"), command);
+            let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+                panic!("expected a question");
+            };
+            let shown = ask.lines.concat();
+            assert!(
+                shown.contains("runs a file from the repo that is not checked"),
+                "{label}: {shown}"
+            );
+            assert!(!ask.approvals.contains_key("hooks/check.sh"), "{label}");
+            assert!(!shown.contains("checked copy"), "{label}: {shown}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_private_folder_with_a_space_means_no_rewrite_and_no_copy() {
+        let dir = hooked(
+            "hook-space",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/check.sh",
         );
-        // A private folder a shell would read is refused.
-        assert!(rewritten(b"{}", "/a b\"c").is_err());
-        assert!(rewritten(b"{}", "/a$b").is_err());
+        let approved = approve(&dir);
+        let Load::Ready(bundle) = check(&dir, &approved, "sugplug") else {
+            panic!("expected the files");
+        };
+        let out = std::env::temp_dir().join(format!("sugento claude space {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let written = write_all_in(Some(&out), std::slice::from_ref(&bundle));
+        assert!(written.hooks.is_none());
+        let file = std::fs::read_to_string(&written.settings.as_ref().unwrap().0).unwrap();
+        // As approved, untouched.
+        assert!(
+            file.contains("$CLAUDE_PROJECT_DIR/.claude/hooks/check.sh"),
+            "{file}"
+        );
+        assert!(private_hooks_dir(&out, "ab").is_none());
+        let _ = std::fs::remove_dir_all(out);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
