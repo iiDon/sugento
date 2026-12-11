@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "sugento"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "arboard",
  "chrono",
