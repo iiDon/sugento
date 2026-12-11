@@ -8,9 +8,10 @@
 //! The file is not proof: agents run as the same user and can write one. So
 //! the live process is checked itself, and ended only when all of this holds:
 //! the app that noted it is gone; it runs one of the agent tools, as the same
-//! user, since the noted start time, at the head of its own group; and neither
-//! the app nor anything above the app is in its tree. On any doubt it is left
-//! alone.
+//! user, since the noted start time, at the head of its own group; it is an
+//! orphan (its parent is init or a user's service manager, never a shell) and
+//! works inside a worktrees folder of a known project; and neither the app
+//! nor anything above the app is in its tree. On any doubt it is left alone.
 
 use std::fs;
 use std::io::{self, Read};
@@ -45,6 +46,8 @@ struct Seen {
     parent: u32,
     group: u32,
     args: Vec<String>,
+    /// None when the system would not tell.
+    cwd: Option<PathBuf>,
 }
 
 /// A tool's file. Dropping it removes the file.
@@ -57,9 +60,20 @@ impl Drop for Note {
 }
 
 /// Ends what an earlier run left behind, then keeps notes in `folder`. Call
-/// before the first turn is started.
-pub fn start(folder: PathBuf) {
-    sweep(&folder, std::process::id(), platform::look, platform::end);
+/// before the first turn is started. `worktrees` are the folders agents work
+/// in; a process elsewhere is never ended.
+pub fn start(folder: PathBuf, worktrees: &[PathBuf]) {
+    let roots: Vec<PathBuf> = worktrees
+        .iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .collect();
+    sweep(
+        &folder,
+        std::process::id(),
+        &roots,
+        platform::look,
+        platform::end,
+    );
     let _ = FOLDER.set(folder);
 }
 
@@ -112,6 +126,7 @@ fn read(file: &Path) -> Option<Entry> {
 fn sweep(
     folder: &Path,
     me: u32,
+    roots: &[PathBuf],
     look: impl Fn(u32) -> io::Result<Option<Seen>>,
     mut end: impl FnMut(u32),
 ) {
@@ -127,7 +142,7 @@ fn sweep(
             if matches!(look(entry.app), Ok(Some(app)) if app.started == entry.app_started) {
                 continue;
             }
-            if may_end(&entry, me, &look)
+            if may_end(&entry, me, roots, &look)
                 // Looked at again right before: the pid may just have moved on.
                 && matches!(look(entry.pid), Ok(Some(tool)) if tool.started == entry.started)
             {
@@ -139,7 +154,12 @@ fn sweep(
 }
 
 /// Whether the live process is a leftover that may be ended, with its tree.
-fn may_end(entry: &Entry, me: u32, look: &impl Fn(u32) -> io::Result<Option<Seen>>) -> bool {
+fn may_end(
+    entry: &Entry,
+    me: u32,
+    roots: &[PathBuf],
+    look: &impl Fn(u32) -> io::Result<Option<Seen>>,
+) -> bool {
     let (Ok(Some(app)), Ok(Some(tool))) = (look(me), look(entry.pid)) else {
         return false;
     };
@@ -150,8 +170,16 @@ fn may_end(entry: &Entry, me: u32, look: &impl Fn(u32) -> io::Result<Option<Seen
         && tool.user == app.user
         // Every tool is started at the head of a group of its own.
         && tool.group == entry.pid
-        && is_agent(&tool.args);
-    if !ours {
+        && is_agent(&tool.args)
+        // Inside a worktree, not a terminal that happens to run the same tool.
+        && tool.cwd.as_ref().is_some_and(|cwd| {
+            roots
+                .iter()
+                .any(|root| cwd.starts_with(root) && cwd != root)
+        });
+    // The app that started it is gone, so init or a service manager has it. A
+    // tool with a shell for a parent belongs to someone's terminal.
+    if !ours || !(tool.parent == 1 || manager(tool.parent, app.user, look)) {
         return false;
     }
     // The app may itself run under one of these tools.
@@ -169,6 +197,19 @@ fn may_end(entry: &Entry, me: u32, look: &impl Fn(u32) -> io::Result<Option<Seen
         above = next.parent;
     }
     false
+}
+
+/// Whether `pid` is the user's own service manager, which adopts orphans.
+fn manager(pid: u32, user: u32, look: &impl Fn(u32) -> io::Result<Option<Seen>>) -> bool {
+    let Ok(Some(parent)) = look(pid) else {
+        return false;
+    };
+    parent.user == user
+        && parent
+            .args
+            .first()
+            .and_then(|arg| Path::new(arg).file_name())
+            .is_some_and(|name| name == "systemd" || name == "launchd")
 }
 
 /// Whether the command line is one of the agent tools: the program itself, or
@@ -205,12 +246,16 @@ mod platform {
     pub(super) use crate::runner::tree::end;
 
     pub fn look(pid: u32) -> io::Result<Option<Seen>> {
+        match read(pid) {
+            // It may end between two of the reads.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            seen => seen.map(Some),
+        }
+    }
+
+    fn read(pid: u32) -> io::Result<Seen> {
         let folder = format!("/proc/{pid}");
-        let stat = match fs::read_to_string(format!("{folder}/stat")) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        let stat = fs::read_to_string(format!("{folder}/stat"))?;
         let unreadable = || io::Error::other("unreadable stat");
         // The name, in brackets, may hold spaces; the fields come after it.
         let fields: Vec<&str> = stat
@@ -224,16 +269,17 @@ mod platform {
         // Ticks count from boot, so the boot is part of the time.
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let line = fs::read(format!("{folder}/cmdline"))?;
-        Ok(Some(Seen {
+        Ok(Seen {
             started: format!("{} {ticks}", boot.trim()),
             user: fs::metadata(&folder)?.uid(),
+            cwd: fs::read_link(format!("{folder}/cwd")).ok(),
             parent: number(1).ok_or_else(unreadable)?,
             group: number(2).ok_or_else(unreadable)?,
             args: line
                 .split(|byte| *byte == 0)
                 .map(|arg| String::from_utf8_lossy(arg).into_owned())
                 .collect(),
-        }))
+        })
     }
 }
 
@@ -264,8 +310,20 @@ mod platform {
         else {
             return Err(io::Error::other("unreadable ps line"));
         };
+        // `-Fn` prints one `n<path>` line.
+        let cwd = Command::new("lsof")
+            .args(["-a", "-d", "cwd", "-Fn", "-p"])
+            .arg(pid.to_string())
+            .output()
+            .ok()
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                text.lines()
+                    .find_map(|line| line.strip_prefix('n').map(Into::into))
+            });
         // Then `Fri Dec 11 16:00:00 2026` and the command line.
         Ok(Some(Seen {
+            cwd,
             started: words[3..8].join(" "),
             user,
             parent,
@@ -316,8 +374,13 @@ mod tests {
             parent: 1,
             group: pid,
             args: line.split(' ').map(str::to_owned).collect(),
+            cwd: Some(PathBuf::from("/w/.sugento-worktrees/repo-fix")),
         };
         (pid, seen)
+    }
+
+    fn roots() -> Vec<PathBuf> {
+        vec![PathBuf::from("/w/.sugento-worktrees")]
     }
 
     fn table(rows: Vec<(u32, Seen)>) -> impl Fn(u32) -> io::Result<Option<Seen>> {
@@ -343,7 +406,7 @@ mod tests {
         // A crash: the file is never removed.
         std::mem::forget(note);
         let mut ended = Vec::new();
-        sweep(&folder, ME, table(now), |pid| ended.push(pid));
+        sweep(&folder, ME, &roots(), table(now), |pid| ended.push(pid));
         let kept = file.exists();
         fs::remove_dir_all(folder).unwrap();
         (ended, kept)
@@ -400,6 +463,33 @@ mod tests {
         piped.1.group = TOOL;
         left("group", vec![piped, tool("claude")]);
         left("no-self", vec![tool("claude")]);
+        // Its parent is alive: a tool in somebody's terminal.
+        let mut child = tool("claude");
+        child.1.parent = SHELL;
+        let shell = process(SHELL, "s", "bash");
+        left("parent", vec![me(), shell.clone(), child]);
+        // Its folder is elsewhere, or cannot be read.
+        for cwd in [
+            Some("/home/me/project"),
+            Some("/w/.sugento-worktrees"),
+            Some("/w/.sugento-worktrees-other/x"),
+            None,
+        ] {
+            let mut away = tool("claude");
+            away.1.cwd = cwd.map(PathBuf::from);
+            left(cwd.unwrap_or("unreadable"), vec![me(), away]);
+        }
+        // A service manager of the same user is an orphan's parent too.
+        let mut adopted = tool("claude");
+        adopted.1.parent = SHELL;
+        let manager = process(SHELL, "s", "/usr/lib/systemd/systemd --user");
+        assert_eq!(
+            restart("manager", vec![me(), manager.clone(), adopted.clone()]),
+            (vec![TOOL], false)
+        );
+        let mut other = manager;
+        other.1.user = 502;
+        left("other-manager", vec![me(), other, adopted]);
     }
 
     #[test]
@@ -412,7 +502,7 @@ mod tests {
         let forged = text.replace("\"app\":11", "\"app\":99");
         assert_ne!(forged, text);
         fs::write(&note.0, forged).unwrap();
-        sweep(&folder, ME, now(), |pid| panic!("ended {pid}"));
+        sweep(&folder, ME, &roots(), now(), |pid| panic!("ended {pid}"));
         assert!(!note.0.exists());
         fs::remove_dir_all(folder).unwrap();
     }
@@ -427,7 +517,7 @@ mod tests {
         fs::write(folder.join("1.json"), "not json").unwrap();
         fs::write(folder.join("2.json"), huge).unwrap();
         let now = table(vec![me(), tool("claude")]);
-        sweep(&folder, ME, now, |pid| panic!("ended {pid}"));
+        sweep(&folder, ME, &roots(), now, |pid| panic!("ended {pid}"));
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
         fs::remove_dir_all(folder).unwrap();
     }
@@ -438,7 +528,7 @@ mod tests {
         let before = table(vec![process(OLD, "a", "sugento"), tool("claude")]);
         let note = write(&folder, OLD, TOOL, before).unwrap();
         let blind = |_| Err(io::ErrorKind::PermissionDenied.into());
-        sweep(&folder, ME, blind, |pid| panic!("ended {pid}"));
+        sweep(&folder, ME, &roots(), blind, |pid| panic!("ended {pid}"));
         assert!(!note.0.exists());
         fs::remove_dir_all(folder).unwrap();
     }
@@ -446,18 +536,58 @@ mod tests {
     /// The real system calls, on processes this test starts itself.
     #[cfg(unix)]
     #[test]
-    fn only_a_real_agent_leftover_is_ended() {
-        use std::os::unix::process::{CommandExt, ExitStatusExt};
+    fn only_a_real_orphaned_agent_in_a_worktree_is_ended() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
 
         let folder = temp_folder("real");
         let me = std::process::id();
-        let spawn = |name: &str| {
-            std::process::Command::new("sleep")
-                .arg0(name)
+        let inside = folder.join(".sugento-worktrees").join("repo-fix");
+        let outside = folder.join("elsewhere");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let roots = vec![fs::canonicalize(folder.join(".sugento-worktrees")).unwrap()];
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .unwrap();
+        let link = |name: &str| {
+            let path = folder.join(name);
+            let _ = symlink(sleep, &path);
+            path
+        };
+        // Started by this test: it is the parent, alive.
+        let child = |name: &str, cwd: &Path| {
+            Command::new(link(name))
                 .arg("60")
+                .current_dir(cwd)
                 .process_group(0)
                 .spawn()
                 .unwrap()
+        };
+        // The shell starts it in a group of its own and ends: an orphan.
+        let orphan = |name: &str, cwd: &Path| -> u32 {
+            let output = Command::new("bash")
+                .args([
+                    "-c",
+                    r#"set -m; "$0" 60 >/dev/null 2>&1 </dev/null & echo $!"#,
+                ])
+                .arg(link(name))
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let alive = |pid: u32| {
+            // A zombie, waiting to be reaped, is no longer running.
+            platform::look(pid)
+                .unwrap()
+                .is_some_and(|seen| seen.args.iter().any(|arg| !arg.is_empty()))
         };
         // A forged file: its app is "gone", its start time may be wrong.
         let forge = |pid: u32, started: Option<&str>| {
@@ -473,29 +603,70 @@ mod tests {
             let file = folder.join(format!("{pid}.json"));
             fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
         };
-        let run = || sweep(&folder, me, platform::look, platform::end);
+        let run = || sweep(&folder, me, &roots, platform::look, platform::end);
+        let stop = |pid: u32| {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        };
 
-        let (mut wrong_name, mut wrong_time) = (spawn("sleep"), spawn("claude"));
+        let (mut wrong_name, mut live_parent) = (child("sleep", &inside), child("claude", &inside));
+        let (wrong_time, elsewhere) = (orphan("claude", &inside), orphan("claude", &outside));
+        let renamed = orphan("sleep", &inside);
+        let all = [wrong_time, elsewhere, renamed];
+        let held = [wrong_name.id(), live_parent.id()];
         forge(wrong_name.id(), None);
-        forge(wrong_time.id(), Some("long ago"));
+        forge(live_parent.id(), None);
+        forge(wrong_time, Some("long ago"));
+        forge(elsewhere, None);
+        forge(renamed, None);
         forge(me, None);
         run();
         assert!(wrong_name.try_wait().unwrap().is_none());
-        assert!(wrong_time.try_wait().unwrap().is_none());
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        assert!(live_parent.try_wait().unwrap().is_none());
+        assert!(all.iter().all(|pid| alive(*pid)));
+        assert_eq!(
+            fs::read_dir(&folder)
+                .unwrap()
+                .filter(|f| f
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e == "json"))
+                .count(),
+            0
+        );
+        assert!(held.iter().all(|pid| alive(*pid)));
 
-        // Noted by this app, which still runs.
-        let mut tool = spawn("claude");
-        let note = write(&folder, me, tool.id(), platform::look).unwrap();
-        run();
-        assert!(tool.try_wait().unwrap().is_none());
-        drop(note);
+        // The one that is a leftover: named, an orphan, in a worktree.
+        let target = orphan("claude", &inside);
+        let parent = platform::look(target).unwrap().unwrap().parent;
+        if parent != 1
+            && !manager(
+                parent,
+                platform::look(me).unwrap().unwrap().user,
+                &platform::look,
+            )
+        {
+            eprintln!("skipped: the orphan went to process {parent}, which is no manager");
+        } else {
+            // Noted by this app, which still runs.
+            let note = write(&folder, me, target, platform::look).unwrap();
+            run();
+            assert!(alive(target));
+            drop(note);
+            forge(target, None);
+            run();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while alive(target) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(!alive(target));
+        }
 
-        forge(tool.id(), None);
-        run();
-        assert_eq!(tool.wait().unwrap().signal(), Some(9));
-
-        for mut child in [wrong_name, wrong_time] {
+        for pid in all.into_iter().chain([target]) {
+            stop(pid);
+        }
+        for mut child in [wrong_name, live_parent] {
             child.kill().unwrap();
             child.wait().unwrap();
         }

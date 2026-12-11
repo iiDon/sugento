@@ -920,7 +920,7 @@ impl App {
             Task::none()
         } else {
             // Before any session is resumed, so none ever has two writers.
-            end_leftovers();
+            end_leftovers(&app.state.projects);
             app.restart_cut_turns()
         };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.
@@ -2652,7 +2652,7 @@ impl App {
                     state
                 });
                 self.demo = false;
-                end_leftovers();
+                end_leftovers(&self.state.projects);
                 self.reset_screen();
                 Task::perform(setup::check_all(), Message::ToolsChecked)
             }
@@ -5112,11 +5112,17 @@ enum Halt {
 }
 
 /// Ends the agent processes a crashed run left behind, and from now on notes
-/// the ones this run starts.
-fn end_leftovers() {
-    if let Some(folder) = store::folder() {
-        runner::leftovers::start(folder.join("running"));
-    }
+/// the ones this run starts. Only those working in a project's worktrees.
+fn end_leftovers(projects: &[Project]) {
+    let Some(folder) = store::folder() else {
+        return;
+    };
+    let worktrees: Vec<PathBuf> = projects
+        .iter()
+        .flat_map(|project| &project.repos)
+        .filter_map(|repo| Some(repo.path.parent()?.join(".sugento-worktrees")))
+        .collect();
+    runner::leftovers::start(folder.join("running"), &worktrees);
 }
 
 /// May this agent start a turn? Only workers count toward the limit and wait;
