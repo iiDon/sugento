@@ -245,10 +245,10 @@ fn codex_command(request: &TurnRequest) -> Command {
     if let Some(session) = &request.session {
         command.args(["resume", session]);
     }
-    // Security: load no user config, so no user-level MCP servers and no
-    // saved project trust (an untrusted repo's `.codex/config.toml` stays
-    // ignored). Login still works: auth uses CODEX_HOME.
-    command.args(["--json", "--skip-git-repo-check", "--ignore-user-config"]);
+    // Not passed on purpose: `--ignore-user-config`. It would also drop the
+    // user's own setup, and it is not proven to work with a Codex profile
+    // file (#217). See #241.
+    command.args(["--json", "--skip-git-repo-check"]);
     if !request.model.is_empty() {
         command.args(["-m", &request.model]);
     }
@@ -769,17 +769,18 @@ mod tests {
         assert!(!args("", codex_command).contains("model_reasoning_effort"));
     }
 
-    /// Security fix: every Codex start, fresh or resumed, in any mode, skips
-    /// the user config (user MCP servers and project trust). Codex gets no
-    /// Sugento MCP server, so the command is the same for every role.
+    /// Pins what Sugento passes to Codex on every start (#241): model, effort
+    /// and sandbox are explicit, so no user default is needed for them.
+    /// `--ignore-user-config` is left out on purpose (it also drops the
+    /// user's setup and is untested with the #217 profile file).
     #[test]
-    fn every_codex_start_ignores_user_config() {
+    fn codex_gets_model_effort_and_sandbox_explicitly() {
         for session in [None, Some("s1".to_owned())] {
             for full_access in [true, false] {
                 let request = TurnRequest {
                     provider: Provider::Codex,
                     model: "m".to_owned(),
-                    effort: String::new(),
+                    effort: "high".to_owned(),
                     cwd: std::env::temp_dir(),
                     session: session.clone(),
                     prompt: String::new(),
@@ -791,9 +792,15 @@ mod tests {
                     .get_args()
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect();
-                let count = args.iter().filter(|a| *a == "--ignore-user-config").count();
-                assert_eq!(count, 1, "{args:?}");
-                // It must come before the final "-" (the prompt marker).
+                let text = args.join(" ");
+                assert!(text.contains("-m m"), "{text}");
+                assert!(text.contains("model_reasoning_effort=\"high\""), "{text}");
+                if full_access {
+                    assert!(text.contains("--dangerously-bypass-approvals-and-sandbox"));
+                } else {
+                    assert!(text.contains("sandbox_mode=\"workspace-write\""));
+                }
+                assert!(!text.contains("--ignore-user-config"), "{text}");
                 assert_eq!(args.last().map(String::as_str), Some("-"));
             }
         }
