@@ -15,8 +15,6 @@ const LATEST: &str = "https://github.com/iiDon/sugento/releases/latest";
 const DOWNLOAD: &str = "https://github.com/iiDon/sugento/releases/download";
 /// Where a person can get a release by hand.
 pub const PAGE: &str = "https://sugento.dev/#download";
-/// The file of a release that is the Windows program itself.
-const ASSET: &str = "sugento-windows-x64.exe";
 
 /// A release that is newer than this program.
 #[derive(Debug, Clone)]
@@ -51,6 +49,66 @@ pub fn newer(candidate: &str, current: &str) -> bool {
     numbers(candidate) > numbers(current)
 }
 
+/// The file of a release that is the program itself for this system, if it has
+/// one. `system` and `chip` are named as in `std::env::consts`; `appimage`
+/// says the program runs from an AppImage file that it may replace.
+fn asset(system: &str, chip: &str, appimage: bool) -> Option<&'static str> {
+    match (system, chip) {
+        ("windows", _) => Some("sugento-windows-x64.exe"),
+        ("macos", "aarch64") => Some("sugento-macos-arm64"),
+        ("macos", "x86_64") => Some("sugento-macos-x64"),
+        // Without an AppImage, the package manager owns the program.
+        ("linux", "x86_64") if appimage => Some("Sugento-linux-x86_64.AppImage"),
+        _ => None,
+    }
+}
+
+/// The AppImage file this program runs from, if it runs from one.
+fn appimage() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let file = PathBuf::from(std::env::var_os("APPIMAGE")?);
+    // An AppImage passes these variables on to the programs it starts, so also
+    // check that this program is inside it, not just started by one.
+    let inside = PathBuf::from(std::env::var_os("APPDIR")?);
+    let program = std::env::current_exe().ok()?;
+    program.starts_with(inside).then_some(file)
+}
+
+/// True when this user is allowed to write to the file.
+fn writable(file: &Path) -> bool {
+    match std::fs::OpenOptions::new().append(true).open(file) {
+        Ok(_) => true,
+        // Linux does not open a running program for writing, but it says so
+        // only when writing is allowed. Renaming such a file works.
+        Err(error) => error.kind() == std::io::ErrorKind::ExecutableFileBusy,
+    }
+}
+
+/// The file an update replaces: the AppImage, or else the program itself.
+fn program_file() -> std::io::Result<PathBuf> {
+    appimage().map_or_else(std::env::current_exe, Ok)
+}
+
+/// The `.app` folder of a program at `Sugento.app/Contents/MacOS/sugento`.
+fn bundle(program: &Path) -> Option<&Path> {
+    let app = program.ancestors().nth(3)?;
+    (app.extension()? == "app").then_some(app)
+}
+
+/// Lets the new file be started. Windows has nothing to set.
+fn make_executable(file: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
 /// Asks GitHub for the latest release. `Ok(None)` when there is nothing
 /// newer; an error when GitHub could not be reached.
 pub fn check() -> Result<Option<Release>, String> {
@@ -80,11 +138,10 @@ pub fn check() -> Result<Option<Release>, String> {
     if !forced && !newer(&version, CURRENT) {
         return Ok(None);
     }
-    let zip = if cfg!(windows) {
-        format!("{DOWNLOAD}/v{version}/{ASSET}")
-    } else {
-        String::new()
-    };
+    let replaceable = appimage().is_some_and(|file| writable(&file));
+    let zip = asset(std::env::consts::OS, std::env::consts::ARCH, replaceable)
+        .map(|file| format!("{DOWNLOAD}/v{version}/{file}"))
+        .unwrap_or_default();
     Ok(Some(Release { version, zip }))
 }
 
@@ -100,7 +157,7 @@ fn old_file(program: &Path) -> PathBuf {
 
 /// Removes what the last update left behind.
 pub fn tidy() {
-    if let Ok(program) = std::env::current_exe() {
+    if let Ok(program) = program_file() {
         let _ = std::fs::remove_file(old_file(&program));
     }
 }
@@ -112,7 +169,7 @@ pub fn install(release: &Release, restart: bool) -> Result<(), String> {
     if release.zip.is_empty() {
         return Err("This release has no download for this system.".to_owned());
     }
-    let program = std::env::current_exe().map_err(fail("Could not find the program"))?;
+    let program = program_file().map_err(fail("Could not find the program"))?;
     let folder = std::env::temp_dir().join("sugento-update");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).map_err(fail("Could not make a folder"))?;
@@ -136,10 +193,23 @@ pub fn install(release: &Release, restart: bool) -> Result<(), String> {
     let old = old_file(&program);
     let _ = std::fs::remove_file(&old);
     std::fs::rename(&program, &old).map_err(fail("Could not replace the program"))?;
-    if let Err(error) = std::fs::copy(&fresh, &program) {
+    if let Err(error) = std::fs::copy(&fresh, &program).and_then(|_| make_executable(&program)) {
         // Put the old one back, so the app still starts next time.
         let _ = std::fs::rename(&old, &program);
         return Err(format!("Could not replace the program: {error}"));
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(app) = bundle(&program) {
+            // The old file goes first: the new signature would list it, and
+            // it is deleted anyway.
+            let _ = std::fs::remove_file(&old);
+            // Signs the changed app locally. A failure is not fatal: the
+            // downloaded program already starts by itself.
+            let _ = quiet("codesign")
+                .args(["--force", "--deep", "-s", "-"])
+                .arg(app)
+                .status();
+        }
     }
     if restart {
         Command::new(&program)
@@ -153,7 +223,32 @@ pub fn install(release: &Release, restart: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{asset, bundle, newer};
+    use std::path::Path;
+
+    #[test]
+    fn picks_the_download() {
+        let windows = Some("sugento-windows-x64.exe");
+        assert_eq!(asset("windows", "x86_64", false), windows);
+        assert_eq!(
+            asset("macos", "aarch64", false),
+            Some("sugento-macos-arm64")
+        );
+        assert_eq!(asset("macos", "x86_64", false), Some("sugento-macos-x64"));
+        assert_eq!(
+            asset("linux", "x86_64", true),
+            Some("Sugento-linux-x86_64.AppImage")
+        );
+        assert_eq!(asset("linux", "x86_64", false), None);
+        assert_eq!(asset("linux", "aarch64", true), None);
+    }
+
+    #[test]
+    fn finds_the_app_folder() {
+        let inside = Path::new("/Applications/Sugento.app/Contents/MacOS/sugento");
+        assert_eq!(bundle(inside), Some(Path::new("/Applications/Sugento.app")));
+        assert_eq!(bundle(Path::new("/usr/local/bin/sugento")), None);
+    }
 
     #[test]
     fn compares_versions() {
