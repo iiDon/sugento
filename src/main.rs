@@ -1005,7 +1005,8 @@ impl App {
         } else {
             // Before any session is resumed, so none ever has two writers.
             end_leftovers(&app.state.projects);
-            keep::remove_old_folders(&std::env::temp_dir());
+            // Off the UI thread: a big temp folder must not delay the first frame.
+            std::thread::spawn(|| keep::remove_old_folders(&std::env::temp_dir()));
             app.restart_cut_turns()
         };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.

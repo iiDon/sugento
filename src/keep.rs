@@ -84,13 +84,18 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
 /// in a private folder, not pipes: a helper git started and left behind cannot
 /// hold anything of ours open, and no thread is left waiting. The folder is
 /// new and ours alone, so nobody can aim a link at a file of the user's.
-fn run(mut command: Command, limit: Duration) -> Result<String, String> {
+fn run(command: Command, limit: Duration) -> Result<String, String> {
+    run_in(&std::env::temp_dir(), command, limit)
+}
+
+/// `run` with its private folder made inside `base` (tests use their own).
+fn run_in(base: &Path, mut command: Command, limit: Duration) -> Result<String, String> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let deadline = Instant::now() + limit;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
+    let dir = base.join(format!(
         "sugento-git-{}-{}-{nanos}",
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
@@ -328,30 +333,20 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn folders() -> usize {
-        std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(&format!("sugento-git-{}-", std::process::id())))
-            })
-            .count()
-    }
-
     #[test]
     fn run_leaves_no_folder_behind() {
-        // Only this process's folders count; other tests may run git too, so
-        // compare around a call that must not add one.
-        let before = folders();
+        let base = std::env::temp_dir().join(format!("sugento-keep-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
         let mut command = Command::new("git");
         command.arg("--version");
-        assert!(run(command, Duration::from_secs(30)).is_ok());
+        assert!(run_in(&base, command, Duration::from_secs(30)).is_ok());
         let mut command = Command::new("git");
         command.arg("no-such-command-xyz");
-        assert!(run(command, Duration::from_secs(30)).is_err());
-        assert!(folders() <= before, "a sugento-git folder was left behind");
+        assert!(run_in(&base, command, Duration::from_secs(30)).is_err());
+        let left = std::fs::read_dir(&base).unwrap().count();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(left, 0, "a sugento-git folder was left behind");
     }
 
     #[test]
