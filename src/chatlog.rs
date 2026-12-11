@@ -13,6 +13,15 @@ pub const TURN: usize = 1 << 20;
 /// Set in the key of a long reply the user opened.
 pub const MORE: usize = 1 << 21;
 
+/// What a message's Copy button puts on the clipboard: all of its words,
+/// folded or not.
+pub fn copy_text(entry: &Entry) -> &str {
+    match &entry.question {
+        Some(_) => crate::question::text(entry),
+        None => &entry.text,
+    }
+}
+
 /// The first part of a long reply; `None` when all of it is shown.
 pub fn cut(text: &str) -> Option<&str> {
     if text.lines().count() <= LONG {
@@ -164,6 +173,13 @@ mod tests {
         };
         assert_eq!(cut(&lines(LONG)), None);
         assert_eq!(cut(&lines(LONG + 1)), Some(lines(FIRST).as_str()));
+    }
+
+    #[test]
+    fn a_copy_button_copies_the_whole_message() {
+        let long = "**a**\n".repeat(LONG * 2);
+        assert_eq!(copy_text(&entry(Who::Agent, &long, 1)), long);
+        assert_eq!(copy_text(&entry(Who::User, "hi", 1)), "hi");
     }
 
     #[test]

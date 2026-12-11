@@ -17,6 +17,7 @@ use crate::model::{Agent, AgentId, Card, Column as Lane, Entry, Mode, Project, R
 use crate::model::{LaneSetup, Provider};
 use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
+use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
@@ -26,6 +27,7 @@ use crate::style::{
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
+use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
 use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
@@ -49,9 +51,11 @@ fn offset() -> i64 {
 const BAR: f32 = 64.0;
 const PAD: f32 = 20.0;
 const GAP: f32 = 20.0;
-/// A board narrower than this shows its four lanes two by two.
-const WIDE_BOARD: f32 = 780.0;
-const MIN_BOARD: f32 = 500.0;
+/// A column is never narrower than this, so a card's title and model chip
+/// stay readable. When the columns do not fit, the board scrolls sideways.
+const MIN_COLUMN: f32 = 300.0;
+/// Width of the soft fade at an edge that hides more columns.
+const FADE: f32 = 36.0;
 /// "All" shows at most this many boards side by side.
 const MAX_BOARDS: usize = 3;
 
@@ -943,18 +947,98 @@ fn shown_repos(app: &App, project: &Project) -> Vec<usize> {
     }
 }
 
-/// How wide one lane of a board is, and how many lanes go in one row.
-/// All of them when there is room, otherwise two.
-fn lane_size(board_width: f32, lanes: usize) -> (f32, usize) {
-    let lanes = lanes.max(1);
-    let per_row = if board_width >= WIDE_BOARD / 4.0 * lanes as f32 {
-        lanes
+/// How wide each column is when `columns` of them share `width`, with a
+/// one-pixel line between neighbours, and whether the board must scroll
+/// sideways because they would get narrower than `MIN_COLUMN`.
+fn column_width(width: f32, columns: usize) -> (f32, bool) {
+    let columns = columns.max(1) as f32;
+    let share = ((width - (columns - 1.0)) / columns).floor();
+    if share >= MIN_COLUMN {
+        (share, false)
     } else {
-        lanes.min(2)
+        (MIN_COLUMN, true)
+    }
+}
+
+/// The width of a board with all its columns at their narrowest.
+fn min_board(columns: usize) -> f32 {
+    // One line between columns and two pixels for the frame.
+    columns.max(1) as f32 * (MIN_COLUMN + 1.0) + 1.0
+}
+
+/// `title` cut to at most `max` characters, ending in an ellipsis if cut.
+fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if title.chars().count() <= max {
+        return title.into();
+    }
+    let kept: String = title.chars().take(max.saturating_sub(1)).collect();
+    format!("{}\u{2026}", kept.trim_end()).into()
+}
+
+/// A column's title on one line. One too long for a column this wide (before
+/// zoom) is cut, and shows whole in a tooltip.
+fn lane_title<'a>(title: &'a str, wide: f32, color: Color) -> El<'a> {
+    // The dot, the count badge and the gaps take about 140 pixels.
+    let shown = cut_title(title, ((wide - 140.0) / 8.0).max(1.0) as usize);
+    let cut = shown != title;
+    let label = text(shown.into_owned())
+        .size(z(13.0))
+        .font(bold())
+        .color(color)
+        .wrapping(text::Wrapping::None);
+    if cut { tip(label, title) } else { label.into() }
+}
+
+/// How far to move a fade strip so it sits on the edge of the view. A strip
+/// lies on one edge of the board; if that edge is in view there is nothing
+/// hidden there, and the strip moves far out of sight.
+fn fade_shift(strip: iced::Rectangle, view: iced::Rectangle, left: bool) -> iced::Vector {
+    let shift = if left {
+        (strip.x < view.x - 0.5).then(|| view.x - strip.x)
+    } else {
+        let (edge, end) = (strip.x + strip.width, view.x + view.width);
+        (edge > end + 0.5).then(|| end - edge)
     };
-    // Two pixels for the frame and one for each line between lanes.
-    let width = (board_width - 2.0 - (per_row as f32 - 1.0)) / per_row as f32;
-    (width.floor(), per_row)
+    match shift {
+        Some(x) => iced::Vector::new(x, 0.0),
+        None => iced::Vector::new(0.0, 1.0e7),
+    }
+}
+
+/// A soft fade at each side of the view where the board goes on out of sight.
+/// `content` is the whole board inside its scrollable.
+fn edge_fades<'a>(app: &App, content: El<'a>) -> El<'a> {
+    // The strips are drawn above everything else, so they stay away while a
+    // popup covers the board.
+    let covered = app.popup().is_some() || app.agent_popup().is_some();
+    let strip = |left: bool| -> El<'a> {
+        let (from, to) = if left {
+            (BG, BG.scale_alpha(0.0))
+        } else {
+            (BG.scale_alpha(0.0), BG)
+        };
+        // A quarter turn runs the gradient from left to right.
+        let fade = iced::gradient::Linear::new(std::f32::consts::FRAC_PI_2)
+            .add_stop(0.0, from)
+            .add_stop(1.0, to);
+        let shade =
+            container(Space::new().width(FADE).height(Fill)).style(move |_| container::Style {
+                background: Some(iced::Background::Gradient(fade.into())),
+                ..container::Style::default()
+            });
+        iced::widget::float(shade)
+            .translate(move |strip, view| fade_shift(strip, view, left))
+            .into()
+    };
+    let mut layers = stack![content];
+    if !covered {
+        layers = layers.push(
+            row![strip(true), space::horizontal(), strip(false)]
+                .width(Fill)
+                .height(Fill),
+        );
+    }
+    layers.into()
 }
 
 /// Where a repo's team lead stands on the map. With every board on screen,
@@ -1065,11 +1149,10 @@ fn slot_of(
         .filter(|l| project.shows(l))
         .map(|l| l.column)
         .collect();
-    let (lane_width, per_row) = lane_size(board_width, lanes.len());
+    let (lane_width, _) = column_width(board_width - 2.0, lanes.len());
     let place = shown.iter().position(|&r| r == repo)? as f32;
     let at = lanes.iter().position(|l| *l == lane)?;
-    // Every row of lanes is equally tall.
-    let top = map::HEIGHT + 1.0 + (at / per_row) as f32 * (lane_h + 1.0);
+    let top = map::HEIGHT + 1.0;
     let items = lane_items(app, project, repo, lane);
     let index = match card {
         Some(id) => items.iter().position(|(other, _)| *other == id)?,
@@ -1085,7 +1168,7 @@ fn slot_of(
         return None;
     }
     Some(iced::Rectangle {
-        x: place * (board_width + GAP) + 1.0 + (at % per_row) as f32 * (lane_width + 1.0) + 12.0,
+        x: place * (board_width + GAP) + 1.0 + at as f32 * (lane_width + 1.0) + 12.0,
         y,
         width: lane_width - 24.0,
         height: CARD_H,
@@ -1342,30 +1425,20 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     .height(BAR);
     let body = iced::widget::responsive(move |size| {
         // Zoomed in, the same window holds less; zoomed out, more.
-        let width = ((size.width - 2.0 * PAD) / z(1.0)).max(MIN_BOARD);
+        let width = (size.width - 2.0 * PAD) / z(1.0);
         let shown = shown_repos(app, project);
         let boards_count = shown.len().max(1) as f32;
+        let lanes = project
+            .lanes
+            .iter()
+            .filter(|lane| project.shows(lane))
+            .count()
+            .max(1);
         // Remember the zoom at which every board would fit side by side
         // and in height, for the Fit button.
-        let needed = boards_count * MIN_BOARD + (boards_count - 1.0) * GAP;
-        let rows = if project
-            .lanes
-            .iter()
-            .filter(|lane| project.shows(lane))
-            .count()
-            > 2
-        {
-            2.0
-        } else {
-            1.0
-        };
-        let tall = map::HEIGHT + rows * MIN_LANE_H + 8.0;
-        let all_lanes = project
-            .lanes
-            .iter()
-            .filter(|lane| project.shows(lane))
-            .count()
-            .max(1) as f32;
+        let needed = boards_count * min_board(lanes) + (boards_count - 1.0) * GAP;
+        let tall = map::HEIGHT + MIN_LANE_H + 8.0;
+        let all_lanes = lanes as f32;
         let room_w = size.width - 2.0 * PAD;
         let room_h = size.height - 2.0 * PAD;
         // The widest the boards ever get, with every lane in one row.
@@ -1378,27 +1451,19 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             (room_w / needed).min(room_h / tall).min(1.0)
         };
         app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.5, 2.0));
-        let board_width = ((width - (boards_count - 1.0) * GAP) / boards_count).max(MIN_BOARD);
-        // With all lanes in one row, a board stops growing once its lanes
-        // are wide enough.
-        let lanes = project
-            .lanes
-            .iter()
-            .filter(|lane| project.shows(lane))
-            .count()
-            .max(1);
-        let (_, per_row) = lane_size(board_width, lanes);
-        let board_width = if per_row == lanes {
-            board_width.min(lanes as f32 * (MAX_LANE + 1.0) + 1.0)
+        let share = (width - (boards_count - 1.0) * GAP) / boards_count;
+        // A board is as wide as its columns need at least, and stops growing
+        // once they are wide enough.
+        let board_width = if column_width(share - 2.0, lanes).1 {
+            min_board(lanes)
         } else {
-            board_width
+            share.min(lanes as f32 * (MAX_LANE + 1.0) + 1.0)
         };
         let width = boards_count * board_width + (boards_count - 1.0) * GAP;
-        // Lanes share the room that is left under the map, so the cards
+        // Lanes take the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
-        let rows = lanes.div_ceil(per_row) as f32;
         let room = size.height / z(1.0) - 2.0 * PAD - map::HEIGHT - 6.0;
-        let lane_h = ((room - (rows - 1.0)) / rows).floor().max(MIN_LANE_H);
+        let lane_h = room.floor().max(MIN_LANE_H);
         let boards = Row::with_children(
             shown
                 .iter()
@@ -1415,7 +1480,8 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // some empty room, so the view can be dragged freely, but not far.
         let spare = ((size.width - 2.0 * PAD - z(width)) / 2.0).max(0.0);
         let (slack_x, slack_y) = crate::SLACK;
-        scrollable(container(stack![content, effects]).padding(Padding {
+        let content = edge_fades(app, stack![content, effects].into());
+        scrollable(container(content).padding(Padding {
             top: PAD + slack_y,
             bottom: PAD + slack_y,
             left: PAD + slack_x + spare,
@@ -1998,7 +2064,7 @@ fn board<'a>(
         .iter()
         .filter(|lane| project.shows(lane))
         .collect();
-    let (lane_width, per_row) = lane_size(board_width, shown.len());
+    let (lane_width, _) = column_width(board_width - 2.0, shown.len());
     // `corners` says which top corners of the board this lane touches, so
     // its title bar follows the round frame; `last` lanes take what is left.
     let lane_view = |setup: &'a LaneSetup, corners: (bool, bool), last: bool| -> El<'a> {
@@ -2030,15 +2096,13 @@ fn board<'a>(
                     tint.scale_alpha(0.45),
                     9.0
                 )),
-                text(&setup.title)
-                    .size(z(13.0))
-                    .font(bold())
-                    .color(mix(TEXT, tint, flash)),
+                lane_title(&setup.title, lane_width, mix(TEXT, tint, flash)),
                 space::horizontal(),
                 container(
                     text(count.to_string())
                         .size(z(12.0))
                         .font(bold())
+                        .wrapping(text::Wrapping::None)
                         .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
                 )
                 .padding([z(1.0), z(7.0)])
@@ -2120,24 +2184,13 @@ fn board<'a>(
             .height(Fill)
             .into()
     };
-    let mut lanes = Column::new().height(Length::Shrink);
-    for (at, group) in shown.chunks(per_row).enumerate() {
-        if at > 0 {
-            lanes = lanes.push(hline());
+    let mut lanes = Row::new().height(z(lane_h));
+    for (place, setup) in shown.iter().enumerate() {
+        if place > 0 {
+            lanes = lanes.push(vline());
         }
-        let mut line = Row::new().height(z(lane_h));
-        for (place, setup) in group.iter().enumerate() {
-            if place > 0 {
-                line = line.push(vline());
-            }
-            let last = place + 1 == group.len();
-            line = line.push(lane_view(
-                setup,
-                (at == 0 && place == 0, at == 0 && last),
-                last,
-            ));
-        }
-        lanes = lanes.push(line);
+        let last = place + 1 == shown.len();
+        lanes = lanes.push(lane_view(setup, (place == 0, last), last));
     }
     container(lanes)
         .width(z(board_width))
@@ -2249,8 +2302,16 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .collect();
         let count = shown.len().max(1) as f32;
         // Width of one lane, before zoom; one pixel between lanes is a line.
-        let lane_width = ((size.width - (count - 1.0)) / count / z(1.0)).max(1.0);
-        let mut lanes = Row::new().width(Fill).height(Fill);
+        let (lane_width, scrolls) = column_width(size.width / z(1.0), shown.len());
+        // All lanes side by side: the window, or more when they do not fit.
+        // Always a fixed width: "fill" has no meaning inside a view that
+        // scrolls sideways.
+        let wide = if scrolls {
+            count * z(lane_width) + count - 1.0
+        } else {
+            size.width
+        };
+        let mut lanes = Row::new().width(wide).height(Fill);
         for (place, setup) in shown.iter().enumerate() {
             let lane = setup.column;
             let tint = column_color(lane);
@@ -2280,15 +2341,13 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                         tint.scale_alpha(0.45),
                         9.0
                     )),
-                    text(&setup.title)
-                        .size(z(13.0))
-                        .font(bold())
-                        .color(mix(TEXT, tint, flash)),
+                    lane_title(&setup.title, lane_width, mix(TEXT, tint, flash)),
                     space::horizontal(),
                     container(
                         text(cards_here.to_string())
                             .size(z(12.0))
                             .font(bold())
+                            .wrapping(text::Wrapping::None)
                             .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
                     )
                     .padding([z(1.0), z(7.0)])
@@ -2356,7 +2415,11 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             }
             lanes = lanes.push(
                 column![head, hline(), cards]
-                    .width(Length::FillPortion(1))
+                    .width(if scrolls {
+                        Length::Fixed(z(lane_width))
+                    } else {
+                        Fill
+                    })
                     .height(Fill),
             );
         }
@@ -2405,7 +2468,14 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         })
         .width(Fill)
         .height(Fill);
-        stack![lanes, effects].into()
+        let content = stack![lanes, effects].width(wide).height(Fill);
+        scrollable(edge_fades(app, content.into()))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .width(Fill)
+            .height(Fill)
+            .into()
     })
     .into()
 }
@@ -3400,10 +3470,141 @@ fn byline<'a>(which: Icon, name: String, color: Color) -> El<'a> {
     .into()
 }
 
+/// The look of one run of selectable text.
+#[derive(Clone, Copy)]
+struct Ink {
+    size: f32,
+    color: Color,
+    font: iced::Font,
+    line_height: f32,
+}
+
+fn mark_format(mark: &Mark, _: &iced::Theme) -> highlighter::Format<iced::Font> {
+    let (color, font) = match mark {
+        Mark::Bold => (TEXT, Some(bold())),
+        Mark::Code => (mix(VIOLET, TEXT, 0.45), Some(iced::Font::MONOSPACE)),
+        Mark::Bullet => (VIOLET, None),
+    };
+    highlighter::Format {
+        color: Some(color),
+        font,
+    }
+}
+
+/// Text that can be selected with the mouse and copied with Ctrl+C: a text
+/// editor with no frame, as tall as its words, that takes no edits.
+fn selectable<'a>(
+    key: u64,
+    at: usize,
+    part: &'a select::Part,
+    ink: Ink,
+) -> iced::widget::TextEditor<'a, Painter, Message> {
+    let marks = match &part.block {
+        Block::Text(_, marks) => marks.clone(),
+        _ => Default::default(),
+    };
+    iced::widget::text_editor(&part.content)
+        .on_action(move |action| Message::Select(key, at, action))
+        .highlight_with::<Painter>((key, at, marks), mark_format)
+        .size(ink.size)
+        .font(ink.font)
+        .line_height(ink.line_height)
+        .padding(0)
+        .style(move |theme, status| {
+            let mut look = iced::widget::text_editor::default(theme, status);
+            look.background = iced::Background::Color(Color::TRANSPARENT);
+            look.border = iced::Border::default();
+            look.value = ink.color;
+            look.selection = BLUE.scale_alpha(0.4);
+            look
+        })
+}
+
+/// How wide plain words are when wrapped at `most`.
+fn words_width(words: &str, size: f32, most: f32) -> f32 {
+    use iced::advanced::text::{Paragraph, Renderer, Text};
+    let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+        content: words,
+        bounds: iced::Size::new(most, f32::INFINITY),
+        size: size.into(),
+        line_height: text::LineHeight::default(),
+        font: iced::Font::DEFAULT,
+        align_x: text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::Word,
+    });
+    // A pixel to spare, so that rounding never wraps a word more.
+    paragraph.min_width().ceil() + 1.0
+}
+
+/// A small button that copies `words`.
+fn copy_button<'a>(words: &str) -> El<'a> {
+    button(icon(Icon::Copy, 12.0, MUTED))
+        .padding([3, 6])
+        .style(ghost(false))
+        .on_press(Message::Copy(words.to_owned()))
+        .into()
+}
+
+/// A message's blocks, selectable, with a Copy button on each code block.
+fn chat_text<'a>(
+    texts: &'a Texts,
+    kind: Kind,
+    source: &str,
+    size: f32,
+    color: Color,
+) -> Option<El<'a>> {
+    let key = select::key(kind, source);
+    let parts = texts.get(key)?;
+    let words = Ink {
+        size,
+        color,
+        font: iced::Font::DEFAULT,
+        line_height: 1.45,
+    };
+    let blocks = parts
+        .iter()
+        .enumerate()
+        .map(|(at, part)| match &part.block {
+            Block::Heading(_) => selectable(
+                key,
+                at,
+                part,
+                Ink {
+                    size: 14.0,
+                    color: TEXT,
+                    font: bold(),
+                    ..words
+                },
+            )
+            .into(),
+            Block::Text(..) => selectable(key, at, part, words).into(),
+            Block::Code(code) => {
+                let ink = Ink {
+                    size: 12.0,
+                    color: mix(VIOLET, TEXT, 0.6),
+                    font: iced::Font::MONOSPACE,
+                    line_height: 1.3,
+                };
+                let area = container(selectable(key, at, part, ink))
+                    .width(Fill)
+                    .padding(Padding::new(10.0).right(36.0))
+                    .style(panel(BG, LINE, 8.0));
+                let copy = container(copy_button(code)).align_right(Fill).padding(6);
+                iced::widget::stack![area, copy].into()
+            }
+        });
+    Some(Column::with_children(blocks).spacing(6).into())
+}
+
 /// A message's words. A long one shows its first part until opened.
-fn long<'a>(words: &'a str, open: bool, toggle: Message) -> El<'a> {
+fn long<'a>(texts: &'a Texts, words: &'a str, open: bool, toggle: Message) -> El<'a> {
+    let shown = |source: &'a str| {
+        chat_text(texts, Kind::Markdown, source, 13.0, TEXT).unwrap_or_else(|| rich(source))
+    };
     let Some(first) = chatlog::cut(words) else {
-        return rich(words);
+        return shown(words);
     };
     let link = button(
         text(if open { "Show less" } else { "Show more" })
@@ -3413,7 +3614,7 @@ fn long<'a>(words: &'a str, open: bool, toggle: Message) -> El<'a> {
     .padding([3, 6])
     .style(ghost(false))
     .on_press(toggle);
-    column![rich(if open { words } else { first }), link]
+    column![shown(if open { words } else { first }), link]
         .spacing(6)
         .into()
 }
@@ -3466,6 +3667,7 @@ fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
 
 /// A question in the chat: its buttons while open, then the receipt.
 fn question_card<'a>(
+    texts: &'a Texts,
     agent: AgentId,
     entry: &'a Entry,
     asked: &'a Question,
@@ -3523,8 +3725,13 @@ fn question_card<'a>(
     };
     container(
         column![
-            byline(Icon::Alert, format!("{speaker} {label}"), tint),
-            rich(body),
+            row![
+                byline(Icon::Alert, format!("{speaker} {label}"), tint),
+                space::horizontal(),
+                copy_button(body),
+            ]
+            .align_y(Center),
+            chat_text(texts, Kind::Markdown, body, 13.0, TEXT).unwrap_or_else(|| rich(body)),
             foot
         ]
         .spacing(8),
@@ -3550,25 +3757,52 @@ fn undo_button<'a>(entry: &Entry) -> Option<El<'a>> {
 }
 
 /// One message in the chat.
-fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message) -> El<'a> {
+fn message_view<'a>(
+    texts: &'a Texts,
+    entry: &'a Entry,
+    speaker: &str,
+    open: bool,
+    toggle: Message,
+) -> El<'a> {
     match &entry.who {
-        Who::User => row![
-            space::horizontal(),
-            container(
-                text(&entry.text)
+        Who::User => {
+            let key = select::key(Kind::Plain, &entry.text);
+            let bubble: El<'a> = match texts.get(key).and_then(<[_]>::first) {
+                // An editor alone is as wide as it may be, so it is told
+                // the width of its words.
+                Some(part) => selectable(
+                    key,
+                    0,
+                    part,
+                    Ink {
+                        size: 13.0,
+                        color: TEXT,
+                        font: iced::Font::DEFAULT,
+                        line_height: 1.3,
+                    },
+                )
+                .width(words_width(&entry.text, 13.0, 394.0))
+                .into(),
+                None => text(&entry.text)
                     .size(13)
-                    .color(TEXT)
                     .shaping(text::Shaping::Advanced)
-            )
-            .max_width(420)
-            .padding([9, 13])
-            .style(panel(
-                mix(CARD, VIOLET, 0.30),
-                VIOLET.scale_alpha(0.5),
-                14.0
-            )),
-        ]
-        .into(),
+                    .into(),
+            };
+            row![
+                space::horizontal(),
+                copy_button(&entry.text),
+                container(bubble)
+                    .max_width(420)
+                    .padding([9, 13])
+                    .style(panel(
+                        mix(CARD, VIOLET, 0.30),
+                        VIOLET.scale_alpha(0.5),
+                        14.0
+                    )),
+            ]
+            .spacing(4)
+            .into()
+        }
         Who::Agent => {
             let mut head = row![
                 byline(Icon::Cpu, speaker.to_owned(), GREEN),
@@ -3579,16 +3813,11 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
             // A reply can be nothing but its actions.
             if !entry.text.is_empty() {
                 // Copy the answer.
-                head = head.push(
-                    button(icon(Icon::Copy, 12.0, MUTED))
-                        .padding([3, 6])
-                        .style(ghost(false))
-                        .on_press(Message::Copy(entry.text.clone())),
-                );
+                head = head.push(copy_button(&entry.text));
             }
             all = all.push(head);
             if !entry.text.is_empty() {
-                all = all.push(long(&entry.text, open, toggle));
+                all = all.push(long(texts, &entry.text, open, toggle));
             }
             if !entry.chips.is_empty() {
                 all = all.push(action_chips(&entry.chips));
@@ -3597,8 +3826,13 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
         }
         Who::From(from) => container(
             column![
-                byline(Icon::Chat, format!("{from} reports"), BLUE),
-                long(&entry.text, open, toggle)
+                row![
+                    byline(Icon::Chat, format!("{from} reports"), BLUE),
+                    space::horizontal(),
+                    copy_button(&entry.text),
+                ]
+                .align_y(Center),
+                long(texts, &entry.text, open, toggle)
             ]
             .spacing(6),
         )
@@ -3609,7 +3843,12 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
         Who::System => container(
             row![
                 icon(Icon::Alert, 13.0, ORANGE),
-                inline(&entry.text, 12.0, MUTED)
+                container(
+                    chat_text(texts, Kind::Note, &entry.text, 12.0, MUTED)
+                        .unwrap_or_else(|| inline(&entry.text, 12.0, MUTED))
+                )
+                .width(Fill),
+                copy_button(&entry.text),
             ]
             .push(undo_button(entry))
             .spacing(8),
@@ -3625,6 +3864,9 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
         Who::Tool => fact(step_icon(&entry.text), entry.text.clone(), MUTED),
     }
 }
+
+/// How many of the newest entries the chat shows.
+pub const CHAT_SHOWN: usize = 120;
 
 fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let chief_id = project.chief().map(|a| a.id);
@@ -3709,7 +3951,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill),
     );
 
-    let skip = agent.transcript.len().saturating_sub(120);
+    let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
     let entries = &agent.transcript[skip..];
     // What the agent is writing right now, without its action block.
     let live = agent
@@ -3782,8 +4024,9 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let entry = &entries[index];
             let key = (skip + index) | chatlog::MORE;
             log = log.push(match &entry.question {
-                Some(asked) => question_card(agent.id, entry, asked, &speaker),
+                Some(asked) => question_card(&app.texts, agent.id, entry, asked, &speaker),
                 None => message_view(
+                    &app.texts,
                     entry,
                     &speaker,
                     opened(key),
@@ -5050,5 +5293,58 @@ mod tests {
     fn shift_enter_does_not_send() {
         let binding = chat_key(enter(Modifiers::SHIFT));
         assert!(matches!(binding, Some(Binding::Enter)));
+    }
+
+    #[test]
+    fn four_columns_share_a_wide_window() {
+        assert_eq!(column_width(1603.0, 4), (400.0, false));
+        // Exactly the narrowest that fits.
+        assert_eq!(column_width(1203.0, 4), (MIN_COLUMN, false));
+        assert_eq!(column_width(1202.0, 4), (MIN_COLUMN, true));
+    }
+
+    #[test]
+    fn five_columns_in_a_narrow_window_scroll() {
+        assert_eq!(column_width(700.0, 5), (MIN_COLUMN, true));
+    }
+
+    #[test]
+    fn one_column_takes_the_window() {
+        assert_eq!(column_width(900.0, 1), (900.0, false));
+        assert_eq!(column_width(200.0, 1), (MIN_COLUMN, true));
+        assert_eq!(column_width(900.0, 0), (900.0, false));
+    }
+
+    #[test]
+    fn eight_columns_scroll_until_the_window_holds_them() {
+        assert_eq!(column_width(1480.0, 8), (MIN_COLUMN, true));
+        assert_eq!(column_width(2567.0, 8), (320.0, false));
+    }
+
+    #[test]
+    fn a_long_column_title_ends_in_an_ellipsis() {
+        assert_eq!(cut_title("Ready to ship", 20), "Ready to ship");
+        assert_eq!(
+            cut_title("Waiting for the reviewer", 12),
+            "Waiting for\u{2026}"
+        );
+    }
+
+    #[test]
+    fn fades_show_only_on_the_cut_side() {
+        let at = |x: f32, width: f32| iced::Rectangle {
+            x,
+            y: 0.0,
+            width,
+            height: 10.0,
+        };
+        let view = at(100.0, 500.0);
+        let hidden = iced::Vector::new(0.0, 1.0e7);
+        // Board starts 40 pixels left of the view: moved onto the left edge.
+        assert_eq!(fade_shift(at(60.0, FADE), view, true).x, 40.0);
+        assert_eq!(fade_shift(at(100.0, FADE), view, true), hidden);
+        // Board ends 200 pixels right of the view.
+        assert_eq!(fade_shift(at(764.0, FADE), view, false).x, -200.0);
+        assert_eq!(fade_shift(at(564.0, FADE), view, false), hidden);
     }
 }
