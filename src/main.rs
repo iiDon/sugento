@@ -6201,6 +6201,7 @@ fn route_to_card(project: &mut Project, to: AgentId, text: &str) {
     };
     entry.thread = thread;
     agent.reply_thread = thread;
+    let title: String = card_design::clean(&title).chars().take(80).collect();
     agent.push(Who::System, format!("Update in card #{card}: {title}"));
 }
 
