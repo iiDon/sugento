@@ -438,7 +438,32 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
 }
 
 /// How full each subscription is: one bar per limit, and when it resets.
-fn usage_card<'a>(app: &'a App) -> El<'a> {
+fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
+    if folded {
+        // One line: the fullest meter of each tool.
+        let mut line = row![
+            icon(Icon::Clock, 12.0, MUTED),
+            text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED),
+            space::horizontal(),
+        ]
+        .spacing(6)
+        .align_y(Center);
+        for usage in &app.usage {
+            let top = usage.meters.iter().map(|m| m.percent).fold(0.0, f32::max);
+            line = line.push(
+                text(format!("{} {}%", usage.tool, top.clamp(0.0, 100.0).round()))
+                    .size(SMALL)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None),
+            );
+        }
+        return container(line.spacing(8))
+            .width(Fill)
+            .padding([8, 12])
+            .clip(true)
+            .style(panel(BG.scale_alpha(0.45), LINE.scale_alpha(0.6), 12.0))
+            .into();
+    }
     let mut list = column![
         row![
             icon(Icon::Clock, 12.0, MUTED),
@@ -649,6 +674,8 @@ fn project_list(app: &App) -> El<'_> {
         .padding([0, 6])
     ]
     .spacing(6);
+    // About how many characters fit beside the tile, the badge and the arrow.
+    let name_room = (((app.state.sidebar - 112.0) / 7.5) as usize).max(8);
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
         let waiting = status::needs_you_count(project, None);
@@ -669,22 +696,31 @@ fn project_list(app: &App) -> El<'_> {
             .center_x(30)
             .center_y(30)
             .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 9.0));
+        // The badge and the arrow take room from the name.
+        let room = name_room
+            .saturating_sub(if waiting > 0 { 4 } else { 0 } + if many { 2 } else { 0 })
+            .max(6);
         let repos = project.repos.len();
+        let sub = cut_title(
+            &format!(
+                "{repos} {} · {tasks} {}",
+                if repos == 1 { "repo" } else { "repos" },
+                if tasks == 1 { "task" } else { "tasks" }
+            ),
+            room + room / 2,
+        )
+        .into_owned();
         let mut item = row![
             tile,
             column![
-                text(&project.name)
+                text(cut_title(&project.name, room))
                     .size(14)
                     .font(bold())
                     .wrapping(text::Wrapping::None),
-                text(format!(
-                    "{repos} {}  ·  {tasks} {}",
-                    if repos == 1 { "repo" } else { "repos" },
-                    if tasks == 1 { "task" } else { "tasks" }
-                ))
-                .size(SMALL)
-                .color(MUTED)
-                .wrapping(text::Wrapping::None),
+                text(sub)
+                    .size(SMALL)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(2)
             .width(Fill)
@@ -746,7 +782,7 @@ fn project_list(app: &App) -> El<'_> {
                     state.scale_alpha(0.4),
                     8.0
                 )),
-                text(&repo.name)
+                text(cut_title(&repo.name, name_room.saturating_sub(4).max(6)))
                     .size(13)
                     .font(if picked { bold() } else { iced::Font::DEFAULT })
                     .color(if picked { TEXT } else { MUTED })
@@ -819,13 +855,13 @@ fn project_list(app: &App) -> El<'_> {
 }
 
 /// What sits under the project list: update, usage, demo and notices.
-fn sidebar_cards(app: &App) -> Column<'_, Message> {
+fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
     let mut foot = Column::new().spacing(10);
     if let Some(release) = &app.update {
         foot = foot.push(update_card(app, release));
     }
     if !app.usage.is_empty() {
-        foot = foot.push(usage_card(app));
+        foot = foot.push(usage_card(app, fold_usage));
     }
     if app.is_demo() {
         foot = foot.push(
@@ -935,30 +971,97 @@ fn mcp_card<'a>(
         .into()
 }
 
-/// The height under the brand that fits the list and the cards apart.
-const TALL_SIDEBAR: f32 = 800.0;
+/// The least height the project list keeps when cards are pinned under it.
+const MIN_LIST: f32 = 220.0;
+
+/// How the sidebar spends its height.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum SideLayout {
+    /// List scrolls on top, cards pinned below.
+    Pinned,
+    /// Same, but the usage card is one line.
+    PinnedFolded,
+    /// No room to pin: list and cards scroll as one.
+    Scroll,
+}
+
+/// Picks the layout from the free height and the height of the cards.
+/// The list keeps `MIN_LIST`; the cards give way first.
+fn side_layout(height: f32, cards: f32, cards_folded: f32) -> SideLayout {
+    if height - cards >= MIN_LIST {
+        SideLayout::Pinned
+    } else if height - cards_folded >= MIN_LIST {
+        SideLayout::PinnedFolded
+    } else {
+        SideLayout::Scroll
+    }
+}
+
+/// A rough height of the cards under the list, whole and with usage folded.
+fn cards_height(app: &App) -> (f32, f32) {
+    let mut whole = 0.0;
+    let mut folded = 0.0;
+    let mut add = |h: f32| {
+        whole += h + 10.0;
+        folded += h + 10.0;
+    };
+    if app.update.is_some() {
+        add(120.0);
+    }
+    if app.is_demo() {
+        add(130.0);
+    }
+    for (_, ask) in &app.mcp_asks {
+        add(110.0 + 16.0 * ask.lines.len().min(MCP_LINES) as f32);
+    }
+    if app.notice.is_some() {
+        add(50.0);
+    }
+    if !app.usage.is_empty() {
+        let full: f32 = app
+            .usage
+            .iter()
+            .map(|u| {
+                30.0 + 46.0 * u.meters.len() as f32 + if u.note.is_some() { 16.0 } else { 0.0 }
+            })
+            .sum::<f32>()
+            + 34.0;
+        whole += full + 10.0;
+        folded += 34.0 + 10.0;
+    }
+    (whole, folded)
+}
 
 fn sidebar(app: &App) -> El<'_> {
     let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
         .spacing(10)
         .align_y(Center);
-    // A short window has no room for cards pinned under the list: they
-    // would squeeze it to half a row. Then everything scrolls as one.
+    // The list always keeps a usable height. The cards shrink to a line
+    // first, and only a very short window scrolls everything as one.
     let middle = iced::widget::responsive(move |size| {
         let list = project_list(app);
-        let cards = sidebar_cards(app);
-        if size.height >= TALL_SIDEBAR {
-            column![scrollable(list).height(Fill), cards]
+        let (whole, folded) = cards_height(app);
+        match side_layout(size.height, whole, folded) {
+            SideLayout::Pinned | SideLayout::PinnedFolded => {
+                let fold = side_layout(size.height, whole, folded) == SideLayout::PinnedFolded;
+                column![
+                    scrollable(container(list).padding(Padding {
+                        right: 10.0,
+                        ..Padding::ZERO
+                    }))
+                    .height(Fill),
+                    sidebar_cards(app, fold)
+                ]
                 .spacing(12)
                 .into()
-        } else {
-            scrollable(column![list, cards].spacing(12))
+            }
+            SideLayout::Scroll => scrollable(column![list, sidebar_cards(app, true)].spacing(12))
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 ))
                 .spacing(2)
                 .height(Fill)
-                .into()
+                .into(),
         }
     });
     let mut body = column![middle].spacing(12).padding(14);
@@ -5736,6 +5839,26 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sidebar_list_keeps_its_height_and_the_cards_give_way() {
+        assert_eq!(side_layout(900.0, 300.0, 100.0), SideLayout::Pinned);
+        assert_eq!(side_layout(500.0, 300.0, 100.0), SideLayout::PinnedFolded);
+        assert_eq!(side_layout(300.0, 300.0, 100.0), SideLayout::Scroll);
+        // Never pins when the list would get less than MIN_LIST.
+        for h in [100.0, 250.0, 400.0, 700.0, 1200.0] {
+            if side_layout(h, 350.0, 80.0) != SideLayout::Scroll {
+                assert!(h - 350.0 >= MIN_LIST || h - 80.0 >= MIN_LIST);
+            }
+        }
+    }
+
+    #[test]
+    fn long_project_names_end_in_an_ellipsis() {
+        assert_eq!(cut_title("short", 20), "short");
+        assert_eq!(cut_title("abcdefghij", 5), "abcd\u{2026}");
+        assert_eq!(cut_title("مشروع-طويل-جدا-جدا", 6).chars().count(), 6);
+    }
 
     #[test]
     fn the_column_header_says_the_same_needs_you_number_as_the_sidebar() {
