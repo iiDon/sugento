@@ -531,6 +531,15 @@ pub struct Settings {
     pub page: usize,
 }
 
+/// What a button on a held message does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HeldAct {
+    Steer,
+    Edit,
+    Delete,
+    Resume,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
@@ -735,6 +744,10 @@ pub enum Message {
     OpenThread(model::Thread),
     Input(String),
     Send,
+    /// Hold the typed message as a card until the agent is free.
+    Hold,
+    /// A held message: send it now, edit it, delete it; or send all (resume).
+    Held(AgentId, u64, HeldAct),
     /// Up (`true`) or Down in the message box: an earlier message of the user.
     Recall(bool),
     /// Ctrl+V in the message box: attach an image, or paste text.
@@ -3195,6 +3208,8 @@ impl App {
             }
             Message::Chat(event) => ui::chat::update(self, event),
             Message::Send => self.send(),
+            Message::Hold => self.hold(),
+            Message::Held(id, held, act) => self.held(id, held, act),
             Message::Answer(id, text) => self.answer(id, &text),
             Message::Choose(id, question, button) => self.choose(id, question, button),
             Message::Retry(id) => self.retry(id),
@@ -3752,6 +3767,61 @@ impl App {
                 self.answer(id, &text)
             }
             _ => Task::none(),
+        }
+    }
+
+    /// Keeps the typed message as a card instead of steering the agent.
+    fn hold(&mut self) -> Task<Message> {
+        let text = self.input.trim().to_owned();
+        let (Some(pi), Some(id)) = (self.state.current, self.selected) else {
+            return Task::none();
+        };
+        if text.is_empty() {
+            return Task::none();
+        }
+        let Some(agent) = self.state.projects[pi].agent_mut(id) else {
+            return Task::none();
+        };
+        agent.hold(text);
+        self.input.clear();
+        self.editor = iced::widget::text_editor::Content::new();
+        self.save();
+        Task::none()
+    }
+
+    /// A button on a held message. Only a click sends one; a stop by the user
+    /// leaves them all where they are.
+    fn held(&mut self, id: AgentId, held: u64, act: HeldAct) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let Some(agent) = self.state.projects[pi].agent_mut(id) else {
+            return Task::none();
+        };
+        match act {
+            HeldAct::Steer => match agent.unhold(held) {
+                Some(text) => self.answer(id, &text),
+                None => Task::none(),
+            },
+            HeldAct::Resume => match agent.unhold_all() {
+                Some(text) => self.answer(id, &text),
+                None => Task::none(),
+            },
+            HeldAct::Delete => {
+                agent.unhold(held);
+                self.save();
+                Task::none()
+            }
+            HeldAct::Edit => {
+                if !self.input.trim().is_empty() {
+                    self.notice = Some("Send or clear what you typed first.".to_owned());
+                    return Task::none();
+                }
+                match agent.unhold(held) {
+                    Some(text) => self.update(Message::Input(text)),
+                    None => Task::none(),
+                }
+            }
         }
     }
 
@@ -4546,10 +4616,22 @@ impl App {
                     let over = self.state.projects[pi]
                         .agent(id)
                         .is_some_and(|a| a.inbox.is_empty() && !a.needs_user);
-                    if let Some(why) = broke.filter(|_| over) {
-                        self.attempt_failed(pi, card, &why);
+                    if let Some(why) = broke.as_ref().filter(|_| over) {
+                        self.attempt_failed(pi, card, why);
                     }
                     tasks.push(self.poll_repo(pi, repo));
+                }
+                // A good turn lets held messages go. After a failed turn they
+                // wait for Resume, and a stopped agent never gets here.
+                let project = &mut self.state.projects[pi];
+                if broke.is_none()
+                    && let Some(agent) = project.agent_mut(id)
+                    && !agent.stopped_by_user
+                    && !agent.busy
+                    && let Some(text) = agent.unhold_all()
+                {
+                    resume::user_wrote(agent);
+                    project.deliver(id, "user", &text);
                 }
                 tasks.push(self.after_change(pi));
                 Task::batch(tasks)

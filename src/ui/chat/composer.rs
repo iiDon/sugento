@@ -15,7 +15,7 @@ use crate::paste::{self, PastedImage};
 use crate::question;
 use crate::style::{BG, CARD, LINE, MUTED, ORANGE, RED, SMALL, TEXT, VIOLET, ghost, panel, solid};
 use crate::ui::{El, labeled};
-use crate::{App, Message};
+use crate::{App, HeldAct, Message};
 
 /// What the user said to this agent, the newest first, each only once.
 fn said(agent: &Agent) -> Vec<&str> {
@@ -115,6 +115,57 @@ fn chips<'a>(images: &'a [PastedImage]) -> El<'a> {
     chips.wrap().into()
 }
 
+/// The held messages, one small card each: Steer sends it now, interrupting;
+/// after a failed turn they wait and one Resume sends them all.
+fn held<'a>(agent: &'a Agent) -> El<'a> {
+    let failed = !agent.error.is_empty() && !agent.busy;
+    let mut cards = column![].spacing(6);
+    for held in &agent.held {
+        let act = |label: &'static str, what| {
+            button(text(label).size(12).color(MUTED))
+                .padding([3, 8])
+                .style(ghost(true))
+                .on_press(Message::Held(agent.id, held.id, what))
+        };
+        let preview = held.text.lines().next().unwrap_or("");
+        cards = cards.push(
+            container(
+                row![
+                    text(preview).size(13).color(TEXT).width(Fill),
+                    act("Steer", HeldAct::Steer),
+                    act("Edit", HeldAct::Edit),
+                    act("Delete", HeldAct::Delete),
+                ]
+                .spacing(4)
+                .align_y(Center),
+            )
+            .padding([4, 10])
+            .style(panel(CARD, LINE, 8.0)),
+        );
+    }
+    if failed || (!agent.busy && agent.stopped_by_user) {
+        let first = agent.held.first().map_or(0, |h| h.id);
+        cards = cards.push(
+            row![
+                text(if failed {
+                    "Paused: the last turn failed."
+                } else {
+                    "Paused: you stopped the agent."
+                })
+                .size(SMALL)
+                .color(ORANGE),
+                space::horizontal(),
+                button(text("Resume").size(12))
+                    .padding([3, 10])
+                    .style(ghost(true))
+                    .on_press(Message::Held(agent.id, first, HeldAct::Resume)),
+            ]
+            .align_y(Center),
+        );
+    }
+    cards.into()
+}
+
 pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     let is_chief = agent.role == Role::Chief;
     let hint = match agent.role {
@@ -163,7 +214,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     } else if app.stop_armed(agent.id) {
         ("Press Esc again to stop", ORANGE)
     } else {
-        ("Enter steers  ·  Esc twice stops", MUTED)
+        ("Enter steers  ·  Queue holds  ·  Esc twice stops", MUTED)
     };
     let mut buttons = row![text(tips).size(SMALL).color(ink), space::horizontal()]
         .spacing(8)
@@ -189,6 +240,14 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         .style(solid(VIOLET))
         .on_press_maybe(can_send.then_some(Message::Send)),
     );
+    if agent.busy && !app.input.trim().is_empty() {
+        buttons = buttons.push(
+            button(text("Queue").size(12))
+                .padding([6, 10])
+                .style(ghost(true))
+                .on_press(Message::Hold),
+        );
+    }
     let mut writing = column![].spacing(8);
     if !app.images.is_empty() {
         writing = writing.push(chips(&app.images));
@@ -206,7 +265,11 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     .width(Fill)
     .padding(10)
     .style(panel(BG, edge, 14.0));
-    column![starters, composer].spacing(10).into()
+    let mut all = column![].spacing(10);
+    if !agent.held.is_empty() {
+        all = all.push(held(agent));
+    }
+    all.push(starters).push(composer).into()
 }
 
 #[cfg(test)]
