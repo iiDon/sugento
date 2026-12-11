@@ -332,8 +332,8 @@ pub struct Reviews {
     /// By project and card.
     turns: HashMap<(usize, u64), Run>,
     /// Looks on their way, by their token.
-    looking: HashMap<(usize, u64), u64>,
-    looked_at: HashMap<(usize, u64), u64>,
+    pub(crate) looking: HashMap<(usize, u64), u64>,
+    pub(crate) looked_at: HashMap<(usize, u64), u64>,
     /// Repos where a merge or an update is on its way: one at a time, so
     /// the next one sees the new base.
     merging: HashSet<(usize, usize)>,
@@ -443,9 +443,10 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// A lead asks for a look at a card's pull request now. The look and the
-    /// review that may follow obey the same rules as the app's own polling;
-    /// nothing is merged here.
+    /// A lead asks the app to look at a card's pull request now. The app's
+    /// own rules then decide what follows, including a review, or in
+    /// Autopilot an update or merge of a clean pull request, as polling would.
+    /// Looks are at least `LOOK_EVERY` seconds apart.
     pub(crate) fn request_review(
         &mut self,
         pi: usize,
@@ -476,7 +477,16 @@ impl App {
                 "Card {card_id} is not ready: its checks must be green and its worker idle."
             ));
         }
-        self.reviews.looked_at.remove(&(pi, card_id));
+        // The same pause as the polling: a lead cannot force a look each call.
+        if let Some(at) = self.reviews.looked_at.get(&(pi, card_id))
+            && now() < at + LOOK_EVERY
+        {
+            let ago = now().saturating_sub(*at);
+            return Err(format!(
+                "Card {card_id} was looked at {ago} seconds ago; try again in {} seconds.",
+                LOOK_EVERY - ago
+            ));
+        }
         Ok(self.review_poll(pi, repo))
     }
 

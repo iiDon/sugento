@@ -503,7 +503,7 @@ impl Tool {
                 json!(["title", "task", "issue"]),
             ),
             Tool::RequestReview => (
-                "Ask for a review of a card's pull request now. The app's own rules still decide when one starts; nothing is merged.",
+                "Asks the app to look at the card's pull request now; the app's own rules then decide, including Autopilot merge. At most one look per 30 seconds for a card.",
                 json!({"card": {"type": "integer"}}),
                 json!(["card"]),
             ),

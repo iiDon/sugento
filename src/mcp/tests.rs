@@ -1293,6 +1293,11 @@ fn request_review_looks_at_a_ready_pull_request_and_refuses_the_rest() {
         tool(&mut app, &token, "1", Tool::RequestReview, ask.clone()).unwrap(),
         "Done."
     );
+    // A look really started, and a second call at once waits.
+    assert!(app.reviews.looking.contains_key(&(0, card)));
+    let why = tool(&mut app, &token, "1b", Tool::RequestReview, ask.clone()).unwrap_err();
+    assert!(why.contains("try again in"), "{why}");
+    app.reviews.looked_at.clear();
     // A review that runs already is not asked for twice.
     app.state.projects[0]
         .cards
@@ -1311,5 +1316,49 @@ fn request_review_looks_at_a_ready_pull_request_and_refuses_the_rest() {
         .stopped_by_user = true;
     let why = tool(&mut app, &token, "3", Tool::RequestReview, ask).unwrap_err();
     assert!(why.contains("user stopped"), "{why}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn request_review_refuses_another_repo_no_pr_and_the_demo() {
+    let (mut app, folder) = app("review-refused");
+    let (lead, _, card) = team(&mut app);
+    let token = start(&mut app, lead);
+    let other = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.repo != 0)
+        .unwrap()
+        .id;
+    let why = tool(
+        &mut app,
+        &token,
+        "1",
+        Tool::RequestReview,
+        json!({"card": other}),
+    )
+    .unwrap_err();
+    assert!(why.contains("belongs to another repo"), "{why}");
+    app.state.projects[0]
+        .cards
+        .iter_mut()
+        .find(|c| c.id == card)
+        .unwrap()
+        .pr = None;
+    let why = tool(
+        &mut app,
+        &token,
+        "2",
+        Tool::RequestReview,
+        json!({"card": card}),
+    )
+    .unwrap_err();
+    assert!(why.contains("no pull request"), "{why}");
+    open_pr(&mut app, card);
+    // The demo has no GitHub (and its window passes no tool calls at all).
+    app.demo = true;
+    let why = app.request_review(0, lead, card).unwrap_err();
+    assert!(why.contains("demo"), "{why}");
+    assert!(app.reviews.looking.is_empty());
     let _ = std::fs::remove_dir_all(folder);
 }
