@@ -31,7 +31,7 @@ use crate::style::{
 };
 use crate::table::{self, Align};
 use crate::words;
-use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
+use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Settings, Side};
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
 use iced::widget::{rich_text, span};
@@ -5082,10 +5082,18 @@ fn switch<'a>(on: bool, message: Message) -> El<'a> {
     .into()
 }
 
+/// A control with "Saved" beside it, for a row that saves by itself.
+fn saved_row<'a>(settings: &Settings, which: Setting, control: El<'a>) -> El<'a> {
+    row![saved_note(settings, Saved::Row(which)), control]
+        .spacing(8)
+        .align_y(Center)
+        .into()
+}
+
 /// The place for "Saved" beside a field. It always takes its room, so the
 /// page does not move when the word comes and goes.
-fn saved_note<'a>(settings: &Settings) -> El<'a> {
-    container(if settings.saved {
+fn saved_note<'a>(settings: &Settings, which: Saved) -> El<'a> {
+    container(if settings.saved == Some(which) {
         fact(Icon::CheckCircle, "Saved".into(), GREEN)
     } else {
         Space::new().into()
@@ -5171,6 +5179,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 )
                 .center_x(104),
                 icon_button(Icon::Plus, Message::RepoWorkers(index, 1)),
+                saved_note(settings, Saved::Repo(index)),
             ]
             .spacing(10)
             .align_y(Center),
@@ -5236,7 +5245,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 .on_press(Message::LaneAdd(kind)),
         );
     }
-    lanes = lanes.push(add);
+    lanes = lanes.push(add.push(saved_note(settings, Saved::Row(Setting::Columns))));
     let reset_label = if settings.confirm_reset {
         "Click again: your names are lost"
     } else {
@@ -5323,7 +5332,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         .padding([8, 18])
                         .style(solid(VIOLET))
                         .on_press(Message::SaveSettings),
-                    saved_note(settings),
+                    saved_note(settings, Saved::Name),
                 ]
                 .spacing(8)
                 .align_y(Center)
@@ -5337,22 +5346,22 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             setting(
                 "Workers at the same time, whole project",
                 "The top limit for all repos together. The orchestrator and team leads are not counted and never wait. A lower number is gentler on your usage limits.",
-                stepper(project.max_running.to_string(), Message::Parallel),
+                saved_row(settings, Setting::Parallel, stepper(project.max_running.to_string(), Message::Parallel)),
             ),
             setting(
                 "Orchestrator checks the team leads",
                 "Every this many minutes. Sugento looks first, which costs nothing, and asks the orchestrator only when something needs doing. 0 turns it off.",
-                stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck),
+                saved_row(settings, Setting::ChiefCheck, stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck)),
             ),
             setting(
                 "Team leads check their workers",
                 "Every this many minutes, in the same way. 0 turns it off.",
-                stepper(project.lead_check_minutes.to_string(), Message::LeadCheck),
+                saved_row(settings, Setting::LeadCheck, stepper(project.lead_check_minutes.to_string(), Message::LeadCheck)),
             ),
             setting(
                 "Decisions",
                 "Ask me: agents bring decisions to you. Autopilot: they decide, review and merge by themselves, and ask only before something that cannot be undone.",
-                mode_picker(project.mode),
+                saved_row(settings, Setting::Mode, mode_picker(project.mode)),
             ),
             setting(
                 "Remove this project",
@@ -5368,7 +5377,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             field(
                 "Orchestrator and team leads",
                 "One model. It plans and manages, so pick your best.",
-                row![chief_chips, saved_note(settings)]
+                row![chief_chips, saved_note(settings, Saved::Chief)]
                     .spacing(8)
                     .align_y(Center)
                     .into(),
@@ -5376,12 +5385,15 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             field(
                 "Workers",
                 "Pick one or more, from any company. Team leads choose one per task.",
-                worker_chips.into(),
+                row![worker_chips, saved_note(settings, Saved::Workers)]
+                    .spacing(8)
+                    .align_y(Center)
+                    .into(),
             ),
             setting(
                 "Self-fix tries",
                 "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
-                stepper(project.max_fix.to_string(), Message::FixTries),
+                saved_row(settings, Setting::FixTries, stepper(project.max_fix.to_string(), Message::FixTries)),
             ),
         ],
         2 => column![field(
@@ -5392,13 +5404,13 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         3 => column![setting(
             "Full access",
             "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
-            switch(project.full_access, Message::ToggleAccess),
+            saved_row(settings, Setting::Access, switch(project.full_access, Message::ToggleAccess)),
         )]
         .extend(app.has_tools().then(|| {
             setting(
                 "Project tools for workers",
                 "On: a worker with full access also gets the MCP servers of its repo's `.mcp.json`, after you approve the file. The orchestrator and team leads never do, and nobody gets your own servers.",
-                switch(!project.sugento_tools_only, Message::ToggleProjectTools),
+                saved_row(settings, Setting::Tools, switch(!project.sugento_tools_only, Message::ToggleProjectTools)),
             )
         })),
         5 => column![
@@ -5456,19 +5468,23 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             setting(
                 "Subscription usage",
                 "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
-                switch(app.state.show_usage, Message::ToggleUsage),
+                saved_row(settings, Setting::Usage, switch(app.state.show_usage, Message::ToggleUsage)),
             ),
             setting(
                 "Use the old chat view",
                 "The chat as it looked before the rebuild. It will be removed in a later release.",
-                switch(app.state.old_chat, Message::ToggleOldChat),
+                saved_row(settings, Setting::OldChat, switch(app.state.old_chat, Message::ToggleOldChat)),
             ),
             setting(
                 "Zoom",
                 "Makes the whole app smaller or bigger. Also: Ctrl with plus or minus.",
-                stepper(
-                    format!("{}%", (app.state.scale * 100.0).round()),
-                    Message::Zoom
+                saved_row(
+                    settings,
+                    Setting::Zoom,
+                    stepper(
+                        format!("{}%", (app.state.scale * 100.0).round()),
+                        Message::Zoom
+                    )
                 ),
             ),
             setting(
@@ -5482,20 +5498,24 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             setting(
                 "You are",
                 "Sets the words on the boards. The orchestrator can judge it from how you write.",
-                profile_picker(app.state.profile.unwrap_or_default()),
+                saved_row(settings, Setting::Profile, profile_picker(app.state.profile.unwrap_or_default())),
             ),
             setting(
                 "Reduce motion",
                 "On: cards and columns appear, move and go at once, without animation.",
-                button(
-                    text(if app.state.reduce_motion { "On" } else { "Off" })
-                        .size(13)
-                        .font(bold())
-                )
-                .padding([7, 16])
-                .style(ghost(true))
-                .on_press(Message::ToggleMotion)
-                .into(),
+                saved_row(
+                    settings,
+                    Setting::Motion,
+                    button(
+                        text(if app.state.reduce_motion { "On" } else { "Off" })
+                            .size(13)
+                            .font(bold())
+                    )
+                    .padding([7, 16])
+                    .style(ghost(true))
+                    .on_press(Message::ToggleMotion)
+                    .into()
+                ),
             ),
         ],
     };

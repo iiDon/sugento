@@ -433,13 +433,69 @@ impl Default for Form {
     }
 }
 
+/// A row of the settings that saves by itself when it is changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Row {
+    Parallel,
+    ChiefCheck,
+    LeadCheck,
+    Mode,
+    Access,
+    Tools,
+    FixTries,
+    Columns,
+    Usage,
+    OldChat,
+    Zoom,
+    Profile,
+    Motion,
+}
+
+/// The field that was saved last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Saved {
+    Name,
+    Chief,
+    Workers,
+    /// A repo row, by its place in the list.
+    Repo(usize),
+    Row(Row),
+}
+
+/// What a message saves, if it does.
+fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
+    let row = match message {
+        Message::RepoWorkers(index, _) => return Some(Saved::Repo(*index)),
+        Message::Parallel(_) => Row::Parallel,
+        Message::ChiefCheck(_) => Row::ChiefCheck,
+        Message::LeadCheck(_) => Row::LeadCheck,
+        Message::SetMode(_) => Row::Mode,
+        Message::ToggleAccess => Row::Access,
+        Message::ToggleProjectTools => Row::Tools,
+        Message::FixTries(_) => Row::FixTries,
+        Message::LaneMove(..)
+        | Message::LaneToggle(_)
+        | Message::LaneRemove(_)
+        | Message::LaneAdd(_) => Row::Columns,
+        Message::LanesReset if confirming_reset => Row::Columns,
+        Message::ToggleUsage => Row::Usage,
+        Message::ToggleOldChat => Row::OldChat,
+        Message::Zoom(_) => Row::Zoom,
+        Message::SetProfile(_) => Row::Profile,
+        Message::ToggleMotion => Row::Motion,
+        _ => return None,
+    };
+    Some(Saved::Row(row))
+}
+
 /// The text fields of the settings page, until the user saves them.
 pub struct Settings {
     pub name: String,
     pub chief: String,
     pub workers: String,
     pub error: Option<String>,
-    pub saved: bool,
+    /// Which field was saved last, so "Saved" shows beside that one only.
+    pub saved: Option<Saved>,
     /// Repo names being typed, by repo, until the user saves them.
     pub repo_names: BTreeMap<usize, String>,
     /// The delete button was pressed once; the next press deletes.
@@ -1279,7 +1335,7 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(", "),
             error: None,
-            saved: false,
+            saved: None,
             repo_names: BTreeMap::new(),
             confirm_delete: false,
             column_names: BTreeMap::new(),
@@ -1288,7 +1344,7 @@ impl App {
         };
         change(&mut settings);
         let open = self.settings.replace(settings);
-        self.save_settings();
+        self.save_settings(Saved::Name);
         self.settings = open;
     }
 
@@ -1926,6 +1982,27 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // "Saved" shows beside the control that saved, and only after it did.
+        let mark = saved_by(
+            &message,
+            self.settings.as_ref().is_some_and(|s| s.confirm_reset),
+        );
+        let before = self.notice.clone();
+        let task = self.update_inner(message);
+        if let (Some(mark), Some(settings)) = (mark, &mut self.settings) {
+            let refused = self.notice != before
+                && self
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("Not removed") || n.starts_with("Not added"));
+            if !(refused && mark == Saved::Row(Row::Columns)) {
+                settings.saved = Some(mark);
+            }
+        }
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         // These alone change no card's state.
         if !matches!(
             message,
@@ -2569,7 +2646,7 @@ impl App {
                         .collect::<Vec<_>>()
                         .join(", "),
                     error: None,
-                    saved: false,
+                    saved: None,
                     repo_names: BTreeMap::new(),
                     confirm_delete: false,
                     column_names: BTreeMap::new(),
@@ -2593,6 +2670,7 @@ impl App {
             Message::SettingsPage(page) => {
                 if let Some(settings) = &mut self.settings {
                     settings.page = page;
+                    settings.saved = None;
                 }
                 Task::none()
             }
@@ -2600,7 +2678,7 @@ impl App {
                 if let Some(settings) = &mut self.settings {
                     settings.chief = spec;
                 }
-                self.save_settings();
+                self.save_settings(Saved::Chief);
                 Task::none()
             }
             Message::ToggleWorker(spec) => {
@@ -2619,11 +2697,11 @@ impl App {
                     }
                     settings.workers = picked.join(", ");
                 }
-                self.save_settings();
+                self.save_settings(Saved::Workers);
                 Task::none()
             }
             Message::SaveSettings => {
-                self.save_settings();
+                self.save_settings(Saved::Name);
                 Task::none()
             }
             Message::ApproveMcp(folder, hash) => {
@@ -3133,7 +3211,7 @@ impl App {
     fn edit_settings(&mut self, change: impl FnOnce(&mut Settings)) -> Task<Message> {
         if let Some(settings) = &mut self.settings {
             change(settings);
-            settings.saved = false;
+            settings.saved = None;
             settings.confirm_delete = false;
             settings.confirm_reset = false;
         }
@@ -3162,6 +3240,7 @@ impl App {
             None => {
                 if let Some(settings) = &mut self.settings {
                     settings.column_names.remove(&column);
+                    settings.saved = Some(Saved::Row(Row::Columns));
                 }
             }
         }
@@ -3192,7 +3271,7 @@ impl App {
     }
 
     /// Applies the name and model fields of the settings page.
-    fn save_settings(&mut self) {
+    fn save_settings(&mut self, which: Saved) {
         let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
             return;
         };
@@ -3228,7 +3307,7 @@ impl App {
         }
         project.chief_spec = chief;
         settings.error = None;
-        settings.saved = true;
+        settings.saved = Some(which);
         self.save();
     }
 
@@ -3246,6 +3325,9 @@ impl App {
         let result = rename::rename_repo(project, repo, name);
         settings.error = result.clone().err();
         if result.is_ok() {
+            if result == Ok(true) {
+                settings.saved = Some(Saved::Repo(repo));
+            }
             settings.repo_names.remove(&repo);
             self.save();
         }
@@ -4966,7 +5048,12 @@ impl App {
             self.agent_popup = None;
         }
         if let Some(settings) = &mut self.settings {
-            settings.repo_names.remove(&repo);
+            // The rows after the removed one move up by one.
+            settings.repo_names = std::mem::take(&mut settings.repo_names)
+                .into_iter()
+                .filter(|(index, _)| *index != repo)
+                .map(|(index, name)| (if index > repo { index - 1 } else { index }, name))
+                .collect();
         }
         self.pulses.retain(|p| p.project != pi || p.lead != lead);
         self.issues.remove(&repo);

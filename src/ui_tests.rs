@@ -173,6 +173,7 @@ fn the_old_chat_view_is_switched_on_and_off_in_settings() {
                 let b = c.bounds();
                 let button = matches!(c, Candidate::Container { .. })
                     && b.x > right
+                    && b.width > 76.0
                     && b.width < 100.0
                     && (b.center_y() - y).abs() < 20.0;
                 button.then_some(b)
@@ -525,41 +526,84 @@ fn a_repo_is_saved_with_its_button_only_after_a_change() {
     let mut app = demo_app();
     let old = app.state.projects[0].repos[0].name.clone();
     let _ = app.update(Message::OpenSettings);
-    // The repo's Save button sits right of its name box.
-    let press_save = |app: &mut App, shown: &str| {
-        interact_sized(app, iced::Size::new(1200.0, 1600.0), |screen| {
-            let b = screen.find(shown).expect("the repo name box").bounds();
-            screen.point_at(iced::Point::new(b.x + 175.0, b.center_y()));
-            let _ = screen.simulate(iced_test::simulator::click());
-        });
-    };
-    // Nothing changed: the Save button does nothing.
-    let _ = app.update(Message::SetRepoName(0, old.clone()));
-    press_save(&mut app, &old);
-    assert!(app.settings.as_ref().unwrap().repo_names.contains_key(&0));
+    let tall = iced::Size::new(1200.0, 1600.0);
+    // The first "Save" is the project name's, the second is the first repo's.
+    // Nothing changed: the repo's button is disabled and sends nothing.
+    interact_sized(&mut app, tall, |screen| click_nth(screen, "Save", 1));
     assert_eq!(app.state.projects[0].repos[0].name, old);
+    assert!(app.settings.as_ref().unwrap().saved.is_none());
     let _ = app.update(Message::SetRepoName(0, "renamed-repo".into()));
-    press_save(&mut app, "renamed-repo");
-    let name = &app.state.projects[0].repos[0].name;
-    assert_eq!(name, "renamed-repo");
-    assert_ne!(*name, old);
+    interact_sized(&mut app, tall, |screen| click_nth(screen, "Save", 1));
+    assert_eq!(app.state.projects[0].repos[0].name, "renamed-repo");
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Repo(0))
+    );
 }
 
 #[test]
-fn saved_shows_beside_the_name_without_moving_the_page() {
+fn saved_shows_at_the_changed_field_only_and_does_not_move_the_page() {
     let mut app = demo_app();
     let _ = app.update(Message::OpenSettings);
-    let top = |app: &mut App| {
+    let saved_y = |app: &mut App| {
+        let mut found = Vec::new();
+        interact(app, |screen| {
+            let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+                if let Candidate::Text {
+                    content: "Saved",
+                    bounds,
+                    ..
+                } = c
+                {
+                    found.push(bounds.center_y());
+                }
+                None
+            });
+        });
+        found
+    };
+    let repos_y = |app: &mut App| {
         let mut y = 0.0;
         interact(app, |screen| {
             y = screen.find("Repos").expect("the Repos label").bounds().y;
         });
         y
     };
-    let before = top(&mut app);
+    let before = repos_y(&mut app);
+    assert!(saved_y(&mut app).is_empty());
+    let mut name_y = 0.0;
     interact(&mut app, |screen| {
-        screen.click("Save").expect("the Name Save button");
+        let save = screen.find("Save").expect("the Name Save button").bounds();
+        name_y = save.center_y();
+        click_nth(screen, "Save", 0);
     });
-    assert!(app.settings.as_ref().unwrap().saved);
-    assert_eq!(top(&mut app), before, "the page did not move");
+    // One "Saved", on the line of the Name field, and the page stayed put.
+    let at = saved_y(&mut app);
+    assert_eq!(at.len(), 1);
+    assert!((at[0] - name_y).abs() < 10.0, "beside the Name field");
+    assert_eq!(repos_y(&mut app), before, "the page did not move");
+    // Another page shows none; a pick on it shows it there only.
+    interact(&mut app, |screen| {
+        screen.click("Team").expect("the Team page");
+    });
+    assert!(
+        saved_y(&mut app).is_empty(),
+        "Saved is cleared on a page switch"
+    );
+    let _ = app.update(Message::PickChief("claude:opus".into()));
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Chief)
+    );
+    assert_eq!(saved_y(&mut app).len(), 1);
+    // Another change on the same page moves it to that control.
+    let _ = app.update(Message::FixTries(1));
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Row(crate::Row::FixTries))
+    );
+    assert_eq!(saved_y(&mut app).len(), 1);
+    // Typing clears it.
+    let _ = app.update(Message::SetName("x".into()));
+    assert!(app.settings.as_ref().unwrap().saved.is_none());
 }
