@@ -174,21 +174,8 @@ pub fn plan(project: &Project, request: &Request, home: &Path) -> Result<PathBuf
 
 /// Runs git in `folder` only, whatever the app itself was started from.
 fn git(folder: &Path, args: &[&str]) -> Result<(), String> {
-    let mut command = std::process::Command::new("git");
-    // Newer git tidies up in the background after a commit, which would
-    // change `.git` while, or after, its fingerprint is taken.
-    command
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+    let done = crate::safe_git::command(folder)
         .args(args)
-        .current_dir(folder)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let done = command
         .output()
         .map_err(|error| format!("Could not start git: {error}."))?;
     if done.status.success() {
@@ -274,8 +261,10 @@ const TIMED_OUT: &str = "took longer than";
 /// itself.
 pub fn real_gh() -> Gh {
     std::sync::Arc::new(|folder, args| {
-        let mut command = tokio::process::Command::new("gh");
-        command.args(args).current_dir(folder);
+        // `gh` starts git for `--push`: it gets the same hardened environment
+        // (the user's own credential helpers still work).
+        let mut command = tokio::process::Command::from(crate::safe_git::gh(folder));
+        command.args(args);
         run_limited(command, GH_WAIT)
     })
 }

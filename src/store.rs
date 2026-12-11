@@ -52,6 +52,25 @@ pub(crate) fn folder_name() -> &'static str {
     }
 }
 
+/// Adds one line to `exit.log` in the data folder: time (seconds since 1970),
+/// pid and why the app ended. Only the last 50 lines are kept. Never fails
+/// loudly: a log must not stop an exit.
+pub fn log_exit(reason: &str) {
+    let Some(path) = folder().map(|f| f.join("exit.log")) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let reason = reason.replace(['\r', '\n'], " ");
+    let line = format!("{now} pid={} {reason}", std::process::id());
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().collect();
+    lines.push(&line);
+    let from = lines.len().saturating_sub(50);
+    let _ = std::fs::write(&path, lines[from..].join("\n") + "\n");
+}
+
 fn file() -> Option<PathBuf> {
     Some(folder()?.join("state.json"))
 }

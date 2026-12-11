@@ -667,7 +667,9 @@ fn a_repo_is_saved_with_its_button_only_after_a_change() {
     assert_eq!(app.state.projects[0].repos[1].name, other);
     assert_eq!(
         app.settings.as_ref().unwrap().saved,
-        Some(crate::Saved::Repo(0))
+        Some(crate::Saved::Repo(
+            app.state.projects[0].repos[0].path.clone()
+        ))
     );
 }
 

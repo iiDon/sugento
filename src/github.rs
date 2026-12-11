@@ -12,12 +12,19 @@ use tokio::process::Command;
 use crate::model::PrInfo;
 use crate::plan_cache::Trouble;
 
-async fn run(program: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new(program);
+async fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+    finish("gh", Command::from(crate::safe_git::gh(dir)), args).await
+}
+
+/// Like `run`, for `git`: repo config and hooks are switched off.
+async fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    finish("git", Command::from(crate::safe_git::command(dir)), args).await
+}
+
+async fn finish(program: &str, mut command: Command, args: &[&str]) -> Result<String, String> {
     command
         .kill_on_drop(true)
         .args(args)
-        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -44,15 +51,25 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
     }
     let path = worktree.to_string_lossy().into_owned();
     // Git still lists a folder that was deleted by hand; forget that entry.
-    let _ = run("git", &repo, &["worktree", "remove", &path]).await;
+    let _ = run_git(&repo, &["worktree", "remove", &path]).await;
+    // The folder is made without files first. A config condition such as
+    // `includeIf "gitdir:**/worktrees/**"` or `onbranch:` may be false in the
+    // main folder and true here, so the files are written only after the
+    // helper has read the config from inside the new folder.
     // New branch first; if the branch already exists, check it out instead.
-    match run("git", &repo, &["worktree", "add", "-b", &branch, &path]).await {
-        Ok(_) => Ok(()),
-        Err(first) => run("git", &repo, &["worktree", "add", &path, &branch])
+    let args = ["worktree", "add", "--no-checkout", "-b", &branch, &path];
+    if let Err(first) = run_git(&repo, &args).await {
+        let args = ["worktree", "add", "--no-checkout", &path, &branch];
+        run_git(&repo, &args)
             .await
-            .map(|_| ())
-            .map_err(|second| format!("{first}\n{second}")),
+            .map_err(|second| format!("{first}\n{second}"))?;
     }
+    if let Err(error) = run_git(&worktree, &["reset", "--hard", "-q"]).await {
+        // Do not leave an empty folder that the next start takes for done.
+        let _ = run_git(&repo, &["worktree", "remove", "--force", &path]).await;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The recent pull requests of the repo.
@@ -60,12 +77,11 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
 /// when the folder still has unsaved work, and then it is simply kept.
 pub async fn remove_worktree(repo: PathBuf, worktree: PathBuf) {
     let path = worktree.display().to_string();
-    let _ = run("git", &repo, &["worktree", "remove", &path]).await;
+    let _ = run_git(&repo, &["worktree", "remove", &path]).await;
 }
 
 pub async fn list_prs(repo: PathBuf) -> Result<Vec<PrInfo>, String> {
     let text = run(
-        "gh",
         &repo,
         &[
             "pr",
@@ -123,7 +139,7 @@ fn read_pr(value: &Value) -> PrInfo {
 /// moved past it.
 pub async fn merge(repo: PathBuf, number: u64, head: Option<String>) -> Result<(), String> {
     let number = number.to_string();
-    run("gh", &repo, &merge_args(&number, head.as_deref()))
+    run(&repo, &merge_args(&number, head.as_deref()))
         .await
         .map(|_| ())
 }
@@ -233,7 +249,6 @@ mod tests {
 pub async fn pr_talk(repo: PathBuf, number: u64) -> Result<Vec<(String, String)>, String> {
     let number = number.to_string();
     let out = run(
-        "gh",
         &repo,
         &["pr", "view", &number, "--json", "comments,reviews"],
     )
@@ -292,7 +307,7 @@ pub struct Detail {
 pub async fn issue_detail(repo: PathBuf, number: u64) -> Result<Detail, String> {
     let number = number.to_string();
     let args = ["issue", "view", &number, "--json", "body,comments"];
-    let out = tokio::time::timeout(ISSUE_WAIT, run("gh", &repo, &args))
+    let out = tokio::time::timeout(ISSUE_WAIT, run(&repo, &args))
         .await
         .unwrap_or_else(|_| Err("GitHub did not answer in time.".to_owned()))?;
     read_detail(&out)
@@ -433,7 +448,7 @@ pub async fn list_all_issues(repo: PathBuf) -> Result<Listed, String> {
             args.extend(["-f", cursor.as_str()]);
         }
         let started = Instant::now();
-        let reply = tokio::time::timeout(ISSUE_WAIT, run("gh", &repo, &args))
+        let reply = tokio::time::timeout(ISSUE_WAIT, run(&repo, &args))
             .await
             .unwrap_or_else(|_| Err("GitHub did not answer in time.".to_owned()));
         timing(|| {
@@ -467,7 +482,6 @@ async fn list_issues_plain(repo: PathBuf) -> Result<Listed, String> {
     // One more than is shown tells whether there are more.
     let limit = (PLAIN_LIMIT + 1).to_string();
     let text = run(
-        "gh",
         &repo,
         &[
             "issue",
