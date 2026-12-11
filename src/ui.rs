@@ -867,6 +867,12 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
     for (folder, ask) in &app.mcp_asks {
         foot = foot.push(mcp_card(app, folder, ask));
     }
+    for (folder, ask) in &app.claude_asks {
+        let name = folder_name(folder);
+        let title = format!("{name}: approve `.claude` skills, commands and agents?");
+        let approve = Message::ApproveClaude(folder.clone(), ask.approvals.clone());
+        foot = foot.push(ask_card(app, title, &ask.hash, &ask.lines, approve));
+    }
     if let Some(notice) = &app.lock_notice {
         foot = foot.push(
             container(
@@ -905,20 +911,37 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
 /// How many lines of a `.mcp.json` show before the user asks for the rest.
 const MCP_LINES: usize = 8;
 
-/// A repo's `.mcp.json` waiting for a yes. The button stays in reach below
-/// the text, and works only once all of it can be read.
+/// A repo's `.mcp.json` waiting for a yes.
 fn mcp_card<'a>(
     app: &App,
     folder: &'a std::path::Path,
     ask: &'a crate::mcp::project::Ask,
 ) -> El<'a> {
+    let title = format!("{}: approve `.mcp.json`?", folder_name(folder));
+    let approve = Message::ApproveMcp(folder.to_path_buf(), ask.hash.clone());
+    ask_card(app, title, &ask.hash, &ask.lines, approve)
+}
+
+fn folder_name(folder: &std::path::Path) -> String {
     let name = folder.file_name().unwrap_or(folder.as_os_str());
-    let title = format!("{}: approve `.mcp.json`?", name.to_string_lossy());
-    let all = ask.lines.len() <= MCP_LINES || app.mcp_shown.contains(&ask.hash);
-    let shown = if all { ask.lines.len() } else { MCP_LINES };
-    let mut lines = Column::new().spacing(2);
-    for line in &ask.lines[..shown] {
-        lines = lines.push(
+    name.to_string_lossy().into_owned()
+}
+
+/// A box with lines to read and an Approve button that stays in reach below
+/// them and works only once all of them can be read. `hash` tells which
+/// lines the user asked to see in full.
+fn ask_card<'a>(
+    app: &App,
+    title: String,
+    hash: &str,
+    lines: &'a [String],
+    approve: Message,
+) -> El<'a> {
+    let all = lines.len() <= MCP_LINES || app.mcp_shown.contains(hash);
+    let shown = if all { lines.len() } else { MCP_LINES };
+    let mut column = Column::new().spacing(2);
+    for line in &lines[..shown] {
+        column = column.push(
             text(line)
                 .size(11)
                 .color(MUTED)
@@ -926,21 +949,20 @@ fn mcp_card<'a>(
         );
     }
     // Room for the scrollbar, which lies over the right edge.
-    let lines = scrollable(lines.padding(Padding {
+    let scroll = scrollable(column.padding(Padding {
         right: 14.0,
         ..Padding::ZERO
     }));
-    let lines = container(lines).max_height(220);
-    let mut body = column![text(title).size(13).font(bold()), lines].spacing(8);
+    let scroll = container(scroll).max_height(220);
+    let mut body = column![text(title).size(13).font(bold()), scroll].spacing(8);
     if !all {
-        let more = format!("Show {} more lines", ask.lines.len() - shown);
+        let more = format!("Show {} more lines", lines.len() - shown);
         body = body.push(
             button(text(more).size(12))
                 .padding([6, 10])
-                .on_press(Message::ShowMcp(ask.hash.clone())),
+                .on_press(Message::ShowMcp(hash.to_owned())),
         );
     }
-    let approve = Message::ApproveMcp(folder.to_path_buf(), ask.hash.clone());
     body = body.push(
         button(
             text("Approve")
@@ -1066,7 +1088,12 @@ fn cards_height(app: &App) -> (f32, f32) {
         demo: app.is_demo(),
         notice: app.notice.is_some(),
         lock_notice: app.lock_notice.is_some(),
-        mcp: app.mcp_asks.iter().map(|(_, a)| a.lines.len()).collect(),
+        mcp: app
+            .mcp_asks
+            .values()
+            .map(|a| a.lines.len())
+            .chain(app.claude_asks.values().map(|a| a.lines.len()))
+            .collect(),
         usage: app
             .usage
             .iter()

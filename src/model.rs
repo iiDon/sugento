@@ -569,6 +569,10 @@ pub struct Repo {
     /// SHA-256 of the `.mcp.json` the user said yes to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_approved: Option<String>,
+    /// File to SHA-256 of the `.claude` skills, commands and agents the user
+    /// said yes to. Any difference (changed, added, removed) asks again.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub claude_approved: std::collections::BTreeMap<String, String>,
 }
 
 /// A column a lead asked the orchestrator for.

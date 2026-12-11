@@ -11,6 +11,7 @@ mod board;
 mod card_design;
 mod card_tools;
 mod chatlog;
+mod claude_files;
 mod column_actions;
 mod demo;
 mod events;
@@ -541,6 +542,8 @@ pub enum Message {
     ToggleProjectTools,
     /// The user's yes to a repo's `.mcp.json`: the repo folder and SHA-256.
     ApproveMcp(PathBuf, String),
+    /// The repo's `.claude` skills, commands and agents: path and each file's SHA-256.
+    ApproveClaude(PathBuf, std::collections::BTreeMap<String, String>),
     /// Show all of a long `.mcp.json` before it can be approved: its hash.
     ShowMcp(String),
     SetMode(model::Mode),
@@ -888,6 +891,7 @@ pub struct App {
     mcp_shown: std::collections::HashSet<String>,
     /// Repo folders whose `.mcp.json` waits for the user's yes.
     mcp_asks: std::collections::BTreeMap<PathBuf, mcp::project::Ask>,
+    claude_asks: std::collections::BTreeMap<PathBuf, claude_files::Ask>,
     /// Agents woken to use their tools, so that is not done twice in a row.
     nudged: std::collections::HashSet<(usize, AgentId)>,
 }
@@ -993,6 +997,7 @@ impl App {
             mcp: None,
             save_failed: Default::default(),
             mcp_asks: Default::default(),
+            claude_asks: Default::default(),
             mcp_shown: Default::default(),
             nudged: Default::default(),
         };
@@ -1001,6 +1006,9 @@ impl App {
         if let Some(folder) = store::folder().filter(|_| !demo) {
             if let Err(error) = runner::use_notes_folder(folder.join("notes")) {
                 eprintln!("sugento: no folder for the repo's CLAUDE.md text: {error}");
+            }
+            if let Err(error) = claude_files::use_folder(folder.join("plugins")) {
+                eprintln!("sugento: no folder for the repo's Claude files: {error}");
             }
         }
         // Before any turn starts, so each one gets its tools.
@@ -2730,6 +2738,15 @@ impl App {
                 self.save();
                 Task::none()
             }
+            Message::ApproveClaude(folder, files) => {
+                self.claude_asks.remove(&folder);
+                let repos = self.state.projects.iter_mut().flat_map(|p| &mut p.repos);
+                for repo in repos.filter(|r| r.path == folder) {
+                    repo.claude_approved = files.clone();
+                }
+                self.save();
+                Task::none()
+            }
             Message::ShowMcp(hash) => {
                 self.mcp_shown.insert(hash);
                 Task::none()
@@ -2737,6 +2754,7 @@ impl App {
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
             Message::ToggleProjectTools => {
                 self.mcp_asks.clear();
+                self.claude_asks.clear();
                 self.edit_project(|p| p.sugento_tools_only = !p.sugento_tools_only)
             }
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
@@ -4135,6 +4153,24 @@ impl App {
                     }
                 }
             }
+            // The repo's approved skills, commands and agents. Only an agent's
+            // own turn asks (a reviewer's never does), Claude only, and not
+            // when the project passes Sugento's tools only.
+            let agent = &project.agents[index];
+            let files = if agent.spec.provider == Provider::Claude && !project.sugento_tools_only {
+                claude_files::for_turn(Some(&agent.role), &project.repos)
+            } else {
+                claude_files::Turn::default()
+            };
+            if let Role::Lead { repo } | Role::Worker { repo, .. } = agent.role
+                && let Some(found) = project.repos.get(repo)
+            {
+                self.claude_asks.remove(&found.path);
+            }
+            self.claude_asks.extend(files.asks);
+            if let Some(why) = files.broken.into_iter().next() {
+                self.notice = Some(why);
+            }
             let agent = &project.agents[index];
             let request = TurnRequest {
                 provider: agent.spec.provider,
@@ -4145,6 +4181,7 @@ impl App {
                 prompt,
                 full_access,
                 mcp: pass.as_ref().map(mcp::Pass::attach),
+                plugins: files.bundles,
             };
             let tree = Tree::default();
             // An earlier turn of this agent may still be ending, in the same
@@ -5548,6 +5585,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
         repos.push(Repo {
             mcp_approved: None,
+            claude_approved: Default::default(),
             name: repo_name,
             path,
             max_workers: 0,
@@ -5630,6 +5668,7 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
     ));
     project.repos.push(Repo {
         mcp_approved: None,
+        claude_approved: Default::default(),
         name,
         path,
         max_workers: 0,

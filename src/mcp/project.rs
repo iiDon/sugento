@@ -127,7 +127,7 @@ fn describe(servers: &Map<String, Value>) -> Vec<String> {
 
 /// Adds the text as lines of at most `WIDTH` characters, with every
 /// character that would not show written as its number.
-fn wrap(lines: &mut Vec<String>, text: &str) {
+pub(crate) fn wrap(lines: &mut Vec<String>, text: &str) {
     let mut shown = String::new();
     for c in text.chars() {
         if c.is_control() || invisible(c) || (c.is_whitespace() && c != ' ') {

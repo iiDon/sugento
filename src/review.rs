@@ -641,6 +641,7 @@ impl App {
             prompt: prompts::reviewer(facts.number, card.issue),
             full_access: project.full_access,
             mcp: None,
+            plugins: Vec::new(),
         };
         let note = format!(
             "{} is reviewing #{}.",
