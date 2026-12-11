@@ -9,8 +9,11 @@
 //! servers and settings are never copied: the folder holds a manifest of
 //! Sugento's own and these files, nothing else.
 //!
-//! Settings (hooks, permissions, env) are not here yet: later slices of #243
-//! (follow-up issue linked in the pull request).
+//! The repo's `.claude/settings.json` is read the same way (once, hashed,
+//! shown, approved). Only its `hooks` and `env` are passed, in a private
+//! per-turn file given with `--settings`; every other key is listed as not
+//! passed. Permissions are a later slice of #243 (issue #278). Only a lead
+//! and a worker get them: the orchestrator has no repo of its own.
 //!
 //! Reviewer turns and other helper turns never ask for any of this.
 
@@ -83,7 +86,12 @@ pub struct Bundle {
     /// The plugin's name: the prefix of every item (`sugplug:`).
     pub name: String,
     pub files: Vec<(String, Vec<u8>)>,
+    /// The generated settings (hooks and env) that were approved.
+    pub settings: Option<Vec<u8>>,
 }
+
+/// The key of the settings file among the approved files.
+const SETTINGS: &str = "settings.json";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Load {
@@ -96,23 +104,55 @@ pub enum Load {
 
 /// The files of the repo in `folder` against what the user approved: every
 /// path and hash has to match, so a changed, added or removed file asks again.
+#[cfg(test)]
 pub fn check(folder: &Path, approved: &BTreeMap<String, String>, name: &str) -> Load {
-    let (files, left_out) = match gather(folder) {
+    check_for(folder, approved, name, true)
+}
+
+/// `with_settings` is false for the orchestrator: its approved set may name
+/// the settings file (a lead approved it) but it never gets it.
+fn check_for(
+    folder: &Path,
+    approved: &BTreeMap<String, String>,
+    name: &str,
+    with_settings: bool,
+) -> Load {
+    let found = match gather(folder) {
         Ok(found) => found,
         Err(why) => return Load::Broken(why),
     };
-    if files.is_empty() {
-        return Load::Nothing;
+    let Found {
+        files,
+        mut left_out,
+        settings,
+        settings_refused,
+    } = found;
+    let settings = settings.filter(|_| with_settings);
+    if files.is_empty() && settings.is_none() {
+        return match settings_refused {
+            Some(why) if with_settings => Load::Broken(format!("settings.json: {why}")),
+            _ => Load::Nothing,
+        };
     }
-    let approvals: BTreeMap<String, String> = files
+    if with_settings && let Some(why) = settings_refused {
+        left_out.push(format!("settings.json: {why}"));
+    }
+    let mut approvals: BTreeMap<String, String> = files
         .iter()
         .map(|f| (f.rel.clone(), f.hash.clone()))
         .collect();
-    if &approvals == approved {
-        let files = files.into_iter().map(|f| (f.rel, f.bytes)).collect();
+    if let Some(found) = &settings {
+        approvals.insert(SETTINGS.to_owned(), found.hash.clone());
+    }
+    let mut approved = approved.clone();
+    if !with_settings {
+        approved.remove(SETTINGS);
+    }
+    if approvals == approved {
         return Load::Ready(Bundle {
             name: name.to_owned(),
-            files,
+            files: files.into_iter().map(|f| (f.rel, f.bytes)).collect(),
+            settings: settings.map(|s| s.json),
         });
     }
     let mut all = Sha256::new();
@@ -122,7 +162,7 @@ pub fn check(folder: &Path, approved: &BTreeMap<String, String>, name: &str) -> 
     Load::Unapproved(Ask {
         hash: hex(&all.finalize()),
         approvals,
-        lines: describe(&files, &left_out),
+        lines: describe(&files, settings.as_ref(), &left_out),
     })
 }
 
@@ -156,7 +196,7 @@ pub fn for_turn(role: Option<&Role>, repos: &[Repo]) -> Turn {
         } else {
             "sugplug".to_owned()
         };
-        match check(&repo.path, &repo.claude_approved, &name) {
+        match check_for(&repo.path, &repo.claude_approved, &name, !chief) {
             Load::Nothing => {}
             Load::Ready(bundle) => turn.bundles.push(bundle),
             Load::Unapproved(ask) if !chief => turn.asks.push((repo.path.clone(), ask)),
@@ -192,29 +232,62 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Everything read from a repo's `.claude` folder.
+struct Found {
+    files: Vec<File>,
+    left_out: Vec<String>,
+    settings: Option<Settings>,
+    /// Why `.claude/settings.json` is not passed at all, if it is not.
+    settings_refused: Option<String>,
+}
+
 /// The files that may be passed, and what was left out and why.
-fn gather(folder: &Path) -> Result<(Vec<File>, Vec<String>), String> {
+fn gather(folder: &Path) -> Result<Found, String> {
     let root = folder.canonicalize().map_err(|e| e.to_string())?;
-    let mut files = Vec::new();
-    let mut left_out = Vec::new();
+    let mut found = Found {
+        files: Vec::new(),
+        left_out: Vec::new(),
+        settings: None,
+        settings_refused: None,
+    };
     let claude = root.join(".claude");
     if !is_plain_dir(&claude) {
-        return Ok((files, left_out));
+        return Ok(found);
     }
     for (kind, dir) in Kind::ALL {
         let top = claude.join(dir);
         if is_plain_dir(&top) {
-            walk(&root, &top, dir, kind, 0, &mut files, &mut left_out)?;
+            walk(
+                &root,
+                &top,
+                dir,
+                kind,
+                0,
+                &mut found.files,
+                &mut found.left_out,
+            )?;
         }
     }
-    if files.len() > MAX_FILES {
+    let file = claude.join(SETTINGS);
+    if std::fs::symlink_metadata(&file).is_ok() {
+        let parsed = match std::fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() && !is_link(&meta) => read_bytes(&root, &file)
+                .and_then(|bytes| parse_settings(&bytes, &mut found.left_out)),
+            _ => Err("it is not a plain file".to_owned()),
+        };
+        match parsed {
+            Ok(settings) => found.settings = settings,
+            Err(why) => found.settings_refused = Some(why),
+        }
+    }
+    if found.files.len() > MAX_FILES {
         return Err(format!("it has more than {MAX_FILES} files"));
     }
-    if files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_TOTAL {
+    if found.files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_TOTAL {
         return Err(format!("its files are larger than {} KB", MAX_TOTAL / 1024));
     }
-    files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok((files, left_out))
+    found.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(found)
 }
 
 /// A real folder: not a link, and not a junction.
@@ -311,23 +384,13 @@ fn read_file(
         left_out.push(format!("{shown}: only `.md` files are used"));
         return None;
     }
-    // Inside the repo, whatever the system says about the path.
-    let real = path.canonicalize().ok()?;
-    if !real.starts_with(root) {
-        left_out.push(format!("{shown}: it points outside the repo"));
-        return None;
-    }
-    let mut bytes = Vec::new();
-    let read =
-        std::fs::File::open(&real).and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes));
-    if let Err(error) = read {
-        left_out.push(format!("{shown}: {error}"));
-        return None;
-    }
-    if bytes.len() as u64 > MAX_FILE {
-        left_out.push(format!("{shown}: it is larger than {} KB", MAX_FILE / 1024));
-        return None;
-    }
+    let bytes = match read_bytes(root, path) {
+        Ok(bytes) => bytes,
+        Err(why) => {
+            left_out.push(format!("{shown}: {why}"));
+            return None;
+        }
+    };
     if markdown && let Some(why) = refuse(&bytes) {
         left_out.push(format!("{shown}: {why}"));
         return None;
@@ -338,6 +401,23 @@ fn read_file(
         hash: hex(&Sha256::digest(&bytes)),
         bytes,
     })
+}
+
+/// The bytes of a file inside the repo, read once, at most `MAX_FILE`.
+fn read_bytes(root: &Path, path: &Path) -> Result<Vec<u8>, String> {
+    // Inside the repo, whatever the system says about the path.
+    let real = path.canonicalize().map_err(|e| e.to_string())?;
+    if !real.starts_with(root) {
+        return Err("it points outside the repo".to_owned());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&real)
+        .and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(format!("it is larger than {} KB", MAX_FILE / 1024));
+    }
+    Ok(bytes)
 }
 
 /// The only header keys that are passed, at any depth. Everything else is
@@ -381,18 +461,15 @@ fn hidden(c: char) -> bool {
         )
 }
 
-/// Why a markdown file may not be passed, if it may not. It has to be plain
-/// text the box can show in full: UTF-8, no hidden character, no lone
-/// carriage return. A header (first line `---`, at the very start, after at
-/// most one byte order mark) has to be real YAML whose keys, at any depth,
-/// are all in `ALLOWED_KEYS`; one that does not parse is refused.
-fn refuse(bytes: &[u8]) -> Option<String> {
+/// The text of a file that is plain: UTF-8 (one byte order mark is dropped),
+/// no hidden character, no lone carriage return.
+fn plain_text(bytes: &[u8]) -> Result<&str, String> {
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return Some("it is not valid UTF-8".to_owned());
+        return Err("it is not valid UTF-8".to_owned());
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if let Some(c) = text.chars().find(|&c| hidden(c)) {
-        return Some(format!(
+    if let Some(c) = first_hidden(text) {
+        return Err(format!(
             "it has a character that shows nothing or is not plain text (U+{:04X})",
             c as u32
         ));
@@ -401,8 +478,43 @@ fn refuse(bytes: &[u8]) -> Option<String> {
         .char_indices()
         .any(|(i, c)| c == '\r' && text.as_bytes().get(i + 1) != Some(&b'\n'));
     if lone {
-        return Some("it has a lone carriage return".to_owned());
+        return Err("it has a lone carriage return".to_owned());
     }
+    Ok(text)
+}
+
+/// The first character that is not plain text. U+200C (zero width
+/// non-joiner) is allowed between two Arabic-script letters, where it is
+/// part of how words are written.
+fn first_hidden(text: &str) -> Option<char> {
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().find_map(|(i, &c)| {
+        let joins = c == '\u{200C}'
+            && i > 0
+            && chars.get(i + 1).is_some_and(|&next| arabic_letter(next))
+            && arabic_letter(chars[i - 1]);
+        (hidden(c) && !joins).then_some(c)
+    })
+}
+
+/// A letter of the Arabic script blocks.
+fn arabic_letter(c: char) -> bool {
+    matches!(c as u32,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x089F | 0x08A0..=0x08FF
+        | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
+        && c.is_alphabetic()
+}
+
+/// Why a markdown file may not be passed, if it may not. It has to be plain
+/// text the box can show in full: UTF-8, no hidden character, no lone
+/// carriage return. A header (first line `---`, at the very start, after at
+/// most one byte order mark) has to be real YAML whose keys, at any depth,
+/// are all in `ALLOWED_KEYS`; one that does not parse is refused.
+fn refuse(bytes: &[u8]) -> Option<String> {
+    let text = match plain_text(bytes) {
+        Ok(text) => text,
+        Err(why) => return Some(why),
+    };
     if !text.starts_with("---") {
         // A header that does not start at the first character is not read
         // the same way by every reader.
@@ -418,7 +530,8 @@ fn refuse(bytes: &[u8]) -> Option<String> {
     let mut header = Vec::new();
     let mut closed = false;
     for line in lines {
-        if line.trim_end_matches(LINE_END) == "---" {
+        // Only `---` and an optional carriage return end the header.
+        if line.strip_suffix('\r').unwrap_or(line) == "---" {
             closed = true;
             break;
         }
@@ -466,8 +579,21 @@ fn unknown_key(value: &serde_yaml::Value) -> Option<String> {
 
 /// Every file, and the whole header of the markdown ones, so nothing that
 /// decides what an item may do is hidden.
-fn describe(files: &[File], left_out: &[String]) -> Vec<String> {
+fn describe(files: &[File], settings: Option<&Settings>, left_out: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(settings) = settings {
+        wrap(
+            &mut lines,
+            &format!(
+                "settings: .claude/{SETTINGS} ({} bytes): hooks run commands and env sets \
+                 variables in every turn of this repo",
+                settings.size
+            ),
+        );
+        for line in &settings.lines {
+            wrap(&mut lines, line);
+        }
+    }
     for file in files {
         let text = format!(
             "{}: {} ({} bytes)",
@@ -485,6 +611,285 @@ fn describe(files: &[File], left_out: &[String]) -> Vec<String> {
         wrap(&mut lines, &format!("not passed, {item}"));
     }
     lines
+}
+
+/// The hooks and env of `.claude/settings.json`, as they are passed.
+struct Settings {
+    hash: String,
+    size: usize,
+    /// The generated file: only `hooks` and `env`, only what was checked.
+    json: Vec<u8>,
+    /// What the box shows: every hook command and every variable, in full.
+    lines: Vec<String>,
+}
+
+/// Env names that are refused, whatever the value: they point a program at
+/// other credentials, other servers or other code, or hold a secret. This
+/// is a list of what is known to be dangerous, not of what is safe: a name
+/// that is not on it is shown in the box and decided by the user.
+fn env_name_refused(name: &str) -> Option<&'static str> {
+    let up = name.to_ascii_uppercase();
+    const PREFIXES: [&str; 21] = [
+        "ANTHROPIC_",
+        "CLAUDE",
+        "SUGENTO",
+        "OPENAI_",
+        "GEMINI_",
+        "GOOGLE_",
+        "AWS_",
+        "AZURE_",
+        "GIT_",
+        "SSH_",
+        "LD_",
+        "DYLD_",
+        "NODE_",
+        "NPM_",
+        "PYTHON",
+        "XDG_",
+        "CARGO_",
+        "RUST",
+        "JAVA",
+        "_JAVA",
+        "GH_",
+    ];
+    const NAMES: [&str; 33] = [
+        "PATH",
+        "PATHEXT",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "SHELL",
+        "COMSPEC",
+        "SYSTEMROOT",
+        "WINDIR",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "ENV",
+        "BASH_ENV",
+        "IFS",
+        "PROMPT_COMMAND",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "CLASSPATH",
+        "PERL5LIB",
+        "RUBYLIB",
+        "RUBYOPT",
+        "GOFLAGS",
+        "GOPATH",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "NO_PROXY",
+    ];
+    const SUFFIXES: [&str; 10] = [
+        "_API_KEY",
+        "_TOKEN",
+        "_KEY",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_CREDENTIALS",
+        "_PROXY",
+        "_PRIVATE_KEY",
+        "_AUTH",
+    ];
+    if PREFIXES.iter().any(|p| up.starts_with(p)) {
+        return Some("it can redirect credentials or change where programs load from");
+    }
+    if NAMES.contains(&up.as_str()) || SUFFIXES.iter().any(|s| up.ends_with(s)) {
+        return Some(
+            "it can redirect credentials, hold a secret or change where programs load from",
+        );
+    }
+    if up.contains("PROXY") || up.contains("TOKEN") || up.contains("SECRET") {
+        return Some("it can redirect traffic or hold a secret");
+    }
+    None
+}
+
+/// A string from the settings that may be shown and passed on.
+fn setting_text<'a>(value: &'a serde_json::Value, what: &str) -> Result<&'a str, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("{what} is not a string"))?;
+    if text.is_empty() || text.contains('\r') || text.contains('\0') {
+        return Err(format!("{what} is empty or has a carriage return"));
+    }
+    if let Some(c) = first_hidden(text) {
+        return Err(format!(
+            "{what} has a hidden character (U+{:04X})",
+            c as u32
+        ));
+    }
+    Ok(text)
+}
+
+fn only_keys(
+    map: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    what: &str,
+) -> Result<(), String> {
+    match map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(key) => Err(format!("{what} has the key `{key}`, which is not passed")),
+        None => Ok(()),
+    }
+}
+
+/// The hooks and env of a settings file. `Ok(None)`: it has neither. `Err`:
+/// the whole file is not passed, and nothing of it is. Other top-level keys
+/// are only listed in `ignored`.
+fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Settings>, String> {
+    use serde_json::{Map, Value, json};
+    let text = plain_text(bytes)?;
+    let Value::Object(top) =
+        serde_json::from_str::<Value>(text).map_err(|e| format!("it is not valid JSON: {e}"))?
+    else {
+        return Err("it is not a JSON object".to_owned());
+    };
+    let mut lines = Vec::new();
+    let mut out = Map::new();
+    for (key, value) in &top {
+        match key.as_str() {
+            "hooks" => {
+                let Value::Object(events) = value else {
+                    return Err("`hooks` is not an object".to_owned());
+                };
+                let mut clean = Map::new();
+                for (event, list) in events {
+                    if event.is_empty()
+                        || event.len() > 40
+                        || !event.chars().all(|c| c.is_ascii_alphanumeric())
+                    {
+                        return Err(format!(
+                            "the hook event `{}` is not allowed",
+                            event.escape_debug()
+                        ));
+                    }
+                    let Value::Array(entries) = list else {
+                        return Err(format!("hook `{event}` is not a list"));
+                    };
+                    let mut kept = Vec::new();
+                    for entry in entries {
+                        let Value::Object(entry) = entry else {
+                            return Err(format!(
+                                "hook `{event}` has an entry that is not an object"
+                            ));
+                        };
+                        only_keys(entry, &["matcher", "hooks"], &format!("a `{event}` hook"))?;
+                        let mut matcher = None;
+                        if let Some(m) = entry.get("matcher") {
+                            matcher = Some(setting_text(m, "a hook matcher")?.to_owned());
+                        }
+                        let Some(Value::Array(commands)) = entry.get("hooks") else {
+                            return Err(format!("a `{event}` hook has no `hooks` list"));
+                        };
+                        let mut inner = Vec::new();
+                        for hook in commands {
+                            let Value::Object(hook) = hook else {
+                                return Err(format!("a `{event}` hook is not an object"));
+                            };
+                            only_keys(
+                                hook,
+                                &["type", "command", "timeout"],
+                                &format!("a `{event}` hook"),
+                            )?;
+                            if hook.get("type").and_then(Value::as_str) != Some("command") {
+                                return Err(format!(
+                                    "a `{event}` hook is not of type `command`: only commands are passed"
+                                ));
+                            }
+                            let command = setting_text(
+                                hook.get("command").unwrap_or(&Value::Null),
+                                "a hook command",
+                            )?;
+                            let mut item = json!({"type": "command", "command": command});
+                            let mut shown = format!("hook {event}");
+                            if let Some(m) = &matcher {
+                                shown.push_str(&format!(" matcher `{m}`"));
+                            }
+                            if let Some(timeout) = hook.get("timeout") {
+                                let Some(t) = timeout.as_u64().filter(|t| (1..=3600).contains(t))
+                                else {
+                                    return Err(
+                                        "a hook timeout is not 1 to 3600 seconds".to_owned()
+                                    );
+                                };
+                                item["timeout"] = json!(t);
+                                shown.push_str(&format!(" timeout {t}s"));
+                            }
+                            lines.push(format!("{shown}, runs:"));
+                            for line in command.split('\n') {
+                                lines.push(format!("    {line}"));
+                            }
+                            inner.push(item);
+                        }
+                        let mut entry = json!({"hooks": inner});
+                        if let Some(m) = matcher {
+                            entry["matcher"] = json!(m);
+                        }
+                        kept.push(entry);
+                    }
+                    if !kept.is_empty() {
+                        clean.insert(event.clone(), Value::Array(kept));
+                    }
+                }
+                if !clean.is_empty() {
+                    out.insert("hooks".to_owned(), Value::Object(clean));
+                }
+            }
+            "env" => {
+                let Value::Object(vars) = value else {
+                    return Err("`env` is not an object".to_owned());
+                };
+                let mut clean = Map::new();
+                for (name, value) in vars {
+                    let valid = !name.is_empty()
+                        && name.len() <= 64
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !name.starts_with(|c: char| c.is_ascii_digit());
+                    if !valid {
+                        return Err(format!(
+                            "the env name `{}` is not allowed",
+                            name.escape_debug()
+                        ));
+                    }
+                    if let Some(why) = env_name_refused(name) {
+                        return Err(format!("the env name `{name}` is refused: {why}"));
+                    }
+                    let text = setting_text(value, &format!("the value of `{name}`"))?;
+                    if text.len() > 4096 || text.chars().any(char::is_control) {
+                        return Err(format!(
+                            "the value of `{name}` is too long or has a control character"
+                        ));
+                    }
+                    lines.push(format!("env {name}={text}"));
+                    clean.insert(name.clone(), json!(text));
+                }
+                if !clean.is_empty() {
+                    out.insert("env".to_owned(), Value::Object(clean));
+                }
+            }
+            other => ignored.push(format!(
+                "{SETTINGS}: the key `{}` is not passed",
+                other.escape_debug()
+            )),
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Settings {
+        hash: hex(&Sha256::digest(bytes)),
+        size: bytes.len(),
+        json: Value::Object(out).to_string().into_bytes(),
+        lines,
+    }))
 }
 
 /// The private place for the per-turn plugin folders. Set once at start.
@@ -524,41 +929,88 @@ impl Drop for PluginDir {
     }
 }
 
-/// Writes every bundle as a folder of its own in the private folder.
-/// Nothing is passed if the folder was not set up, or a write failed; the
-/// second value says so, for the user.
-pub fn write_all(bundles: &[Bundle]) -> (Vec<PluginDir>, Option<String>) {
-    if bundles.is_empty() {
-        return (Vec::new(), None);
+/// One turn's private settings file, removed with this value.
+#[derive(Debug)]
+pub struct SettingsFile(pub PathBuf);
+
+impl Drop for SettingsFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    let Some(folder) = FOLDER.get() else {
-        return (
-            Vec::new(),
-            Some("Repo skills, commands and agents not passed: no private folder.".to_owned()),
-        );
+}
+
+/// What was written for one turn.
+#[derive(Debug, Default)]
+pub struct Written {
+    pub plugins: Vec<PluginDir>,
+    pub settings: Option<SettingsFile>,
+    /// Said to the user when something approved could not be passed.
+    pub notice: Option<String>,
+}
+
+/// Writes every bundle as a folder of its own in the private folder, and the
+/// settings as a file of its own next to them (never inside a plugin).
+/// Nothing is passed if the folder was not set up, or a write failed; the
+/// notice says so, for the user.
+pub fn write_all(bundles: &[Bundle]) -> Written {
+    write_all_in(FOLDER.get().map(PathBuf::as_path), bundles)
+}
+
+fn write_all_in(folder: Option<&Path>, bundles: &[Bundle]) -> Written {
+    let mut out = Written::default();
+    if bundles.is_empty() {
+        return out;
+    }
+    let Some(folder) = folder else {
+        out.notice = Some("Repo Claude files not passed: no private folder.".to_owned());
+        return out;
     };
-    let mut dirs = Vec::new();
-    let mut failed = None;
+    let mut failed = Vec::new();
     for bundle in bundles {
-        match write(folder, bundle) {
-            Ok(dir) => dirs.push(dir),
-            Err(error) => {
-                failed = Some(format!(
+        if !bundle.files.is_empty() {
+            match write(folder, bundle) {
+                Ok(dir) => out.plugins.push(dir),
+                Err(error) => failed.push(format!(
                     "Repo skills, commands and agents of `{}` not passed: {error}",
                     bundle.name
-                ));
+                )),
+            }
+        }
+        if let Some(json) = &bundle.settings {
+            match write_settings(folder, json) {
+                Ok(file) => out.settings = Some(file),
+                Err(error) => failed.push(format!("Repo hooks and env not passed: {error}")),
             }
         }
     }
-    (dirs, failed)
+    out.notice = failed.into_iter().next();
+    out
+}
+
+fn random_name() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(hex(&bytes))
+}
+
+/// A new owner-only file with a random name: the generated settings.
+fn write_settings(folder: &Path, json: &[u8]) -> std::io::Result<SettingsFile> {
+    make_dir(folder)?;
+    let file = SettingsFile(folder.join(format!("{}.settings.json", random_name()?)));
+    put(folder, &file_name(&file.0), json)?;
+    Ok(file)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// A new folder with a random name: a manifest of ours and the bundle's
 /// files, each a new owner-only file. No hooks, servers or settings.
 pub fn write(folder: &Path, bundle: &Bundle) -> std::io::Result<PluginDir> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let dir = PluginDir(folder.join(hex(&bytes)));
+    let dir = PluginDir(folder.join(random_name()?));
     make_dir(&dir.0)?;
     let manifest = serde_json::json!({
         "name": bundle.name,
@@ -948,14 +1400,21 @@ mod tests {
         let bundle = Bundle {
             name: "sugplug".to_owned(),
             files: vec![("commands/c.md".to_owned(), b"x".to_vec())],
+            settings: Some(b"{}".to_vec()),
         };
-        let (dirs, why) = write_all(&[bundle]);
-        // Another test may have set the folder in this process.
-        if FOLDER.get().is_none() {
-            assert!(dirs.is_empty());
-            assert!(why.is_some_and(|w| w.contains("not passed")));
-        }
-        assert_eq!(write_all(&[]).1, None);
+        // No private folder: nothing is written, and it is said.
+        let none = write_all_in(None, std::slice::from_ref(&bundle));
+        assert!(none.plugins.is_empty() && none.settings.is_none());
+        assert!(none.notice.is_some_and(|w| w.contains("not passed")));
+        // A folder that cannot be made (below a file): same.
+        let blocker =
+            std::env::temp_dir().join(format!("sugento-claude-blocked-{}", std::process::id()));
+        std::fs::write(&blocker, "x").unwrap();
+        let blocked = write_all_in(Some(&blocker.join("below")), &[bundle]);
+        assert!(blocked.plugins.is_empty() && blocked.settings.is_none());
+        assert!(blocked.notice.is_some_and(|w| w.contains("not passed")));
+        let _ = std::fs::remove_file(blocker);
+        assert!(write_all_in(None, &[]).notice.is_none());
     }
 
     #[test]
@@ -966,10 +1425,269 @@ mod tests {
             let bundle = Bundle {
                 name: "sugplug".to_owned(),
                 files: vec![(rel.to_owned(), b"x".to_vec())],
+                settings: None,
             };
             assert!(write(&out, &bundle).is_err(), "{rel}");
         }
         let _ = std::fs::remove_dir_all(out);
+    }
+
+    const SETTINGS_TEXT: &str = r#"{
+        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": "echo one\necho two", "timeout": 5}]}]},
+        "env": {"MY_MODE": "fast"},
+        "permissions": {"allow": ["Bash(*)"]},
+        "model": "opus"
+    }"#;
+
+    fn with_settings(label: &str, text: &str) -> PathBuf {
+        let dir = repo(label);
+        std::fs::write(dir.join(".claude/settings.json"), text).unwrap();
+        dir
+    }
+
+    #[test]
+    fn hooks_and_env_are_shown_in_full_and_only_they_are_passed() {
+        let dir = with_settings("settings-ask", SETTINGS_TEXT);
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        // Long lines are cut in the box: the two parts are joined again.
+        let shown = ask.lines.concat();
+        for wanted in [
+            "hook PreToolUse matcher `Bash` timeout 5s, runs:",
+            "    echo one",
+            "    echo two",
+            "env MY_MODE=fast",
+            "not passed, settings.json: the key `permissions` is not passed",
+            "not passed, settings.json: the key `model` is not passed",
+        ] {
+            assert!(shown.contains(wanted), "{wanted} not in {shown}");
+        }
+        assert!(ask.approvals.contains_key("settings.json"));
+        let Load::Ready(bundle) = check(&dir, &ask.approvals, "sugplug") else {
+            panic!("expected the files");
+        };
+        let json: serde_json::Value =
+            serde_json::from_slice(bundle.settings.as_ref().unwrap()).unwrap();
+        let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["env", "hooks"]);
+        assert_eq!(json["env"]["MY_MODE"], "fast");
+        assert_eq!(json["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 5);
+        // A changed settings file asks again; so does one added later.
+        let approved = ask.approvals;
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            SETTINGS_TEXT.replace("fast", "slow"),
+        )
+        .unwrap();
+        assert!(matches!(
+            check(&dir, &approved, "sugplug"),
+            Load::Unapproved(_)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_alone_are_asked_about_and_the_orchestrator_never_gets_them() {
+        let dir = with_settings("settings-only", SETTINGS_TEXT);
+        let _ = std::fs::remove_dir_all(dir.join(".claude/skills"));
+        let _ = std::fs::remove_dir_all(dir.join(".claude/commands"));
+        let _ = std::fs::remove_dir_all(dir.join(".claude/agents"));
+        let approved = approve(&dir);
+        assert_eq!(approved.keys().collect::<Vec<_>>(), ["settings.json"]);
+        let repos = [repo_struct(&dir, approved)];
+        let worker = Role::Worker { repo: 0, card: 1 };
+        let turn = for_turn(Some(&worker), &repos);
+        assert!(turn.bundles[0].settings.is_some() && turn.bundles[0].files.is_empty());
+        // The orchestrator: nothing from settings, and no question.
+        let turn = for_turn(Some(&Role::Chief), &repos);
+        assert!(turn.bundles.is_empty() && turn.asks.is_empty());
+        // A reviewer: nothing.
+        let turn = for_turn(None, &repos);
+        assert!(turn.bundles.is_empty() && turn.asks.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_orchestrator_still_gets_the_files_when_settings_were_approved() {
+        let dir = with_settings("settings-chief", SETTINGS_TEXT);
+        let repos = [repo_struct(&dir, approve(&dir))];
+        let turn = for_turn(Some(&Role::Chief), &repos);
+        assert_eq!(turn.bundles.len(), 1);
+        assert!(turn.bundles[0].settings.is_none());
+        assert_eq!(turn.bundles[0].files.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dangerous_env_names_and_odd_settings_are_refused_as_a_whole() {
+        let names = [
+            "ANTHROPIC_BASE_URL",
+            "claude_config_dir",
+            "OPENAI_API_KEY",
+            "MY_API_KEY",
+            "GITHUB_TOKEN",
+            "HTTP_PROXY",
+            "https_proxy",
+            "NODE_OPTIONS",
+            "PATH",
+            "Path",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "GIT_SSH_COMMAND",
+            "SSH_AUTH_SOCK",
+            "SUGENTO_TOKEN",
+            "PYTHONPATH",
+        ];
+        for name in names {
+            let text = format!(r#"{{"env": {{"{name}": "x"}}}}"#);
+            let dir = with_settings(&format!("env-{name}"), &text);
+            let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+                panic!("expected a question");
+            };
+            assert!(!ask.approvals.contains_key("settings.json"), "{name}");
+            let shown = ask.lines.concat();
+            assert!(
+                shown.contains(&format!("the env name `{name}` is refused")),
+                "{shown}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let bad = [
+            ("notjson", "{".to_owned()),
+            ("array", "[]".to_owned()),
+            (
+                "prompt",
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"prompt","prompt":"x"}]}]}}"#.to_owned(),
+            ),
+            (
+                "extra",
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x","shell":"y"}]}]}}"#
+                    .to_owned(),
+            ),
+            (
+                "escape",
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"ls \u202e"}]}]}}"#
+                    .to_owned(),
+            ),
+            ("raw", "{\"env\": {\"A\": \"b\u{202e}\"}}".to_owned()),
+            ("number", r#"{"env":{"A":1}}"#.to_owned()),
+            ("newline", r#"{"env":{"A":"x\ny"}}"#.to_owned()),
+            ("event", r#"{"hooks":{"a b":[]}}"#.to_owned()),
+            (
+                "timeout",
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x","timeout":0}]}]}}"#
+                    .to_owned(),
+            ),
+        ];
+        for (label, text) in bad {
+            let dir = with_settings(&format!("bad-{label}"), &text);
+            let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+                panic!("{label}: expected a question");
+            };
+            assert!(!ask.approvals.contains_key("settings.json"), "{label}");
+            assert!(
+                ask.lines.concat().contains("not passed, settings.json"),
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // No other files: the refusal is still said.
+        let dir = with_settings("refused-alone", r#"{"env":{"PATH":"x"}}"#);
+        let _ = std::fs::remove_dir_all(dir.join(".claude/skills"));
+        let _ = std::fs::remove_dir_all(dir.join(".claude/commands"));
+        let _ = std::fs::remove_dir_all(dir.join(".claude/agents"));
+        assert!(matches!(
+            check(&dir, &BTreeMap::new(), "sugplug"),
+            Load::Broken(_)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_with_nothing_to_pass_ask_nothing() {
+        let dir = with_settings("settings-none", r#"{"permissions":{"allow":["x"]}}"#);
+        let _ = std::fs::remove_dir_all(dir.join(".claude/skills"));
+        let _ = std::fs::remove_dir_all(dir.join(".claude/commands"));
+        let _ = std::fs::remove_dir_all(dir.join(".claude/agents"));
+        assert_eq!(check(&dir, &BTreeMap::new(), "sugplug"), Load::Nothing);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_settings_file_is_private_and_goes_with_the_turn() {
+        let out = std::env::temp_dir().join(format!("sugento-claude-sfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let bundle = Bundle {
+            name: "sugplug".to_owned(),
+            files: Vec::new(),
+            settings: Some(br#"{"env":{"A":"b"}}"#.to_vec()),
+        };
+        let written = write_all_in(Some(&out), &[bundle]);
+        assert!(written.plugins.is_empty() && written.notice.is_none());
+        let file = written.settings.unwrap();
+        assert_eq!(std::fs::read(&file.0).unwrap(), br#"{"env":{"A":"b"}}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file.0).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+        let path = file.0.clone();
+        drop(file);
+        assert!(!path.exists(), "removed at the end of the turn");
+        // What a crash left is swept at start.
+        std::fs::write(out.join("left.settings.json"), "{}").unwrap();
+        use_folder(out.clone()).unwrap();
+        assert!(!out.join("left.settings.json").exists());
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    #[test]
+    fn a_closing_header_line_is_only_dashes_and_an_optional_cr() {
+        let dir = repo("closing");
+        let cases = [
+            ("space", "---\nname: s\n--- \nhooks: x\n"),
+            ("tab", "---\nname: s\n---\t\nbody"),
+            ("crlf", "---\r\nname: s\r\n---\r\nbody"),
+        ];
+        for (name, text) in cases {
+            std::fs::write(dir.join(format!(".claude/commands/{name}.md")), text).unwrap();
+        }
+        let approvals = approve(&dir);
+        assert!(approvals.contains_key("commands/crlf.md"));
+        assert!(!approvals.contains_key("commands/space.md"));
+        assert!(!approvals.contains_key("commands/tab.md"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_non_joiner_is_allowed_only_between_arabic_letters() {
+        let dir = repo("zwnj");
+        let cases: [(&str, &str); 5] = [
+            ("arabic", "\u{645}\u{200C}\u{646}"),
+            ("latin", "a\u{200C}b"),
+            ("start", "\u{200C}\u{645}"),
+            ("end", "\u{645}\u{200C}"),
+            ("mixed", "\u{645}\u{200C}b"),
+        ];
+        for (name, text) in cases {
+            std::fs::write(dir.join(format!(".claude/commands/{name}.md")), text).unwrap();
+        }
+        let approvals = approve(&dir);
+        assert!(approvals.contains_key("commands/arabic.md"));
+        for name in ["latin", "start", "end", "mixed"] {
+            assert!(
+                !approvals.contains_key(&format!("commands/{name}.md")),
+                "{name}"
+            );
+        }
+        // Other joiners and marks stay refused.
+        assert!(first_hidden("\u{645}\u{200D}\u{646}").is_some());
+        assert!(first_hidden("\u{645}\u{200B}\u{646}").is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// For the proof run by hand: leaves the plugin folder named in

@@ -86,6 +86,8 @@ struct Running {
     _notes: Option<NotesFile>,
     /// The turn's plugin folders; removed with the turn.
     _plugins: Vec<crate::claude_files::PluginDir>,
+    /// The turn's private settings file (repo hooks and env); removed with it.
+    _settings: Option<crate::claude_files::SettingsFile>,
 }
 
 enum Step {
@@ -137,7 +139,7 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
 
 /// The command of a turn, ready to be started.
 fn command_for(request: &TurnRequest) -> (&'static str, Command) {
-    command_with(request, None, &[])
+    command_with(request, None, &[], None)
 }
 
 /// Same, with the file of the repo's instructions and the plugin folders
@@ -146,9 +148,10 @@ fn command_with(
     request: &TurnRequest,
     notes: Option<&Path>,
     plugins: &[PathBuf],
+    settings: Option<&Path>,
 ) -> (&'static str, Command) {
     let (program, mut command) = match request.provider {
-        Provider::Claude => ("claude", claude_command(request, notes, plugins)),
+        Provider::Claude => ("claude", claude_command(request, notes, plugins, settings)),
         Provider::Codex => ("codex", codex_command(request)),
         Provider::Gemini => ("gemini", gemini_command(request)),
     };
@@ -178,14 +181,18 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     } else {
         None
     };
-    let (plugins, plugin_notice) = if request.provider == Provider::Claude {
+    let written = if request.provider == Provider::Claude {
         crate::claude_files::write_all(&request.plugins)
     } else {
-        (Vec::new(), None)
+        Default::default()
     };
-    let folders: Vec<PathBuf> = plugins.iter().map(|p| p.0.clone()).collect();
-    let (program, mut command) =
-        command_with(request, notes.as_ref().map(|n| n.0.as_path()), &folders);
+    let folders: Vec<PathBuf> = written.plugins.iter().map(|p| p.0.clone()).collect();
+    let (program, mut command) = command_with(
+        request,
+        notes.as_ref().map(|n| n.0.as_path()),
+        &folders,
+        written.settings.as_ref().map(|f| f.0.as_path()),
+    );
     // Codex has no strict mode: each of the user's servers is switched off.
     if request.provider == Provider::Codex && request.mcp.is_some() {
         command.args(NO_PLUGINS);
@@ -223,14 +230,15 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         lines: BufReader::new(stdout).lines(),
         provider: request.provider,
         // Said at the start of the turn, so a missing file is not silent.
-        pending: plugin_notice.map(RunEvent::Tool).into_iter().collect(),
+        pending: written.notice.map(RunEvent::Tool).into_iter().collect(),
         error: None,
         stderr,
         partial: String::new(),
         tree,
         secret: request.mcp.as_ref().map(|mcp| mcp.token.clone()),
         _notes: notes,
-        _plugins: plugins,
+        _plugins: written.plugins,
+        _settings: written.settings,
     })
 }
 
@@ -372,7 +380,12 @@ fn claude_program() -> Command {
     command
 }
 
-fn claude_command(request: &TurnRequest, notes: Option<&Path>, plugins: &[PathBuf]) -> Command {
+fn claude_command(
+    request: &TurnRequest,
+    notes: Option<&Path>,
+    plugins: &[PathBuf],
+    settings: Option<&Path>,
+) -> Command {
     let mut command = claude_program();
     command.args([
         "-p",
@@ -393,6 +406,12 @@ fn claude_command(request: &TurnRequest, notes: Option<&Path>, plugins: &[PathBu
     // above stays `user`.
     for folder in plugins {
         command.arg("--plugin-dir").arg(folder);
+    }
+    // The repo's approved hooks and env, in Sugento's own private file. Only
+    // that: `--setting-sources` above stays `user`. The path is all that
+    // is passed: no token, no text of the file.
+    if let Some(file) = settings {
+        command.arg("--settings").arg(file);
     }
     if !request.model.is_empty() {
         command.args(["--model", &request.model]);
@@ -984,7 +1003,7 @@ mod tests {
 
     /// The args of a Claude turn that was given these plugin folders.
     fn args_with_plugins(folders: &[PathBuf]) -> Vec<String> {
-        let command = claude_command(&request_in(&std::env::temp_dir()), None, folders);
+        let command = claude_command(&request_in(&std::env::temp_dir()), None, folders, None);
         let args = command.as_std().get_args();
         args.map(|a| a.to_string_lossy().into_owned()).collect()
     }
@@ -1055,6 +1074,25 @@ mod tests {
     }
 
     #[test]
+    fn approved_settings_go_in_one_private_file_and_never_widen_the_sources() {
+        let file = std::env::temp_dir().join("x.settings.json");
+        let mut request = request_in(&std::env::temp_dir());
+        request.mcp = None;
+        let command = claude_command(&request, None, &[], Some(&file));
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|a| a == "--settings").unwrap();
+        assert_eq!(args[at + 1], file.to_string_lossy());
+        assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
+        assert_user_settings_only(&args);
+        // Without it, no flag.
+        assert!(!claude_args(None, true).contains(&"--settings".to_owned()));
+    }
+
+    #[test]
     fn the_review_turn_never_asks_for_repo_files() {
         let text = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/review.rs"),
@@ -1121,7 +1159,7 @@ mod tests {
         let folder = scratch("append-private");
         std::fs::write(dir.join("CLAUDE.md"), "Use tabs.").unwrap();
         let notes = write_notes(&folder, &dir).unwrap();
-        let (_, command) = command_with(&request_in(&dir), Some(&notes.0), &[]);
+        let (_, command) = command_with(&request_in(&dir), Some(&notes.0), &[], None);
         let args: Vec<_> = command.as_std().get_args().collect();
         let at = args
             .iter()
@@ -1131,7 +1169,7 @@ mod tests {
         assert!(file.starts_with("Project instructions from CLAUDE.md"));
         assert!(file.contains("Use tabs."));
         // Without a file, the flag is not there (and no project settings).
-        let (_, command) = command_with(&request_in(&dir), None, &[]);
+        let (_, command) = command_with(&request_in(&dir), None, &[], None);
         let args: Vec<_> = command.as_std().get_args().collect();
         assert!(!args.iter().any(|a| *a == "--append-system-prompt-file"));
         assert!(args.iter().any(|a| *a == "--setting-sources"));
@@ -1395,8 +1433,8 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        assert!(args("high", |r| claude_command(r, None, &[])).contains("--effort high"));
-        assert!(!args("", |r| claude_command(r, None, &[])).contains("--effort"));
+        assert!(args("high", |r| claude_command(r, None, &[], None)).contains("--effort high"));
+        assert!(!args("", |r| claude_command(r, None, &[], None)).contains("--effort"));
         let setting = "-c model_reasoning_effort=\"high\"";
         assert!(args("high", codex_command).contains(setting));
         assert!(!args("", codex_command).contains("model_reasoning_effort"));
