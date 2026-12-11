@@ -554,6 +554,10 @@ pub struct Project {
     /// A copy of the user's answer, for the instructions and name checks.
     #[serde(default)]
     pub profile: Profile,
+    /// The highest column id ever used. An id is never used twice, or a card
+    /// that still names a removed column would jump into a new one.
+    #[serde(default)]
+    pub last_column_id: u64,
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
@@ -770,6 +774,19 @@ impl Project {
             .unwrap_or_else(|| kind.title().to_owned())
     }
 
+    /// Keeps the counter above every id in use.
+    pub fn remember_column_ids(&mut self) {
+        let used = self.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        self.last_column_id = self.last_column_id.max(used);
+    }
+
+    /// An id no column of this project has had.
+    pub fn new_column_id(&mut self) -> u64 {
+        self.remember_column_ids();
+        self.last_column_id += 1;
+        self.last_column_id
+    }
+
     /// Repairs the columns after loading: gives each an id and a meaning,
     /// and makes sure every kind has one. A project with no columns at all
     /// has not set them up yet and stays empty.
@@ -794,11 +811,11 @@ impl Project {
                 self.columns.push(BoardColumn { id: 0, ..column });
             }
         }
-        let mut next = self.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        self.remember_column_ids();
         for column in &mut self.columns {
             if column.id == 0 {
-                next += 1;
-                column.id = next;
+                self.last_column_id += 1;
+                column.id = self.last_column_id;
             }
             if column.meaning.is_empty() {
                 column.meaning = column.kind.hint().to_owned();
@@ -1104,6 +1121,7 @@ mod lane_tests {
             columns,
             bad_column_sets: 0,
             profile: Profile::Auto,
+            last_column_id: 0,
             mode: Mode::default(),
             queue: Vec::new(),
         }

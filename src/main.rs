@@ -2517,7 +2517,7 @@ impl App {
                 self.save();
                 Task::none()
             }
-            Message::LanesReset => self.edit_columns(|p| p.columns = model::default_columns()),
+            Message::LanesReset => self.edit_columns(column_actions::reset),
             Message::Zoom(step) => {
                 let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
                 self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
@@ -4836,6 +4836,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         columns: Vec::new(),
         bad_column_sets: 0,
         profile: Default::default(),
+        last_column_id: 0,
         mode: Default::default(),
         queue: Vec::new(),
     };

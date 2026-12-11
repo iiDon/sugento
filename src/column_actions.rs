@@ -117,8 +117,25 @@ fn find(project: &Project, name: &str) -> Result<usize, String> {
         })
 }
 
-fn next_id(columns: &[BoardColumn]) -> u64 {
-    columns.iter().map(|c| c.id).max().unwrap_or(0) + 1
+/// Takes back what cards say about columns that are gone. An ended card
+/// stays ended; it rests in the column for merged work.
+fn forget_dropped(project: &mut Project) {
+    let ids: Vec<u64> = project.columns.iter().map(|c| c.id).collect();
+    let rest = project.column_of(Kind::Shipped).map_or(0, |c| c.id);
+    for card in &mut project.cards {
+        if card
+            .marks
+            .placed
+            .is_some_and(|at| !ids.contains(&at.column))
+        {
+            card.marks.placed = None;
+        }
+        if let Some(ended) = &mut card.marks.ended
+            && !ids.contains(&ended.column)
+        {
+            ended.column = rest;
+        }
+    }
 }
 
 fn column(id: u64, name: String, meaning: String, kind: Kind) -> BoardColumn {
@@ -135,7 +152,7 @@ fn column(id: u64, name: String, meaning: String, kind: Kind) -> BoardColumn {
 /// Replaces the columns with this list, in this order. A column that keeps
 /// its name and kind stays the same column, with its cards.
 fn replace(project: &mut Project, list: Vec<(String, String, Kind)>) {
-    let mut id = next_id(&project.columns);
+    project.remember_column_ids();
     let old = std::mem::take(&mut project.columns);
     for (name, meaning, kind) in list {
         let kept = old
@@ -149,8 +166,9 @@ fn replace(project: &mut Project, list: Vec<(String, String, Kind)>) {
                 ..kept.clone()
             },
             None => {
-                id += 1;
-                column(id - 1, name, meaning, kind)
+                // `columns` is not whole here, so the counter alone decides.
+                project.last_column_id += 1;
+                column(project.last_column_id, name, meaning, kind)
             }
         });
     }
@@ -159,6 +177,7 @@ fn replace(project: &mut Project, list: Vec<(String, String, Kind)>) {
         .extend(old.into_iter().filter(|c| c.kind == Kind::Shipped));
     // Adds the column for merged work to a board that had none.
     project.ensure_columns();
+    forget_dropped(project);
 }
 
 /// `set_columns`: the whole list at once.
@@ -176,6 +195,13 @@ pub fn set(project: &mut Project, specs: &[Spec], plain: bool) -> Result<(), Str
             return Err(format!("two columns are called `{name}`."));
         }
         list.push((name, meaning, kind));
+    }
+    // The column for merged work stays beside the set, so its name is taken.
+    let merged = project
+        .column_of(Kind::Shipped)
+        .map_or(Kind::Shipped.title(), |c| c.name.as_str());
+    if list.iter().any(|(name, ..)| same_name(name, merged)) {
+        return Err(format!("there is already a column called `{merged}`."));
     }
     if let Some((word, _)) = KINDS
         .iter()
@@ -260,7 +286,7 @@ pub fn add(
         .position(|c| c.kind == Kind::Shipped)
         .unwrap_or(project.columns.len());
     let at = place(project, after, end)?;
-    let id = next_id(&project.columns);
+    let id = project.new_column_id();
     project.columns.insert(at, column(id, name, meaning, kind));
     Ok(())
 }
@@ -311,7 +337,7 @@ pub fn remove_at(project: &mut Project, at: usize) -> Result<(), String> {
     let Some(column) = project.columns.get(at) else {
         return Err("there is no such column.".to_owned());
     };
-    let (id, kind, name) = (column.id, column.kind, column.name.clone());
+    let (kind, name) = (column.kind, column.name.clone());
     if kind == Kind::Shipped {
         return Err("the column for merged work stays.".to_owned());
     }
@@ -321,12 +347,9 @@ pub fn remove_at(project: &mut Project, at: usize) -> Result<(), String> {
             kind_word(kind)
         ));
     }
+    project.remember_column_ids();
     project.columns.remove(at);
-    for card in &mut project.cards {
-        if card.marks.placed.is_some_and(|at| at.column == id) {
-            card.marks.placed = None;
-        }
-    }
+    forget_dropped(project);
     Ok(())
 }
 
@@ -347,7 +370,7 @@ pub fn add_by_hand(project: &mut Project, kind: Kind) -> Result<(), String> {
         .iter()
         .position(|c| c.kind == Kind::Shipped)
         .unwrap_or(project.columns.len());
-    let id = next_id(&project.columns);
+    let id = project.new_column_id();
     let meaning = kind.hint().to_owned();
     project.columns.insert(end, column(id, name, meaning, kind));
     // A board that had no columns gets the rest it needs.
@@ -376,6 +399,17 @@ pub fn changed_by_user(project: &mut Project) {
         agent.notes.push(note);
     }
     tell_leads(project);
+}
+
+/// The user's "back to the standard columns". Cards forget the columns that
+/// go, and no old id comes back.
+pub fn reset(project: &mut Project) {
+    let list = crate::model::default_columns()
+        .into_iter()
+        .filter(|c| c.kind != Kind::Shipped)
+        .map(|c| (c.name, c.meaning, c.kind))
+        .collect();
+    replace(project, list);
 }
 
 /// `suggest_column`: a lead's idea as mail for the orchestrator.
@@ -652,10 +686,62 @@ mod tests {
     }
 
     #[test]
+    fn going_back_to_the_standard_columns_reuses_no_id() {
+        let mut project = set_up();
+        let highest = project.columns.iter().map(|c| c.id).max().unwrap();
+        let gone = project.columns[0].id;
+        project.cards[0].marks.placed = Some(crate::card_tools::Placed {
+            column: gone,
+            over: Kind::Working,
+        });
+        reset(&mut project);
+        assert_eq!(project.cards[0].marks.placed, None);
+        assert!(own(&project).all(|c| c.id > highest));
+    }
+
+    #[test]
     fn a_suggestion_says_why() {
         let mail = suggestion(&spec("Releasing", "done"), "Releases take an hour.").unwrap();
         assert!(mail.contains("`Releasing` (kind: done)") && mail.contains("take an hour"));
         assert!(suggestion(&spec("Releasing", "done"), " ").is_err());
+    }
+
+    #[test]
+    fn a_dropped_column_leaves_no_trace_and_its_id_is_not_used_again() {
+        for by_set in [false, true] {
+            let mut project = set_up();
+            add(&mut project, &spec("Testing", "working"), None, false).unwrap();
+            let gone = project.columns[find(&project, "Testing").unwrap()].id;
+            project.cards[0].marks.placed = Some(crate::card_tools::Placed {
+                column: gone,
+                over: Kind::Working,
+            });
+            project.cards[1].marks.ended = Some(crate::card_tools::Ended {
+                outcome: crate::card_tools::Outcome::Success,
+                summary: "x".into(),
+                column: gone,
+            });
+            if by_set {
+                set(&mut project, &four(), false).unwrap();
+            } else {
+                remove(&mut project, "Testing").unwrap();
+            }
+            assert_eq!(project.cards[0].marks.placed, None);
+            let merged = project.column_of(Kind::Shipped).unwrap().id;
+            let ended = project.cards[1].marks.ended.as_ref().unwrap();
+            assert_eq!(ended.column, merged);
+            add(&mut project, &spec("Releasing", "done"), None, false).unwrap();
+            let new = project.columns[find(&project, "Releasing").unwrap()].id;
+            assert!(new > gone, "{new} reuses {gone}");
+        }
+    }
+
+    #[test]
+    fn a_set_may_not_use_the_name_of_the_merged_column() {
+        let mut specs = four();
+        specs[3].name = "shipped".to_owned();
+        assert!(set(&mut empty(), &specs, false).is_err());
+        assert!(set(&mut set_up(), &specs, false).is_err());
     }
 
     #[test]

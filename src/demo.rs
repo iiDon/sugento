@@ -254,6 +254,7 @@ pub fn state() -> State {
         columns: crate::model::default_columns(),
         bad_column_sets: 0,
         profile: Default::default(),
+        last_column_id: 0,
         mode: Default::default(),
         queue: Vec::new(),
     };
