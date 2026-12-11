@@ -2,6 +2,7 @@
 //! telling later whether the new folder is still just as it was made.
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
@@ -253,8 +254,10 @@ const TIMED_OUT: &str = "took longer than";
 /// itself.
 pub fn real_gh() -> Gh {
     std::sync::Arc::new(|folder, args| {
-        let mut command = tokio::process::Command::new("gh");
-        command.args(args).current_dir(folder);
+        // `gh` starts git for `--push`: it gets the same hardened environment
+        // (the user's own credential helpers still work).
+        let mut command = tokio::process::Command::from(crate::safe_git::gh(folder));
+        command.args(args);
         run_limited(command, GH_WAIT)
     })
 }
