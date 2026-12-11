@@ -14,6 +14,9 @@ use crate::status::{self, State};
 use crate::style::{BLUE, CARD, GREEN, LINE, MUTED, ORANGE, RED, TEXT, VIOLET, bold, panel};
 use crate::{App, Message};
 
+/// The room one counter takes; in a narrow pane they wrap to a second line.
+const COUNTER_WIDE: f32 = 66.0;
+
 /// How long a chip lights up after its state changed.
 const PULSE: Duration = Duration::from_millis(900);
 /// The chips take at most this height; more of them scroll.
@@ -46,7 +49,6 @@ fn group(state: &State) -> Option<Group> {
         State::NeedsAnswer { .. } => Some(Group::NeedsYou),
         State::Failed(_)
         | State::StoppedEarly(_)
-        | State::StoppedByUser
         | State::Paused { .. }
         | State::WaitingFor { .. } => Some(Group::Blocked),
         State::WaitingForReview | State::ChecksRunning { .. } => Some(Group::InReview),
@@ -55,7 +57,8 @@ fn group(state: &State) -> Option<Group> {
         }
         State::Working { .. } => Some(Group::Running),
         State::Done { .. } => Some(Group::Done),
-        State::Closed | State::Idle => None,
+        // The user's own Stop is no problem, and an ended card is over.
+        State::StoppedByUser | State::Closed | State::Ended(_) | State::Idle => None,
     }
 }
 
@@ -66,6 +69,9 @@ fn card_group(project: &Project, card: &Card) -> Option<(Group, State)> {
     }
     if card.merged {
         return Some((Group::Done, State::Done { ready: false }));
+    }
+    if card.is_over() {
+        return None;
     }
     let state = status::of_card(project, card);
     group(&state).map(|group| (group, state))
@@ -139,12 +145,35 @@ fn read(project: &Project, today: u64, offset: i64) -> Strip {
 pub struct Watch {
     /// Keyed by project and card: its group, and when that last changed.
     cards: HashMap<(usize, u64), (Group, Option<Instant>)>,
+    /// The strip of one project, built at the last look, so that drawing a
+    /// frame does not work out every card again.
+    built: Option<(usize, Strip)>,
+    /// Something happened that may have changed a state.
+    stale: bool,
     /// False until the first look: what is there at the start did not change.
     started: bool,
 }
 
 impl Watch {
-    pub fn look(&mut self, projects: &[Project]) {
+    /// Something happened: look again at the next tick.
+    pub fn changed(&mut self) {
+        self.stale = true;
+    }
+
+    /// Looks if something happened, and twice a second for what time alone
+    /// changes.
+    pub fn tick(&mut self, ticks: u64, projects: &[Project], current: Option<usize>) {
+        if self.stale || self.built.is_none() || ticks.is_multiple_of(15) {
+            self.look(projects, current);
+        }
+    }
+
+    fn look(&mut self, projects: &[Project], current: Option<usize>) {
+        self.stale = false;
+        let offset = offset();
+        let today = day_start(now(), offset);
+        self.built =
+            current.and_then(|place| Some((place, read(projects.get(place)?, today, offset))));
         let mut next = HashMap::with_capacity(self.cards.len());
         for (place, project) in projects.iter().enumerate() {
             for card in &project.cards {
@@ -161,6 +190,13 @@ impl Watch {
         }
         self.cards = next;
         self.started = true;
+    }
+
+    /// Is a chip lit right now? Then every frame is drawn.
+    pub fn glowing(&self) -> bool {
+        self.cards
+            .values()
+            .any(|(_, at)| at.is_some_and(|at| at.elapsed() < PULSE))
     }
 
     /// How strongly the chip is lit: up from 0 to 1 and back, once.
@@ -187,15 +223,15 @@ fn counter<'a>(many: usize, label: &'a str, color: Color) -> El<'a> {
             .wrapping(text::Wrapping::None),
     ]
     .spacing(1)
-    .width(Fill)
+    .width(COUNTER_WIDE)
     .align_x(Center)
     .into()
 }
 
-fn chip<'a>(chip: Chip, glow: f32) -> El<'a> {
+fn chip(chip: &Chip, glow: f32) -> El<'_> {
     let color = chip.group.color();
     let id = chip.card;
-    let look = button(text(chip.name).size(11).font(bold()).color(TEXT))
+    let look = button(text(chip.name.as_str()).size(11).font(bold()).color(TEXT))
         .padding([2, 8])
         .on_press(Message::OpenCard(id))
         .style(move |_, status| {
@@ -214,7 +250,7 @@ fn chip<'a>(chip: Chip, glow: f32) -> El<'a> {
         });
     tooltip(
         look,
-        container(text(chip.about).size(12).color(TEXT))
+        container(text(chip.about.as_str()).size(12).color(TEXT))
             .padding([5, 9])
             .max_width(280)
             .style(panel(CARD, LINE, 8.0)),
@@ -224,39 +260,45 @@ fn chip<'a>(chip: Chip, glow: f32) -> El<'a> {
     .into()
 }
 
-pub fn view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
-    let offset = offset();
-    let strip = read(project, day_start(now(), offset), offset);
+pub fn view(app: &App) -> El<'_> {
+    let place = app.state.current.unwrap_or_default();
+    let all = match &app.strip.built {
+        Some((built, strip)) if *built == place => draw(&app.strip, place, strip),
+        // Another project was just opened: the next tick builds it.
+        _ => column![].into(),
+    };
+    container(all).width(Fill).padding([8, 14]).into()
+}
+
+fn draw<'a>(watch: &'a Watch, place: usize, strip: &'a Strip) -> El<'a> {
     let counters = Row::new()
         .push(counter(strip.done_today, "Done today", GREEN))
         .push(counter(strip.running, "Running", BLUE))
         .push(counter(strip.in_review, "In review", VIOLET))
         .push(counter(strip.blocked, "Blocked", ORANGE))
-        .push(counter(strip.needs_you, "Needs you", RED));
+        .push(counter(strip.needs_you, "Needs you", RED))
+        .wrap()
+        .vertical_spacing(6);
     let mut all = column![counters].spacing(8);
     if !strip.chips.is_empty() {
-        let place = app.state.current.unwrap_or_default();
         let chips = Row::with_children(
             strip
                 .chips
-                .into_iter()
-                .map(|one| {
-                    let glow = app.strip.glow((place, one.card));
-                    chip(one, glow)
-                })
-                .collect::<Vec<_>>(),
+                .iter()
+                .map(|one| chip(one, watch.glow((place, one.card)))),
         )
         .spacing(5)
         .wrap()
         .vertical_spacing(5);
         all = all.push(container(scrollable(chips).width(Fill)).max_height(CHIPS_HIGH));
     }
-    container(all).width(Fill).padding([8, 14]).into()
+    all.into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card_tools::{Ended, Outcome};
     use crate::model::PrInfo;
 
     /// The demo project with every card quiet and without a pull request.
@@ -344,26 +386,66 @@ mod tests {
     }
 
     #[test]
+    fn what_the_user_stopped_or_a_lead_ended_is_no_problem() {
+        let mut project = quiet();
+        for card in &mut project.cards[1..] {
+            card.closed = true;
+        }
+        let id = project.cards[0].worker;
+        project.agent_mut(id).unwrap().stopped_by_user = true;
+        let empty = |project: &Project| {
+            let strip = read(project, 0, 0);
+            // Only the counters of cards: "needs you" also counts leads.
+            assert_eq!(numbers(&strip)[..4], [0; 4]);
+            assert!(strip.chips.is_empty());
+        };
+        empty(&project);
+        project.agent_mut(id).unwrap().stopped_by_user = false;
+        project.agent_mut(id).unwrap().error = "No network.".into();
+        project.cards[0].marks.ended = Some(Ended {
+            outcome: Outcome::Failed,
+            summary: "Not needed.".into(),
+            column: 0,
+        });
+        empty(&project);
+    }
+
+    #[test]
+    fn a_usage_limit_and_an_early_stop_are_blocked() {
+        let blocked = [
+            State::Paused { until: 1 },
+            State::StoppedEarly("x".into()),
+            State::Failed("x".into()),
+        ];
+        for state in blocked {
+            assert_eq!(group(&state), Some(Group::Blocked), "{state:?}");
+        }
+        assert_eq!(group(&State::StoppedByUser), None);
+        assert_eq!(group(&State::Ended(Outcome::Success)), None);
+    }
+
+    #[test]
     fn a_chip_pulses_only_when_its_state_changes() {
         let mut projects = vec![quiet()];
         let id = projects[0].cards[0].worker;
         let key = (0, projects[0].cards[0].id);
         projects[0].agent_mut(id).unwrap().busy = true;
         let mut watch = Watch::default();
-        watch.look(&projects);
+        watch.look(&projects, Some(0));
         assert_eq!(watch.cards[&key], (Group::Running, None));
+        assert!(!watch.glowing());
         // A new step is not a new state.
         projects[0].agent_mut(id).unwrap().activity = "Testing".into();
-        watch.look(&projects);
+        watch.look(&projects, Some(0));
         assert_eq!(watch.cards[&key].1, None);
         projects[0].agent_mut(id).unwrap().busy = false;
         projects[0].cards[0].pr = Some(open_pr("REVIEW_REQUIRED"));
-        watch.look(&projects);
+        watch.look(&projects, Some(0));
         let (group, at) = watch.cards[&key];
         assert_eq!(group, Group::InReview);
-        assert!(at.is_some());
+        assert!(at.is_some() && watch.glowing());
         // The same state again keeps the time of the change.
-        watch.look(&projects);
+        watch.look(&projects, Some(0));
         assert_eq!(watch.cards[&key].1, at);
     }
 
