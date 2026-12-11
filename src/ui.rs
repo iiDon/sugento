@@ -7,6 +7,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
+use crate::Left;
 use crate::add_repo::RepoLine;
 use crate::board::MIN_COLUMN;
 use crate::card_design::{self, StepState};
@@ -200,16 +201,17 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
         Role::Chief => {
             let chief = project.chief_spec.label();
             let picked: Vec<String> = project.worker_specs.iter().map(|s| s.label()).collect();
+            let team: Vec<String> = [chief.clone()].into_iter().chain(picked.clone()).collect();
             controls = controls
                 .push(field(
                     "Model of the orchestrator and team leads",
                     "",
-                    model_picker(app, false, vec![chief.clone()], Message::QuickChief).into(),
+                    model_picker(app, false, vec![chief.clone()], &team, Message::QuickChief).into(),
                 ))
                 .push(field(
                     "Worker models",
                     "",
-                    model_picker(app, true, picked.clone(), Message::QuickWorker).into(),
+                    model_picker(app, true, picked.clone(), &team, Message::QuickWorker).into(),
                 ))
                 .push(setting(
                     "Workers at the same time",
@@ -856,6 +858,9 @@ fn sidebar_cards(app: &App) -> Column<'_, Message> {
             )),
         );
     }
+    for (folder, ask) in &app.mcp_asks {
+        foot = foot.push(mcp_card(app, folder, ask));
+    }
     if let Some(notice) = &app.notice {
         foot = foot.push(
             container(text(notice).size(12).color(ORANGE))
@@ -869,6 +874,66 @@ fn sidebar_cards(app: &App) -> Column<'_, Message> {
         );
     }
     foot
+}
+
+/// How many lines of a `.mcp.json` show before the user asks for the rest.
+const MCP_LINES: usize = 8;
+
+/// A repo's `.mcp.json` waiting for a yes. The button stays in reach below
+/// the text, and works only once all of it can be read.
+fn mcp_card<'a>(
+    app: &App,
+    folder: &'a std::path::Path,
+    ask: &'a crate::mcp::project::Ask,
+) -> El<'a> {
+    let name = folder.file_name().unwrap_or(folder.as_os_str());
+    let title = format!("{}: approve `.mcp.json`?", name.to_string_lossy());
+    let all = ask.lines.len() <= MCP_LINES || app.mcp_shown.contains(&ask.hash);
+    let shown = if all { ask.lines.len() } else { MCP_LINES };
+    let mut lines = Column::new().spacing(2);
+    for line in &ask.lines[..shown] {
+        lines = lines.push(
+            text(line)
+                .size(11)
+                .color(MUTED)
+                .wrapping(text::Wrapping::Glyph),
+        );
+    }
+    // Room for the scrollbar, which lies over the right edge.
+    let lines = scrollable(lines.padding(Padding {
+        right: 14.0,
+        ..Padding::ZERO
+    }));
+    let lines = container(lines).max_height(220);
+    let mut body = column![text(title).size(13).font(bold()), lines].spacing(8);
+    if !all {
+        let more = format!("Show {} more lines", ask.lines.len() - shown);
+        body = body.push(
+            button(text(more).size(12))
+                .padding([6, 10])
+                .on_press(Message::ShowMcp(ask.hash.clone())),
+        );
+    }
+    let approve = Message::ApproveMcp(folder.to_path_buf(), ask.hash.clone());
+    body = body.push(
+        button(
+            text("Approve")
+                .size(12)
+                .color(if all { Color::BLACK } else { MUTED }),
+        )
+        .padding([6, 10])
+        .style(solid(VIOLET))
+        .on_press_maybe(all.then_some(approve)),
+    );
+    container(body)
+        .width(Fill)
+        .padding(12)
+        .style(panel(
+            VIOLET.scale_alpha(0.07),
+            VIOLET.scale_alpha(0.3),
+            12.0,
+        ))
+        .into()
 }
 
 /// The height under the brand that fits the list and the cards apart.
@@ -1261,22 +1326,173 @@ const PLAIN_HEAD: f32 = 44.0;
 /// Height of the hint in a lane without cards.
 const HINT_H: f32 = 60.0;
 
-/// How a card left its lane.
-#[derive(Clone, Copy, PartialEq)]
-enum Left {
-    /// To another lane: it shrinks into a spark and flies there.
-    Moved,
-    /// Merged: it celebrates in its place.
-    Shipped,
-    /// Taken off the board: it shrinks away.
-    Removed,
-}
-
 /// Something in a lane: a card, or the place a card just left.
 enum Item<'a> {
     Card(&'a Card),
     /// Title, seconds since it left, and how it left.
     Gone(String, f32, Left),
+    /// The button under the newest finished cards: how many are older, and
+    /// whether they show.
+    Older(usize, bool),
+    /// The button of a done column's archive: how many are in it, and whether
+    /// it shows.
+    Archive(usize, bool),
+    /// The field that finds an archived card.
+    Search,
+    /// An archived card, while the archive shows. It is not counted.
+    Past(&'a Card),
+}
+
+/// How many cards a done column shows before it folds the older ones.
+const NEWEST_SHOWN: usize = 5;
+/// Height of the button that folds them.
+const OLDER_H: f32 = 32.0;
+/// The id of that button's item; no card has it.
+const OLDER_ID: u64 = u64::MAX;
+const ARCHIVE_ID: u64 = u64::MAX - 1;
+const SEARCH_ID: u64 = u64::MAX - 2;
+/// Height of the field that searches the archive.
+const SEARCH_H: f32 = 32.0;
+
+/// Folds the older cards of a done column behind a button. The items are
+/// newest first; the places cards just left do not count.
+fn fold_older<'a>(
+    app: &App,
+    project: &Project,
+    lane: u64,
+    mut items: Vec<(u64, Item<'a>)>,
+) -> Vec<(u64, Item<'a>)> {
+    let done = project
+        .column(lane)
+        .is_some_and(|at| at.kind == Lane::Shipped);
+    let cards = items
+        .iter()
+        .filter(|(_, item)| matches!(item, Item::Card(_)))
+        .count();
+    let older = cards.saturating_sub(NEWEST_SHOWN);
+    if !done || older == 0 {
+        return items;
+    }
+    let open = app.older_shown(lane);
+    if !open {
+        let mut seen = 0;
+        items.retain(|(_, item)| {
+            if !matches!(item, Item::Card(_)) {
+                return true;
+            }
+            seen += 1;
+            seen <= NEWEST_SHOWN
+        });
+    }
+    items.push((OLDER_ID, Item::Older(older, open)));
+    items
+}
+
+/// Adds the archive under a done column: its button and, while it shows, the
+/// search field and the cards that match, newest first.
+fn add_archive<'a>(
+    app: &App,
+    project: &'a Project,
+    repos: &[usize],
+    lane: u64,
+    items: &mut Vec<(u64, Item<'a>)>,
+) {
+    let mut past: Vec<&Card> = project
+        .cards
+        .iter()
+        .filter(|c| {
+            c.is_archived()
+                && repos.contains(&c.repo)
+                && project.column_for(c).is_some_and(|at| at.id == lane)
+        })
+        .collect();
+    if past.is_empty() {
+        return;
+    }
+    let open = app.archive_shown(lane);
+    items.push((ARCHIVE_ID, Item::Archive(past.len(), open)));
+    if !open {
+        return;
+    }
+    items.push((SEARCH_ID, Item::Search));
+    past.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+    let words = app.archive_search.trim().to_lowercase();
+    for card in past {
+        let issue = card.issue.map_or(String::new(), |n| format!("#{n}"));
+        let text = format!("{} {} {} {issue}", card.title, card.label, card.branch);
+        if text.to_lowercase().contains(&words) {
+            items.push((card.id, Item::Past(card)));
+        }
+    }
+}
+
+/// How many cards a lane holds, the folded ones too.
+fn cards_in(items: &[(u64, Item)]) -> usize {
+    items
+        .iter()
+        .map(|(_, item)| match item {
+            Item::Card(_) => 1,
+            Item::Older(older, false) => *older,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// "Show 3 older", or the way back.
+fn older_button<'a>(lane: u64, older: usize, open: bool) -> El<'a> {
+    let words = if open {
+        "Hide older".to_owned()
+    } else {
+        format!("Show {older} older")
+    };
+    quiet_button(words, Message::ToggleOlder(lane))
+}
+
+/// "Archive (3)", which opens and closes it.
+fn archive_button<'a>(lane: u64, count: usize, open: bool) -> El<'a> {
+    let words = if open {
+        "Hide archive".to_owned()
+    } else {
+        format!("Archive ({count})")
+    };
+    quiet_button(words, Message::ToggleArchive(lane))
+}
+
+fn archive_search<'a>(app: &'a App) -> El<'a> {
+    container(
+        text_input("Search the archive…", &app.archive_search)
+            .on_input(Message::ArchiveSearch)
+            .size(z(12.0))
+            .padding(z(8.0)),
+    )
+    .height(z(SEARCH_H))
+    .into()
+}
+
+/// A wide, quiet button under a column's cards.
+fn quiet_button<'a>(words: String, press: Message) -> El<'a> {
+    button(
+        container(text(words).size(z(12.0)).color(MUTED))
+            .center_x(Fill)
+            .center_y(Fill),
+    )
+    .width(Fill)
+    .height(z(OLDER_H))
+    .padding(0)
+    .style(|_, status| {
+        let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: over.then_some(iced::Background::Color(PANEL)),
+            border: iced::Border {
+                color: LINE,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(press)
+    .into()
 }
 
 /// What a lane shows, top to bottom, each with its id. The newest arrival
@@ -1303,20 +1519,19 @@ fn plain_items<'a>(
         .iter()
         .filter(|c| repos.contains(&c.repo) && app.reveal(c.id) > 0.0)
         .filter(|c| project.column_for(c).is_some_and(|l| l.id == column))
+        .filter(|c| !c.is_archived())
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for &repo in repos {
-        for (id, updated, title, t, to, shipped) in app.ghosts(repo, column) {
-            let how = match to {
-                Some(_) if shipped => Left::Shipped,
-                Some(_) => Left::Moved,
-                None => Left::Removed,
-            };
+        for (id, updated, title, t, how) in app.ghosts(repo, column) {
             all.push((updated, id, Item::Gone(title, t, how)));
         }
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    all.into_iter().map(|(_, id, item)| (id, item)).collect()
+    let items = all.into_iter().map(|(_, id, item)| (id, item)).collect();
+    let mut items = fold_older(app, project, column, items);
+    add_archive(app, project, repos, column, &mut items);
+    items
 }
 
 /// How far a card has opened in its place (0 to 1).
@@ -1335,11 +1550,14 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
             let wait = if *how == Left::Shipped {
                 1.25
             } else {
-                SHRINK + 0.15
+                how.hold() + SHRINK + 0.15
             };
             let close = ((t - wait) / 0.45).clamp(0.0, 1.0);
             CARD_H * (1.0 - close * close * (3.0 - 2.0 * close))
         }
+        Item::Older(..) | Item::Archive(..) => OLDER_H,
+        Item::Search => SEARCH_H,
+        Item::Past(card) => card_h(card),
     }
 }
 
@@ -1430,7 +1648,7 @@ fn sparks(
             color: VIOLET,
         });
     }
-    for (repo, from, to, card, fly, open) in app.hops() {
+    for (repo, from, to, card, fly, open, how) in app.hops() {
         let start = slot_of(
             app,
             project,
@@ -1462,7 +1680,7 @@ fn sparks(
             slot,
             fly,
             open,
-            color: color_of(project, to),
+            color: hop_color(project, to, how),
         });
     }
     let mut cheers = Vec::new();
@@ -1766,7 +1984,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         )
     });
     let body: El<'a> = if app.page == Page::Plan {
-        plan_view(app, project)
+        plan::view(app, project)
     } else if project.columns.is_empty() {
         center(
             text("Describe your project and the columns will be set up")
@@ -1844,406 +2062,6 @@ fn queue_box<'a>(project: &'a Project) -> El<'a> {
         .padding(18)
         .style(panel(PANEL, LINE, 14.0))
         .into()
-}
-
-/// The plan and every GitHub issue of the project, so there is no need to
-/// open GitHub to see where things stand.
-fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
-    // The plan is the orchestrator's latest answer that reads like one.
-    let said: Vec<&Entry> = project
-        .chief()
-        .map(|chief| {
-            chief
-                .transcript
-                .iter()
-                .filter(|entry| entry.who == Who::Agent)
-                .collect()
-        })
-        .unwrap_or_default();
-    let plan = said
-        .iter()
-        .rev()
-        .find(|entry| entry.text.to_lowercase().contains("plan"))
-        .or(said.last());
-    let plan_box = container(
-        column![
-            row![
-                icon(Icon::Cpu, 15.0, VIOLET),
-                text("The plan").size(16).font(bold()),
-                space::horizontal(),
-                text("from the orchestrator").size(12).color(MUTED),
-            ]
-            .spacing(8)
-            .align_y(Center),
-            match plan {
-                Some(entry) => rich(&entry.text),
-                None => text(
-                    "No plan yet. Tell the orchestrator what you want to build, and its plan shows here."
-                )
-                .size(13)
-                .color(MUTED)
-                .into(),
-            },
-        ]
-        .spacing(12),
-    )
-    .width(Fill)
-    .padding(18)
-    .style(panel(mix(PANEL, VIOLET, 0.05), VIOLET.scale_alpha(0.3), 14.0));
-
-    // A table like the one on GitHub: filter, open or closed, and for each
-    // issue its status, linked pull requests and sub-issue progress.
-    let everything: Vec<&crate::github::Issue> = app.issues.values().flatten().collect();
-    let open_count = everything.iter().filter(|issue| issue.open).count();
-    let closed_count = everything.len() - open_count;
-    let tab = |label: String, which: Icon, closed: bool| {
-        button(
-            row![icon(which, 14.0, TEXT), text(label).size(13).color(TEXT)]
-                .spacing(7)
-                .align_y(Center),
-        )
-        .padding([6, 12])
-        .style(nav(app.issues_closed == closed))
-        .on_press(Message::IssueTab(closed))
-    };
-    let tools = row![
-        container(
-            row![
-                icon(Icon::Eye, 14.0, MUTED),
-                text_input("Filter by title, number or label", &app.issue_filter)
-                    .on_input(Message::IssueFilter)
-                    .padding(4)
-                    .size(13)
-                    .style(|theme, status| {
-                        let mut look = input(theme, status);
-                        look.background = iced::Background::Color(Color::TRANSPARENT);
-                        look.border = iced::Border::default();
-                        look
-                    }),
-            ]
-            .spacing(8)
-            .align_y(Center)
-        )
-        .width(Fill)
-        .padding([4, 12])
-        .style(panel(BG, LINE, 10.0)),
-        container(
-            row![
-                tab(format!("{open_count} Open"), Icon::Alert, false),
-                tab(format!("{closed_count} Closed"), Icon::CheckCircle, true),
-            ]
-            .spacing(4)
-        )
-        .padding(3)
-        .style(panel(PANEL, LINE, 12.0)),
-    ]
-    .spacing(12)
-    .align_y(Center);
-
-    const STATUS_W: f32 = 140.0;
-    const PRS_W: f32 = 130.0;
-    const PROGRESS_W: f32 = 210.0;
-    const LABEL_W: f32 = 120.0;
-    let cell = |label: &'a str, width: Length| {
-        container(text(label).size(SMALL).font(bold()).color(MUTED)).width(width)
-    };
-    let header = container(
-        row![
-            cell("Title", Fill),
-            cell("Status", Length::Fixed(STATUS_W)),
-            cell("Linked pull requests", Length::Fixed(PRS_W)),
-            cell("Sub-issues progress", Length::Fixed(PROGRESS_W)),
-            cell("Label", Length::Fixed(LABEL_W)),
-        ]
-        .spacing(12),
-    )
-    .padding([9, 14])
-    .style(panel(
-        mix(PANEL, Color::WHITE, 0.05),
-        Color::TRANSPARENT,
-        0.0,
-    ));
-
-    let words = app.issue_filter.trim().to_lowercase();
-    let matches = |issue: &crate::github::Issue| {
-        words.is_empty()
-            || issue.title.to_lowercase().contains(&words)
-            || format!("#{}", issue.number).contains(&words)
-            || issue
-                .labels
-                .iter()
-                .any(|l| l.to_lowercase().contains(&words))
-    };
-    // One line of the table. `depth` is 1 for a sub-issue.
-    let line =
-        |index: usize, issue: &'a crate::github::Issue, depth: usize, place: usize| -> El<'a> {
-            let card = project
-                .cards
-                .iter()
-                .find(|c| c.repo == index && c.issue == Some(issue.number));
-            let status: El<'a> = match (card, issue.open) {
-                (_, false) => pill("Done".to_owned(), VIOLET),
-                (Some(card), true) => {
-                    let title = project
-                        .column_for(card)
-                        .map_or_else(|| card.kind.title().to_owned(), |c| c.name.clone());
-                    pill(title, column_color(card.kind))
-                }
-                (None, true) if issue.sub_done > 0 => pill("In progress".to_owned(), ORANGE),
-                (None, true) => pill("Todo".to_owned(), GREEN),
-            };
-            let unfolded = app.issues_open.contains(&(index, issue.number));
-            let fold: El<'a> = if issue.sub_total > 0 && depth == 0 {
-                button(icon(
-                    if unfolded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    },
-                    13.0,
-                    TEXT,
-                ))
-                .padding([3, 4])
-                .style(nav(false))
-                .on_press(Message::ToggleIssue(index, issue.number))
-                .into()
-            } else {
-                Space::new().width(21).into()
-            };
-            let prs: El<'a> = if issue.prs.is_empty() {
-                text("").into()
-            } else {
-                row![
-                    icon(Icon::Merge, 13.0, if issue.open { GREEN } else { VIOLET }),
-                    text(
-                        issue
-                            .prs
-                            .iter()
-                            .map(|n| format!("#{n}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    )
-                    .size(12)
-                    .color(TEXT)
-                    .wrapping(text::Wrapping::None)
-                ]
-                .spacing(6)
-                .align_y(Center)
-                .into()
-            };
-            let progress: El<'a> = if issue.sub_total == 0 {
-                text("").into()
-            } else {
-                // One small block per sub-issue, like on GitHub.
-                let blocks = issue.sub_total.min(12) as usize;
-                let lit = (issue.sub_done as f32 / issue.sub_total as f32 * blocks as f32).round()
-                    as usize;
-                let wide = (84.0 - (blocks as f32 - 1.0) * 2.0) / blocks as f32;
-                let bar = Row::with_children((0..blocks).map(|at| {
-                    let ink = if at < lit {
-                        VIOLET
-                    } else {
-                        VIOLET.scale_alpha(0.22)
-                    };
-                    container(Space::new().width(wide).height(6))
-                        .style(panel(ink, ink, 2.0))
-                        .into()
-                }))
-                .spacing(2);
-                row![
-                    container(
-                        text(format!("{} / {}", issue.sub_done, issue.sub_total))
-                            .size(12)
-                            .color(TEXT)
-                    )
-                    .width(50)
-                    .align_x(iced::alignment::Horizontal::Right),
-                    bar,
-                    text(format!("{}%", issue.sub_done * 100 / issue.sub_total))
-                        .size(12)
-                        .color(MUTED),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .into()
-            };
-            let label: El<'a> = match issue.labels.first() {
-                Some(name) => pill(name.clone(), BLUE),
-                None => text("").into(),
-            };
-            let title = row![
-                container(
-                    text(if depth == 0 {
-                        place.to_string()
-                    } else {
-                        String::new()
-                    })
-                    .size(SMALL)
-                    .color(MUTED)
-                )
-                .width(26),
-                Space::new().width(depth as f32 * 22.0),
-                fold,
-                icon(
-                    if issue.open {
-                        Icon::Alert
-                    } else {
-                        Icon::CheckCircle
-                    },
-                    15.0,
-                    if issue.open { GREEN } else { VIOLET }
-                ),
-                text(&issue.title)
-                    .size(13)
-                    .color(TEXT)
-                    .wrapping(text::Wrapping::None),
-                text(format!("#{}", issue.number)).size(13).color(MUTED),
-            ]
-            .spacing(8)
-            .align_y(Center);
-            let action = match card {
-                Some(card) => Some(Message::OpenCard(card.id)),
-                None if issue.url.is_empty() => None,
-                None => Some(Message::Open(issue.url.clone())),
-            };
-            button(
-                row![
-                    container(title).width(Fill).clip(true),
-                    container(status).width(STATUS_W),
-                    container(prs).width(PRS_W).clip(true),
-                    container(progress).width(PROGRESS_W),
-                    container(label).width(LABEL_W).clip(true),
-                ]
-                .spacing(12)
-                .align_y(Center),
-            )
-            .width(Fill)
-            .padding([7, 14])
-            .style(nav(false))
-            .on_press_maybe(action)
-            .into()
-        };
-
-    let mut table = column![header].spacing(0);
-    let many = project.repos.len() > 1;
-    for (index, repo) in project.repos.iter().enumerate() {
-        let issues: &[crate::github::Issue] =
-            app.issues.get(&index).map(Vec::as_slice).unwrap_or(&[]);
-        if many {
-            table = table.push(hline()).push(
-                container(
-                    row![
-                        icon(Icon::Folder, 13.0, MUTED),
-                        text(&repo.name).size(13).font(bold()),
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                )
-                .width(Fill)
-                .padding([8, 14])
-                .style(panel(mix(PANEL, VIOLET, 0.06), Color::TRANSPARENT, 0.0)),
-            );
-        }
-        let known = |number: u64| issues.iter().any(|issue| issue.number == number);
-        // Top lines: issues that are not a sub-issue of a listed one.
-        let mut top: Vec<&crate::github::Issue> = issues
-            .iter()
-            .filter(|issue| !issue.parent.is_some_and(known))
-            .filter(|issue| issue.open != app.issues_closed)
-            .filter(|issue| {
-                matches(issue)
-                    || issues
-                        .iter()
-                        .any(|child| child.parent == Some(issue.number) && matches(child))
-            })
-            .collect();
-        // Epics first, then the newest.
-        top.sort_by(|a, b| {
-            (b.sub_total > 0)
-                .cmp(&(a.sub_total > 0))
-                .then(b.number.cmp(&a.number))
-        });
-        if top.is_empty() && !app.issues.contains_key(&index) && app.plan.loading(&repo.path) {
-            // Grey bars where the first answer will show.
-            for wide in [360.0, 280.0, 420.0, 310.0] {
-                let bar = mix(PANEL, Color::WHITE, 0.08);
-                table = table.push(hline()).push(
-                    container(
-                        container(Space::new().width(wide).height(10)).style(panel(bar, bar, 5.0)),
-                    )
-                    .padding([12, 14]),
-                );
-            }
-        } else if top.is_empty() {
-            let nothing = if app.issues.contains_key(&index) {
-                "Nothing here."
-            } else {
-                "No issues to show yet."
-            };
-            table = table
-                .push(hline())
-                .push(container(text(nothing).size(12).color(MUTED)).padding([12, 14]));
-        }
-        for (place, issue) in top.into_iter().enumerate() {
-            table = table.push(hline()).push(line(index, issue, 0, place + 1));
-            if app.issues_open.contains(&(index, issue.number)) {
-                let mut children: Vec<&crate::github::Issue> = issues
-                    .iter()
-                    .filter(|child| child.parent == Some(issue.number))
-                    .collect();
-                children.sort_by(|a, b| b.open.cmp(&a.open).then(a.number.cmp(&b.number)));
-                for child in children {
-                    table = table.push(hline()).push(line(index, child, 1, 0));
-                }
-            }
-        }
-    }
-    let table = container(table)
-        .width(Fill)
-        .padding(1)
-        .clip(true)
-        .style(panel(mix(PANEL, Color::WHITE, 0.02), LINE, 12.0));
-    let queue = (!project.queue.is_empty()).then(|| queue_box(project));
-    // Always there, so the table does not move or lose its scroll position.
-    let repos: Vec<(&str, &std::path::Path)> = project
-        .repos
-        .iter()
-        .map(|repo| (repo.name.as_str(), repo.path.as_path()))
-        .collect();
-    let status = app.plan.status(&repos, crate::model::now());
-    let updated = row![
-        text(status.text)
-            .size(12)
-            .color(if status.failed { ORANGE } else { MUTED })
-            .width(Fill),
-        button(
-            row![
-                icon(Icon::Refresh, 13.0, MUTED),
-                text(if status.refreshing {
-                    "Refreshing…"
-                } else {
-                    "Refresh"
-                })
-                .size(12)
-                .color(TEXT),
-            ]
-            .spacing(6)
-            .align_y(Center),
-        )
-        .padding([4, 10])
-        .style(nav(false))
-        .on_press_maybe((!status.refreshing).then_some(Message::RefreshPlan)),
-    ]
-    .spacing(12)
-    .align_y(Center);
-    scrollable(
-        column![plan_box, queue, updated, tools, table]
-            .spacing(14)
-            .padding(PAD),
-    )
-    .width(Fill)
-    .height(Fill)
-    .into()
 }
 
 fn map_canvas<'a>(
@@ -2475,10 +2293,7 @@ fn board<'a>(
     let lane_view = |lane: &columns::Lane<'a>, corners: (bool, bool), last: bool| -> El<'a> {
         let setup = lane.column;
         let items = lane_items(app, project, repo, setup.id);
-        let count = items
-            .iter()
-            .filter(|(_, item)| matches!(item, Item::Card(_)))
-            .count();
+        let count = cards_in(&items);
         let tint = column_color(setup.kind);
         // The title lights up when a card arrives in this column.
         let flash = app
@@ -2501,6 +2316,12 @@ fn board<'a>(
             let height = item_height(app, id, &item);
             match item {
                 Item::Card(card) => list = list.push(card_view(app, project, card)),
+                Item::Older(older, open) => list = list.push(older_button(setup.id, older, open)),
+                Item::Archive(count, open) => {
+                    list = list.push(archive_button(setup.id, count, open))
+                }
+                Item::Search => list = list.push(archive_search(app)),
+                Item::Past(card) => list = list.push(card_view(app, project, card)),
                 // A card that left: it shrinks into a spark right where it
                 // was. A moving one then flies off; a removed one fades.
                 Item::Gone(title, t, how) => {
@@ -2563,10 +2384,29 @@ fn board<'a>(
         .into()
 }
 
+/// The colour of the spark on its way to column `to`.
+fn hop_color(project: &Project, to: u64, how: Left) -> Color {
+    match how {
+        Left::Ended(outcome) => outcome_color(outcome),
+        _ => color_of(project, to),
+    }
+}
+
 /// A card that left its lane: it shrinks into a spark right where it was.
 /// A moving one then flies off; a removed one fades. `wide` is the card's
 /// width before zoom.
 fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wide: f32) -> El<'a> {
+    // An ended card first shows its outcome in its place, then leaves.
+    let outcome = match how {
+        Left::Ended(outcome) => Some(outcome),
+        _ => None,
+    };
+    let shown = match outcome {
+        // Success has its own celebration, drawn on top.
+        Some(outcome) if outcome != Outcome::Success => (t / how.hold() * 1.6).min(1.0),
+        _ => 0.0,
+    };
+    let t = (t - how.hold()).max(0.0);
     let k = if how == Left::Shipped {
         0.0
     } else {
@@ -2574,19 +2414,23 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     };
     let k = k * k * (3.0 - 2.0 * k);
     let fade = match how {
-        Left::Moved if t < SHRINK => 1.0,
-        Left::Moved => 0.0,
+        Left::Moved | Left::Ended(_) if t < SHRINK => 1.0,
+        Left::Moved | Left::Ended(_) => 0.0,
         Left::Removed => (1.0 - (t - SHRINK) / 0.3).clamp(0.0, 1.0),
         // The celebration is drawn on top; the place only stays open.
         Left::Shipped => 0.0,
     };
-    let tint = if how == Left::Shipped { GREEN } else { tint };
+    let tint = match outcome {
+        Some(outcome) => mix(tint, outcome_color(outcome), shown.max(k)),
+        None if how == Left::Shipped => GREEN,
+        None => tint,
+    };
     let wide = z(wide);
     let shape = container(
         text(title)
             .size(z(14.0))
             .font(bold())
-            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0)))
+            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0) * (1.0 - 0.4 * shown)))
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
@@ -2594,7 +2438,12 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     .padding(z(12.0) * (1.0 - k))
     .clip(true)
     .style(panel(
-        mix(crate::style::TASK, mix(tint, Color::WHITE, 0.5), k).scale_alpha(fade),
+        mix(
+            mix(crate::style::TASK, tint, 0.28 * shown),
+            mix(tint, Color::WHITE, 0.5),
+            k,
+        )
+        .scale_alpha(fade),
         tint.scale_alpha(fade),
         12.0 - 6.0 * k,
     ));
@@ -2630,10 +2479,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let setup = lane.column;
             let tint = column_color(setup.kind);
             let items = plain_items(app, project, &repos, setup.id);
-            let cards_here = items
-                .iter()
-                .filter(|(_, item)| matches!(item, Item::Card(_)))
-                .count();
+            let cards_here = cards_in(&items);
             let flash = repos
                 .iter()
                 .map(|&repo| app.lane_flash(repo, setup.id))
@@ -2668,6 +2514,10 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 let height = item_height(app, id, &item);
                 list = match item {
                     Item::Card(card) => list.push(card_view(app, project, card)),
+                    Item::Older(older, open) => list.push(older_button(setup.id, older, open)),
+                    Item::Archive(count, open) => list.push(archive_button(setup.id, count, open)),
+                    Item::Search => list.push(archive_search(app)),
+                    Item::Past(card) => list.push(card_view(app, project, card)),
                     // A merged card has no celebration here: it shrinks
                     // away in green.
                     Item::Gone(title, t, Left::Shipped) => list.push(gone_view(
@@ -2724,7 +2574,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             })
         };
         let mut flying = Vec::new();
-        for (repo, from, to, card, fly, open) in app.hops() {
+        for (repo, from, to, card, fly, open, how) in app.hops() {
             if !repos.contains(&repo) {
                 continue;
             }
@@ -2737,12 +2587,27 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 slot: end,
                 fly,
                 open,
-                color: color_of(project, to),
+                color: hop_color(project, to, how),
             });
+        }
+        let mut cheers = Vec::new();
+        for (repo, from, card, t) in app.cheers() {
+            // A merged card has no celebration here, an ended one has.
+            let ended = project
+                .cards
+                .iter()
+                .any(|c| c.id == card && c.marks.ended.is_some());
+            if let Some(slot) = slot(from, card).filter(|_| ended && repos.contains(&repo)) {
+                cheers.push(Cheer {
+                    slot,
+                    t,
+                    lead: slot.center(),
+                });
+            }
         }
         let effects = canvas(Sparks {
             sparks: flying,
-            cheers: Vec::new(),
+            cheers,
             zoom: z(1.0),
         })
         .width(Fill)
@@ -3710,6 +3575,16 @@ fn card_popup<'a>(
         "Cancel task stops the worker. Remove card clears it from the board."
     };
     actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
+    if item.is_over() {
+        let away = !item.is_archived();
+        let word = if away { "Archive card" } else { "Unarchive" };
+        actions = actions.push(
+            button(labeled(Icon::Folder, word, MUTED))
+                .padding([9, 14])
+                .style(ghost(true))
+                .on_press(Message::ArchiveCard(item.id, away)),
+        );
+    }
     if !item.is_over() {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
@@ -4593,6 +4468,7 @@ fn message_view<'a>(
 
 pub mod chat;
 mod columns;
+mod plan;
 pub mod strip;
 
 /// How many of the newest entries the chat shows.
@@ -5112,21 +4988,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         repos = repos.push(text(error).size(12).color(RED));
     }
 
-    let mut save_row = row![
-        button(text("Save").size(13).font(bold()))
-            .padding([8, 18])
-            .style(solid(VIOLET))
-            .on_press(Message::SaveSettings)
-    ]
-    .spacing(12)
-    .align_y(Center);
-    if settings.saved {
-        save_row = save_row.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
-    }
-    if let Some(error) = &settings.error {
-        save_row = save_row.push(text(error).size(12).color(RED));
-    }
-
     let mut lanes = Column::new().spacing(8);
     for (index, lane) in project.columns.iter().enumerate() {
         let id = lane.id;
@@ -5195,10 +5056,15 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     } else {
         "Remove project"
     };
+    let team: Vec<String> = std::iter::once(&*settings.chief)
+        .chain(settings.workers.split(','))
+        .map(|m| m.trim().to_owned())
+        .collect();
     let chief_chips = model_picker(
         app,
         false,
         vec![settings.chief.trim().to_owned()],
+        &team,
         Message::PickChief,
     );
     let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
@@ -5206,6 +5072,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         app,
         true,
         picked.iter().map(|s| s.to_string()).collect(),
+        &team,
         Message::ToggleWorker,
     );
 
@@ -5309,21 +5176,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Pick one or more, from any company. Team leads choose one per task.",
                 worker_chips.into(),
             ),
-            field(
-                "Something else",
-                "Type any model as tool:model, such as claude:opus or gemini:pro. Several workers are separated by commas.",
-                column![
-                    text_field("claude:fable", &settings.chief, Message::SetChief),
-                    text_field(
-                        "claude:haiku, claude:sonnet",
-                        &settings.workers,
-                        Message::SetWorkers
-                    ),
-                    save_row,
-                ]
-                .spacing(8)
-                .into(),
-            ),
             setting(
                 "Self-fix tries",
                 "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
@@ -5339,7 +5191,14 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             "Full access",
             "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
             switch(project.full_access, Message::ToggleAccess),
-        )],
+        )]
+        .extend(app.has_tools().then(|| {
+            setting(
+                "Project tools for workers",
+                "On: a worker with full access also gets the MCP servers of its repo's `.mcp.json`, after you approve the file. The orchestrator and team leads never do, and nobody gets your own servers.",
+                switch(!project.sugento_tools_only, Message::ToggleProjectTools),
+            )
+        })),
         5 => column![
             metrics_table(project),
             text("Message: waiting to start, for a message or for you. Review: waiting for review or merge. A + after tokens means some replies gave no count, so the real number is higher. Team leads and the orchestrator are not counted.")
@@ -5442,13 +5301,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     ]
     .spacing(18)
     .max_width(720);
-    if page != 1 {
-        if settings.saved {
-            content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
-        }
-        if let Some(error) = &settings.error {
-            content = content.push(text(error).size(12).color(RED));
-        }
+    if settings.saved {
+        content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
+    }
+    if let Some(error) = &settings.error {
+        content = content.push(text(error).size(12).color(RED));
     }
     let content = content.push(body.spacing(16));
 
@@ -5551,6 +5408,9 @@ fn model_picker<'a>(
     app: &'a App,
     many: bool,
     picked: Vec<String>,
+    // Every model of the team: those not in the catalog were typed in an
+    // older version, and are listed too.
+    team: &[String],
     pick: fn(String) -> Message,
 ) -> El<'a> {
     let chosen: Vec<(String, ModelSpec)> = picked
@@ -5588,13 +5448,12 @@ fn model_picker<'a>(
     for (key, provider, offers) in CATALOG.iter() {
         let tool = app.tools.iter().find(|t| t.key == *key);
         let usable = tool.is_some_and(|t| t.state.ready());
-        let found: Vec<(&Offer, ModelSpec)> = offers
-            .iter()
-            .filter_map(|o| ModelSpec::parse(o.spec).map(|spec| (o, spec)))
-            .filter(|(o, spec)| {
+        let found: Vec<(ModelSpec, &str, usize, usize)> = listed(*provider, offers, team)
+            .into_iter()
+            .filter(|(spec, ..)| {
                 words.is_empty()
                     || words::full_model(spec).to_lowercase().contains(&words)
-                    || o.spec.contains(words.as_str())
+                    || spec.label().to_lowercase().contains(&words)
             })
             .collect();
         if found.is_empty() {
@@ -5619,7 +5478,7 @@ fn model_picker<'a>(
             )
             .padding([6, 10]),
         );
-        for (offered, spec) in found {
+        for (spec, about, speed, cost) in found {
             shown += 1;
             let current = chosen.iter().find(|(_, c)| c.same_model(&spec));
             let on = current.is_some();
@@ -5629,14 +5488,12 @@ fn model_picker<'a>(
                     .font(bold())
                     .color(if usable { TEXT } else { MUTED })
                     .width(110),
-                text(offered.about).size(12).color(MUTED).width(Fill),
+                text(about).size(12).color(MUTED).width(Fill),
             ]
             .spacing(10)
             .align_y(Center);
-            if offered.speed > 0 {
-                face = face
-                    .push(rating("Speed", offered.speed))
-                    .push(rating("Cost", offered.cost));
+            if speed > 0 {
+                face = face.push(rating("Speed", speed)).push(rating("Cost", cost));
             }
             face = face.push(
                 container(if on {
@@ -5650,7 +5507,7 @@ fn model_picker<'a>(
             // model is only ever replaced.
             let clicked = match current {
                 Some((stored, _)) => stored.clone(),
-                None => offered.spec.to_owned(),
+                None => spec.label(),
             };
             models = models.push(
                 button(face)
@@ -5686,6 +5543,29 @@ fn model_picker<'a>(
     ]
     .spacing(10)
     .into()
+}
+
+/// What a tool's group lists: the catalog, then the team's other models of
+/// that tool, as (model, what it is good at, speed, cost).
+fn listed(
+    provider: Provider,
+    offers: &'static [Offer],
+    team: &[String],
+) -> Vec<(ModelSpec, &'static str, usize, usize)> {
+    let mut list: Vec<(ModelSpec, &'static str, usize, usize)> = offers
+        .iter()
+        .filter_map(|o| Some((ModelSpec::parse(o.spec)?, o.about, o.speed, o.cost)))
+        .collect();
+    for spec in team.iter().filter_map(|raw| ModelSpec::parse(raw)) {
+        if spec.provider == provider && !list.iter().any(|(known, ..)| known.same_model(&spec)) {
+            let plain = ModelSpec {
+                effort: String::new(),
+                ..spec
+            };
+            list.push((plain, "Added by hand earlier", 0, 0));
+        }
+    }
+    list
 }
 
 /// How hard the picked model thinks. "Default" leaves it to the tool.
@@ -5919,10 +5799,15 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 "Build your team",
                 "Your smartest model plans and manages. Cheaper, faster models do the tasks. They can come from different tools.",
             ));
+            let team: Vec<String> = std::iter::once(&*form.chief)
+                .chain(form.workers.split(','))
+                .map(|m| m.trim().to_owned())
+                .collect();
             let chiefs = model_picker(
                 app,
                 false,
                 vec![form.chief.trim().to_owned()],
+                &team,
                 Message::FormChief,
             );
             let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
@@ -5930,6 +5815,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 app,
                 true,
                 picked.iter().map(|s| s.to_string()).collect(),
+                &team,
                 Message::FormToggleWorker,
             );
             content = content
@@ -5948,34 +5834,6 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
                     switch(form.full_access, Message::FormToggleAccess),
                 ));
-            let advanced_label = if form.advanced {
-                "Hide custom models"
-            } else {
-                "Type a custom model"
-            };
-            content = content.push(
-                button(labeled(Icon::Settings, advanced_label, MUTED))
-                    .padding([7, 12])
-                    .style(ghost(false))
-                    .on_press(Message::FormToggleAdvanced),
-            );
-            if form.advanced {
-                content = content
-                    .push(field(
-                        "Orchestrator model",
-                        "Written as tool:model, for example claude:opus or codex:gpt-5.",
-                        text_field("claude:fable", &form.chief, Message::FormChief),
-                    ))
-                    .push(field(
-                        "Worker models",
-                        "Separated by commas.",
-                        text_field(
-                            "claude:haiku, claude:sonnet",
-                            &form.workers,
-                            Message::FormWorkers,
-                        ),
-                    ));
-            }
         }
         _ => {
             const IDEAS: [&str; 3] = [
@@ -6089,6 +5947,96 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_archived_card_leaves_the_column_and_is_found_by_search() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let mut card = project.cards[0].clone();
+        let repo = card.repo;
+        (card.merged, card.kind, card.title) = (true, Lane::Shipped, "Login page".into());
+        let id = card.id;
+        project.cards = vec![card];
+        let ids = |app: &App| -> Vec<u64> {
+            let items = plain_items(app, &app.state.projects[0], &[repo], done);
+            items.iter().map(|(id, _)| *id).collect()
+        };
+        assert_eq!(ids(&app), [id]);
+        let _ = app.update(Message::ArchiveCard(id, true));
+        assert_eq!(ids(&app), [ARCHIVE_ID]);
+        let _ = app.update(Message::ToggleArchive(done));
+        let _ = app.update(Message::ArchiveSearch(" LOGIN ".into()));
+        assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id]);
+        // Letters beyond ASCII match in either case too.
+        app.state.projects[0].cards[0].title = "Écran de paiement, صفحة الدفع".into();
+        for words in ["éCRAN", "صفحة"] {
+            let _ = app.update(Message::ArchiveSearch(words.into()));
+            assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id], "{words}");
+        }
+        let _ = app.update(Message::ArchiveSearch("checkout".into()));
+        assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID]);
+        let _ = app.update(Message::ArchiveCard(id, false));
+        assert_eq!(ids(&app), [id]);
+    }
+
+    #[test]
+    fn the_fold_button_shows_only_when_a_card_is_older() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let mut card = project.cards[0].clone();
+        let repo = card.repo;
+        (card.merged, card.kind) = (true, Lane::Shipped);
+        project.cards.clear();
+        for older in [0, 1] {
+            let project = &mut app.state.projects[0];
+            while project.cards.len() < NEWEST_SHOWN + older {
+                card.id = project.cards.len() as u64 + 1;
+                project.cards.push(card.clone());
+            }
+            let items = plain_items(&app, &app.state.projects[0], &[repo], done);
+            let button = items.iter().find_map(|(_, item)| match item {
+                Item::Older(count, _) => Some(*count),
+                _ => None,
+            });
+            assert_eq!(button, (older > 0).then_some(older));
+            assert_eq!(items.len(), NEWEST_SHOWN + older);
+        }
+    }
+
+    #[test]
+    fn a_done_column_folds_its_older_cards() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let repo = project.cards[0].repo;
+        let mut card = project.cards[0].clone();
+        (card.merged, card.kind) = (true, Lane::Shipped);
+        project.cards.clear();
+        for n in 1..=NEWEST_SHOWN as u64 + 2 {
+            (card.id, card.updated) = (n, n);
+            project.cards.push(card.clone());
+        }
+        let ids = |app: &App| -> Vec<u64> {
+            let project = &app.state.projects[0];
+            let items = plain_items(app, project, &[repo], done);
+            assert_eq!(cards_in(&items), NEWEST_SHOWN + 2);
+            items.iter().map(|(id, _)| *id).collect()
+        };
+        // Newest first, then the button.
+        assert_eq!(ids(&app), [7, 6, 5, 4, 3, OLDER_ID]);
+        let _ = app.update(Message::ToggleOlder(done));
+        assert_eq!(ids(&app), [7, 6, 5, 4, 3, 2, 1, OLDER_ID]);
+        let _ = app.update(Message::ToggleOlder(done));
+        assert_eq!(ids(&app).len(), NEWEST_SHOWN + 1);
+    }
 
     #[test]
     fn the_column_header_says_the_same_needs_you_number_as_the_sidebar() {
