@@ -836,7 +836,6 @@ impl App {
         // `--ended` shows cards that a lead ended, one for each outcome, on the
         // board without the map and the side panes, so the done column fits.
         if demo && std::env::args().any(|arg| arg == "--ended") {
-            demo::end_cards(&mut app.state.projects[0]);
             (app.state.show_map, app.state.chat_open) = (false, false);
             app.state.sidebar_open = false;
         }
