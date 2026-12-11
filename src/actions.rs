@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::card_design::{Step, StepState};
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Action {
@@ -63,6 +65,19 @@ pub enum Action {
         #[serde(default)]
         summary: String,
     },
+    /// The steps on a task card. A worker may leave out `card`.
+    SetSteps {
+        #[serde(default)]
+        card: Option<u64>,
+        steps: Vec<Step>,
+    },
+    /// The state of one step, counted from 1.
+    UpdateStep {
+        #[serde(default)]
+        card: Option<u64>,
+        index: usize,
+        state: StepState,
+    },
 }
 
 /// What an action did, as a short chip under the reply.
@@ -76,6 +91,8 @@ fn label(action: &Action) -> String {
         Action::AddRepo { name, .. } => format!("add repo: {name}"),
         Action::AskUser { .. } => "asked you".into(),
         Action::Done { .. } => "done".into(),
+        Action::SetSteps { .. } => "set steps".into(),
+        Action::UpdateStep { index, .. } => format!("updated step {index}"),
     }
 }
 
@@ -195,6 +212,16 @@ mod tests {
                 after: vec![5, 6],
             }]
         );
+    }
+
+    #[test]
+    fn reads_the_step_actions() {
+        let reply = "```sugento\n[{\"do\":\"set_steps\",\"steps\":[{\"title\":\"a\"},{\"title\":\"b\",\"state\":\"doing\"}]},{\"do\":\"update_step\",\"card\":3,\"index\":1,\"state\":\"done\"},{\"do\":\"update_step\",\"index\":-1,\"state\":\"done\"},{\"do\":\"update_step\",\"index\":1,\"state\":\"nope\"}]\n```";
+        let (actions, errors) = parse(reply);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(errors.len(), 2);
+        assert!(matches!(&actions[0], Action::SetSteps { card: None, steps } if steps.len() == 2));
+        assert_eq!(chips(reply), ["set steps", "updated step 1"]);
     }
 
     #[test]
