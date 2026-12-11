@@ -790,10 +790,10 @@ impl crate::App {
             return (Ok("No new messages.".to_owned()), Task::none());
         };
         let mail: Vec<String> = agent.inbox.drain(..).collect();
-        // So a reply can name what it answers, and a limit gives them back.
+        // So a reply can name what it answers.
         let ids = agent.mail_ids(mail.iter());
         agent.turn_mail.extend(ids);
-        crate::resume::read(agent, &mail);
+        agent.reading.extend(mail.iter().cloned());
         let task = self.after_change(pi);
         (Ok(mail.join("\n\n")), task)
     }

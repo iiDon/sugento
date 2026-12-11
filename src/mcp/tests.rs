@@ -619,3 +619,78 @@ fn send_refuses_a_closed_target_and_a_body_over_the_cap() {
     assert_eq!(send(server.port, &head).0, 413);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn mail_read_in_a_turn_survives_a_failure_a_restart_and_a_stop() {
+    let (mut app, folder) = app("keep");
+    let (lead, worker, _) = team(&mut app);
+    let waiting = |app: &App| {
+        let agent = app.state.projects[0].agent(worker).unwrap();
+        let lines = agent.inbox.iter().chain(&agent.notes);
+        lines.filter(|m| m.contains("kept-4711")).count()
+    };
+    let read = |app: &mut App| {
+        let token = start(app, worker);
+        app.state.projects[0].deliver(worker, "user", "kept-4711");
+        // Another agent does not see it.
+        let other = start(app, lead);
+        let theirs = tool(app, &other, "1", Tool::CheckMail, json!({}));
+        assert!(!theirs.unwrap().contains("kept-4711"));
+        let mine = tool(app, &token, "1", Tool::CheckMail, json!({}));
+        assert!(mine.unwrap().contains("kept-4711"));
+    };
+    read(&mut app);
+    let number = app.turns[&(0, worker)].number;
+    let error = Some("boom".to_owned());
+    let _ = app.on_run(0, worker, number, RunEvent::Finished { error });
+    assert_eq!(waiting(&app), 1);
+
+    // Saved with the state, and waiting again after the app restarts.
+    let (mut app, other_folder) = self::app("keep-restart");
+    team(&mut app);
+    read(&mut app);
+    let saved = serde_json::to_string(&app.state).unwrap();
+    app.state = serde_json::from_str(&saved).unwrap();
+    app.turns.clear();
+    let _ = app.restart_cut_turns();
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    let told = agent.reading.iter().chain(&agent.inbox).chain(&agent.notes);
+    let sent = agent
+        .unsent
+        .iter()
+        .flat_map(|(notes, mail)| notes.iter().chain(mail));
+    assert!(told.chain(sent).any(|m| m.contains("kept-4711")));
+
+    // A turn that ends well is the end of it.
+    let (mut app, third) = self::app("keep-done");
+    team(&mut app);
+    read(&mut app);
+    end(&mut app, worker, "ok");
+    assert_eq!(waiting(&app), 0);
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(agent.reading.is_empty());
+    for folder in [folder, other_folder, third] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[test]
+fn ask_refuses_an_empty_or_endless_question_and_a_stopped_agent() {
+    let (mut app, folder) = app("badask");
+    let (_, worker, _) = team(&mut app);
+    let token = start(&mut app, worker);
+    for question in [
+        json!({"question": "\u{202E}\u{200B}"}),
+        json!({"question": "x".repeat(4001)}),
+        json!({"question": "x", "options": vec!["o"; 9]}),
+    ] {
+        assert!(tool(&mut app, &token, "1", Tool::Ask, question).is_err());
+    }
+    let project = &mut app.state.projects[0];
+    project.agent_mut(worker).unwrap().stopped_by_user = true;
+    let why = tool(&mut app, &token, "2", Tool::Ask, json!({"question": "q"})).unwrap_err();
+    assert!(why.contains("stopped"), "{why}");
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(crate::question::pending(agent).is_none());
+    let _ = std::fs::remove_dir_all(folder);
+}

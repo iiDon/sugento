@@ -73,6 +73,18 @@ pub fn text(entry: &Entry) -> &str {
 const ASK_LIMIT: usize = 3;
 const ASK_WINDOW: u64 = 600;
 
+/// Is it a question that can be shown: not empty, not endless?
+pub fn fits(text: &str, options: &[String]) -> Result<(), &'static str> {
+    if text.is_empty() {
+        return Err("The question is empty.");
+    }
+    let long = |option: &String| option.chars().count() > 200;
+    if text.chars().count() > 4000 || options.len() > 8 || options.iter().any(long) {
+        return Err("Too long: at most 4000 characters and 8 options of 200 each.");
+    }
+    Ok(())
+}
+
 /// May the agent ask this now? So it cannot flood the user.
 pub fn allowed(agent: &Agent, new: &str, now: u64) -> Result<(), &'static str> {
     if pending(agent).is_some_and(|(entry, _)| text(entry) == new) {
