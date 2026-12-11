@@ -247,13 +247,21 @@ fn run_limited(
             Err(_) => {
                 tree.kill();
                 Err(format!(
-                    "`gh` took longer than {} seconds",
+                    "`gh` {TIMED_OUT} {} seconds",
                     wait.as_secs().max(1)
                 ))
             }
         }
     })
 }
+
+/// Whether this error from `gh` is the 30 second stop. GitHub may have made
+/// the repo before that.
+pub fn timed_out(why: &str) -> bool {
+    why.contains(TIMED_OUT)
+}
+
+const TIMED_OUT: &str = "took longer than";
 
 /// The real `gh`, stopped after 30 seconds. It is never started again by
 /// itself.
