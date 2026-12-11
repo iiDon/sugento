@@ -330,6 +330,9 @@ pub struct Card {
     /// Closing it cancelled its queued issue; opening it again undoes that.
     #[serde(default)]
     pub reopen_issue: bool,
+    /// What the app's own reviewer said about its pull request.
+    #[serde(default)]
+    pub review: crate::review::Review,
     /// Events the lead and the orchestrator already heard about.
     #[serde(default)]
     pub told: Vec<String>,

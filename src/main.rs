@@ -22,6 +22,7 @@ mod question;
 mod queue;
 mod rename;
 mod resume;
+mod review;
 mod runner;
 mod select;
 mod setup;
@@ -538,6 +539,7 @@ pub enum Message {
     PollGithub,
     Prs(usize, usize, Result<Vec<PrInfo>, String>),
     Merge(u64),
+    Review(review::Msg),
     Merged(usize, Result<(), String>),
     DismissCard(u64),
     /// Cancel a task: the first click asks, the second one does it.
@@ -642,6 +644,7 @@ pub struct App {
     demo_step: u64,
     /// The turn each busy agent is running.
     turns: HashMap<(usize, AgentId), Turn>,
+    reviews: review::Reviews,
     /// Number of the last turn started, so every turn has its own.
     last_turn: u64,
     /// Card folders that are missing, and when each was first missed.
@@ -733,6 +736,7 @@ impl App {
             demo_step: 0,
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
+            reviews: Default::default(),
             last_turn: 0,
             missing: HashMap::new(),
             looking: false,
@@ -1585,6 +1589,7 @@ impl App {
                     merged: false,
                     closed: false,
                     reopen_issue: false,
+                    review: Default::default(),
                     told: Vec::new(),
                     metrics: Default::default(),
                 });
@@ -2556,6 +2561,7 @@ impl App {
                 Task::none()
             }
             Message::Merge(card_id) => self.merge(card_id),
+            Message::Review(message) => self.on_review(message),
             Message::Merged(pi, result) => {
                 match result {
                     Ok(()) => self.notice = None,
@@ -2615,6 +2621,7 @@ impl App {
                         ),
                     );
                 }
+                self.reviews.abort(pi, card_id);
                 queue::cancel(&mut self.state.projects[pi], card_id);
                 self.remove_card(pi, card_id);
                 self.after_change(pi)
@@ -2813,7 +2820,7 @@ impl App {
         let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
             return;
         };
-        if !self.turns.is_empty() {
+        if !self.turns.is_empty() || self.reviews.any_running() {
             settings.error = Some("Stop the running agents first.".to_owned());
             return;
         }
@@ -2822,6 +2829,7 @@ impl App {
             return;
         }
         self.state.projects.remove(pi);
+        self.reviews.clear();
         self.state.current = if self.state.projects.is_empty() {
             None
         } else {
@@ -3047,6 +3055,7 @@ impl App {
     /// The user pressed Stop.
     fn stop_by_user(&mut self, pi: usize, id: AgentId) {
         self.stop_turn(pi, id, "Stopped by you.");
+        self.stop_reviews(pi, id);
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.unsent = None;
             question::cancel(agent);
@@ -3294,7 +3303,8 @@ impl App {
             let steered = first == Some(index);
             // The interrupted agent only takes back the place it just had.
             let team = project.agents.iter().map(|a| (&a.role, a.busy));
-            if !steered && !may_start(&agent.role, team, project.max_running) {
+            let max_running = project.max_running.saturating_sub(self.reviews.running(pi));
+            if !steered && !may_start(&agent.role, team, max_running) {
                 continue;
             }
             // A worker waits while its repo already has as many workers
@@ -3843,6 +3853,7 @@ impl App {
             self.ship_card(pi, card_id);
         }
         self.notice = None;
+        tasks.push(self.review_poll(pi, repo));
         tasks.push(self.after_change(pi));
         Task::batch(tasks)
     }
@@ -3924,6 +3935,7 @@ impl App {
             return;
         };
         let card: Card = project.cards.remove(position);
+        self.reviews.abort(pi, card.id);
         project.agents.retain(|a| a.id != card.worker);
         if let Some(turn) = self.turns.remove(&(pi, card.worker)) {
             turn.handle.abort();
@@ -4265,6 +4277,7 @@ fn spawn_worker(
         merged: false,
         closed: false,
         reopen_issue: false,
+        review: Default::default(),
         told: Vec::new(),
         metrics: metrics::Metrics::start(model::now()),
     });

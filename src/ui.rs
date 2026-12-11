@@ -2670,15 +2670,11 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
 
     // Who has the ball? A spinner means the agents are still on it, so the
     // user knows nobody is waiting for them.
-    let lead_busy = project.lead_of(item.repo).is_some_and(|lead| lead.busy);
-    let worker_busy = project.agent(item.worker).is_some_and(|a| a.busy);
     let ready = item.column == Lane::Ready;
-    let reviewing = ready && (lead_busy || worker_busy);
-    let label: String = if reviewing {
-        "Lead is reviewing".to_owned()
-    } else if ready && item.pr.is_some() {
-        // The Merge button says it all; the room goes to the numbers.
-        String::new()
+    let reviewing = item.review.running;
+    let label: String = if reviewing || ready && item.pr.is_some() {
+        // The app's review of the pull request, in a word.
+        item.review.word().to_owned()
     } else if matches!(state, Status::Working { .. } | Status::Paused { .. }) {
         // Short enough for a card, with the time that matters.
         state.card_text(offset())
