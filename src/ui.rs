@@ -21,7 +21,7 @@ use crate::status::{self, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
 use crate::style::CLAUDE;
 use crate::style::{
-    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
+    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
@@ -376,17 +376,17 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
             release.version,
             crate::update::CURRENT
         ))
-        .size(11)
+        .size(SMALL)
         .color(MUTED),
     );
     if let Some(error) = &app.update_error {
-        list = list.push(text(error).size(11).color(ORANGE));
+        list = list.push(text(error).size(SMALL).color(ORANGE));
     }
     if release.zip.is_empty() {
         // No ready download for this system: show where to get it.
         list = list.push(
             text(crate::update::PAGE)
-                .size(11)
+                .size(SMALL)
                 .color(MUTED)
                 .wrapping(text::Wrapping::Glyph),
         );
@@ -426,7 +426,7 @@ fn usage_card<'a>(app: &'a App) -> El<'a> {
     let mut list = column![
         row![
             icon(Icon::Clock, 12.0, MUTED),
-            text("PLAN USAGE").size(10).font(bold()).color(MUTED)
+            text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED)
         ]
         .spacing(6)
         .align_y(Center)
@@ -442,11 +442,11 @@ fn usage_card<'a>(app: &'a App) -> El<'a> {
         .spacing(8)
         .align_y(Center);
         if !usage.plan.is_empty() {
-            head = head.push(text(&usage.plan).size(10).color(MUTED));
+            head = head.push(text(&usage.plan).size(SMALL).color(MUTED));
         }
         list = list.push(head);
         if let Some(note) = &usage.note {
-            list = list.push(text(note).size(11).color(ORANGE));
+            list = list.push(text(note).size(SMALL).color(ORANGE));
         }
         for meter in &usage.meters {
             let full = meter.percent.clamp(0.0, 100.0);
@@ -479,9 +479,9 @@ fn usage_card<'a>(app: &'a App) -> El<'a> {
             list = list.push(
                 column![
                     row![
-                        text(&meter.label).size(11).color(MUTED).width(Fill),
+                        text(&meter.label).size(SMALL).color(MUTED).width(Fill),
                         text(format!("{}%", full.round()))
-                            .size(11)
+                            .size(SMALL)
                             .font(bold())
                             .color(ink),
                     ],
@@ -490,8 +490,8 @@ fn usage_card<'a>(app: &'a App) -> El<'a> {
                         Some(left) => format!("resets in {left}"),
                         None => String::new(),
                     })
-                    .size(10)
-                    .color(MUTED.scale_alpha(0.7)),
+                    .size(SMALL)
+                    .color(MUTED),
                 ]
                 .spacing(4),
             );
@@ -602,7 +602,7 @@ fn image_chips<'a>(images: &'a [PastedImage]) -> El<'a> {
 
 /// A small rounded tag, such as a status.
 fn pill<'a>(label: String, color: Color) -> El<'a> {
-    container(text(label).size(11).font(bold()).color(color))
+    container(text(label).size(SMALL).font(bold()).color(color))
         .padding([3, 9])
         .style(panel(color.scale_alpha(0.13), color.scale_alpha(0.3), 20.0))
         .into()
@@ -630,7 +630,7 @@ fn sidebar(app: &App) -> El<'_> {
             section("PROJECTS"),
             space::horizontal(),
             text(app.state.projects.len().to_string())
-                .size(11)
+                .size(SMALL)
                 .color(MUTED)
         ]
         .padding([0, 6])
@@ -673,7 +673,7 @@ fn sidebar(app: &App) -> El<'_> {
                     if repos == 1 { "repo" } else { "repos" },
                     if tasks == 1 { "task" } else { "tasks" }
                 ))
-                .size(11)
+                .size(SMALL)
                 .color(MUTED)
                 .wrapping(text::Wrapping::None),
             ]
@@ -754,7 +754,7 @@ fn sidebar(app: &App) -> El<'_> {
                 line = line.push(pill(asks.to_string(), RED));
             }
             line = line.push(
-                container(text(open.to_string()).size(11).color(MUTED))
+                container(text(open.to_string()).size(SMALL).color(MUTED))
                     .padding([1, 7])
                     .style(panel(CARD, LINE, 8.0)),
             );
@@ -1058,7 +1058,7 @@ const MIN_LANE_H: f32 = 320.0;
 /// Height of a lane's title bar on the plain board.
 const PLAIN_HEAD: f32 = 44.0;
 /// Height of the hint in a lane without cards.
-const HINT_H: f32 = 28.0;
+const HINT_H: f32 = 60.0;
 
 /// How a card left its lane.
 #[derive(Clone, Copy, PartialEq)]
@@ -1666,7 +1666,7 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     const PROGRESS_W: f32 = 210.0;
     const LABEL_W: f32 = 120.0;
     let cell = |label: &'a str, width: Length| {
-        container(text(label).size(11).font(bold()).color(MUTED)).width(width)
+        container(text(label).size(SMALL).font(bold()).color(MUTED)).width(width)
     };
     let header = container(
         row![
@@ -1796,7 +1796,7 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     } else {
                         String::new()
                     })
-                    .size(11)
+                    .size(SMALL)
                     .color(MUTED)
                 )
                 .width(26),
@@ -2139,16 +2139,11 @@ fn board<'a>(
         let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
         if items.is_empty() {
             list = list.push(
-                container(
-                    text(lane.hint())
-                        .size(z(12.0))
-                        .color(MUTED.scale_alpha(0.5))
-                        .wrapping(text::Wrapping::None),
-                )
-                .width(Fill)
-                .height(z(HINT_H))
-                .padding([z(6.0), z(4.0)])
-                .clip(true),
+                container(text(lane.hint()).size(z(12.0)).color(MUTED))
+                    .width(Fill)
+                    .height(z(HINT_H))
+                    .padding([z(6.0), z(4.0)])
+                    .clip(true),
             );
         }
         for (id, item) in items {
@@ -2374,13 +2369,9 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
             if items.is_empty() {
                 list = list.push(
-                    container(
-                        text(lane.hint())
-                            .size(z(12.0))
-                            .color(MUTED.scale_alpha(0.6)),
-                    )
-                    .center_x(Fill)
-                    .padding([z(28.0), z(8.0)]),
+                    container(text(lane.hint()).size(z(12.0)).color(MUTED))
+                        .center_x(Fill)
+                        .padding([z(28.0), z(8.0)]),
                 );
             }
             for (id, item) in items {
@@ -2501,7 +2492,7 @@ fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
         return Space::new().width(z(0.0)).height(z(0.0)).into();
     };
     let tint = tool_color(Some(agent));
-    container(text(agent.spec.label()).size(z(11.0)).color(tint))
+    container(text(agent.spec.label()).size(z(SMALL)).color(tint))
         .padding([z(2.0), z(7.0)])
         .style(panel(tint.scale_alpha(0.10), tint.scale_alpha(0.28), 6.0))
         .into()
@@ -2527,7 +2518,7 @@ fn metrics_line<'a>(card: &Card) -> El<'a> {
     };
     container(
         text(line)
-            .size(z(11.0))
+            .size(z(SMALL))
             .color(MUTED)
             .wrapping(text::Wrapping::None),
     )
@@ -2575,10 +2566,10 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
     }
     cards.sort_by_key(|c| std::cmp::Reverse(c.id));
     let head =
-        |value: &'a str, width: f32| container(text(value).size(11).color(MUTED)).width(width);
+        |value: &'a str, width: f32| container(text(value).size(SMALL).color(MUTED)).width(width);
     let mut table = column![
         row![
-            container(text("Task").size(11).color(MUTED)).width(Fill),
+            container(text("Task").size(SMALL).color(MUTED)).width(Fill),
             head("Total", 60.0),
             head("Working", 60.0),
             head("Message", 60.0),
@@ -3921,14 +3912,14 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let mut look = iced::widget::text_editor::default(theme, status);
             look.background = iced::Background::Color(Color::TRANSPARENT);
             look.border = iced::Border::default();
-            look.placeholder = MUTED.scale_alpha(0.7);
+            look.placeholder = MUTED;
             look.value = TEXT;
             look
         });
     let mut buttons = row![
         text("Enter sends  ·  Shift+Enter: new line")
-            .size(11)
-            .color(MUTED.scale_alpha(0.6)),
+            .size(SMALL)
+            .color(MUTED),
         space::horizontal(),
     ]
     .spacing(8)
@@ -3943,16 +3934,16 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     }
     let can_send = !app.input.trim().is_empty() || !app.images.is_empty();
     buttons = buttons.push(
-        button(center(icon(Icon::Send, 15.0, Color::BLACK)))
-            .width(34)
-            .height(34)
-            .padding(0)
-            .style(solid(if can_send {
-                VIOLET
-            } else {
-                VIOLET.scale_alpha(0.35)
-            }))
-            .on_press_maybe(can_send.then_some(Message::Send)),
+        button(center(icon(
+            Icon::Send,
+            15.0,
+            if can_send { Color::BLACK } else { MUTED },
+        )))
+        .width(34)
+        .height(34)
+        .padding(0)
+        .style(solid(VIOLET))
+        .on_press_maybe(can_send.then_some(Message::Send)),
     );
     let mut writing = column![].spacing(8);
     if !app.images.is_empty() {
@@ -4146,7 +4137,7 @@ fn toggle<'a>(on: bool, message: Message) -> El<'a> {
 }
 
 fn section<'a>(title: &'a str) -> El<'a> {
-    text(title).size(11).color(MUTED).into()
+    text(title).size(SMALL).color(MUTED).into()
 }
 
 fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project) -> El<'a> {
@@ -4610,7 +4601,7 @@ fn model_picker<'a>(
         .spacing(9)
         .align_y(Center);
         if chosen > 0 {
-            face = face.push(text(chosen.to_string()).size(11).color(VIOLET));
+            face = face.push(text(chosen.to_string()).size(SMALL).color(VIOLET));
         }
         tools = tools.push(
             button(face)
@@ -4635,7 +4626,7 @@ fn model_picker<'a>(
                         text(*tool_name).size(12).font(bold()).color(MUTED),
                         space::horizontal(),
                         text(if usable { "" } else { "not installed" })
-                            .size(11)
+                            .size(SMALL)
                             .color(ORANGE),
                     ]
                     .align_y(Center),
@@ -4772,7 +4763,7 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
             column![
                 row![
                     text(tool.name).size(14).font(bold()),
-                    text(need).size(11).color(MUTED.scale_alpha(0.7))
+                    text(need).size(SMALL).color(MUTED)
                 ]
                 .spacing(8)
                 .align_y(Center),
@@ -5039,10 +5030,14 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     .on_press(Message::FormCreate),
             )
             .push(
-                button(labeled(Icon::Send, "Create and start", Color::BLACK))
-                    .padding([10, 18])
-                    .style(solid(VIOLET))
-                    .on_press_maybe(start.then_some(Message::FormCreateStart)),
+                button(labeled(
+                    Icon::Send,
+                    "Create and start",
+                    if start { Color::BLACK } else { MUTED },
+                ))
+                .padding([10, 18])
+                .style(solid(VIOLET))
+                .on_press_maybe(start.then_some(Message::FormCreateStart)),
             );
     }
     content = content.push(nav);

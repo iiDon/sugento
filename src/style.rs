@@ -28,6 +28,10 @@ pub const VIOLET: Color = Color::from_rgb(0.545, 0.486, 0.965);
 /// The colour used for agents that run on Claude Code.
 pub const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
 
+/// The smallest text in the app. Help text is `MUTED` at full strength,
+/// never see-through, so it stays readable.
+pub const SMALL: f32 = 12.0;
+
 pub fn theme() -> Theme {
     Theme::custom(
         "Sugento".to_owned(),
@@ -125,13 +129,22 @@ pub fn solid(color: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
         let fill = match status {
             button::Status::Hovered => mix(color, Color::WHITE, 0.12),
             button::Status::Pressed => mix(color, Color::BLACK, 0.12),
-            button::Status::Disabled => color.scale_alpha(0.35),
+            // Flat and outlined: the label stays readable.
+            button::Status::Disabled => CARD,
             button::Status::Active => color,
         };
         button::Style {
             background: Some(Background::Color(fill)),
-            text_color: Color::from_rgb(0.03, 0.05, 0.08),
-            border: border(Color::TRANSPARENT, 0.0, 8.0),
+            text_color: if status == button::Status::Disabled {
+                MUTED
+            } else {
+                Color::from_rgb(0.03, 0.05, 0.08)
+            },
+            border: if status == button::Status::Disabled {
+                border(LINE, 1.0, 8.0)
+            } else {
+                border(Color::TRANSPARENT, 0.0, 8.0)
+            },
             ..button::Style::default()
         }
     }
