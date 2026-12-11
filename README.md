@@ -15,7 +15,7 @@ Talk to one orchestrator per project. It writes the plan, keeps it on GitHub as 
 
 [Download](https://sugento.dev/#download) · [Website](https://sugento.dev/) · [How it works](#how-it-works) · [Contributing](CONTRIBUTING.md)
 
-<img src="docs/hero.gif" alt="Sugento at work: the orchestrator, three repo leads and cards moving across their boards" width="100%">
+<img src="https://sugento.dev/hero.gif" alt="Sugento at work: the orchestrator, three repo leads and cards moving across their boards" width="100%">
 
 </div>
 
@@ -91,7 +91,7 @@ Open Sugento and click **Set up my first project**. The setup takes four short s
 
 Then watch the boards. Answer cards in **Your call**, and press **Merge** on cards in **Ready to ship**.
 
-<img src="docs/setup.png" alt="The guided setup checking the installed tools" width="100%">
+<img src="https://sugento.dev/setup.png" alt="The guided setup checking the installed tools" width="100%">
 
 Want to see it first? Click **Watch the demo** on the first screen. It shows a busy sample team; nothing runs and nothing is saved.
 
@@ -137,7 +137,7 @@ Every 30 seconds Sugento asks GitHub for the state of each pull request and move
 | Your call | It needs a decision from you: a question, a closed pull request, or a problem the worker could not fix by itself |
 | Ready to ship | Everything is green; press Merge |
 
-<img src="docs/card-details.png" alt="Card details popup" width="100%">
+<img src="https://sugento.dev/card-details.png" alt="Card details popup" width="100%">
 
 ## Settings
 
