@@ -3105,6 +3105,7 @@ impl App {
         for (pi, id) in running {
             self.halt(pi, id, Halt::App);
         }
+        self.reviews.abort_all();
     }
 
     /// The user pressed Stop.
