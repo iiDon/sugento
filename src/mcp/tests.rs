@@ -109,6 +109,9 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "move_card",
             "finish_card",
             "reopen_card",
+            "spawn",
+            "queue",
+            "request_review",
             "suggest_column",
             "set_steps",
             "update_step"
@@ -120,7 +123,7 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
     assert_eq!(reply["result"]["content"][0]["text"], "whoami");
 
     // Refused calls say why.
-    let (_, reply) = post(port, &token, &rpc("tools/call", json!({"name": "spawn"})));
+    let (_, reply) = post(port, &token, &rpc("tools/call", json!({"name": "merge"})));
     assert_eq!(reply["error"]["code"], -32602);
     assert_eq!(reply["error"]["message"], "There is no such tool.");
     let bad = json!({"name": "whoami", "arguments": [1]});
@@ -228,6 +231,9 @@ fn the_who_may_call_table() {
         (Tool::MoveCard, true, true, false),
         (Tool::FinishCard, true, true, false),
         (Tool::ReopenCard, true, true, false),
+        (Tool::Spawn, false, true, false),
+        (Tool::Queue, false, true, false),
+        (Tool::RequestReview, false, true, false),
         (Tool::SetColumns, true, false, false),
         (Tool::AddColumn, true, false, false),
         (Tool::RenameColumn, true, false, false),
@@ -1178,5 +1184,132 @@ fn without_a_profile_a_codex_turn_uses_the_block_and_says_so_in_the_log() {
     assert!(!with.contains(crate::NO_TOOLS));
     let log = std::fs::read_to_string(folder.join("calls.log")).unwrap();
     assert!(log.contains("runs without tools"), "{log}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+fn open_pr(app: &mut App, card: u64) {
+    let item = app.state.projects[0]
+        .cards
+        .iter_mut()
+        .find(|c| c.id == card)
+        .unwrap();
+    item.review.running = false;
+    item.pr = Some(crate::model::PrInfo {
+        number: 7,
+        branch: "b".into(),
+        state: "OPEN".into(),
+        review: String::new(),
+        mergeable: "MERGEABLE".into(),
+        checks_total: 1,
+        checks_passed: 1,
+        checks_failed: 0,
+    });
+}
+
+#[test]
+fn a_lead_starts_and_queues_workers_through_tools() {
+    let (mut app, folder) = app("spawn-queue");
+    let (lead, ..) = team(&mut app);
+    let token = start(&mut app, lead);
+    let cards = app.state.projects[0].cards.len();
+    let spawn = json!({"title": "T", "task": "do it", "issue": 9001});
+    assert_eq!(
+        tool(&mut app, &token, "1", Tool::Spawn, spawn).unwrap(),
+        "Done."
+    );
+    assert_eq!(app.state.projects[0].cards.len(), cards + 1);
+    let queue =
+        json!({"title": "Q", "task": "later", "issue": 9002, "after": [9001], "files": ["a.rs"]});
+    let queued = app.state.projects[0].queue.len();
+    assert_eq!(
+        tool(&mut app, &token, "2", Tool::Queue, queue).unwrap(),
+        "Done."
+    );
+    assert_eq!(app.state.projects[0].queue.len(), queued + 1);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn spawn_and_queue_are_refused_when_the_issue_has_a_worker() {
+    let (mut app, folder) = app("spawn-taken");
+    let (lead, _, card) = team(&mut app);
+    let issue = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .unwrap()
+        .issue
+        .unwrap();
+    let token = start(&mut app, lead);
+    let cards = app.state.projects[0].cards.len();
+    let spawn = json!({"title": "T", "task": "x", "issue": issue});
+    let why = tool(&mut app, &token, "1", Tool::Spawn, spawn).unwrap_err();
+    assert!(why.contains("already works on issue"), "{why}");
+    let queue = json!({"title": "T", "task": "x", "issue": issue});
+    let why = tool(&mut app, &token, "2", Tool::Queue, queue).unwrap_err();
+    assert!(why.contains("already works on issue"), "{why}");
+    assert_eq!(app.state.projects[0].cards.len(), cards);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_worker_may_not_spawn_queue_or_request_a_review() {
+    let (mut app, folder) = app("team-refused");
+    let (_, worker, card) = team(&mut app);
+    let token = start(&mut app, worker);
+    let calls = [
+        (
+            Tool::Spawn,
+            json!({"title": "T", "task": "x"}),
+            "start workers",
+        ),
+        (
+            Tool::Queue,
+            json!({"title": "T", "task": "x", "issue": 9003}),
+            "queue tasks",
+        ),
+        (
+            Tool::RequestReview,
+            json!({"card": card}),
+            "ask for a review",
+        ),
+    ];
+    for (at, (name, arguments, why)) in calls.into_iter().enumerate() {
+        let refused = tool(&mut app, &token, &at.to_string(), name, arguments).unwrap_err();
+        assert!(refused.contains(why), "{name:?}: {refused}");
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn request_review_looks_at_a_ready_pull_request_and_refuses_the_rest() {
+    let (mut app, folder) = app("review");
+    let (lead, worker, card) = team(&mut app);
+    let token = start(&mut app, lead);
+    let ask = json!({"card": card});
+    // The worker's turn is over and it is idle; the pull request is green.
+    open_pr(&mut app, card);
+    assert_eq!(
+        tool(&mut app, &token, "1", Tool::RequestReview, ask.clone()).unwrap(),
+        "Done."
+    );
+    // A review that runs already is not asked for twice.
+    app.state.projects[0]
+        .cards
+        .iter_mut()
+        .find(|c| c.id == card)
+        .unwrap()
+        .review
+        .running = true;
+    let why = tool(&mut app, &token, "2", Tool::RequestReview, ask.clone()).unwrap_err();
+    assert!(why.contains("reviewed already"), "{why}");
+    // A user's stop wins: no review is asked for a stopped worker.
+    open_pr(&mut app, card);
+    app.state.projects[0]
+        .agent_mut(worker)
+        .unwrap()
+        .stopped_by_user = true;
+    let why = tool(&mut app, &token, "3", Tool::RequestReview, ask).unwrap_err();
+    assert!(why.contains("user stopped"), "{why}");
     let _ = std::fs::remove_dir_all(folder);
 }

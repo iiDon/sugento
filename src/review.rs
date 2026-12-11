@@ -443,6 +443,43 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// A lead asks for a look at a card's pull request now. The look and the
+    /// review that may follow obey the same rules as the app's own polling;
+    /// nothing is merged here.
+    pub(crate) fn request_review(
+        &mut self,
+        pi: usize,
+        from: AgentId,
+        card_id: u64,
+    ) -> Result<Task<Message>, String> {
+        if self.demo {
+            return Err("There is no GitHub in the demo.".into());
+        }
+        let project = &self.state.projects[pi];
+        let card = crate::card_tools::target(project, from, card_id)?;
+        let repo = card.repo;
+        if card.is_over() {
+            return Err(format!("Card {card_id} is over; reopen it first."));
+        }
+        if card.pr.is_none() {
+            return Err(format!("Card {card_id} has no pull request yet."));
+        }
+        if card.review.running {
+            return Err(format!("Card {card_id} is being reviewed already."));
+        }
+        let author = project.agent(card.worker);
+        if author.is_some_and(|a| a.stopped_by_user) {
+            return Err(format!("The user stopped the worker of card {card_id}."));
+        }
+        if !wants_look(card, author) {
+            return Err(format!(
+                "Card {card_id} is not ready: its checks must be green and its worker idle."
+            ));
+        }
+        self.reviews.looked_at.remove(&(pi, card_id));
+        Ok(self.review_poll(pi, repo))
+    }
+
     pub(crate) fn on_review(&mut self, message: Msg) -> Task<Message> {
         match message {
             Msg::Looked(pi, card, token, result) => {

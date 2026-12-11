@@ -46,6 +46,7 @@ pub enum Verb {
     FinishCard,
     ReopenCard,
     MoveCard,
+    RequestReview,
     StatusReport,
 }
 
@@ -70,6 +71,7 @@ impl Verb {
             Action::FinishCard { .. } => Self::FinishCard,
             Action::ReopenCard { .. } => Self::ReopenCard,
             Action::MoveCard { .. } => Self::MoveCard,
+            Action::RequestReview { .. } => Self::RequestReview,
             Action::StatusReport(_) => Self::StatusReport,
         }
     }
@@ -90,7 +92,7 @@ use Reach::{No, OwnCard, OwnRepo, Yes};
 
 /// Columns: orchestrator, team lead, worker.
 #[rustfmt::skip]
-pub const MAY: [(Verb, [Reach; 3]); 15] = [
+pub const MAY: [(Verb, [Reach; 3]); 16] = [
     (Verb::Tell,       [Yes, Yes,     Yes]),
     (Verb::AskUser,    [Yes, Yes,     Yes]),
     (Verb::Report,     [No,  Yes,     OwnCard]),
@@ -105,6 +107,7 @@ pub const MAY: [(Verb, [Reach; 3]); 15] = [
     (Verb::FinishCard, [Yes, OwnRepo, No]),
     (Verb::ReopenCard, [Yes, OwnRepo, No]),
     (Verb::MoveCard,   [Yes, OwnRepo, No]),
+    (Verb::RequestReview, [No, OwnRepo, No]),
     (Verb::StatusReport, [Yes, No,    No]),
 ];
 
@@ -152,6 +155,7 @@ pub fn may(role: &Role, verb: Verb) -> Result<(), &'static str> {
         Verb::FinishCard | Verb::ReopenCard | Verb::MoveCard => {
             "Only team leads and the orchestrator move, end or reopen cards."
         }
+        Verb::RequestReview => "Only team leads can ask for a review.",
         Verb::StatusReport => "Only the orchestrator writes status reports.",
         Verb::Report => {
             "You report to nobody. Answer the user in your reply, or `tell` another agent."
@@ -194,6 +198,7 @@ mod tests {
             (Verb::FinishCard, Yes, OwnRepo, No),
             (Verb::ReopenCard, Yes, OwnRepo, No),
             (Verb::MoveCard, Yes, OwnRepo, No),
+            (Verb::RequestReview, No, OwnRepo, No),
             (Verb::StatusReport, Yes, No, No),
         ];
         assert_eq!(rows.len(), MAY.len());
