@@ -1643,7 +1643,8 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.apply(message);
         self.sync_texts();
-        task
+        let kept = ui::chat::keep(self);
+        Task::batch([task, kept])
     }
 
     /// Keeps the chat's selectable text in step with the chat on screen.
