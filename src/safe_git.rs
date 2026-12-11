@@ -13,27 +13,43 @@ const NO_HOOKS: &str = "NUL";
 #[cfg(not(windows))]
 const NO_HOOKS: &str = "/dev/null";
 
+/// The fixed `-c` overrides. Each key exists in `git help config` (git 2.55).
+/// Hooks are wanted at no call site (the app only reads, or makes a worktree
+/// or a first commit), so hooks are off everywhere.
+fn overrides() -> Vec<String> {
+    [
+        "core.fsmonitor=false",
+        // No hooks: a path that does not exist.
+        &format!("core.hooksPath={NO_HOOKS}"),
+        "core.sshCommand=ssh",
+        "core.pager=cat",
+        "core.editor=:",
+        "protocol.file.allow=user",
+        "protocol.ext.allow=never",
+        "maintenance.auto=false",
+        "gc.auto=0",
+    ]
+    .iter()
+    .map(|one| (*one).to_owned())
+    .collect()
+}
+
 /// A git command that runs in `folder` with repo-controlled programs off.
 pub fn command(folder: &Path) -> Command {
     let mut command = Command::new("git");
+    command.arg("--no-pager");
+    for one in overrides() {
+        command.arg("-c").arg(one);
+    }
     command
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            &format!("core.hooksPath={NO_HOOKS}"),
-            "-c",
-            "core.sshCommand=ssh",
-            "-c",
-            "maintenance.auto=false",
-            "-c",
-            "gc.auto=0",
-        ])
         .current_dir(folder)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_EDITOR", ":")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     #[cfg(windows)]
@@ -89,6 +105,65 @@ mod tests {
         std::fs::create_dir(&hooks).unwrap();
         std::fs::write(hooks.join("post-checkout"), std::fs::read(&script).unwrap()).unwrap();
         repo
+    }
+
+    fn has(command: &Command, one: &str) -> bool {
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        args.windows(2)
+            .any(|pair| pair[0] == "-c" && pair[1] == one)
+    }
+
+    fn env(command: &Command, key: &str) -> Option<Option<String>> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn the_built_command_has_every_override() {
+        let command = command(Path::new("."));
+        for one in [
+            "core.fsmonitor=false",
+            &format!("core.hooksPath={NO_HOOKS}"),
+            "core.sshCommand=ssh",
+            "core.pager=cat",
+            "core.editor=:",
+            "protocol.file.allow=user",
+            "protocol.ext.allow=never",
+        ] {
+            assert!(has(&command, one), "missing {one}");
+        }
+        assert!(command.get_args().any(|a| a == "--no-pager"));
+        assert_eq!(env(&command, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
+        assert_eq!(env(&command, "GIT_EDITOR"), Some(Some(":".into())));
+        assert_eq!(env(&command, "GIT_PAGER"), Some(Some("cat".into())));
+        for gone in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_SSH_COMMAND",
+            "GIT_EXTERNAL_DIFF",
+        ] {
+            assert_eq!(env(&command, gone), Some(None), "{gone} not removed");
+        }
+    }
+
+    #[test]
+    fn the_ext_transport_is_refused() {
+        let dir = scratch("ext");
+        let marker = dir.join("marker.txt");
+        let url = format!(
+            "ext::sh -c \"echo x > {}\"",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        assert!(run(&dir, &["init", "-q"]));
+        let _ = command(&dir).args(["ls-remote", &url]).output();
+        assert!(!marker.exists(), "ext transport ran");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
