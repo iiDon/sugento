@@ -105,10 +105,75 @@ pub fn create(path: &Path) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+/// Is a process with this id running? When in doubt, yes.
+#[cfg(unix)]
+pub fn running(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let Some(pid) = i32::try_from(pid).ok().filter(|&pid| pid > 0) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing; it only asks whether the process is there.
+    let there = unsafe { kill(pid, 0) } == 0;
+    // Not allowed to signal it: it runs, as someone else.
+    there || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Is a process with this id running? When in doubt, yes.
+#[cfg(windows)]
+pub fn running(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    const QUERY_LIMITED: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ACCESS_DENIED: i32 = 5;
+
+    // SAFETY: takes numbers only; the handle is closed below.
+    let process = unsafe { OpenProcess(QUERY_LIMITED, 0, pid) };
+    if process.is_null() {
+        return io::Error::last_os_error().raw_os_error() == Some(ACCESS_DENIED);
+    }
+    let mut code = 0;
+    // SAFETY: an open handle and a number of ours to write to.
+    let asked = unsafe { GetExitCodeProcess(process, &mut code) };
+    // SAFETY: opened above and not used after this.
+    unsafe { CloseHandle(process) };
+    asked == 0 || code == STILL_ACTIVE
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Mode 600 on Unix; on Windows one line of rights, the owner's.
+    pub(crate) fn assert_owner_only(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("icacls")
+                .arg(path)
+                .output()
+                .unwrap();
+            let rights = String::from_utf8_lossy(&output.stdout);
+            // One line of rights, full, and not inherited.
+            assert_eq!(rights.matches(":(").count(), 1, "{rights}");
+            assert!(rights.contains(":(F)"), "{rights}");
+        }
+    }
 
     #[test]
     fn the_file_is_the_owners_alone() {
@@ -119,23 +184,7 @@ mod tests {
         create(&path).unwrap().write_all(b"x").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
         assert!(create(&path).is_err(), "an old file is never reused");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        #[cfg(windows)]
-        {
-            let output = std::process::Command::new("icacls")
-                .arg(&path)
-                .output()
-                .unwrap();
-            let rights = String::from_utf8_lossy(&output.stdout);
-            // One line of rights, full, and not inherited.
-            assert_eq!(rights.matches(":(").count(), 1, "{rights}");
-            assert!(rights.contains(":(F)"), "{rights}");
-        }
+        assert_owner_only(&path);
         let _ = std::fs::remove_dir_all(folder);
     }
 }
