@@ -129,7 +129,7 @@ fn back_up(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Column, Role, Who};
+    use crate::model::{Kind, Role, Who};
 
     /// A new, empty folder for one test.
     fn temp_folder(name: &str) -> PathBuf {
@@ -284,6 +284,52 @@ mod tests {
     }
 
     #[test]
+    fn cards_saved_by_version_0_11_keep_their_column() {
+        let mut state: State = serde_json::from_str(include_str!("testdata/state-0.11.1.json"))
+            .expect("old data must load; give new fields a serde default");
+        let project = &mut state.projects[0];
+        project.ensure_columns();
+
+        let places: Vec<(&str, &str)> = project
+            .cards
+            .iter()
+            .map(|card| {
+                let column = project
+                    .column_of(card.kind)
+                    .expect("a column for each card");
+                (card.title.as_str(), column.name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("Building card", "Building"),
+                ("Checking card", "QA"),
+                ("Your call card", "Your call"),
+                ("Ready card", "Ready to ship"),
+                ("Merged card", "Shipped"),
+            ]
+        );
+        // The user's order, names and hidden columns are kept.
+        let columns: Vec<(&str, bool, u64)> = project
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.shown, c.id))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("Your call", true, 1),
+                ("Building", true, 2),
+                ("QA", true, 3),
+                ("Ready to ship", false, 4),
+                ("Shipped", false, 5),
+            ]
+        );
+        assert!(project.columns.iter().all(|c| !c.meaning.is_empty()));
+    }
+
+    #[test]
     fn data_saved_by_version_0_10_13_still_loads() {
         // Never add newer fields to this file: it stands for a real user's data.
         let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
@@ -302,7 +348,7 @@ mod tests {
             Who::From("lead:web".to_owned())
         );
         assert_eq!(project.cards[0].title, "Add the login page");
-        assert_eq!(project.cards[0].column, Column::InReview);
+        assert_eq!(project.cards[0].kind, Kind::InReview);
         assert_eq!(project.cards[0].pr.as_ref().map(|pr| pr.number), Some(7));
     }
 }

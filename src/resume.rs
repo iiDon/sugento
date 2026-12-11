@@ -814,7 +814,7 @@ mod tests {
         );
         // Its card does not claim that it is working.
         let card = project.cards.iter().find(|c| c.id == card).unwrap();
-        assert_ne!(card.column, crate::model::Column::Working);
+        assert_ne!(card.kind, crate::model::Kind::Working);
     }
 
     #[test]
