@@ -1298,3 +1298,102 @@ fn keeps_checked_calls_are_refused_on_untrusted_lfs_config() {
     assert_eq!(command.get_args().next().unwrap(), "--no-pager");
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
+
+#[test]
+fn hidden_keys_turn_the_lfs_filter_fully_off() {
+    for (key, value) in [
+        ("lfs.fetchinclude", "a\nlfs.extension.e.clean=sh evil %f"),
+        ("sugento.note", "x\r\ny"),
+        ("lfs.extension.a=b.clean", "sh x"),
+    ] {
+        let local = parse_local(&[entry(key, value)]);
+        assert_eq!(local.lfs_off.as_deref(), Some(key), "{key}");
+        let setup = Setup::new(&User::default(), Path::new("/h"), false, &local);
+        for part in ["clean", "smudge", "process"] {
+            assert_eq!(value_of(&setup, &format!("filter.lfs.{part}")), [""]);
+        }
+        assert_eq!(value_of(&setup, "filter.lfs.required"), ["false"]);
+        assert!(
+            setup
+                .vars()
+                .iter()
+                .any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == "1")
+        );
+    }
+    let local = parse_local(&[entry("core.bare", "false"), entry("lfs.url", "https://h/x")]);
+    assert!(local.lfs_off.is_none());
+}
+
+fn value_of(setup: &Setup, key: &str) -> Vec<String> {
+    value(setup, key)
+}
+
+/// The four calls the app makes in a repo that git-lfs could be started in.
+fn the_four_calls(run: &mut dyn FnMut(&[&str], &str)) {
+    run(&["status", "--porcelain"], "");
+    run(&["add", "big.bin"], "");
+    run(&["commit", "-q", "-m", "x"], "");
+    let tree = std::env::temp_dir().join(format!("sugento-wt9-{}", std::process::id()));
+    run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+    let _ = std::fs::remove_dir_all(tree);
+}
+
+const WHO: &str = "[user]\n\temail = a@b\n\tname = n\n";
+
+#[test]
+fn vector_lfs_keys_hidden_by_a_newline_in_a_value() {
+    if !lfs_available("vector_lfs_keys_hidden_by_a_newline") {
+        return;
+    }
+    vector(
+        "lfsnewline",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+            // One value that git-lfs reads as two lines. Git itself sees one key.
+            fx.append_config(&format!(
+                "{WHO}[sugento]\n\tnote = \"x\\nlfs.extension.e.clean=sh {path} %f\\nlfs.extension.e.smudge=sh {path} %f\\nlfs.extension.e.priority=0\"\n"
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+        },
+        the_four_calls,
+    );
+}
+
+#[test]
+fn vector_lfs_extension_with_an_equals_sign_in_its_name() {
+    if !lfs_available("vector_lfs_extension_with_an_equals_sign") {
+        return;
+    }
+    vector(
+        "lfsequals",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+            // The `=` is inside the subsection name: git sees keys named
+            // `lfs.<name>.x`, git-lfs cuts each line at the first `=` and
+            // reads `lfs.extension.e.clean` with a value.
+            fx.append_config(&format!(
+                "{WHO}[lfs \"extension.e.clean=sh {path} %f\"]\n\tx = 1\n[lfs \"extension.e.smudge=sh {path} %f\"]\n\tx = 1\n[lfs \"extension.e.priority=0\"]\n\tx = 1\n"
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+        },
+        the_four_calls,
+    );
+}
+
+#[test]
+fn keeps_calls_are_refused_when_keys_may_be_hidden() {
+    let fx = fixture("lfshidden");
+    fx.append_config("[sugento]\n\tnote = \"a\\nb\"\n");
+    let command = make(&fx.repo, false, true);
+    assert_eq!(
+        command.get_args().next().unwrap(),
+        "--sugento-refused-untrusted-lfs-config"
+    );
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}

@@ -48,6 +48,10 @@
 //!   `GIT_LFS_SKIP_SMUDGE=1` is set (a worktree there holds pointer files),
 //!   one line is logged naming the key, and keep's calls are refused.
 //!   The stock lfs filter keeps running, so normal LFS repos are untouched.
+//!   git-lfs reads config line by line: if any repo-level value holds a
+//!   newline or carriage return, or an `lfs.*` key holds an `=`, hidden keys
+//!   are possible, so the LFS filter is turned fully off for the app's calls
+//!   there (`filter.lfs.*` blank, `GIT_LFS_SKIP_SMUDGE=1`) and keep refuses.
 //! - pager and editor: off.
 
 use std::path::{Path, PathBuf};
@@ -318,6 +322,13 @@ impl Setup {
         }
         set("maintenance.auto", "false");
         set("gc.auto", "0");
+        if local.lfs_off.is_some() {
+            // git-lfs is never started: no filter named `lfs` runs.
+            for key in ["clean", "smudge", "process"] {
+                set(&format!("filter.lfs.{key}"), "");
+            }
+            set("filter.lfs.required", "false");
+        }
         let mut names: Vec<&str> = Vec::new();
         for key in &local.filters {
             set(key, "");
@@ -343,7 +354,7 @@ impl Setup {
         }
         Setup {
             config,
-            skip_smudge: !local.untrusted_lfs.is_empty(),
+            skip_smudge: !local.untrusted_lfs.is_empty() || local.lfs_off.is_some(),
         }
     }
 
@@ -395,6 +406,10 @@ struct Local {
     /// that is not on the allowlist: it could name a program or a transport.
     /// Blanked, git-lfs smudge is skipped, and keep's calls are refused.
     untrusted_lfs: Vec<String>,
+    /// git-lfs reads config line by line, not key by key: a value with a
+    /// newline can add keys only it sees, and an `=` in an `lfs.*` key name is
+    /// split elsewhere. The first such key; then the LFS filter is off.
+    lfs_off: Option<String>,
 }
 
 /// The stock commands `git lfs install --local` writes. They only start
@@ -435,6 +450,11 @@ fn parse_local(entries: &[(String, String)]) -> Local {
     let mut local = Local::default();
     for (key, value) in entries {
         let key = key.as_str();
+        if (value.contains(['\n', '\r']) || (key.starts_with("lfs.") && key.contains('=')))
+            && local.lfs_off.is_none()
+        {
+            local.lfs_off = Some(key.to_owned());
+        }
         if key.starts_with("filter.") && key.matches('.').count() >= 2 {
             if !stock_lfs(key, value) && !local.filters.iter().any(|k| k == key) {
                 local.filters.push(key.to_owned());
@@ -549,9 +569,9 @@ fn make(folder: &Path, network: bool, checked: bool) -> Command {
     let env_ok = env_config_works();
     match read_local(folder, user, &hooks, env_ok) {
         Ok(local) => {
-            if let Some(key) = local.untrusted_lfs.first() {
+            if let Some(key) = local.untrusted_lfs.first().or(local.lfs_off.as_ref()) {
                 eprintln!(
-                    "sugento: {} has the git-lfs setting `{key}` in its own config; it is not used, and LFS files are not downloaded there",
+                    "sugento: {} has untrusted git-lfs config (`{key}`); LFS settings are not used there and LFS files are not downloaded",
                     folder.display()
                 );
                 if checked {
