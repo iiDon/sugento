@@ -23,9 +23,10 @@ use crate::status::{self, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
 use crate::style::CLAUDE;
 use crate::style::{
-    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
+    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
+use crate::table::{self, Align};
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
@@ -379,17 +380,17 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
             release.version,
             crate::update::CURRENT
         ))
-        .size(11)
+        .size(SMALL)
         .color(MUTED),
     );
     if let Some(error) = &app.update_error {
-        list = list.push(text(error).size(11).color(ORANGE));
+        list = list.push(text(error).size(SMALL).color(ORANGE));
     }
     if release.zip.is_empty() {
         // No ready download for this system: show where to get it.
         list = list.push(
             text(crate::update::PAGE)
-                .size(11)
+                .size(SMALL)
                 .color(MUTED)
                 .wrapping(text::Wrapping::Glyph),
         );
@@ -429,7 +430,7 @@ fn usage_card<'a>(app: &'a App) -> El<'a> {
     let mut list = column![
         row![
             icon(Icon::Clock, 12.0, MUTED),
-            text("PLAN USAGE").size(10).font(bold()).color(MUTED)
+            text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED)
         ]
         .spacing(6)
         .align_y(Center)
@@ -445,11 +446,11 @@ fn usage_card<'a>(app: &'a App) -> El<'a> {
         .spacing(8)
         .align_y(Center);
         if !usage.plan.is_empty() {
-            head = head.push(text(&usage.plan).size(10).color(MUTED));
+            head = head.push(text(&usage.plan).size(SMALL).color(MUTED));
         }
         list = list.push(head);
         if let Some(note) = &usage.note {
-            list = list.push(text(note).size(11).color(ORANGE));
+            list = list.push(text(note).size(SMALL).color(ORANGE));
         }
         for meter in &usage.meters {
             let full = meter.percent.clamp(0.0, 100.0);
@@ -482,9 +483,9 @@ fn usage_card<'a>(app: &'a App) -> El<'a> {
             list = list.push(
                 column![
                     row![
-                        text(&meter.label).size(11).color(MUTED).width(Fill),
+                        text(&meter.label).size(SMALL).color(MUTED).width(Fill),
                         text(format!("{}%", full.round()))
-                            .size(11)
+                            .size(SMALL)
                             .font(bold())
                             .color(ink),
                     ],
@@ -493,8 +494,8 @@ fn usage_card<'a>(app: &'a App) -> El<'a> {
                         Some(left) => format!("resets in {left}"),
                         None => String::new(),
                     })
-                    .size(10)
-                    .color(MUTED.scale_alpha(0.7)),
+                    .size(SMALL)
+                    .color(MUTED),
                 ]
                 .spacing(4),
             );
@@ -605,7 +606,7 @@ fn image_chips<'a>(images: &'a [PastedImage]) -> El<'a> {
 
 /// A small rounded tag, such as a status.
 fn pill<'a>(label: String, color: Color) -> El<'a> {
-    container(text(label).size(11).font(bold()).color(color))
+    container(text(label).size(SMALL).font(bold()).color(color))
         .padding([3, 9])
         .style(panel(color.scale_alpha(0.13), color.scale_alpha(0.3), 20.0))
         .into()
@@ -623,17 +624,14 @@ fn bar<'a>(content: impl Into<El<'a>>) -> El<'a> {
 
 // --------------------------------------------------------------- sidebar
 
-fn sidebar(app: &App) -> El<'_> {
-    let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
-        .spacing(10)
-        .align_y(Center);
-
+/// The projects, and the repos of the open one.
+fn project_list(app: &App) -> El<'_> {
     let mut list = column![
         row![
             section("PROJECTS"),
             space::horizontal(),
             text(app.state.projects.len().to_string())
-                .size(11)
+                .size(SMALL)
                 .color(MUTED)
         ]
         .padding([0, 6])
@@ -676,7 +674,7 @@ fn sidebar(app: &App) -> El<'_> {
                     if repos == 1 { "repo" } else { "repos" },
                     if tasks == 1 { "task" } else { "tasks" }
                 ))
-                .size(11)
+                .size(SMALL)
                 .color(MUTED)
                 .wrapping(text::Wrapping::None),
             ]
@@ -757,7 +755,7 @@ fn sidebar(app: &App) -> El<'_> {
                 line = line.push(pill(asks.to_string(), RED));
             }
             line = line.push(
-                container(text(open.to_string()).size(11).color(MUTED))
+                container(text(open.to_string()).size(SMALL).color(MUTED))
                     .padding([1, 7])
                     .style(panel(CARD, LINE, 8.0)),
             );
@@ -813,6 +811,11 @@ fn sidebar(app: &App) -> El<'_> {
         .on_press(Message::NewProject),
     );
 
+    list.into()
+}
+
+/// What sits under the project list: update, usage, demo and notices.
+fn sidebar_cards(app: &App) -> Column<'_, Message> {
     let mut foot = Column::new().spacing(10);
     if let Some(release) = &app.update {
         foot = foot.push(update_card(app, release));
@@ -862,8 +865,39 @@ fn sidebar(app: &App) -> El<'_> {
                 )),
         );
     }
+    foot
+}
+
+/// The height under the brand that fits the list and the cards apart.
+const TALL_SIDEBAR: f32 = 800.0;
+
+fn sidebar(app: &App) -> El<'_> {
+    let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
+        .spacing(10)
+        .align_y(Center);
+    // A short window has no room for cards pinned under the list: they
+    // would squeeze it to half a row. Then everything scrolls as one.
+    let middle = iced::widget::responsive(move |size| {
+        let list = project_list(app);
+        let cards = sidebar_cards(app);
+        if size.height >= TALL_SIDEBAR {
+            column![scrollable(list).height(Fill), cards]
+                .spacing(12)
+                .into()
+        } else {
+            scrollable(column![list, cards].spacing(12))
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ))
+                .spacing(2)
+                .height(Fill)
+                .into()
+        }
+    });
+    let mut body = column![middle].spacing(12).padding(14);
+    // Settings stays in sight at every height.
     if app.project().is_some() {
-        foot = foot.push(hline()).push(
+        body = body.push(hline()).push(
             button(labeled(Icon::Settings, "Settings", MUTED))
                 .width(Fill)
                 .padding([9, 10])
@@ -871,9 +905,6 @@ fn sidebar(app: &App) -> El<'_> {
                 .on_press(Message::OpenSettings),
         );
     }
-    let body = column![scrollable(list).height(Fill), foot]
-        .spacing(12)
-        .padding(14);
     container(column![bar(brand), hline(), body])
         .width(app.state.sidebar)
         .height(Fill)
@@ -1061,7 +1092,7 @@ const MIN_LANE_H: f32 = 320.0;
 /// Height of a lane's title bar on the plain board.
 const PLAIN_HEAD: f32 = 44.0;
 /// Height of the hint in a lane without cards.
-const HINT_H: f32 = 28.0;
+const HINT_H: f32 = 60.0;
 
 /// How a card left its lane.
 #[derive(Clone, Copy, PartialEq)]
@@ -1271,8 +1302,8 @@ fn sparks(
 /// The top bar of a project: its name, the two pages, the counts, the repo
 /// buttons and the tools. `width` is the room it has.
 fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> {
-    // A narrow window drops the repo buttons, so nothing in the bar is ever
-    // squashed.
+    // A narrow window drops the repo buttons and the page names, so nothing
+    // in the bar is ever squashed or cut off.
     let repos_width = if project.repos.len() < 2 {
         0.0
     } else {
@@ -1284,6 +1315,24 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 .sum::<f32>()
     };
     let fixed = 640.0 + project.name.chars().count() as f32 * 10.0;
+    let compact = width < fixed;
+    let page = |which: Icon, label: &'static str, page: Page| -> El<'a> {
+        let go = button(if compact {
+            row![icon(which, 15.0, TEXT)]
+        } else {
+            labeled(which, label, TEXT)
+        })
+        .padding([6, 12])
+        .style(nav(app.page == page))
+        .on_press(Message::ShowPage(page));
+        // Without its name on it, a button says it on hover.
+        if compact { tip(go, label) } else { go.into() }
+    };
+    // The name gives way first: it is cut off before any button is.
+    let name = text(&project.name)
+        .size(17)
+        .font(bold())
+        .wrapping(text::Wrapping::None);
     let repos: El<'a> = if width >= fixed + repos_width {
         switcher(app, project)
     } else {
@@ -1330,24 +1379,26 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
             "Show or hide the projects"
         ),
-        text(&project.name).size(17).font(bold()),
+        if compact {
+            El::from(container(name).width(Fill).clip(true))
+        } else {
+            El::from(name)
+        },
         // Two pages: the boards, or the plan with every issue.
         container(
             row![
-                button(labeled(Icon::Grid, "Boards", TEXT))
-                    .padding([6, 12])
-                    .style(nav(app.page == Page::Board))
-                    .on_press(Message::ShowPage(Page::Board)),
-                button(labeled(Icon::Alert, "Plan & issues", TEXT))
-                    .padding([6, 12])
-                    .style(nav(app.page == Page::Plan))
-                    .on_press(Message::ShowPage(Page::Plan)),
+                page(Icon::Grid, "Boards", Page::Board),
+                page(Icon::Alert, "Plan & issues", Page::Plan),
             ]
             .spacing(4)
         )
         .padding(3)
         .style(panel(PANEL, LINE, 12.0)),
-        space::horizontal(),
+        if compact {
+            El::from(Space::new().width(0))
+        } else {
+            El::from(space::horizontal())
+        },
         repos,
         update,
         // Show or hide the map with the orchestrator and team leads.
@@ -1385,7 +1436,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             "Show or hide the chat"
         ),
     ]
-    .spacing(14)
+    .spacing(if compact { 8 } else { 14 })
     .align_y(Center))
 }
 
@@ -1677,7 +1728,7 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     const PROGRESS_W: f32 = 210.0;
     const LABEL_W: f32 = 120.0;
     let cell = |label: &'a str, width: Length| {
-        container(text(label).size(11).font(bold()).color(MUTED)).width(width)
+        container(text(label).size(SMALL).font(bold()).color(MUTED)).width(width)
     };
     let header = container(
         row![
@@ -1807,7 +1858,7 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     } else {
                         String::new()
                     })
-                    .size(11)
+                    .size(SMALL)
                     .color(MUTED)
                 )
                 .width(26),
@@ -2189,16 +2240,11 @@ fn board<'a>(
         let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
         if items.is_empty() {
             list = list.push(
-                container(
-                    text(&setup.meaning)
-                        .size(z(12.0))
-                        .color(MUTED.scale_alpha(0.5))
-                        .wrapping(text::Wrapping::None),
-                )
-                .width(Fill)
-                .height(z(HINT_H))
-                .padding([z(6.0), z(4.0)])
-                .clip(true),
+                container(text(&setup.meaning).size(z(12.0)).color(MUTED))
+                    .width(Fill)
+                    .height(z(HINT_H))
+                    .padding([z(6.0), z(4.0)])
+                    .clip(true),
             );
         }
         for (id, item) in items {
@@ -2424,13 +2470,9 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
             if items.is_empty() {
                 list = list.push(
-                    container(
-                        text(&setup.meaning)
-                            .size(z(12.0))
-                            .color(MUTED.scale_alpha(0.6)),
-                    )
-                    .center_x(Fill)
-                    .padding([z(28.0), z(8.0)]),
+                    container(text(&setup.meaning).size(z(12.0)).color(MUTED))
+                        .center_x(Fill)
+                        .padding([z(28.0), z(8.0)]),
                 );
             }
             for (id, item) in items {
@@ -2551,7 +2593,7 @@ fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
         return Space::new().width(z(0.0)).height(z(0.0)).into();
     };
     let tint = tool_color(Some(agent));
-    container(text(agent.spec.label()).size(z(11.0)).color(tint))
+    container(text(agent.spec.label()).size(z(SMALL)).color(tint))
         .padding([z(2.0), z(7.0)])
         .style(panel(tint.scale_alpha(0.10), tint.scale_alpha(0.28), 6.0))
         .into()
@@ -2577,7 +2619,7 @@ fn metrics_line<'a>(card: &Card) -> El<'a> {
     };
     container(
         text(line)
-            .size(z(11.0))
+            .size(z(SMALL))
             .color(MUTED)
             .wrapping(text::Wrapping::None),
     )
@@ -2625,10 +2667,10 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
     }
     cards.sort_by_key(|c| std::cmp::Reverse(c.id));
     let head =
-        |value: &'a str, width: f32| container(text(value).size(11).color(MUTED)).width(width);
+        |value: &'a str, width: f32| container(text(value).size(SMALL).color(MUTED)).width(width);
     let mut table = column![
         row![
-            container(text("Task").size(11).color(MUTED)).width(Fill),
+            container(text("Task").size(SMALL).color(MUTED)).width(Fill),
             head("Total", 60.0),
             head("Working", 60.0),
             head("Message", 60.0),
@@ -2989,6 +3031,90 @@ fn link_row<'a>(
 /// The details of one card, on top of everything. `progress` goes from 0 to
 /// 1 while it slides in. `github` is the repo's `owner/name` there, which
 /// turns the rows into links.
+/// The next thing to do about a card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next {
+    Retry,
+    Answer,
+    Merge,
+    /// Nothing to do; the chat is there if the user wants it.
+    Chat,
+}
+
+/// One plain sentence about a card, trouble first, and the next step.
+fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (String, Next) {
+    let say = |words: &str, next| (words.to_owned(), next);
+    if item.closed {
+        return say("Closed: its folder was removed.", Next::Retry);
+    }
+    if item.merged {
+        return say("Merged. Nothing for you to do.", Next::Chat);
+    }
+    // What is wrong with the pull request counts even while someone works.
+    let trouble = item.pr.as_ref().and_then(|pr| {
+        if pr.checks_failed > 0 {
+            Some("A check failed on the pull request.")
+        } else if pr.review == "CHANGES_REQUESTED" {
+            Some("The reviewer asked for changes.")
+        } else if pr.mergeable == "CONFLICTING" {
+            Some("The pull request has a merge conflict.")
+        } else {
+            None
+        }
+    });
+    match state {
+        Status::NeedsAnswer { question, .. } => {
+            let mut cut: String = question.chars().take(200).collect();
+            if cut.len() < question.len() {
+                cut.push('…');
+            }
+            (format!("The worker asks: {cut}"), Next::Answer)
+        }
+        Status::Failed(why) | Status::StoppedEarly(why) => {
+            let why = why.trim_end_matches('.');
+            if has_worker {
+                (format!("{why}. Press Retry to try again."), Next::Retry)
+            } else {
+                (format!("{why}."), Next::Chat)
+            }
+        }
+        Status::Working { step, .. } => match trouble {
+            Some(trouble) => (
+                format!("{trouble} The worker is busy ({step}), nothing for you to do."),
+                Next::Chat,
+            ),
+            None => (
+                format!("The worker is busy: {step}. Nothing for you to do."),
+                Next::Chat,
+            ),
+        },
+        Status::Paused { .. } => (
+            format!("{}. Nothing for you to do.", state.text(offset)),
+            Next::Chat,
+        ),
+        Status::ChecksRunning { passed, total } => (
+            format!("Checks are running: {passed} of {total} passed. Nothing for you to do yet."),
+            Next::Chat,
+        ),
+        Status::WaitingForReview => say(
+            "Waiting for a review. Nothing for you to do yet.",
+            Next::Chat,
+        ),
+        Status::WaitingForLead => say(
+            "Waiting for the team lead. Nothing for you to do.",
+            Next::Chat,
+        ),
+        Status::Done { ready: true } if item.kind == Lane::Ready => {
+            say("All checks passed. You can merge it.", Next::Merge)
+        }
+        Status::Done { ready: true } => {
+            say("All checks passed. Nothing for you to do yet.", Next::Chat)
+        }
+        Status::Done { .. } => say("Finished. Nothing for you to do.", Next::Chat),
+        Status::Closed | Status::Idle => say("Nothing is running right now.", Next::Chat),
+    }
+}
+
 fn card_popup<'a>(
     project: &'a Project,
     item: &'a Card,
@@ -3015,14 +3141,7 @@ fn card_popup<'a>(
 
     let head = row![
         column![
-            row![
-                pill(project.column_title(item.kind), accent),
-                text(status::of_card(project, item).text(offset()))
-                    .size(12)
-                    .color(accent)
-            ]
-            .spacing(10)
-            .align_y(Center),
+            row![pill(project.column_title(item.kind), accent)],
             text(&item.title).size(20).font(bold()),
         ]
         .spacing(10)
@@ -3032,32 +3151,6 @@ fn card_popup<'a>(
     .spacing(12);
 
     let mut facts = Column::new().spacing(1);
-    facts = facts.push(link_row(
-        Icon::Folder,
-        "Repo",
-        github.map(str::to_owned).unwrap_or(repo),
-        TEXT,
-        page(String::new()),
-        false,
-    ));
-    facts = facts.push(link_row(
-        Icon::Branch,
-        "Branch",
-        item.branch.clone(),
-        TEXT,
-        page(format!("/tree/{}", item.branch)),
-        true,
-    ));
-    if let Some(issue) = item.issue {
-        facts = facts.push(link_row(
-            Icon::Alert,
-            "Issue",
-            format!("#{issue}"),
-            TEXT,
-            page(format!("/issues/{issue}")),
-            false,
-        ));
-    }
     match &item.pr {
         Some(pr) => {
             let review = match pr.review.as_str() {
@@ -3100,6 +3193,32 @@ fn card_popup<'a>(
             ));
         }
     }
+    facts = facts.push(link_row(
+        Icon::Folder,
+        "Repo",
+        github.map(str::to_owned).unwrap_or(repo),
+        TEXT,
+        page(String::new()),
+        false,
+    ));
+    facts = facts.push(link_row(
+        Icon::Branch,
+        "Branch",
+        item.branch.clone(),
+        TEXT,
+        page(format!("/tree/{}", item.branch)),
+        true,
+    ));
+    if let Some(issue) = item.issue {
+        facts = facts.push(link_row(
+            Icon::Alert,
+            "Issue",
+            format!("#{issue}"),
+            TEXT,
+            page(format!("/issues/{issue}")),
+            false,
+        ));
+    }
     if let Some(agent) = worker {
         facts = facts.push(link_row(
             Icon::Cpu,
@@ -3123,8 +3242,11 @@ fn card_popup<'a>(
     }
     facts = facts.push(link_row(
         Icon::Clock,
-        "Here since",
-        ago(item.updated),
+        "Last change",
+        match ago(item.updated) {
+            t if t == "now" => "just now".to_owned(),
+            t => t,
+        },
         MUTED,
         None,
         false,
@@ -3183,34 +3305,97 @@ fn card_popup<'a>(
     }
     body = body.push(hline()).push(activity);
 
-    let mut actions = Row::new().spacing(10).align_y(Center);
+    let state = status::of_card(project, item);
+    let ready_pr = item.kind == Lane::Ready && item.pr.is_some();
+    let (sentence, next) = verdict(item, &state, worker.is_some(), offset());
+    let tone = match next {
+        _ if state.needs_you() => RED,
+        Next::Retry => ORANGE,
+        Next::Merge => GREEN,
+        Next::Answer => RED,
+        Next::Chat => accent,
+    };
+    // One filled button for the next step; the others stay quiet.
+    let mut steps = Row::new().spacing(10).align_y(Center);
     if let Some(agent) = worker {
-        actions = actions.push(
-            button(labeled(Icon::Chat, "Chat with this worker", Color::BLACK))
-                .padding([9, 14])
-                .style(solid(VIOLET))
-                .on_press(Message::ChatWith(agent.id)),
-        );
+        let chat = Message::ChatWith(agent.id);
+        match next {
+            Next::Retry => {
+                steps = steps.push(
+                    button(labeled(Icon::Refresh, "Retry", Color::BLACK))
+                        .padding([9, 14])
+                        .style(solid(VIOLET))
+                        .on_press(Message::Retry(agent.id)),
+                );
+            }
+            Next::Answer => {
+                steps = steps.push(
+                    button(labeled(Icon::Chat, "Answer in chat", Color::BLACK))
+                        .padding([9, 14])
+                        .style(solid(VIOLET))
+                        .on_press(chat.clone()),
+                );
+            }
+            Next::Merge | Next::Chat => {}
+        }
     }
-    if item.kind == Lane::Ready && item.pr.is_some() {
-        actions = actions.push(
-            button(labeled(Icon::Merge, "Merge", Color::BLACK))
-                .padding([9, 14])
-                .style(solid(GREEN))
-                .on_press(Message::Merge(item.id)),
-        );
+    if ready_pr {
+        let merge = button(labeled(
+            Icon::Merge,
+            "Merge",
+            if next == Next::Merge {
+                Color::BLACK
+            } else {
+                GREEN
+            },
+        ))
+        .padding([9, 14])
+        .on_press(Message::Merge(item.id));
+        steps = steps.push(if next == Next::Merge {
+            merge.style(solid(GREEN))
+        } else {
+            merge.style(ghost(true))
+        });
     }
-    if item.closed
-        && let Some(agent) = worker
+    if let Some(agent) = worker
+        && next != Next::Answer
     {
-        actions = actions.push(
-            button(labeled(Icon::Refresh, "Retry", BLUE))
-                .padding([9, 12])
-                .style(ghost(true))
-                .on_press(Message::Retry(agent.id)),
-        );
+        let main = next == Next::Chat && !ready_pr;
+        let chat = button(labeled(
+            Icon::Chat,
+            "Chat with this worker",
+            if main { Color::BLACK } else { MUTED },
+        ))
+        .padding([9, 14])
+        .on_press(Message::ChatWith(agent.id));
+        steps = steps.push(if main {
+            chat.style(solid(VIOLET))
+        } else {
+            chat.style(ghost(true))
+        });
     }
-    actions = actions.push(space::horizontal());
+    let summary = container(
+        column![
+            text(sentence)
+                .size(14)
+                .shaping(text::Shaping::Advanced)
+                .width(Fill),
+            steps.wrap()
+        ]
+        .spacing(12),
+    )
+    .width(Fill)
+    .padding(14)
+    .style(panel(mix(PANEL, tone, 0.08), tone.scale_alpha(0.45), 12.0));
+
+    // Destructive actions sit apart at the bottom, with what they do.
+    let mut actions = Row::new().spacing(10).align_y(Center);
+    let about = if item.merged {
+        "Remove card clears it from the board."
+    } else {
+        "Cancel task stops the worker. Remove card clears it from the board."
+    };
+    actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
     if !item.merged {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
@@ -3239,6 +3424,7 @@ fn card_popup<'a>(
     let sheet = container(
         column![
             head,
+            summary,
             hline(),
             scrollable(body).height(Fill),
             hline(),
@@ -3321,7 +3507,10 @@ fn rich<'a>(source: &str) -> El<'a> {
     };
     let mut block = Column::new().spacing(6);
     let mut code: Option<Vec<String>> = None;
-    for line in source.lines() {
+    let source: Vec<&str> = source.lines().collect();
+    let mut next = 0;
+    while let Some(&line) = source.get(next) {
+        next += 1;
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
             match code.take() {
@@ -3334,7 +3523,10 @@ fn rich<'a>(source: &str) -> El<'a> {
             lines.push(line.to_owned());
             continue;
         }
-        if trimmed.is_empty() {
+        if let Some((table, taken)) = table::parse(&source[next - 1..]) {
+            next += taken - 1;
+            block = block.push(rich_table(table));
+        } else if trimmed.is_empty() {
             block = block.push(Space::new().height(2));
         } else if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim().replace("**", "");
@@ -3353,6 +3545,105 @@ fn rich<'a>(source: &str) -> El<'a> {
         block = block.push(code_box(lines));
     }
     block.into()
+}
+
+/// The room around the words of a table cell.
+const CELL: (f32, f32) = (8.0, 5.0);
+
+/// A table as a grid with thin lines. `natural` is how wide each column would
+/// like to be; `cell` shows the words at a row and column, in that width. A
+/// table too wide for the chat scrolls sideways.
+fn grid<'a>(
+    align: Vec<Align>,
+    natural: Vec<f32>,
+    rows: usize,
+    cell: impl Fn(usize, usize, f32) -> El<'a> + 'a,
+) -> El<'a> {
+    iced::widget::responsive(move |size| {
+        let count = natural.len();
+        // The cells' padding, the lines between them and the frame.
+        let around = count as f32 * (2.0 * CELL.0 + 1.0) + 1.0;
+        let widths = table::fit(&natural, size.width - around);
+        let total = widths.iter().sum::<f32>() + around;
+        let columns = widths.iter().enumerate().map(|(column, &width)| {
+            let cell = &cell;
+            let side = match align[column] {
+                Align::Left => iced::alignment::Horizontal::Left,
+                Align::Center => iced::alignment::Horizontal::Center,
+                Align::Right => iced::alignment::Horizontal::Right,
+            };
+            // A box as wide as the column, so that the words can sit on
+            // either side of it.
+            let boxed = move |row: usize| -> El<'a> {
+                container(cell(row, column, width))
+                    .width(width)
+                    .align_x(side)
+                    .into()
+            };
+            iced::widget::table::column(boxed(0), boxed).width(width)
+        });
+        let lines = iced::widget::table(columns, 1..rows)
+            .padding_x(CELL.0)
+            .padding_y(CELL.1);
+        // The table lets its first column fill what is left, so it is told
+        // its exact width.
+        let framed = container(container(lines).width(total - 2.0))
+            .padding(1)
+            .style(panel(BG, LINE, 6.0));
+        scrollable(framed)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new()
+                    .width(4)
+                    .scroller_width(4)
+                    .spacing(4),
+            ))
+            .into()
+    })
+    .height(Length::Shrink)
+    .into()
+}
+
+/// How wide each column of a table would like to be.
+fn natural_widths<'w>(
+    columns: usize,
+    cells: impl Iterator<Item = (&'w str, iced::Font)>,
+) -> Vec<f32> {
+    /// Longer words wrap even when there is room.
+    const WIDEST: f32 = 280.0;
+    let mut widths = vec![16.0_f32; columns];
+    for (at, (words, font)) in cells.enumerate() {
+        let column = &mut widths[at % columns];
+        *column = column.max(words_width(words, 13.0, font, WIDEST));
+    }
+    widths
+}
+
+/// A table that is only looked at, such as in a reply still being written.
+fn rich_table<'a>(table: table::Table) -> El<'a> {
+    let rows: Vec<Vec<String>> = std::iter::once(table.header).chain(table.rows).collect();
+    let natural = natural_widths(
+        table.align.len(),
+        rows.iter().enumerate().flat_map(|(row, cells)| {
+            let font = if row == 0 {
+                bold()
+            } else {
+                iced::Font::DEFAULT
+            };
+            cells.iter().map(move |words| (words.as_str(), font))
+        }),
+    );
+    let count = rows.len();
+    grid(table.align, natural, count, move |row, column, width| {
+        let words = &rows[row][column];
+        let words = if row == 0 && !words.is_empty() {
+            format!("**{}**", words.replace("**", ""))
+        } else {
+            words.clone()
+        };
+        container(inline(&words, 13.0, TEXT))
+            .max_width(width)
+            .into()
+    })
 }
 
 /// The icon for one step an agent took.
@@ -3550,7 +3841,17 @@ fn selectable<'a>(
         Block::Text(_, marks) => marks.clone(),
         _ => Default::default(),
     };
-    iced::widget::text_editor(&part.content)
+    selectable_words(key, at, &part.content, marks, ink)
+}
+
+fn selectable_words<'a>(
+    key: u64,
+    at: usize,
+    content: &'a iced::widget::text_editor::Content,
+    marks: select::Marks,
+    ink: Ink,
+) -> iced::widget::TextEditor<'a, Painter, Message> {
+    iced::widget::text_editor(content)
         .on_action(move |action| Message::Select(key, at, action))
         .highlight_with::<Painter>((key, at, marks), mark_format)
         .size(ink.size)
@@ -3568,14 +3869,14 @@ fn selectable<'a>(
 }
 
 /// How wide plain words are when wrapped at `most`.
-fn words_width(words: &str, size: f32, most: f32) -> f32 {
+fn words_width(words: &str, size: f32, font: iced::Font, most: f32) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer, Text};
     let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
         content: words,
         bounds: iced::Size::new(most, f32::INFINITY),
         size: size.into(),
         line_height: text::LineHeight::default(),
-        font: iced::Font::DEFAULT,
+        font,
         align_x: text::Alignment::Default,
         align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,
@@ -3592,6 +3893,69 @@ fn copy_button<'a>(words: &str) -> El<'a> {
         .style(ghost(false))
         .on_press(Message::Copy(words.to_owned()))
         .into()
+}
+
+/// A table whose cells can each be selected and copied.
+fn selectable_table<'a>(
+    key: u64,
+    at: usize,
+    part: &'a select::Part,
+    align: &'a [Align],
+    rows: &'a [Vec<select::Cell>],
+    ink: Ink,
+) -> El<'a> {
+    // Bold and code are wider than plain words, so they are measured as such.
+    let font = |row: usize, (_, marks): &select::Cell| {
+        let has = |wanted: Mark| marks.iter().flatten().any(|(_, mark)| *mark == wanted);
+        if has(Mark::Code) {
+            iced::Font::MONOSPACE
+        } else if row == 0 || has(Mark::Bold) {
+            bold()
+        } else {
+            iced::Font::DEFAULT
+        }
+    };
+    let natural = natural_widths(
+        align.len(),
+        rows.iter().enumerate().flat_map(|(row, cells)| {
+            cells
+                .iter()
+                .map(move |cell| (cell.0.as_str(), font(row, cell)))
+        }),
+    );
+    grid(
+        align.to_vec(),
+        natural,
+        rows.len(),
+        move |row, column, width| {
+            let index = row * align.len() + column;
+            let cell = &rows[row][column];
+            // A right or centred cell is only as wide as its words, so that
+            // the table can place it.
+            let width = match align[column] {
+                Align::Left => width,
+                _ => words_width(&cell.0, ink.size, font(row, cell), width).min(width),
+            };
+            let ink = if row == 0 {
+                Ink {
+                    color: TEXT,
+                    font: bold(),
+                    ..ink
+                }
+            } else {
+                ink
+            };
+            selectable_words(
+                key,
+                select::cell_id(at, index),
+                &part.cells[index],
+                cell.1.clone(),
+                ink,
+            )
+            .width(width)
+            .into()
+        },
+    )
 }
 
 /// A message's blocks, selectable, with a Copy button on each code block.
@@ -3627,6 +3991,7 @@ fn chat_text<'a>(
             )
             .into(),
             Block::Text(..) => selectable(key, at, part, words).into(),
+            Block::Table(align, rows) => selectable_table(key, at, part, align, rows, words),
             Block::Code(code) => {
                 let ink = Ink {
                     size: 12.0,
@@ -3828,7 +4193,7 @@ fn message_view<'a>(
                         line_height: 1.3,
                     },
                 )
-                .width(words_width(&entry.text, 13.0, 394.0))
+                .width(words_width(&entry.text, 13.0, iced::Font::DEFAULT, 394.0))
                 .into(),
                 None => text(&entry.text)
                     .size(13)
@@ -4159,14 +4524,14 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let mut look = iced::widget::text_editor::default(theme, status);
             look.background = iced::Background::Color(Color::TRANSPARENT);
             look.border = iced::Border::default();
-            look.placeholder = MUTED.scale_alpha(0.7);
+            look.placeholder = MUTED;
             look.value = TEXT;
             look
         });
     let mut buttons = row![
         text("Enter sends  ·  Shift+Enter: new line")
-            .size(11)
-            .color(MUTED.scale_alpha(0.6)),
+            .size(SMALL)
+            .color(MUTED),
         space::horizontal(),
     ]
     .spacing(8)
@@ -4181,16 +4546,16 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     }
     let can_send = !app.input.trim().is_empty() || !app.images.is_empty();
     buttons = buttons.push(
-        button(center(icon(Icon::Send, 15.0, Color::BLACK)))
-            .width(34)
-            .height(34)
-            .padding(0)
-            .style(solid(if can_send {
-                VIOLET
-            } else {
-                VIOLET.scale_alpha(0.35)
-            }))
-            .on_press_maybe(can_send.then_some(Message::Send)),
+        button(center(icon(
+            Icon::Send,
+            15.0,
+            if can_send { Color::BLACK } else { MUTED },
+        )))
+        .width(34)
+        .height(34)
+        .padding(0)
+        .style(solid(VIOLET))
+        .on_press_maybe(can_send.then_some(Message::Send)),
     );
     let mut writing = column![].spacing(8);
     if !app.images.is_empty() {
@@ -4384,7 +4749,7 @@ fn toggle<'a>(on: bool, message: Message) -> El<'a> {
 }
 
 fn section<'a>(title: &'a str) -> El<'a> {
-    text(title).size(11).color(MUTED).into()
+    text(title).size(SMALL).color(MUTED).into()
 }
 
 fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project) -> El<'a> {
@@ -4848,7 +5213,7 @@ fn model_picker<'a>(
         .spacing(9)
         .align_y(Center);
         if chosen > 0 {
-            face = face.push(text(chosen.to_string()).size(11).color(VIOLET));
+            face = face.push(text(chosen.to_string()).size(SMALL).color(VIOLET));
         }
         tools = tools.push(
             button(face)
@@ -4873,7 +5238,7 @@ fn model_picker<'a>(
                         text(*tool_name).size(12).font(bold()).color(MUTED),
                         space::horizontal(),
                         text(if usable { "" } else { "not installed" })
-                            .size(11)
+                            .size(SMALL)
                             .color(ORANGE),
                     ]
                     .align_y(Center),
@@ -5010,7 +5375,7 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
             column![
                 row![
                     text(tool.name).size(14).font(bold()),
-                    text(need).size(11).color(MUTED.scale_alpha(0.7))
+                    text(need).size(SMALL).color(MUTED)
                 ]
                 .spacing(8)
                 .align_y(Center),
@@ -5277,10 +5642,14 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     .on_press(Message::FormCreate),
             )
             .push(
-                button(labeled(Icon::Send, "Create and start", Color::BLACK))
-                    .padding([10, 18])
-                    .style(solid(VIOLET))
-                    .on_press_maybe(start.then_some(Message::FormCreateStart)),
+                button(labeled(
+                    Icon::Send,
+                    "Create and start",
+                    if start { Color::BLACK } else { MUTED },
+                ))
+                .padding([10, 18])
+                .style(solid(VIOLET))
+                .on_press_maybe(start.then_some(Message::FormCreateStart)),
             );
     }
     content = content.push(nav);
@@ -5293,6 +5662,33 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_check_is_said_even_while_the_worker_works() {
+        let project = crate::demo::state().projects.remove(0);
+        let mut card = project
+            .cards
+            .iter()
+            .find(|c| c.pr.is_some() && !c.merged && !c.closed)
+            .unwrap()
+            .clone();
+        card.pr.as_mut().unwrap().checks_failed = 1;
+        let working = crate::status::State::Working {
+            step: "Pushing".to_owned(),
+            quiet: None,
+        };
+        let (sentence, next) = verdict(&card, &working, true, 0);
+        assert!(sentence.starts_with("A check failed"), "{sentence}");
+        assert_eq!(next, Next::Chat);
+        let failed = crate::status::State::Failed("It broke.".to_owned());
+        assert_eq!(
+            verdict(&card, &failed, true, 0),
+            (
+                "It broke. Press Retry to try again.".to_owned(),
+                Next::Retry
+            )
+        );
+    }
     use iced::keyboard::key::{Code, Named, Physical};
     use iced::keyboard::{Key, Modifiers};
     use iced::widget::text_editor::Status;
