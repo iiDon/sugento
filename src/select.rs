@@ -13,6 +13,7 @@ use iced::widget::text_editor::{Action, Content};
 
 use crate::chatlog;
 use crate::model::{Entry, Who};
+use crate::table::{self, Align};
 
 /// How a message's source is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +44,17 @@ pub enum Block {
     Text(String, Marks),
     /// A fenced code block, without the fences.
     Code(String),
+    /// A table, row by row; the first row is the header. Each cell is
+    /// selectable by itself.
+    Table(Vec<Align>, Vec<Vec<Cell>>),
+}
+
+/// The words of one table cell and their marks.
+pub type Cell = (String, Marks);
+
+/// Names a cell of the table that is block `part`, where a block is named.
+pub fn cell_id(part: usize, cell: usize) -> usize {
+    ((cell + 1) << 16) | part
 }
 
 pub fn blocks(kind: Kind, source: &str) -> Vec<Block> {
@@ -70,7 +82,10 @@ fn markdown(source: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut lines: Vec<Line> = Vec::new();
     let mut code: Option<Vec<&str>> = None;
-    for line in source.lines() {
+    let source: Vec<&str> = source.lines().collect();
+    let mut next = 0;
+    while let Some(&line) = source.get(next) {
+        next += 1;
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
             match code.take() {
@@ -82,6 +97,18 @@ fn markdown(source: &str) -> Vec<Block> {
             }
         } else if let Some(code) = &mut code {
             code.push(line);
+        } else if let Some((table, taken)) = table::parse(&source[next - 1..]) {
+            close(&mut lines, &mut blocks);
+            let cell = |words: &String| {
+                let (words, marks) = inline(words);
+                (words, Arc::new(vec![marks]))
+            };
+            let rows = std::iter::once(&table.header).chain(&table.rows);
+            blocks.push(Block::Table(
+                table.align,
+                rows.map(|row| row.iter().map(cell).collect()).collect(),
+            ));
+            next += taken - 1;
         } else if trimmed.is_empty() {
             // One empty line between paragraphs, none at the start.
             if lines.last().is_some_and(|(line, _)| !line.is_empty()) {
@@ -142,6 +169,8 @@ fn inline(source: &str) -> (String, Vec<(Range<usize>, Mark)>) {
 pub struct Part {
     pub block: Block,
     pub content: Content,
+    /// The contents of a table's cells, row by row.
+    pub cells: Vec<Content>,
 }
 
 /// The editor contents of the messages in the open chat.
@@ -152,12 +181,25 @@ fn parts(kind: Kind, source: &str) -> Vec<Part> {
     blocks(kind, source)
         .into_iter()
         .map(|block| {
+            let mut cells = Vec::new();
             let content = match &block {
                 Block::Heading(words) | Block::Text(words, _) | Block::Code(words) => {
                     Content::with_text(words)
                 }
+                Block::Table(_, rows) => {
+                    cells = rows
+                        .iter()
+                        .flatten()
+                        .map(|(words, _)| Content::with_text(words))
+                        .collect();
+                    Content::new()
+                }
             };
-            Part { block, content }
+            Part {
+                block,
+                content,
+                cells,
+            }
         })
         .collect()
 }
@@ -209,8 +251,17 @@ impl Texts {
         if action.is_edit() {
             return;
         }
-        if let Some(part) = self.0.get_mut(&key).and_then(|parts| parts.get_mut(part)) {
-            part.content.perform(action);
+        let (cell, part) = (part >> 16, part & 0xffff);
+        let content = self
+            .0
+            .get_mut(&key)
+            .and_then(|parts| parts.get_mut(part))
+            .and_then(|part| match cell.checked_sub(1) {
+                Some(cell) => part.cells.get_mut(cell),
+                None => Some(&mut part.content),
+            });
+        if let Some(content) = content {
+            content.perform(action);
         }
     }
 }
@@ -269,6 +320,19 @@ mod tests {
             })
             .collect();
         assert_eq!(code, ["  cargo test\ncargo build"]);
+    }
+
+    #[test]
+    fn a_table_is_a_block_of_its_own_but_not_inside_code() {
+        let reply = "Look:\n| a | **b** |\n|---|---|\n| 1 | 2 |\n```\n| c |\n|---|\n```";
+        let shown = blocks(Kind::Markdown, reply);
+        let [Block::Text(..), Block::Table(_, rows), Block::Code(code)] = shown.as_slice() else {
+            panic!("text, table and code: {shown:?}");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][1].0, "b");
+        assert_eq!(rows[0][1].1[0], [(0..1, Mark::Bold)]);
+        assert_eq!(code, "| c |\n|---|");
     }
 
     #[test]

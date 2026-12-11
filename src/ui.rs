@@ -26,6 +26,7 @@ use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
+use crate::table::{self, Align};
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
@@ -623,11 +624,8 @@ fn bar<'a>(content: impl Into<El<'a>>) -> El<'a> {
 
 // --------------------------------------------------------------- sidebar
 
-fn sidebar(app: &App) -> El<'_> {
-    let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
-        .spacing(10)
-        .align_y(Center);
-
+/// The projects, and the repos of the open one.
+fn project_list(app: &App) -> El<'_> {
     let mut list = column![
         row![
             section("PROJECTS"),
@@ -813,6 +811,11 @@ fn sidebar(app: &App) -> El<'_> {
         .on_press(Message::NewProject),
     );
 
+    list.into()
+}
+
+/// What sits under the project list: update, usage, demo and notices.
+fn sidebar_cards(app: &App) -> Column<'_, Message> {
     let mut foot = Column::new().spacing(10);
     if let Some(release) = &app.update {
         foot = foot.push(update_card(app, release));
@@ -862,8 +865,39 @@ fn sidebar(app: &App) -> El<'_> {
                 )),
         );
     }
+    foot
+}
+
+/// The height under the brand that fits the list and the cards apart.
+const TALL_SIDEBAR: f32 = 800.0;
+
+fn sidebar(app: &App) -> El<'_> {
+    let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
+        .spacing(10)
+        .align_y(Center);
+    // A short window has no room for cards pinned under the list: they
+    // would squeeze it to half a row. Then everything scrolls as one.
+    let middle = iced::widget::responsive(move |size| {
+        let list = project_list(app);
+        let cards = sidebar_cards(app);
+        if size.height >= TALL_SIDEBAR {
+            column![scrollable(list).height(Fill), cards]
+                .spacing(12)
+                .into()
+        } else {
+            scrollable(column![list, cards].spacing(12))
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ))
+                .spacing(2)
+                .height(Fill)
+                .into()
+        }
+    });
+    let mut body = column![middle].spacing(12).padding(14);
+    // Settings stays in sight at every height.
     if app.project().is_some() {
-        foot = foot.push(hline()).push(
+        body = body.push(hline()).push(
             button(labeled(Icon::Settings, "Settings", MUTED))
                 .width(Fill)
                 .padding([9, 10])
@@ -871,9 +905,6 @@ fn sidebar(app: &App) -> El<'_> {
                 .on_press(Message::OpenSettings),
         );
     }
-    let body = column![scrollable(list).height(Fill), foot]
-        .spacing(12)
-        .padding(14);
     container(column![bar(brand), hline(), body])
         .width(app.state.sidebar)
         .height(Fill)
@@ -1271,8 +1302,8 @@ fn sparks(
 /// The top bar of a project: its name, the two pages, the counts, the repo
 /// buttons and the tools. `width` is the room it has.
 fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> {
-    // A narrow window drops the repo buttons, so nothing in the bar is ever
-    // squashed.
+    // A narrow window drops the repo buttons and the page names, so nothing
+    // in the bar is ever squashed or cut off.
     let repos_width = if project.repos.len() < 2 {
         0.0
     } else {
@@ -1284,6 +1315,24 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 .sum::<f32>()
     };
     let fixed = 640.0 + project.name.chars().count() as f32 * 10.0;
+    let compact = width < fixed;
+    let page = |which: Icon, label: &'static str, page: Page| -> El<'a> {
+        let go = button(if compact {
+            row![icon(which, 15.0, TEXT)]
+        } else {
+            labeled(which, label, TEXT)
+        })
+        .padding([6, 12])
+        .style(nav(app.page == page))
+        .on_press(Message::ShowPage(page));
+        // Without its name on it, a button says it on hover.
+        if compact { tip(go, label) } else { go.into() }
+    };
+    // The name gives way first: it is cut off before any button is.
+    let name = text(&project.name)
+        .size(17)
+        .font(bold())
+        .wrapping(text::Wrapping::None);
     let repos: El<'a> = if width >= fixed + repos_width {
         switcher(app, project)
     } else {
@@ -1330,24 +1379,26 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
             "Show or hide the projects"
         ),
-        text(&project.name).size(17).font(bold()),
+        if compact {
+            El::from(container(name).width(Fill).clip(true))
+        } else {
+            El::from(name)
+        },
         // Two pages: the boards, or the plan with every issue.
         container(
             row![
-                button(labeled(Icon::Grid, "Boards", TEXT))
-                    .padding([6, 12])
-                    .style(nav(app.page == Page::Board))
-                    .on_press(Message::ShowPage(Page::Board)),
-                button(labeled(Icon::Alert, "Plan & issues", TEXT))
-                    .padding([6, 12])
-                    .style(nav(app.page == Page::Plan))
-                    .on_press(Message::ShowPage(Page::Plan)),
+                page(Icon::Grid, "Boards", Page::Board),
+                page(Icon::Alert, "Plan & issues", Page::Plan),
             ]
             .spacing(4)
         )
         .padding(3)
         .style(panel(PANEL, LINE, 12.0)),
-        space::horizontal(),
+        if compact {
+            El::from(Space::new().width(0))
+        } else {
+            El::from(space::horizontal())
+        },
         repos,
         update,
         // Show or hide the map with the orchestrator and team leads.
@@ -1385,7 +1436,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             "Show or hide the chat"
         ),
     ]
-    .spacing(14)
+    .spacing(if compact { 8 } else { 14 })
     .align_y(Center))
 }
 
@@ -3273,7 +3324,10 @@ fn rich<'a>(source: &str) -> El<'a> {
     };
     let mut block = Column::new().spacing(6);
     let mut code: Option<Vec<String>> = None;
-    for line in source.lines() {
+    let source: Vec<&str> = source.lines().collect();
+    let mut next = 0;
+    while let Some(&line) = source.get(next) {
+        next += 1;
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
             match code.take() {
@@ -3286,7 +3340,10 @@ fn rich<'a>(source: &str) -> El<'a> {
             lines.push(line.to_owned());
             continue;
         }
-        if trimmed.is_empty() {
+        if let Some((table, taken)) = table::parse(&source[next - 1..]) {
+            next += taken - 1;
+            block = block.push(rich_table(table));
+        } else if trimmed.is_empty() {
             block = block.push(Space::new().height(2));
         } else if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim().replace("**", "");
@@ -3305,6 +3362,105 @@ fn rich<'a>(source: &str) -> El<'a> {
         block = block.push(code_box(lines));
     }
     block.into()
+}
+
+/// The room around the words of a table cell.
+const CELL: (f32, f32) = (8.0, 5.0);
+
+/// A table as a grid with thin lines. `natural` is how wide each column would
+/// like to be; `cell` shows the words at a row and column, in that width. A
+/// table too wide for the chat scrolls sideways.
+fn grid<'a>(
+    align: Vec<Align>,
+    natural: Vec<f32>,
+    rows: usize,
+    cell: impl Fn(usize, usize, f32) -> El<'a> + 'a,
+) -> El<'a> {
+    iced::widget::responsive(move |size| {
+        let count = natural.len();
+        // The cells' padding, the lines between them and the frame.
+        let around = count as f32 * (2.0 * CELL.0 + 1.0) + 1.0;
+        let widths = table::fit(&natural, size.width - around);
+        let total = widths.iter().sum::<f32>() + around;
+        let columns = widths.iter().enumerate().map(|(column, &width)| {
+            let cell = &cell;
+            let side = match align[column] {
+                Align::Left => iced::alignment::Horizontal::Left,
+                Align::Center => iced::alignment::Horizontal::Center,
+                Align::Right => iced::alignment::Horizontal::Right,
+            };
+            // A box as wide as the column, so that the words can sit on
+            // either side of it.
+            let boxed = move |row: usize| -> El<'a> {
+                container(cell(row, column, width))
+                    .width(width)
+                    .align_x(side)
+                    .into()
+            };
+            iced::widget::table::column(boxed(0), boxed).width(width)
+        });
+        let lines = iced::widget::table(columns, 1..rows)
+            .padding_x(CELL.0)
+            .padding_y(CELL.1);
+        // The table lets its first column fill what is left, so it is told
+        // its exact width.
+        let framed = container(container(lines).width(total - 2.0))
+            .padding(1)
+            .style(panel(BG, LINE, 6.0));
+        scrollable(framed)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new()
+                    .width(4)
+                    .scroller_width(4)
+                    .spacing(4),
+            ))
+            .into()
+    })
+    .height(Length::Shrink)
+    .into()
+}
+
+/// How wide each column of a table would like to be.
+fn natural_widths<'w>(
+    columns: usize,
+    cells: impl Iterator<Item = (&'w str, iced::Font)>,
+) -> Vec<f32> {
+    /// Longer words wrap even when there is room.
+    const WIDEST: f32 = 280.0;
+    let mut widths = vec![16.0_f32; columns];
+    for (at, (words, font)) in cells.enumerate() {
+        let column = &mut widths[at % columns];
+        *column = column.max(words_width(words, 13.0, font, WIDEST));
+    }
+    widths
+}
+
+/// A table that is only looked at, such as in a reply still being written.
+fn rich_table<'a>(table: table::Table) -> El<'a> {
+    let rows: Vec<Vec<String>> = std::iter::once(table.header).chain(table.rows).collect();
+    let natural = natural_widths(
+        table.align.len(),
+        rows.iter().enumerate().flat_map(|(row, cells)| {
+            let font = if row == 0 {
+                bold()
+            } else {
+                iced::Font::DEFAULT
+            };
+            cells.iter().map(move |words| (words.as_str(), font))
+        }),
+    );
+    let count = rows.len();
+    grid(table.align, natural, count, move |row, column, width| {
+        let words = &rows[row][column];
+        let words = if row == 0 && !words.is_empty() {
+            format!("**{}**", words.replace("**", ""))
+        } else {
+            words.clone()
+        };
+        container(inline(&words, 13.0, TEXT))
+            .max_width(width)
+            .into()
+    })
 }
 
 /// The icon for one step an agent took.
@@ -3502,7 +3658,17 @@ fn selectable<'a>(
         Block::Text(_, marks) => marks.clone(),
         _ => Default::default(),
     };
-    iced::widget::text_editor(&part.content)
+    selectable_words(key, at, &part.content, marks, ink)
+}
+
+fn selectable_words<'a>(
+    key: u64,
+    at: usize,
+    content: &'a iced::widget::text_editor::Content,
+    marks: select::Marks,
+    ink: Ink,
+) -> iced::widget::TextEditor<'a, Painter, Message> {
+    iced::widget::text_editor(content)
         .on_action(move |action| Message::Select(key, at, action))
         .highlight_with::<Painter>((key, at, marks), mark_format)
         .size(ink.size)
@@ -3520,14 +3686,14 @@ fn selectable<'a>(
 }
 
 /// How wide plain words are when wrapped at `most`.
-fn words_width(words: &str, size: f32, most: f32) -> f32 {
+fn words_width(words: &str, size: f32, font: iced::Font, most: f32) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer, Text};
     let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
         content: words,
         bounds: iced::Size::new(most, f32::INFINITY),
         size: size.into(),
         line_height: text::LineHeight::default(),
-        font: iced::Font::DEFAULT,
+        font,
         align_x: text::Alignment::Default,
         align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,
@@ -3544,6 +3710,69 @@ fn copy_button<'a>(words: &str) -> El<'a> {
         .style(ghost(false))
         .on_press(Message::Copy(words.to_owned()))
         .into()
+}
+
+/// A table whose cells can each be selected and copied.
+fn selectable_table<'a>(
+    key: u64,
+    at: usize,
+    part: &'a select::Part,
+    align: &'a [Align],
+    rows: &'a [Vec<select::Cell>],
+    ink: Ink,
+) -> El<'a> {
+    // Bold and code are wider than plain words, so they are measured as such.
+    let font = |row: usize, (_, marks): &select::Cell| {
+        let has = |wanted: Mark| marks.iter().flatten().any(|(_, mark)| *mark == wanted);
+        if has(Mark::Code) {
+            iced::Font::MONOSPACE
+        } else if row == 0 || has(Mark::Bold) {
+            bold()
+        } else {
+            iced::Font::DEFAULT
+        }
+    };
+    let natural = natural_widths(
+        align.len(),
+        rows.iter().enumerate().flat_map(|(row, cells)| {
+            cells
+                .iter()
+                .map(move |cell| (cell.0.as_str(), font(row, cell)))
+        }),
+    );
+    grid(
+        align.to_vec(),
+        natural,
+        rows.len(),
+        move |row, column, width| {
+            let index = row * align.len() + column;
+            let cell = &rows[row][column];
+            // A right or centred cell is only as wide as its words, so that
+            // the table can place it.
+            let width = match align[column] {
+                Align::Left => width,
+                _ => words_width(&cell.0, ink.size, font(row, cell), width).min(width),
+            };
+            let ink = if row == 0 {
+                Ink {
+                    color: TEXT,
+                    font: bold(),
+                    ..ink
+                }
+            } else {
+                ink
+            };
+            selectable_words(
+                key,
+                select::cell_id(at, index),
+                &part.cells[index],
+                cell.1.clone(),
+                ink,
+            )
+            .width(width)
+            .into()
+        },
+    )
 }
 
 /// A message's blocks, selectable, with a Copy button on each code block.
@@ -3579,6 +3808,7 @@ fn chat_text<'a>(
             )
             .into(),
             Block::Text(..) => selectable(key, at, part, words).into(),
+            Block::Table(align, rows) => selectable_table(key, at, part, align, rows, words),
             Block::Code(code) => {
                 let ink = Ink {
                     size: 12.0,
@@ -3780,7 +4010,7 @@ fn message_view<'a>(
                         line_height: 1.3,
                     },
                 )
-                .width(words_width(&entry.text, 13.0, 394.0))
+                .width(words_width(&entry.text, 13.0, iced::Font::DEFAULT, 394.0))
                 .into(),
                 None => text(&entry.text)
                     .size(13)
