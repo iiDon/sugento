@@ -42,6 +42,8 @@ mod stream;
 mod style;
 mod table;
 mod ui;
+#[cfg(test)]
+mod ui_tests;
 mod update;
 mod usage;
 mod words;

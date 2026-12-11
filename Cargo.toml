@@ -51,3 +51,8 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+[dev-dependencies]
+# Headless UI tests: builds the real screen, clicks and types in it, and
+# shows no window.
+iced_test = "=0.14.0"
