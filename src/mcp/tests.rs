@@ -507,12 +507,9 @@ fn a_lead_ends_moves_and_reopens_a_card_through_tools() {
     end(&mut app, lead, &block);
     assert_eq!(told(&app, lead, "has already ended"), 0);
     assert_eq!(told(&app, lead, "has ended; use"), 0);
-    // It is told in one line each why they were left out.
-    assert_eq!(
-        told(&app, lead, "`finish_card` in the block was left out"),
-        1
-    );
-    assert_eq!(told(&app, lead, "`move_card` in the block was left out"), 1);
+    // It is told in one line why they were left out.
+    assert_eq!(told(&app, lead, "Left out of your block"), 1);
+    assert_eq!(told(&app, lead, "`finish_card`, `move_card`."), 1);
     let token = start(&mut app, lead);
     let back = json!({"card": card, "reason": "one more thing"});
     tool(&mut app, &token, "5", Tool::ReopenCard, back.clone()).unwrap();
@@ -626,6 +623,21 @@ fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
     // Showing steps is no last word.
     end(&mut app, worker, "");
     assert!(app.state.projects[0].agent(worker).unwrap().silent);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn many_repeats_in_the_block_are_one_line() {
+    let (mut app, folder) = app("repeats");
+    let (lead, _, card) = team(&mut app);
+    let token = start(&mut app, lead);
+    let moved = json!({"card": card, "column": "Checking"});
+    tool(&mut app, &token, "1", Tool::MoveCard, moved).unwrap();
+    let one = format!("{{\"do\":\"move_card\",\"card\":{card},\"column\":\"Building\"}}");
+    let block = format!("```sugento\n[{}]\n```", vec![one; 50].join(","));
+    end(&mut app, lead, &block);
+    assert_eq!(told(&app, lead, "Left out of your block"), 1);
+    assert_eq!(told(&app, lead, "`move_card` (50 times)"), 1);
     let _ = std::fs::remove_dir_all(folder);
 }
 

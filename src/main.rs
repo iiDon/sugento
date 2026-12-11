@@ -4058,12 +4058,8 @@ impl App {
                 let (skipped, found): (Vec<_>, Vec<_>) = found
                     .into_iter()
                     .partition(|action| used.iter().any(|u| did(u, action)));
-                for action in skipped {
-                    agent_note(
-                        &mut self.state.projects[pi],
-                        id,
-                        &dropped(&action, used.contains(&action)),
-                    );
+                if let Some(line) = dropped(&skipped) {
+                    agent_note(&mut self.state.projects[pi], id, &line);
                 }
                 let mut tasks = self.apply_actions(pi, id, found);
                 // A worker may just have opened a pull request: look right away.
@@ -5342,18 +5338,39 @@ fn did(used: &Action, wanted: &Action) -> bool {
     }
 }
 
-/// One plain line for an action of the block that was not carried out
-/// because a tool call of the turn already did it, or did it differently.
-fn dropped(action: &Action, same: bool) -> String {
-    let name = serde_json::to_value(action)
-        .ok()
-        .and_then(|value| value["do"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    if same {
-        format!("Your `{name}` in the block was not repeated: you already did it with the tool.")
-    } else {
-        format!("Your `{name}` in the block was left out: the tool call of this turn stands.")
+/// One plain line for the actions of the block that were not carried out
+/// because a tool call of the turn already did them, or did them differently:
+/// the first three kinds by name with how often, then how many more.
+fn dropped(actions: &[Action]) -> Option<String> {
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for action in actions {
+        let name = serde_json::to_value(action)
+            .ok()
+            .and_then(|value| value["do"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        match kinds.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((name, 1)),
+        }
     }
+    let more: usize = kinds.iter().skip(3).map(|(_, count)| count).sum();
+    let mut named: Vec<String> = kinds
+        .iter()
+        .take(3)
+        .map(|(name, count)| match count {
+            1 => format!("`{name}`"),
+            _ => format!("`{name}` ({count} times)"),
+        })
+        .collect();
+    if more > 0 {
+        named.push(format!("{more} more"));
+    }
+    (!actions.is_empty()).then(|| {
+        format!(
+            "Left out of your block: {}. A tool call of this turn already did that, or did it differently, and it stands.",
+            named.join(", ")
+        )
+    })
 }
 
 const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
