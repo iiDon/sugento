@@ -144,6 +144,10 @@ pub fn hold(app: &mut App, key: usize) {
 /// Keeps what the user is reading in place. The list counts its offset from the
 /// newest end, so it moves up by itself when something is added below.
 pub fn keep(app: &mut App) -> Task<Message> {
+    // The old view has a list of its own.
+    if app.state.old_chat {
+        return Task::none();
+    }
     let from_end = app.chat_rows.from_end;
     // At the newest end the list follows by itself.
     if from_end <= 1.0 || shown(app).is_none() {
@@ -618,7 +622,9 @@ pub fn log<'a>(
                 if let Some(entry) = said.entry
                     && let Some(asked) = &entry.question
                 {
-                    return question_card(&view.texts, agent.id, entry, asked, speaker);
+                    let words = question::text(entry);
+                    let words = view.texts.show(false, words, Default::default());
+                    return question_card(words, agent.id, entry, asked, speaker);
                 }
                 if said.kind == Kind::System {
                     return message::note(&view.texts, said);

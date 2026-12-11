@@ -16,6 +16,6 @@ mod view;
 mod window;
 
 pub use composer::{recall, view as composer};
-pub use text::Texts;
+pub use row::live_text;
 pub use view::{Event, extras, follow, hold, keep, log, sync, update};
 pub use window::{Key, View};
