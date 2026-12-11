@@ -201,7 +201,7 @@ pub fn archive(project: &mut Project, id: u64, away: bool) {
     }
 }
 
-fn record(card: &mut Card, text: String) {
+pub(crate) fn record(card: &mut Card, text: String) {
     let history = &mut card.marks.history;
     history.push(Entry { at: now(), text });
     let extra = history.len().saturating_sub(MAX_HISTORY);
@@ -467,6 +467,21 @@ mod tests {
     }
 
     #[test]
+    fn the_apps_own_moves_are_in_the_history() {
+        let (mut p, id, worker, _) = team();
+        p.agent_mut(worker).unwrap().busy = true;
+        p.refresh_cards();
+        let lines = card(&p, id).marks.history.len();
+        p.cards.iter_mut().find(|c| c.id == id).unwrap().merged = true;
+        p.refresh_cards();
+        p.refresh_cards();
+        let history = &card(&p, id).marks.history;
+        assert_eq!(history.len(), lines + 1);
+        let name = p.column_title(Kind::Shipped);
+        assert_eq!(history[lines].text, format!("moved to {name} by the app"));
+    }
+
+    #[test]
     fn a_newer_attempt_blocks_reopening() {
         let (mut p, id, _, lead) = team();
         finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
@@ -502,8 +517,14 @@ mod tests {
         p.refresh_cards();
         assert_eq!(p.column_for(card(&p, id)).unwrap().id, testing);
         let history = &card(&p, id).marks.history;
-        assert!(history[0].text.ends_with("tests started"));
-        assert!(history[0].text.starts_with("moved to Testing by "));
+        assert!(history.last().unwrap().text.ends_with("tests started"));
+        assert!(
+            history
+                .last()
+                .unwrap()
+                .text
+                .starts_with("moved to Testing by ")
+        );
         // A question to the user beats the lead's choice.
         let c = p.cards.iter_mut().find(|c| c.id == id).unwrap();
         c.marks.placed = Some(Placed {

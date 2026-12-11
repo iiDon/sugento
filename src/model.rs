@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::status;
+use crate::{card_tools, status};
 
 pub type AgentId = u64;
 /// Names one piece of mail in its project. Only the app gives them out.
@@ -861,6 +861,8 @@ impl Project {
                 self.column(placed.column)
                     .is_some_and(|at| column == placed.over || column == at.kind)
             });
+            let at = |card: &Card| self.column_for(card).map(|c| (c.id, c.name.clone()));
+            let before = at(&self.cards[index]);
             let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock:
             // not when it ends in Done, and not on the way back.
@@ -872,6 +874,18 @@ impl Project {
             card.kind = column;
             card.label = label;
             card.marks.placed = placed;
+            // The app's own moves go into the history too. Ending a card
+            // writes its own line.
+            let card = &self.cards[index];
+            let moved = self.column_for(card).filter(|to| {
+                card.marks.ended.is_none() && before.as_ref().is_some_and(|from| from.0 != to.id)
+            });
+            if let Some(name) = moved.map(|to| to.name.clone()) {
+                card_tools::record(
+                    &mut self.cards[index],
+                    format!("moved to {name} by the app"),
+                );
+            }
         }
         crate::metrics::observe(self, now());
     }
