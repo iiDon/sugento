@@ -3768,6 +3768,7 @@ impl App {
                     tree,
                     instructions,
                     pass,
+                    sent: Some(Instant::now()),
                 },
             );
             tasks.push(task);
@@ -3792,6 +3793,15 @@ impl App {
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
+        // The session line is not output: it comes before the model answers.
+        if matches!(
+            event,
+            RunEvent::Delta(_) | RunEvent::Text(_) | RunEvent::Tool(_) | RunEvent::Row(_)
+        ) && let Some(sent) = turn.sent.take()
+            && let Some(card) = project.cards.iter_mut().find(|c| c.worker == id)
+        {
+            card.metrics.answered(sent.elapsed());
+        }
         let Some(agent) = project.agent_mut(id) else {
             return Task::none();
         };
@@ -5088,6 +5098,8 @@ struct Turn {
     pass: Option<mcp::Pass>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
+    /// When the prompt was sent; taken at the first output.
+    sent: Option<Instant>,
 }
 
 /// Why an agent's process is stopped.
@@ -6171,6 +6183,28 @@ pub(crate) mod tests {
         assert!(added_lead(&app).is_none());
         assert_eq!(std::fs::read_to_string(work).unwrap(), "kept");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_first_output_of_a_turn_is_timed_once() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(worker, "go");
+        let number = app.turns[&(0, worker)].number;
+        let answered = |app: &App| app.state.projects[0].cards[0].metrics.answered;
+        let before = answered(&app);
+        let _ = app.on_run(0, worker, number, RunEvent::Session("s".to_owned()));
+        assert_eq!(answered(&app), before);
+        let _ = app.on_run(0, worker, number, RunEvent::Delta("a".to_owned()));
+        let _ = app.on_run(0, worker, number, RunEvent::Delta("b".to_owned()));
+        assert_eq!(answered(&app), before + 1);
     }
 
     #[test]
