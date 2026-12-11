@@ -17,9 +17,15 @@ fn spec(model: &str) -> ModelSpec {
 /// Keeps the agents in step with the cards the demo moves around, so each
 /// card's state matches its column.
 pub fn sync(project: &mut Project) {
-    for card in &project.cards {
+    for card in &mut project.cards {
         if let Some(agent) = project.agents.iter_mut().find(|a| a.id == card.worker) {
-            agent.busy = card.column == Column::Working && !agent.resume.paused();
+            if agent.resume.paused() {
+                let until = agent.resume.paused_until;
+                card.label =
+                    crate::status::State::Paused { until }.text(crate::resume::local_offset());
+                continue;
+            }
+            agent.busy = card.column == Column::Working;
             if agent.busy {
                 agent.activity = card.label.clone();
                 agent.error.clear();
@@ -75,7 +81,12 @@ fn add_states(project: &mut Project) {
             pr: None,
             column,
             label: String::new(),
-            updated: now().saturating_sub(600),
+            // The paused card stays put: the demo only moves older ones.
+            updated: if index == 4 {
+                now() + 3600
+            } else {
+                now().saturating_sub(600)
+            },
             needs_user: index == 0,
             needs_label: String::new(),
             done: index == 3,

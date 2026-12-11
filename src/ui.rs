@@ -1183,9 +1183,8 @@ fn sparks(
 /// The top bar of a project: its name, the two pages, the counts, the repo
 /// buttons and the tools. `width` is the room it has.
 fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> {
-    let count = |lane: Lane| project.cards.iter().filter(|c| c.column == lane).count();
-    // A narrow window drops the repo buttons first and then the counts,
-    // so nothing in the bar is ever squashed.
+    // A narrow window drops the repo buttons, so nothing in the bar is ever
+    // squashed.
     let repos_width = if project.repos.len() < 2 {
         0.0
     } else {
@@ -1202,26 +1201,6 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     } else {
         Space::new().width(0).height(0).into()
     };
-    let states = status::of_project(project);
-    let tint = if states.iter().any(Status::needs_you) {
-        RED
-    } else {
-        BLUE
-    };
-    let mut stats = row![
-        container(
-            text(status::summary(&states))
-                .size(12)
-                .color(tint)
-                .wrapping(text::Wrapping::None)
-        )
-        .padding([4, 10])
-        .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 9.0))
-    ]
-    .spacing(8);
-    if count(Lane::Ready) > 0 {
-        stats = stats.push(pill(format!("{} ready to ship", count(Lane::Ready)), GREEN));
-    }
     // A newer version is out: one click on this installs it. It shows
     // even when the project list, with its update card, is closed.
     let update: El<'a> = match &app.update {
@@ -1280,8 +1259,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         )
         .padding(3)
         .style(panel(PANEL, LINE, 12.0)),
-        // The status line is always there; a narrow window cuts it short.
-        container(stats).width(Fill).clip(true),
+        space::horizontal(),
         repos,
         update,
         // Show or hide the map with the orchestrator and team leads.
@@ -1321,6 +1299,35 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     ]
     .spacing(14)
     .align_y(Center))
+}
+
+/// The one line that says how the whole project is doing. It has a row of its
+/// own, so no window width cuts it off.
+fn status_line<'a>(project: &Project) -> El<'a> {
+    let states = status::of_project(project);
+    let tint = if states.iter().any(Status::needs_you) {
+        ORANGE
+    } else {
+        MUTED
+    };
+    let mut line = status::summary(&states);
+    let ready = states
+        .iter()
+        .filter(|s| matches!(s, Status::Done { ready: true }))
+        .count();
+    if ready > 0 {
+        line = format!("{line} · {ready} ready to ship");
+    }
+    container(
+        text(line)
+            .size(12)
+            .color(tint)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Fill)
+    .padding([7.0, PAD])
+    .clip(true)
+    .into()
 }
 
 fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
@@ -1420,7 +1427,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     } else {
         body.into()
     };
-    column![header, hline(), body]
+    column![header, hline(), status_line(project), hline(), body]
         .width(Fill)
         .height(Fill)
         .into()
