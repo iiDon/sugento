@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::card_design::{Step, StepState};
 use crate::card_tools::Outcome;
+use crate::column_actions::Spec;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -57,6 +58,40 @@ pub enum Action {
         why: String,
         #[serde(default)]
         github: Option<String>,
+    },
+    /// Orchestrator only: all the board's columns at once, in order.
+    SetColumns {
+        #[serde(default)]
+        columns: Vec<Spec>,
+    },
+    /// Orchestrator only: one more column, after another or at the end.
+    AddColumn {
+        #[serde(flatten)]
+        column: Spec,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// Orchestrator only. `column` is the name it has now.
+    RenameColumn {
+        column: String,
+        name: String,
+        #[serde(default)]
+        meaning: Option<String>,
+    },
+    /// Orchestrator only: after another column, or to the front.
+    MoveColumn {
+        column: String,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// Orchestrator only. Its cards move to a column of the same kind.
+    RemoveColumn { column: String },
+    /// Team leads only: ask the orchestrator for a new column.
+    SuggestColumn {
+        #[serde(flatten)]
+        spec: Spec,
+        #[serde(default)]
+        why: String,
     },
     /// A decision only the human can make.
     AskUser {
@@ -120,6 +155,12 @@ fn label(action: &Action) -> String {
         Action::AddRepo { name, .. } => format!("add repo: {name}"),
         Action::AskUser { .. } => "asked you".into(),
         Action::Done { .. } => "done".into(),
+        Action::SetColumns { .. } => "set the columns".into(),
+        Action::AddColumn { column, .. } => format!("added column: {}", column.name),
+        Action::RenameColumn { name, .. } => format!("renamed column: {name}"),
+        Action::MoveColumn { column, .. } => format!("moved column: {column}"),
+        Action::RemoveColumn { column } => format!("removed column: {column}"),
+        Action::SuggestColumn { spec, .. } => format!("suggested column: {}", spec.name),
         Action::FinishCard { card, outcome, .. } => {
             format!("ended card {card}: {}", outcome.word().to_lowercase())
         }
@@ -130,9 +171,11 @@ fn label(action: &Action) -> String {
     }
 }
 
-/// The chips for a reply: one for each action that could be read.
-pub fn chips(text: &str) -> Vec<String> {
-    parse(text).0.iter().map(label).collect()
+/// The chips for a reply: one for each action that could be read and that
+/// `shown` keeps.
+pub fn chips(text: &str, shown: impl Fn(&Action) -> bool) -> Vec<String> {
+    let actions = parse(text).0;
+    actions.iter().filter(|a| shown(a)).map(label).collect()
 }
 
 const OPEN: &str = "```sugento";
@@ -247,7 +290,7 @@ mod tests {
     fn a_block_becomes_chips() {
         let reply = "Ok.\n```sugento\n[{\"do\":\"tell\",\"to\":\"lead:web\",\"text\":\"x\"},{\"do\":\"spawn\",\"title\":\"Login page\",\"task\":\"x\"},{\"do\":\"report\",\"text\":\"x\"},{\"do\":\"ask_user\",\"text\":\"x\"},{\"do\":\"done\"},{\"do\":\"nonsense\"}]\n```";
         assert_eq!(
-            chips(reply),
+            chips(reply, |_| true),
             [
                 "told lead:web",
                 "started worker: Login page",
@@ -256,7 +299,7 @@ mod tests {
                 "done"
             ]
         );
-        assert!(chips("No block.").is_empty());
+        assert!(chips("No block.", |_| true).is_empty());
     }
 
     #[test]
@@ -285,7 +328,7 @@ mod tests {
         assert_eq!(actions.len(), 2);
         assert_eq!(errors.len(), 2);
         assert!(matches!(&actions[0], Action::SetSteps { card: None, steps } if steps.len() == 2));
-        assert_eq!(chips(reply), ["set steps", "updated step 1"]);
+        assert_eq!(chips(reply, |_| true), ["set steps", "updated step 1"]);
     }
 
     #[test]
@@ -293,7 +336,10 @@ mod tests {
         let reply = "```sugento\n[{\"do\":\"finish_card\",\"card\":3,\"outcome\":\"cancelled\",\"summary\":\"s\"},{\"do\":\"reopen_card\",\"card\":3,\"reason\":\"r\"},{\"do\":\"finish_card\",\"card\":3,\"outcome\":\"gone\",\"summary\":\"s\"}]\n```";
         let (actions, errors) = parse(reply);
         assert_eq!((actions.len(), errors.len()), (2, 1));
-        assert_eq!(chips(reply), ["ended card 3: cancelled", "reopened card 3"]);
+        assert_eq!(
+            chips(reply, |_| true),
+            ["ended card 3: cancelled", "reopened card 3"]
+        );
     }
 
     #[test]

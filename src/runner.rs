@@ -33,6 +33,8 @@ const SAFE_TOOLS: &str =
 pub struct TurnRequest {
     pub provider: Provider,
     pub model: String,
+    /// Empty: the tool's own default.
+    pub effort: String,
     pub cwd: PathBuf,
     pub session: Option<String>,
     pub prompt: String,
@@ -45,6 +47,8 @@ pub struct TurnRequest {
 pub enum RunEvent {
     /// The tool's session id; the next turn passes it back to continue the chat.
     Session(String),
+    /// Whether the tool is connected to Sugento's MCP server (Claude only).
+    Tools(bool),
     /// A few words of a message that is still being written.
     Delta(String),
     /// A finished piece of text the agent wrote.
@@ -122,7 +126,8 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
     }
 }
 
-async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
+/// The command of a turn, ready to be started.
+fn command_for(request: &TurnRequest) -> (&'static str, Command) {
     let (program, mut command) = match request.provider {
         Provider::Claude => ("claude", claude_command(request)),
         Provider::Codex => ("codex", codex_command(request)),
@@ -144,7 +149,11 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     if request.provider != Provider::Codex || request.full_access {
         command.envs(build_cache::vars(&request.cwd));
     }
+    (program, command)
+}
 
+async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
+    let (program, mut command) = command_for(request);
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
             "Could not start `{program}` in {}: {error}",
@@ -196,6 +205,9 @@ fn claude_command(request: &TurnRequest) -> Command {
     if !request.model.is_empty() {
         command.args(["--model", &request.model]);
     }
+    if !request.effort.is_empty() {
+        command.args(["--effort", &request.effort]);
+    }
     if let Some(session) = &request.session {
         command.args(["--resume", session]);
     }
@@ -213,7 +225,9 @@ fn claude_command(request: &TurnRequest) -> Command {
         // Strict: only Sugento's own server, none of the user's or the repo's.
         command.args(["--strict-mcp-config", "--permission-prompts", "none"]);
         // Takes several values, so only a flag may come after it.
-        command.arg("--mcp-config").arg(&attach.config);
+        command.arg("--mcp-config");
+        // With the same name the later file wins, so ours goes last.
+        command.args(&attach.project).arg(&attach.config);
     }
     command
 }
@@ -227,6 +241,10 @@ fn codex_command(request: &TurnRequest) -> Command {
     command.args(["--json", "--skip-git-repo-check"]);
     if !request.model.is_empty() {
         command.args(["-m", &request.model]);
+    }
+    if !request.effort.is_empty() {
+        let setting = format!("model_reasoning_effort=\"{}\"", request.effort);
+        command.args(["-c", &setting]);
     }
     if request.full_access {
         command.arg("--dangerously-bypass-approvals-and-sandbox");
@@ -377,6 +395,14 @@ fn read_claude(
     {
         pending.push_back(RunEvent::Session(id.to_owned()));
     }
+    if value["type"] == "system" && value["subtype"] == "init" {
+        let connected = value["mcp_servers"].as_array().is_some_and(|servers| {
+            servers
+                .iter()
+                .any(|s| s["name"] == mcp::NAME && s["status"] == "connected")
+        });
+        pending.push_back(RunEvent::Tools(connected));
+    }
     if let Some(tokens) = metrics::claude_usage(value) {
         pending.push_back(RunEvent::Usage {
             tokens,
@@ -464,6 +490,13 @@ fn describe_tool(name: &str, input: &Value) -> String {
             let command = input["command"].as_str().unwrap_or_default();
             format!("Running {}", short(command, 40))
         }
+        "mcp__sugento__send" => {
+            let to = input["to"].as_str().unwrap_or_default();
+            format!("Telling {}", short(to, 40))
+        }
+        "mcp__sugento__report_done" => "Reporting the task".to_owned(),
+        "mcp__sugento__check_mail" => "Reading messages".to_owned(),
+        "mcp__sugento__ask" => "Asking you".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -484,8 +517,42 @@ mod tests {
     use crate::model::Who;
     use iced::futures::StreamExt;
 
-    /// Talks to the real Claude Code tool, so it is skipped by default.
-    /// Run it with `cargo test -- --ignored`.
+    #[test]
+    fn our_server_is_named_last_and_no_token_is_inherited() {
+        let folder = std::env::temp_dir().join(format!("sugento-order-{}", std::process::id()));
+        let (server, _listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let mut pass = server.pass(owner, crate::model::Role::Chief).unwrap();
+        pass.add_project("{}").unwrap();
+        let attach = pass.attach();
+        let request = TurnRequest {
+            provider: Provider::Claude,
+            model: String::new(),
+            effort: String::new(),
+            cwd: folder.clone(),
+            session: None,
+            prompt: String::new(),
+            full_access: true,
+            mcp: Some(attach.clone()),
+        };
+        let (_, command) = command_for(&request);
+        let command = command.as_std();
+        let args: Vec<_> = command.get_args().collect();
+        let at = args.iter().position(|a| *a == "--mcp-config").unwrap();
+        let files = [attach.project.unwrap(), attach.config];
+        assert_eq!(args[at + 1..], files.map(|f| f.into_os_string()));
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "SUGENTO_TOKEN" && value.is_none())
+        );
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     fn claude_events(lines: &[&str]) -> (Vec<RunEvent>, Option<String>) {
         let (mut pending, mut error) = (VecDeque::new(), None);
         for line in lines {
@@ -494,6 +561,33 @@ mod tests {
             }
         }
         (pending.into(), error)
+    }
+
+    #[test]
+    fn the_effort_reaches_claude_and_codex() {
+        let args = |effort: &str, build: fn(&TurnRequest) -> Command| {
+            let request = TurnRequest {
+                provider: Provider::Claude,
+                model: String::new(),
+                effort: effort.to_owned(),
+                cwd: std::env::temp_dir(),
+                session: None,
+                prompt: String::new(),
+                full_access: true,
+                mcp: None,
+            };
+            build(&request)
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(args("high", claude_command).contains("--effort high"));
+        assert!(!args("", claude_command).contains("--effort"));
+        let setting = "-c model_reasoning_effort=\"high\"";
+        assert!(args("high", codex_command).contains(setting));
+        assert!(!args("", codex_command).contains("model_reasoning_effort"));
     }
 
     /// The live rows add to the chat; they must not change what is saved.
@@ -572,6 +666,8 @@ mod tests {
         assert!(crate::resume::limit(&error, true, 1_800_000_000, 0).is_some());
     }
 
+    /// Talks to the real Claude Code tool, so it is skipped by default.
+    /// Run it with `cargo test -- --ignored`.
     #[test]
     #[ignore = "uses the real claude tool and a few tokens"]
     fn a_real_turn_gives_a_session_text_and_a_clean_finish() {
@@ -584,6 +680,7 @@ mod tests {
                 TurnRequest {
                     provider: Provider::Claude,
                     model: "haiku".to_owned(),
+                    effort: String::new(),
                     cwd: std::env::temp_dir(),
                     session: None,
                     prompt: "Reply with exactly: pong".to_owned(),
@@ -615,11 +712,14 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("sugento-real-mcp-{}", std::process::id()));
         let (server, listener) = mcp::Server::bind(folder.clone()).unwrap();
         let pass = server
-            .pass(mcp::Owner {
-                project: 0,
-                agent: 1,
-                turn: 1,
-            })
+            .pass(
+                mcp::Owner {
+                    project: 0,
+                    agent: 1,
+                    turn: 1,
+                },
+                crate::model::Role::Lead { repo: 0 },
+            )
             .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -634,6 +734,7 @@ mod tests {
                 TurnRequest {
                     provider: Provider::Claude,
                     model: "haiku".to_owned(),
+                    effort: String::new(),
                     cwd: std::env::temp_dir(),
                     session: None,
                     prompt: "Call the mcp__sugento__whoami tool, then run the shell command \
@@ -656,6 +757,7 @@ mod tests {
             })
             .collect();
         println!("{said}");
+        assert!(events.iter().any(|e| matches!(e, RunEvent::Tools(true))));
         assert!(said.contains("tester-4711"), "{said}");
         assert!(matches!(
             events.last(),

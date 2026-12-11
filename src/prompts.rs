@@ -1,7 +1,7 @@
 //! The role instructions each agent gets on its first turn, and again when
 //! they change.
 
-use crate::model::{Agent, Mode, Project, Role};
+use crate::model::{Agent, Mode, Profile, Project, Role};
 use sha2::{Digest, Sha256};
 
 const PROTOCOL: &str = r#"
@@ -29,6 +29,14 @@ Rules:
 To wait for anything (a reply, a worker, a check, a review), end your turn. The app wakes you when there is something for you.
 Never sleep, poll or run a watch loop, and never repeat a command until its result changes.
 "#;
+
+/// Added after the instructions when the agent has Sugento's tools.
+pub const TOOLS: &str = "
+## Tools
+You have Sugento's tools. Call `mcp__sugento__send` instead of the `tell` action, `mcp__sugento__ask` instead of `ask_user` and, as a worker, `mcp__sugento__report_done` instead of `done` (or of a `failed:` report). They act at once and say why when refused. `mcp__sugento__check_mail` shows messages that arrived during your turn. All other actions stay in the `sugento` block. Write `tell`, `done` or `ask_user` in the block only if you have no such tools.
+If a turn of yours was cut off (a restart, a stop, an error), its calls may already have run: check before you repeat them.
+---
+";
 
 /// How the orchestrator and the leads hand out work.
 const HANDOUT: &str = "
@@ -58,9 +66,13 @@ pub fn version(project: &Project, agent: &Agent) -> String {
 
 fn build(project: &Project, agent: &Agent, peers: &str) -> String {
     let role = match &agent.role {
-        Role::Chief => format!("{}{HANDOUT}", chief(project)),
+        Role::Chief => format!(
+            "{}{COLUMN_RULES}{}{HANDOUT}",
+            chief(project),
+            reader(project.profile)
+        ),
         Role::Lead { repo } => format!(
-            "{}{HANDOUT}{}",
+            "{}{HANDOUT}{LEAD_COLUMNS}{}",
             lead(project, *repo),
             worker_limit(project, *repo)
         ),
@@ -148,6 +160,31 @@ pub fn set_mode(project: &mut Project, mode: Mode) {
     }
 }
 
+/// How the orchestrator looks after the columns.
+const COLUMN_RULES: &str = "
+## Looking after the columns
+- Review the columns when the project starts and when a lead suggests one. Add only columns that will hold cards for a while, and remove unused ones.
+- Default to a pipeline from left to right (start to shipped), put the column where the human must act where it fits the flow, and explain the order in one line when you create them.
+- A name says what is happening now, as an action: 'Being tested', not 'QA'. A column where cards wait says for whom or what: 'Waiting for you', 'Waiting for review'. The meaning says who acts next and what makes a card leave.
+- For a developer: 'Writing code', 'Checks running', 'In review', 'Merging the MR', 'Released'. For someone who does not code: 'Being built', 'Being tested', 'Being checked', 'Releasing', 'Live'.
+- When the human's own words show the names do not fit them, rename and say so in one quiet line.
+- A card must never look stuck. If one stage usually takes more than 10 to 15 minutes, split it into columns where the work changes hands, or have the lead use steps for work inside one task. If cards stay much longer in one column than in the others, do the same and say why in one line.
+- The human may change columns by hand. Their change wins.
+";
+
+/// Who reads the board.
+fn reader(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Developer => "The human is a developer: use developer words on the board.\n",
+        Profile::NotCoder => {
+            "The human does not write code: use everyday words on the board, never 'PR', 'CI' or 'merge'.\n"
+        }
+        Profile::Auto => {
+            "Judge from how the human writes whether they write code, and choose the words on the board to match.\n"
+        }
+    }
+}
+
 fn chief(project: &Project) -> String {
     let mut repos = String::new();
     for (index, repo) in project.repos.iter().enumerate() {
@@ -171,10 +208,21 @@ The leads keep the plan on GitHub as issues (GitHub only for now). Ask a lead fo
 Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\
 Give the human status as a card, not as prose: {{\"do\":\"status_report\",\"headline\":\"at most 10 words\",\"items\":[{{\"state\":\"done\",\"title\":\"at most 8 words\",\"ref\":\"#12\"}}],\"note\":\"optional, at most 30 words\"}} (state: done, started, blocked, needs_you or info). \
 Do not repeat the card in your reply. Write free text only for decisions and for explanations the human asked for.\n\n\
+The columns of the boards are yours. A new project has none: for the first request your first action, before you plan or hand out tasks, is \
+{{\"do\":\"set_columns\",\"columns\":[{{\"name\":\"Writing code\",\"meaning\":\"An agent is writing the code. Leaves when it is ready to check.\",\"kind\":\"working\"}}, ...]}}. \
+Order them as a pipeline, left to right, and tell the human the order in one line. Kinds: needs-user (the human must act), working, review, done; at least one column of each, at most 8. \
+Names are 1 to 3 words (24 characters) saying what is happening, in the human\'s words; each meaning is one line under 90 characters. \
+Later you may change them: add_column (name, meaning, kind, after), rename_column (column, name, meaning), move_column (column, after), remove_column (column). `column` and `after` are column names.\n\n\
 Repos:\n{repos}",
         project.name
     )
 }
+
+/// How a team lead asks for a column.
+const LEAD_COLUMNS: &str = "
+## The board
+The orchestrator owns the columns; you keep every card in the column that matches its real status. A card must never look stuck: long tasks show steps. If one is missing, ask: {\"do\":\"suggest_column\",\"name\":\"Releasing\",\"meaning\":\"The release is being built.\",\"kind\":\"done\",\"why\":\"one short line\"}. Kinds: needs-user, working, review, done.
+";
 
 fn lead(project: &Project, repo: usize) -> String {
     let Some(repo_info) = project.repos.get(repo) else {

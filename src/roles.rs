@@ -40,6 +40,9 @@ pub enum Verb {
     SetSteps,
     UpdateStep,
     AddRepo,
+    /// Any change to the board's columns.
+    Columns,
+    SuggestColumn,
     FinishCard,
     ReopenCard,
     MoveCard,
@@ -58,6 +61,12 @@ impl Verb {
             Action::SetSteps { .. } => Self::SetSteps,
             Action::UpdateStep { .. } => Self::UpdateStep,
             Action::AddRepo { .. } => Self::AddRepo,
+            Action::SetColumns { .. }
+            | Action::AddColumn { .. }
+            | Action::RenameColumn { .. }
+            | Action::MoveColumn { .. }
+            | Action::RemoveColumn { .. } => Self::Columns,
+            Action::SuggestColumn { .. } => Self::SuggestColumn,
             Action::FinishCard { .. } => Self::FinishCard,
             Action::ReopenCard { .. } => Self::ReopenCard,
             Action::MoveCard { .. } => Self::MoveCard,
@@ -81,7 +90,7 @@ use Reach::{No, OwnCard, OwnRepo, Yes};
 
 /// Columns: orchestrator, team lead, worker.
 #[rustfmt::skip]
-pub const MAY: [(Verb, [Reach; 3]); 13] = [
+pub const MAY: [(Verb, [Reach; 3]); 15] = [
     (Verb::Tell,       [Yes, Yes,     Yes]),
     (Verb::AskUser,    [Yes, Yes,     Yes]),
     (Verb::Report,     [No,  Yes,     OwnCard]),
@@ -91,6 +100,8 @@ pub const MAY: [(Verb, [Reach; 3]); 13] = [
     (Verb::SetSteps,   [Yes, OwnRepo, OwnCard]),
     (Verb::UpdateStep, [Yes, OwnRepo, OwnCard]),
     (Verb::AddRepo,    [Yes, No,      No]),
+    (Verb::Columns,    [Yes, No,      No]),
+    (Verb::SuggestColumn, [No, Yes,   No]),
     (Verb::FinishCard, [Yes, OwnRepo, No]),
     (Verb::ReopenCard, [Yes, OwnRepo, No]),
     (Verb::MoveCard,   [Yes, OwnRepo, No]),
@@ -133,6 +144,10 @@ pub fn may(role: &Role, verb: Verb) -> Result<(), &'static str> {
         Verb::Spawn => "Only team leads can start workers.",
         Verb::Queue => "Only team leads can queue tasks.",
         Verb::AddRepo => "Only the orchestrator can add a repo.",
+        Verb::Columns => {
+            "Only the orchestrator changes the columns. A team lead may `suggest_column`."
+        }
+        Verb::SuggestColumn => "Only team leads suggest columns.",
         Verb::Done => "Only workers use `done`.",
         Verb::FinishCard | Verb::ReopenCard | Verb::MoveCard => {
             "Only team leads and the orchestrator move, end or reopen cards."
@@ -174,6 +189,8 @@ mod tests {
             (Verb::SetSteps, Yes, OwnRepo, OwnCard),
             (Verb::UpdateStep, Yes, OwnRepo, OwnCard),
             (Verb::AddRepo, Yes, No, No),
+            (Verb::Columns, Yes, No, No),
+            (Verb::SuggestColumn, No, Yes, No),
             (Verb::FinishCard, Yes, OwnRepo, No),
             (Verb::ReopenCard, Yes, OwnRepo, No),
             (Verb::MoveCard, Yes, OwnRepo, No),

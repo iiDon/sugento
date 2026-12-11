@@ -7,9 +7,11 @@
 
 mod actions;
 mod add_repo;
+mod board;
 mod card_design;
 mod card_tools;
 mod chatlog;
+mod column_actions;
 mod demo;
 mod events;
 mod github;
@@ -23,6 +25,7 @@ mod model;
 mod outbox;
 mod paste;
 mod plan_cache;
+mod plan_view;
 mod prompts;
 mod question;
 mod queue;
@@ -51,6 +54,7 @@ use std::time::{Duration, Instant};
 use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
+use card_tools::Outcome;
 use model::{
     Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Provider, Repo, Role, State,
     Who,
@@ -117,6 +121,15 @@ fn tint_title_bar(_window: &dyn iced::window::Window) {}
 
 /// The board view's resting place: the boards in the window, the empty
 /// room out of sight.
+/// The tick at which `--demo --born` sets the columns up.
+const BORN_TICK: u64 = 300;
+
+/// The value that follows `name` on the command line.
+fn argument(name: &str) -> Option<String> {
+    let mut args = std::env::args().skip_while(move |arg| arg != name);
+    args.nth(1)
+}
+
 fn home(skip: f32) -> iced::widget::scrollable::AbsoluteOffset {
     iced::widget::scrollable::AbsoluteOffset {
         x: SLACK.0,
@@ -305,6 +318,31 @@ pub enum Side {
 /// The name of the scrolling area that holds the map and the boards.
 pub const BOARD: &str = "board";
 
+/// How a card left its column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Left {
+    /// To another column: it shrinks into a spark and flies there.
+    Moved,
+    /// Merged: it celebrates in its place.
+    Shipped,
+    /// Its lead ended it: it shows the outcome in its place, then flies on.
+    Ended(Outcome),
+    /// Taken off the board: it shrinks away.
+    Removed,
+}
+
+impl Left {
+    /// Seconds an ended card stays to show its outcome before it leaves.
+    /// A failed or cancelled one is calmer and shorter.
+    pub fn hold(self) -> f32 {
+        match self {
+            Left::Ended(Outcome::Success) => 1.1,
+            Left::Ended(_) => 0.9,
+            _ => 0.0,
+        }
+    }
+}
+
 /// A card that just left a column: its outline fades away there.
 pub struct Ghost {
     project: usize,
@@ -312,8 +350,7 @@ pub struct Ghost {
     column: u64,
     /// The column it went to; `None` when the card was taken off the board.
     to: Option<u64>,
-    /// The card was just merged or ended: it celebrates where it was.
-    shipped: bool,
+    how: Left,
     card: u64,
     /// When the card last changed before it left, which decides its place
     /// in the old column.
@@ -326,6 +363,8 @@ pub struct Ghost {
 const GHOST: Duration = Duration::from_millis(1750);
 /// Seconds a card takes to slide into a new column.
 const ARRIVE: f32 = 0.5;
+/// The tick at which `--demo --ended` ends its cards.
+const END_AT: u64 = 240;
 
 /// The new-project form.
 pub struct Form {
@@ -334,8 +373,6 @@ pub struct Form {
     pub chief: String,
     pub workers: String,
     pub full_access: bool,
-    /// Whether the model and access settings are shown.
-    pub advanced: bool,
     pub error: Option<String>,
     /// Which setup step is on screen: tools, repos, team, first task.
     pub step: usize,
@@ -355,7 +392,6 @@ impl Default for Form {
             chief: "claude:fable".to_owned(),
             workers: "claude:haiku, claude:sonnet".to_owned(),
             full_access: false,
-            advanced: false,
             error: None,
             step: 0,
             checks: vec![setup::RepoCheck::Empty],
@@ -376,6 +412,10 @@ pub struct Settings {
     pub repo_names: BTreeMap<usize, String>,
     /// The delete button was pressed once; the next press deletes.
     pub confirm_delete: bool,
+    /// Column names being typed, by column id, until the user saves them.
+    pub column_names: BTreeMap<u64, String>,
+    /// The reset button was pressed once; the next press resets.
+    pub confirm_reset: bool,
     /// Which page of the settings is open.
     pub page: usize,
 }
@@ -404,10 +444,14 @@ pub enum Message {
     SetName(String),
     SetRepoName(usize, String),
     SaveRepoName(usize),
-    SetChief(String),
-    SetWorkers(String),
     SaveSettings,
     ToggleAccess,
+    /// Whether workers also get their repo's `.mcp.json`.
+    ToggleProjectTools,
+    /// The user's yes to a repo's `.mcp.json`: the repo folder and SHA-256.
+    ApproveMcp(PathBuf, String),
+    /// Show all of a long `.mcp.json` before it can be approved: its hash.
+    ShowMcp(String),
     SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once.
@@ -445,9 +489,7 @@ pub enum Message {
     FormBrowse(usize),
     FormBrowsed(usize, Option<PathBuf>),
     FormChief(String),
-    FormWorkers(String),
     FormToggleAccess,
-    FormToggleAdvanced,
     FormCreate,
     FormCancel,
     FormStep(usize),
@@ -471,6 +513,12 @@ pub enum Message {
     Wheel(f32),
     /// The cards of one column (repo, column) were scrolled this far down.
     LaneScrolled(usize, u64, f32),
+    /// Collapse a column (`true`) or open it again.
+    FoldColumn(u64, bool),
+    /// Scroll the boards sideways to here.
+    JumpTo(f32),
+    /// Turn board animations off or on.
+    ToggleMotion,
     /// Open a page of the settings.
     SettingsPage(usize),
     /// Pick the model of the orchestrator and leads; saved at once.
@@ -508,14 +556,15 @@ pub enum Message {
     ToggleTree,
     /// A screen frame passed while something slides; only redraws.
     Frame,
-    /// The issue filter changed.
-    IssueFilter(String),
-    /// Show the open (false) or the closed (true) issues.
-    IssueTab(bool),
-    /// Fold or unfold an issue's sub-issues.
-    ToggleIssue(usize, u64),
-    /// Show a tool's models in a model picker (picker, tool).
-    ModelTool(usize, usize),
+    /// A filter, grouping or issue on the Plan tab was picked.
+    Plan(plan_view::Msg),
+    /// Show or fold the older cards of a done column.
+    ToggleOlder(u64),
+    /// Show or hide the archive under a done column.
+    ToggleArchive(u64),
+    ArchiveSearch(String),
+    /// The user puts a finished card away, or brings it back.
+    ArchiveCard(u64, bool),
     /// The model search changed.
     ModelSearch(String),
     /// The look for a newer release came back.
@@ -546,11 +595,19 @@ pub enum Message {
     Copy(String),
     /// The mouse or keys moved in a message's text (message, block).
     Select(u64, usize, iced::widget::text_editor::Action),
-    LaneTitle(usize, String),
+    /// A column's name as the user types it, by column id.
+    LaneTitle(u64, String),
+    LaneRename(u64),
     /// Move a column one place left (-1) or right (1).
     LaneMove(usize, i32),
     LaneToggle(usize),
     LanesReset,
+    /// The user's Remove button on a column.
+    LaneRemove(usize),
+    /// The user adds a column of this kind.
+    LaneAdd(Kind),
+    /// Developer, not a coder, or let the AI decide.
+    SetProfile(model::Profile),
     /// Open a web page in the user's browser.
     Open(String),
     SelectAgent(AgentId),
@@ -642,8 +699,6 @@ pub struct App {
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
     last_frame: Instant,
-    /// The tool each model picker shows (0: orchestrator, 1: workers).
-    pub model_tool: [Option<usize>; 2],
     /// The words typed into the model search.
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
@@ -653,12 +708,14 @@ pub struct App {
     pub issues: HashMap<usize, Vec<github::Issue>>,
     /// Saved issues, and what is being asked of GitHub right now.
     pub plan: plan_cache::Plan,
-    /// The words typed into the issue filter.
-    pub issue_filter: String,
-    /// True to list closed issues instead of open ones.
-    pub issues_closed: bool,
-    /// Issues whose sub-issues are unfolded: (repo, number).
-    pub issues_open: std::collections::HashSet<(usize, u64)>,
+    /// What the user picked on the Plan tab.
+    pub plan_view: plan_view::View,
+    /// Done columns that show their older cards: project and column.
+    older_open: std::collections::HashSet<(usize, u64)>,
+    /// Done columns that show their archive: project and column.
+    archive_open: std::collections::HashSet<(usize, u64)>,
+    /// What is typed to find an archived card.
+    pub archive_search: String,
     /// False when the open project's list of repos is folded away.
     pub tree_open: bool,
     /// How far that list is unfolded (0 to 1), while it slides.
@@ -671,9 +728,11 @@ pub struct App {
     board_at: iced::widget::scrollable::AbsoluteOffset,
     /// What the middle showed at the last tick; when it changes, the board
     /// view goes back to its resting place.
-    view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool)>,
+    view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool, bool)>,
     /// The column every card was in at the last look, to notice moves.
     seen: HashMap<(usize, u64), (u64, Kind)>,
+    /// Columns that are coming, going or moving.
+    pub motion: board::Motion,
     /// Repo and title of every card on the boards, so a card that is taken
     /// away can still fade out where it was.
     faces: HashMap<(usize, u64), (usize, String, u64)>,
@@ -697,8 +756,18 @@ pub struct App {
     pub watch: heartbeat::Watch,
     /// `--demo`: sample data, nothing runs and nothing is saved.
     demo: bool,
+    /// `--demo --born`: the columns still to be set up.
+    born_later: Vec<model::BoardColumn>,
     /// The MCP server, when it is switched on (`SUGENTO_MCP=1`).
     mcp: Option<mcp::Server>,
+    /// The last save did not reach the disk.
+    save_failed: std::cell::Cell<bool>,
+    /// Hashes of long files whose whole text is shown.
+    mcp_shown: std::collections::HashSet<String>,
+    /// Repo folders whose `.mcp.json` waits for the user's yes.
+    mcp_asks: std::collections::BTreeMap<PathBuf, mcp::project::Ask>,
+    /// Agents woken to use their tools, so that is not done twice in a row.
+    nudged: std::collections::HashSet<(usize, AgentId)>,
 }
 
 impl App {
@@ -748,6 +817,7 @@ impl App {
             pulses: Vec::new(),
             births: Vec::new(),
             ghosts: Vec::new(),
+            motion: board::Motion::default(),
             cursor: None,
             panning: false,
             grabbed: None,
@@ -760,15 +830,15 @@ impl App {
             checked: false,
             update_error: None,
             last_frame: Instant::now(),
-            model_tool: [None, None],
             model_search: String::new(),
             cancel_ask: None,
             page: Page::Board,
             issues: HashMap::new(),
             plan: plan_cache::Plan::default(),
-            issue_filter: String::new(),
-            issues_closed: false,
-            issues_open: std::collections::HashSet::new(),
+            plan_view: plan_view::View::default(),
+            older_open: std::collections::HashSet::new(),
+            archive_open: std::collections::HashSet::new(),
+            archive_search: String::new(),
             tree_open: true,
             tree: 1.0,
             lane_at: HashMap::new(),
@@ -789,7 +859,12 @@ impl App {
             missing: HashMap::new(),
             looking: false,
             demo,
+            born_later: Vec::new(),
             mcp: None,
+            save_failed: Default::default(),
+            mcp_asks: Default::default(),
+            mcp_shown: Default::default(),
+            nudged: Default::default(),
         };
         // Before any turn starts, so each one gets its tools.
         let serving = app.start_mcp();
@@ -822,7 +897,6 @@ impl App {
         // `--ended` shows cards that a lead ended, one for each outcome, on the
         // board without the map and the side panes, so the done column fits.
         if demo && std::env::args().any(|arg| arg == "--ended") {
-            demo::end_cards(&mut app.state.projects[0]);
             (app.state.show_map, app.state.chat_open) = (false, false);
             app.state.sidebar_open = false;
         }
@@ -837,6 +911,21 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--closed") {
             app.selected = demo::close_one(&mut app.state.projects[0]);
+        }
+        // `--columns <n>` gives the demo n columns; `--born` starts it with
+        // none and sets them up after a moment.
+        if demo && let Some(count) = argument("--columns").and_then(|n| n.parse().ok()) {
+            demo::columns(&mut app.state.projects[0], count);
+        }
+        // `--folded` collapses the second column.
+        if demo
+            && std::env::args().any(|arg| arg == "--folded")
+            && let Some(column) = app.state.projects[0].columns.get_mut(1)
+        {
+            column.folded = Some(true);
+        }
+        if demo && std::env::args().any(|arg| arg == "--born") {
+            app.born_later = std::mem::take(&mut app.state.projects[0].columns);
         }
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
@@ -863,6 +952,7 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--plan") {
             let _ = app.update(Message::ShowPage(Page::Plan));
+            demo::plan_options(&mut app);
         }
         if demo && std::env::args().any(|arg| arg == "--manage") {
             if let Some(id) = app.selected {
@@ -1046,8 +1136,13 @@ impl App {
 
     fn save(&self) {
         if !self.demo {
-            store::save(&self.state);
+            self.save_failed.set(!store::save(&self.state));
         }
+    }
+
+    /// Is Sugento's MCP server running?
+    pub fn has_tools(&self) -> bool {
+        self.mcp.is_some()
     }
 
     pub fn project(&self) -> Option<&Project> {
@@ -1101,6 +1196,8 @@ impl App {
             saved: false,
             repo_names: BTreeMap::new(),
             confirm_delete: false,
+            column_names: BTreeMap::new(),
+            confirm_reset: false,
             page: 0,
         };
         change(&mut settings);
@@ -1127,9 +1224,18 @@ impl App {
         (seconds / TICK.as_secs_f32()).round() as u64
     }
 
-    /// Where the board view rests.
+    /// Where the board view rests. The plain board has no room around it.
     fn home(&self) -> iced::widget::scrollable::AbsoluteOffset {
-        home(0.0)
+        if self.state.show_map {
+            home(0.0)
+        } else {
+            iced::widget::scrollable::AbsoluteOffset::default()
+        }
+    }
+
+    /// How far the boards are scrolled sideways.
+    pub fn board_x(&self) -> f32 {
+        self.board_at.x
     }
 
     /// True while a side pane or the repo list is still sliding.
@@ -1223,12 +1329,7 @@ impl App {
     /// Cards that just left this column of this repo: id, the time that
     /// decides its place, title, seconds since it left, and whether it is
     /// on its way to another column.
-    #[allow(clippy::type_complexity)]
-    pub fn ghosts(
-        &self,
-        repo: usize,
-        column: u64,
-    ) -> Vec<(u64, u64, String, f32, Option<u64>, bool)> {
+    pub fn ghosts(&self, repo: usize, column: u64) -> Vec<(u64, u64, String, f32, Left)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1239,8 +1340,7 @@ impl App {
                     g.updated,
                     g.title.clone(),
                     g.at.elapsed().as_secs_f32(),
-                    g.to,
-                    g.shipped,
+                    g.how,
                 )
             })
             .collect()
@@ -1288,17 +1388,31 @@ impl App {
             .collect()
     }
 
+    /// Does this done column of the open project show its older cards?
+    pub fn older_shown(&self, column: u64) -> bool {
+        let current = self.state.current;
+        current.is_some_and(|project| self.older_open.contains(&(project, column)))
+    }
+
+    /// Does this done column of the open project show its archive?
+    pub fn archive_shown(&self, column: u64) -> bool {
+        let current = self.state.current;
+        current.is_some_and(|project| self.archive_open.contains(&(project, column)))
+    }
+
     /// Cards on their way to another column: repo, from, to, the card, how
-    /// far the spark has flown and how far the card has opened (0 to 1).
-    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32)> {
+    /// far the spark has flown and how far the card has opened (0 to 1), and
+    /// how it left.
+    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32, Left)> {
         let current = self.state.current;
         self.ghosts
             .iter()
             .filter(|g| Some(g.project) == current)
             .filter_map(|g| {
-                let t = g.at.elapsed().as_secs_f32();
-                // A shipped card celebrates in its place instead of flying.
-                if g.shipped {
+                // A merged card celebrates in its place instead of flying,
+                // and an ended one flies once it showed its outcome.
+                let t = g.at.elapsed().as_secs_f32() - g.how.hold();
+                if matches!(g.how, Left::Shipped | Left::Removed) || t < 0.0 {
                     return None;
                 }
                 Some((
@@ -1308,25 +1422,29 @@ impl App {
                     g.card,
                     ((t - SHRINK) / HOP).clamp(0.0, 1.0),
                     ((t - SHRINK - HOP) / ARRIVE).clamp(0.0, 1.0),
+                    g.how,
                 ))
             })
             .collect()
     }
 
-    /// Cards that were just merged: repo, the column they were in, the card
-    /// and how far the celebration has come (0 to 1).
+    /// Cards that were just merged or ended with success: repo, the column
+    /// they were in, the card and how far the celebration has come (0 to 1).
     pub fn cheers(&self) -> Vec<(usize, u64, u64, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
-            .filter(|g| Some(g.project) == current && g.shipped)
-            .map(|g| {
-                (
-                    g.repo,
-                    g.column,
-                    g.card,
-                    (g.at.elapsed().as_secs_f32() / 1.6).min(1.0),
-                )
+            .filter(|g| Some(g.project) == current)
+            .filter_map(|g| {
+                let t = g.at.elapsed().as_secs_f32();
+                let t = match g.how {
+                    Left::Shipped => (t / 1.6).min(1.0),
+                    // The same celebration, up to where its spark would
+                    // leave: here the card itself travels on.
+                    Left::Ended(Outcome::Success) if t < g.how.hold() => t / 1.6,
+                    _ => return None,
+                };
+                Some((g.repo, g.column, g.card, t))
             })
             .collect()
     }
@@ -1338,25 +1456,43 @@ impl App {
         self.ghosts
             .iter()
             .filter(|g| Some(g.project) == current && g.repo == repo && g.to == Some(column))
-            .map(|g| 1.0 - (g.at.elapsed().as_secs_f32() / GHOST.as_secs_f32()).min(1.0))
+            .map(|g| (g, g.at.elapsed().as_secs_f32() - g.how.hold()))
+            .filter(|&(_, t)| t >= 0.0)
+            .map(|(_, t)| 1.0 - (t / GHOST.as_secs_f32()).min(1.0))
             .fold(0.0, f32::max)
     }
 
-    /// Notices cards that are new or changed column, so they can light up.
+    /// Notices cards and columns that are new or changed place, so they can
+    /// move there and light up.
     fn watch_cards(&mut self) {
+        let still = self.state.reduce_motion;
+        let now = Instant::now();
         let mut live = std::collections::HashSet::new();
         for (pi, project) in self.state.projects.iter().enumerate() {
+            let shown = project.columns.iter().filter(|c| project.shows(c));
+            self.motion.watch(pi, shown, still, now);
             for card in &project.cards {
                 let key = (pi, card.id);
                 live.insert(key);
-                let at = project.column_for(card).map_or(0, |column| column.id);
-                let before = self.seen.insert(key, (at, card.kind));
-                if self.watched && before.map(|before| before.0) != Some(at) {
-                    self.moved.insert(key, Instant::now());
+                let column = project.column_for(card).map_or(0, |c| c.id);
+                let before = self.seen.insert(key, (column, card.kind));
+                // How the card left its old place, if it did.
+                let how = match &card.marks.ended {
+                    _ if before.is_some_and(|before| before.1 == Kind::Shipped) => Left::Moved,
+                    Some(ended) => Left::Ended(ended.outcome),
+                    None if card.kind == Kind::Shipped => Left::Shipped,
+                    None => Left::Moved,
+                };
+                if self.watched && !still && before.map(|before| before.0) != Some(column) {
+                    // An ended card lights up when it gets there.
+                    let wait = Duration::from_secs_f32(how.hold());
+                    self.moved.insert(key, now + wait);
                 }
                 if self.watched
-                    && let Some((old, kind)) = before
-                    && old != at
+                    && !still
+                    && let Some((old, _)) = before
+                    && old != column
+                    && old != 0
                 {
                     // The card shrinks into a spark in its old place.
                     let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
@@ -1364,12 +1500,12 @@ impl App {
                         project: pi,
                         repo: card.repo,
                         column: old,
-                        to: Some(at),
-                        shipped: card.kind == Kind::Shipped && kind != Kind::Shipped,
+                        to: Some(column),
+                        how,
                         card: card.id,
                         updated,
                         title: card.title.clone(),
-                        at: Instant::now(),
+                        at: now,
                     });
                 }
                 self.faces
@@ -1388,21 +1524,22 @@ impl App {
         for key in gone {
             let column = self.seen.remove(&key);
             let face = self.faces.remove(&key);
-            if let (Some((column, _)), Some((repo, title, updated))) = (column, face) {
+            if !still && let (Some((column, _)), Some((repo, title, updated))) = (column, face) {
                 self.ghosts.push(Ghost {
                     project: key.0,
                     repo,
                     column,
                     to: None,
-                    shipped: false,
+                    how: Left::Removed,
                     card: key.1,
                     updated,
                     title,
-                    at: Instant::now(),
+                    at: now,
                 });
             }
         }
-        self.ghosts.retain(|ghost| ghost.at.elapsed() < GHOST);
+        self.ghosts
+            .retain(|g| g.at.elapsed().as_secs_f32() < GHOST.as_secs_f32() + g.how.hold());
         self.moved.retain(|_, at| at.elapsed() < GLOW);
     }
 
@@ -1717,7 +1854,8 @@ impl App {
         }
         let task = self.apply(message);
         self.sync_texts();
-        task
+        let kept = ui::chat::keep(self);
+        Task::batch([task, kept])
     }
 
     /// Keeps the chat's selectable text in step with the chat on screen.
@@ -1757,6 +1895,10 @@ impl App {
                     | Message::Wheel(_)
                     | Message::BoardScrolled(_)
                     | Message::LaneScrolled(..)
+                    | Message::FoldColumn(..)
+                    | Message::JumpTo(_)
+                    | Message::ToggleMotion
+                    | Message::SetProfile(_)
                     | Message::TogglePane(_)
                     | Message::ToggleMap
                     // Updating is about the app itself, so it works in the
@@ -1767,11 +1909,12 @@ impl App {
                     | Message::UpdateNow
                     | Message::Updated(_)
                     | Message::Resized
-                    | Message::ModelTool(..)
                     | Message::ModelSearch(_)
-                    | Message::IssueFilter(_)
-                    | Message::IssueTab(_)
-                    | Message::ToggleIssue(..)
+                    | Message::Plan(_)
+                    | Message::ToggleOlder(_)
+                    | Message::ToggleArchive(_)
+                    | Message::ArchiveSearch(_)
+                    | Message::ArchiveCard(..)
                     | Message::Frame
                     | Message::ToggleTree
                     | Message::OpenAgent(_)
@@ -1806,7 +1949,16 @@ impl App {
                     self.last_frame = Instant::now();
                 }
                 if self.demo {
-                    self.demo_tick();
+                    if self.ticks == BORN_TICK && !self.born_later.is_empty() {
+                        self.state.projects[0].columns = std::mem::take(&mut self.born_later);
+                    }
+                    // `--ended` holds the demo still, then ends its cards after a
+                    // moment, so only their way to the done column moves.
+                    if !std::env::args().any(|arg| arg == "--ended") {
+                        self.demo_tick();
+                    } else if self.ticks == END_AT {
+                        demo::end_cards(&mut self.state.projects[0]);
+                    }
                     demo::sync(&mut self.state.projects[0]);
                 }
                 // Some card states depend on time passing, so look again now and then.
@@ -1841,6 +1993,8 @@ impl App {
                     self.page == Page::Board,
                     self.settings.is_some(),
                     self.form.is_some(),
+                    // The board appears when the columns are set up.
+                    self.project().is_some_and(|p| p.columns.is_empty()),
                 ));
                 // `--demo --fit` presses the Fit button by itself once the
                 // window has settled (used for recordings).
@@ -1972,6 +2126,20 @@ impl App {
                 self.lane_at.insert((repo, column), at);
                 Task::none()
             }
+            Message::FoldColumn(id, folded) => self.edit_project(|p| {
+                if let Some(column) = p.columns.iter_mut().find(|c| c.id == id) {
+                    column.folded = Some(folded);
+                }
+            }),
+            Message::JumpTo(x) => {
+                self.board_at.x = x;
+                iced::widget::operation::scroll_to(BOARD, self.board_at)
+            }
+            Message::ToggleMotion => {
+                self.state.reduce_motion = !self.state.reduce_motion;
+                self.save();
+                Task::none()
+            }
             Message::FitBoard => {
                 self.state.board_zoom = self.fit.get();
                 self.save();
@@ -1989,54 +2157,7 @@ impl App {
                 let Some(project) = self.project() else {
                     return Task::none();
                 };
-                // Sample issues: one epic per repo, with the sample
-                // cards as its sub-issues.
-                let mut all: HashMap<usize, Vec<github::Issue>> = HashMap::new();
-                for card in &project.cards {
-                    let Some(number) = card.issue else { continue };
-                    all.entry(card.repo).or_default().push(github::Issue {
-                        number,
-                        title: card.title.clone(),
-                        open: !card.merged,
-                        labels: vec!["gift-cards".to_owned()],
-                        parent: Some(80 + card.repo as u64),
-                        prs: card.pr.iter().map(|pr| pr.number).collect(),
-                        ..github::Issue::default()
-                    });
-                }
-                for (repo, list) in &mut all {
-                    let parent = Some(80 + *repo as u64);
-                    list.push(github::Issue {
-                        number: 90 + *repo as u64,
-                        title: "Set up the gift card feature flag".to_owned(),
-                        open: false,
-                        labels: vec!["gift-cards".to_owned()],
-                        parent,
-                        prs: vec![300 + *repo as u64],
-                        ..github::Issue::default()
-                    });
-                    let total = list.len() as u32;
-                    let done = list.iter().filter(|issue| !issue.open).count() as u32;
-                    list.push(github::Issue {
-                        number: 80 + *repo as u64,
-                        title: "Epic: Gift cards".to_owned(),
-                        open: true,
-                        labels: vec!["epic".to_owned()],
-                        sub_total: total,
-                        sub_done: done,
-                        ..github::Issue::default()
-                    });
-                    list.push(github::Issue {
-                        number: 70 + *repo as u64,
-                        title: "Epic: Sign-in and session".to_owned(),
-                        open: false,
-                        labels: vec!["epic".to_owned()],
-                        sub_total: 6,
-                        sub_done: 6,
-                        ..github::Issue::default()
-                    });
-                }
-                self.issues = all;
+                self.issues = demo::issues(project);
                 // `--refreshing` shows the line as it is while GitHub is asked.
                 let refreshing = std::env::args().any(|arg| arg == "--refreshing");
                 let repos = self.project().map(|project| {
@@ -2067,12 +2188,10 @@ impl App {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    if let Some(at) = picked.iter().position(|s| *s == spec) {
-                        if picked.len() > 1 {
-                            picked.remove(at);
-                        }
-                    } else {
-                        picked.push(spec);
+                    let before = picked.clone();
+                    model::toggle_model(&mut picked, spec);
+                    if picked.is_empty() {
+                        picked = before;
                     }
                     settings.workers = picked.join(", ");
                 });
@@ -2187,28 +2306,36 @@ impl App {
                 self.slide(passed);
                 Task::none()
             }
-            Message::ModelTool(which, tool) => {
-                if let Some(slot) = self.model_tool.get_mut(which) {
-                    *slot = Some(tool);
-                }
-                self.model_search.clear();
-                Task::none()
-            }
             Message::ModelSearch(words) => {
                 self.model_search = words;
                 Task::none()
             }
-            Message::IssueFilter(words) => {
-                self.issue_filter = words;
+            Message::Plan(msg) => self.plan_input(msg),
+            Message::ToggleOlder(lane) => {
+                if let Some(project) = self.state.current
+                    && !self.older_open.remove(&(project, lane))
+                {
+                    self.older_open.insert((project, lane));
+                }
                 Task::none()
             }
-            Message::IssueTab(closed) => {
-                self.issues_closed = closed;
+            Message::ToggleArchive(lane) => {
+                if let Some(project) = self.state.current
+                    && !self.archive_open.remove(&(project, lane))
+                {
+                    self.archive_open.insert((project, lane));
+                }
+                self.archive_search.clear();
                 Task::none()
             }
-            Message::ToggleIssue(repo, number) => {
-                if !self.issues_open.remove(&(repo, number)) {
-                    self.issues_open.insert((repo, number));
+            Message::ArchiveSearch(words) => {
+                self.archive_search = words;
+                Task::none()
+            }
+            Message::ArchiveCard(id, away) => {
+                if let Some(project) = self.state.current {
+                    card_tools::archive(&mut self.state.projects[project], id, away);
+                    self.save();
                 }
                 Task::none()
             }
@@ -2285,6 +2412,8 @@ impl App {
                     self.popup = None;
                 } else if self.settings.is_some() {
                     self.settings = None;
+                } else if self.page == Page::Plan {
+                    self.plan_view.selected = None;
                 }
                 Task::none()
             }
@@ -2331,6 +2460,8 @@ impl App {
                     saved: false,
                     repo_names: BTreeMap::new(),
                     confirm_delete: false,
+                    column_names: BTreeMap::new(),
+                    confirm_reset: false,
                     page: 0,
                 });
                 Task::none()
@@ -2368,26 +2499,39 @@ impl App {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    if let Some(at) = picked.iter().position(|s| *s == spec) {
-                        // The team always keeps at least one worker model.
-                        if picked.len() > 1 {
-                            picked.remove(at);
-                        }
-                    } else {
-                        picked.push(spec);
+                    let before = picked.clone();
+                    model::toggle_model(&mut picked, spec);
+                    // The team always keeps at least one worker model.
+                    if picked.is_empty() {
+                        picked = before;
                     }
                     settings.workers = picked.join(", ");
                 }
                 self.save_settings();
                 Task::none()
             }
-            Message::SetChief(value) => self.edit_settings(|s| s.chief = value),
-            Message::SetWorkers(value) => self.edit_settings(|s| s.workers = value),
             Message::SaveSettings => {
                 self.save_settings();
                 Task::none()
             }
+            Message::ApproveMcp(folder, hash) => {
+                self.mcp_asks.remove(&folder);
+                let repos = self.state.projects.iter_mut().flat_map(|p| &mut p.repos);
+                for repo in repos.filter(|r| r.path == folder) {
+                    repo.mcp_approved = Some(hash.clone());
+                }
+                self.save();
+                Task::none()
+            }
+            Message::ShowMcp(hash) => {
+                self.mcp_shown.insert(hash);
+                Task::none()
+            }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
+            Message::ToggleProjectTools => {
+                self.mcp_asks.clear();
+                self.edit_project(|p| p.sugento_tools_only = !p.sugento_tools_only)
+            }
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
@@ -2409,31 +2553,61 @@ impl App {
             Message::HeartbeatIssues(pi, id, found, issues) => {
                 self.heartbeat_issues(pi, id, found, issues)
             }
-            Message::LaneTitle(index, title) => self.edit_project(|p| {
-                if let Some(lane) = p.columns.get_mut(index) {
-                    lane.name = title;
-                }
+            Message::LaneTitle(column, title) => self.edit_settings(|s| {
+                s.column_names
+                    .insert(column, title.chars().take(24).collect());
             }),
-            Message::LaneMove(index, step) => self.edit_project(|p| {
-                let target = index as i32 + step;
-                if index < p.columns.len() && (0..p.columns.len() as i32).contains(&target) {
-                    p.columns.swap(index, target as usize);
+            Message::LaneRename(column) => {
+                self.rename_column_by_hand(column);
+                Task::none()
+            }
+            Message::LaneMove(index, step) => {
+                self.edit_columns(|p| column_actions::move_by_hand(p, index, step))
+            }
+            Message::LaneToggle(index) => {
+                self.edit_columns(|p| column_actions::toggle_by_hand(p, index))
+            }
+            Message::LaneRemove(index) => {
+                let mut why = None;
+                let task = self.edit_columns(|p| {
+                    why = column_actions::remove_at(p, index).err();
+                });
+                if let Some(why) = why {
+                    self.notice = Some(format!("Not removed: {why}"));
                 }
-            }),
-            Message::LaneToggle(index) => self.edit_project(|p| {
-                // The board always keeps at least one column.
-                let others = p
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .any(|(at, lane)| at != index && lane.shown);
-                if let Some(lane) = p.columns.get_mut(index)
-                    && (others || !lane.shown)
+                task
+            }
+            Message::LaneAdd(kind) => {
+                let mut why = None;
+                let task = self.edit_columns(|p| {
+                    why = column_actions::add_by_hand(p, kind).err();
+                });
+                if let Some(why) = why {
+                    self.notice = Some(format!("Not added: {why}"));
+                }
+                task
+            }
+            Message::SetProfile(profile) => {
+                self.state.profile = Some(profile);
+                for project in &mut self.state.projects {
+                    project.profile = profile;
+                }
+                self.save();
+                Task::none()
+            }
+            // The first press only asks: names and meanings are lost.
+            Message::LanesReset => {
+                if let Some(settings) = &mut self.settings
+                    && !std::mem::replace(&mut settings.confirm_reset, true)
                 {
-                    lane.shown = !lane.shown;
+                    return Task::none();
                 }
-            }),
-            Message::LanesReset => self.edit_project(|p| p.columns = model::default_columns()),
+                if let Some(settings) = &mut self.settings {
+                    settings.confirm_reset = false;
+                    settings.column_names.clear();
+                }
+                self.edit_columns(column_actions::reset)
+            }
             Message::Zoom(step) => {
                 let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
                 self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
@@ -2508,12 +2682,7 @@ impl App {
                     .map(|w| w.trim().to_owned())
                     .filter(|w| !w.is_empty())
                     .collect();
-                match picked.iter().position(|w| *w == spec) {
-                    Some(at) => {
-                        picked.remove(at);
-                    }
-                    None => picked.push(spec),
-                }
+                model::toggle_model(&mut picked, spec);
                 form.workers = picked.join(", ");
                 form.touched = true;
             }),
@@ -2599,14 +2768,9 @@ impl App {
                 form.chief = value;
                 form.touched = true;
             }),
-            Message::FormWorkers(value) => self.edit_form(|form| {
-                form.workers = value;
-                form.touched = true;
-            }),
             Message::FormToggleAccess => {
                 self.edit_form(|form| form.full_access = !form.full_access)
             }
-            Message::FormToggleAdvanced => self.edit_form(|form| form.advanced = !form.advanced),
             Message::FormCancel => {
                 self.form = None;
                 Task::none()
@@ -2660,6 +2824,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleSteps(agent, at) => {
+                ui::chat::hold(self, at);
                 if !self.steps_open.remove(&(agent, at)) {
                     self.steps_open.insert((agent, at));
                 }
@@ -2833,8 +2998,47 @@ impl App {
             change(settings);
             settings.saved = false;
             settings.confirm_delete = false;
+            settings.confirm_reset = false;
         }
         Task::none()
+    }
+
+    /// Saves the name typed for a column, or says why it cannot be saved. A
+    /// refused name stays in the field.
+    fn rename_column_by_hand(&mut self, column: u64) {
+        let Some(name) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.column_names.get(&column).cloned())
+        else {
+            return;
+        };
+        let mut why = None;
+        let _ = self.edit_columns(|p| {
+            let plain = p.profile == model::Profile::NotCoder;
+            if let Some(at) = p.columns.iter().position(|c| c.id == column) {
+                why = column_actions::rename_by_hand(p, at, &name, plain).err();
+            }
+        });
+        match why {
+            Some(why) => self.notice = Some(format!("Not renamed: {why}")),
+            None => {
+                if let Some(settings) = &mut self.settings {
+                    settings.column_names.remove(&column);
+                }
+            }
+        }
+    }
+
+    /// A change the user makes to the columns: the orchestrator is told.
+    fn edit_columns(&mut self, change: impl FnOnce(&mut Project)) -> Task<Message> {
+        self.edit_project(|p| {
+            let before = p.columns.clone();
+            change(p);
+            if p.columns != before {
+                column_actions::changed_by_user(p);
+            }
+        })
     }
 
     /// Changes a setting of the current project and saves at once.
@@ -2867,8 +3071,7 @@ impl App {
             .collect();
         let (Some(chief), false, false) = (chief, name.is_empty(), workers.is_empty()) else {
             settings.error = Some(
-                "Need a name, an orchestrator model like claude:fable, and at least one worker model."
-                    .to_owned(),
+                "Need a name, an orchestrator model and at least one worker model.".to_owned(),
             );
             return;
         };
@@ -3093,6 +3296,7 @@ impl App {
         self.pulses.clear();
         self.births.clear();
         self.ghosts.clear();
+        self.motion = Default::default();
         self.seen.clear();
         self.moved.clear();
         self.watched = false;
@@ -3117,13 +3321,14 @@ impl App {
         let Some(form) = &mut self.form else {
             return;
         };
-        let project = match build_project(form) {
+        let mut project = match build_project(form) {
             Ok(project) => project,
             Err(error) => {
                 form.error = Some(error);
                 return;
             }
         };
+        project.profile = self.state.profile.unwrap_or_default();
         let chief_id = project.chief().map(|a| a.id);
         self.state.projects.push(project);
         self.state.current = Some(self.state.projects.len() - 1);
@@ -3460,12 +3665,14 @@ impl App {
             if let Some(issue) = issue {
                 queue::started(project, repo, issue, card);
             }
-            self.births.push(Birth {
-                project: pi,
-                lead,
-                card,
-                at: Instant::now(),
-            });
+            if !self.state.reduce_motion {
+                self.births.push(Birth {
+                    project: pi,
+                    lead,
+                    card,
+                    at: Instant::now(),
+                });
+            }
         }
         worktree
     }
@@ -3565,9 +3772,12 @@ impl App {
                     continue;
                 }
             }
-            let (preamble, instructions) = instructions_for(project, agent);
+            let tools = self.mcp.is_some() && agent.spec.provider == Provider::Claude;
+            let (preamble, instructions) = instructions_for(project, agent, tools);
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
+            // Read by a turn that was stopped: said again.
+            agent.notes.append(&mut agent.reading);
             let notes: Vec<String> = agent.notes.drain(..).collect();
             let mail: Vec<String> = agent.inbox.drain(..).collect();
             // Notes too: a failed turn leaves its mail there.
@@ -3600,16 +3810,51 @@ impl App {
                 agent: id,
                 turn: number,
             };
-            let pass = match server.map(|server| server.pass(owner)).transpose() {
+            let mut pass = match server
+                .map(|server| server.pass(owner, agent.role.clone()))
+                .transpose()
+            {
                 Ok(pass) => pass,
                 Err(error) => {
                     self.notice = Some(format!("{} runs without tools: {error}", agent.name));
                     None
                 }
             };
+            // A worker also gets its repo's own servers.
+            if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
+                && let Some(found) = project.repos.get(*repo)
+                && !project.sugento_tools_only
+            {
+                let approved = found.mcp_approved.as_deref();
+                let load = mcp::project::check(&found.path, approved, full_access);
+                self.mcp_asks.remove(&found.path);
+                match load {
+                    mcp::project::Load::Nothing => {}
+                    mcp::project::Load::Ready(config) => {
+                        if let Err(error) = pass.add_project(&config) {
+                            self.notice = Some(format!("Project tools not loaded: {error}"));
+                        }
+                    }
+                    mcp::project::Load::Unapproved(ask) => {
+                        self.mcp_asks.insert(found.path.clone(), ask);
+                    }
+                    mcp::project::Load::Broken(why) => {
+                        let name = &found.name;
+                        self.notice = Some(format!("{name}: `.mcp.json` was skipped: {why}"));
+                    }
+                    mcp::project::Load::NeedsFullAccess => {
+                        let agent = &mut project.agents[index];
+                        if !agent.transcript.iter().any(|e| e.text == NO_PROJECT_TOOLS) {
+                            agent.push(Who::System, NO_PROJECT_TOOLS);
+                        }
+                    }
+                }
+            }
+            let agent = &project.agents[index];
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
+                effort: agent.spec.effort.clone(),
                 cwd: agent.cwd.clone(),
                 session: agent.session.clone(),
                 prompt,
@@ -3630,6 +3875,9 @@ impl App {
                     tree,
                     instructions,
                     pass,
+                    connected: false,
+                    used: Vec::new(),
+                    answers: HashMap::new(),
                 },
             );
             tasks.push(task);
@@ -3684,6 +3932,18 @@ impl App {
                 }
                 Task::none()
             }
+            RunEvent::Tools(connected) => {
+                if turn.pass.is_some() {
+                    turn.connected = connected;
+                    if !connected {
+                        self.notice = Some(format!(
+                            "{}: Sugento's tools did not connect; the action block is used.",
+                            agent.name
+                        ));
+                    }
+                }
+                Task::none()
+            }
             RunEvent::Delta(piece) => {
                 agent.live.push_str(&piece);
                 Task::none()
@@ -3693,7 +3953,8 @@ impl App {
                 agent.turn_text.push_str(&text);
                 agent.turn_text.push('\n');
                 let clean = actions::strip(&text);
-                let chips = actions::chips(&text);
+                let connected = turn.connected;
+                let chips = actions::chips(&text, |a| by_block(connected, a));
                 if !clean.is_empty() || !chips.is_empty() {
                     let reply_to = agent.answering();
                     agent.push(Who::Agent, clean);
@@ -3706,13 +3967,18 @@ impl App {
                 // Steps show while the agent works. The end of the turn does
                 // them again, in order, and reports what was refused.
                 for action in actions::parse(&text).0 {
+                    if !by_block(connected, &action) {
+                        continue;
+                    }
                     let _ = card_design::apply(project, id, &action);
                 }
                 let Some(agent) = project.agent_mut(id) else {
                     return Task::none();
                 };
                 // Save its actions at once; they are carried out when the turn ends.
-                let stored = agent.outbox.store(actions::parse_calls(&agent.turn_text).0);
+                let mut calls = actions::parse_calls(&agent.turn_text).0;
+                calls.retain(|(_, action)| by_block(connected, action));
+                let stored = agent.outbox.store(calls);
                 project.refresh_cards();
                 if stored {
                     self.save();
@@ -3741,7 +4007,9 @@ impl App {
                 let mut broke = None;
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
-                self.turns.remove(&(pi, id));
+                let turn = self.turns.remove(&(pi, id));
+                let connected = turn.as_ref().is_some_and(|t| t.connected);
+                let used = turn.map(|t| t.used).unwrap_or_default();
                 if let Some(error) = error {
                     if resume::failed(project, id, &error) {
                         // The retry asks for these again.
@@ -3763,9 +4031,25 @@ impl App {
                 } else {
                     resume::succeeded(project, id);
                 }
-                let (calls, problems) = actions::parse_calls(&text);
+                let (mut calls, problems) = actions::parse_calls(&text);
+                // Left undone because the turn had tools, and not done
+                // through them either: wake the agent to use them.
+                let missed = calls.iter().any(|(_, action)| {
+                    !by_block(connected, action) && !used.iter().any(|u| did(u, action))
+                });
+                calls.retain(|(_, action)| by_block(connected, action));
+                if !missed {
+                    self.nudged.remove(&(pi, id));
+                } else {
+                    let wake = broke.is_none() && self.nudged.insert((pi, id));
+                    agent_note(project, id, NOT_BY_BLOCK);
+                    if wake && let Some(agent) = project.agent_mut(id) {
+                        agent.inbox.extend(agent.notes.pop());
+                    }
+                }
                 // Showing steps is no last word.
                 let silent = broke.is_none()
+                    && used.is_empty()
                     && calls.iter().all(|(_, a)| card_design::is_step(a))
                     && problems.is_empty();
                 for problem in problems {
@@ -3873,6 +4157,9 @@ impl App {
                     )
                     .into());
                 }
+                if *role == Role::Chief {
+                    column_actions::answered(project, target);
+                }
                 let reply_to = answers(project, from, target);
                 project.deliver_reply(target, &from_name, &text, reply_to);
                 // It now waits for the one it reports to.
@@ -3905,7 +4192,15 @@ impl App {
                 }
                 self.note_pulse(pi, from, parent);
             }
-            Action::AskUser { text, options } => ask_user(project, from, &text, options),
+            Action::AskUser { text, options } => {
+                // Cleaned first: what is left is what the user sees.
+                let shown = plain(&text);
+                question::fits(&shown, &options)?;
+                if let Some(agent) = project.agent(from) {
+                    question::allowed(agent, &shown, model::now())?;
+                }
+                ask_user(project, from, &text, options);
+            }
             Action::StatusReport(report) => {
                 let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
                 status_card::add(agent, report, model::now())?;
@@ -4021,6 +4316,69 @@ impl App {
             }
             action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
                 card_design::apply(project, from, &action)?;
+            }
+            // A user who does not code must not read "PR" on the board.
+            Action::SetColumns { columns } => {
+                if let Err(why) = {
+                    let plain = project.profile == model::Profile::NotCoder;
+                    column_actions::set(project, &columns, plain)
+                } {
+                    // On an empty board nothing else would make it try again.
+                    let wake = project.columns.is_empty();
+                    let mut why = format!("`set_columns` was refused: {why}");
+                    if let Some(made) = column_actions::refused_set(project) {
+                        column_actions::tell_leads(project);
+                        why = format!("{why} {made}");
+                    }
+                    return Err(Refused { why, wake });
+                }
+                column_actions::tell_leads(project);
+            }
+            Action::AddColumn { column, after } => {
+                column_actions::add(
+                    project,
+                    &column,
+                    after.as_deref(),
+                    project.profile == model::Profile::NotCoder,
+                )
+                .map_err(|why| format!("`add_column` was refused: {why}"))?;
+                column_actions::tell_leads(project);
+            }
+            Action::RenameColumn {
+                column,
+                name,
+                meaning,
+            } => {
+                column_actions::rename(
+                    project,
+                    &column,
+                    &name,
+                    meaning.as_deref(),
+                    project.profile == model::Profile::NotCoder,
+                )
+                .map_err(|why| format!("`rename_column` was refused: {why}"))?;
+                column_actions::tell_leads(project);
+            }
+            Action::MoveColumn { column, after } => {
+                column_actions::move_to(project, &column, after.as_deref())
+                    .map_err(|why| format!("`move_column` was refused: {why}"))?;
+                column_actions::tell_leads(project);
+            }
+            Action::SuggestColumn { spec, why } => {
+                let chief = project
+                    .chief()
+                    .map(|a| a.id)
+                    .ok_or("There is no orchestrator.")?;
+                let plain = project.profile == model::Profile::NotCoder;
+                let mail = column_actions::suggest(project, from, &spec, &why, plain)
+                    .map_err(|why| format!("`suggest_column` was refused: {why}"))?;
+                project.deliver(chief, &from_name, &mail);
+                self.note_pulse(pi, from, chief);
+            }
+            Action::RemoveColumn { column } => {
+                column_actions::remove(project, &column)
+                    .map_err(|why| format!("`remove_column` was refused: {why}"))?;
+                column_actions::tell_leads(project);
             }
         }
         Ok(Applied(None))
@@ -4190,7 +4548,6 @@ impl App {
         }
         self.pulses.retain(|p| p.project != pi || p.lead != lead);
         self.issues.remove(&repo);
-        self.issues_open.retain(|(r, _)| *r != repo);
         self.lane_at.retain(|(r, _), _| *r != repo);
         self.after_change(pi)
     }
@@ -4642,6 +4999,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         }
         let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
         repos.push(Repo {
+            mcp_approved: None,
             name: repo_name,
             path,
             max_workers: 0,
@@ -4650,15 +5008,14 @@ fn build_project(form: &Form) -> Result<Project, String> {
     if repos.is_empty() {
         return Err("Add at least one repo folder.".to_owned());
     }
-    let chief_spec = ModelSpec::parse(&form.chief)
-        .ok_or("Orchestrator model must look like claude:fable or codex.")?;
+    let chief_spec = ModelSpec::parse(&form.chief).ok_or("Pick a model for the orchestrator.")?;
     let worker_specs: Vec<ModelSpec> = form
         .workers
         .split(',')
         .filter_map(ModelSpec::parse)
         .collect();
     if worker_specs.is_empty() {
-        return Err("Add at least one worker model, such as claude:haiku.".to_owned());
+        return Err("Pick at least one worker model.".to_owned());
     }
 
     let mut project = Project {
@@ -4668,6 +5025,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         cards: Vec::new(),
         chief_spec: chief_spec.clone(),
         worker_specs,
+        sugento_tools_only: false,
         full_access: form.full_access,
         next_id: 0,
         last_mail: 0,
@@ -4675,8 +5033,13 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
-        // TEMPORARY until #119/#120: the orchestrator will create the columns from the first prompt; remove this line then.
-        columns: model::default_columns(),
+        // The orchestrator sets them up from the first prompt.
+        columns: Vec::new(),
+        bad_column_sets: 0,
+        profile: Default::default(),
+        last_column_id: 0,
+        user_order: false,
+        suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
     };
@@ -4717,6 +5080,7 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         path.clone(),
     ));
     project.repos.push(Repo {
+        mcp_approved: None,
         name,
         path,
         max_workers: 0,
@@ -4881,6 +5245,12 @@ struct Turn {
     tree: Tree,
     /// The turn's right to call the MCP server; dropped with the turn.
     pass: Option<mcp::Pass>,
+    /// The tool said Sugento's server is connected.
+    connected: bool,
+    /// What this turn did through tools.
+    used: Vec<Action>,
+    /// The answers given, by request, so a repeated request acts once.
+    answers: HashMap<String, Result<String, String>>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
 }
@@ -4912,12 +5282,18 @@ const UPDATED: &str = "Your instructions were updated. They replace the earlier 
 
 /// The instructions a turn starting now must carry, and their version: all of
 /// them on the first turn, and once more after they changed.
-fn instructions_for(project: &Project, agent: &Agent) -> (String, Option<String>) {
-    let version = prompts::version(project, agent);
+fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, Option<String>) {
+    let mut version = prompts::version(project, agent);
+    if tools {
+        version.push_str("+tools");
+    }
     if agent.primed && agent.instructions == version {
         return (String::new(), None);
     }
     let mut text = prompts::preamble(project, agent);
+    if tools {
+        text.push_str(prompts::TOOLS);
+    }
     if agent.primed {
         text = format!("{UPDATED}\n{text}");
     }
@@ -4937,6 +5313,38 @@ fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[St
     prompt
 }
 
+/// With tools connected, what a tool does is not carried out from the block.
+fn by_block(connected: bool, action: &Action) -> bool {
+    let by_tool = matches!(
+        action,
+        Action::Tell { .. } | Action::Done { .. } | Action::AskUser { .. }
+    );
+    !(connected && by_tool)
+}
+
+/// Did a tool already do this action of the block? A message has to match in
+/// target and text; a task ends once, in whatever words.
+fn did(used: &Action, wanted: &Action) -> bool {
+    match (used, wanted) {
+        (Action::Done { .. } | Action::Report { .. }, Action::Done { .. }) => true,
+        (
+            Action::Tell { to, text },
+            Action::Tell {
+                to: other,
+                text: said,
+            },
+        ) => to.trim() == other.trim() && text.trim() == said.trim(),
+        (Action::AskUser { text, .. }, Action::AskUser { text: said, .. }) => {
+            text.trim() == said.trim()
+        }
+        _ => used == wanted,
+    }
+}
+
+const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
+
+const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
+
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
 
 /// Adds a line to the agent's next turn without starting a turn for it.
@@ -4953,12 +5361,21 @@ fn answers(project: &Project, from: AgentId, to: AgentId) -> Option<MailId> {
     project.agent(from)?.heard_from(to)
 }
 
+/// Without control characters or ones that reorder or hide text.
+fn plain(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(card_design::clean).collect();
+    lines.join("\n").trim().to_owned()
+}
+
 /// An agent needs a human decision: light it up and move its card.
 fn ask_user(project: &mut Project, id: AgentId, text: &str, options: Vec<String>) {
+    let text = plain(text);
+    let options = options.iter().map(|o| card_design::clean(o));
+    let options: Vec<String> = options.filter(|o| !o.is_empty()).collect();
     let question = project.next();
     if let Some(agent) = project.agent_mut(id) {
         agent.needs_user = true;
-        question::ask(agent, question, text, options);
+        question::ask(agent, question, &text, options);
     }
     for card in project.cards.iter_mut().filter(|c| c.worker == id) {
         card.needs_user = true;
@@ -4982,6 +5399,18 @@ fn spawn_worker(
     let Some(repo_info) = project.repos.get(repo).cloned() else {
         return Task::none();
     };
+    // Work started before the columns were set up: its card needs a place.
+    if project.columns.is_empty() {
+        column_actions::fallback(project);
+        if let Some(chief) = project.chief().map(|a| a.id) {
+            agent_note(
+                project,
+                chief,
+                "Work started on a board without columns, so the app made Needs you, Working, Review and Done. Rename them to fit this project with `rename_column`, or send `set_columns`.",
+            );
+        }
+        column_actions::tell_leads(project);
+    }
     let card_id = project.next();
     let worker_id = project.next();
     let mut branch = model::slug(branch.as_deref().unwrap_or(&title));
@@ -5004,8 +5433,10 @@ fn spawn_worker(
     let spec = model
         .as_deref()
         .and_then(ModelSpec::parse)
-        .filter(|spec| project.worker_specs.contains(spec))
-        .or_else(|| project.worker_specs.first().cloned())
+        // A lead may name a model without its effort: the saved one counts.
+        .and_then(|spec| project.worker_specs.iter().find(|s| s.same_model(&spec)))
+        .or_else(|| project.worker_specs.first())
+        .cloned()
         .unwrap_or_else(|| project.chief_spec.clone());
     let lead_name = project
         .agent(lead)
@@ -5110,9 +5541,46 @@ pub(crate) mod tests {
         app
     }
 
-    // TEMPORARY until #119/#120: a new project will then start with none.
     #[test]
-    fn a_new_project_has_the_four_columns() {
+    fn two_refused_sets_wake_the_orchestrator_and_then_make_columns() {
+        let mut app = queue_app(0);
+        app.state.projects[0].columns.clear();
+        let chief = app.state.projects[0].chief().unwrap().id;
+        for _ in 0..2 {
+            let bad = actions::Action::SetColumns {
+                columns: Vec::new(),
+            };
+            let _ = app.apply_actions(0, chief, vec![bad]);
+        }
+        let project = &app.state.projects[0];
+        assert_eq!(project.column_title(model::Kind::Working), "Working");
+        let inbox = &project.agent(chief).unwrap().inbox;
+        assert!(
+            inbox
+                .iter()
+                .any(|m| m.contains("`set_columns` was refused"))
+        );
+        assert!(inbox.iter().any(|m| m.contains("The app made the columns")));
+        let lead = project.lead_of(0).unwrap();
+        assert!(
+            lead.notes
+                .iter()
+                .any(|n| n.contains("Needs you (needs-user)"))
+        );
+    }
+
+    #[test]
+    fn work_on_a_board_without_columns_still_gets_a_place() {
+        let mut app = queue_app(0);
+        app.state.projects[0].columns.clear();
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        assert!(!project.cards.is_empty());
+        assert!(project.column_for(&project.cards[0]).is_some());
+    }
+
+    #[test]
+    fn a_new_project_has_no_columns_yet() {
         let repo = std::env::temp_dir().join(format!("sugento-new-{}", std::process::id()));
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let form = Form {
@@ -5122,7 +5590,7 @@ pub(crate) mod tests {
         };
         let project = build_project(&form).unwrap();
         std::fs::remove_dir_all(repo).unwrap();
-        assert_eq!(project.columns, model::default_columns());
+        assert!(project.columns.is_empty());
     }
 
     #[test]
@@ -5263,6 +5731,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_hand_rename_is_saved_only_when_it_passes_and_a_reset_asks_first() {
+        let mut app = test_app();
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let _ = app.update(Message::OpenSettings);
+        let first = app.state.projects[0].columns[0].clone();
+        let taken = app.state.projects[0].columns[1].name.clone();
+        let typed = |app: &App| {
+            app.settings
+                .as_ref()
+                .unwrap()
+                .column_names
+                .get(&first.id)
+                .cloned()
+        };
+
+        for refused in ["", &taken] {
+            let _ = app.update(Message::LaneTitle(first.id, refused.to_owned()));
+            let _ = app.update(Message::LaneRename(first.id));
+            assert_eq!(app.state.projects[0].columns[0].name, first.name);
+            assert_eq!(typed(&app).as_deref(), Some(refused));
+            assert!(app.notice.take().unwrap().starts_with("Not renamed"));
+        }
+        let _ = app.update(Message::LaneTitle(first.id, "Making it".to_owned()));
+        let _ = app.update(Message::LaneRename(first.id));
+        assert_eq!(app.state.projects[0].columns[0].name, "Making it");
+        assert_eq!(typed(&app), None);
+
+        let _ = app.update(Message::LanesReset);
+        assert_eq!(app.state.projects[0].columns[0].name, "Making it");
+        let _ = app.update(Message::LanesReset);
+        assert_ne!(app.state.projects[0].columns[0].name, "Making it");
+    }
+
+    #[test]
+    fn data_from_before_the_profile_loads_and_takes_the_answer() {
+        let mut state = serde_json::to_value(demo::state()).unwrap();
+        state.as_object_mut().unwrap().remove("profile");
+        for project in state["projects"].as_array_mut().unwrap() {
+            project.as_object_mut().unwrap().remove("profile");
+        }
+        let mut app = test_app();
+        app.state = serde_json::from_value(state).unwrap();
+        assert_eq!(app.state.profile, None);
+        assert_eq!(app.state.projects[0].profile, model::Profile::Auto);
+
+        let _ = app.update(Message::SetProfile(model::Profile::NotCoder));
+        assert_eq!(app.state.profile, Some(model::Profile::NotCoder));
+        assert!(
+            app.state
+                .projects
+                .iter()
+                .all(|p| p.profile == model::Profile::NotCoder)
+        );
+    }
+
+    #[test]
+    fn a_suggested_column_is_only_mail_from_a_lead() {
+        let (mut app, _, worker) = merged_app();
+        let project = &mut app.state.projects[0];
+        let chief = project.chief().unwrap().id;
+        let lead = project.lead_of(0).unwrap().id;
+        let agent = project.agent_mut(chief).unwrap();
+        agent.inbox.clear();
+        (agent.busy, agent.ready) = (false, true);
+        resume::user_stopped(agent);
+        let board = project.columns.clone();
+        let idea = || Action::SuggestColumn {
+            spec: column_actions::Spec {
+                name: "Releasing".to_owned(),
+                meaning: "The release is being built.".to_owned(),
+                kind: "done".to_owned(),
+            },
+            why: "Releases take an hour.".to_owned(),
+        };
+
+        let _ = app.apply_actions(0, worker, vec![idea()]);
+        let _ = app.apply_actions(0, chief, vec![idea()]);
+        assert!(app.state.projects[0].suggested.is_empty());
+
+        let _ = app.apply_actions(0, lead, vec![idea()]);
+        let _ = app.apply_actions(0, lead, vec![idea()]);
+        let project = &app.state.projects[0];
+        assert_eq!(project.columns, board);
+        assert_eq!(project.agent(chief).unwrap().inbox.len(), 1);
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, chief)));
+        assert!(app.state.projects[0].agent(chief).unwrap().stopped_by_user);
+    }
+
+    #[test]
     fn an_ended_task_is_not_started_again_by_the_app() {
         let (mut app, card, worker) = merged_app();
         let lead = app.state.projects[0].lead_of(0).unwrap().id;
@@ -5327,6 +5886,35 @@ pub(crate) mod tests {
         let project = &app.state.projects[0];
         assert!(project.agent(worker).unwrap().inbox.is_empty());
         assert_eq!(project.cards[0].fix_attempts, 0);
+    }
+
+    #[test]
+    fn an_ended_card_shows_its_outcome_and_then_travels() {
+        for outcome in [card_tools::Outcome::Success, card_tools::Outcome::Cancelled] {
+            let (mut app, card, _) = merged_app();
+            app.state.current = Some(0);
+            app.watch_cards();
+            let lead = app.state.projects[0].lead_of(0).unwrap().id;
+            let finish = Action::FinishCard {
+                card,
+                outcome,
+                column: None,
+                summary: "x".to_owned(),
+            };
+            let _ = app.apply_actions(0, lead, vec![finish]);
+            app.state.projects[0].refresh_cards();
+            app.watch_cards();
+            // First it stays where it was; only a success is celebrated.
+            assert!(app.hops().is_empty());
+            let cheered = outcome == card_tools::Outcome::Success;
+            assert_eq!(app.cheers().len(), usize::from(cheered));
+            assert_eq!(app.arrive(card), 0.0);
+            // Then it is on its way.
+            let hold = Left::Ended(outcome).hold() + 0.1;
+            app.ghosts[0].at -= Duration::from_secs_f32(hold);
+            assert!(app.cheers().is_empty());
+            assert!(matches!(app.hops()[..], [(.., Left::Ended(left))] if left == outcome));
+        }
     }
 
     #[test]
@@ -5644,7 +6232,7 @@ pub(crate) mod tests {
         *chief = serde_json::from_value(saved).unwrap();
         let sent = |app: &App| {
             let project = &app.state.projects[0];
-            instructions_for(project, project.agent(id).unwrap())
+            instructions_for(project, project.agent(id).unwrap(), false)
         };
         let end = |app: &mut App, started: bool| {
             let number = app.turns[&(0, id)].number;
@@ -5681,11 +6269,14 @@ pub(crate) mod tests {
         let mut project = demo::state().projects.remove(0);
         let mut agent = project.chief().unwrap().clone();
         agent.primed = false;
-        let (text, version) = instructions_for(&project, &agent);
+        let (text, version) = instructions_for(&project, &agent, false);
         assert_eq!(text, prompts::preamble(&project, &agent));
         agent.primed = true;
         agent.instructions = version.unwrap();
-        assert_eq!(instructions_for(&project, &agent), (String::new(), None));
+        assert_eq!(
+            instructions_for(&project, &agent, false),
+            (String::new(), None)
+        );
 
         // Another worker coming or going is not an update.
         let worker = |a: &&Agent| matches!(a.role, Role::Worker { .. });

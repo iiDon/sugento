@@ -1,6 +1,11 @@
 //! Sample data for `sugento --demo`: shows the app with a busy team, without
 //! starting any agent or touching saved data. Used for screenshots.
 
+use std::collections::HashMap;
+
+use crate::github::{Detail, Issue};
+use crate::plan_view::Msg;
+use crate::{App, Message};
 use std::path::PathBuf;
 
 use crate::card_tools::{self, Outcome};
@@ -12,6 +17,7 @@ fn spec(model: &str) -> ModelSpec {
     ModelSpec {
         provider: Provider::Claude,
         model: model.to_owned(),
+        effort: String::new(),
     }
 }
 
@@ -187,6 +193,169 @@ pub fn close_one(project: &mut Project) -> Option<u64> {
     Some(worker)
 }
 
+/// Sample issues for the Plan tab: one epic per repo with the sample cards
+/// as its sub-issues, a finished epic and two loose issues.
+pub fn issues(project: &Project) -> HashMap<usize, Vec<Issue>> {
+    let words = |list: &[&str]| list.iter().map(|word| word.to_string()).collect();
+    let mut all: HashMap<usize, Vec<Issue>> = HashMap::new();
+    for card in &project.cards {
+        let Some(number) = card.issue else { continue };
+        let urgency = ["P1 now", "P2 next", "P3 later"][number as usize % 3];
+        let area = ["area:shop", "area:payments", "area:email"][card.repo % 3];
+        all.entry(card.repo).or_default().push(Issue {
+            number,
+            title: card.title.clone(),
+            open: !card.merged,
+            labels: words(&[urgency, area]),
+            parent: Some(80 + card.repo as u64),
+            prs: card.pr.iter().map(|pr| pr.number).collect(),
+            pr_states: card.pr.iter().map(|pr| pr.state.clone()).collect(),
+            milestone: Some("v1.2.0".to_owned()),
+            ..Issue::default()
+        });
+    }
+    for (repo, list) in &mut all {
+        let place = *repo as u64;
+        list.push(Issue {
+            number: 90 + place,
+            title: "Set up the gift card feature flag".to_owned(),
+            open: false,
+            labels: words(&["P2 next"]),
+            parent: Some(80 + place),
+            prs: vec![300 + place],
+            pr_states: words(&["MERGED"]),
+            milestone: Some("v1.2.0".to_owned()),
+            ..Issue::default()
+        });
+        let total = list.len() as u32;
+        let done = list.iter().filter(|issue| !issue.open).count() as u32;
+        let epic = |number, title: &str, open, sub_total, sub_done| Issue {
+            number,
+            title: title.to_owned(),
+            open,
+            labels: words(&["epic"]),
+            sub_total,
+            sub_done,
+            url: format!("https://github.com/example/shop/issues/{number}"),
+            milestone: Some("v1.2.0".to_owned()),
+            ..Issue::default()
+        };
+        list.push(epic(80 + place, "Epic: Gift cards", true, total, done));
+        list.push(epic(70 + place, "Epic: Sign-in and session", false, 6, 6));
+        list.push(Issue {
+            number: 60 + place,
+            title: "Checkout button is hard to see".to_owned(),
+            open: true,
+            labels: words(&["P1 now", "area:shop"]),
+            milestone: Some("v1.3.0".to_owned()),
+            ..Issue::default()
+        });
+        list.push(Issue {
+            number: 50 + place,
+            title: "Write down how refunds work".to_owned(),
+            open: true,
+            labels: words(&["docs"]),
+            ..Issue::default()
+        });
+    }
+    all
+}
+
+/// For screenshots of the Plan tab: `--unfold` opens the first repo's
+/// parents, `--filter` picks a priority and `--issue` opens the side panel.
+pub fn plan_options(app: &mut App) {
+    let has = |flag: &str| std::env::args().any(|arg| arg == flag);
+    let Some(repo) = app.project().and_then(|project| project.repos.first()) else {
+        return;
+    };
+    let repo = repo.path.clone();
+    if has("--unfold") {
+        let parents = app.issues.get(&0).into_iter().flatten();
+        let numbers: Vec<u64> = parents
+            .filter(|issue| issue.sub_total > 0)
+            .map(|issue| issue.number)
+            .collect();
+        for number in numbers {
+            let _ = app.update(Message::Plan(Msg::Fold(repo.clone(), number)));
+        }
+    }
+    if has("--filter") {
+        let msg = Msg::Priority(Some("P1 now".to_owned()));
+        let _ = app.update(Message::Plan(msg));
+    }
+    if has("--issue") {
+        let _ = app.update(Message::Plan(Msg::Show(repo.clone(), 80)));
+        let detail = Detail {
+            body: "## Goal\nShoppers can **buy and spend gift cards**.\n\n- Buy a card at checkout\n- Get the code by email\n- Spend it on a later order".to_owned(),
+            comments: vec![(
+                "sam".to_owned(),
+                "Please start with the checkout. The email can follow.".to_owned(),
+            )],
+        };
+        let _ = app.update(Message::Plan(Msg::Detail(repo, 80, Ok(detail))));
+    }
+}
+
+/// Gives the project `count` columns (4 to 8) and spreads the cards over
+/// them, for screenshots of a board that does not fit.
+pub fn columns(project: &mut Project, count: usize) {
+    const ALL: [(&str, &str, Kind); 8] = [
+        ("Planning", "An agent is reading the issue.", Kind::Working),
+        (
+            "Writing code",
+            "An agent is writing the code.",
+            Kind::Working,
+        ),
+        ("Being tested", "Checks are running.", Kind::InReview),
+        ("In review", "Waiting for review.", Kind::InReview),
+        ("Waiting for you", "Answer to move it on.", Kind::NeedsYou),
+        (
+            "Ready to merge",
+            "All green; merge when you like.",
+            Kind::Ready,
+        ),
+        ("Releasing", "The release is being built.", Kind::Ready),
+        ("Live", "Merged and released.", Kind::Shipped),
+    ];
+    let picks: &[usize] = match count {
+        ..=4 => &[1, 3, 4, 5],
+        5 => &[1, 2, 3, 4, 5],
+        6 => &[1, 2, 3, 4, 5, 6],
+        7 => &[0, 1, 2, 3, 4, 5, 6],
+        _ => &[0, 1, 2, 3, 4, 5, 6, 7],
+    };
+    project.columns = picks
+        .iter()
+        .zip(1..)
+        .map(|(&at, id)| {
+            let (name, meaning, kind) = ALL[at];
+            crate::model::BoardColumn {
+                id,
+                name: name.to_owned(),
+                meaning: meaning.to_owned(),
+                kind,
+                shown: true,
+                folded: None,
+                by_user: false,
+            }
+        })
+        .collect();
+    // "Releasing" stays empty, to show a column that collapses by itself.
+    for (at, card) in project.cards.iter_mut().enumerate() {
+        let of_kind: Vec<u64> = project
+            .columns
+            .iter()
+            .filter(|c| c.kind == card.kind && c.name != "Releasing")
+            .map(|c| c.id)
+            .collect();
+        let over = card.kind;
+        card.marks.placed = of_kind
+            .get(at % of_kind.len().max(1))
+            .map(|&column| crate::card_tools::Placed { column, over });
+    }
+    project.refresh_cards();
+}
+
 pub fn state() -> State {
     let repos = ["web", "api", "mobile"];
     let mut project = Project {
@@ -194,6 +363,7 @@ pub fn state() -> State {
         repos: repos
             .iter()
             .map(|name| Repo {
+                mcp_approved: None,
                 name: (*name).to_owned(),
                 path: PathBuf::from(format!("C:/code/acme/{name}")),
                 max_workers: match *name {
@@ -208,6 +378,7 @@ pub fn state() -> State {
         chief_spec: spec("fable"),
         worker_specs: vec![spec("haiku"), spec("sonnet")],
         full_access: false,
+        sugento_tools_only: false,
         next_id: 0,
         last_mail: 0,
         max_running: 5,
@@ -215,6 +386,11 @@ pub fn state() -> State {
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
         columns: crate::model::default_columns(),
+        bad_column_sets: 0,
+        profile: Default::default(),
+        last_column_id: 0,
+        user_order: false,
+        suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
     };

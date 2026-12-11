@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::status;
+use crate::{card_tools, status};
 
 pub type AgentId = u64;
 /// Names one piece of mail in its project. Only the app gives them out.
@@ -22,17 +22,28 @@ pub enum Provider {
     Gemini,
 }
 
-/// A provider plus a model name, written as `claude:haiku` or `codex:gpt-5`.
+/// How hard a model may think, where the tool has such a setting.
+pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+/// A provider plus a model name, written as `claude:haiku` or `codex:gpt-5`,
+/// with `@high` and such behind it when an effort is set.
 /// An empty model means "the tool's own default".
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ModelSpec {
     pub provider: Provider,
     pub model: String,
+    /// One of `EFFORTS`; empty means the tool's own default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
 }
 
 impl ModelSpec {
     pub fn parse(raw: &str) -> Option<Self> {
         let raw = raw.trim();
+        let (raw, effort) = match raw.rsplit_once('@') {
+            Some((rest, effort)) if EFFORTS.contains(&effort) => (rest, effort),
+            _ => (raw, ""),
+        };
         if raw.is_empty() {
             return None;
         }
@@ -49,7 +60,11 @@ impl ModelSpec {
             "gemini" => Provider::Gemini,
             _ => return None,
         };
-        Some(Self { provider, model })
+        Some(Self {
+            provider,
+            model,
+            effort: effort.to_owned(),
+        })
     }
 
     pub fn label(&self) -> String {
@@ -58,11 +73,35 @@ impl ModelSpec {
             Provider::Codex => "codex",
             Provider::Gemini => "gemini",
         };
-        if self.model.is_empty() {
-            provider.to_owned()
-        } else {
-            format!("{provider}:{}", self.model)
+        let mut label = provider.to_owned();
+        if !self.model.is_empty() {
+            label = format!("{label}:{}", self.model);
         }
+        if !self.effort.is_empty() {
+            label = format!("{label}@{}", self.effort);
+        }
+        label
+    }
+
+    /// The same model, whatever its effort.
+    pub fn same_model(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.model == other.model
+    }
+}
+
+/// A click in the list of worker models: adds the model, drops it, or, when
+/// only the effort differs, changes the effort.
+pub fn toggle_model(picked: &mut Vec<String>, clicked: String) {
+    let wanted = ModelSpec::parse(&clicked);
+    let at = picked.iter().position(
+        |p| matches!((ModelSpec::parse(p), &wanted), (Some(p), Some(w)) if p.same_model(w)),
+    );
+    match at {
+        Some(at) if picked[at] == clicked => {
+            picked.remove(at);
+        }
+        Some(at) => picked[at] = clicked,
+        None => picked.push(clicked),
     }
 }
 
@@ -182,6 +221,10 @@ pub struct Agent {
     /// What the running turn was told, until the tool is known to have it.
     #[serde(default)]
     pub unsent: Option<crate::outbox::Unsent>,
+    /// Mail `check_mail` handed to the running turn. Kept until the turn
+    /// ends well, so a failed or cut turn does not lose it.
+    #[serde(default)]
+    pub reading: Vec<String>,
     /// Actions that are still to be carried out.
     #[serde(default)]
     pub outbox: crate::outbox::Outbox,
@@ -248,6 +291,7 @@ impl Agent {
             turn_mail: Vec::new(),
             notes: Vec::new(),
             unsent: None,
+            reading: Vec::new(),
             outbox: Default::default(),
             in_flight: false,
             busy: false,
@@ -503,6 +547,11 @@ impl Card {
         self.done || self.finished == Some(true) || self.marks.ended.is_some()
     }
 
+    /// Off the board because the user put it away.
+    pub fn is_archived(&self) -> bool {
+        self.marks.archived && self.is_over()
+    }
+
     /// Nothing more happens to it by itself: merged, or ended by its lead.
     pub fn is_over(&self) -> bool {
         self.merged || self.marks.ended.is_some()
@@ -517,6 +566,18 @@ pub struct Repo {
     /// time. 0 means no fixed number: the lead decides.
     #[serde(default)]
     pub max_workers: usize,
+    /// SHA-256 of the `.mcp.json` the user said yes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_approved: Option<String>,
+}
+
+/// A column a lead asked the orchestrator for.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Suggested {
+    pub lead: AgentId,
+    pub name: String,
+    /// The orchestrator has written to the lead since.
+    pub answered: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -531,6 +592,10 @@ pub struct Project {
     pub worker_specs: Vec<ModelSpec>,
     /// Let agents run any command without asking.
     pub full_access: bool,
+    /// Workers get Sugento's server only, not their repo's `.mcp.json` too.
+    /// The orchestrator and the leads never get anything else.
+    #[serde(default)]
+    pub sugento_tools_only: bool,
     pub next_id: u64,
     /// The last mail id given out. Not `next_id`, which numbers the cards.
     #[serde(default)]
@@ -552,6 +617,22 @@ pub struct Project {
     /// columns are set up. Saved as `lanes`, as earlier versions did.
     #[serde(rename = "lanes", default = "default_columns")]
     pub columns: Vec<BoardColumn>,
+    /// Invalid first `set_columns` in a row, on a board that has none.
+    #[serde(default)]
+    pub bad_column_sets: u8,
+    /// A copy of the user's answer, for the instructions and name checks.
+    #[serde(default)]
+    pub profile: Profile,
+    /// The highest column id ever used. An id is never used twice, or a card
+    /// that still names a removed column would jump into a new one.
+    #[serde(default)]
+    pub last_column_id: u64,
+    /// The user ordered the columns by hand: `set_columns` keeps that order.
+    #[serde(default)]
+    pub user_order: bool,
+    /// The columns the leads asked for.
+    #[serde(default)]
+    pub suggested: Vec<Suggested>,
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
@@ -565,6 +646,16 @@ pub enum Mode {
     #[default]
     AskMe,
     Autopilot,
+}
+
+/// Who the board is written for, which decides the words on it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    /// The orchestrator judges from how the user writes.
+    #[default]
+    Auto,
+    Developer,
+    NotCoder,
 }
 
 /// One column of a project's board. The saved names `title` and `column`
@@ -583,6 +674,13 @@ pub struct BoardColumn {
     #[serde(rename = "column")]
     pub kind: Kind,
     pub shown: bool,
+    /// The user collapsed it (`true`) or opened it again (`false`). `None`:
+    /// it collapses by itself when empty and the columns do not fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded: Option<bool>,
+    /// The user added, renamed or hid it by hand: `set_columns` keeps it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_user: bool,
 }
 
 /// The columns every project had before they became its own data, and the
@@ -594,6 +692,8 @@ pub fn default_columns() -> Vec<BoardColumn> {
         meaning: kind.hint().to_owned(),
         kind,
         shown,
+        folded: None,
+        by_user: false,
     };
     vec![
         column(1, Kind::Working, true),
@@ -674,7 +774,12 @@ impl Project {
             (c.closed || c.marks.ended.is_some() || c.marks.placed.is_some())
                 && self.column_for(c).is_some_and(|at| at.id == lane.id)
         };
-        lane.shown || self.cards.iter().any(rests)
+        // With every column of its kind hidden, a card still needs a place.
+        // Merged cards stay out of sight until they close.
+        let homeless = |c: &Card| {
+            lane.kind != Kind::Shipped && self.column_for(c).is_some_and(|at| at.id == lane.id)
+        };
+        lane.shown || self.cards.iter().any(|c| rests(c) || homeless(c))
     }
 
     /// The column a card sits in: where its lead put it, else the first one
@@ -683,8 +788,10 @@ impl Project {
         let marks = &card.marks;
         let ended = marks.ended.as_ref().map(|ended| ended.column);
         let chosen = ended.or(marks.placed.map(|placed| placed.column));
+        let shown = || self.columns.iter().find(|c| c.kind == card.kind && c.shown);
         chosen
             .and_then(|id| self.column(id))
+            .or_else(shown)
             .or_else(|| self.column_of(card.kind))
     }
 
@@ -746,6 +853,19 @@ impl Project {
             .unwrap_or_else(|| kind.title().to_owned())
     }
 
+    /// Keeps the counter above every id in use.
+    pub fn remember_column_ids(&mut self) {
+        let used = self.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        self.last_column_id = self.last_column_id.max(used);
+    }
+
+    /// An id no column of this project has had.
+    pub fn new_column_id(&mut self) -> u64 {
+        self.remember_column_ids();
+        self.last_column_id += 1;
+        self.last_column_id
+    }
+
     /// Repairs the columns after loading: gives each an id and a meaning,
     /// and makes sure every kind has one. A project with no columns at all
     /// has not set them up yet and stays empty.
@@ -770,11 +890,11 @@ impl Project {
                 self.columns.push(BoardColumn { id: 0, ..column });
             }
         }
-        let mut next = self.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        self.remember_column_ids();
         for column in &mut self.columns {
             if column.id == 0 {
-                next += 1;
-                column.id = next;
+                self.last_column_id += 1;
+                column.id = self.last_column_id;
             }
             if column.meaning.is_empty() {
                 column.meaning = column.kind.hint().to_owned();
@@ -821,6 +941,8 @@ impl Project {
                 self.column(placed.column)
                     .is_some_and(|at| column == placed.over || column == at.kind)
             });
+            let at = |card: &Card| self.column_for(card).map(|c| (c.id, c.name.clone()));
+            let before = at(&self.cards[index]);
             let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock:
             // not when it ends in Done, and not on the way back.
@@ -832,6 +954,18 @@ impl Project {
             card.kind = column;
             card.label = label;
             card.marks.placed = placed;
+            // The app's own moves go into the history too. Ending a card
+            // writes its own line.
+            let card = &self.cards[index];
+            let moved = self.column_for(card).filter(|to| {
+                card.marks.ended.is_none() && before.as_ref().is_some_and(|from| from.0 != to.id)
+            });
+            if let Some(name) = moved.map(|to| to.name.clone()) {
+                card_tools::record(
+                    &mut self.cards[index],
+                    format!("moved to {name} by the app"),
+                );
+            }
         }
         crate::metrics::observe(self, now());
     }
@@ -867,6 +1001,12 @@ pub struct State {
     /// Width of the chat on the right.
     #[serde(default = "default_chat")]
     pub chat: f32,
+    /// True to move things on the board at once, without animation.
+    #[serde(default)]
+    pub reduce_motion: bool,
+    /// The user's answer to "developer or not"; `None` until asked.
+    #[serde(default)]
+    pub profile: Option<Profile>,
 }
 
 fn default_sidebar() -> f32 {
@@ -890,6 +1030,8 @@ impl Default for State {
             show_map: true,
             sidebar: default_sidebar(),
             chat: default_chat(),
+            reduce_motion: false,
+            profile: None,
         }
     }
 }
@@ -1063,6 +1205,7 @@ mod lane_tests {
             chief_spec: ModelSpec::parse("claude:fable").unwrap(),
             worker_specs: Vec::new(),
             full_access: false,
+            sugento_tools_only: false,
             next_id: 0,
             last_mail: 0,
             max_running: 5,
@@ -1070,6 +1213,11 @@ mod lane_tests {
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
             columns,
+            bad_column_sets: 0,
+            profile: Profile::Auto,
+            last_column_id: 0,
+            user_order: false,
+            suggested: Vec::new(),
             mode: Mode::default(),
             queue: Vec::new(),
         }
@@ -1112,6 +1260,28 @@ mod lane_tests {
     }
 
     #[test]
+    fn a_card_never_falls_into_a_hidden_column() {
+        let mut columns = default_columns();
+        columns.push(BoardColumn {
+            id: 6,
+            name: "Testing".to_owned(),
+            ..columns[0].clone()
+        });
+        columns[0].shown = false;
+        let mut project = project(columns);
+        let mut card = crate::demo::state().projects[0].cards[0].clone();
+        card.kind = Kind::Working;
+        card.marks = Default::default();
+        (card.closed, card.merged) = (false, false);
+        assert_eq!(project.column_for(&card).map(|c| c.id), Some(6));
+        // With every column of the kind hidden, the card still shows.
+        project.columns[5].shown = false;
+        project.cards = vec![card];
+        let at = project.column_for(&project.cards[0]).unwrap();
+        assert!(project.shows(at));
+    }
+
+    #[test]
     fn a_project_without_columns_stays_empty() {
         let mut project = project(Vec::new());
         project.ensure_columns();
@@ -1123,5 +1293,61 @@ mod lane_tests {
         let saved = serde_json::to_string(&project).unwrap();
         let loaded: Project = serde_json::from_str(&saved).unwrap();
         assert!(loaded.columns.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    #[test]
+    fn data_saved_before_effort_still_loads() {
+        let state: State = serde_json::from_str(include_str!("testdata/state-0.10.13.json"))
+            .expect("old data loads");
+        let project = &state.projects[0];
+        assert_eq!(project.chief_spec.label(), "claude:opus");
+        assert_eq!(project.chief_spec.effort, "");
+        assert!(project.agents.iter().all(|a| a.spec.effort.is_empty()));
+        // An unset effort is not written, so the data reads as before.
+        let saved = serde_json::to_string(&project.chief_spec).unwrap();
+        assert!(!saved.contains("effort"), "{saved}");
+    }
+
+    #[test]
+    fn effort_is_part_of_the_written_name() {
+        let spec = ModelSpec::parse("claude:sonnet@high").unwrap();
+        assert_eq!(
+            (spec.model.as_str(), spec.effort.as_str()),
+            ("sonnet", "high")
+        );
+        assert_eq!(spec.label(), "claude:sonnet@high");
+        assert_eq!(ModelSpec::parse("codex@low").unwrap().label(), "codex@low");
+        // Anything else after `@` belongs to the model's name.
+        assert_eq!(ModelSpec::parse("gemini:pro@001").unwrap().model, "pro@001");
+    }
+
+    #[test]
+    fn a_click_adds_drops_or_changes_a_worker_model() {
+        let mut picked = vec!["claude:sonnet".to_owned()];
+        toggle_model(&mut picked, "codex".to_owned());
+        toggle_model(&mut picked, "claude:sonnet@high".to_owned());
+        assert_eq!(picked, ["claude:sonnet@high", "codex"]);
+        toggle_model(&mut picked, "claude:sonnet@high".to_owned());
+        assert_eq!(picked, ["codex"]);
+    }
+}
+
+#[cfg(test)]
+mod typed_model_tests {
+    use super::*;
+
+    /// Models that could only be typed (the boxes are gone) still load.
+    #[test]
+    fn a_typed_model_survives_saving_and_loading() {
+        let old = r#"[{"provider":"Codex","model":"gpt-5"},{"provider":"Claude","model":"claude-opus-4-1"}]"#;
+        let specs: Vec<ModelSpec> = serde_json::from_str(old).unwrap();
+        let labels: Vec<String> = specs.iter().map(ModelSpec::label).collect();
+        assert_eq!(labels, ["codex:gpt-5", "claude:claude-opus-4-1"]);
+        assert_eq!(ModelSpec::parse(&labels[0]), Some(specs[0].clone()));
     }
 }

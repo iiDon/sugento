@@ -686,6 +686,7 @@ pub fn reopen(project: &mut Project, id: u64) -> bool {
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.closed = false;
         card.merged = false;
+        card.marks.archived = false;
         card.reopen_issue = false;
         card.updated = now();
     }

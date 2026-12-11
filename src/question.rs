@@ -69,6 +69,38 @@ pub fn text(entry: &Entry) -> &str {
     entry.text.strip_prefix(PREFIX).unwrap_or(&entry.text)
 }
 
+/// How many questions one agent may ask in `ASK_WINDOW` seconds.
+const ASK_LIMIT: usize = 3;
+const ASK_WINDOW: u64 = 600;
+
+/// Is it a question that can be shown: not empty, not endless?
+pub fn fits(text: &str, options: &[String]) -> Result<(), &'static str> {
+    if text.is_empty() {
+        return Err("The question is empty.");
+    }
+    let long = |option: &String| option.chars().count() > 200;
+    if text.chars().count() > 4000 || options.len() > 8 || options.iter().any(long) {
+        return Err("Too long: at most 4000 characters and 8 options of 200 each.");
+    }
+    Ok(())
+}
+
+/// May the agent ask this now? So it cannot flood the user.
+pub fn allowed(agent: &Agent, new: &str, now: u64) -> Result<(), &'static str> {
+    if pending(agent).is_some_and(|(entry, _)| text(entry) == new) {
+        return Err("You already asked that. The answer will arrive as a message.");
+    }
+    let lately = agent
+        .transcript
+        .iter()
+        .filter(|e| e.question.is_some() && e.at + ASK_WINDOW > now)
+        .count();
+    if lately >= ASK_LIMIT {
+        return Err("You asked 3 questions in 10 minutes. Wait for an answer.");
+    }
+    Ok(())
+}
+
 /// Writes a new question in the chat. An older one still open is cancelled:
 /// only the newest can be answered.
 pub fn ask(agent: &mut Agent, id: u64, text: &str, options: Vec<String>) {
