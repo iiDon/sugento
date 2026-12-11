@@ -122,6 +122,9 @@ pub struct Entry {
     /// Set on the lines of a repo the orchestrator adds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_line: Option<crate::add_repo::RepoLine>,
+    /// Set on a status report, drawn as a card; `text` is the same in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::status_card::Report>,
     /// Set on an entry that was delivered as mail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail: Option<MailId>,
@@ -275,6 +278,7 @@ impl Agent {
             chips: Vec::new(),
             question: None,
             repo_line: None,
+            report: None,
             mail: None,
             reply_to: None,
             thread: Thread::General,

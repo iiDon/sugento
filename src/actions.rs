@@ -44,6 +44,8 @@ pub enum Action {
     },
     /// Send an important report to whoever the agent reports to.
     Report { text: String },
+    /// Orchestrator only: status for the user, drawn as one card.
+    StatusReport(crate::status_card::Report),
     /// Orchestrator only: make a new repo and add it to the project.
     AddRepo {
         name: String,
@@ -90,6 +92,7 @@ fn label(action: &Action) -> String {
         Action::Spawn { title, .. } => format!("started worker: {title}"),
         Action::Queue { title, .. } => format!("queued: {title}"),
         Action::Report { .. } => "report".into(),
+        Action::StatusReport(_) => "status report".into(),
         Action::AddRepo { name, .. } => format!("add repo: {name}"),
         Action::AskUser { .. } => "asked you".into(),
         Action::Done { .. } => "done".into(),

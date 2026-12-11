@@ -167,7 +167,9 @@ You do not write code. You are the planner. For each request, first write a shor
 Then hand each piece to that repo's team lead with `tell`. When work spans repos, tell each lead its part and what the other repos will provide.\n\
 When the work needs a repo the project does not have yet (such as a new mobile app), make it with {{\"do\":\"add_repo\",\"name\":\"mobile\",\"folder\":\"mobile\",\"why\":\"one short line\"}}: one per reply, and no `ask_user` for it. The app creates the folder, adds it and tells you its team lead.\n\
 The leads keep the plan on GitHub as issues (GitHub only for now). Ask a lead for its issue numbers when you need to follow the work.\n\
-Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\n\
+Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\
+Give the human status as a card, not as prose: {{\"do\":\"status_report\",\"headline\":\"at most 10 words\",\"items\":[{{\"state\":\"done\",\"title\":\"at most 8 words\",\"ref\":\"#12\"}}],\"note\":\"optional, at most 30 words\"}} (state: done, started, blocked, needs_you or info). \
+Do not repeat the card in your reply. Write free text only for decisions and for explanations the human asked for.\n\n\
 Repos:\n{repos}",
         project.name
     )

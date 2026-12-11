@@ -4492,6 +4492,7 @@ fn message_view<'a>(
 
 pub mod chat;
 pub mod strip;
+mod update_card;
 
 /// How many of the newest entries the chat shows.
 pub const CHAT_SHOWN: usize = 120;
@@ -4642,15 +4643,13 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             } else {
                 let entry = &entries[index];
                 let key = (skip + index) | chatlog::MORE;
-                log = log.push(match &entry.question {
-                    Some(asked) => question_card(&app.texts, agent.id, entry, asked, &speaker),
-                    None => message_view(
-                        &app.texts,
-                        entry,
-                        &speaker,
-                        opened(key),
-                        Message::ToggleSteps(agent.id, key),
-                    ),
+                let toggle = Message::ToggleSteps(agent.id, key);
+                log = log.push(match (&entry.question, &entry.report) {
+                    (Some(asked), _) => question_card(&app.texts, agent.id, entry, asked, &speaker),
+                    (None, Some(report)) => {
+                        update_card::view(entry, report, &speaker, opened(key), toggle)
+                    }
+                    (None, None) => message_view(&app.texts, entry, &speaker, opened(key), toggle),
                 });
                 index += 1;
             }

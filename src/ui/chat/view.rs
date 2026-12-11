@@ -12,7 +12,7 @@ use crate::status::State as Status;
 use crate::style::{BLUE, GREEN, MUTED, VIOLET};
 use crate::ui::{
     CHAT_SHOWN, El, PAD, byline, ghost, labeled, message_view, offset, question_card, rich,
-    status_color, steps, turn_fold, typing,
+    status_color, steps, turn_fold, typing, update_card,
 };
 use crate::{App, Message};
 
@@ -234,15 +234,13 @@ pub fn log<'a>(
             Item::Entry(at) => {
                 let entry = &entries[at];
                 let key = key_of(at) | chatlog::MORE;
-                match &entry.question {
-                    Some(asked) => question_card(&app.texts, agent.id, entry, asked, speaker),
-                    None => message_view(
-                        &app.texts,
-                        entry,
-                        speaker,
-                        opened(key),
-                        Message::ToggleSteps(agent.id, key),
-                    ),
+                let toggle = Message::ToggleSteps(agent.id, key);
+                match (&entry.question, &entry.report) {
+                    (Some(asked), _) => question_card(&app.texts, agent.id, entry, asked, speaker),
+                    (None, Some(report)) => {
+                        update_card::view(entry, report, speaker, opened(key), toggle)
+                    }
+                    (None, None) => message_view(&app.texts, entry, speaker, opened(key), toggle),
                 }
             }
         }

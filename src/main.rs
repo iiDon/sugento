@@ -32,6 +32,7 @@ mod runner;
 mod select;
 mod setup;
 mod status;
+mod status_card;
 mod store;
 mod stream;
 mod style;
@@ -794,6 +795,15 @@ impl App {
             if let Some(id) = asking {
                 app.selected = Some(id);
             }
+        }
+        // `--update` puts a status report in the orchestrator's chat.
+        if demo
+            && std::env::args().any(|arg| arg == "--update")
+            && let Some(chief) = app.selected
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(agent) = project.agent_mut(chief)
+        {
+            demo::status_report(agent);
         }
         if demo && std::env::args().any(|arg| arg == "--popup") {
             let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
@@ -3800,6 +3810,10 @@ impl App {
                 self.note_pulse(pi, from, parent);
             }
             Action::AskUser { text, options } => ask_user(project, from, &text, options),
+            Action::StatusReport(report) => {
+                let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
+                status_card::add(agent, report, model::now())?;
+            }
             Action::AddRepo {
                 name,
                 folder,
