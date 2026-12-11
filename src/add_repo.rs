@@ -119,7 +119,10 @@ pub fn plan(project: &Project, request: &Request, home: &Path) -> Result<PathBuf
 /// Runs git in `folder` only, whatever the app itself was started from.
 fn git(folder: &Path, args: &[&str]) -> Result<(), String> {
     let mut command = std::process::Command::new("git");
+    // Newer git tidies up in the background after a commit, which would
+    // change `.git` while, or after, its fingerprint is taken.
     command
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(folder)
         .env_remove("GIT_DIR")
