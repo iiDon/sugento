@@ -867,6 +867,26 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
     for (folder, ask) in &app.mcp_asks {
         foot = foot.push(mcp_card(app, folder, ask));
     }
+    if let Some(notice) = &app.lock_notice {
+        foot = foot.push(
+            container(
+                column![
+                    text(notice).size(12).color(ORANGE),
+                    button(text("Dismiss").size(12))
+                        .padding([4, 8])
+                        .on_press(Message::DismissLockNotice),
+                ]
+                .spacing(6),
+            )
+            .width(Fill)
+            .padding([8, 10])
+            .style(panel(
+                ORANGE.scale_alpha(0.08),
+                ORANGE.scale_alpha(0.3),
+                10.0,
+            )),
+        );
+    }
     if let Some(notice) = &app.notice {
         foot = foot.push(
             container(text(notice).size(12).color(ORANGE))
@@ -998,6 +1018,7 @@ struct CardsIn {
     update: bool,
     demo: bool,
     notice: bool,
+    lock_notice: bool,
     /// Lines of each `.mcp.json` waiting for a yes.
     mcp: Vec<usize>,
     /// Per tool: its number of meters, and whether it has a note.
@@ -1018,6 +1039,9 @@ fn cards_estimate(c: &CardsIn) -> (f32, f32) {
         add(MCP_CARD_BASE + MCP_LINE * (*lines).min(MCP_LINES) as f32);
     }
     if c.notice {
+        add(NOTICE_CARD);
+    }
+    if c.lock_notice {
         add(NOTICE_CARD);
     }
     if c.usage.is_empty() {
@@ -1041,6 +1065,7 @@ fn cards_height(app: &App) -> (f32, f32) {
         update: app.update.is_some(),
         demo: app.is_demo(),
         notice: app.notice.is_some(),
+        lock_notice: app.lock_notice.is_some(),
         mcp: app.mcp_asks.iter().map(|(_, a)| a.lines.len()).collect(),
         usage: app
             .usage
@@ -6109,6 +6134,7 @@ mod tests {
                         update: mask & 1 != 0,
                         demo: mask & 2 != 0,
                         notice: mask & 4 != 0,
+                        lock_notice: false,
                         mcp: if mask & 8 != 0 { vec![mcp] } else { vec![] },
                         usage: vec![(3, true); usage],
                     };

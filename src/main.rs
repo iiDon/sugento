@@ -533,6 +533,7 @@ pub enum Message {
     ToolsChecked(Vec<(&'static str, setup::ToolState)>),
     StartDemo,
     ExitDemo,
+    DismissLockNotice,
     /// The Esc key: closes whatever is open on top.
     Escape,
     /// Mouse moves and buttons anywhere in the window: for dragging the
@@ -697,6 +698,9 @@ pub struct App {
     pub steps_open: std::collections::HashSet<(AgentId, usize)>,
     pub phase: f32,
     pub notice: Option<String>,
+    /// Why the app runs without a lock. Own slot, so other notices do not
+    /// replace it; stays until the user dismisses it.
+    pub lock_notice: Option<String>,
     pub focus: Option<usize>,
     pub settings: Option<Settings>,
     /// The command-line tools Sugento drives, and whether each is ready.
@@ -853,7 +857,8 @@ impl App {
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
-            notice: lock_notice,
+            notice: None,
+            lock_notice,
             focus: None,
             settings: None,
             tools: setup::tools(),
@@ -2817,6 +2822,10 @@ impl App {
                 self.saved = Some(std::mem::replace(&mut self.state, demo::state()));
                 self.demo = true;
                 self.reset_screen();
+                Task::none()
+            }
+            Message::DismissLockNotice => {
+                self.lock_notice = None;
                 Task::none()
             }
             Message::ExitDemo => {
@@ -5942,6 +5951,20 @@ pub(crate) mod tests {
     use super::*;
 
     /// A new app that is kept away from the real data.
+    #[test]
+    fn lock_notice_is_kept_next_to_other_notices_until_dismissed() {
+        let mut app = test_app();
+        app.lock_notice = Some("Could not make the lock file".to_owned());
+        app.notice = Some("Copied.".to_owned());
+        assert!(app.lock_notice.is_some() && app.notice.is_some());
+        // Things that clear or replace the normal notice leave it alone.
+        app.notice = Some("GitHub: down".to_owned());
+        app.notice = None;
+        assert!(app.lock_notice.is_some());
+        let _ = app.update(Message::DismissLockNotice);
+        assert!(app.lock_notice.is_none());
+    }
+
     pub(crate) fn test_app() -> App {
         static HOME: std::sync::Once = std::sync::Once::new();
         HOME.call_once(|| {

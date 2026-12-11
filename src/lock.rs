@@ -486,7 +486,14 @@ mod tests {
         std::fs::create_dir_all(dir.join(format!("{NAME}.9"))).unwrap();
         let text = reason(acquire_with(&dir, 9, None, &fake, SHORT));
         assert!(text.contains(&dir.display().to_string()), "{text}");
-        assert!(text.contains("Do not open a second"), "{text}");
+        assert!(
+            text.starts_with("Could not make the lock file in "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Do not open a second Sugento on this folder."),
+            "{text}"
+        );
         assert!(!dir.join(NAME).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -499,7 +506,11 @@ mod tests {
         // sees it and nothing is removed.
         std::fs::create_dir_all(dir.join(NAME)).unwrap();
         let text = reason(acquire_with(&dir, 9, None, &fake, SHORT));
-        assert!(text.contains("the file keeps changing"), "{text}");
+        assert!(
+            text.starts_with("Could not make the lock file in "),
+            "{text}"
+        );
+        assert!(text.contains(": the file keeps changing."), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
