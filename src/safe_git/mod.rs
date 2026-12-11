@@ -22,6 +22,12 @@
 //!   and `GIT_NO_LAZY_FETCH=1` stops a partial-clone remote (a repo's own
 //!   `uploadpack`) from being started by a missing object. An ssh remote runs
 //!   uploadpack on the server, not here.
+//! - includes: a condition such as `includeIf "gitdir:**/worktrees/**"` or
+//!   `onbranch:` can be false where the config is read and true where git
+//!   runs. So the config is read from the folder a call runs in (a worktree is
+//!   made with `--no-checkout` first, read, then filled), and every
+//!   `include.path` / `includeIf.*.path` file is also read directly, whatever
+//!   its condition. An include that exists but cannot be read refuses the call.
 //! - filter drivers in submodules: every gitlink in the index is listed (not
 //!   only `.gitmodules`) and its own config read. Too many or too deep: the
 //!   call is refused, so the caller says "unknown" and keeps the work.
@@ -47,9 +53,10 @@
 //!   transfer agents, per-URL agents) and can contact a repo-chosen host
 //!   (`.lfsconfig`); not starting it closes all of that at once. Trade-offs:
 //!   a worktree the app makes holds pointer files until the agent runs
-//!   `git lfs pull` (the worker brief says so), and an LFS file the agent has
-//!   pulled shows as modified in the app's own `git status`, so keep keeps
-//!   that worktree (it never reads pointer-versus-content as "no work").
+//!   `git lfs pull` (the worker brief says so). An unchanged pulled file shows
+//!   clean; once git's cached file times are stale (a checkout, a touch, an
+//!   edit) it shows modified in the app's own `git status`, so keep keeps that
+//!   worktree (it never reads pointer-versus-content as "no work").
 //! - pager and editor: off.
 
 use std::path::{Path, PathBuf};
@@ -409,6 +416,25 @@ fn parse_local(entries: &[(String, String)]) -> Local {
     local
 }
 
+const MAX_INCLUDES: usize = 30;
+const MAX_INCLUDE_DEPTH: u32 = 5;
+
+/// The files named by `include.path` and `includeIf.<condition>.path`. A
+/// relative path is from the folder of the file that names it; `~/` is the
+/// home folder.
+fn include_targets(entries: &[(String, String)], dir: &Path) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|(key, _)| {
+            key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path"))
+        })
+        .map(|(_, value)| match value.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+            None => dir.join(value),
+        })
+        .collect()
+}
+
 /// `git config -z --list` output to `(key, value)`: the key is cut at the
 /// first newline, so a name with spaces stays whole.
 fn parse_entries(out: &[u8]) -> Vec<(String, String)> {
@@ -461,12 +487,48 @@ fn collect(
             .filter(|out| out.status.success())
             .map(|out| out.stdout)
     };
+    let mut direct: Vec<(String, String)> = Vec::new();
     for scope in ["--local", "--worktree"] {
         let args = ["config", "-z", "--includes", scope, "--list"];
         if let Some(out) = ask(&args) {
-            all.extend(parse_entries(&out));
+            direct.extend(parse_entries(&out));
         }
     }
+    // The files named by `include.path` and `includeIf.*.path`, whatever
+    // their condition says here (it may be true where git runs).
+    let base = ask(&["rev-parse", "--git-common-dir"])
+        .map(|out| folder.join(String::from_utf8_lossy(&out).trim()))
+        .unwrap_or_else(|| folder.join(".git"));
+    let mut files: Vec<(PathBuf, u32)> = include_targets(&direct, &base)
+        .into_iter()
+        .map(|file| (file, 0))
+        .collect();
+    let mut done: Vec<PathBuf> = Vec::new();
+    while let Some((file, level)) = files.pop() {
+        if done.contains(&file) {
+            continue;
+        }
+        done.push(file.clone());
+        if done.len() > MAX_INCLUDES || level >= MAX_INCLUDE_DEPTH {
+            return Err("too many or too deeply nested config includes to check".to_owned());
+        }
+        if !file.exists() {
+            // Git ignores an include that is not there.
+            continue;
+        }
+        let Some(out) = ask(&["config", "-f", &file.to_string_lossy(), "-z", "--list"]) else {
+            return Err(format!("config include {} cannot be read", file.display()));
+        };
+        let inner = parse_entries(&out);
+        let dir = file.parent().unwrap_or(&base).to_path_buf();
+        files.extend(
+            include_targets(&inner, &dir)
+                .into_iter()
+                .map(|f| (f, level + 1)),
+        );
+        direct.extend(inner);
+    }
+    all.extend(direct);
     // A status that looks inside submodules runs git in every gitlink of the
     // index, with or without a `.gitmodules` entry.
     let Some(listing) = ask(&["ls-files", "-z", "--stage"]) else {

@@ -52,14 +52,24 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
     let path = worktree.to_string_lossy().into_owned();
     // Git still lists a folder that was deleted by hand; forget that entry.
     let _ = run_git(&repo, &["worktree", "remove", &path]).await;
+    // The folder is made without files first. A config condition such as
+    // `includeIf "gitdir:**/worktrees/**"` or `onbranch:` may be false in the
+    // main folder and true here, so the files are written only after the
+    // helper has read the config from inside the new folder.
     // New branch first; if the branch already exists, check it out instead.
-    match run_git(&repo, &["worktree", "add", "-b", &branch, &path]).await {
-        Ok(_) => Ok(()),
-        Err(first) => run_git(&repo, &["worktree", "add", &path, &branch])
+    let args = ["worktree", "add", "--no-checkout", "-b", &branch, &path];
+    if let Err(first) = run_git(&repo, &args).await {
+        let args = ["worktree", "add", "--no-checkout", &path, &branch];
+        run_git(&repo, &args)
             .await
-            .map(|_| ())
-            .map_err(|second| format!("{first}\n{second}")),
+            .map_err(|second| format!("{first}\n{second}"))?;
     }
+    if let Err(error) = run_git(&worktree, &["reset", "--hard", "-q"]).await {
+        // Do not leave an empty folder that the next start takes for done.
+        let _ = run_git(&repo, &["worktree", "remove", "--force", &path]).await;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The recent pull requests of the repo.
