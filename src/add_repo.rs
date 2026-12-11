@@ -16,6 +16,10 @@ pub struct Request {
     pub folder: String,
     #[serde(default)]
     pub why: String,
+    /// Also make a private GitHub repo. Only ever set to true after the user
+    /// approved it, or in Autopilot.
+    #[serde(default)]
+    pub github: bool,
 }
 
 /// A repo this action made, as kept on its chat line for Undo.
@@ -43,6 +47,24 @@ pub const OPTIONS: [&str; 2] = ["Create", "Don't create"];
 
 /// Long enough for any real name.
 const MAX_NAME: usize = 60;
+
+/// The longest reason shown on the approval card.
+const MAX_WHY: usize = 200;
+
+/// The agent's reason as the user may see it: one line, no control
+/// characters, not long.
+pub fn tidy_why(raw: &str) -> String {
+    let one_line = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let one_line = one_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX_WHY {
+        return one_line;
+    }
+    let cut: String = one_line.chars().take(MAX_WHY - 1).collect();
+    format!("{}…", cut.trim_end())
+}
 
 /// A folder name must be one plain name that every system accepts.
 fn folder_name(raw: &str) -> Result<&str, String> {
@@ -110,6 +132,13 @@ pub fn plan(project: &Project, request: &Request, home: &Path) -> Result<PathBuf
         ));
     }
     let path = parent.join(folder);
+    // Whatever the name was, the result must be one step below the parent.
+    if path.parent() != Some(parent) || path.file_name().and_then(|n| n.to_str()) != Some(folder) {
+        return Err(format!(
+            "{folder} would not be directly inside {}.",
+            parent.display()
+        ));
+    }
     if path.symlink_metadata().is_ok() {
         return Err(format!("{} already exists.", path.display()));
     }
@@ -135,6 +164,42 @@ fn git(folder: &Path, args: &[&str]) -> Result<(), String> {
     let done = command
         .output()
         .map_err(|error| format!("Could not start git: {error}."))?;
+    if done.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&done.stderr).trim().to_owned())
+    }
+}
+
+/// Makes a private GitHub repo from the folder's repo and pushes the first
+/// commit, with the `gh` tool. Never public. The local repo is left as is if
+/// this fails.
+pub fn publish(path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("The folder has no name.")?;
+    let mut command = std::process::Command::new("gh");
+    command
+        .args([
+            "repo",
+            "create",
+            name,
+            "--private",
+            "--source",
+            ".",
+            "--remote",
+            "origin",
+            "--push",
+        ])
+        .current_dir(path)
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let done = command
+        .output()
+        .map_err(|error| format!("Could not start `gh`: {error}."))?;
     if done.status.success() {
         Ok(())
     } else {
@@ -244,6 +309,7 @@ pub(crate) mod tests {
             name: name.to_owned(),
             folder: name.to_owned(),
             why: String::new(),
+            github: false,
         }
     }
 
@@ -287,6 +353,29 @@ pub(crate) mod tests {
         // No repo to be next to.
         project.repos.clear();
         assert!(check(&project, "admin").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_reason_is_one_short_clean_line() {
+        assert_eq!(tidy_why("  a\n\tb\x1b[31m c  "), "a b [31m c");
+        assert_eq!(tidy_why(""), "");
+        let long = "x".repeat(500);
+        let cut = tidy_why(&long);
+        assert_eq!(cut.chars().count(), MAX_WHY);
+        assert!(cut.ends_with('…'));
+        assert_eq!(tidy_why(&"y".repeat(MAX_WHY)).chars().count(), MAX_WHY);
+    }
+
+    #[test]
+    fn a_planned_folder_is_a_direct_child_of_the_parent() {
+        let (root, project) = project_in("child");
+        let home = std::env::temp_dir();
+        for name in ["a", "My App", "api_v2.0"] {
+            let path = plan(&project, &request(name), &home).unwrap();
+            assert_eq!(path.parent(), Some(root.as_path()));
+            assert_eq!(path.file_name().unwrap(), name);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

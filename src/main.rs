@@ -4093,16 +4093,24 @@ impl App {
                 why,
                 github,
             } => {
-                if github.is_some_and(|g| !g.eq_ignore_ascii_case("none")) {
-                    agent_note(
-                        project,
-                        from,
-                        "The app cannot create GitHub repos yet; `add_repo` only makes the local one.",
-                    );
-                }
+                let github = match github.as_deref().map(str::trim) {
+                    None | Some("") => false,
+                    Some(g) if g.eq_ignore_ascii_case("none") => false,
+                    Some(g) if g.eq_ignore_ascii_case("private") => true,
+                    Some(_) => {
+                        return Err(repo_refused("`github` is `none` or `private`").into());
+                    }
+                };
                 let name = name.trim().to_owned();
                 let folder = folder.unwrap_or_else(|| name.clone());
-                self.request_repo(pi, from, add_repo::Request { name, folder, why })?;
+                let why = add_repo::tidy_why(&why);
+                let request = add_repo::Request {
+                    name,
+                    folder,
+                    why,
+                    github,
+                };
+                self.request_repo(pi, from, request)?;
             }
             Action::Done { summary } => {
                 let Role::Worker { card, .. } = *role else {
@@ -4292,13 +4300,19 @@ impl App {
             let why = "another repo is waiting for the user's approval; ask for one at a time";
             return Err(repo_refused(why).into());
         }
+        let also = if request.github {
+            " and a private GitHub repo for it"
+        } else {
+            ""
+        };
         let mut text = format!(
-            "May I create the repo `{}` in the new folder {}?",
+            "May I create the repo `{}` in the new folder {}{also}?",
             request.name,
             path.display()
         );
-        if !request.why.trim().is_empty() {
-            text = format!("{text} {}", request.why.trim());
+        let why = add_repo::tidy_why(&request.why);
+        if !why.is_empty() {
+            text = format!("{text} {why}");
         }
         let options = add_repo::OPTIONS.map(str::to_owned).to_vec();
         ask_user(project, chief, &text, options);
@@ -4327,8 +4341,23 @@ impl App {
         });
         let (path, print) = made?;
         let name = request.name.clone();
+        // The local repo stays even if GitHub refuses.
+        let published = request.github.then(|| add_repo::publish(&path));
         let (id, lead) = attach_repo(project, name.clone(), path.clone());
         let line = format!("Added repo {name} at {}, team lead {lead}", path.display());
+        let remote = match published {
+            None => {
+                "It is a new local git repo with one commit and no GitHub address yet.".to_owned()
+            }
+            Some(Ok(())) => {
+                "It is a new git repo with one commit, now also a private GitHub repo (origin)."
+                    .to_owned()
+            }
+            Some(Err(why)) => format!(
+                "It is a new local git repo with one commit. The private GitHub repo could not be made ({}), so it has no GitHub address yet.",
+                add_repo::tidy_why(&why)
+            ),
+        };
         if let Some(agent) = project.agent_mut(chief) {
             agent.push(Who::System, line.clone());
             if let Some(entry) = agent.transcript.last_mut() {
@@ -4340,7 +4369,7 @@ impl App {
                 }));
             }
             agent.inbox.push_back(format!(
-                "[from system] {line}. It is a new local git repo with one commit and no GitHub address yet. Brief `{lead}` with `tell`."
+                "[from system] {line}. {remote} Brief `{lead}` with `tell`."
             ));
         }
         self.note_pulse(pi, chief, id);
@@ -6350,6 +6379,43 @@ pub(crate) mod tests {
         let _ = app.choose(chief, question, 0);
         assert!(root.join("admin").join("README.md").is_file());
         assert!(added_lead(&app).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_card_names_a_github_repo_and_cleans_the_reason() {
+        let (mut app, root, chief) = repo_app("gh", model::Mode::AskMe);
+        let long = "x".repeat(400);
+        let block = format!(
+            "```sugento\n[{{\"do\":\"add_repo\",\"name\":\"admin\",\"why\":\"a\\u001b[2Jb {long}\",\"github\":\"private\"}}]\n```"
+        );
+        let (found, errors) = actions::parse(&block);
+        assert!(errors.is_empty());
+        let _ = app.apply_actions(0, chief, found);
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        let text = &question::pending(agent).unwrap().0.text;
+        assert!(text.contains("and a private GitHub repo"));
+        assert!(!text.chars().any(|c| c.is_control()));
+        assert!(text.chars().count() < 400);
+        let Some(add_repo::RepoLine::Asked(request)) = &agent.transcript.last().unwrap().repo_line
+        else {
+            panic!("no card");
+        };
+        assert!(request.github);
+        // Nothing is made before the user presses Create.
+        assert!(!root.join("admin").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unknown_github_value_is_refused() {
+        let (mut app, root, chief) = repo_app("gh-bad", model::Mode::Autopilot);
+        let block =
+            "```sugento\n[{\"do\":\"add_repo\",\"name\":\"admin\",\"github\":\"public\"}]\n```";
+        let (found, _) = actions::parse(block);
+        let _ = app.apply_actions(0, chief, found);
+        assert!(!root.join("admin").exists());
+        assert!(added_lead(&app).is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
