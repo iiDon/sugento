@@ -92,6 +92,9 @@ pub struct Entry {
     /// When it was said, in seconds; 0 for messages from older versions.
     #[serde(default)]
     pub at: u64,
+    /// Set on a question to the user, with how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<crate::question::Question>,
 }
 
 fn yes() -> bool {
@@ -186,6 +189,7 @@ impl Agent {
             who,
             text: text.into(),
             at: now(),
+            question: None,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {
