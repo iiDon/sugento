@@ -137,9 +137,9 @@ pub fn split_attached(words: &str) -> (&str, Vec<&str>) {
 /// not be read, so it is tried once.
 pub type Thumbs = std::cell::RefCell<std::collections::HashMap<String, Option<Handle>>>;
 
-/// The small picture of a saved image, read back from its file (for images
-/// sent before a restart). Only the app's own 8-bit RGBA PNGs are read.
-pub fn thumb_from_file(path: &Path, folder: &Path) -> Option<Handle> {
+/// An image read back from its saved file. Only the app's own 8-bit RGBA
+/// PNGs are read.
+pub fn load_saved(path: &Path, folder: &Path) -> Option<PastedImage> {
     if !is_saved_image(path, folder) {
         return None;
     }
@@ -152,7 +152,13 @@ pub fn thumb_from_file(path: &Path, folder: &Path) -> Option<Handle> {
         return None;
     }
     bytes.truncate(info.buffer_size());
-    Some(PastedImage::new(info.width, info.height, bytes).thumb)
+    Some(PastedImage::new(info.width, info.height, bytes))
+}
+
+/// The small picture of a saved image, read back from its file (for images
+/// sent before a restart).
+pub fn thumb_from_file(path: &Path, folder: &Path) -> Option<Handle> {
+    load_saved(path, folder).map(|image| image.thumb)
 }
 
 /// Whether `path` is one of the app's own saved images, so a click may open it.

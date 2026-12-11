@@ -128,16 +128,23 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
                 .on_press(Message::Held(agent.id, held.id, what))
         };
         let preview = held.text.lines().next().unwrap_or("");
+        let count = held.images.len();
+        let mut line = row![text(preview).size(13).color(TEXT).width(Fill)].spacing(6);
+        if count > 0 {
+            let note = if count == 1 {
+                "1 image".to_owned()
+            } else {
+                format!("{count} images")
+            };
+            line = line.push(text(note).size(SMALL).color(MUTED));
+        }
         cards = cards.push(
             container(
-                row![
-                    text(preview).size(13).color(TEXT).width(Fill),
-                    act("Steer", HeldAct::Steer),
-                    act("Edit", HeldAct::Edit),
-                    act("Delete", HeldAct::Delete),
-                ]
-                .spacing(4)
-                .align_y(Center),
+                line.push(act("Steer", HeldAct::Steer))
+                    .push(act("Edit", HeldAct::Edit))
+                    .push(act("Delete", HeldAct::Delete))
+                    .spacing(4)
+                    .align_y(Center),
             )
             .padding([4, 10])
             .style(panel(CARD, LINE, 8.0)),
