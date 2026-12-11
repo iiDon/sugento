@@ -1,5 +1,9 @@
 //! Keeps agents going after a failed turn.
 //!
+//! One rule comes first: what the user stopped or cancelled stays stopped
+//! until the user writes. Anything that starts a turn by itself must ask
+//! [`may_start`].
+//!
 //! - A usage or rate limit pauses the agent. It keeps its mail and the turn is
 //!   tried again after the reset time, or every 10 minutes. With no reset time
 //!   it gives up after 6 retries and waits for the user.
@@ -8,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::events::{self, Event};
-use crate::model::{AgentId, Project, Role, Who};
+use crate::model::{Agent, AgentId, Project, Role, Who};
 
 /// Time between tries when a limit gives no reset time.
 const RETRY_EVERY: u64 = 600;
@@ -41,8 +45,6 @@ pub struct Resume {
     pub tries: u32,
     /// Paused by a limit and no turn has gone well since.
     pub limited: bool,
-    /// The user stopped its turn: no retry and no watchdog.
-    pub stopped: bool,
     /// Since when the watchdog has seen it idle; 0 when it is not.
     #[serde(skip)]
     idle_since: u64,
@@ -51,18 +53,28 @@ pub struct Resume {
     sent: (Vec<String>, Vec<String>),
 }
 
-impl Resume {
-    pub fn paused(&self) -> bool {
-        self.paused_until > crate::model::now()
-    }
+/// May a turn be started for this agent without the user asking for it?
+pub fn may_start(agent: &Agent) -> bool {
+    may_start_at(agent, crate::model::now())
+}
 
-    /// The user wrote to the agent: try right away.
-    pub fn wake(&mut self) {
-        self.paused_until = 0;
-        self.nudges = 0;
-        self.tries = 0;
-        self.stopped = false;
-    }
+fn may_start_at(agent: &Agent, now: u64) -> bool {
+    !agent.stopped_by_user && agent.resume.paused_until <= now
+}
+
+/// The user pressed Stop or cancelled the task.
+pub fn user_stopped(agent: &mut Agent) {
+    agent.stopped_by_user = true;
+    agent.resume.paused_until = 0;
+}
+
+/// The user wrote to the agent: the only thing that lifts a stop. A pause
+/// ends too, so the message is tried right away.
+pub fn user_wrote(agent: &mut Agent) {
+    agent.stopped_by_user = false;
+    agent.resume.paused_until = 0;
+    agent.resume.nudges = 0;
+    agent.resume.tries = 0;
 }
 
 /// A usage or rate limit, with the reset time if the text gives one.
@@ -78,10 +90,15 @@ pub fn limit(text: &str, failed: bool, now: u64, offset: i64) -> Option<Limit> {
     }
     let text = text.to_lowercase();
     let has = |phrase: &str| text.contains(phrase);
-    const PHRASES: [&str; 8] = [
-        "usage limit",
-        "rate limit",
-        "rate_limit",
+    // Whole phrases of the tools' own limit errors. Single words such as
+    // "quota" or "rate_limit" also turn up in file names and other errors.
+    const PHRASES: [&str; 11] = [
+        "usage limit reached",
+        "hit your usage limit",
+        "rate limit reached",
+        "rate limit exceeded",
+        "rate_limit_error",
+        "rate_limit_exceeded",
         "too many requests",
         "resource_exhausted",
         "quota exceeded for",
@@ -89,11 +106,11 @@ pub fn limit(text: &str, failed: bool, now: u64, offset: i64) -> Option<Limit> {
         "quota will reset",
     ];
     // "5-hour limit reached ∙ resets 3am", "hit your limit · resets 3pm"
-    let resets = (has("limit reached") || (has("hit your") && has("limit"))) && has("reset");
-    let found = resets || PHRASES.into_iter().any(has) || status_429(&text);
-    found.then(|| Limit {
-        reset: reset_time(&text, now, offset),
-    })
+    // These count only with the time the limit ends.
+    let worded = has("limit reached") || (has("hit your") && has("limit"));
+    let reset = reset_time(&text, now, offset);
+    let found = (worded && reset.is_some()) || PHRASES.into_iter().any(has) || status_429(&text);
+    found.then_some(Limit { reset })
 }
 
 /// Is 429 given as an HTTP status? A bare number may be a line or a size.
@@ -357,22 +374,22 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
     let mut relabel = false;
     let mut nudge = Vec::new();
     for agent in &mut project.agents {
-        if agent.resume.stopped {
-            agent.resume.idle_since = 0;
-            continue;
-        }
         let until = agent.resume.paused_until;
-        if until > 0 && !agent.busy {
+        if !may_start_at(agent, now) {
             agent.resume.idle_since = 0;
-            if now >= until {
-                agent.resume.paused_until = 0;
-                agent.activity.clear();
-                (start, relabel) = (true, true);
-            } else if agent.activity.is_empty() {
-                // The text is not saved, so bring it back after a restart.
+            // The text is not saved, so bring it back after a restart.
+            if until > now && agent.activity.is_empty() {
                 agent.activity = paused_text(until, offset);
                 relabel = true;
             }
+            continue;
+        }
+        // The pause is over.
+        if until > 0 && !agent.busy {
+            agent.resume.idle_since = 0;
+            agent.resume.paused_until = 0;
+            agent.activity.clear();
+            (start, relabel) = (true, true);
             continue;
         }
         let unfinished = matches!(agent.role, Role::Worker { .. })
@@ -476,6 +493,12 @@ mod tests {
             assert_eq!(limit(text, false, NOW, 0), None, "no failure: {text}");
         }
         for text in [
+            "Could not read src/rate_limit.rs",
+            "error: unknown field `quota`",
+            "usage limits are described in the docs",
+            "the plan resets at 3pm",
+            "retry limit reached",
+            "connection limit reached: connection reset by peer",
             "Could not start `claude`: program not found",
             "Context limit reached",
             "error at byte 14290",
@@ -503,11 +526,11 @@ mod tests {
             Some(NOW + 19 * 3600 + 1800)
         );
         assert_eq!(
-            reset_of("usage limit, resets Oct 6 at 15:00"),
+            reset_of("usage limit reached, resets Oct 6 at 15:00"),
             Some(NOW + 15 * 3600)
         );
         assert_eq!(
-            reset_of("usage limit. try again in 2 days 3 hours 5 minutes."),
+            reset_of("usage limit reached. try again in 2 days 3 hours 5 minutes."),
             Some(NOW + 2 * 86_400 + 3 * 3600 + 300)
         );
         assert_eq!(
@@ -517,13 +540,13 @@ mod tests {
         assert_eq!(reset_of("HTTP 429 retry-after: 60"), Some(NOW + 60));
         assert_eq!(reset_of("rate limit exceeded"), None);
         // 3pm in a zone three hours ahead of UTC is 12:00 UTC.
-        let found = limit("usage limit, resets at 3pm", true, NOW, 3 * 3600);
+        let found = limit("usage limit reached, resets at 3pm", true, NOW, 3 * 3600);
         assert_eq!(found.unwrap().reset, Some(NOW + 12 * 3600));
         // Just passed means now; long passed means tomorrow.
         let later = NOW + 3 * 3600 + 30;
-        let found = limit("usage limit, resets 3am", true, later, 0);
+        let found = limit("usage limit reached, resets 3am", true, later, 0);
         assert_eq!(found.unwrap().reset, Some(later));
-        let found = limit("usage limit, resets 1am", true, later, 0);
+        let found = limit("usage limit reached, resets 1am", true, later, 0);
         assert_eq!(found.unwrap().reset, Some(NOW + 25 * 3600));
     }
 
@@ -632,15 +655,15 @@ mod tests {
         let mail = ["[from lead] task".to_owned()];
         let mut now = NOW;
         for _ in 0..MAX_TRIES {
-            assert!(pause(&mut project, id, "rate limit", now, 0));
+            assert!(pause(&mut project, id, "rate limit exceeded", now, 0));
             now += RETRY_EVERY;
             assert!(tick(&mut project, now, 0));
             project.agent_mut(id).unwrap().inbox.clear();
             started(&mut project, id, &[], &mail);
         }
-        assert!(pause(&mut project, id, "rate limit", now, 0));
+        assert!(pause(&mut project, id, "rate limit exceeded", now, 0));
         let agent = project.agent(id).unwrap();
-        assert!(agent.resume.paused());
+        assert!(!may_start(agent));
         assert_eq!(agent.activity, GAVE_UP);
         assert_eq!(agent.inbox, mail);
         assert_eq!(needs_user(&project, id, card), (true, true));
@@ -649,7 +672,7 @@ mod tests {
 
         // A turn that goes well starts the count again.
         let agent = project.agent_mut(id).unwrap();
-        agent.resume.wake();
+        user_wrote(agent);
         agent.resume.tries = 3;
         succeeded(&mut project, id);
         assert_eq!(project.agent(id).unwrap().resume.tries, 0);
@@ -662,8 +685,8 @@ mod tests {
         project.agent_mut(lead).unwrap().inbox.clear();
 
         // Limited twice in a row: one message.
-        pause(&mut project, id, "rate limit", NOW, 0);
-        pause(&mut project, id, "rate limit", NOW, 0);
+        pause(&mut project, id, "rate limit exceeded", NOW, 0);
+        pause(&mut project, id, "rate limit exceeded", NOW, 0);
         succeeded(&mut project, id);
         succeeded(&mut project, id);
 
@@ -699,26 +722,84 @@ mod tests {
         assert!(project.agent(id).unwrap().needs_user);
     }
 
-    #[test]
-    fn a_worker_the_user_stopped_is_left_alone() {
+    /// An app whose only project has a worker paused by a limit.
+    fn paused_app() -> (crate::App, AgentId) {
         let mut app = crate::tests::test_app();
         // Demo mode: nothing is saved.
         app.demo = true;
-        let (project, id, _) = working();
+        let (mut project, id, _) = working();
+        assert!(pause(&mut project, id, "usage limit reached", NOW, 0));
+        // Still waiting by the real clock.
+        project.agent_mut(id).unwrap().resume.paused_until = crate::model::now() + 3600;
         app.state.projects = vec![project];
         app.state.current = Some(0);
+        (app, id)
+    }
 
-        app.stop_turn(0, id, "Stopped by you.");
+    /// Neither the retry, the watchdog nor mail from others starts it.
+    fn stays_stopped(app: &mut crate::App, id: AgentId) {
+        let later = crate::model::now() + 86_400;
         let project = &mut app.state.projects[0];
-        tick(project, NOW, 0);
+        project.deliver(id, "lead:web", "carry on");
+        tick(project, later, 0);
+        tick(project, later + 2 * IDLE_LIMIT, 0);
+        let _ = app.after_change(0);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.stopped_by_user && !agent.busy);
+        assert!(!may_start_at(agent, later));
+        assert_eq!(agent.resume.paused_until, 0);
+        assert_eq!(agent.resume.nudges, 0);
+    }
+
+    #[test]
+    fn a_stop_during_a_limit_pause_wins() {
+        let (mut app, id) = paused_app();
+        app.stop_by_user(0, id);
+        stays_stopped(&mut app, id);
+    }
+
+    #[test]
+    fn the_watchdog_leaves_a_stopped_worker_alone() {
+        let (mut app, id) = paused_app();
+        // Stopped with no mail and an unfinished card.
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.inbox.clear();
+        agent.resume = Resume::default();
+        app.stop_by_user(0, id);
+
+        let project = &mut app.state.projects[0];
+        assert!(!tick(project, NOW, 0));
         tick(project, NOW + 2 * IDLE_LIMIT, 0);
         assert!(project.agent(id).unwrap().inbox.is_empty());
-        project.agent_mut(id).unwrap().resume.paused_until = NOW;
-        assert!(!tick(project, NOW + 1, 0));
+    }
 
-        // Writing to it puts it back under watch.
+    #[test]
+    fn a_cancelled_worker_stays_stopped() {
+        let (mut app, id) = paused_app();
+        user_stopped(app.state.projects[0].agent_mut(id).unwrap());
+        stays_stopped(&mut app, id);
+    }
+
+    #[test]
+    fn only_a_message_from_the_user_lifts_a_stop() {
+        let (mut app, id) = paused_app();
+        app.stop_by_user(0, id);
+        // Not even a turn that starts lifts it.
+        started(&mut app.state.projects[0], id, &[], &[]);
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+
         let _ = app.answer(id, "carry on");
-        assert!(!app.state.projects[0].agent(id).unwrap().resume.stopped);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.stopped_by_user && agent.busy);
+    }
+
+    #[test]
+    fn writing_to_a_busy_agent_is_not_a_stop() {
+        let (mut app, id) = paused_app();
+        let _ = app.answer(id, "go");
+        let _ = app.answer(id, "and this");
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.stopped_by_user && agent.busy);
     }
 
     #[test]
