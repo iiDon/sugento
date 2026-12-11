@@ -1,7 +1,7 @@
 //! The data of the app: projects, repos, agents and board cards.
 //! Everything here is saved to disk, except fields marked `serde(skip)`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -139,6 +139,14 @@ impl Thread {
     fn is_general(&self) -> bool {
         *self == Thread::General
     }
+
+    /// The key of the thread in `Agent::seen`: 0 is General.
+    fn key(&self) -> u64 {
+        match self {
+            Thread::General => 0,
+            Thread::Card(id) => *id,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -210,6 +218,10 @@ pub struct Agent {
     /// The id of the newest chat entry; ids are never given twice.
     #[serde(default)]
     pub last_entry: u64,
+    /// The newest entry the user has seen in each thread (key 0 is General,
+    /// else the card id). Newer ones from the agent count as unread.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen: BTreeMap<u64, u64>,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
     /// The mail the latest turn was told, so what it sends can answer it.
@@ -271,6 +283,21 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// How many messages in the thread the user has not seen yet.
+    pub fn unread(&self, thread: Thread) -> usize {
+        let seen = self.seen.get(&thread.key()).copied().unwrap_or(0);
+        self.transcript
+            .iter()
+            .filter(|e| e.thread == thread && e.id > seen)
+            .filter(|e| matches!(e.who, Who::Agent | Who::From(_)))
+            .count()
+    }
+
+    /// The user has seen everything in the thread so far.
+    pub fn mark_read(&mut self, thread: Thread) {
+        self.seen.insert(thread.key(), self.last_entry);
+    }
+
     pub fn new(id: AgentId, name: String, role: Role, spec: ModelSpec, cwd: PathBuf) -> Self {
         Self {
             id,
@@ -294,6 +321,7 @@ impl Agent {
             reading: Vec::new(),
             outbox: Default::default(),
             in_flight: false,
+            seen: BTreeMap::new(),
             busy: false,
             activity: String::new(),
             turn_text: String::new(),

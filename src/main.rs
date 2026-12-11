@@ -649,6 +649,8 @@ pub enum Message {
     /// Open a web page in the user's browser.
     Open(String),
     SelectAgent(AgentId),
+    /// Show one thread of the orchestrator chat.
+    OpenThread(model::Thread),
     Input(String),
     Send,
     /// Up (`true`) or Down in the message box: an earlier message of the user.
@@ -692,6 +694,8 @@ pub struct App {
     /// What the chat keeps between frames: where it is scrolled to, how tall
     /// its messages came out and their selectable words.
     pub chat_rows: ui::chat::View,
+    /// The thread the orchestrator chat shows.
+    pub thread: model::Thread,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
@@ -860,6 +864,7 @@ impl App {
             editor: iced::widget::text_editor::Content::new(),
             texts: Default::default(),
             chat_rows: Default::default(),
+            thread: Default::default(),
             escaped: None,
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
@@ -1976,6 +1981,7 @@ impl App {
                 Message::Tick
                     | Message::Quit
                     | Message::SelectAgent(_)
+                    | Message::OpenThread(_)
                     | Message::Select(..)
                     | Message::Input(_)
                     | Message::Focus(_)
@@ -2911,6 +2917,18 @@ impl App {
                 self.selected = Some(id);
                 // Bring the chat into view if it was tucked away.
                 self.state.chat_open = true;
+                Task::none()
+            }
+            Message::OpenThread(thread) => {
+                let before = std::mem::replace(&mut self.thread, thread);
+                let current = self.state.current;
+                if let Some(chief) = current
+                    .and_then(|at| self.state.projects.get_mut(at))
+                    .and_then(|p| p.agents.iter_mut().find(|a| a.role == model::Role::Chief))
+                {
+                    chief.mark_read(before);
+                    chief.mark_read(thread);
+                }
                 Task::none()
             }
             Message::Input(value) => {

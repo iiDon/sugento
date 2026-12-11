@@ -663,6 +663,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
     // One card for each of the other states.
     add_states(&mut project);
     project.refresh_cards();
+    card_talk(&mut project);
     // Two more projects for the sidebar, each with its own repos and a
     // few tasks of the first one.
     let side = |name: &str, repos: [&str; 2], keep: usize| {
@@ -696,6 +697,48 @@ I have briefed all three leads. They are opening the GitHub issues now.",
         ..State::default()
     }
 }
+/// Some talk in the threads of two cards, one of them waiting for the user.
+fn card_talk(project: &mut Project) {
+    let find = |title: &str| {
+        project
+            .cards
+            .iter()
+            .find(|c| c.title == title)
+            .map(|c| c.id)
+    };
+    let waiting = find("Pick final card artwork layout");
+    let calm = find("Gift card purchase page");
+    let Some(chief) = project.agents.iter_mut().find(|a| a.role == Role::Chief) else {
+        return;
+    };
+    let talk = [
+        (
+            calm,
+            Who::Agent,
+            "The purchase page is ready to merge. All checks passed.",
+        ),
+        (
+            waiting,
+            Who::From("lead:web".into()),
+            "Two layouts fit the card artwork. Which one do you want?",
+        ),
+        (waiting, Who::User, "Show me both."),
+        (
+            waiting,
+            Who::Agent,
+            "Layout A is a wide card with the amount on the left. Layout B is a tall card with the amount on top.",
+        ),
+    ];
+    for (card, who, words) in talk {
+        if let Some(id) = card {
+            chief.push(who, words);
+            if let Some(entry) = chief.transcript.last_mut() {
+                entry.thread = crate::model::Thread::Card(id);
+            }
+        }
+    }
+}
+
 /// Ends three cards, for screenshots of the done column.
 pub fn end_cards(project: &mut Project) {
     let Some(chief) = project.chief().map(|a| a.id) else {

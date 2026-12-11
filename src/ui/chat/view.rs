@@ -503,6 +503,15 @@ struct List<'a> {
     filter: Filter,
 }
 
+/// Keeps what belongs to one thread. The tool steps belong to General.
+fn in_thread(items: &mut Vec<Item>, rows: &[Row], sent: &[Row], thread: crate::model::Thread) {
+    items.retain(|item| match *item {
+        Item::Entry(at) => rows[at].thread == thread,
+        Item::Sent(at) => sent[at].thread == thread,
+        Item::Fold(_) | Item::Steps { .. } => thread == crate::model::Thread::General,
+    });
+}
+
 impl<'a> List<'a> {
     fn new(app: &App, project: &'a Project, agent: &'a Agent) -> Self {
         // Every entry is listed: only the rows near the screen are built.
@@ -540,6 +549,11 @@ impl<'a> List<'a> {
                 Item::Sent(at) => filter.shows(&sent[at]),
                 Item::Fold(_) | Item::Steps { .. } => false,
             });
+        }
+        // The orchestrator's chat shows one thread; the tool steps belong to
+        // General.
+        if agent.role == Role::Chief {
+            in_thread(&mut items, &rows, &sent, app.thread);
         }
         let keys = items
             .iter()
@@ -810,6 +824,28 @@ mod tests {
     fn agent() -> Agent {
         let spec = ModelSpec::parse("claude:haiku").unwrap();
         Agent::new(1, "chief".into(), Role::Chief, spec, Default::default())
+    }
+
+    #[test]
+    fn a_thread_shows_only_its_own_messages() {
+        use crate::model::Thread;
+        let mut agent = agent();
+        agent.push(Who::User, "general talk");
+        agent.push(Who::Agent, "general answer");
+        agent.push(Who::User, "about the card");
+        agent.push(Who::Agent, "card answer");
+        agent.transcript[3].thread = Thread::Card(7);
+        let rows = rows_of(&agent, 0);
+        let folds = tools::folds(&rows, None);
+        let all = |keep| {
+            let mut list = items(&rows, &[], &folds, |_| false);
+            in_thread(&mut list, &rows, &[], keep);
+            list
+        };
+        let general = all(Thread::General);
+        assert!(general.contains(&Item::Entry(0)) && general.contains(&Item::Entry(2)));
+        assert!(!general.contains(&Item::Entry(3)));
+        assert_eq!(all(Thread::Card(7)), [Item::Entry(3)]);
     }
 
     #[test]

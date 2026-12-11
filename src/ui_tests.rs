@@ -485,3 +485,34 @@ fn columns_are_moved_and_removed_by_hand() {
     assert_eq!(gone.len(), start.len() - 1);
     assert!(!gone.contains(&"New column".to_owned()));
 }
+
+#[test]
+fn a_click_on_a_card_thread_shows_its_talk() {
+    let mut app = demo_app();
+    let chief = app.state.projects[0].chief().unwrap().id;
+    app.selected = Some(chief);
+    // General is open: the card's talk is not in it.
+    assert_eq!(app.thread, model::Thread::General);
+    interact_sized(&mut app, iced::Size::new(2400.0, 1600.0), |screen| {
+        screen
+            .click("Pick final card artwork\u{2026}")
+            .expect("the thread of the card");
+    });
+    assert!(matches!(app.thread, model::Thread::Card(_)));
+    // The talk is read now, and General is one click away.
+    let id = match app.thread {
+        model::Thread::Card(id) => id,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        app.state.projects[0]
+            .chief()
+            .unwrap()
+            .unread(model::Thread::Card(id)),
+        0
+    );
+    interact_sized(&mut app, iced::Size::new(2400.0, 1600.0), |screen| {
+        screen.click("General").expect("the General thread");
+    });
+    assert_eq!(app.thread, model::Thread::General);
+}
