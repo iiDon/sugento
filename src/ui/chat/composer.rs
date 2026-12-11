@@ -2,7 +2,7 @@
 //! words being written, and Stop and Send.
 //!
 //! Enter sends (while the agent works, that steers it), Shift+Enter starts a
-//! new line, Up and Down bring back what was said before, Escape stops.
+//! new line, Up and Down bring back what was said before, Escape twice stops.
 
 use iced::keyboard::{Key, key::Named};
 use iced::widget::text_editor::{Binding, Content, KeyPress};
@@ -13,7 +13,7 @@ use crate::icons::{Icon, icon};
 use crate::model::{Agent, Role, Who};
 use crate::paste::{self, PastedImage};
 use crate::question;
-use crate::style::{BG, CARD, LINE, MUTED, RED, SMALL, TEXT, VIOLET, ghost, panel, solid};
+use crate::style::{BG, CARD, LINE, MUTED, ORANGE, RED, SMALL, TEXT, VIOLET, ghost, panel, solid};
 use crate::ui::{El, labeled};
 use crate::{App, Message};
 
@@ -158,12 +158,14 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
             look.value = TEXT;
             look
         });
-    let tips = if agent.busy {
-        "Enter steers  ·  Esc stops"
+    let (tips, ink) = if !agent.busy {
+        ("Enter sends  ·  Shift+Enter: new line", MUTED)
+    } else if app.stop_armed(agent.id) {
+        ("Press Esc again to stop", ORANGE)
     } else {
-        "Enter sends  ·  Shift+Enter: new line"
+        ("Enter steers  ·  Esc twice stops", MUTED)
     };
-    let mut buttons = row![text(tips).size(SMALL).color(MUTED), space::horizontal()]
+    let mut buttons = row![text(tips).size(SMALL).color(ink), space::horizontal()]
         .spacing(8)
         .align_y(Center);
     if agent.busy {
@@ -307,6 +309,18 @@ mod tests {
         assert_eq!(step("second", false).as_deref(), Some("first"));
         assert_eq!(step("first", false).as_deref(), Some(""));
         assert_eq!(step("", false), None);
+    }
+
+    #[test]
+    fn the_edge_is_found_in_arabic_too() {
+        use iced::widget::text_editor::{Action, Motion};
+        // The cursor's column and a line's length are both in bytes.
+        let mut editor = Content::with_text("مرحبا\nسطر ثان");
+        editor.perform(Action::Move(Motion::DocumentEnd));
+        assert!(at_edge(&editor, true) && at_edge(&editor, false));
+        // Right-to-left words: back is to the right.
+        editor.perform(Action::Move(Motion::Right));
+        assert!(!at_edge(&editor, true));
     }
 
     #[test]

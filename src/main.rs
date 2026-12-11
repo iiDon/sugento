@@ -60,6 +60,8 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// A second Escape this soon after the first stops the open agent.
+const ESC_AGAIN: Duration = Duration::from_secs(2);
 /// How long the "a worker is born" effect on the map lasts.
 const BIRTH: Duration = Duration::from_millis(2500);
 /// Seconds into that effect at which the new card lands on the board.
@@ -589,6 +591,8 @@ pub struct App {
     /// What the chat keeps between frames: where it is scrolled to, how tall
     /// its messages came out and their selectable words.
     pub chat_rows: ui::chat::View,
+    /// The agent and time of a first Escape that waits for its second.
+    escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -721,6 +725,7 @@ impl App {
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
             chat_rows: Default::default(),
+            escaped: None,
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -968,6 +973,8 @@ impl App {
         let escape = iced::event::listen_with(|event, _status, _window| match event {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                // A held key must not count as two presses.
+                repeat: false,
                 ..
             }) => Some(Message::Escape),
             iced::Event::Mouse(
@@ -2238,7 +2245,13 @@ impl App {
                 } else if self.settings.is_some() {
                     self.settings = None;
                 } else if let Some(id) = self.stoppable() {
-                    return self.update(Message::Stop(id));
+                    // One Escape is easily meant for something else (leaving
+                    // the box, closing an input method), so it takes two.
+                    if self.stop_armed(id) {
+                        self.escaped = None;
+                        return self.update(Message::Stop(id));
+                    }
+                    self.escaped = Some((id, Instant::now()));
                 }
                 Task::none()
             }
@@ -3089,8 +3102,12 @@ impl App {
         self.save();
     }
 
-    /// The user wrote to the picked agent.
-    /// Sends what is typed in the chat box to the agent that is open there.
+    /// Whether the next Escape stops this agent: one was just pressed.
+    pub fn stop_armed(&self, agent: AgentId) -> bool {
+        self.escaped
+            .is_some_and(|(id, at)| id == agent && at.elapsed() < ESC_AGAIN)
+    }
+
     /// The agent Escape stops: the one whose chat is open, while it works.
     fn stoppable(&self) -> Option<AgentId> {
         if self.demo || self.form.is_some() || !self.state.chat_open {
@@ -3101,6 +3118,8 @@ impl App {
         agent.busy.then_some(agent.id)
     }
 
+    /// The user wrote to the picked agent.
+    /// Sends what is typed in the chat box to the agent that is open there.
     fn send(&mut self) -> Task<Message> {
         let text = self.input.trim().to_owned();
         match self.selected {
@@ -5432,6 +5451,26 @@ pub(crate) mod tests {
         let lead = app.state.projects[0].lead_of(0).unwrap();
         let mail = lead.transcript.iter().filter(|e| e.who == Who::System);
         mail.filter(|e| e.text.contains("failed 3 times")).count()
+    }
+
+    #[test]
+    fn escape_stops_only_when_pressed_twice_in_time() {
+        let mut app = test_app();
+        app.state.projects = vec![demo::state().projects.remove(0)];
+        app.state.current = Some(0);
+        app.state.chat_open = true;
+        let id = app.state.projects[0].agents[0].id;
+        app.selected = Some(id);
+        app.state.projects[0].agents[0].busy = true;
+        let busy = |app: &App| app.state.projects[0].agents[0].busy;
+        let _ = app.update(Message::Escape);
+        assert!(busy(&app) && app.stop_armed(id));
+        // Too late: this one only starts over.
+        app.escaped = Some((id, Instant::now() - ESC_AGAIN));
+        let _ = app.update(Message::Escape);
+        assert!(busy(&app));
+        let _ = app.update(Message::Escape);
+        assert!(!busy(&app) && !app.stop_armed(id));
     }
 
     #[test]
