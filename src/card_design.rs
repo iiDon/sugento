@@ -1,0 +1,422 @@
+//! What an agent may put on its task card: the saved shape of a card's design
+//! and the rules for changing it. Only the steps can be set so far; the other
+//! parts are saved data that later versions draw.
+//!
+//! Reading an agent's request happens in `actions`; the functions here apply
+//! it, so tools can use them too.
+
+use serde::{Deserialize, Serialize};
+
+use crate::actions::Action;
+use crate::model::{AgentId, Card, Project, Role};
+use crate::queue;
+
+pub const MAX_STEPS: usize = 12;
+pub const MAX_WORDS: usize = 6;
+pub const MAX_CHARS: usize = 80;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Design {
+    pub steps: Vec<Step>,
+    /// One plain line under the title.
+    pub status_line: String,
+    /// Percent done, 0 to 100.
+    pub progress: Option<u8>,
+    pub badges: Vec<Badge>,
+    pub fields: Vec<Field>,
+    pub links: Vec<Link>,
+    /// Shown when the card is opened.
+    pub note: String,
+    pub emoji: String,
+    pub accent: Option<Accent>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub title: String,
+    #[serde(default)]
+    pub state: StepState,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    #[default]
+    Todo,
+    Doing,
+    Done,
+    Skipped,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Badge {
+    pub text: String,
+    pub tone: Tone,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    Info,
+    Good,
+    Warn,
+    Bad,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Accent {
+    Blue,
+    Green,
+    Orange,
+    Red,
+    Violet,
+    Pink,
+}
+
+/// Whether an action only changes the steps on a card.
+pub fn is_step(action: &Action) -> bool {
+    matches!(action, Action::SetSteps { .. } | Action::UpdateStep { .. })
+}
+
+/// Does a step action; any other action is left alone.
+pub fn apply(project: &mut Project, from: AgentId, action: &Action) -> Result<(), String> {
+    match action {
+        Action::SetSteps { card, steps } => set_steps(project, from, *card, steps),
+        Action::UpdateStep { card, index, state } => {
+            update_step(project, from, *card, *index, *state)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Replaces the steps of a card. An empty list removes them.
+pub fn set_steps(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    steps: &[Step],
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    if steps.len() > MAX_STEPS {
+        return Err(format!(
+            "A card takes at most {MAX_STEPS} steps; you sent {}. Nothing changed.",
+            steps.len()
+        ));
+    }
+    let mut clean_steps = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let title = clean(&step.title);
+        let number = index + 1;
+        if title.is_empty() {
+            return Err(format!("Step {number} has no title. Nothing changed."));
+        }
+        if title.chars().count() > MAX_CHARS || title.split(' ').count() > MAX_WORDS {
+            return Err(format!(
+                "Step {number} is too long: at most {MAX_WORDS} words and {MAX_CHARS} characters. Nothing changed."
+            ));
+        }
+        clean_steps.push(Step {
+            title,
+            state: step.state,
+        });
+    }
+    card.design.steps = clean_steps;
+    Ok(())
+}
+
+/// Changes the state of one step. Steps are counted from 1.
+pub fn update_step(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    index: usize,
+    state: StepState,
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    let count = card.design.steps.len();
+    let id = card.id;
+    let step = index
+        .checked_sub(1)
+        .and_then(|i| card.design.steps.get_mut(i))
+        .ok_or_else(|| {
+            format!("Card {id} has no step {index}: it has {count} steps, counted from 1.")
+        })?;
+    step.state = state;
+    Ok(())
+}
+
+/// The line a card shows for its steps: the one being done, else the one
+/// that failed, else the next one.
+pub fn current(steps: &[Step]) -> String {
+    let count = steps.len();
+    let at = |state| steps.iter().position(|s| s.state == state);
+    let found = at(StepState::Doing)
+        .or_else(|| at(StepState::Failed))
+        .or_else(|| at(StepState::Todo));
+    let Some(index) = found else {
+        return format!("All {count} steps finished");
+    };
+    let step = &steps[index];
+    let failed = if step.state == StepState::Failed {
+        " failed"
+    } else {
+        ""
+    };
+    format!("Step {} of {count}{failed}: {}", index + 1, step.title)
+}
+
+/// The card the sender may change. Who the sender is decides; `card` only
+/// says which one they mean.
+fn card_for(project: &mut Project, from: AgentId, card: Option<u64>) -> Result<&mut Card, String> {
+    let sender = project.agent(from).ok_or("Unknown agent.")?;
+    if sender.stopped_by_user {
+        return Err("The user stopped you, so the card was not changed.".to_owned());
+    }
+    let role = sender.role.clone();
+    let id = match (&role, card) {
+        (Role::Worker { card: own, .. }, None) => *own,
+        (Role::Worker { card: own, .. }, Some(id)) if id != *own => {
+            return Err(format!("You may only change your own card ({own})."));
+        }
+        (_, Some(id)) => id,
+        (_, None) => return Err("Say which card with \"card\".".to_owned()),
+    };
+    if matches!(role, Role::Worker { .. }) && queue::stale(project, id) {
+        return Err("This task has a newer attempt, so its card was not changed.".to_owned());
+    }
+    let card = project
+        .cards
+        .iter_mut()
+        .find(|c| c.id == id)
+        .ok_or_else(|| format!("There is no card {id}."))?;
+    if let Role::Lead { repo } = role
+        && card.repo != repo
+    {
+        return Err(format!("Card {id} belongs to another repo."));
+    }
+    if card.closed {
+        return Err(format!("Card {id} is closed."));
+    }
+    Ok(card)
+}
+
+/// One plain line: no control characters, nothing that reorders or hides
+/// text, single spaces.
+fn clean(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|&c| !c.is_control() && !invisible(c))
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Direction marks, overrides and other characters that show nothing.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::RunEvent;
+
+    /// The demo project with its first worker, that worker's card, its
+    /// repo's lead, the other repo's lead and the orchestrator.
+    struct Team {
+        project: Project,
+        worker: AgentId,
+        card: u64,
+        lead: AgentId,
+        other_lead: AgentId,
+        chief: AgentId,
+    }
+
+    fn team() -> Team {
+        let project = crate::demo::state().projects.remove(0);
+        let card = &project.cards[0];
+        let (worker, card, repo) = (card.worker, card.id, card.repo);
+        let lead = project.lead_of(repo).unwrap().id;
+        let other_lead = project
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Lead { repo: r } if r != repo))
+            .unwrap()
+            .id;
+        let chief = project.chief().unwrap().id;
+        Team {
+            project,
+            worker,
+            card,
+            lead,
+            other_lead,
+            chief,
+        }
+    }
+
+    fn step(title: &str) -> Step {
+        Step {
+            title: title.to_owned(),
+            state: StepState::Todo,
+        }
+    }
+
+    fn steps(project: &Project, card: u64) -> &[Step] {
+        &project
+            .cards
+            .iter()
+            .find(|c| c.id == card)
+            .unwrap()
+            .design
+            .steps
+    }
+
+    #[test]
+    fn only_the_worker_its_lead_and_the_orchestrator_may_change_a_card() {
+        let mut t = team();
+        let one = [step("Read code")];
+        let p = &mut t.project;
+        assert!(set_steps(p, t.worker, None, &one).is_ok());
+        assert!(set_steps(p, t.worker, Some(t.card), &one).is_ok());
+        assert!(set_steps(p, t.lead, Some(t.card), &one).is_ok());
+        assert!(set_steps(p, t.chief, Some(t.card), &one).is_ok());
+
+        let another = p.cards[1].id;
+        let why = set_steps(p, t.worker, Some(another), &one).unwrap_err();
+        assert!(why.contains("only change your own card"));
+        assert!(steps(p, another).is_empty());
+        let why = set_steps(p, t.other_lead, Some(t.card), &[]).unwrap_err();
+        assert!(why.contains("another repo"));
+        assert_eq!(steps(p, t.card).len(), 1);
+        assert!(set_steps(p, t.lead, None, &one).is_err());
+        assert!(set_steps(p, t.chief, Some(9999), &one).is_err());
+        assert!(set_steps(p, 9999, Some(t.card), &one).is_err());
+    }
+
+    #[test]
+    fn a_stop_or_a_closed_card_wins() {
+        let mut t = team();
+        let one = [step("Read code")];
+        t.project.agent_mut(t.worker).unwrap().stopped_by_user = true;
+        assert!(set_steps(&mut t.project, t.worker, None, &one).is_err());
+        t.project.cards[0].closed = true;
+        assert!(set_steps(&mut t.project, t.lead, Some(t.card), &one).is_err());
+        assert!(steps(&t.project, t.card).is_empty());
+    }
+
+    #[test]
+    fn limits_are_refused_and_change_nothing() {
+        let mut t = team();
+        let p = &mut t.project;
+        let twelve = vec![step("a"); MAX_STEPS];
+        assert!(set_steps(p, t.worker, None, &twelve).is_ok());
+        for bad in [
+            vec![step("a"); MAX_STEPS + 1],
+            vec![step("one two three four five six seven")],
+            vec![step(&"x".repeat(MAX_CHARS + 1))],
+            vec![step("fine"), step(" \u{202E}\n ")],
+        ] {
+            assert!(set_steps(p, t.worker, None, &bad).is_err());
+            assert_eq!(steps(p, t.card).len(), MAX_STEPS);
+        }
+        // The limit counts characters, not bytes.
+        let long = "é".repeat(MAX_CHARS);
+        assert!(set_steps(p, t.worker, None, &[step(&long)]).is_ok());
+    }
+
+    #[test]
+    fn titles_lose_control_and_direction_characters() {
+        let mut t = team();
+        let raw = step(" Fix\u{0007} the\n\u{202E}login\u{2066}\t page\u{200F} ");
+        set_steps(&mut t.project, t.worker, None, &[raw]).unwrap();
+        assert_eq!(steps(&t.project, t.card)[0].title, "Fix the login page");
+    }
+
+    #[test]
+    fn a_step_is_marked_by_its_number() {
+        let mut t = team();
+        let p = &mut t.project;
+        set_steps(p, t.worker, None, &[step("a"), step("b")]).unwrap();
+        update_step(p, t.worker, None, 2, StepState::Done).unwrap();
+        assert_eq!(steps(p, t.card)[0].state, StepState::Todo);
+        assert_eq!(steps(p, t.card)[1].state, StepState::Done);
+        for bad in [0, 3, usize::MAX] {
+            assert!(update_step(p, t.worker, None, bad, StepState::Done).is_err());
+        }
+        let why = update_step(p, t.other_lead, Some(t.card), 1, StepState::Done).unwrap_err();
+        assert!(why.contains("another repo"));
+    }
+
+    #[test]
+    fn the_card_names_the_current_step() {
+        let mut list = vec![step("a"), step("b"), step("c")];
+        assert_eq!(current(&list), "Step 1 of 3: a");
+        list[1].state = StepState::Doing;
+        assert_eq!(current(&list), "Step 2 of 3: b");
+        list[1].state = StepState::Failed;
+        assert_eq!(current(&list), "Step 2 of 3 failed: b");
+        for step in &mut list {
+            step.state = StepState::Done;
+        }
+        assert_eq!(current(&list), "All 3 steps finished");
+    }
+
+    #[test]
+    fn steps_show_in_the_middle_of_a_turn_and_are_not_a_last_word() {
+        let mut app = crate::tests::test_app();
+        let mut t = team();
+        for agent in &mut t.project.agents {
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.needs_user = false;
+            agent.error.clear();
+            agent.resume = Default::default();
+            agent.cwd = Default::default();
+        }
+        app.state.projects = vec![t.project];
+        app.state.current = Some(0);
+        app.state.projects[0].deliver(t.worker, "lead", "go");
+        let _ = app.after_change(0);
+        let number = app.turns[&(0, t.worker)].number;
+        let run = |app: &mut crate::App, event| {
+            let _ = app.update(crate::Message::Run(0, t.worker, number, event));
+        };
+
+        let block = "```sugento\n[{\"do\":\"set_steps\",\"steps\":[{\"title\":\"a\",\"state\":\"doing\"}]}]\n```";
+        run(&mut app, RunEvent::Text(block.to_owned()));
+        assert_eq!(steps(&app.state.projects[0], t.card).len(), 1);
+
+        run(&mut app, RunEvent::Finished { error: None });
+        let agent = app.state.projects[0].agent(t.worker).unwrap();
+        assert!(agent.silent);
+    }
+
+    #[test]
+    fn a_card_saved_without_a_design_loads_empty() {
+        let mut saved = serde_json::to_value(&team().project.cards[0]).unwrap();
+        assert!(saved.as_object_mut().unwrap().remove("design").is_some());
+        let card: Card = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(card.design, Design::default());
+        // A design with only some parts loads too.
+        saved["design"] = serde_json::json!({"steps": [{"title": "a"}]});
+        let card: Card = serde_json::from_value(saved).unwrap();
+        assert_eq!(card.design.steps, [step("a")]);
+    }
+}
