@@ -533,6 +533,8 @@ mod tests {
             meaning: String::new(),
             kind: Kind::InReview,
             shown: true,
+            folded: None,
+            by_user: false,
         });
         id
     }
