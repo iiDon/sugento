@@ -1,0 +1,49 @@
+# Checks the Windows installer from start to end: build it, install it,
+# run the installed program, uninstall it. Publishes nothing.
+# Runs on pull requests that change the packaging, or by hand.
+name: Installer check
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/installer.yml"
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=$version" "/O$PWD\dist" packaging\windows\sugento.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install
+        shell: pwsh
+        run: |
+          $setup = Start-Process dist\Sugento-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "The installer failed with exit code $($setup.ExitCode)" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\Sugento\sugento.exe")) { throw "sugento.exe was not installed" }
+      - name: Run the installed program
+        shell: pwsh
+        run: |
+          # A release build has no console window, so "&" would not wait for
+          # it. Wait for the process and save what it prints to a file.
+          $app = Start-Process "$env:LOCALAPPDATA\Programs\Sugento\sugento.exe" -ArgumentList '--path' -RedirectStandardOutput path.txt -Wait -PassThru
+          Get-Content path.txt
+          if ($app.ExitCode -ne 0) { throw "sugento.exe --path failed with exit code $($app.ExitCode)" }
+      - name: Uninstall
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\Sugento"
+          $remove = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($remove.ExitCode -ne 0) { throw "The uninstaller failed with exit code $($remove.ExitCode)" }
+          if (Test-Path "$dir\sugento.exe") { throw "sugento.exe is still there after uninstalling" }
