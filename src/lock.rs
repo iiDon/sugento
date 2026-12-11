@@ -3,7 +3,6 @@
 //! starting: only an owner that is clearly alive (same pid and same start
 //! time) refuses a second app. Anything else is a stale lock and is taken over.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
