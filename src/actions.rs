@@ -54,6 +54,24 @@ pub enum Action {
     },
 }
 
+/// What an action did, as a short chip under the reply.
+fn label(action: &Action) -> String {
+    match action {
+        Action::Tell { to, .. } if to.trim().eq_ignore_ascii_case("user") => "asked you".into(),
+        Action::Tell { to, .. } => format!("told {}", to.trim()),
+        Action::Spawn { title, .. } => format!("started worker: {title}"),
+        Action::Queue { title, .. } => format!("queued: {title}"),
+        Action::Report { .. } => "report".into(),
+        Action::AskUser { .. } => "asked you".into(),
+        Action::Done { .. } => "done".into(),
+    }
+}
+
+/// The chips for a reply: one for each action that could be read.
+pub fn chips(text: &str) -> Vec<String> {
+    parse(text).0.iter().map(label).collect()
+}
+
 const OPEN: &str = "```sugento";
 const CLOSE: &str = "```";
 
@@ -130,6 +148,22 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(actions.len(), 2);
         assert_eq!(strip(reply), "Plan ready.");
+    }
+
+    #[test]
+    fn a_block_becomes_chips() {
+        let reply = "Ok.\n```sugento\n[{\"do\":\"tell\",\"to\":\"lead:web\",\"text\":\"x\"},{\"do\":\"spawn\",\"title\":\"Login page\",\"task\":\"x\"},{\"do\":\"report\",\"text\":\"x\"},{\"do\":\"ask_user\",\"text\":\"x\"},{\"do\":\"done\"},{\"do\":\"nonsense\"}]\n```";
+        assert_eq!(
+            chips(reply),
+            [
+                "told lead:web",
+                "started worker: Login page",
+                "report",
+                "asked you",
+                "done"
+            ]
+        );
+        assert!(chips("No block.").is_empty());
     }
 
     #[test]

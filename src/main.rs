@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod chatlog;
 mod demo;
 mod events;
 mod github;
@@ -3287,6 +3288,7 @@ impl App {
             agent.activity.clear();
             agent.turn_text.clear();
             agent.rows.clear();
+            agent.turn_started = model::now();
             agent.error.clear();
             agent.reported = false;
             agent.silent = false;
@@ -3354,8 +3356,12 @@ impl App {
                 agent.turn_text.push_str(&text);
                 agent.turn_text.push('\n');
                 let clean = actions::strip(&text);
-                if !clean.is_empty() {
+                let chips = actions::chips(&text);
+                if !clean.is_empty() || !chips.is_empty() {
                     agent.push(Who::Agent, clean);
+                    if let Some(entry) = agent.transcript.last_mut() {
+                        entry.chips = chips;
+                    }
                 }
                 agent.activity = "Thinking".to_owned();
                 // Save its actions at once; they are carried out when the turn ends.
