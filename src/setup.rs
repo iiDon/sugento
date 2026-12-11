@@ -105,7 +105,16 @@ pub fn ready(tools: &[Tool]) -> bool {
 /// `None` means it could not be started or took too long.
 async fn output(program: &str, args: &[&str]) -> Option<(bool, String)> {
     // On Windows many of these tools are scripts, which need the shell.
-    let mut command = if cfg!(windows) {
+    let stem = Path::new(program)
+        .file_stem()
+        .and_then(|name| name.to_str());
+    let mut command = if stem == Some("git") {
+        // Git is not a script, and gets the hardened setup like every git call.
+        Command::from(crate::safe_git::command(&std::env::temp_dir()))
+    } else if stem == Some("gh") {
+        // `gh` runs git itself, so it gets the same environment.
+        Command::from(crate::safe_git::gh(&std::env::temp_dir()))
+    } else if cfg!(windows) {
         let mut shell = Command::new("cmd");
         shell.arg("/C").arg(program);
         shell

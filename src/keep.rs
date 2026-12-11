@@ -70,14 +70,30 @@ pub fn fresh_task(sent: u64, ended: u64, now: u64) -> bool {
 }
 
 fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command
-        .args(args)
-        .current_dir(folder)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    run(command, GIT_LIMIT)
+    // A call that reaches a remote may not use a local-path remote, so a
+    // failure there is "unknown" and the work is kept. The tests use local
+    // remotes, so they take the local setup.
+    let network = !cfg!(test) && matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
+    #[cfg(test)]
+    let mut command = crate::safe_git::plain_for_tests(folder);
+    #[cfg(not(test))]
+    let mut command = if network {
+        crate::safe_git::network(folder)
+    } else {
+        crate::safe_git::command(folder)
+    };
+    command.args(args);
+    let result = run(command, GIT_LIMIT);
+    if network && let Err(error) = &result {
+        // Not silent: the work is kept, and this says why.
+        eprintln!(
+            "sugento: git {} failed in {}, work is kept: {}",
+            args.first().unwrap_or(&""),
+            folder.display(),
+            error.trim()
+        );
+    }
+    result
 }
 
 /// Runs a command and gives up on it after `limit`. Its output goes to files
@@ -338,10 +354,10 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sugento-keep-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let mut command = Command::new("git");
+        let mut command = crate::safe_git::command(&base);
         command.arg("--version");
         assert!(run_in(&base, command, Duration::from_secs(30)).is_ok());
-        let mut command = Command::new("git");
+        let mut command = crate::safe_git::command(&base);
         command.arg("no-such-command-xyz");
         assert!(run_in(&base, command, Duration::from_secs(30)).is_err());
         let left = std::fs::read_dir(&base).unwrap().count();
@@ -531,10 +547,8 @@ mod tests {
     #[test]
     fn a_git_call_that_hangs_is_given_up() {
         let (root, work) = repo("slow");
-        let mut command = Command::new("git");
-        command
-            .args(["-c", "alias.slow=!sleep 20", "slow"])
-            .current_dir(&work);
+        let mut command = crate::safe_git::command(&work);
+        command.args(["-c", "alias.slow=!sleep 20", "slow"]);
         let began = Instant::now();
         let given_up = run(command, Duration::from_millis(500));
         assert_eq!(given_up, Err("took too long".to_owned()));

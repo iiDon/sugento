@@ -1,0 +1,1496 @@
+use super::*;
+
+const NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+fn scratch(name: &str) -> PathBuf {
+    let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    let dir = std::env::temp_dir().join(format!("sugento-sg-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// A script that leaves a marker and then does `then` (a shell line).
+fn script(dir: &Path, name: &str, marker: &Path, then: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\necho x >> \"{}\"\n{then}\n", slashes(marker)),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    slashes(&path)
+}
+
+/// Runs git without the hardening, hiding only the user's own config.
+fn control(folder: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(folder).env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+/// The path taken with a git older than 2.31, which ignores the environment
+/// form: settings as `-c`, config reads included.
+fn hardened_old_git(folder: &Path, network: bool) -> Command {
+    let user = User::default();
+    let hooks = folder.join("..").join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let local = read_local(folder, &user, &hooks, false).unwrap();
+    let mut command = build(folder, &Setup::new(&user, &hooks, network, &local), false);
+    // What an old git does: it never reads these.
+    for (key, _) in Setup::new(&user, &hooks, network, &local).vars() {
+        if key.starts_with("GIT_CONFIG_") {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+fn hardened(folder: &Path, network: bool) -> Command {
+    let user = User::default();
+    let hooks = folder.join("..").join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let local = read_local(folder, &user, &hooks, true).unwrap();
+    build(folder, &Setup::new(&user, &hooks, network, &local), true)
+}
+
+struct Fixture {
+    dir: PathBuf,
+    repo: PathBuf,
+    marker: PathBuf,
+}
+
+/// Plain git for setting up a fixture; only the user's own config is hidden.
+fn setup_git(folder: &Path, args: &[&str]) -> String {
+    let done = control(folder)
+        .args(["-c", "user.email=a@b", "-c", "user.name=n"])
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .env("GIT_CONFIG_SYSTEM", NULL)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{args:?}: {done:?}");
+    String::from_utf8_lossy(&done.stdout).trim().to_owned()
+}
+
+/// A repo with one commit, a bare remote `origin` and a file `g` to add.
+fn fixture(name: &str) -> Fixture {
+    let dir = scratch(name);
+    let repo = dir.join("repo");
+    let remote = dir.join("rem.git");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |folder: &Path, args: &[&str]| {
+        setup_git(folder, args);
+    };
+    git(&repo, &["init", "-q", "-b", "task"]);
+    std::fs::write(repo.join("f"), "a").unwrap();
+    git(&repo, &["add", "f"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    std::fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(&repo, &["remote", "add", "origin", &slashes(&remote)]);
+    git(&repo, &["push", "-q", "origin", "task"]);
+    std::fs::write(repo.join("g"), "b").unwrap();
+    let marker = dir.join("marker.txt");
+    Fixture { dir, repo, marker }
+}
+
+impl Fixture {
+    fn git(&self, args: &[&str]) -> String {
+        setup_git(&self.repo, args)
+    }
+
+    fn append_config(&self, text: &str) {
+        let config = self.repo.join(".git").join("config");
+        let mut old = std::fs::read_to_string(&config).unwrap();
+        old.push_str(text);
+        std::fs::write(&config, old).unwrap();
+    }
+}
+
+type Act = fn(&mut dyn FnMut(&[&str], &str));
+
+/// One vector: with plain git the marker must appear (the control), with
+/// the helper it must not.
+fn vector(name: &str, network: bool, prepare: fn(&Fixture), act: Act) {
+    vector_inner(name, network, prepare, act);
+}
+
+fn vector_inner(name: &str, network: bool, prepare: fn(&Fixture), act: Act) {
+    for harden in [false, true] {
+        let fx = fixture(&format!("{name}-{harden}"));
+        prepare(&fx);
+        let mut run = |args: &[&str], stdin: &str| {
+            let mut command = if harden {
+                hardened(&fx.repo, network)
+            } else {
+                control(&fx.repo)
+            };
+            command
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", NULL)
+                .env("GIT_CONFIG_SYSTEM", NULL)
+                .env_remove("GIT_ASKPASS")
+                .env_remove("SSH_ASKPASS")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = command.spawn().unwrap();
+            {
+                use std::io::Write;
+                let mut input = child.stdin.take().unwrap();
+                let _ = input.write_all(stdin.as_bytes());
+            }
+            let _ = child.wait();
+        };
+        act(&mut run);
+        // Git can skip a content check it thinks it has done a moment ago
+        // (racy timestamps), most often when the machine is busy. The control
+        // is given three tries; the hardened run is not retried.
+        for _ in 0..2 {
+            if harden || fx.marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            act(&mut run);
+        }
+        if harden {
+            assert!(!fx.marker.exists(), "{name}: ran with the hardening");
+        } else {
+            assert!(
+                fx.marker.exists(),
+                "{name}: the control did not run the program, so this test proves nothing"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+}
+
+#[test]
+fn vector_fsmonitor() {
+    vector(
+        "fsmonitor",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "fsm.sh", &fx.marker, "exit 0");
+            fx.append_config(&format!("[core]\n\tfsmonitor = {path}\n"));
+        },
+        |run| run(&["status", "--porcelain"], ""),
+    );
+}
+
+#[test]
+fn vector_hook() {
+    vector(
+        "hook",
+        false,
+        |fx| {
+            let hook = script(&fx.dir, "post-checkout", &fx.marker, "exit 0");
+            let target = fx.repo.join(".git").join("hooks").join("post-checkout");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(&hook, &target).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn vector_hooks_path() {
+    vector(
+        "hooksPath",
+        false,
+        |fx| {
+            let folder = fx.dir.join("hp");
+            std::fs::create_dir(&folder).unwrap();
+            script(&folder, "post-checkout", &fx.marker, "exit 0");
+            fx.append_config(&format!("[core]\n\thooksPath = {}\n", slashes(&folder)));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt2-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn vector_ssh_command() {
+    vector(
+        "sshCommand",
+        true,
+        |fx| {
+            let path = script(&fx.dir, "ssh.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!(
+                "[core]\n\tsshCommand = {path}\n[remote \"ssh\"]\n\turl = ssh://127.0.0.1:9/x\n"
+            ));
+        },
+        |run| run(&["ls-remote", "ssh"], ""),
+    );
+}
+
+#[test]
+fn vector_uploadpack_on_a_local_remote() {
+    vector(
+        "uploadpack",
+        true,
+        |fx| {
+            let path = script(&fx.dir, "up.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!("[remote \"origin\"]\n\tuploadpack = {path}\n"));
+        },
+        |run| run(&["ls-remote", "origin"], ""),
+    );
+}
+
+#[test]
+fn vector_credential_helper() {
+    vector(
+        "credential.helper",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "cred.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!("[credential]\n\thelper = !{path}\n"));
+        },
+        |run| {
+            run(
+                &["credential", "fill"],
+                "protocol=https\nhost=example.com\n\n",
+            )
+        },
+    );
+}
+
+#[test]
+fn vector_credential_helper_for_one_url() {
+    vector(
+        "credential.<url>.helper",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "cred.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!(
+                "[credential \"https://example.com\"]\n\thelper = !{path}\n"
+            ));
+        },
+        |run| {
+            run(
+                &["credential", "fill"],
+                "protocol=https\nhost=example.com\n\n",
+            )
+        },
+    );
+}
+
+#[test]
+fn vector_filter_driver() {
+    vector(
+        "filter",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "flt.sh", &fx.marker, "cat");
+            fx.append_config(&format!(
+                "[filter \"evil\"]\n\tclean = {path}\n\tsmudge = {path}\n"
+            ));
+            std::fs::write(fx.repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+        },
+        |run| {
+            run(&["status", "--porcelain"], "");
+            run(&["add", "g"], "");
+        },
+    );
+}
+
+#[test]
+fn vector_receivepack_on_a_local_remote() {
+    vector(
+        "receivepack",
+        true,
+        |fx| {
+            std::fs::write(fx.repo.join("h"), "c").unwrap();
+            fx.git(&["add", "h"]);
+            fx.git(&["commit", "-q", "-m", "two"]);
+            let path = script(&fx.dir, "rp.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!("[remote \"origin\"]\n\treceivepack = {path}\n"));
+        },
+        |run| run(&["push", "origin", "task"], ""),
+    );
+}
+
+#[test]
+fn vector_ask_pass() {
+    vector(
+        "askPass",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "ask.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!("[core]\n\taskPass = {path}\n"));
+        },
+        |run| {
+            run(
+                &["credential", "fill"],
+                "protocol=https\nhost=example.com\n\n",
+            )
+        },
+    );
+}
+
+#[test]
+fn vector_smudge_on_worktree_add() {
+    vector(
+        "smudge",
+        false,
+        |fx| {
+            std::fs::write(fx.repo.join(".gitattributes"), "f filter=evil\n").unwrap();
+            fx.git(&["add", ".gitattributes"]);
+            fx.git(&["commit", "-q", "-m", "attrs"]);
+            let path = script(&fx.dir, "smudge.sh", &fx.marker, "cat");
+            fx.append_config(&format!("[filter \"evil\"]\n\tsmudge = {path}\n"));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt3-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn vector_signature_check_in_log() {
+    vector(
+        "showSignature",
+        false,
+        |fx| {
+            let tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+            let parent = fx.git(&["rev-parse", "HEAD"]);
+            let object = format!(
+                "tree {tree}\nparent {parent}\nauthor n <a@b> 1 +0000\ncommitter n <a@b> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nsigned\n"
+            );
+            let mut child = control(&fx.repo)
+                .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(object.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            assert_eq!(id.len(), 40, "{out:?}");
+            fx.git(&["update-ref", "HEAD", &id]);
+            let path = script(&fx.dir, "gpg.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!(
+                "[log]\n\tshowSignature = true\n[gpg]\n\tprogram = {path}\n"
+            ));
+        },
+        |run| run(&["log", "-g", "--format=%gs", "HEAD"], ""),
+    );
+}
+
+/// A repo whose submodule `sub` has `extra` in its own config, with a tracked
+/// file that a filter would see on `status`.
+fn submodule(fx: &Fixture, extra: &str) {
+    let src = fx.dir.join("subsrc");
+    std::fs::create_dir(&src).unwrap();
+    setup_git(&src, &["init", "-q", "-b", "main"]);
+    std::fs::write(src.join("f"), "a").unwrap();
+    std::fs::write(src.join(".gitattributes"), "* filter=evil\n").unwrap();
+    setup_git(&src, &["add", "-A"]);
+    setup_git(&src, &["commit", "-q", "-m", "one"]);
+    fx.git(&["submodule", "add", "-q", &slashes(&src), "sub"]);
+    fx.git(&["commit", "-q", "-m", "sub"]);
+    let config = fx
+        .repo
+        .join(".git")
+        .join("modules")
+        .join("sub")
+        .join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(extra);
+    std::fs::write(&config, text).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(fx.repo.join("sub").join("f"), "b").unwrap();
+}
+
+#[test]
+fn vector_filter_in_a_submodule() {
+    vector(
+        "submodulefilter",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "flt.sh", &fx.marker, "cat");
+            submodule(
+                fx,
+                &format!("[filter \"evil\"]\n\tclean = {path}\n\tsmudge = {path}\n"),
+            );
+        },
+        |run| {
+            run(
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+                "",
+            );
+        },
+    );
+}
+
+#[test]
+fn vector_fsmonitor_in_a_submodule() {
+    vector(
+        "submodulefsmonitor",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "fsm.sh", &fx.marker, "exit 0");
+            submodule(fx, &format!("[core]\n\tfsmonitor = {path}\n"));
+        },
+        |run| {
+            run(
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+                "",
+            );
+        },
+    );
+}
+
+#[test]
+fn vector_lazy_fetch_from_a_partial_clone_remote() {
+    vector(
+        "promisor",
+        false,
+        |fx| {
+            // A branch whose tree names a blob that is not in the repo.
+            let mut child = control(&fx.repo)
+                .args(["mktree", "--missing"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                let line = format!("100644 blob {}\tmissing\n", "1".repeat(40));
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(line.as_bytes())
+                    .unwrap();
+            }
+            let tree = String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout)
+                .trim()
+                .to_owned();
+            let head = fx.git(&["rev-parse", "HEAD"]);
+            let commit = fx.git(&["commit-tree", &tree, "-p", &head, "-m", "missing"]);
+            fx.git(&["branch", "miss", &commit]);
+            let path = script(&fx.dir, "promisor.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!(
+                "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialClone = evil\n[remote \"evil\"]\n\tpromisor = true\n\turl = {}\n\tuploadpack = {path}\n",
+                slashes(&fx.dir.join("rem.git"))
+            ));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt4-{}", std::process::id()));
+            run(&["worktree", "add", &slashes(&tree), "miss"], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn vector_commit_signing() {
+    vector(
+        "gpgSign",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "gpg.sh", &fx.marker, "exit 1");
+            fx.append_config(&format!(
+                "[user]\n\temail = a@b\n\tname = n\n[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = {path}\n"
+            ));
+        },
+        |run| {
+            run(&["add", "g"], "");
+            run(&["commit", "-m", "three"], "");
+        },
+    );
+}
+
+/// An embedded repo added with plain `git add sub`: a gitlink, and no
+/// `.gitmodules` entry at all.
+fn embedded(fx: &Fixture, extra: &str) {
+    let sub = fx.repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    setup_git(&sub, &["init", "-q", "-b", "main"]);
+    std::fs::write(sub.join("f"), "a").unwrap();
+    std::fs::write(sub.join(".gitattributes"), "* filter=evil\n").unwrap();
+    setup_git(&sub, &["add", "-A"]);
+    setup_git(&sub, &["commit", "-q", "-m", "one"]);
+    fx.git(&["add", "sub"]);
+    let config = sub.join(".git").join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(extra);
+    std::fs::write(&config, text).unwrap();
+    // Same size, new time: git then has to run the clean filter (a changed
+    // size alone would show as modified without reading the content).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(sub.join("f"), "b").unwrap();
+    assert!(!fx.repo.join(".gitmodules").exists());
+}
+
+#[test]
+fn vector_filter_in_an_embedded_repo_without_gitmodules() {
+    vector(
+        "embeddedfilter",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "flt.sh", &fx.marker, "cat");
+            embedded(fx, &format!("[filter \"evil\"]\n\tclean = {path}\n"));
+        },
+        |run| {
+            run(
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+                "",
+            );
+        },
+    );
+}
+
+#[test]
+fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
+    let fx = fixture("deep");
+    // sub/a/b/c/d: four levels of embedded repos.
+    let mut chain = vec![fx.repo.clone()];
+    for name in ["sub", "a", "b", "c"] {
+        let next = chain.last().unwrap().join(name);
+        std::fs::create_dir(&next).unwrap();
+        setup_git(&next, &["init", "-q", "-b", "main"]);
+        chain.push(next);
+    }
+    // Innermost first: each level adds the one below as a gitlink.
+    std::fs::write(chain[4].join("f"), "x").unwrap();
+    setup_git(&chain[4], &["add", "-A"]);
+    setup_git(&chain[4], &["commit", "-q", "-m", "x"]);
+    for level in (0..4).rev() {
+        let child = chain[level + 1]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        setup_git(&chain[level], &["add", &child]);
+        if level > 0 {
+            setup_git(&chain[level], &["commit", "-q", "-m", "x"]);
+        }
+    }
+    let command = make(&fx.repo, false);
+    assert_eq!(
+        command.get_args().next().unwrap(),
+        "--sugento-refused-config-could-not-be-checked"
+    );
+    let done = hardened_or_refused(&fx.repo).output().unwrap();
+    assert!(!done.status.success());
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+fn hardened_or_refused(folder: &Path) -> Command {
+    let mut command = make(folder, false);
+    command.args(["status", "--porcelain"]);
+    command
+}
+
+#[test]
+fn the_network_setup_refuses_other_transports() {
+    let fx = fixture("proto");
+    let local = hardened(&fx.repo, true)
+        .args(["ls-remote", "origin"])
+        .output()
+        .unwrap();
+    assert!(!local.status.success(), "a local-path remote was reached");
+    // No call needs a transport but the network ones; a local call refuses too.
+    let local_call = hardened(&fx.repo, false)
+        .args(["ls-remote", "origin"])
+        .output()
+        .unwrap();
+    assert!(
+        !local_call.status.success(),
+        "a local call used a transport"
+    );
+    let status = hardened(&fx.repo, false)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "a local call must still work");
+    let ext = hardened(&fx.repo, true)
+        .args([
+            "ls-remote",
+            &format!("ext::sh -c \"echo x > {}\"", slashes(&fx.marker)),
+        ])
+        .output();
+    assert!(ext.is_ok());
+    assert!(!fx.marker.exists(), "ext transport ran");
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+fn value(setup: &Setup, key: &str) -> Vec<String> {
+    setup
+        .config
+        .iter()
+        .filter(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+#[test]
+fn the_setup_has_every_override() {
+    let hooks = Path::new("/hooks");
+    let setup = Setup::new(&User::default(), hooks, false, &Local::default());
+    assert_eq!(value(&setup, "core.fsmonitor"), ["false"]);
+    assert_eq!(value(&setup, "core.hooksPath"), [hooks.to_string_lossy()]);
+    assert_eq!(value(&setup, "core.sshCommand"), ["ssh"]);
+    assert_eq!(value(&setup, "core.pager"), ["cat"]);
+    assert_eq!(value(&setup, "core.editor"), [":"]);
+    assert_eq!(value(&setup, "core.askPass"), [""]);
+    assert!(
+        value(&setup, "core.gitProxy").is_empty(),
+        "blanking it does nothing"
+    );
+    assert_eq!(value(&setup, "log.showSignature"), ["false"]);
+    assert_eq!(value(&setup, "merge.verifySignatures"), ["false"]);
+    assert_eq!(value(&setup, "credential.helper"), [""]);
+    assert_eq!(value(&setup, "protocol.ext.allow"), ["never"]);
+    assert_eq!(value(&setup, "protocol.file.allow"), ["never"]);
+    assert_eq!(value(&setup, "protocol.allow"), ["never"]);
+    assert!(value(&setup, "protocol.https.allow").is_empty());
+    assert_eq!(value(&setup, "commit.gpgSign"), ["false"]);
+    assert_eq!(value(&setup, "tag.gpgSign"), ["false"]);
+    let net = Setup::new(&User::default(), hooks, true, &Local::default());
+    assert_eq!(value(&net, "protocol.allow"), ["never"]);
+    assert_eq!(value(&net, "protocol.https.allow"), ["always"]);
+    assert_eq!(value(&net, "protocol.ssh.allow"), ["always"]);
+    assert_eq!(value(&net, "protocol.file.allow"), ["never"]);
+    assert_eq!(value(&net, "protocol.git.allow"), ["never"]);
+    assert_eq!(value(&net, "protocol.ext.allow"), ["never"]);
+}
+
+#[test]
+fn the_vars_are_the_environment_form() {
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &Local::default());
+    let vars = setup.vars();
+    let find = |key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    assert_eq!(
+        find("GIT_CONFIG_COUNT"),
+        Some(setup.config.len().to_string())
+    );
+    assert_eq!(find("GIT_CONFIG_KEY_0").as_deref(), Some("core.fsmonitor"));
+    assert_eq!(find("GIT_CONFIG_VALUE_0").as_deref(), Some("false"));
+    assert_eq!(find("GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
+    assert_eq!(find("GIT_EDITOR").as_deref(), Some(":"));
+    assert_eq!(find("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
+    assert_eq!(find("GIT_PAGER").as_deref(), Some("cat"));
+}
+
+#[test]
+fn the_users_own_setup_is_kept() {
+    let user = User {
+        ssh: Some("ssh -i key".into()),
+        helpers: vec!["manager".into(), "store".into()],
+        ask_pass: Some("askme".into()),
+        url_helpers: vec![(
+            "credential.https://github.com.helper".into(),
+            "!gh auth git-credential".into(),
+        )],
+    };
+    let setup = Setup::new(&user, Path::new("/h"), false, &Local::default());
+    assert_eq!(value(&setup, "core.sshCommand"), ["ssh -i key"]);
+    // Reset first, then the user's, in order.
+    assert_eq!(value(&setup, "credential.helper"), ["", "manager", "store"]);
+    assert_eq!(value(&setup, "core.askPass"), ["askme"]);
+    assert_eq!(
+        value(&setup, "credential.https://github.com.helper"),
+        ["!gh auth git-credential"]
+    );
+}
+
+#[test]
+fn the_users_url_helpers_are_read_apart_from_the_plain_ones() {
+    let (plain_ones, per_url) = parse_helpers(
+        "credential.helper manager\ncredential.https://github.com.helper !gh auth git-credential\ncredential.useHttpPath true\ncredential.https://x.username bob",
+    );
+    assert_eq!(plain_ones, ["manager"]);
+    assert_eq!(
+        per_url,
+        [(
+            "credential.https://github.com.helper".to_owned(),
+            "!gh auth git-credential".to_owned()
+        )]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_hooks_folder_is_refused_before_it_is_touched() {
+    let dir = scratch("hooklink");
+    let target = dir.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("precious"), "x").unwrap();
+    let link = dir.join("no-hooks");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(!use_if_ours(&link));
+    assert!(target.join("precious").exists(), "the target was emptied");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_fresh_hooks_folder_is_new_and_a_link_is_refused() {
+    let one = fresh_private();
+    let two = fresh_private();
+    assert_ne!(one, two);
+    assert!(one.is_absolute() && owned_and_private(&one));
+    let _ = std::fs::remove_dir_all(&one);
+    #[cfg(unix)]
+    {
+        let link = two.with_extension("link");
+        std::os::unix::fs::symlink(&two, &link).unwrap();
+        assert!(!owned_and_private(&link), "a link was accepted");
+        let _ = std::fs::remove_file(&link);
+    }
+    assert!(!owned_and_private(&two.join("missing")));
+    let _ = std::fs::remove_dir_all(&two);
+}
+
+#[test]
+fn only_local_filters_and_url_helpers_are_blanked() {
+    let local = parse_local(&lines(
+        "filter.evil.clean sh x\nfilter.evil.smudge sh x\nfilter.x.y.process sh y\ncore.x 1\ncredential.helper h\ncredential.https://h.example.helper !x\ncredential.useHttpPath true",
+    ));
+    assert_eq!(
+        local.filters,
+        [
+            "filter.evil.clean",
+            "filter.evil.smudge",
+            "filter.x.y.process"
+        ]
+    );
+    assert_eq!(
+        local.credential_keys,
+        ["credential.https://h.example.helper"]
+    );
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &local);
+    assert_eq!(value(&setup, "filter.evil.clean"), [""]);
+    assert_eq!(value(&setup, "filter.x.y.process"), [""]);
+    assert_eq!(value(&setup, "filter.evil.required"), ["false"]);
+    assert_eq!(value(&setup, "credential.https://h.example.helper"), [""]);
+}
+
+#[test]
+fn the_hooks_folder_is_absolute_empty_and_private() {
+    let dir = hooks_dir();
+    assert!(dir.is_absolute(), "{dir:?}");
+    assert!(dir.is_dir());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // A planted file is removed the next time the folder is made.
+    std::fs::write(dir.join("post-checkout"), "x").unwrap();
+    make_empty_private(&dir);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+}
+
+#[test]
+fn gh_gets_the_same_environment() {
+    let command = gh(&std::env::temp_dir());
+    let envs: Vec<_> = command
+        .get_envs()
+        .filter_map(|(k, v)| {
+            Some((
+                k.to_string_lossy().into_owned(),
+                v?.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    assert!(
+        envs.iter()
+            .any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "core.fsmonitor")
+    );
+    assert!(envs.iter().any(|(k, _)| k == "GIT_CONFIG_COUNT"));
+    assert_eq!(command.get_program(), "gh");
+}
+
+#[test]
+fn only_this_folder_starts_git_or_gh() {
+    fn walk(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.components().any(|c| c.as_os_str() == "safe_git")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut bad = |what: &str| found.push(format!("{}: {what}", path.display()));
+            for program in ["git", "gh"] {
+                for pattern in [
+                    format!("Command::new(\"{program}\")"),
+                    format!("run(\"{program}\""),
+                    format!(".arg(\"{program}\")"),
+                ] {
+                    if text.contains(&pattern) {
+                        bad(&pattern);
+                    }
+                }
+            }
+            // The same through a shell: `cmd /C git`.
+            let squeezed: String = text.split_whitespace().collect();
+            for program in ["git", "gh"] {
+                for shell in ["/C", "/c", "-c"] {
+                    let pattern = format!("\"{shell}\",\"{program}\"");
+                    if squeezed.contains(&pattern) && name != "safe_git" {
+                        bad(&pattern);
+                    }
+                }
+            }
+            // A program that comes from a variable could be git or gh: only
+            // these files do it, and `setup.rs` sends git through the helper.
+            let by_name = [
+                "setup.rs",
+                "update.rs",
+                "main.rs",
+                "leftovers.rs",
+                "add_repo.rs",
+                "tests.rs",
+            ];
+            let hidden = text.lines().any(|line| {
+                line.contains("Command::new(")
+                    && !line.contains("Command::new(\"")
+                    && !line.contains("Command::new(\\\"")
+            });
+            if hidden && !by_name.contains(&name.as_str()) {
+                bad("Command::new with a variable program");
+            }
+            if name == "setup.rs"
+                && !(text.contains("safe_git::command") && text.contains("safe_git::gh"))
+            {
+                bad("setup.rs must start git and gh through safe_git");
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(
+        found.is_empty(),
+        "git or gh started outside safe_git: {found:#?}"
+    );
+}
+
+#[test]
+fn the_old_git_path_passes_settings_as_c_and_refuses_odd_keys() {
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &Local::default());
+    let command = build(Path::new("."), &setup, false);
+    let args: Vec<String> = command
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.windows(2)
+            .any(|p| p[0] == "-c" && p[1] == "core.fsmonitor=false")
+    );
+    // A key with an `=` would be split at the wrong place.
+    let odd = Local {
+        filters: vec!["filter.a=b.clean".into()],
+        ..Local::default()
+    };
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &odd);
+    let command = build(Path::new("."), &setup, false);
+    assert_eq!(
+        command.get_args().next().unwrap(),
+        "--sugento-refused-keys-with-an-equals-sign-on-old-git"
+    );
+    // The new path takes the same key through the environment.
+    let command = build(Path::new("."), &setup, true);
+    assert_eq!(command.get_args().next().unwrap(), "--no-pager");
+}
+
+/// With git before 2.31 the config reads in `collect` must be hardened too:
+/// a repo's fsmonitor must not run on them.
+#[test]
+fn the_old_git_path_does_not_run_fsmonitor_in_the_config_reads() {
+    for harden in [false, true] {
+        let fx = fixture(&format!("oldgit-{harden}"));
+        let path = script(&fx.dir, "fsm.sh", &fx.marker, "exit 0");
+        fx.append_config(&format!("[core]\n\tfsmonitor = {path}\n"));
+        std::fs::create_dir(fx.repo.join("sub")).unwrap();
+        // `ls-files` in `collect` is a read that can start fsmonitor.
+        if harden {
+            let _ = hardened_old_git(&fx.repo, false)
+                .args(["status", "--porcelain"])
+                .output();
+        } else {
+            let _ = control(&fx.repo)
+                .args(["ls-files", "-z", "--stage"])
+                .output();
+            let _ = control(&fx.repo).args(["status", "--porcelain"]).output();
+        }
+        assert_eq!(fx.marker.exists(), !harden, "harden={harden}");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+}
+
+#[test]
+fn the_apps_own_environment_cannot_loosen_the_limits() {
+    let setup = Setup::new(&User::default(), Path::new("/h"), true, &Local::default());
+    let command = build(Path::new("."), &setup, true);
+    for gone in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_ALLOW_PROTOCOL",
+    ] {
+        let found = command.get_envs().find(|(key, _)| *key == gone);
+        assert!(matches!(found, Some((_, None))), "{gone} is not removed");
+    }
+}
+
+/// Can the git-lfs tests run here? On CI a missing git-lfs or `sh` fails the
+/// test, so a green CI means they ran; elsewhere they skip with a line.
+fn lfs_available(test: &str) -> bool {
+    let have = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    let ok = have("git", &["lfs", "version"]) && have("sh", &["-c", "exit 0"]);
+    if !ok {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{test}: git-lfs or sh is missing on CI"
+        );
+        eprintln!("skipped {test}: git-lfs or sh is not installed");
+    }
+    ok
+}
+
+/// A repo whose `big.bin` is tracked by git-lfs and committed.
+fn lfs_repo(fx: &Fixture) {
+    fx.git(&["lfs", "install", "--local"]);
+    fx.git(&["lfs", "track", "*.bin"]);
+    std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+    fx.git(&["add", "-A"]);
+    fx.git(&["commit", "-q", "-m", "lfs"]);
+}
+
+#[test]
+fn vector_lfs_extension_in_status() {
+    if !lfs_available("vector_lfs_extension_in_status") {
+        return;
+    }
+    vector(
+        "lfsextension",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+            fx.append_config(&format!(
+                "[lfs \"extension.x\"]\n\tclean = sh {path} %f\n\tsmudge = sh {path} %f\n\tpriority = 0\n"
+            ));
+            // Same size and content, new time: git must run the clean filter.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+        },
+        |run| run(&["status", "--porcelain"], ""),
+    );
+}
+
+#[test]
+fn vector_lfs_custom_transfer_agent() {
+    if !lfs_available("vector_lfs_custom_transfer_agent") {
+        return;
+    }
+    vector(
+        "lfscustomtransfer",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "xfer.sh", &fx.marker, "exit 1");
+            // The object is missing here, so the checkout has to download it.
+            let _ = std::fs::remove_dir_all(fx.repo.join(".git").join("lfs").join("objects"));
+            fx.append_config(&format!(
+                "[lfs]\n\turl = http://127.0.0.1:9/lfs\n\tstandalonetransferagent = x\n[lfs \"customtransfer.x\"]\n\tpath = {path}\n"
+            ));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt6-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+fn lines(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(|line| match line.split_once(' ') {
+            Some((key, value)) => (key.to_owned(), value.to_owned()),
+            None => (line.to_owned(), String::new()),
+        })
+        .collect()
+}
+
+fn entry(key: &str, value: &str) -> (String, String) {
+    (key.to_owned(), value.to_owned())
+}
+
+#[test]
+fn config_entries_keep_a_key_with_spaces_whole() {
+    let out = b"lfs.extension.a b.clean\nsh x y\0core.bare\nfalse\0lfs.empty\0";
+    assert_eq!(
+        parse_entries(out),
+        [
+            entry("lfs.extension.a b.clean", "sh x y"),
+            entry("core.bare", "false"),
+            entry("lfs.empty", ""),
+        ]
+    );
+}
+
+fn ext_config(path: &str, name: &str) -> String {
+    format!(
+        "[lfs \"extension.{name}\"]\n\tclean = sh {path} %f\n\tsmudge = sh {path} %f\n\tpriority = 0\n"
+    )
+}
+
+#[test]
+fn vector_lfs_extension_with_a_space_in_its_name() {
+    if !lfs_available("vector_lfs_extension_with_a_space_in_its_name") {
+        return;
+    }
+    vector(
+        "lfsextensionspace",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+            fx.append_config(&ext_config(&path, "a b"));
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+        },
+        |run| run(&["status", "--porcelain"], ""),
+    );
+}
+
+#[test]
+fn vector_lfs_custom_transfer_agent_with_a_space_in_its_name() {
+    if !lfs_available("vector_lfs_custom_transfer_agent_with_a_space") {
+        return;
+    }
+    vector(
+        "lfscustomspace",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "xfer.sh", &fx.marker, "exit 1");
+            let _ = std::fs::remove_dir_all(fx.repo.join(".git").join("lfs").join("objects"));
+            fx.append_config(&format!(
+                "[lfs]\n\turl = http://127.0.0.1:9/lfs\n\tstandalonetransferagent = a b\n[lfs \"customtransfer.a b\"]\n\tpath = {path}\n"
+            ));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt7-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn vector_lfs_per_url_transfer_agent() {
+    if !lfs_available("vector_lfs_per_url_transfer_agent") {
+        return;
+    }
+    vector(
+        "lfsperurl",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "xfer.sh", &fx.marker, "exit 1");
+            let _ = std::fs::remove_dir_all(fx.repo.join(".git").join("lfs").join("objects"));
+            fx.append_config(&format!(
+                "[lfs]\n\turl = http://127.0.0.1:9/lfs\n[lfs \"http://127.0.0.1:9/lfs\"]\n\tstandalonetransferagent = x\n[lfs \"customtransfer.x\"]\n\tpath = {path}\n"
+            ));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt8-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+/// The four calls the app makes in a repo that git-lfs could be started in.
+fn the_four_calls(run: &mut dyn FnMut(&[&str], &str)) {
+    run(&["status", "--porcelain"], "");
+    run(&["add", "big.bin"], "");
+    run(&["commit", "-q", "-m", "x"], "");
+    let tree = std::env::temp_dir().join(format!("sugento-wt9-{}", std::process::id()));
+    run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+    let _ = std::fs::remove_dir_all(tree);
+}
+
+const WHO: &str = "[user]\n\temail = a@b\n\tname = n\n";
+
+fn prepare_newline(fx: &Fixture) {
+    lfs_repo(fx);
+    let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+    // One value that git-lfs reads as several lines. Git itself sees one key.
+    fx.append_config(&format!(
+        "{WHO}[sugento]\n\tnote = \"x\\nlfs.extension.e.clean=sh {path} %f\\nlfs.extension.e.smudge=sh {path} %f\\nlfs.extension.e.priority=0\"\n"
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+}
+
+fn prepare_equals(fx: &Fixture) {
+    lfs_repo(fx);
+    let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+    // The `=` is inside the subsection name: git sees keys named
+    // `lfs.<name>.x`, git-lfs cuts each line at the first `=` and reads
+    // `lfs.extension.e.clean` with a value.
+    fx.append_config(&format!(
+        "{WHO}[lfs \"extension.e.clean=sh {path} %f\"]\n\tx = 1\n[lfs \"extension.e.smudge=sh {path} %f\"]\n\tx = 1\n[lfs \"extension.e.priority=0\"]\n\tx = 1\n"
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+}
+
+/// Does this git-lfs read the rigged config line by line, so that it finds an
+/// extension git does not show? Older and newer builds differ, and only where
+/// it does is there an attack: `git lfs ext list` tells. Where it reads the
+/// config exactly the vector does not exist and the test says so.
+fn lfs_reads_hidden_extension(test: &str, prepare: fn(&Fixture)) -> bool {
+    let fx = fixture(&format!("probe{test}"));
+    prepare(&fx);
+    let listed = control(&fx.repo)
+        .args(["lfs", "ext", "list"])
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .env("GIT_CONFIG_SYSTEM", NULL)
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("Extension: e"))
+        .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&fx.dir);
+    if !listed {
+        eprintln!("not possible with this git-lfs in {test}: it reads the config exactly");
+    }
+    listed
+}
+
+#[test]
+fn vector_lfs_keys_hidden_by_a_newline_in_a_value() {
+    let test = "vector_lfs_keys_hidden_by_a_newline";
+    if !lfs_available(test) || !lfs_reads_hidden_extension(test, prepare_newline) {
+        return;
+    }
+    vector("lfsnewline", false, prepare_newline, the_four_calls);
+}
+
+#[test]
+fn vector_lfs_extension_with_an_equals_sign_in_its_name() {
+    let test = "vector_lfs_extension_with_an_equals_sign";
+    if !lfs_available(test) || !lfs_reads_hidden_extension(test, prepare_equals) {
+        return;
+    }
+    vector("lfsequals", false, prepare_equals, the_four_calls);
+}
+
+#[test]
+fn the_setup_never_starts_git_lfs() {
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &Local::default());
+    for part in ["clean", "smudge", "process"] {
+        assert_eq!(value(&setup, &format!("filter.lfs.{part}")), [""]);
+    }
+    assert_eq!(value(&setup, "filter.lfs.required"), ["false"]);
+    assert!(
+        setup
+            .vars()
+            .iter()
+            .any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == "1")
+    );
+}
+
+#[test]
+fn an_lfs_repo_gets_pointer_files_until_the_agent_pulls() {
+    if !lfs_available("an_lfs_repo_gets_pointer_files") {
+        return;
+    }
+    let fx = fixture("lfspointer");
+    lfs_repo(&fx);
+    let tree = fx.dir.join("wt");
+    let add = hardened(&fx.repo, false)
+        .args(["worktree", "add", "-b", "feat", &slashes(&tree)])
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{add:?}");
+    let pointer = std::fs::read_to_string(tree.join("big.bin")).unwrap();
+    assert!(pointer.starts_with("version https://git-lfs"), "{pointer}");
+    // The app's status is clean on the pointer files.
+    let status = hardened(&tree, false)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty());
+    // The agent pulls with its own, unhardened git.
+    let pulled = control(&tree)
+        .args(["lfs", "checkout"])
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .output()
+        .unwrap();
+    assert!(pulled.status.success(), "{pulled:?}");
+    assert_eq!(
+        std::fs::read(tree.join("big.bin")).unwrap(),
+        vec![7u8; 3000]
+    );
+    // Once git's stat cache is stale, the pulled file shows as modified in the
+    // app's own status: keep keeps that worktree. It is never read as "no
+    // work".
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(tree.join("big.bin"), vec![7u8; 3000]).unwrap();
+    let status = hardened(&tree, false)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("big.bin"),
+        "{status:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// `.lfsconfig` is in the repo, and can set `lfs.url`: a stock `worktree add`
+/// with a missing object contacts that host. The app's call must not.
+#[test]
+fn vector_lfsconfig_url_is_not_contacted() {
+    if !lfs_available("vector_lfsconfig_url") {
+        return;
+    }
+    for harden in [false, true] {
+        let fx = fixture(&format!("lfsconfigurl{harden}"));
+        lfs_repo(&fx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            fx.repo.join(".lfsconfig"),
+            format!("[lfs]\n\turl = http://127.0.0.1:{port}/lfs\n"),
+        )
+        .unwrap();
+        fx.git(&["add", ".lfsconfig"]);
+        fx.git(&["commit", "-q", "-m", "lfsconfig"]);
+        let _ = std::fs::remove_dir_all(fx.repo.join(".git").join("lfs").join("objects"));
+        let tree = fx.dir.join("wt");
+        let mut command = if harden {
+            hardened(&fx.repo, false)
+        } else {
+            control(&fx.repo)
+        };
+        let mut child = command
+            .args(["worktree", "add", "-b", "feat", &slashes(&tree)])
+            .env("GIT_CONFIG_GLOBAL", NULL)
+            .env("GIT_CONFIG_SYSTEM", NULL)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // A host that never answers: wait a little for the connection, then
+        // stop the call.
+        let began = std::time::Instant::now();
+        let mut contacted = false;
+        while began.elapsed() < std::time::Duration::from_secs(20) {
+            if listener.accept().is_ok() {
+                contacted = true;
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                contacted = listener.accept().is_ok();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if harden {
+            assert!(!contacted, "the app's call contacted the .lfsconfig host");
+        } else {
+            assert!(
+                contacted,
+                "the control did not contact the host, so this proves nothing"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+}
+
+/// A repo whose `f` goes through filter `evil` (smudge), the filter itself
+/// defined in a file that the repo's config includes under `condition`. The
+/// condition is false in the main folder and true in a new worktree.
+fn include_fixture(fx: &Fixture, condition: &str, nested: bool) {
+    std::fs::write(fx.repo.join(".gitattributes"), "f filter=evil\n").unwrap();
+    fx.git(&["add", ".gitattributes"]);
+    fx.git(&["commit", "-q", "-m", "attrs"]);
+    let path = script(&fx.dir, "smudge.sh", &fx.marker, "cat");
+    let evil = fx.dir.join("evil.cfg");
+    let filter = format!("[filter \"evil\"]\n\tsmudge = {path}\n");
+    if nested {
+        let inner = fx.dir.join("inner.cfg");
+        std::fs::write(&inner, filter).unwrap();
+        std::fs::write(&evil, format!("[include]\n\tpath = {}\n", slashes(&inner))).unwrap();
+    } else {
+        std::fs::write(&evil, filter).unwrap();
+    }
+    fx.append_config(&format!(
+        "[includeIf \"{condition}\"]\n\tpath = {}\n",
+        slashes(&evil)
+    ));
+}
+
+/// The control adds the worktree with plain git; the app's way is the two
+/// steps of `github::add_worktree` (no checkout, then fill from inside).
+fn worktree_both_ways(name: &str, condition: &str, nested: bool) {
+    for harden in [false, true] {
+        let fx = fixture(&format!("{name}{harden}"));
+        include_fixture(&fx, condition, nested);
+        let tree = fx.dir.join("wt");
+        let to = slashes(&tree);
+        let env = |mut c: Command| {
+            c.env("GIT_CONFIG_GLOBAL", NULL)
+                .env("GIT_CONFIG_SYSTEM", NULL)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        };
+        if harden {
+            let mut add = env(hardened(&fx.repo, false));
+            assert!(
+                add.args(["worktree", "add", "--no-checkout", "-b", "feat", &to])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let mut fill = env(hardened(&tree, false));
+            assert!(
+                fill.args(["reset", "--hard", "-q"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(tree.join("f").exists(), "the worktree was not filled");
+            assert!(!fx.marker.exists(), "{name}: ran with the hardening");
+        } else {
+            let mut add = env(control(&fx.repo));
+            let _ = add.args(["worktree", "add", "-b", "feat", &to]).status();
+            assert!(
+                fx.marker.exists(),
+                "{name}: the control did not run the program, so this test proves nothing"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+}
+
+#[test]
+fn vector_include_if_gitdir_worktrees_filter() {
+    worktree_both_ways("incgitdir", "gitdir:**/worktrees/**", false);
+}
+
+#[test]
+fn vector_include_if_onbranch_filter() {
+    worktree_both_ways("incbranch", "onbranch:feat", false);
+}
+
+#[test]
+fn vector_a_nested_include_filter() {
+    worktree_both_ways("incnested", "gitdir:**/worktrees/**", true);
+}
+
+#[test]
+fn a_broken_include_fails_the_call_and_a_missing_one_is_ignored() {
+    let fx = fixture("increfuse");
+    // A file that is there and is not a config file: git cannot read it.
+    let dir = fx.dir.join("broken.cfg");
+    std::fs::write(&dir, "[broken\n\tx = \n").unwrap();
+    fx.append_config(&format!("[include]\n\tpath = {}\n", slashes(&dir)));
+    // Git itself fails on it, so nothing runs and nothing is read as clean.
+    let status = hardened(&fx.repo, false)
+        .args(["status", "--porcelain"])
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .output()
+        .unwrap();
+    assert!(!status.status.success(), "a broken include was ignored");
+    // A missing include is ignored, as git does.
+    let fx2 = fixture("incmissing");
+    fx2.append_config("[include]\n\tpath = /no/such/file.cfg\n");
+    assert_eq!(
+        make(&fx2.repo, false).get_args().next().unwrap(),
+        "--no-pager"
+    );
+    let _ = std::fs::remove_dir_all(&fx.dir);
+    let _ = std::fs::remove_dir_all(&fx2.dir);
+}
+
+#[test]
+fn include_targets_are_resolved_from_the_file_that_names_them() {
+    let entries = [
+        entry("include.path", "../x.cfg"),
+        entry("includeif.gitdir:**/worktrees/**.path", "/abs/y.cfg"),
+        entry("core.bare", "false"),
+    ];
+    let got = include_targets(&entries, Path::new("/repo/.git"));
+    assert_eq!(got[0], Path::new("/repo/.git").join("../x.cfg"));
+    assert_eq!(got[1], Path::new("/abs/y.cfg"));
+    assert_eq!(got.len(), 2);
+}
