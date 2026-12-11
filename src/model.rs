@@ -317,6 +317,9 @@ pub struct Project {
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
+    /// The tasks the leads planned, in the order they should start.
+    #[serde(default)]
+    pub queue: Vec<crate::queue::Item>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -615,6 +618,7 @@ mod lane_tests {
             max_fix: 3,
             lanes,
             mode: Mode::default(),
+            queue: Vec::new(),
         };
         project.ensure_lanes();
         assert_eq!(project.lanes.len(), 5);

@@ -26,6 +26,7 @@ Run these three commands. CI runs the first two on every pull request. The relea
 | `src/actions.rs` | Reads the `sugento` action block from an agent's reply |
 | `src/prompts.rs` | The role instructions of the orchestrator, leads and workers |
 | `src/github.rs` | Calls to `git` and `gh` |
+| `src/queue.rs` | The task queue: which planned task may start next |
 | `src/ui.rs`, `src/map.rs`, `src/style.rs` | Everything on screen |
 | `src/icons.rs` | Small line icons, drawn as SVG |
 | `src/demo.rs` | Sample data for `--demo`; starts no agent and saves nothing |

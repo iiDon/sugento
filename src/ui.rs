@@ -1414,6 +1414,59 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .into()
 }
 
+/// The tasks the leads planned: what waits, what runs and what is merged.
+fn queue_box<'a>(project: &'a Project) -> El<'a> {
+    /// Only the newest merged tasks are listed.
+    const DONE_SHOWN: usize = 8;
+    let running = |item: &&crate::queue::Item| {
+        !item.merged && project.cards.iter().any(|c| Some(c.id) == item.card)
+    };
+    let queued: Vec<_> = project.queue.iter().filter(|i| i.waiting()).collect();
+    let working: Vec<_> = project.queue.iter().filter(running).collect();
+    let mut done: Vec<_> = project.queue.iter().filter(|i| i.merged).collect();
+    done.drain(..done.len().saturating_sub(DONE_SHOWN));
+
+    let mut list = column![text("Task queue").size(16).font(bold())].spacing(8);
+    for (name, items, color) in [
+        ("Queued", queued, ORANGE),
+        ("Running", working, BLUE),
+        ("Done", done, VIOLET),
+    ] {
+        for item in items {
+            let after: Vec<String> = item.after.iter().map(|n| format!("#{n}")).collect();
+            let why = item
+                .waiting()
+                .then(|| crate::queue::blocked(project, item))
+                .flatten();
+            let (name, color, note) = match why {
+                Some(why) => ("Blocked", RED, format!("Blocked: {why}")),
+                None if item.waiting() && !after.is_empty() => {
+                    (name, color, format!("after {}", after.join(", ")))
+                }
+                None => (name, color, String::new()),
+            };
+            let mut about =
+                column![text(format!("#{} {}", item.issue, item.title)).size(13)].spacing(2);
+            if !note.is_empty() {
+                about = about.push(text(note).size(12).color(MUTED));
+            }
+            list = list.push(
+                row![
+                    container(pill(name.to_owned(), color)).width(90),
+                    about.width(Fill),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        }
+    }
+    container(list)
+        .width(Fill)
+        .padding(18)
+        .style(panel(PANEL, LINE, 14.0))
+        .into()
+}
+
 /// The plan and every GitHub issue of the project, so there is no need to
 /// open GitHub to see where things stand.
 fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
@@ -1761,10 +1814,15 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .padding(1)
         .clip(true)
         .style(panel(mix(PANEL, Color::WHITE, 0.02), LINE, 12.0));
-    scrollable(column![plan_box, tools, table].spacing(14).padding(PAD))
-        .width(Fill)
-        .height(Fill)
-        .into()
+    let queue = (!project.queue.is_empty()).then(|| queue_box(project));
+    scrollable(
+        column![plan_box, queue, tools, table]
+            .spacing(14)
+            .padding(PAD),
+    )
+    .width(Fill)
+    .height(Fill)
+    .into()
 }
 
 fn map_canvas<'a>(
