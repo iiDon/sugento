@@ -14,8 +14,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
+use crate::metrics::{self, Tokens};
 use crate::model::Provider;
 use crate::stream::{self as rows, Role, Row, State};
+
+mod build_cache;
 
 /// What agents may do without asking when "full access" is off: read, edit
 /// files, and run git and the GitHub tool.
@@ -44,6 +47,9 @@ pub enum RunEvent {
     Tool(String),
     /// A tool call or its result, for the live view of the turn (Claude only).
     Row(Row),
+    /// The token count the tool reported. `running_total` says it covers the
+    /// whole chat, not only this turn.
+    Usage { tokens: Tokens, running_total: bool },
     /// The turn ended. `error` is set when it failed.
     Finished { error: Option<String> },
 }
@@ -119,6 +125,10 @@ async fn start(request: &TurnRequest) -> Result<Running, String> {
         // make the child think it is a nested session.
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    // Codex's own sandbox would stop the cache from writing its files.
+    if request.provider != Provider::Codex || request.full_access {
+        command.envs(build_cache::vars(&request.cwd));
+    }
     // No black console window for each agent.
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
@@ -285,7 +295,15 @@ fn read_gemini(value: &Value, running: &mut Running) {
             };
             running.pending.push_back(RunEvent::Tool(line));
         }
-        "result" => flush_partial(running),
+        "result" => {
+            flush_partial(running);
+            if let Some(tokens) = metrics::gemini_usage(value) {
+                running.pending.push_back(RunEvent::Usage {
+                    tokens,
+                    running_total: false,
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -332,6 +350,12 @@ fn read_claude(
         && let Some(id) = value["session_id"].as_str()
     {
         pending.push_back(RunEvent::Session(id.to_owned()));
+    }
+    if let Some(tokens) = metrics::claude_usage(value) {
+        pending.push_back(RunEvent::Usage {
+            tokens,
+            running_total: false,
+        });
     }
     for row in rows::parse(line) {
         let text = row.text().unwrap_or_default().to_owned();
@@ -385,6 +409,14 @@ fn read_codex(value: &Value, running: &mut Running) {
                 .or_else(|| value["error"]["message"].as_str())
                 .unwrap_or("The turn failed.");
             running.error = Some(text.to_owned());
+        }
+        "turn.completed" => {
+            if let Some(tokens) = metrics::codex_usage(value) {
+                running.pending.push_back(RunEvent::Usage {
+                    tokens,
+                    running_total: true,
+                });
+            }
         }
         _ => {}
     }
@@ -491,6 +523,17 @@ mod tests {
         );
         assert!(agent.rows.is_empty());
         assert_eq!(agent.session.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn the_token_count_of_a_turn_is_passed_on() {
+        let (events, _) = claude_events(&[
+            r#"{"type":"result","is_error":false,"result":"ok","session_id":"s1","usage":{"input_tokens":2,"cache_read_input_tokens":7,"output_tokens":4}}"#,
+        ]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::Usage { tokens, running_total: false } if tokens.total() == 13
+        )));
     }
 
     #[test]
