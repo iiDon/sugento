@@ -858,30 +858,8 @@ fn sidebar_cards(app: &App) -> Column<'_, Message> {
             )),
         );
     }
-    for (&(pi, repo), ask) in &app.mcp_asks {
-        let found = app.state.projects.get(pi).and_then(|p| p.repos.get(repo));
-        let Some(found) = found else { continue };
-        let title = format!("{}: new MCP servers in `.mcp.json`", found.name);
-        let mut body = column![text(title).size(13).font(bold())].spacing(8);
-        for server in &ask.servers {
-            body = body.push(
-                text(server)
-                    .size(12)
-                    .color(MUTED)
-                    .wrapping(text::Wrapping::Glyph),
-            );
-        }
-        body = body.push(
-            button(text("Approve").size(12).color(Color::BLACK))
-                .padding([6, 10])
-                .style(solid(VIOLET))
-                .on_press(Message::ApproveMcp(pi, repo, ask.hash.clone())),
-        );
-        foot = foot.push(container(body).width(Fill).padding(12).style(panel(
-            VIOLET.scale_alpha(0.07),
-            VIOLET.scale_alpha(0.3),
-            12.0,
-        )));
+    for (folder, ask) in &app.mcp_asks {
+        foot = foot.push(mcp_card(app, folder, ask));
     }
     if let Some(notice) = &app.notice {
         foot = foot.push(
@@ -896,6 +874,57 @@ fn sidebar_cards(app: &App) -> Column<'_, Message> {
         );
     }
     foot
+}
+
+/// How many lines of a `.mcp.json` show before the user asks for the rest.
+const MCP_LINES: usize = 8;
+
+/// A repo's `.mcp.json` waiting for a yes. The button stays in reach below
+/// the text, and works only once all of it can be read.
+fn mcp_card<'a>(
+    app: &App,
+    folder: &'a std::path::Path,
+    ask: &'a crate::mcp::project::Ask,
+) -> El<'a> {
+    let name = folder.file_name().unwrap_or(folder.as_os_str());
+    let title = format!("{}: approve `.mcp.json`?", name.to_string_lossy());
+    let all = ask.lines.len() <= MCP_LINES || app.mcp_shown.contains(&ask.hash);
+    let shown = if all { ask.lines.len() } else { MCP_LINES };
+    let mut lines = Column::new().spacing(2);
+    for line in &ask.lines[..shown] {
+        lines = lines.push(
+            text(line)
+                .size(11)
+                .color(MUTED)
+                .wrapping(text::Wrapping::Glyph),
+        );
+    }
+    let lines = container(scrollable(lines)).max_height(220);
+    let mut body = column![text(title).size(13).font(bold()), lines].spacing(8);
+    if !all {
+        let more = format!("Show {} more lines", ask.lines.len() - shown);
+        body = body.push(
+            button(text(more).size(12))
+                .padding([6, 10])
+                .on_press(Message::ShowMcp(ask.hash.clone())),
+        );
+    }
+    let approve = Message::ApproveMcp(folder.to_path_buf(), ask.hash.clone());
+    body = body.push(
+        button(text("Approve").size(12).color(Color::BLACK))
+            .padding([6, 10])
+            .style(solid(VIOLET))
+            .on_press_maybe(all.then_some(approve)),
+    );
+    container(body)
+        .width(Fill)
+        .padding(12)
+        .style(panel(
+            VIOLET.scale_alpha(0.07),
+            VIOLET.scale_alpha(0.3),
+            12.0,
+        ))
+        .into()
 }
 
 /// The height under the brand that fits the list and the cards apart.

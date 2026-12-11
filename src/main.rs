@@ -407,8 +407,10 @@ pub enum Message {
     SetWorkers(String),
     SaveSettings,
     ToggleAccess,
-    /// The user's yes to a repo's `.mcp.json`: project, repo, SHA-256.
-    ApproveMcp(usize, usize, String),
+    /// The user's yes to a repo's `.mcp.json`: the repo folder and SHA-256.
+    ApproveMcp(PathBuf, String),
+    /// Show all of a long `.mcp.json` before it can be approved: its hash.
+    ShowMcp(String),
     SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once.
@@ -698,8 +700,10 @@ pub struct App {
     mcp: Option<mcp::Server>,
     /// The last save did not reach the disk.
     save_failed: std::cell::Cell<bool>,
-    /// Project and repo whose `.mcp.json` waits for the user's yes.
-    mcp_asks: std::collections::BTreeMap<(usize, usize), mcp::project::Ask>,
+    /// Hashes of long files whose whole text is shown.
+    mcp_shown: std::collections::HashSet<String>,
+    /// Repo folders whose `.mcp.json` waits for the user's yes.
+    mcp_asks: std::collections::BTreeMap<PathBuf, mcp::project::Ask>,
     /// Agents woken to use their tools, so that is not done twice in a row.
     nudged: std::collections::HashSet<(usize, AgentId)>,
 }
@@ -794,6 +798,7 @@ impl App {
             mcp: None,
             save_failed: Default::default(),
             mcp_asks: Default::default(),
+            mcp_shown: Default::default(),
             nudged: Default::default(),
         };
         // Before any turn starts, so each one gets its tools.
@@ -2367,13 +2372,17 @@ impl App {
                 self.save_settings();
                 Task::none()
             }
-            Message::ApproveMcp(pi, repo, hash) => {
-                self.mcp_asks.remove(&(pi, repo));
-                let found = self.state.projects.get_mut(pi);
-                if let Some(found) = found.and_then(|p| p.repos.get_mut(repo)) {
-                    found.mcp_approved = Some(hash);
-                    self.save();
+            Message::ApproveMcp(folder, hash) => {
+                self.mcp_asks.remove(&folder);
+                let repos = self.state.projects.iter_mut().flat_map(|p| &mut p.repos);
+                for repo in repos.filter(|r| r.path == folder) {
+                    repo.mcp_approved = Some(hash.clone());
                 }
+                self.save();
+                Task::none()
+            }
+            Message::ShowMcp(hash) => {
+                self.mcp_shown.insert(hash);
                 Task::none()
             }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
@@ -3607,7 +3616,7 @@ impl App {
             {
                 let approved = found.mcp_approved.as_deref();
                 let load = mcp::project::check(&found.path, approved, full_access);
-                self.mcp_asks.remove(&(pi, *repo));
+                self.mcp_asks.remove(&found.path);
                 match load {
                     mcp::project::Load::Nothing => {}
                     mcp::project::Load::Ready(config) => {
@@ -3616,7 +3625,7 @@ impl App {
                         }
                     }
                     mcp::project::Load::Unapproved(ask) => {
-                        self.mcp_asks.insert((pi, *repo), ask);
+                        self.mcp_asks.insert(found.path.clone(), ask);
                     }
                     mcp::project::Load::Broken(why) => {
                         let name = &found.name;

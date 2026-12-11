@@ -124,7 +124,8 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
     }
 }
 
-async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
+/// The command of a turn, ready to be started.
+fn command_for(request: &TurnRequest) -> (&'static str, Command) {
     let (program, mut command) = match request.provider {
         Provider::Claude => ("claude", claude_command(request)),
         Provider::Codex => ("codex", codex_command(request)),
@@ -146,9 +147,11 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     if request.provider != Provider::Codex || request.full_access {
         command.envs(build_cache::vars(&request.cwd));
     }
+    (program, command)
+}
 
-    // No child ever gets a token this way, not even an inherited one.
-    command.env_remove("SUGENTO_TOKEN");
+async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
+    let (program, mut command) = command_for(request);
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
             "Could not start `{program}` in {}: {error}",
@@ -507,6 +510,41 @@ mod tests {
 
     /// Talks to the real Claude Code tool, so it is skipped by default.
     /// Run it with `cargo test -- --ignored`.
+    #[test]
+    fn our_server_is_named_last_and_no_token_is_inherited() {
+        let folder = std::env::temp_dir().join(format!("sugento-order-{}", std::process::id()));
+        let (server, _listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let mut pass = server.pass(owner, crate::model::Role::Chief).unwrap();
+        pass.add_project("{}").unwrap();
+        let attach = pass.attach();
+        let request = TurnRequest {
+            provider: Provider::Claude,
+            model: String::new(),
+            cwd: folder.clone(),
+            session: None,
+            prompt: String::new(),
+            full_access: true,
+            mcp: Some(attach.clone()),
+        };
+        let (_, command) = command_for(&request);
+        let command = command.as_std();
+        let args: Vec<_> = command.get_args().collect();
+        let at = args.iter().position(|a| *a == "--mcp-config").unwrap();
+        let files = [attach.project.unwrap(), attach.config];
+        assert_eq!(args[at + 1..], files.map(|f| f.into_os_string()));
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "SUGENTO_TOKEN" && value.is_none())
+        );
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     fn claude_events(lines: &[&str]) -> (Vec<RunEvent>, Option<String>) {
         let (mut pending, mut error) = (VecDeque::new(), None);
         for line in lines {
