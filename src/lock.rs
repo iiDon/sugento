@@ -514,6 +514,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Windows only: a file held open without delete sharing cannot be
+    /// removed, which is the one way to make a readable stale lock stay.
+    #[cfg(windows)]
+    #[test]
+    fn stale_lock_that_cannot_be_removed_gives_a_reason() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("noremove");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), "2\na\n").unwrap();
+        // Share mode 1: others may read it, but not delete it.
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join(NAME))
+            .unwrap();
+        let text = reason(acquire_with(&dir, 9, None, &fake, SHORT));
+        assert!(
+            text.starts_with("Could not make the lock file in "),
+            "{text}"
+        );
+        assert!(text.contains(": cannot remove the old one ("), "{text}");
+        assert!(
+            text.ends_with("Do not open a second Sugento on this folder."),
+            "{text}"
+        );
+        drop(_held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_brief_create_error_is_tried_once_more() {
         let calls = Cell::new(0);
