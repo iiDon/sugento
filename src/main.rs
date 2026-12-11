@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
+use card_tools::Outcome;
 use model::{
     Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Repo, Role, State, Who,
 };
@@ -302,6 +303,31 @@ pub enum Side {
 /// The name of the scrolling area that holds the map and the boards.
 pub const BOARD: &str = "board";
 
+/// How a card left its column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Left {
+    /// To another column: it shrinks into a spark and flies there.
+    Moved,
+    /// Merged: it celebrates in its place.
+    Shipped,
+    /// Its lead ended it: it shows the outcome in its place, then flies on.
+    Ended(Outcome),
+    /// Taken off the board: it shrinks away.
+    Removed,
+}
+
+impl Left {
+    /// Seconds an ended card stays to show its outcome before it leaves.
+    /// A failed or cancelled one is calmer and shorter.
+    pub fn hold(self) -> f32 {
+        match self {
+            Left::Ended(Outcome::Success) => 1.1,
+            Left::Ended(_) => 0.9,
+            _ => 0.0,
+        }
+    }
+}
+
 /// A card that just left a column: its outline fades away there.
 pub struct Ghost {
     project: usize,
@@ -309,8 +335,7 @@ pub struct Ghost {
     column: u64,
     /// The column it went to; `None` when the card was taken off the board.
     to: Option<u64>,
-    /// The card was just merged or ended: it celebrates where it was.
-    shipped: bool,
+    how: Left,
     card: u64,
     /// When the card last changed before it left, which decides its place
     /// in the old column.
@@ -323,6 +348,8 @@ pub struct Ghost {
 const GHOST: Duration = Duration::from_millis(1750);
 /// Seconds a card takes to slide into a new column.
 const ARRIVE: f32 = 0.5;
+/// The tick at which `--demo --ended` ends its cards.
+const END_AT: u64 = 240;
 
 /// The new-project form.
 pub struct Form {
@@ -798,7 +825,6 @@ impl App {
         // `--ended` shows cards that a lead ended, one for each outcome, on the
         // board without the map and the side panes, so the done column fits.
         if demo && std::env::args().any(|arg| arg == "--ended") {
-            demo::end_cards(&mut app.state.projects[0]);
             (app.state.show_map, app.state.chat_open) = (false, false);
             app.state.sidebar_open = false;
         }
@@ -1179,12 +1205,7 @@ impl App {
     /// Cards that just left this column of this repo: id, the time that
     /// decides its place, title, seconds since it left, and whether it is
     /// on its way to another column.
-    #[allow(clippy::type_complexity)]
-    pub fn ghosts(
-        &self,
-        repo: usize,
-        column: u64,
-    ) -> Vec<(u64, u64, String, f32, Option<u64>, bool)> {
+    pub fn ghosts(&self, repo: usize, column: u64) -> Vec<(u64, u64, String, f32, Left)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1195,8 +1216,7 @@ impl App {
                     g.updated,
                     g.title.clone(),
                     g.at.elapsed().as_secs_f32(),
-                    g.to,
-                    g.shipped,
+                    g.how,
                 )
             })
             .collect()
@@ -1245,16 +1265,18 @@ impl App {
     }
 
     /// Cards on their way to another column: repo, from, to, the card, how
-    /// far the spark has flown and how far the card has opened (0 to 1).
-    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32)> {
+    /// far the spark has flown and how far the card has opened (0 to 1), and
+    /// how it left.
+    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32, Left)> {
         let current = self.state.current;
         self.ghosts
             .iter()
             .filter(|g| Some(g.project) == current)
             .filter_map(|g| {
-                let t = g.at.elapsed().as_secs_f32();
-                // A shipped card celebrates in its place instead of flying.
-                if g.shipped {
+                // A merged card celebrates in its place instead of flying,
+                // and an ended one flies once it showed its outcome.
+                let t = g.at.elapsed().as_secs_f32() - g.how.hold();
+                if matches!(g.how, Left::Shipped | Left::Removed) || t < 0.0 {
                     return None;
                 }
                 Some((
@@ -1264,25 +1286,29 @@ impl App {
                     g.card,
                     ((t - SHRINK) / HOP).clamp(0.0, 1.0),
                     ((t - SHRINK - HOP) / ARRIVE).clamp(0.0, 1.0),
+                    g.how,
                 ))
             })
             .collect()
     }
 
-    /// Cards that were just merged: repo, the column they were in, the card
-    /// and how far the celebration has come (0 to 1).
+    /// Cards that were just merged or ended with success: repo, the column
+    /// they were in, the card and how far the celebration has come (0 to 1).
     pub fn cheers(&self) -> Vec<(usize, u64, u64, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
-            .filter(|g| Some(g.project) == current && g.shipped)
-            .map(|g| {
-                (
-                    g.repo,
-                    g.column,
-                    g.card,
-                    (g.at.elapsed().as_secs_f32() / 1.6).min(1.0),
-                )
+            .filter(|g| Some(g.project) == current)
+            .filter_map(|g| {
+                let t = g.at.elapsed().as_secs_f32();
+                let t = match g.how {
+                    Left::Shipped => (t / 1.6).min(1.0),
+                    // The same celebration, up to where its spark would
+                    // leave: here the card itself travels on.
+                    Left::Ended(Outcome::Success) if t < g.how.hold() => t / 1.6,
+                    _ => return None,
+                };
+                Some((g.repo, g.column, g.card, t))
             })
             .collect()
     }
@@ -1294,7 +1320,9 @@ impl App {
         self.ghosts
             .iter()
             .filter(|g| Some(g.project) == current && g.repo == repo && g.to == Some(column))
-            .map(|g| 1.0 - (g.at.elapsed().as_secs_f32() / GHOST.as_secs_f32()).min(1.0))
+            .map(|g| (g, g.at.elapsed().as_secs_f32() - g.how.hold()))
+            .filter(|&(_, t)| t >= 0.0)
+            .map(|(_, t)| 1.0 - (t / GHOST.as_secs_f32()).min(1.0))
             .fold(0.0, f32::max)
     }
 
@@ -1307,11 +1335,20 @@ impl App {
                 live.insert(key);
                 let at = project.column_for(card).map_or(0, |column| column.id);
                 let before = self.seen.insert(key, (at, card.kind));
+                // How the card left its old place, if it did.
+                let how = match &card.marks.ended {
+                    _ if before.is_some_and(|before| before.1 == Kind::Shipped) => Left::Moved,
+                    Some(ended) => Left::Ended(ended.outcome),
+                    None if card.kind == Kind::Shipped => Left::Shipped,
+                    None => Left::Moved,
+                };
                 if self.watched && before.map(|before| before.0) != Some(at) {
-                    self.moved.insert(key, Instant::now());
+                    // An ended card lights up when it gets there.
+                    let wait = Duration::from_secs_f32(how.hold());
+                    self.moved.insert(key, Instant::now() + wait);
                 }
                 if self.watched
-                    && let Some((old, kind)) = before
+                    && let Some((old, _)) = before
                     && old != at
                 {
                     // The card shrinks into a spark in its old place.
@@ -1321,7 +1358,7 @@ impl App {
                         repo: card.repo,
                         column: old,
                         to: Some(at),
-                        shipped: card.kind == Kind::Shipped && kind != Kind::Shipped,
+                        how,
                         card: card.id,
                         updated,
                         title: card.title.clone(),
@@ -1350,7 +1387,7 @@ impl App {
                     repo,
                     column,
                     to: None,
-                    shipped: false,
+                    how: Left::Removed,
                     card: key.1,
                     updated,
                     title,
@@ -1358,7 +1395,8 @@ impl App {
                 });
             }
         }
-        self.ghosts.retain(|ghost| ghost.at.elapsed() < GHOST);
+        self.ghosts
+            .retain(|g| g.at.elapsed().as_secs_f32() < GHOST.as_secs_f32() + g.how.hold());
         self.moved.retain(|_, at| at.elapsed() < GLOW);
     }
 
@@ -1749,6 +1787,10 @@ impl App {
                 }
                 if self.demo {
                     self.demo_tick();
+                    // `--ended`: after a moment, so the way there is seen.
+                    if self.ticks == END_AT && std::env::args().any(|arg| arg == "--ended") {
+                        demo::end_cards(&mut self.state.projects[0]);
+                    }
                     demo::sync(&mut self.state.projects[0]);
                 }
                 // Some card states depend on time passing, so look again now and then.

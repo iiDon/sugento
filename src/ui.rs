@@ -7,6 +7,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
+use crate::Left;
 use crate::add_repo::RepoLine;
 use crate::card_design::{self, StepState};
 use crate::card_tools::Outcome;
@@ -1275,17 +1276,6 @@ const PLAIN_HEAD: f32 = 44.0;
 /// Height of the hint in a lane without cards.
 const HINT_H: f32 = 60.0;
 
-/// How a card left its lane.
-#[derive(Clone, Copy, PartialEq)]
-enum Left {
-    /// To another lane: it shrinks into a spark and flies there.
-    Moved,
-    /// Merged: it celebrates in its place.
-    Shipped,
-    /// Taken off the board: it shrinks away.
-    Removed,
-}
-
 /// Something in a lane: a card, or the place a card just left.
 enum Item<'a> {
     Card(&'a Card),
@@ -1302,12 +1292,7 @@ fn lane_items<'a>(app: &App, project: &'a Project, repo: usize, lane: u64) -> Ve
         .filter(|c| c.repo == repo && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
-    for (id, updated, title, t, to, shipped) in app.ghosts(repo, lane) {
-        let how = match to {
-            Some(_) if shipped => Left::Shipped,
-            Some(_) => Left::Moved,
-            None => Left::Removed,
-        };
+    for (id, updated, title, t, how) in app.ghosts(repo, lane) {
         all.push((updated, id, Item::Gone(title, t, how)));
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
@@ -1335,7 +1320,7 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
             let wait = if *how == Left::Shipped {
                 1.25
             } else {
-                SHRINK + 0.15
+                how.hold() + SHRINK + 0.15
             };
             let close = ((t - wait) / 0.45).clamp(0.0, 1.0);
             CARD_H * (1.0 - close * close * (3.0 - 2.0 * close))
@@ -1423,7 +1408,7 @@ fn sparks(
             color: VIOLET,
         });
     }
-    for (repo, from, to, card, fly, open) in app.hops() {
+    for (repo, from, to, card, fly, open, how) in app.hops() {
         let start = slot_of(
             app,
             project,
@@ -1453,7 +1438,7 @@ fn sparks(
             slot,
             fly,
             open,
-            color: project.column(to).map_or(MUTED, |at| column_color(at.kind)),
+            color: hop_color(project, to, how),
         });
     }
     let mut cheers = Vec::new();
@@ -2503,10 +2488,29 @@ fn board<'a>(
         .into()
 }
 
+/// The colour of the spark on its way to column `to`.
+fn hop_color(project: &Project, to: u64, how: Left) -> Color {
+    match how {
+        Left::Ended(outcome) => outcome_color(outcome),
+        _ => project.column(to).map_or(MUTED, |at| column_color(at.kind)),
+    }
+}
+
 /// A card that left its lane: it shrinks into a spark right where it was.
 /// A moving one then flies off; a removed one fades. `wide` is the card's
 /// width before zoom.
 fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wide: f32) -> El<'a> {
+    // An ended card first shows its outcome in its place, then leaves.
+    let outcome = match how {
+        Left::Ended(outcome) => Some(outcome),
+        _ => None,
+    };
+    let shown = match outcome {
+        // Success has its own celebration, drawn on top.
+        Some(outcome) if outcome != Outcome::Success => (t / how.hold() * 1.6).min(1.0),
+        _ => 0.0,
+    };
+    let t = (t - how.hold()).max(0.0);
     let k = if how == Left::Shipped {
         0.0
     } else {
@@ -2514,19 +2518,23 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     };
     let k = k * k * (3.0 - 2.0 * k);
     let fade = match how {
-        Left::Moved if t < SHRINK => 1.0,
-        Left::Moved => 0.0,
+        Left::Moved | Left::Ended(_) if t < SHRINK => 1.0,
+        Left::Moved | Left::Ended(_) => 0.0,
         Left::Removed => (1.0 - (t - SHRINK) / 0.3).clamp(0.0, 1.0),
         // The celebration is drawn on top; the place only stays open.
         Left::Shipped => 0.0,
     };
-    let tint = if how == Left::Shipped { GREEN } else { tint };
+    let tint = match outcome {
+        Some(outcome) => mix(tint, outcome_color(outcome), shown.max(k)),
+        None if how == Left::Shipped => GREEN,
+        None => tint,
+    };
     let wide = z(wide);
     let shape = container(
         text(title)
             .size(z(14.0))
             .font(bold())
-            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0)))
+            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0) * (1.0 - 0.4 * shown)))
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
@@ -2534,7 +2542,12 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     .padding(z(12.0) * (1.0 - k))
     .clip(true)
     .style(panel(
-        mix(crate::style::TASK, mix(tint, Color::WHITE, 0.5), k).scale_alpha(fade),
+        mix(
+            mix(crate::style::TASK, tint, 0.28 * shown),
+            mix(tint, Color::WHITE, 0.5),
+            k,
+        )
+        .scale_alpha(fade),
         tint.scale_alpha(fade),
         12.0 - 6.0 * k,
     ));
@@ -2564,12 +2577,7 @@ fn plain_items<'a>(
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for &repo in repos {
-        for (id, updated, title, t, to, shipped) in app.ghosts(repo, lane) {
-            let how = match to {
-                Some(_) if shipped => Left::Shipped,
-                Some(_) => Left::Moved,
-                None => Left::Removed,
-            };
+        for (id, updated, title, t, how) in app.ghosts(repo, lane) {
             all.push((updated, id, Item::Gone(title, t, how)));
         }
     }
@@ -2734,7 +2742,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             })
         };
         let mut flying = Vec::new();
-        for (repo, from, to, card, fly, open) in app.hops() {
+        for (repo, from, to, card, fly, open, how) in app.hops() {
             if !repos.contains(&repo) {
                 continue;
             }
@@ -2747,12 +2755,27 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 slot: end,
                 fly,
                 open,
-                color: project.column(to).map_or(MUTED, |at| column_color(at.kind)),
+                color: hop_color(project, to, how),
             });
+        }
+        let mut cheers = Vec::new();
+        for (repo, from, card, t) in app.cheers() {
+            // A merged card has no celebration here, an ended one has.
+            let ended = project
+                .cards
+                .iter()
+                .any(|c| c.id == card && c.marks.ended.is_some());
+            if let Some(slot) = slot(from, card).filter(|_| ended && repos.contains(&repo)) {
+                cheers.push(Cheer {
+                    slot,
+                    t,
+                    lead: slot.center(),
+                });
+            }
         }
         let effects = canvas(Sparks {
             sparks: flying,
-            cheers: Vec::new(),
+            cheers,
             zoom: z(1.0),
         })
         .width(Fill)
