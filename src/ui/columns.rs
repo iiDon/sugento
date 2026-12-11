@@ -1,0 +1,517 @@
+//! What the board draws around its columns: collapsed strips, the row of
+//! column chips, the edge arrows and the "Needs you" marker.
+
+use std::time::Instant;
+
+use iced::widget::{canvas, column, float, row, space};
+
+use super::*;
+use crate::board::{self, Span};
+
+/// A column as it is drawn.
+pub(super) struct Lane<'a> {
+    pub column: &'a BoardColumn,
+    /// Collapsed to a strip.
+    pub folded: bool,
+    /// Where it starts, from the left of the first one.
+    pub x: f32,
+    /// Its width once it has grown.
+    pub width: f32,
+    /// 0 to 1: how far it has grown in, or not yet shrunk away.
+    pub grow: f32,
+    pub closing: bool,
+}
+
+impl Lane<'_> {
+    /// The width it takes right now.
+    pub fn now(&self) -> f32 {
+        self.width * self.grow
+    }
+}
+
+/// Whether a column holds a card of these repos, or one is still leaving it.
+fn empty(app: &App, project: &Project, repos: &[usize], column: u64) -> bool {
+    !project
+        .cards
+        .iter()
+        .any(|c| repos.contains(&c.repo) && project.column_for(c).is_some_and(|l| l.id == column))
+        && repos
+            .iter()
+            .all(|&repo| app.ghosts(repo, column).is_empty())
+}
+
+/// The columns of a board laid out in `room` (before zoom), and the width
+/// they take together with the lines between them. Open columns grow no
+/// wider than `most`.
+pub(super) fn lanes<'a>(
+    app: &'a App,
+    project: &'a Project,
+    repos: &[usize],
+    room: f32,
+    most: Option<f32>,
+) -> (Vec<Lane<'a>>, f32) {
+    let shown: Vec<&'a BoardColumn> = project
+        .columns
+        .iter()
+        .filter(|column| project.shows(column))
+        .collect();
+    let pi = app.state.current.unwrap_or_default();
+    let drawn = app.motion.drawn(pi, shown, Instant::now());
+    let choice: Vec<Option<bool>> = drawn.iter().map(|d| d.column.folded).collect();
+    let bare: Vec<bool> = drawn
+        .iter()
+        .map(|d| !d.closing && empty(app, project, repos, d.column.id))
+        .collect();
+    let folded = board::folds(room, &choice, &bare);
+    let need = board::min_width(&folded);
+    let width = match most {
+        _ if need > room => need,
+        Some(most) => {
+            let wide: f32 = folded
+                .iter()
+                .map(|&fold| if fold { board::STRIP } else { most })
+                .sum();
+            room.min(wide + folded.len().saturating_sub(1) as f32)
+        }
+        None => room,
+    };
+    let widths = board::widths(width, &folded);
+    let mut x = 0.0;
+    let lanes: Vec<Lane<'a>> = drawn
+        .iter()
+        .zip(folded)
+        .zip(widths)
+        .map(|((d, folded), width)| {
+            let lane = Lane {
+                column: d.column,
+                folded,
+                x,
+                width,
+                grow: d.grow,
+                closing: d.closing,
+            };
+            x += lane.now() + 1.0;
+            lane
+        })
+        .collect();
+    // The board keeps its full width while columns grow inside it, so the
+    // map above it does not jump.
+    (lanes, width)
+}
+
+/// A column's content as it comes, goes or moves: clipped to what has grown,
+/// faded in, and `slide` pixels away from its place. The wrapping is the same
+/// when nothing moves, so the cards keep their scroll position.
+pub(super) fn frame<'a>(app: &App, content: El<'a>, lane: &Lane<'_>, slide: f32) -> El<'a> {
+    let growing = lane.grow < 1.0;
+    let alpha = 1.0 - lane.grow;
+    let cover = container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
+        background: Some(iced::Background::Color(PANEL.scale_alpha(alpha))),
+        ..container::Style::default()
+    });
+    let mut clipped = container(stack![content, cover]).height(Fill).clip(growing);
+    if growing {
+        clipped = clipped.width(z(lane.now()));
+    }
+    // Floating things are drawn above everything, so a popup stops them.
+    let covered = app.popup().is_some() || app.agent_popup().is_some();
+    let slide = if slide.abs() < 0.5 || covered {
+        0.0
+    } else {
+        slide
+    };
+    float(clipped)
+        .translate(move |_, _| iced::Vector::new(slide, 0.0))
+        .into()
+}
+
+/// How far each column is from its place after a reorder, in screen pixels.
+pub(super) fn slides(app: &App, lanes: &[Lane<'_>]) -> Vec<f32> {
+    let pi = app.state.current.unwrap_or_default();
+    let rooms: Vec<(u64, f32)> = lanes
+        .iter()
+        .map(|l| (l.column.id, z(l.now()) + 1.0))
+        .collect();
+    app.motion.slides(pi, &rooms, Instant::now())
+}
+
+/// A column's title, with its meaning on hover. While it is renamed, the old
+/// name fades out and the new one in.
+pub(super) fn title<'a>(app: &App, column: &'a BoardColumn, wide: f32, color: Color) -> El<'a> {
+    let pi = app.state.current.unwrap_or_default();
+    let (name, alpha) = match app.motion.renaming(pi, column.id, Instant::now()) {
+        Some((old, t)) if t < 0.5 => (old.to_owned(), 1.0 - 2.0 * t),
+        Some((_, t)) => (column.name.clone(), 2.0 * t - 1.0),
+        None => (column.name.clone(), 1.0),
+    };
+    // The dot, the count badge, the buttons and the gaps take about 170 pixels.
+    let shown = cut_title(&name, ((wide - 170.0) / 8.0).max(1.0) as usize).into_owned();
+    let hint = if shown == name {
+        column.meaning.clone()
+    } else {
+        format!("{name}: {}", column.meaning)
+    };
+    let label = text(shown)
+        .size(z(13.0))
+        .font(bold())
+        .color(color.scale_alpha(alpha))
+        .wrapping(text::Wrapping::None);
+    hover(label, hint)
+}
+
+/// Like `tip`, for words made on the spot.
+fn hover<'a>(control: impl Into<El<'a>>, words: String) -> El<'a> {
+    if words.is_empty() {
+        return control.into();
+    }
+    iced::widget::tooltip(
+        control,
+        container(text(words).size(12).color(TEXT))
+            .padding([5, 9])
+            .max_width(320)
+            .style(panel(CARD, LINE, 8.0)),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .into()
+}
+
+/// The button in a column's header that collapses it.
+pub(super) fn fold_button<'a>(column: u64) -> El<'a> {
+    button(center(icon(Icon::Minus, z(12.0), MUTED)))
+        .width(z(22.0))
+        .height(z(22.0))
+        .padding(0)
+        .style(ghost(false))
+        .on_press(Message::FoldColumn(column, true))
+        .into()
+}
+
+/// The name of a collapsed column, written from top to bottom.
+struct Sideways {
+    name: String,
+    zoom: f32,
+}
+
+impl canvas::Program<Message> for Sideways {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        frame.translate(iced::Vector::new(bounds.width / 2.0, 4.0 * self.zoom));
+        frame.rotate(std::f32::consts::FRAC_PI_2);
+        frame.fill_text(canvas::Text {
+            content: self.name.clone(),
+            position: iced::Point::ORIGIN,
+            color: TEXT,
+            size: (13.0 * self.zoom).into(),
+            font: bold(),
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+        vec![frame.into_geometry()]
+    }
+}
+
+/// A collapsed column: a thin strip with its count and its name. A click
+/// opens it.
+pub(super) fn strip<'a>(lane: &Lane<'a>, cards: usize, flash: f32) -> El<'a> {
+    let column = lane.column;
+    let tint = column_color(column.kind);
+    let asks = column.kind == crate::model::Kind::NeedsYou && cards > 0;
+    let count = container(
+        text(cards.to_string())
+            .size(z(12.0))
+            .font(bold())
+            .color(if asks { RED } else { mix(TEXT, tint, 0.5) }),
+    )
+    .padding([z(1.0), z(6.0)])
+    .style(panel(
+        tint.scale_alpha(0.12 + 0.3 * flash),
+        tint.scale_alpha(0.35 + 0.5 * flash),
+        8.0,
+    ));
+    let name = canvas(Sideways {
+        name: column.name.clone(),
+        zoom: z(1.0),
+    })
+    .width(Fill)
+    .height(Fill);
+    let strip = button(
+        column![dot(tint), count, name]
+            .spacing(z(8.0))
+            .align_x(Center),
+    )
+    .width(z(board::STRIP))
+    .height(Fill)
+    .padding([z(12.0), 0.0])
+    .style(ghost(false))
+    .on_press(Message::FoldColumn(column.id, false));
+    hover(strip, format!("{}: {}", column.name, column.meaning))
+}
+
+/// The number of cards of these repos in a column.
+fn cards_in(project: &Project, repos: &[usize], column: u64) -> usize {
+    project
+        .cards
+        .iter()
+        .filter(|c| {
+            repos.contains(&c.repo) && project.column_for(c).is_some_and(|l| l.id == column)
+        })
+        .count()
+}
+
+/// Where each column lies on each board, in the pixels of the scrolled area.
+/// `origins` is where the first column of each board starts.
+pub(super) fn spans(lanes: &[Lane<'_>], origins: &[f32]) -> Vec<Span> {
+    origins
+        .iter()
+        .flat_map(|&origin| {
+            lanes.iter().filter(|l| !l.closing).map(move |l| Span {
+                id: l.column.id,
+                left: origin + z(l.x),
+                right: origin + z(l.x + l.width),
+            })
+        })
+        .collect()
+}
+
+/// The columns that wait for the user: those that hold cards, or all of them
+/// when none does.
+fn asking(project: &Project, repos: &[usize], lanes: &[Lane<'_>]) -> Vec<u64> {
+    let mut asking: Vec<u64> = lanes
+        .iter()
+        .filter(|l| !l.closing && l.column.kind == crate::model::Kind::NeedsYou)
+        .map(|l| l.column.id)
+        .collect();
+    if asking.iter().any(|&id| cards_in(project, repos, id) > 0) {
+        asking.retain(|&id| cards_in(project, repos, id) > 0);
+    }
+    asking
+}
+
+/// A chip for each column: name and count. The ones in the window are lit; a
+/// click jumps to one.
+fn chips<'a>(
+    app: &'a App,
+    project: &'a Project,
+    repos: &[usize],
+    lanes: &[Lane<'a>],
+    spans: &[Span],
+    width: f32,
+) -> El<'a> {
+    let view = app.board_x();
+    let mut row = Row::new().spacing(6);
+    for lane in lanes.iter().filter(|l| !l.closing) {
+        let column = lane.column;
+        let mine: Vec<Span> = spans
+            .iter()
+            .filter(|s| s.id == column.id)
+            .copied()
+            .collect();
+        let seen = mine.iter().any(|&s| board::in_view(s, view, width));
+        let count = cards_in(project, repos, column.id);
+        let tint = column_color(column.kind);
+        let chip = button(
+            row![
+                dot(tint),
+                text(&column.name)
+                    .size(12)
+                    .wrapping(text::Wrapping::None)
+                    .color(if seen { TEXT } else { MUTED }),
+                text(count.to_string())
+                    .size(12)
+                    .font(bold())
+                    .color(if seen { tint } else { MUTED }),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .padding([4, 10])
+        .style(ghost(seen));
+        // The board whose copy of this column is nearest the window.
+        let nearest = mine
+            .iter()
+            .min_by(|a, b| (a.left - view).abs().total_cmp(&(b.left - view).abs()));
+        row = row.push(
+            chip.on_press_maybe(nearest.map(|&s| Message::JumpTo(board::jump(spans, s, width)))),
+        );
+    }
+    container(row.wrap()).width(Fill).padding([6.0, PAD]).into()
+}
+
+/// A round button at the edge that scrolls towards more columns.
+fn arrow<'a>(left: bool, to: f32) -> El<'a> {
+    let which = if left { Icon::Back } else { Icon::ChevronRight };
+    button(center(icon(which, 16.0, TEXT)))
+        .width(34)
+        .height(34)
+        .padding(0)
+        .style(|_, status| button::Style {
+            background: Some(iced::Background::Color(mix(
+                CARD,
+                Color::WHITE,
+                if matches!(status, button::Status::Hovered) {
+                    0.1
+                } else {
+                    0.0
+                },
+            ))),
+            border: iced::Border {
+                color: LINE,
+                width: 1.0,
+                radius: 17.0.into(),
+            },
+            ..button::Style::default()
+        })
+        .on_press(Message::JumpTo(to))
+        .into()
+}
+
+/// Around the scrolling boards: the chips on top when not everything fits,
+/// arrows at the edges that hide columns, and a red marker while the column
+/// that waits for the user is out of sight.
+pub(super) fn around<'a>(
+    app: &'a App,
+    project: &'a Project,
+    repos: &[usize],
+    lanes: &[Lane<'a>],
+    spans: Vec<Span>,
+    width: f32,
+    boards: El<'a>,
+) -> El<'a> {
+    let view = app.board_x();
+    let (left, right) = board::hidden(&spans, view, width);
+    let folded = lanes.iter().any(|l| l.folded);
+    let top: El<'a> = if left || right || folded {
+        chips(app, project, repos, lanes, &spans, width)
+    } else {
+        Space::new().height(0).into()
+    };
+    let covered = app.popup().is_some() || app.agent_popup().is_some();
+    let needs = call_counts(project, repos)[0];
+    let asking = asking(project, repos, lanes);
+    let wanted: Vec<Span> = spans
+        .iter()
+        .filter(|s| asking.contains(&s.id))
+        .copied()
+        .collect();
+    let away = board::out_of_view(&wanted, view, width).filter(|_| needs > 0);
+    let mut layers = stack![boards];
+    if !covered && (left || right) {
+        let side = |show: bool, is_left: bool| -> El<'a> {
+            if show {
+                arrow(is_left, board::page(&spans, view, width, !is_left))
+            } else {
+                Space::new().width(0).into()
+            }
+        };
+        layers = layers.push(
+            container(
+                row![side(left, true), space::horizontal(), side(right, false)].align_y(Center),
+            )
+            .width(Fill)
+            .height(Fill)
+            .padding([0, 6])
+            .align_y(Center),
+        );
+    }
+    if let Some((to_left, span)) = away.filter(|_| !covered) {
+        let words = if to_left {
+            format!("\u{2190} Needs you ({needs})")
+        } else {
+            format!("Needs you ({needs}) \u{2192}")
+        };
+        let marker = button(text(words).size(13).font(bold()))
+            .padding([8, 14])
+            .style(solid(RED))
+            .on_press(Message::JumpTo(board::jump(&spans, span, width)));
+        layers = layers.push(
+            container(marker)
+                .width(Fill)
+                .height(Fill)
+                .padding(12)
+                .align_x(if to_left {
+                    iced::alignment::Horizontal::Left
+                } else {
+                    iced::alignment::Horizontal::Right
+                })
+                .align_y(iced::alignment::Vertical::Bottom),
+        );
+    }
+    column![top, layers.width(Fill).height(Fill)]
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Kind, default_columns};
+
+    fn lanes(columns: &[BoardColumn]) -> Vec<Lane<'_>> {
+        columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| Lane {
+                column,
+                folded: false,
+                x: at as f32 * 301.0,
+                width: 300.0,
+                grow: 1.0,
+                closing: false,
+            })
+            .collect()
+    }
+
+    /// Two columns for questions, and one card in the second of them.
+    fn project() -> Project {
+        let mut project = crate::demo::state().projects.remove(0);
+        project.columns = default_columns();
+        project.columns.push(BoardColumn {
+            id: 6,
+            name: "Waiting for review".to_owned(),
+            ..project.columns[2].clone()
+        });
+        project.cards.truncate(1);
+        let card = &mut project.cards[0];
+        card.kind = Kind::NeedsYou;
+        card.marks = Default::default();
+        card.marks.placed = Some(crate::card_tools::Placed {
+            column: 6,
+            over: Kind::NeedsYou,
+        });
+        project
+    }
+
+    #[test]
+    fn the_marker_points_at_the_column_that_holds_the_cards() {
+        let mut project = project();
+        let repos = [project.cards[0].repo];
+        assert_eq!(cards_in(&project, &repos, 6), 1);
+        assert_eq!(cards_in(&project, &repos, 3), 0);
+        assert_eq!(cards_in(&project, &[], 6), 0);
+        assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [6]);
+        // Without cards, any column for questions will do.
+        project.cards.clear();
+        assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [3, 6]);
+    }
+
+    #[test]
+    fn each_board_has_a_span_for_each_column_that_stays() {
+        let columns = default_columns();
+        let mut lanes = lanes(&columns[..2]);
+        lanes[1].closing = true;
+        let spans = spans(&lanes, &[10.0, 1000.0]);
+        let found: Vec<(u64, f32, f32)> = spans.iter().map(|s| (s.id, s.left, s.right)).collect();
+        assert_eq!(found, [(1, 10.0, 310.0), (1, 1000.0, 1300.0)]);
+    }
+}
