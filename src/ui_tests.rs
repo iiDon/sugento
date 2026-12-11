@@ -485,3 +485,81 @@ fn columns_are_moved_and_removed_by_hand() {
     assert_eq!(gone.len(), start.len() - 1);
     assert!(!gone.contains(&"New column".to_owned()));
 }
+
+#[test]
+fn the_decision_mode_is_chosen_with_the_segmented_control() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let start = app.state.projects[0].mode;
+    let (click, want) = if start == model::Mode::Autopilot {
+        ("Ask me", model::Mode::AskMe)
+    } else {
+        ("Autopilot", model::Mode::Autopilot)
+    };
+    interact_sized(&mut app, iced::Size::new(1200.0, 1600.0), |screen| {
+        screen.click(click).expect("the other side of the control");
+    });
+    assert_eq!(app.state.projects[0].mode, want);
+}
+
+#[test]
+fn full_access_is_a_switch_that_shows_its_state() {
+    let mut app = demo_app();
+    app.state.projects[0].full_access = false;
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen.click("Permissions").expect("the Permissions page");
+    });
+    interact(&mut app, |screen| {
+        screen.click("Off").expect("the switch reads Off");
+    });
+    assert!(app.state.projects[0].full_access);
+    interact(&mut app, |screen| {
+        screen.click("On").expect("the switch now reads On");
+    });
+    assert!(!app.state.projects[0].full_access);
+}
+
+#[test]
+fn a_repo_is_saved_with_its_button_only_after_a_change() {
+    let mut app = demo_app();
+    let old = app.state.projects[0].repos[0].name.clone();
+    let _ = app.update(Message::OpenSettings);
+    // The repo's Save button sits right of its name box.
+    let press_save = |app: &mut App, shown: &str| {
+        interact_sized(app, iced::Size::new(1200.0, 1600.0), |screen| {
+            let b = screen.find(shown).expect("the repo name box").bounds();
+            screen.point_at(iced::Point::new(b.x + 175.0, b.center_y()));
+            let _ = screen.simulate(iced_test::simulator::click());
+        });
+    };
+    // Nothing changed: the Save button does nothing.
+    let _ = app.update(Message::SetRepoName(0, old.clone()));
+    press_save(&mut app, &old);
+    assert!(app.settings.as_ref().unwrap().repo_names.contains_key(&0));
+    assert_eq!(app.state.projects[0].repos[0].name, old);
+    let _ = app.update(Message::SetRepoName(0, "renamed-repo".into()));
+    press_save(&mut app, "renamed-repo");
+    let name = &app.state.projects[0].repos[0].name;
+    assert_eq!(name, "renamed-repo");
+    assert_ne!(*name, old);
+}
+
+#[test]
+fn saved_shows_beside_the_name_without_moving_the_page() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let top = |app: &mut App| {
+        let mut y = 0.0;
+        interact(app, |screen| {
+            y = screen.find("Repos").expect("the Repos label").bounds().y;
+        });
+        y
+    };
+    let before = top(&mut app);
+    interact(&mut app, |screen| {
+        screen.click("Save").expect("the Name Save button");
+    });
+    assert!(app.settings.as_ref().unwrap().saved);
+    assert_eq!(top(&mut app), before, "the page did not move");
+}

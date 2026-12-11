@@ -5007,17 +5007,24 @@ fn setting<'a>(label: &'a str, help: &'a str, control: El<'a>) -> El<'a> {
 }
 
 fn mode_picker<'a>(mode: Mode) -> El<'a> {
+    // A segmented control: the chosen side is filled, the other is plain.
     let choice = |label: &'a str, value: Mode| {
-        button(text(label).size(13).font(bold()))
-            .padding([7, 16])
-            .style(ghost(mode == value))
-            .on_press(Message::SetMode(value))
+        let b = button(text(label).size(13).font(bold())).padding([7, 16]);
+        if mode == value {
+            b.style(solid(VIOLET)).on_press(Message::SetMode(value))
+        } else {
+            b.style(ghost(false)).on_press(Message::SetMode(value))
+        }
     };
-    row![
-        choice("Ask me", Mode::AskMe),
-        choice("Autopilot", Mode::Autopilot)
-    ]
-    .spacing(4)
+    container(
+        row![
+            choice("Ask me", Mode::AskMe),
+            choice("Autopilot", Mode::Autopilot)
+        ]
+        .spacing(2),
+    )
+    .padding(3)
+    .style(panel(CARD, LINE, 11.0))
     .into()
 }
 
@@ -5045,13 +5052,48 @@ fn profile_picker<'a>(profile: Profile) -> El<'a> {
     .into()
 }
 
+/// An on / off switch: a track with a knob that sits at the end that is
+/// chosen, and the word next to it.
 fn switch<'a>(on: bool, message: Message) -> El<'a> {
     let (label, tint) = if on { ("On", ORANGE) } else { ("Off", MUTED) };
-    button(text(label).size(13).font(bold()))
-        .padding([7, 16])
-        .style(solid(tint))
-        .on_press(message)
-        .into()
+    let knob = container(Space::new().width(14).height(14)).style(panel(
+        if on { Color::WHITE } else { MUTED },
+        Color::TRANSPARENT,
+        7.0,
+    ));
+    let track = container(knob)
+        .width(38)
+        .height(22)
+        .padding(4)
+        .align_x(if on {
+            iced::alignment::Horizontal::Right
+        } else {
+            iced::alignment::Horizontal::Left
+        })
+        .style(panel(if on { tint } else { CARD }, LINE, 11.0));
+    button(
+        row![track, text(label).size(13).font(bold()).color(tint)]
+            .spacing(8)
+            .align_y(Center),
+    )
+    .padding([6, 10])
+    .style(ghost(false))
+    .on_press(message)
+    .into()
+}
+
+/// The place for "Saved" beside a field. It always takes its room, so the
+/// page does not move when the word comes and goes.
+fn saved_note<'a>(settings: &Settings) -> El<'a> {
+    container(if settings.saved {
+        fact(Icon::CheckCircle, "Saved".into(), GREEN)
+    } else {
+        Space::new().into()
+    })
+    .width(72)
+    .height(24)
+    .align_y(Center)
+    .into()
 }
 
 /// A shown / hidden button for one board column.
@@ -5098,10 +5140,16 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     move |name| Message::SetRepoName(index, name),
                 ))
                 .width(150),
-                button(text("Save").size(13).font(bold()))
-                    .padding([7, 12])
-                    .style(ghost(true))
-                    .on_press(Message::SaveRepoName(index)),
+                {
+                    let changed = settings
+                        .repo_names
+                        .get(&index)
+                        .is_some_and(|typed| *typed != repo.name);
+                    button(text("Save").size(13).font(bold()))
+                        .padding([7, 12])
+                        .style(ghost(changed))
+                        .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
+                },
                 container(
                     text(repo.path.display().to_string())
                         .size(12)
@@ -5274,7 +5322,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     button(text("Save").size(13).font(bold()))
                         .padding([8, 18])
                         .style(solid(VIOLET))
-                        .on_press(Message::SaveSettings)
+                        .on_press(Message::SaveSettings),
+                    saved_note(settings),
                 ]
                 .spacing(8)
                 .align_y(Center)
@@ -5319,7 +5368,10 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             field(
                 "Orchestrator and team leads",
                 "One model. It plans and manages, so pick your best.",
-                chief_chips.into(),
+                row![chief_chips, saved_note(settings)]
+                    .spacing(8)
+                    .align_y(Center)
+                    .into(),
             ),
             field(
                 "Workers",
@@ -5456,9 +5508,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     ]
     .spacing(18)
     .max_width(720);
-    if settings.saved {
-        content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
-    }
     if let Some(error) = &settings.error {
         content = content.push(text(error).size(12).color(RED));
     }
