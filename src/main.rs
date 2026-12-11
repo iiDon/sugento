@@ -673,6 +673,8 @@ pub struct App {
     /// away can still fade out where it was.
     faces: HashMap<(usize, u64), (usize, String, u64)>,
     watched: bool,
+    /// What the status strip showed, so a chip pulses when it changes.
+    strip: ui::strip::Watch,
     /// When a card last appeared or changed column.
     moved: HashMap<(usize, u64), Instant>,
     started: Instant,
@@ -770,6 +772,7 @@ impl App {
             seen: HashMap::new(),
             faces: HashMap::new(),
             watched: false,
+            strip: Default::default(),
             moved: HashMap::new(),
             started: Instant::now(),
             demo_step: 0,
@@ -1009,7 +1012,7 @@ impl App {
             .into_iter()
             .flatten()
             .any(|opened| opened.elapsed() < POPUP + Duration::from_millis(60));
-        let frames = if sliding || self.sliding() {
+        let frames = if sliding || self.sliding() || self.strip.glowing() {
             iced::window::frames().map(|_| Message::Frame)
         } else {
             Subscription::none()
@@ -1685,6 +1688,18 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // These alone change no card's state.
+        if !matches!(
+            message,
+            Message::Tick
+                | Message::Frame
+                | Message::Mouse(_)
+                | Message::Ctrl(_)
+                | Message::Wheel(_)
+                | Message::Run(.., RunEvent::Delta(_))
+        ) {
+            self.strip.changed();
+        }
         let task = self.apply(message);
         self.sync_texts();
         task
@@ -1785,6 +1800,8 @@ impl App {
                     }
                 }
                 self.watch_cards();
+                self.strip
+                    .tick(self.ticks, &self.state.projects, self.state.current);
                 // About once a second: retries after a limit, and the watchdog.
                 if self.ticks % 30 == 7 && !self.demo {
                     let task = self.resume_tick();

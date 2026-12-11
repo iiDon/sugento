@@ -4593,6 +4593,7 @@ fn message_view<'a>(
 }
 
 pub mod chat;
+pub mod strip;
 
 /// How many of the newest entries the chat shows.
 pub const CHAT_SHOWN: usize = 120;
@@ -4877,6 +4878,8 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         bar(head),
         hline(),
         container(tabs.wrap()).padding([8, 14]),
+        hline(),
+        strip::view(app),
         hline(),
         log,
         hline(),
