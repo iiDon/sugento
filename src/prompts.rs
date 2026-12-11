@@ -144,6 +144,10 @@ For a larger request, also create one parent issue that lists the task issues as
    {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"full instructions, files to touch, what done looks like\",\"issue\":12,\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
    Each worker gets its own git worktree and branch, so workers never overwrite each other. Do not give two workers the same files.\n\
    Worker models you may pick: {}. Use the cheapest one that can do the task.\n\
+   When you plan several tasks, queue them all at once instead, and the app starts each one by itself: \
+{{\"do\":\"queue\",\"title\":\"short title\",\"task\":\"full instructions\",\"issue\":13,\"branch\":\"short-branch-name\",\"model\":\"...\",\"files\":[\"src/ui.rs\"],\"after\":[12]}}. \
+`files` are the files or folders the task changes and `after` the issue numbers that must be merged first. \
+A queued task starts when a worker slot is free, its `after` issues are merged and no unfinished task has the same files. Do not `spawn` a task you queued. Queueing a waiting issue again replaces it.\n\
 4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can `tell` it more.\n\
 5. Keep the issues true: comment on an issue when plans change (`gh issue comment`), and close issues that are no longer needed. A merged pull request that says `Closes #N` closes its issue by itself.\n\
 6. Workers of other repos may ask you about this repo (what an endpoint returns, where the API docs are, a data shape). Look at the code, then answer that worker directly with `tell`, short and exact, with file paths. Do not start work for such a question.
