@@ -10,9 +10,11 @@ Thanks for helping. Small, focused pull requests are the easiest to review.
 
 ## Before you open a pull request
 
-- `cargo fmt`
-- `cargo clippy --all-targets`
-- `cargo test`
+Run these three commands. CI runs the first two on every pull request. The release build is checked by the release and installer workflows.
+
+- `cargo fmt --check` checks the code formatting
+- `cargo test` runs the tests
+- `cargo build --release` builds the app the way the downloads are built
 
 ## Where things are
 
@@ -20,12 +22,29 @@ Thanks for helping. Small, focused pull requests are the easiest to review.
 | --- | --- |
 | `src/main.rs` | App state and what happens on each event |
 | `src/model.rs` | Projects, repos, agents, cards |
-| `src/runner.rs` | Launches Claude Code or Codex for one agent turn and reads its output |
+| `src/runner.rs` | Runs one agent turn with Claude Code, Codex CLI or Gemini CLI and reads its output |
 | `src/actions.rs` | Reads the `sugento` action block from an agent's reply |
 | `src/prompts.rs` | The role instructions of the orchestrator, leads and workers |
 | `src/github.rs` | Calls to `git` and `gh` |
 | `src/ui.rs`, `src/map.rs`, `src/style.rs` | Everything on screen |
-| `docs/` | The website |
+| `src/icons.rs` | Small line icons, drawn as SVG |
+| `src/demo.rs` | Sample data for `--demo`; starts no agent and saves nothing |
+| `src/paste.rs` | Pasting an image into the chat box |
+| `src/setup.rs` | First-run checks: are the tools installed and signed in, is a folder a GitHub repo |
+| `src/store.rs` | Saves and loads the app's data as one JSON file |
+| `src/update.rs` | Finds newer releases and installs them |
+| `src/usage.rs` | How much of each subscription is used up |
+
+The website is no longer in this repo. It lives in [iiDon/sugento-landing](https://github.com/iiDon/sugento-landing).
+
+## How pull requests are reviewed
+
+1. Keep the pull request small and focused. It should close one issue.
+2. Put evidence in the pull request: the test output, and a screenshot from `cargo run -- --demo` for anything you can see on screen.
+3. Someone other than the author reviews it.
+4. Fix the findings and resolve each review thread.
+5. The reviewer squash-merges it. The author does not merge their own pull request.
+6. CI must be green on Windows, Mac and Linux before merging.
 
 ## Adding a new agent tool
 

@@ -71,9 +71,15 @@ Sugento gives that job to agents too:
 
 ## Install
 
-**Windows, macOS, Linux:** get the installer for your system from [sugento.dev](https://sugento.dev/#download) or from [Releases](https://github.com/iiDon/sugento/releases/latest).
+Download the file for your system from [Releases](https://github.com/iiDon/sugento/releases/latest) (or from [sugento.dev](https://sugento.dev/#download)):
 
-**macOS and Linux:** build from source (see below). These builds are not tested yet.
+- **Windows:** `Sugento-Setup-x64.exe` (installer)
+- **Mac:** `Sugento-macos-arm64.dmg` for Apple chips (M1 and newer), `Sugento-macos-x64.dmg` for Intel chips
+- **Linux:** `Sugento-linux-x86_64.AppImage` (runs anywhere), or `sugento-linux-amd64.deb` for Debian and Ubuntu
+
+The Mac and Linux builds are new and less tested than the Windows one.
+
+**Updates:** Sugento updates itself on Windows, on Mac, and on Linux when you run the AppImage. If you installed the `.deb`, download the new `.deb` from Releases to update.
 
 You also need:
 
