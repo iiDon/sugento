@@ -414,6 +414,8 @@ pub struct Form {
     pub first: String,
     /// The user picked models by hand, so do not change them for them.
     pub touched: bool,
+    /// The team step shows the two model pickers, not the recommended team.
+    pub show_models: bool,
 }
 
 impl Default for Form {
@@ -429,6 +431,7 @@ impl Default for Form {
             checks: vec![setup::RepoCheck::Empty],
             first: String::new(),
             touched: false,
+            show_models: false,
         }
     }
 }
@@ -580,6 +583,7 @@ pub enum Message {
     FormBrowse(usize),
     FormBrowsed(usize, Option<PathBuf>),
     FormChief(String),
+    FormShowModels,
     FormToggleAccess,
     FormCreate,
     FormCancel,
@@ -2985,6 +2989,7 @@ impl App {
                     }
                 }
             }),
+            Message::FormShowModels => self.edit_form(|form| form.show_models = true),
             Message::FormChief(value) => self.edit_form(|form| {
                 form.chief = value;
                 form.touched = true;

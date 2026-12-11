@@ -5690,12 +5690,7 @@ fn model_picker<'a>(
             continue;
         }
         // A tool that cannot be used stays in the list and says what to do.
-        let missing = match tool.map(|t| (&t.state, t)) {
-            Some((ToolState::Missing, t)) => format!("Not installed. {}", t.install),
-            Some((ToolState::SignedOut, t)) => format!("Not signed in. {}", t.sign_in),
-            Some((ToolState::Checking, _)) => "Checking…".to_owned(),
-            _ => String::new(),
-        };
+        let missing = tool.map(tool_warning).unwrap_or_default();
         models = models.push(
             container(
                 row![
@@ -5773,6 +5768,40 @@ fn model_picker<'a>(
     ]
     .spacing(10)
     .into()
+}
+
+/// What to tell the user about a tool that cannot be used yet, or nothing.
+fn tool_warning(tool: &Tool) -> String {
+    match &tool.state {
+        ToolState::Missing => format!("Not installed. {}", tool.install),
+        ToolState::SignedOut => format!("Not signed in. {}", tool.sign_in),
+        ToolState::Checking => "Checking…".to_owned(),
+        ToolState::Ready(_) => String::new(),
+    }
+}
+
+/// The tools the picked models run on that are missing or signed out, each
+/// with what to do, so the recommended team never hides a problem.
+fn team_problems(app: &App, form: &Form) -> Vec<(&'static str, String)> {
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let picked = std::iter::once(form.chief.trim()).chain(form.workers.split(',').map(str::trim));
+    for spec in picked.filter_map(ModelSpec::parse) {
+        let Some((key, ..)) = CATALOG.iter().find(|(_, p, _)| *p == spec.provider) else {
+            continue;
+        };
+        let Some(tool) = app.tools.iter().find(|t| t.key == *key) else {
+            continue;
+        };
+        if matches!(tool.state, ToolState::Missing | ToolState::SignedOut)
+            && !found.iter().any(|(k, _)| k == key)
+        {
+            found.push((
+                key,
+                format!("{}: {}", words::tool(spec.provider), tool_warning(tool)),
+            ));
+        }
+    }
+    found
 }
 
 /// What a tool's group lists: the catalog, then the team's other models of
@@ -6029,36 +6058,85 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 "Build your team",
                 "Your smartest model plans and manages. Cheaper, faster models do the tasks. They can come from different tools.",
             ));
-            let team: Vec<String> = std::iter::once(&*form.chief)
-                .chain(form.workers.split(','))
-                .map(|m| m.trim().to_owned())
-                .collect();
-            let chiefs = model_picker(
-                app,
-                false,
-                vec![form.chief.trim().to_owned()],
-                &team,
-                Message::FormChief,
-            );
-            let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
-            let workers = model_picker(
-                app,
-                true,
-                picked.iter().map(|s| s.to_string()).collect(),
-                &team,
-                Message::FormToggleWorker,
-            );
+            let problems = team_problems(app, form);
+            if form.show_models || !problems.is_empty() {
+                for (_, warning) in &problems {
+                    content = content.push(fact(Icon::Alert, warning.clone(), ORANGE));
+                }
+                let team: Vec<String> = std::iter::once(&*form.chief)
+                    .chain(form.workers.split(','))
+                    .map(|m| m.trim().to_owned())
+                    .collect();
+                let chiefs = model_picker(
+                    app,
+                    false,
+                    vec![form.chief.trim().to_owned()],
+                    &team,
+                    Message::FormChief,
+                );
+                let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
+                let workers = model_picker(
+                    app,
+                    true,
+                    picked.iter().map(|s| s.to_string()).collect(),
+                    &team,
+                    Message::FormToggleWorker,
+                );
+                content = content
+                    .push(field(
+                        "Orchestrator and team leads",
+                        "Pick one. It talks to you, writes the plan and manages the GitHub issues.",
+                        chiefs.into(),
+                    ))
+                    .push(field(
+                        "Workers",
+                        "Pick one or more. Team leads choose one per task; the first is the default.",
+                        workers.into(),
+                    ));
+            } else {
+                let mut chief = Row::new().spacing(8).align_y(Center);
+                if let Some(spec) = ModelSpec::parse(form.chief.trim()) {
+                    chief = chief.push(picked_chip(&spec, None));
+                }
+                let mut workers = Row::new().spacing(8).align_y(Center);
+                for spec in form
+                    .workers
+                    .split(',')
+                    .filter_map(|w| ModelSpec::parse(w.trim()))
+                {
+                    workers = workers.push(picked_chip(&spec, None));
+                }
+                content = content.push(
+                    container(
+                        column![
+                            row![
+                                icon(Icon::CheckCircle, 17.0, GREEN),
+                                text("Recommended team").size(15).font(bold())
+                            ]
+                            .spacing(8)
+                            .align_y(Center),
+                            text("A good balance of quality, speed and cost. You can change it later in Settings.")
+                                .size(12)
+                                .color(MUTED),
+                            row![text("Plans the work").size(13).color(MUTED).width(150), chief]
+                                .spacing(8)
+                                .align_y(Center),
+                            row![text("Write the code").size(13).color(MUTED).width(150), workers]
+                                .spacing(8)
+                                .align_y(Center),
+                            button(text("Change models").size(13).color(VIOLET))
+                                .padding([4, 0])
+                                .style(ghost(false))
+                                .on_press(Message::FormShowModels),
+                        ]
+                        .spacing(10),
+                    )
+                    .padding(16)
+                    .width(Fill)
+                    .style(panel(PANEL, LINE, 12.0)),
+                );
+            }
             content = content
-                .push(field(
-                    "Orchestrator and team leads",
-                    "Pick one. It talks to you, writes the plan and manages the GitHub issues.",
-                    chiefs.into(),
-                ))
-                .push(field(
-                    "Workers",
-                    "Pick one or more. Team leads choose one per task; the first is the default.",
-                    workers.into(),
-                ))
                 .push(setting(
                     "Full access",
                     "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
