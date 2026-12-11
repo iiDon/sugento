@@ -39,6 +39,8 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let path = worktree.to_string_lossy().into_owned();
+    // Git still lists a folder that was deleted by hand; forget that entry.
+    let _ = run("git", &repo, &["worktree", "remove", &path]).await;
     // New branch first; if the branch already exists, check it out instead.
     match run("git", &repo, &["worktree", "add", "-b", &branch, &path]).await {
         Ok(_) => Ok(()),

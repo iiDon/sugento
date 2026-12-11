@@ -273,7 +273,8 @@ fn free_slots(project: &Project, repo: usize) -> usize {
     let (mut all, mut here) = (0, 0);
     // One with mail is about to take a slot.
     let taken = |a: &&Agent| a.busy || !a.inbox.is_empty();
-    for agent in project.agents.iter().filter(taken) {
+    let open = project.agents.iter().filter(|a| !project.archived(a));
+    for agent in open.filter(taken) {
         if let Role::Worker { repo: r, .. } = agent.role {
             all += 1;
             here += usize::from(r == repo);
@@ -339,6 +340,7 @@ pub fn status_text(project: &Project, repo: usize) -> String {
     let idle: Vec<String> = project
         .agents
         .iter()
+        .filter(|a| !project.archived(a))
         .filter(|a| !a.busy && matches!(a.role, Role::Worker { repo: r, .. } if r == repo))
         .map(|a| a.name.clone())
         .collect();

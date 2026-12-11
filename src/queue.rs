@@ -68,8 +68,8 @@ pub fn attempt_failed(project: &mut Project, card_id: u64) -> Option<Failure> {
     let stopped = project
         .agent(card.worker)
         .is_some_and(|a| a.stopped_by_user);
-    // With a pull request or a "done" there is work to keep.
-    if stopped || card.done || card.merged || card.pr.is_some() {
+    // With a pull request, "done" or a report there is work to keep.
+    if stopped || card.done || card.finished == Some(true) || card.merged || card.pr.is_some() {
         return None;
     }
     let item = project.queue.iter_mut().find(|item| {
@@ -275,6 +275,9 @@ fn slots(project: &Project) -> Slots {
             let Role::Worker { repo, card } = agent.role else {
                 return None;
             };
+            if project.archived(agent) {
+                return None;
+            }
             let failed = project
                 .cards
                 .iter()
