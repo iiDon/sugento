@@ -532,6 +532,7 @@ mod tests {
         let request = TurnRequest {
             provider: Provider::Claude,
             model: String::new(),
+            effort: String::new(),
             cwd: folder.clone(),
             session: None,
             prompt: String::new(),
