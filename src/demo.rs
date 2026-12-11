@@ -93,9 +93,11 @@ fn add_states(project: &mut Project) {
         match index {
             0 => {
                 worker.needs_user = true;
-                worker.push(
-                    Who::Agent,
-                    "Needs you: Which amounts should the gift cards come in?",
+                crate::question::ask(
+                    &mut worker,
+                    project.next(),
+                    "Which amounts should the gift cards come in?",
+                    vec!["10, 25 and 50".to_owned(), "20, 50 and 100".to_owned()],
                 );
             }
             1 => worker.error = "Could not reach the model: the network is down".to_owned(),
@@ -215,10 +217,23 @@ pub fn state() -> State {
 
 I have briefed all three leads. They are opening the GitHub issues now.",
     );
+    if let Some(entry) = chief.transcript.last_mut() {
+        entry.chips = ["told lead:api", "told lead:web", "told lead:mobile"]
+            .map(str::to_owned)
+            .to_vec();
+    }
     chief.push(Who::From("lead:api".into()), "Gift-card endpoints are merged. Web and mobile can build on POST /gift-cards and POST /gift-cards/redeem.");
     chief.push(
         Who::Agent,
         "API is done and merged. Web has one pull request ready for you to merge and one waiting on a design choice. Mobile is still building.",
+    );
+    chief.push(Who::User, "Write the release checklist.");
+    let checks: Vec<String> = (1..=45)
+        .map(|n| format!("- Check {n}: buy and redeem a gift card"))
+        .collect();
+    chief.push(
+        Who::Agent,
+        format!("**Release checklist**\n{}", checks.join("\n")),
     );
     project.agents.push(chief);
     for (index, name) in repos.iter().enumerate() {
@@ -344,9 +359,19 @@ I have briefed all three leads. They are opening the GitHub issues now.",
         worker.activity = label.to_owned();
         if label == "Input needed" {
             worker.needs_user = true;
-            worker.push(
-                Who::Agent,
-                "Needs you: Two layouts fit the design. May I use the wide one and delete the old image files?",
+            // One answered receipt above the open question.
+            crate::question::ask(
+                &mut worker,
+                project.next(),
+                "May I add a library for image cropping?",
+                Vec::new(),
+            );
+            crate::question::answer(&mut worker, "Allow");
+            crate::question::ask(
+                &mut worker,
+                project.next(),
+                "Two layouts fit the design. May I use the wide one and delete the old image files?",
+                Vec::new(),
             );
         }
         project.agents.push(worker);

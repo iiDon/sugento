@@ -7,13 +7,15 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
+use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
-use crate::model::{Agent, Card, Column as Lane, Entry, Mode, Project, Role, Who, ago};
+use crate::model::{Agent, AgentId, Card, Column as Lane, Entry, Mode, Project, Role, Who, ago};
 use crate::model::{LaneSetup, Provider};
 use crate::paste::{self, PastedImage};
+use crate::question::{self, Answer, Question};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
@@ -2752,25 +2754,20 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             ]
             .spacing(z(8.0));
             let mut foot = Row::new().spacing(z(6.0)).align_y(Center);
+            // Only a real, open yes/no question gets bare buttons.
+            let yes_no = question::pending(agent)
+                .filter(|(_, open)| {
+                    matches!(state, Status::NeedsAnswer { yes_no: true, .. })
+                        && open.options.is_empty()
+                })
+                .map(|(_, open)| open.id);
             foot = match &state {
-                // Only a yes/no question can be answered with a button.
-                Status::NeedsAnswer { yes_no: true, .. } => foot
-                    .push(reply(
-                        "Allow",
-                        GREEN,
-                        Message::Answer(agent.id, "Yes, go ahead.".to_owned()),
-                    ))
-                    .push(reply(
-                        "Deny",
-                        RED,
-                        Message::Answer(
-                            agent.id,
-                            "No, do not do that. Find another way, or stop and report.".to_owned(),
-                        ),
-                    )),
-                Status::NeedsAnswer { .. } => {
-                    foot.push(reply("Reply", BLUE, Message::ChatWith(agent.id)))
-                }
+                Status::NeedsAnswer { .. } => match yes_no {
+                    Some(id) => foot
+                        .push(reply("Allow", GREEN, Message::Choose(agent.id, id, 0)))
+                        .push(reply("Deny", RED, Message::Choose(agent.id, id, 1))),
+                    None => foot.push(reply("Reply", BLUE, Message::ChatWith(agent.id))),
+                },
                 _ => foot.push(reply("Retry", BLUE, Message::Retry(agent.id))),
             };
             // Icons only, so all four fit on a narrow card.
@@ -3262,6 +3259,11 @@ fn steps<'a>(
     const SHOWN: usize = 8;
     let count = entries.len();
     let last_text = entries.last().map(|e| e.text.as_str()).unwrap_or_default();
+    let title = match entries {
+        [one] if running => one.text.clone(),
+        [one] => chatlog::plain(&one.text, false),
+        _ => chatlog::summary(entries.iter().map(|e| e.text.as_str())),
+    };
     // One line that says how much happened; a click unfolds the steps.
     // Steps with live rows stay open, so results are seen as they arrive.
     let unfolded = open || running || !rows.is_empty();
@@ -3273,15 +3275,12 @@ fn steps<'a>(
     let head = button(
         row![
             lead,
-            text(format!(
-                "{count} {}",
-                if count == 1 { "step" } else { "steps" }
-            ))
-            .size(12)
-            .font(bold())
-            .color(if running { TEXT } else { MUTED }),
+            text(title)
+                .size(12)
+                .font(bold())
+                .color(if running { TEXT } else { MUTED }),
             container(
-                text(if unfolded { "" } else { last_text })
+                text(if unfolded || !running { "" } else { last_text })
                     .size(12)
                     .font(iced::Font::MONOSPACE)
                     .color(MUTED.scale_alpha(0.7))
@@ -3339,10 +3338,15 @@ fn steps<'a>(
                 }
                 .into()
             };
+            let words = if active {
+                entry.text.clone()
+            } else {
+                chatlog::plain(&entry.text, state == Some(RowState::Failed))
+            };
             list = list.push(
                 row![
                     lead,
-                    text(&entry.text)
+                    text(words)
                         .size(12)
                         .font(iced::Font::MONOSPACE)
                         .color(if active { TEXT } else { MUTED })
@@ -3395,8 +3399,143 @@ fn byline<'a>(which: Icon, name: String, color: Color) -> El<'a> {
     .into()
 }
 
+/// A message's words. A long one shows its first part until opened.
+fn long<'a>(words: &'a str, open: bool, toggle: Message) -> El<'a> {
+    let Some(first) = chatlog::cut(words) else {
+        return rich(words);
+    };
+    let link = button(
+        text(if open { "Show less" } else { "Show more" })
+            .size(12)
+            .color(BLUE),
+    )
+    .padding([3, 6])
+    .style(ghost(false))
+    .on_press(toggle);
+    column![rich(if open { words } else { first }), link]
+        .spacing(6)
+        .into()
+}
+
+/// What a reply asked the app to do.
+fn action_chips<'a>(chips: &[String]) -> El<'a> {
+    Row::with_children(chips.iter().map(|chip| pill(chip.clone(), BLUE)))
+        .spacing(6)
+        .wrap()
+        .into()
+}
+
+/// The hidden part of a finished turn, as one row that opens it.
+fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
+    let count = hidden.len();
+    let tools = hidden.iter().filter(|e| e.who == Who::Tool);
+    let done = chatlog::summary(tools.map(|e| e.text.as_str()));
+    let noun = if count == 1 { "step" } else { "steps" };
+    let mut label = format!("{count} {noun}");
+    if !done.is_empty() {
+        label = format!("{label}  ·  {done}");
+    }
+    let arrow = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    button(
+        row![
+            icon(Icon::CheckCircle, 13.0, GREEN.scale_alpha(0.8)),
+            container(
+                text(label)
+                    .size(12)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Fill)
+            .clip(true),
+            icon(arrow, 13.0, MUTED),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
+    .width(Fill)
+    .padding([7, 10])
+    .style(ghost(true))
+    .on_press(toggle)
+    .into()
+}
+
+/// A question in the chat: its buttons while open, then the receipt.
+fn question_card<'a>(
+    agent: AgentId,
+    entry: &'a Entry,
+    asked: &'a Question,
+    speaker: &str,
+) -> El<'a> {
+    let (tint, label) = match &asked.answer {
+        Answer::Pending => (ORANGE, "asks you"),
+        Answer::Answered(_) => (GREEN, "asked"),
+        Answer::Cancelled => (MUTED, "asked"),
+    };
+    let body = question::text(entry);
+    let note = |which: Icon, ink: Color, words: String| -> El<'a> {
+        row![
+            icon(which, 13.0, ink),
+            text(words)
+                .size(12)
+                .color(ink)
+                .shaping(text::Shaping::Advanced)
+        ]
+        .spacing(8)
+        .align_y(Center)
+        .into()
+    };
+    let foot: El<'a> = match &asked.answer {
+        Answer::Pending => {
+            let choices = question::choices(body, &asked.options);
+            if choices.is_empty() {
+                text("Reply in the box below.").size(12).color(MUTED).into()
+            } else {
+                Row::with_children(choices.into_iter().enumerate().map(|(at, choice)| {
+                    let deny = choice.label == "Deny";
+                    let press = button(
+                        text(choice.label)
+                            .size(12)
+                            .font(bold())
+                            .shaping(text::Shaping::Advanced),
+                    )
+                    .padding([6, 12])
+                    .on_press(Message::Choose(agent, asked.id, at));
+                    if deny {
+                        press.style(ghost(true)).into()
+                    } else {
+                        press.style(solid(VIOLET)).into()
+                    }
+                }))
+                .spacing(8)
+                .wrap()
+                .into()
+            }
+        }
+        Answer::Answered(chosen) => {
+            note(Icon::CheckCircle, GREEN, format!("You answered: {chosen}"))
+        }
+        Answer::Cancelled => note(Icon::Close, MUTED, "Cancelled before an answer".to_owned()),
+    };
+    container(
+        column![
+            byline(Icon::Alert, format!("{speaker} {label}"), tint),
+            rich(body),
+            foot
+        ]
+        .spacing(8),
+    )
+    .width(Fill)
+    .padding(12)
+    .style(panel(mix(LANE, tint, 0.06), tint.scale_alpha(0.35), 12.0))
+    .into()
+}
+
 /// One message in the chat.
-fn message_view<'a>(entry: &'a Entry, speaker: &str) -> El<'a> {
+fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message) -> El<'a> {
     match &entry.who {
         Who::User => row![
             space::horizontal(),
@@ -3415,25 +3554,36 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str) -> El<'a> {
             )),
         ]
         .into(),
-        Who::Agent => column![
-            row![
+        Who::Agent => {
+            let mut head = row![
                 byline(Icon::Cpu, speaker.to_owned(), GREEN),
                 space::horizontal(),
-                // Copy the answer.
-                button(icon(Icon::Copy, 12.0, MUTED))
-                    .padding([3, 6])
-                    .style(ghost(false))
-                    .on_press(Message::Copy(entry.text.clone())),
             ]
-            .align_y(Center),
-            rich(&entry.text)
-        ]
-        .spacing(4)
-        .into(),
+            .align_y(Center);
+            let mut all = Column::new().spacing(4);
+            // A reply can be nothing but its actions.
+            if !entry.text.is_empty() {
+                // Copy the answer.
+                head = head.push(
+                    button(icon(Icon::Copy, 12.0, MUTED))
+                        .padding([3, 6])
+                        .style(ghost(false))
+                        .on_press(Message::Copy(entry.text.clone())),
+                );
+            }
+            all = all.push(head);
+            if !entry.text.is_empty() {
+                all = all.push(long(&entry.text, open, toggle));
+            }
+            if !entry.chips.is_empty() {
+                all = all.push(action_chips(&entry.chips));
+            }
+            all.into()
+        }
         Who::From(from) => container(
             column![
                 byline(Icon::Chat, format!("{from} reports"), BLUE),
-                rich(&entry.text)
+                long(&entry.text, open, toggle)
             ]
             .spacing(6),
         )
@@ -3571,10 +3721,34 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
     let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
     let mut index = 0;
+    // The finished turns show their answer; the rest is behind one row each.
+    let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
+    let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
     while index < entries.len() {
+        if let Some(first) = folds[index] {
+            let key = (skip + first) | chatlog::TURN;
+            if first == index {
+                let hidden: Vec<&Entry> = entries
+                    .iter()
+                    .zip(&folds)
+                    .filter(|(_, fold)| **fold == Some(first))
+                    .map(|(entry, _)| entry)
+                    .collect();
+                let toggle = Message::ToggleSteps(agent.id, key);
+                log = log.push(turn_fold(&hidden, opened(key), toggle));
+            }
+            if !opened(key) {
+                steps_left -= usize::from(entries[index].who == Who::Tool);
+                index += 1;
+                continue;
+            }
+        }
         if entries[index].who == Who::Tool {
             let from = index;
-            while index < entries.len() && entries[index].who == Who::Tool {
+            while index < entries.len()
+                && entries[index].who == Who::Tool
+                && folds[index] == folds[from]
+            {
                 index += 1;
             }
             let running = agent.busy && index == entries.len() && live.is_empty();
@@ -3589,7 +3763,17 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 Message::ToggleSteps(key.0, key.1),
             ));
         } else {
-            log = log.push(message_view(&entries[index], &speaker));
+            let entry = &entries[index];
+            let key = (skip + index) | chatlog::MORE;
+            log = log.push(match &entry.question {
+                Some(asked) => question_card(agent.id, entry, asked, &speaker),
+                None => message_view(
+                    entry,
+                    &speaker,
+                    opened(key),
+                    Message::ToggleSteps(agent.id, key),
+                ),
+            });
             index += 1;
         }
     }
@@ -3657,7 +3841,10 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     // The message box: several lines, Enter sends, Shift+Enter starts a new
     // line. Stop and Send sit inside it.
     let editor = iced::widget::text_editor(&app.editor)
-        .placeholder(hint)
+        .placeholder(match question::pending(agent) {
+            Some(_) => "Type your answer…",
+            None => hint,
+        })
         .on_action(Message::Edit)
         .key_binding(chat_key)
         .padding(4)
@@ -3773,7 +3960,9 @@ fn entry_view(entry: &Entry, limit: usize) -> El<'_> {
         Who::System => ("App".to_owned(), ORANGE, LANE),
         Who::Tool => return fact(step_icon(&entry.text), entry.text.clone(), MUTED),
     };
-    let shown: String = if entry.text.chars().count() > limit {
+    let shown: String = if entry.text.is_empty() {
+        entry.chips.join(" · ")
+    } else if entry.text.chars().count() > limit {
         let cut: String = entry.text.chars().take(limit).collect();
         format!("{cut}…")
     } else {

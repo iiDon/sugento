@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod chatlog;
 mod demo;
 mod events;
 mod github;
@@ -17,6 +18,7 @@ mod model;
 mod outbox;
 mod paste;
 mod prompts;
+mod question;
 mod queue;
 mod rename;
 mod resume;
@@ -369,6 +371,8 @@ pub enum Message {
     ChatWith(AgentId),
     /// Answer an agent that is waiting for the user, straight from its card.
     Answer(AgentId, String),
+    /// A button on a question: the agent, the question, the button.
+    Choose(AgentId, u64, usize),
     /// Try again after a failed or unfinished turn.
     Retry(AgentId),
     /// A look at the cards' folders is done.
@@ -660,6 +664,7 @@ impl App {
             for project in &mut state.projects {
                 status::mark_finished(project);
                 project.refresh_cards();
+                question::adopt(project);
             }
         }
         for project in &mut state.projects {
@@ -734,6 +739,16 @@ impl App {
         }
         // For screenshots of the demo: `--popup` opens a card, `--solo` one board,
         // `--plan` the Plan page.
+        // `--ask` opens the chat of a worker with an open question.
+        if demo && std::env::args().any(|arg| arg == "--ask") {
+            let asking = app.project().and_then(|p| {
+                let mut all = p.agents.iter();
+                all.find(|a| question::pending(a).is_some()).map(|a| a.id)
+            });
+            if let Some(id) = asking {
+                app.selected = Some(id);
+            }
+        }
         if demo && std::env::args().any(|arg| arg == "--popup") {
             let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
             if let Some(id) = card {
@@ -2491,6 +2506,7 @@ impl App {
             }
             Message::Send => self.send(),
             Message::Answer(id, text) => self.answer(id, &text),
+            Message::Choose(id, question, button) => self.choose(id, question, button),
             Message::Retry(id) => self.retry(id),
             Message::Folders(seen) => self.on_folders(seen),
             Message::Stop(id) => {
@@ -2539,6 +2555,7 @@ impl App {
                     worker.inbox.clear();
                     worker.activity.clear();
                     resume::user_stopped(worker);
+                    question::cancel(worker);
                     worker.push(Who::System, "Task cancelled by you. Stopped.");
                 }
                 // The lead checks whether that is safe and reports upward;
@@ -2576,6 +2593,7 @@ impl App {
                     return Task::none();
                 };
                 self.popup = None;
+                queue::reopen(&mut self.state.projects[pi], card_id);
                 self.remove_card(pi, card_id);
                 self.after_change(pi)
             }
@@ -2937,6 +2955,28 @@ impl App {
             .collect()
     }
 
+    /// The user pressed a button on a question. Only the first press counts.
+    fn choose(&mut self, id: AgentId, question: u64, button: usize) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let Some(agent) = self.state.projects[pi].agent_mut(id) else {
+            return Task::none();
+        };
+        let choice = question::pending(agent)
+            .filter(|(_, open)| open.id == question)
+            .and_then(|(entry, open)| {
+                question::choices(question::text(entry), &open.options)
+                    .into_iter()
+                    .nth(button)
+            });
+        let Some(choice) = choice else {
+            return Task::none();
+        };
+        question::answer(agent, &choice.label);
+        self.answer(id, &choice.reply)
+    }
+
     /// Gives an agent a message from the user and lets it carry on.
     fn answer(&mut self, id: AgentId, text: &str) -> Task<Message> {
         let Some(pi) = self.state.current else {
@@ -2951,12 +2991,23 @@ impl App {
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
+            // A typed message answers an open question too.
+            question::answer(agent, text);
             resume::user_wrote(agent);
         }
         // An answer from the user clears "Needs you" on that worker's card.
         for card in project.cards.iter_mut().filter(|c| c.worker == id) {
             card.needs_user = false;
             card.fix_attempts = 0;
+        }
+        let cards: Vec<u64> = project
+            .cards
+            .iter()
+            .filter(|c| c.worker == id)
+            .map(|c| c.id)
+            .collect();
+        for card in cards {
+            queue::reopen(project, card);
         }
         project.deliver(id, "user", text);
         self.after_change_steering(pi, steered.then_some(id))
@@ -2967,6 +3018,7 @@ impl App {
         self.stop_turn(pi, id, "Stopped by you.");
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.unsent = None;
+            question::cancel(agent);
             resume::user_stopped(agent);
         }
     }
@@ -3029,6 +3081,7 @@ impl App {
         if let Some(agent) = project.agent_mut(id) {
             agent.error.clear();
         }
+        queue::reopen(project, card);
         let task = Task::perform(
             github::add_worktree(repo, worktree, branch),
             move |result| Message::Worktree(pi, card, result),
@@ -3242,8 +3295,10 @@ impl App {
             agent.activity.clear();
             agent.turn_text.clear();
             agent.rows.clear();
+            agent.turn_started = model::now();
             agent.error.clear();
             agent.reported = false;
+            agent.silent = false;
 
             let id = agent.id;
             resume::started(project, id, &notes, &mail);
@@ -3319,8 +3374,12 @@ impl App {
                 agent.turn_text.push_str(&text);
                 agent.turn_text.push('\n');
                 let clean = actions::strip(&text);
-                if !clean.is_empty() {
+                let chips = actions::chips(&text);
+                if !clean.is_empty() || !chips.is_empty() {
                     agent.push(Who::Agent, clean);
+                    if let Some(entry) = agent.transcript.last_mut() {
+                        entry.chips = chips;
+                    }
                 }
                 agent.activity = "Thinking".to_owned();
                 // Save its actions at once; they are carried out when the turn ends.
@@ -3348,6 +3407,7 @@ impl App {
                 agent.live.clear();
                 agent.activity.clear();
                 let mut text = std::mem::take(&mut agent.turn_text);
+                let mut broke = None;
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
                 self.turns.remove(&(pi, id));
@@ -3359,8 +3419,10 @@ impl App {
                             agent.outbox.clear();
                         }
                     } else if let Some(agent) = project.agent_mut(id) {
+                        question::cancel(agent);
                         agent.needs_user = false;
                         agent.push(Who::System, format!("The turn failed: {error}"));
+                        broke = Some(error.clone());
                         agent.error = error;
                         // The tool never got the prompt: a retry sends it again.
                         if let Some((notes, mail)) = unsent {
@@ -3371,12 +3433,14 @@ impl App {
                     resume::succeeded(project, id);
                 }
                 let (found, problems) = actions::parse(&text);
+                let silent = broke.is_none() && found.is_empty() && problems.is_empty();
                 for problem in problems {
                     agent_note(project, id, &problem);
                 }
                 // Taken here and saved by `after_change` below, with their effects.
                 let found = match self.state.projects[pi].agent_mut(id) {
                     Some(agent) => {
+                        agent.silent = silent;
                         agent.outbox.store(found);
                         agent.outbox.take()
                     }
@@ -3384,7 +3448,14 @@ impl App {
                 };
                 let mut tasks = self.apply_actions(pi, id, found);
                 // A worker may just have opened a pull request: look right away.
-                if let Role::Worker { repo, .. } = role {
+                if let Role::Worker { repo, card } = role {
+                    // Mail or a question means the attempt goes on.
+                    let over = self.state.projects[pi]
+                        .agent(id)
+                        .is_some_and(|a| a.inbox.is_empty() && !a.needs_user);
+                    if let Some(why) = broke.filter(|_| over) {
+                        self.attempt_failed(pi, card, &why);
+                    }
                     tasks.push(self.poll_repo(pi, repo));
                 }
                 tasks.push(self.after_change(pi));
@@ -3411,7 +3482,7 @@ impl App {
             match action {
                 Action::Tell { to, text } => {
                     if to.trim().eq_ignore_ascii_case("user") {
-                        ask_user(project, from, &text);
+                        ask_user(project, from, &text, Vec::new());
                         continue;
                     }
                     match project.resolve(&to) {
@@ -3420,6 +3491,20 @@ impl App {
                         {
                             let note = format!("`{to}` is closed: its folder was removed.");
                             agent_note(project, from, &note);
+                        }
+                        Some(target)
+                            if project.agent(target).is_some_and(|a| {
+                                matches!(a.role, Role::Worker { card, .. }
+                                    if queue::broken_card(project, card))
+                            }) =>
+                        {
+                            agent_note(
+                                project,
+                                from,
+                                &format!(
+                                    "`{to}` failed too often. Only the user can try it again."
+                                ),
+                            );
                         }
                         Some(target) if target != from => {
                             project.deliver(target, &from_name, &text);
@@ -3436,6 +3521,12 @@ impl App {
                     }
                 }
                 Action::Report { text } => {
+                    if let Role::Worker { card, .. } = role
+                        && queue::stale(project, card)
+                    {
+                        agent_note(project, from, OLD_ATTEMPT);
+                        continue;
+                    }
                     if let Some(parent) = project.parent_of(from) {
                         project.deliver(parent, &from_name, &text);
                         if let Some(agent) = project.agent_mut(from) {
@@ -3450,9 +3541,13 @@ impl App {
                         self.note_pulse(pi, from, parent);
                     }
                 }
-                Action::AskUser { text } => ask_user(project, from, &text),
+                Action::AskUser { text, options } => ask_user(project, from, &text, options),
                 Action::Done { summary } => {
                     if let Role::Worker { card, .. } = role {
+                        if queue::stale(project, card) {
+                            agent_note(project, from, OLD_ATTEMPT);
+                            continue;
+                        }
                         if let Some(item) = project.cards.iter_mut().find(|c| c.id == card) {
                             item.done = true;
                             item.finished = Some(true);
@@ -3474,6 +3569,10 @@ impl App {
                         agent_note(project, from, "Only team leads can start workers.");
                         continue;
                     };
+                    if let Some(note) = issue.and_then(|n| queue::broken_note(project, repo, n)) {
+                        agent_note(project, from, &note);
+                        continue;
+                    }
                     if let Some(card) = issue.and_then(|n| queue::live_card(project, repo, n)) {
                         let note = queue::taken_note(project, card);
                         agent_note(project, from, &note);
@@ -3552,6 +3651,7 @@ impl App {
         else {
             return Task::none();
         };
+        let mut broke = None;
         match result {
             Ok(()) => {
                 if let Some(agent) = project.agent_mut(worker) {
@@ -3565,10 +3665,55 @@ impl App {
                         format!("Could not create the worktree: {error}"),
                     );
                     agent.error = format!("Could not make its folder: {error}");
+                    // A worker that ran before (a reopened card) has a chat
+                    // to keep, so only a first setup counts as an attempt.
+                    broke = (!agent.primed).then(|| agent.error.clone());
                 }
             }
         }
+        if let Some(why) = broke {
+            self.attempt_failed(pi, card_id, &why);
+        }
         self.after_change(pi)
+    }
+
+    /// An attempt at a queued task failed: the task goes back to the queue,
+    /// or after too many tries waits for the user.
+    fn attempt_failed(&mut self, pi: usize, card_id: u64, why: &str) {
+        let project = &mut self.state.projects[pi];
+        let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
+            return;
+        };
+        let (repo, worker, issue) = (card.repo, card.worker, card.issue.unwrap_or_default());
+        let lead = project.lead_of(repo).map(|a| a.id);
+        match queue::attempt_failed(project, card_id) {
+            Some(queue::Failure::Retry { tries }) => {
+                if let Some(lead) = lead {
+                    let text = format!(
+                        "Try {tries} of {} at issue #{issue} failed ({why}). The task is back in the queue.",
+                        queue::MAX_FAILURES
+                    );
+                    agent_note(project, lead, &text);
+                }
+                self.remove_card(pi, card_id);
+            }
+            Some(queue::Failure::Broken) => {
+                if let Some(agent) = project.agent_mut(worker) {
+                    agent.error = format!(
+                        "This task failed {} times, so it is not tried again. Press Retry to try once more.",
+                        queue::MAX_FAILURES
+                    );
+                }
+                if let Some(lead) = lead {
+                    let text = format!(
+                        "Issue #{issue} failed {} times (last: {why}). It is not tried again until the user retries it. Do not start it another way.",
+                        queue::MAX_FAILURES
+                    );
+                    project.deliver(lead, "system", &text);
+                }
+            }
+            None => {}
+        }
     }
 
     fn poll_repo(&self, pi: usize, repo: usize) -> Task<Message> {
@@ -3642,7 +3787,17 @@ impl App {
             );
             project.deliver(worker, "system", &text);
         }
-        events::after_poll(project, repo, prs, model::now());
+        // Before the events, so a task that is tried again is not reported.
+        let now = model::now();
+        let mut silent = queue::silent_exits(project, repo, now);
+        silent.retain(|card| !merged.contains(card));
+        for card_id in silent {
+            self.attempt_failed(pi, card_id, "the worker ended without a word");
+        }
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return Task::none();
+        };
+        events::after_poll(project, repo, prs, now);
         // A merged card leaves the board, and its worker's folder is removed.
         let mut tasks = Vec::new();
         for card_id in merged {
@@ -3969,6 +4124,8 @@ fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[St
     prompt
 }
 
+const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
+
 /// Adds a line to the agent's next turn without starting a turn for it.
 fn agent_note(project: &mut Project, id: AgentId, text: &str) {
     if let Some(agent) = project.agent_mut(id) {
@@ -3978,10 +4135,11 @@ fn agent_note(project: &mut Project, id: AgentId, text: &str) {
 }
 
 /// An agent needs a human decision: light it up and move its card.
-fn ask_user(project: &mut Project, id: AgentId, text: &str) {
+fn ask_user(project: &mut Project, id: AgentId, text: &str, options: Vec<String>) {
+    let question = project.next();
     if let Some(agent) = project.agent_mut(id) {
         agent.needs_user = true;
-        agent.push(Who::Agent, format!("Needs you: {text}"));
+        question::ask(agent, question, text, options);
     }
     for card in project.cards.iter_mut().filter(|c| c.worker == id) {
         card.needs_user = true;
@@ -4213,9 +4371,106 @@ pub(crate) mod tests {
         );
     }
 
+    /// Fails the folder setup of the newest card.
+    fn fail_newest(app: &mut App) -> u64 {
+        let card = app.state.projects[0].cards.last().unwrap().id;
+        let _ = app.on_worktree(0, card, Err("no".to_owned()));
+        card
+    }
+
+    /// The lead's mail that says the breaker opened.
+    fn breaker_mail(app: &App) -> usize {
+        let lead = app.state.projects[0].lead_of(0).unwrap();
+        let mail = lead.transcript.iter().filter(|e| e.who == Who::System);
+        mail.filter(|e| e.text.contains("failed 3 times")).count()
+    }
+
+    #[test]
+    fn three_failed_attempts_open_the_breaker() {
+        let mut app = queue_app(0);
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        let _ = app.start_queued(0);
+        let first = fail_newest(&mut app);
+        // A failed attempt starts the task again, with a new id.
+        let item = &app.state.projects[0].queue[0];
+        assert_eq!((item.failed, app.state.projects[0].cards.len()), (1, 1));
+        assert_ne!(item.card, Some(first));
+        // A late answer for the old attempt changes nothing.
+        let _ = app.on_worktree(0, first, Err("late".to_owned()));
+        assert_eq!(app.state.projects[0].queue[0].failed, 1);
+
+        fail_newest(&mut app);
+        let last = fail_newest(&mut app);
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        assert_eq!(project.queue[0].failed, 3);
+        assert_eq!(project.queue[0].card, Some(last));
+        assert_eq!(project.cards.len(), 1);
+        assert_eq!(breaker_mail(&app), 1);
+        let worker = project.agent(project.cards[0].worker).unwrap();
+        let state = status::of_card(project, &project.cards[0]);
+        assert!(worker.error.contains("failed 3 times"));
+        assert!(state.needs_you());
+        let _ = app.on_worktree(0, last, Err("again".to_owned()));
+        assert_eq!(breaker_mail(&app), 1);
+    }
+
+    #[test]
+    fn a_new_task_cannot_get_around_the_breaker() {
+        let mut app = queue_app(0);
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        let _ = app.start_queued(0);
+        for _ in 0..3 {
+            fail_newest(&mut app);
+        }
+        let card = app.state.projects[0].cards[0].id;
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let again = "```sugento\n[{\"do\":\"spawn\",\"title\":\"a\",\"task\":\"b\",\"issue\":7},{\"do\":\"queue\",\"title\":\"a\",\"task\":\"b\",\"issue\":7}]\n```";
+        let _ = app.apply_actions(0, lead, actions::parse(again).0);
+        let _ = app.start_queued(0);
+        assert_eq!(app.state.projects[0].cards.len(), 1);
+        assert_eq!(app.state.projects[0].queue[0].failed, 3);
+
+        // The user removing the card reopens it, but starts nothing.
+        queue::reopen(&mut app.state.projects[0], card);
+        app.remove_card(0, card);
+        let _ = app.start_queued(0);
+        assert!(app.state.projects[0].cards.is_empty());
+        assert!(queue::broken_note(&app.state.projects[0], 0, 7).is_none());
+    }
+
+    #[test]
+    fn a_silent_exit_counts_but_a_stopped_worker_does_not() {
+        let mut app = queue_app(0);
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let card = project.cards[0].id;
+        let worker = project.cards[0].worker;
+        project.cards[0].column = model::Column::NeedsYou;
+        project.cards[0].updated = 0;
+        let agent = project.agent_mut(worker).unwrap();
+        agent.ready = true;
+        agent.inbox.clear();
+        agent.silent = true;
+        assert_eq!(queue::silent_exits(project, 0, 100), [card]);
+        resume::user_stopped(project.agent_mut(worker).unwrap());
+        assert!(queue::silent_exits(project, 0, 100).is_empty());
+        assert_eq!(queue::attempt_failed(project, card), None);
+        assert_eq!(project.queue[0].failed, 0);
+        resume::user_wrote(project.agent_mut(worker).unwrap());
+        assert_eq!(
+            queue::attempt_failed(project, card),
+            Some(queue::Failure::Retry { tries: 1 })
+        );
+        // The old attempt can no longer finish the task.
+        assert!(queue::stale(project, card));
+    }
+
     #[test]
     fn a_failed_setup_frees_the_issue_for_a_new_worker() {
         let mut app = queue_app(0);
+        // Not a queued task text, so it is not tried again by itself.
         let _ = app.start_queued(0);
         let card = app.state.projects[0].cards[0].id;
         assert!(queue::live_card(&app.state.projects[0], 0, 7).is_some());

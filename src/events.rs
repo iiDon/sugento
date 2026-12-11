@@ -133,6 +133,8 @@ fn found(project: &Project, repo: usize, prs: &[PrInfo], now: u64) -> Vec<(u64, 
                 && worker.error.is_empty()
                 // Not paused, and not stopped by the user, who knows.
                 && crate::resume::may_start(worker)
+                // One finished by its report alone: the lead has that report.
+                && (card.done || !card.is_finished())
                 && (card.column == Column::NeedsYou
                     || card.done && card.column == Column::Ready)
                 && (card.done || now >= card.updated + SETTLE) =>
@@ -335,6 +337,17 @@ mod tests {
         crate::resume::user_wrote(&mut project.agents[2]);
         after_poll(&mut project, 0, &[], 3000);
         told(&project, &["worker:7 ended its turn without a PR"]);
+    }
+
+    #[test]
+    fn a_task_finished_by_report_is_not_told_as_without_a_pr() {
+        for column in [Column::NeedsYou, Column::Ready] {
+            let mut project = project();
+            project.cards[0].column = column;
+            project.cards[0].finished = Some(true);
+            after_poll(&mut project, 0, &[], 1000 + SETTLE);
+            told(&project, &[]);
+        }
     }
 
     #[test]
