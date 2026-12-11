@@ -38,6 +38,8 @@ pub fn state() -> State {
         next_id: 0,
         max_running: 5,
         max_fix: 3,
+        chief_check_minutes: crate::heartbeat::default_chief_minutes(),
+        lead_check_minutes: crate::heartbeat::default_lead_minutes(),
         lanes: crate::model::default_lanes(),
         mode: Default::default(),
         queue: Vec::new(),
