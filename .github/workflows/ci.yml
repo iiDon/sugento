@@ -26,6 +26,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
       # Run the tests (this also builds the app).
       - run: cargo test
+      # The test-only switch must not exist in a release build.
+      - name: Release build has no test switch
+        shell: bash
+        run: |
+          cargo build --release
+          exe=""; for f in target/release/sugento.exe target/release/sugento; do if [ -f "$f" ]; then exe="$f"; fi; done
+          test -n "$exe" || { echo "no release binary"; exit 1; }
+          if grep -a -q -- '--check-worktree' "$exe"; then echo "release build contains --check-worktree"; exit 1; fi
       # Opens a real window, so it is ignored by plain cargo test.
       - name: Second instance test
         if: runner.os == 'Windows'

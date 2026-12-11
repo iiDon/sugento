@@ -168,6 +168,35 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
     cards.into()
 }
 
+/// While the user types "@" in General: the cards whose name fits, to pick.
+fn mention_picker<'a>(app: &'a App, is_chief: bool) -> El<'a> {
+    let none = || iced::widget::Space::new().into();
+    if !is_chief || app.open_thread() != crate::model::Thread::General {
+        return none();
+    }
+    let Some(project) = app.project() else {
+        return none();
+    };
+    let Some((at, typed)) = crate::model::mention_typed(&app.input) else {
+        return none();
+    };
+    let cards = project.cards_matching(typed, 5);
+    if cards.is_empty() {
+        return none();
+    }
+    let before = &app.input[..at];
+    let buttons = cards.into_iter().map(|(_, title)| {
+        let title = crate::card_design::clean(&title);
+        let chosen = format!("{before}@{title} ");
+        button(text(crate::ui::cut_title(&title, 36).into_owned()).size(12))
+            .padding([5, 10])
+            .style(ghost(true))
+            .on_press(Message::Input(chosen))
+            .into()
+    });
+    Row::with_children(buttons).spacing(6).wrap().into()
+}
+
 pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     let is_chief = agent.role == Role::Chief;
     let hint = match agent.role {
@@ -267,11 +296,12 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     .width(Fill)
     .padding(10)
     .style(panel(BG, edge, 14.0));
+    let picker = mention_picker(app, is_chief);
     let mut all = column![].spacing(10);
     if !agent.held.is_empty() {
         all = all.push(held(agent));
     }
-    all.push(starters).push(composer).into()
+    all.push(starters).push(picker).push(composer).into()
 }
 
 #[cfg(test)]

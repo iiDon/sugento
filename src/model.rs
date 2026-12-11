@@ -135,13 +135,26 @@ pub enum Thread {
     Card(u64),
 }
 
-/// Whether `needle` is in `text` as whole words, not inside a longer word.
-fn has_words(text: &str, needle: &str) -> bool {
-    text.match_indices(needle).any(|(at, found)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + found.len()..].chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-    })
+/// What follows the last `@` of a text being written, when that `@` starts a
+/// word: the start of a card's name, for the picker.
+pub fn mention_typed(input: &str) -> Option<(usize, &str)> {
+    let at = input.rfind('@')?;
+    let typed = &input[at + 1..];
+    let word_start = input[..at]
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace);
+    (word_start && !typed.contains('\n') && typed.chars().count() <= 40).then_some((at, typed))
+}
+
+/// Whether `text` (ignoring a leading quote or space) begins with `needle` as whole words.
+fn starts_with_words(text: &str, needle: &str) -> bool {
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || "\"'`*_".contains(c));
+    text.starts_with(needle)
+        && !text[needle.len()..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
 }
 
 /// The cards that are still open; see `Project::homes`.
@@ -209,6 +222,9 @@ pub struct Entry {
     pub reply_to: Option<MailId>,
     #[serde(default, skip_serializing_if = "Thread::is_general")]
     pub thread: Thread,
+    /// Set on the quiet line that says a talk went on in a card's thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -254,6 +270,18 @@ pub struct Agent {
     /// The thread the agent's next words go to: where the user last wrote.
     #[serde(skip)]
     pub reply_thread: Thread,
+    /// The thread the running turn's words go to: `reply_thread` as the turn
+    /// started (or as the user wrote into it), so mail that arrives while it
+    /// runs cannot move the rest of its reply.
+    #[serde(skip)]
+    pub turn_thread: Thread,
+    /// The message of the user that started the running turn, if one did
+    /// (and not only mail).
+    #[serde(skip)]
+    pub turn_user_entry: Option<u64>,
+    /// `last_entry` when the running turn started.
+    #[serde(skip)]
+    pub turn_mark: u64,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
     /// The mail the latest turn was told, so what it sends can answer it.
@@ -372,6 +400,9 @@ impl Agent {
             in_flight: false,
             seen: BTreeMap::new(),
             reply_thread: Thread::General,
+            turn_thread: Thread::General,
+            turn_user_entry: None,
+            turn_mark: 0,
             busy: false,
             activity: String::new(),
             turn_text: String::new(),
@@ -406,6 +437,7 @@ impl Agent {
             mail: None,
             reply_to: None,
             thread: Thread::General,
+            moved_to: None,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {
@@ -854,9 +886,10 @@ impl Project {
         )
     }
 
-    /// The open card a text names: "card #12" (not inside another word, and
-    /// the whole number), else the longest exact title in it. Two titles of
-    /// the same length name nothing.
+    /// The open card a text is about: "card #12" (not inside another word,
+    /// and the whole number), else a text that starts with the card's title
+    /// (the longest; two of the same length name nothing). A title in the
+    /// middle of a text is a passing mention and names nothing.
     pub fn card_named(&self, text: &str) -> Option<u64> {
         let lower = text.to_lowercase();
         let open = || self.cards.iter().filter(|c| !c.is_over());
@@ -878,7 +911,7 @@ impl Project {
         by_number.or_else(|| {
             let named: Vec<(usize, u64)> = open()
                 .map(|c| (c.title.to_lowercase(), c.id))
-                .filter(|(t, _)| t.chars().count() >= 6 && has_words(&lower, t))
+                .filter(|(t, _)| t.chars().count() >= 6 && starts_with_words(&lower, t))
                 .map(|(t, id)| (t.chars().count(), id))
                 .collect();
             let longest = named.iter().map(|n| n.0).max()?;
@@ -888,6 +921,128 @@ impl Project {
                 _ => None,
             }
         })
+    }
+
+    /// The open card an `@` mention names: "@" right before its whole title
+    /// (case does not matter). The longest title wins; two of the same
+    /// length name nothing.
+    pub fn mentioned(&self, text: &str) -> Option<u64> {
+        let lower = text.to_lowercase();
+        let mut best: Vec<(usize, u64)> = Vec::new();
+        for card in self.cards.iter().filter(|c| !c.is_over()) {
+            let title = crate::card_design::clean(&card.title).to_lowercase();
+            if title.is_empty() {
+                continue;
+            }
+            let found = lower.match_indices(&title).any(|(at, found)| {
+                let after = lower[at + found.len()..].chars().next();
+                lower[..at].ends_with('@')
+                    && !lower[..at - 1]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                    && !after.is_some_and(char::is_alphanumeric)
+            });
+            if found {
+                best.push((title.chars().count(), card.id));
+            }
+        }
+        let longest = best.iter().map(|b| b.0).max()?;
+        let mut top = best.iter().filter(|b| b.0 == longest);
+        match (top.next(), top.next()) {
+            (Some(&(_, id)), None) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Up to `limit` open cards whose title has the words of `typed` in it,
+    /// for the `@` picker.
+    pub fn cards_matching(&self, typed: &str, limit: usize) -> Vec<(u64, String)> {
+        let typed = typed.trim().to_lowercase();
+        self.cards
+            .iter()
+            .filter(|c| !c.is_over())
+            .map(|c| (c.id, crate::card_design::clean(&c.title)))
+            .filter(|(_, title)| title.to_lowercase().contains(&typed))
+            .take(limit)
+            .collect()
+    }
+
+    /// Moves the talk that starts at the chat entry `from` (a message and what
+    /// follows it, up to the next message of the user) into the thread of an
+    /// open card, and leaves one quiet line in General that opens it. What
+    /// the orchestrator says next in this turn goes there too.
+    pub fn move_talk(&mut self, chief: AgentId, from: u64, card: u64) -> Result<(), String> {
+        if !self.cards.iter().any(|c| c.id == card && !c.is_over()) {
+            return Err(format!("Card {card} is not open."));
+        }
+        let thread = Thread::Card(card);
+        let homes = self.homes();
+        let card_unread = self
+            .agent(chief)
+            .filter(|a| a.role == Role::Chief)
+            .map(|a| a.unread(self, thread))
+            .ok_or("Only the orchestrator's chat has threads.")?;
+        let agent = self.agent_mut(chief).ok_or("Unknown agent.")?;
+        let start = agent
+            .transcript
+            .iter()
+            .position(|e| e.id == from)
+            .ok_or("That message is gone.")?;
+        if homes.of(agent.transcript[start].thread) == thread {
+            return Err(format!("It is already in the thread of card {card}."));
+        }
+        // The exchange ends where the next message of the user starts or
+        // other mail arrives; mail and the quiet lines stay where they are.
+        let end = agent.transcript[start + 1..]
+            .iter()
+            .position(|e| e.who == Who::User || matches!(e.who, Who::From(_)) || e.mail.is_some())
+            .map_or(agent.transcript.len(), |n| start + 1 + n);
+        // Words the user already read in General stay read in the card's
+        // thread, unless that thread has unread words of its own.
+        let general_seen = agent.seen.get(&0).copied().unwrap_or(0);
+        let mut last_read = 0;
+        for entry in &mut agent.transcript[start..end] {
+            let moves = entry.thread == Thread::General
+                && matches!(entry.who, Who::User | Who::Agent | Who::Tool);
+            if moves {
+                if entry.id <= general_seen {
+                    last_read = entry.id;
+                }
+                entry.thread = thread;
+            }
+        }
+        if last_read > 0 && card_unread == 0 {
+            let mark = agent.seen.entry(card).or_insert(0);
+            *mark = (*mark).max(last_read);
+        }
+        // What the turn still says goes there too.
+        if agent.busy && agent.turn_user_entry == Some(from) {
+            agent.reply_thread = thread;
+            agent.turn_thread = thread;
+        }
+        self.continued_line(chief, card);
+        Ok(())
+    }
+
+    /// The quiet line in General that opens the thread of a card.
+    pub fn continued_line(&mut self, chief: AgentId, card: u64) {
+        let Some(title) = self
+            .cards
+            .iter()
+            .find(|c| c.id == card)
+            .map(|c| c.title.clone())
+        else {
+            return;
+        };
+        let title: String = crate::card_design::clean(&title).chars().take(80).collect();
+        let Some(agent) = self.agent_mut(chief) else {
+            return;
+        };
+        agent.push(Who::System, format!("Continued in: {title} ->"));
+        if let Some(line) = agent.transcript.last_mut() {
+            line.moved_to = Some(card);
+        }
     }
 
     /// The user has seen the thread of the orchestrator's chat. For General
@@ -1327,6 +1482,20 @@ mod mail_tests {
         let saved = serde_json::to_string(&card).unwrap();
         let loaded: Entry = serde_json::from_str(&saved).unwrap();
         assert_eq!(loaded.thread, Thread::Card(4));
+    }
+
+    #[test]
+    fn a_state_saved_before_threads_and_the_continued_line_still_loads() {
+        let old = r#"{"who":"System","text":"Continued","at":1}"#;
+        let loaded: Entry = serde_json::from_str(old).unwrap();
+        assert_eq!(loaded.moved_to, None);
+        assert!(!serde_json::to_string(&loaded).unwrap().contains("moved_to"));
+        let line = Entry {
+            moved_to: Some(7),
+            ..loaded
+        };
+        let back: Entry = serde_json::from_str(&serde_json::to_string(&line).unwrap()).unwrap();
+        assert_eq!(back.moved_to, Some(7));
     }
 
     #[test]

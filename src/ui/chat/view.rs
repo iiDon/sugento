@@ -717,6 +717,11 @@ pub fn log<'a>(
                     let toggle = Message::ToggleSteps(agent.id, key);
                     return update_card::view(entry, report, speaker, opened(key), toggle);
                 }
+                if let Some(entry) = said.entry
+                    && entry.moved_to.is_some()
+                {
+                    return message::continued(entry);
+                }
                 if said.kind == Kind::System {
                     return message::note(&view.texts, said);
                 }
@@ -742,6 +747,7 @@ pub fn log<'a>(
                     quote,
                     open: opened(key),
                     toggle: Message::ToggleSteps(agent.id, key),
+                    movable: agent.role == crate::model::Role::Chief,
                 };
                 let mine = sent || said.sender == Party::Agent(&agent.name);
                 message::view(look, said, mine)
