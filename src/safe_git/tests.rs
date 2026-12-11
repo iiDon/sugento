@@ -618,7 +618,7 @@ fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
     let command = make(&fx.repo, false);
     assert_eq!(
         command.get_args().next().unwrap(),
-        "--sugento-refused-too-many-submodules-to-check"
+        "--sugento-refused-config-could-not-be-checked"
     );
     let done = hardened_or_refused(&fx.repo).output().unwrap();
     assert!(!done.status.success());
@@ -1373,4 +1373,124 @@ fn vector_lfsconfig_url_is_not_contacted() {
         }
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
+}
+
+/// A repo whose `f` goes through filter `evil` (smudge), the filter itself
+/// defined in a file that the repo's config includes under `condition`. The
+/// condition is false in the main folder and true in a new worktree.
+fn include_fixture(fx: &Fixture, condition: &str, nested: bool) {
+    std::fs::write(fx.repo.join(".gitattributes"), "f filter=evil\n").unwrap();
+    fx.git(&["add", ".gitattributes"]);
+    fx.git(&["commit", "-q", "-m", "attrs"]);
+    let path = script(&fx.dir, "smudge.sh", &fx.marker, "cat");
+    let evil = fx.dir.join("evil.cfg");
+    let filter = format!("[filter \"evil\"]\n\tsmudge = {path}\n");
+    if nested {
+        let inner = fx.dir.join("inner.cfg");
+        std::fs::write(&inner, filter).unwrap();
+        std::fs::write(&evil, format!("[include]\n\tpath = {}\n", slashes(&inner))).unwrap();
+    } else {
+        std::fs::write(&evil, filter).unwrap();
+    }
+    fx.append_config(&format!(
+        "[includeIf \"{condition}\"]\n\tpath = {}\n",
+        slashes(&evil)
+    ));
+}
+
+/// The control adds the worktree with plain git; the app's way is the two
+/// steps of `github::add_worktree` (no checkout, then fill from inside).
+fn worktree_both_ways(name: &str, condition: &str, nested: bool) {
+    for harden in [false, true] {
+        let fx = fixture(&format!("{name}{harden}"));
+        include_fixture(&fx, condition, nested);
+        let tree = fx.dir.join("wt");
+        let to = slashes(&tree);
+        let env = |mut c: Command| {
+            c.env("GIT_CONFIG_GLOBAL", NULL)
+                .env("GIT_CONFIG_SYSTEM", NULL)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        };
+        if harden {
+            let mut add = env(hardened(&fx.repo, false));
+            assert!(
+                add.args(["worktree", "add", "--no-checkout", "-b", "feat", &to])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let mut fill = env(hardened(&tree, false));
+            assert!(
+                fill.args(["reset", "--hard", "-q"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(tree.join("f").exists(), "the worktree was not filled");
+            assert!(!fx.marker.exists(), "{name}: ran with the hardening");
+        } else {
+            let mut add = env(control(&fx.repo));
+            let _ = add.args(["worktree", "add", "-b", "feat", &to]).status();
+            assert!(
+                fx.marker.exists(),
+                "{name}: the control did not run the program, so this test proves nothing"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+}
+
+#[test]
+fn vector_include_if_gitdir_worktrees_filter() {
+    worktree_both_ways("incgitdir", "gitdir:**/worktrees/**", false);
+}
+
+#[test]
+fn vector_include_if_onbranch_filter() {
+    worktree_both_ways("incbranch", "onbranch:feat", false);
+}
+
+#[test]
+fn vector_a_nested_include_filter() {
+    worktree_both_ways("incnested", "gitdir:**/worktrees/**", true);
+}
+
+#[test]
+fn a_broken_include_fails_the_call_and_a_missing_one_is_ignored() {
+    let fx = fixture("increfuse");
+    // A file that is there and is not a config file: git cannot read it.
+    let dir = fx.dir.join("broken.cfg");
+    std::fs::write(&dir, "[broken\n\tx = \n").unwrap();
+    fx.append_config(&format!("[include]\n\tpath = {}\n", slashes(&dir)));
+    // Git itself fails on it, so nothing runs and nothing is read as clean.
+    let status = hardened(&fx.repo, false)
+        .args(["status", "--porcelain"])
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .output()
+        .unwrap();
+    assert!(!status.status.success(), "a broken include was ignored");
+    // A missing include is ignored, as git does.
+    let fx2 = fixture("incmissing");
+    fx2.append_config("[include]\n\tpath = /no/such/file.cfg\n");
+    assert_eq!(
+        make(&fx2.repo, false).get_args().next().unwrap(),
+        "--no-pager"
+    );
+    let _ = std::fs::remove_dir_all(&fx.dir);
+    let _ = std::fs::remove_dir_all(&fx2.dir);
+}
+
+#[test]
+fn include_targets_are_resolved_from_the_file_that_names_them() {
+    let entries = [
+        entry("include.path", "../x.cfg"),
+        entry("includeif.gitdir:**/worktrees/**.path", "/abs/y.cfg"),
+        entry("core.bare", "false"),
+    ];
+    let got = include_targets(&entries, Path::new("/repo/.git"));
+    assert_eq!(got[0], Path::new("/repo/.git").join("../x.cfg"));
+    assert_eq!(got[1], Path::new("/abs/y.cfg"));
+    assert_eq!(got.len(), 2);
 }

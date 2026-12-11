@@ -351,11 +351,44 @@ Extra action for you:\n\
     )
 }
 
-/// Does the repo send files through Git LFS? A plain read of its
-/// `.gitattributes`: no git is started.
+/// Does the repo send files through Git LFS? The top `.gitattributes` is read
+/// as a plain file; the ones in folders are found with `git ls-files`. The
+/// answer is kept for a minute, because the prompt is built often.
 fn uses_lfs(repo: &std::path::Path) -> bool {
-    std::fs::read_to_string(repo.join(".gitattributes"))
-        .is_ok_and(|text| text.lines().any(|line| line.contains("filter=lfs")))
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static SEEN: OnceLock<Mutex<Vec<(std::path::PathBuf, Instant, bool)>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
+    if !cfg!(test)
+        && let Ok(list) = seen.lock()
+        && let Some((_, _, answer)) = list
+            .iter()
+            .find(|(path, at, _)| path == repo && at.elapsed() < Duration::from_secs(60))
+    {
+        return *answer;
+    }
+    let says_lfs = |file: &std::path::Path| {
+        std::fs::read_to_string(file)
+            .is_ok_and(|text| text.lines().any(|l| l.contains("filter=lfs")))
+    };
+    let answer = says_lfs(&repo.join(".gitattributes")) || {
+        let listed = crate::safe_git::command(repo)
+            .args(["ls-files", "-z", "--", "*.gitattributes"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout)
+            .unwrap_or_default();
+        listed
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .any(|name| says_lfs(&repo.join(String::from_utf8_lossy(name).as_ref())))
+    };
+    if let Ok(mut list) = seen.lock() {
+        list.retain(|(path, _, _)| path != repo);
+        list.push((repo.to_path_buf(), Instant::now(), answer));
+    }
+    answer
 }
 
 /// Tells a team lead how many workers it may run at the same time.
@@ -476,6 +509,26 @@ mod tests {
         )
         .unwrap();
         assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gitattributes_in_a_folder_counts() {
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let git = |args: &[&str]| {
+            let done = crate::safe_git::command(&dir).args(args).output().unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(
+            dir.join("assets").join(".gitattributes"),
+            "*.bin filter=lfs\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        assert!(uses_lfs(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

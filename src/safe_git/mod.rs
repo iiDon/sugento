@@ -562,7 +562,7 @@ fn make(folder: &Path, network: bool) -> Command {
     let env_ok = env_config_works();
     match read_local(folder, user, &hooks, env_ok) {
         Ok(local) => build(folder, &Setup::new(user, &hooks, network, &local), env_ok),
-        Err(_) => refused(folder, "too-many-submodules-to-check"),
+        Err(_) => refused(folder, "config-could-not-be-checked"),
     }
 }
 
