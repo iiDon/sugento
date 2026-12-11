@@ -946,7 +946,7 @@ fn the_old_git_path_passes_settings_as_c_and_refuses_odd_keys() {
     // A key with an `=` would be split at the wrong place.
     let odd = Local {
         filters: vec!["filter.a=b.clean".into()],
-        credential_keys: Vec::new(),
+        ..Local::default()
     };
     let setup = Setup::new(&User::default(), Path::new("/h"), false, &odd);
     let command = build(Path::new("."), &setup, false);
@@ -998,4 +998,141 @@ fn the_apps_own_environment_cannot_loosen_the_limits() {
         let found = command.get_envs().find(|(key, _)| *key == gone);
         assert!(matches!(found, Some((_, None))), "{gone} is not removed");
     }
+}
+
+/// Can the git-lfs tests run here? On CI a missing git-lfs or `sh` fails the
+/// test, so a green CI means they ran; elsewhere they skip with a line.
+fn lfs_available(test: &str) -> bool {
+    let have = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    let ok = have("git", &["lfs", "version"]) && have("sh", &["-c", "exit 0"]);
+    if !ok {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{test}: git-lfs or sh is missing on CI"
+        );
+        eprintln!("skipped {test}: git-lfs or sh is not installed");
+    }
+    ok
+}
+
+/// A repo whose `big.bin` is tracked by git-lfs and committed.
+fn lfs_repo(fx: &Fixture) {
+    fx.git(&["lfs", "install", "--local"]);
+    fx.git(&["lfs", "track", "*.bin"]);
+    std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+    fx.git(&["add", "-A"]);
+    fx.git(&["commit", "-q", "-m", "lfs"]);
+}
+
+#[test]
+fn vector_lfs_extension_in_status() {
+    if !lfs_available("vector_lfs_extension_in_status") {
+        return;
+    }
+    vector(
+        "lfsextension",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+            fx.append_config(&format!(
+                "[lfs \"extension.x\"]\n\tclean = sh {path} %f\n\tsmudge = sh {path} %f\n\tpriority = 0\n"
+            ));
+            // Same size and content, new time: git must run the clean filter.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+        },
+        |run| run(&["status", "--porcelain"], ""),
+    );
+}
+
+#[test]
+fn vector_lfs_custom_transfer_agent() {
+    if !lfs_available("vector_lfs_custom_transfer_agent") {
+        return;
+    }
+    vector(
+        "lfscustomtransfer",
+        false,
+        |fx| {
+            lfs_repo(fx);
+            let path = script(&fx.dir, "xfer.sh", &fx.marker, "exit 1");
+            // The object is missing here, so the checkout has to download it.
+            let _ = std::fs::remove_dir_all(fx.repo.join(".git").join("lfs").join("objects"));
+            fx.append_config(&format!(
+                "[lfs]\n\turl = http://127.0.0.1:9/lfs\n\tstandalonetransferagent = x\n[lfs \"customtransfer.x\"]\n\tpath = {path}\n"
+            ));
+        },
+        |run| {
+            let tree = std::env::temp_dir().join(format!("sugento-wt6-{}", std::process::id()));
+            run(&["worktree", "add", "-b", "feat", &slashes(&tree)], "");
+            let _ = std::fs::remove_dir_all(tree);
+        },
+    );
+}
+
+#[test]
+fn a_repo_with_lfs_extensions_has_them_blanked_and_skips_smudge() {
+    let local = parse_local(
+        "lfs.extension.x.clean sh a\nlfs.extension.x.smudge sh a\nlfs.customtransfer.t.path p\nlfs.customtransfer.t.args a\nlfs.standalonetransferagent t\nlfs.url http://h",
+    );
+    assert_eq!(
+        local.lfs_keys,
+        [
+            "lfs.extension.x.clean",
+            "lfs.extension.x.smudge",
+            "lfs.customtransfer.t.path",
+            "lfs.standalonetransferagent"
+        ]
+    );
+    assert!(local.skip_smudge);
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &local);
+    assert_eq!(value(&setup, "lfs.extension.x.clean"), [""]);
+    assert_eq!(value(&setup, "lfs.standalonetransferagent"), [""]);
+    assert!(
+        setup
+            .vars()
+            .iter()
+            .any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == "1")
+    );
+    // A normal LFS repo: nothing blanked, smudge not skipped.
+    let normal = parse_local("filter.lfs.clean git-lfs clean -- %f\nlfs.url http://h");
+    assert!(normal.lfs_keys.is_empty() && !normal.skip_smudge);
+    let setup = Setup::new(&User::default(), Path::new("/h"), false, &normal);
+    assert!(!setup.vars().iter().any(|(k, _)| k == "GIT_LFS_SKIP_SMUDGE"));
+}
+
+#[test]
+fn with_lfs_extensions_nothing_runs_and_the_checkout_still_works() {
+    if !lfs_available("with_lfs_extensions_nothing_runs") {
+        return;
+    }
+    let fx = fixture("lfsrefuse");
+    lfs_repo(&fx);
+    let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+    fx.append_config(&format!(
+        "[lfs \"extension.x\"]\n\tclean = sh {path} %f\n\tsmudge = sh {path} %f\n\tpriority = 0\n"
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+    let status = hardened(&fx.repo, false)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    // It may fail or just not run the extension; what matters is no marker.
+    let _ = status;
+    assert!(!fx.marker.exists());
+    let tree = fx.dir.join("wt");
+    let add = hardened(&fx.repo, false)
+        .args(["worktree", "add", "-b", "feat", &slashes(&tree)])
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{add:?}");
+    assert!(!fx.marker.exists());
+    let _ = std::fs::remove_dir_all(&fx.dir);
 }

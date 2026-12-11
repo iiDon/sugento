@@ -39,6 +39,14 @@
 //! - filter drivers: every `filter.<name>.clean/smudge/process` in the repo's
 //!   own config is blanked, except git-lfs's own stock commands. The user's
 //!   global ones are kept.
+//! - git-lfs: the repo's own `lfs.extension.*`, `lfs.customtransfer.<name>.path`
+//!   and `lfs.standalonetransferagent` are blanked through the same
+//!   environment (git-lfs reads its config through git; proven by run).
+//!   The stock lfs filter keeps running, so normal LFS repos are untouched.
+//!   A repo with `lfs.extension.*` cannot run them (the keys are blanked, so
+//!   git-lfs fails or leaves them out, and a file then shows as changed and
+//!   the work is kept) and `GIT_LFS_SKIP_SMUDGE=1` is set, so a worktree there
+//!   holds pointer files. One line is logged.
 //! - pager and editor: off.
 
 use std::path::{Path, PathBuf};
@@ -261,6 +269,8 @@ fn make_empty_private(dir: &Path) {
 /// The settings and environment for one call.
 struct Setup {
     config: Vec<(String, String)>,
+    /// The repo names `lfs.extension.*` in its own config: no smudge.
+    skip_smudge: bool,
 }
 
 impl Setup {
@@ -288,6 +298,10 @@ impl Setup {
         }
         for (key, value) in &user.url_helpers {
             set(key, value);
+        }
+        // git-lfs reads these through git, so a blank here wins over the repo.
+        for key in &local.lfs_keys {
+            set(key, "");
         }
         // No call of the app needs a transport except the network ones, and
         // a repo can make a local call fetch (a partial-clone remote with its
@@ -326,7 +340,10 @@ impl Setup {
                 config.push((key, value));
             }
         }
-        Setup { config }
+        Setup {
+            config,
+            skip_smudge: local.skip_smudge,
+        }
     }
 
     /// The `GIT_CONFIG_*` variables and a few more.
@@ -341,6 +358,9 @@ impl Setup {
         vars.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
         // A missing object in a partial clone must not start a fetch.
         vars.push(("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()));
+        if self.skip_smudge {
+            vars.push(("GIT_LFS_SKIP_SMUDGE".to_owned(), "1".to_owned()));
+        }
         vars
     }
 
@@ -370,6 +390,11 @@ struct Local {
     filters: Vec<String>,
     /// Keys such as `credential.https://host.helper`.
     credential_keys: Vec<String>,
+    /// `lfs.extension.*`, `lfs.customtransfer.<name>.path` and
+    /// `lfs.standalonetransferagent` in the repo's own config.
+    lfs_keys: Vec<String>,
+    /// The repo has `lfs.extension.*`: they are blanked and smudge is skipped.
+    skip_smudge: bool,
 }
 
 /// The stock commands `git lfs install --local` writes. They only start
@@ -398,6 +423,16 @@ fn parse_local(lines: &str) -> Local {
         if key.starts_with("filter.") && key.matches('.').count() >= 2 {
             if !stock_lfs(key, value) && !local.filters.iter().any(|k| k == key) {
                 local.filters.push(key.to_owned());
+            }
+        } else if let Some(rest) = key.strip_prefix("lfs.") {
+            let program_key = rest.starts_with("extension.")
+                || (rest.starts_with("customtransfer.") && rest.ends_with(".path"))
+                || rest == "standalonetransferagent";
+            if program_key && !local.lfs_keys.iter().any(|k| k == key) {
+                local.lfs_keys.push(key.to_owned());
+            }
+            if rest.starts_with("extension.") {
+                local.skip_smudge = true;
             }
         } else if key.starts_with("credential.")
             && key.ends_with(".helper")
@@ -453,7 +488,7 @@ fn collect(
             scope,
             "--includes",
             "--get-regexp",
-            r"^(filter|credential)\.",
+            r"^(filter|credential|lfs)\.",
         ];
         if let Some(text) = ask(&args) {
             all.push_str(&String::from_utf8_lossy(&text));
@@ -492,7 +527,15 @@ fn make(folder: &Path, network: bool) -> Command {
     let hooks = hooks_dir();
     let env_ok = env_config_works();
     match read_local(folder, user, &hooks, env_ok) {
-        Ok(local) => build(folder, &Setup::new(user, &hooks, network, &local), env_ok),
+        Ok(local) => {
+            if local.skip_smudge {
+                eprintln!(
+                    "sugento: {} names git-lfs extensions in its own config; they are not run, and LFS files are not downloaded there",
+                    folder.display()
+                );
+            }
+            build(folder, &Setup::new(user, &hooks, network, &local), env_ok)
+        }
         Err(_) => refused(folder),
     }
 }
