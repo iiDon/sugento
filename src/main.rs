@@ -283,10 +283,13 @@ fn main() -> iced::Result {
     let _lock = match folder.filter(|_| !demo).map(|f| lock::acquire(&f)) {
         Some(Err(message)) => {
             eprintln!("{message}");
-            rfd::MessageDialog::new()
-                .set_title("Sugento")
-                .set_description(&message)
-                .show();
+            // Tests set this so the refusal does not wait for a click.
+            if std::env::var_os("SUGENTO_NO_DIALOG").is_none() {
+                rfd::MessageDialog::new()
+                    .set_title("Sugento")
+                    .set_description(&message)
+                    .show();
+            }
             return Ok(());
         }
         Some(Ok(lock::Taken::Without(text))) => {
@@ -297,7 +300,15 @@ fn main() -> iced::Result {
         Some(Ok(taken)) => taken.lock(),
         None => None,
     };
-    iced::application(App::boot, App::update, App::view)
+    // Only the app that holds the lock logs its end. A refused app returned above.
+    if !demo {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            store::log_exit(&format!("panic: {info}"));
+            before(info);
+        }));
+    }
+    let result = iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
         .subscription(App::subscription)
@@ -311,7 +322,15 @@ fn main() -> iced::Result {
         })
         .antialiasing(true)
         .scale_factor(App::scale)
-        .run()
+        .run();
+    // Every end passes here, so the log says why even when nothing else did.
+    if !demo {
+        match &result {
+            Ok(()) => store::log_exit("event loop ended"),
+            Err(error) => store::log_exit(&format!("event loop failed: {error}")),
+        }
+    }
+    result
 }
 
 /// A dot travelling between the orchestrator and one lead.
@@ -3196,6 +3215,7 @@ impl App {
             }
             Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
+                store::log_exit("clean quit");
                 self.halt_all();
                 exit_when_ended()
             }

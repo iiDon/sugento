@@ -26,3 +26,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
       # Run the tests (this also builds the app).
       - run: cargo test
+      # Opens a real window, so it is ignored by plain cargo test.
+      - name: Second instance test
+        if: runner.os == 'Windows'
+        run: cargo test --test second_instance -- --ignored
