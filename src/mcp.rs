@@ -224,10 +224,20 @@ pub enum Tool {
     MoveCard,
     FinishCard,
     ReopenCard,
+    /// The column tools.
+    SetColumns,
+    AddColumn,
+    RenameColumn,
+    MoveColumn,
+    RemoveColumn,
+    SuggestColumn,
+    /// The steps on a task card.
+    SetSteps,
+    UpdateStep,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [
+    pub const ALL: [Tool; 16] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -236,6 +246,14 @@ impl Tool {
         Tool::MoveCard,
         Tool::FinishCard,
         Tool::ReopenCard,
+        Tool::SetColumns,
+        Tool::AddColumn,
+        Tool::RenameColumn,
+        Tool::MoveColumn,
+        Tool::RemoveColumn,
+        Tool::SuggestColumn,
+        Tool::SetSteps,
+        Tool::UpdateStep,
     ];
 
     pub fn name(self) -> &'static str {
@@ -248,6 +266,14 @@ impl Tool {
             Tool::MoveCard => "move_card",
             Tool::FinishCard => "finish_card",
             Tool::ReopenCard => "reopen_card",
+            Tool::SetColumns => "set_columns",
+            Tool::AddColumn => "add_column",
+            Tool::RenameColumn => "rename_column",
+            Tool::MoveColumn => "move_column",
+            Tool::RemoveColumn => "remove_column",
+            Tool::SuggestColumn => "suggest_column",
+            Tool::SetSteps => "set_steps",
+            Tool::UpdateStep => "update_step",
         }
     }
 
@@ -265,6 +291,14 @@ impl Tool {
             Tool::MoveCard => Some(Verb::MoveCard),
             Tool::FinishCard => Some(Verb::FinishCard),
             Tool::ReopenCard => Some(Verb::ReopenCard),
+            Tool::SetColumns
+            | Tool::AddColumn
+            | Tool::RenameColumn
+            | Tool::MoveColumn
+            | Tool::RemoveColumn => Some(Verb::Columns),
+            Tool::SuggestColumn => Some(Verb::SuggestColumn),
+            Tool::SetSteps => Some(Verb::SetSteps),
+            Tool::UpdateStep => Some(Verb::UpdateStep),
         }
     }
 
@@ -337,6 +371,73 @@ impl Tool {
                 }),
                 json!(["card", "reason"]),
             ),
+            Tool::SetColumns => (
+                "Set all the board's columns at once, in order.",
+                json!({"columns": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": column_properties(),
+                    "required": ["name", "kind"],
+                }}}),
+                json!(["columns"]),
+            ),
+            Tool::AddColumn => {
+                let mut properties = column_properties();
+                properties["after"] = json!({"type": "string", "description": "The column before it; at the end when left out."});
+                (
+                    "Add one column to the board.",
+                    properties,
+                    json!(["name", "kind"]),
+                )
+            }
+            Tool::RenameColumn => (
+                "Rename a column, or change what it means.",
+                json!({
+                    "column": {"type": "string", "description": "The name it has now."},
+                    "name": {"type": "string", "description": "The new name."},
+                    "meaning": {"type": "string"},
+                }),
+                json!(["column", "name"]),
+            ),
+            Tool::MoveColumn => (
+                "Move a column after another one, or to the front.",
+                json!({"column": {"type": "string"}, "after": {"type": "string"}}),
+                json!(["column"]),
+            ),
+            Tool::RemoveColumn => (
+                "Remove a column. Its cards move to a column of the same kind.",
+                json!({"column": {"type": "string"}}),
+                json!(["column"]),
+            ),
+            Tool::SuggestColumn => {
+                let mut properties = column_properties();
+                properties["why"] = json!({"type": "string"});
+                (
+                    "Ask the orchestrator for a new column.",
+                    properties,
+                    json!(["name", "kind"]),
+                )
+            }
+            Tool::SetSteps => (
+                "Set the steps shown on a task card. A worker may leave out `card`.",
+                json!({
+                    "card": {"type": "integer"},
+                    "steps": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {"title": {"type": "string"}, "state": step_state()},
+                        "required": ["title"],
+                    }},
+                }),
+                json!(["steps"]),
+            ),
+            Tool::UpdateStep => (
+                "Change the state of one step, counted from 1. A worker may leave out `card`.",
+                json!({
+                    "card": {"type": "integer"},
+                    "index": {"type": "integer"},
+                    "state": step_state(),
+                }),
+                json!(["index", "state"]),
+            ),
         };
         json!({
             "name": self.name(),
@@ -360,7 +461,11 @@ impl Tool {
         if let Some(extra) = given.keys().find(|key| known.get(key.as_str()).is_none()) {
             return Err(format!("`{}` has no argument `{extra}`.", self.name()));
         }
-        if let Tool::MoveCard | Tool::FinishCard | Tool::ReopenCard = self {
+        // The board and card tools have the block's names and fields.
+        if !matches!(
+            self,
+            Tool::Whoami | Tool::CheckMail | Tool::Ask | Tool::Send | Tool::ReportDone
+        ) {
             // Read exactly as in the block, so the two cannot drift apart.
             let mut call = given.clone();
             call.retain(|_, value| !value.is_null() && value.as_str() != Some(""));
@@ -376,12 +481,7 @@ impl Tool {
         };
         let needed = |name: &str| optional(name)?.ok_or(format!("`{name}` is missing."));
         Ok(match self {
-            // The card tools returned above.
-            Tool::Whoami
-            | Tool::CheckMail
-            | Tool::MoveCard
-            | Tool::FinishCard
-            | Tool::ReopenCard => None,
+            Tool::Whoami | Tool::CheckMail => None,
             Tool::Ask => {
                 let options = match given.get("options") {
                     None | Some(Value::Null) => Vec::new(),
@@ -417,8 +517,22 @@ impl Tool {
                     Action::Done { summary: text }
                 })
             }
+            // The board and card tools returned above.
+            _ => None,
         })
     }
+}
+
+fn column_properties() -> Value {
+    json!({
+        "name": {"type": "string"},
+        "meaning": {"type": "string", "description": "One line on what rests there."},
+        "kind": {"type": "string", "enum": ["needs-user", "working", "review", "done"]},
+    })
+}
+
+fn step_state() -> Value {
+    json!({"type": "string", "enum": ["todo", "doing", "done", "skipped", "failed"]})
 }
 
 /// Where the answer to a call goes.

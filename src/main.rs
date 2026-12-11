@@ -4039,7 +4039,7 @@ impl App {
                 }
                 // Showing steps is no last word.
                 let silent = broke.is_none()
-                    && used.is_empty()
+                    && used.iter().all(card_design::is_step)
                     && calls.iter().all(|(_, a)| card_design::is_step(a))
                     && problems.is_empty();
                 for problem in problems {

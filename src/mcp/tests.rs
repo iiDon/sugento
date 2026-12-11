@@ -108,7 +108,10 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "ask",
             "move_card",
             "finish_card",
-            "reopen_card"
+            "reopen_card",
+            "suggest_column",
+            "set_steps",
+            "update_step"
         ]
     );
 
@@ -225,6 +228,14 @@ fn the_who_may_call_table() {
         (Tool::MoveCard, true, true, false),
         (Tool::FinishCard, true, true, false),
         (Tool::ReopenCard, true, true, false),
+        (Tool::SetColumns, true, false, false),
+        (Tool::AddColumn, true, false, false),
+        (Tool::RenameColumn, true, false, false),
+        (Tool::MoveColumn, true, false, false),
+        (Tool::RemoveColumn, true, false, false),
+        (Tool::SuggestColumn, false, true, false),
+        (Tool::SetSteps, true, true, true),
+        (Tool::UpdateStep, true, true, true),
     ];
     assert_eq!(rows.len(), Tool::ALL.len());
     for (tool, by_chief, by_lead, by_worker) in rows {
@@ -544,6 +555,70 @@ fn a_card_tool_is_refused_for_a_worker_and_for_another_repo() {
             (&b.marks.ended, b.marks.placed)
         );
     }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
+    let (mut app, folder) = app("board");
+    let (_, worker, card) = team(&mut app);
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let named = |app: &App, name: &str| {
+        let columns = &app.state.projects[0].columns;
+        columns.iter().any(|c| c.name == name)
+    };
+
+    let token = start(&mut app, chief);
+    let add = json!({"name": "Testing", "meaning": "Being tried.", "kind": "review"});
+    tool(&mut app, &token, "1", Tool::AddColumn, add.clone()).unwrap();
+    assert!(named(&app, "Testing"));
+    // A refusal says why, as in the block.
+    let why = tool(&mut app, &token, "2", Tool::AddColumn, add).unwrap_err();
+    assert!(why.contains("add_column"), "{why}");
+    let rename = json!({"column": "Testing", "name": "QA"});
+    tool(&mut app, &token, "3", Tool::RenameColumn, rename).unwrap();
+    tool(
+        &mut app,
+        &token,
+        "4",
+        Tool::MoveColumn,
+        json!({"column": "QA"}),
+    )
+    .unwrap();
+    assert_eq!(app.state.projects[0].columns[0].name, "QA");
+    tool(
+        &mut app,
+        &token,
+        "5",
+        Tool::RemoveColumn,
+        json!({"column": "QA"}),
+    )
+    .unwrap();
+    assert!(!named(&app, "QA"));
+
+    let token = start(&mut app, worker);
+    let steps = json!({"steps": [{"title": "Read"}, {"title": "Write", "state": "doing"}]});
+    tool(&mut app, &token, "1", Tool::SetSteps, steps).unwrap();
+    let done = json!({"index": 1, "state": "done"});
+    tool(&mut app, &token, "2", Tool::UpdateStep, done).unwrap();
+    let other = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id != card)
+        .unwrap()
+        .id;
+    let theirs = json!({"card": other, "index": 1, "state": "done"});
+    assert!(tool(&mut app, &token, "3", Tool::UpdateStep, theirs).is_err());
+    let cards = &app.state.projects[0].cards;
+    let mine = cards.iter().find(|c| c.id == card).unwrap();
+    assert_eq!(mine.design.steps.len(), 2);
+    assert_eq!(
+        mine.design.steps[0].state,
+        crate::card_design::StepState::Done
+    );
+    // Showing steps is no last word.
+    end(&mut app, worker, "");
+    assert!(app.state.projects[0].agent(worker).unwrap().silent);
     let _ = std::fs::remove_dir_all(folder);
 }
 
