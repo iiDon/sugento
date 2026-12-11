@@ -5954,36 +5954,81 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 "Build your team",
                 "Your smartest model plans and manages. Cheaper, faster models do the tasks. They can come from different tools.",
             ));
-            let team: Vec<String> = std::iter::once(&*form.chief)
-                .chain(form.workers.split(','))
-                .map(|m| m.trim().to_owned())
-                .collect();
-            let chiefs = model_picker(
-                app,
-                false,
-                vec![form.chief.trim().to_owned()],
-                &team,
-                Message::FormChief,
-            );
-            let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
-            let workers = model_picker(
-                app,
-                true,
-                picked.iter().map(|s| s.to_string()).collect(),
-                &team,
-                Message::FormToggleWorker,
-            );
+            if form.show_models {
+                let team: Vec<String> = std::iter::once(&*form.chief)
+                    .chain(form.workers.split(','))
+                    .map(|m| m.trim().to_owned())
+                    .collect();
+                let chiefs = model_picker(
+                    app,
+                    false,
+                    vec![form.chief.trim().to_owned()],
+                    &team,
+                    Message::FormChief,
+                );
+                let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
+                let workers = model_picker(
+                    app,
+                    true,
+                    picked.iter().map(|s| s.to_string()).collect(),
+                    &team,
+                    Message::FormToggleWorker,
+                );
+                content = content
+                    .push(field(
+                        "Orchestrator and team leads",
+                        "Pick one. It talks to you, writes the plan and manages the GitHub issues.",
+                        chiefs.into(),
+                    ))
+                    .push(field(
+                        "Workers",
+                        "Pick one or more. Team leads choose one per task; the first is the default.",
+                        workers.into(),
+                    ));
+            } else {
+                let mut chief = Row::new().spacing(8).align_y(Center);
+                for spec in ModelSpec::parse(form.chief.trim()) {
+                    chief = chief.push(picked_chip(&spec, None));
+                }
+                let mut workers = Row::new().spacing(8).align_y(Center);
+                for spec in form
+                    .workers
+                    .split(',')
+                    .filter_map(|w| ModelSpec::parse(w.trim()))
+                {
+                    workers = workers.push(picked_chip(&spec, None));
+                }
+                content = content.push(
+                    container(
+                        column![
+                            row![
+                                icon(Icon::CheckCircle, 17.0, GREEN),
+                                text("Recommended team").size(15).font(bold())
+                            ]
+                            .spacing(8)
+                            .align_y(Center),
+                            text("A good balance of quality, speed and cost. You can change it later in Settings.")
+                                .size(12)
+                                .color(MUTED),
+                            row![text("Plans and manages").size(13).color(MUTED).width(150), chief]
+                                .spacing(8)
+                                .align_y(Center),
+                            row![text("Does the tasks").size(13).color(MUTED).width(150), workers]
+                                .spacing(8)
+                                .align_y(Center),
+                            button(text("Change models").size(13).color(VIOLET))
+                                .padding([4, 0])
+                                .style(ghost(false))
+                                .on_press(Message::FormShowModels),
+                        ]
+                        .spacing(10),
+                    )
+                    .padding(16)
+                    .width(Fill)
+                    .style(panel(PANEL, LINE, 12.0)),
+                );
+            }
             content = content
-                .push(field(
-                    "Orchestrator and team leads",
-                    "Pick one. It talks to you, writes the plan and manages the GitHub issues.",
-                    chiefs.into(),
-                ))
-                .push(field(
-                    "Workers",
-                    "Pick one or more. Team leads choose one per task; the first is the default.",
-                    workers.into(),
-                ))
                 .push(setting(
                     "Full access",
                     "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",

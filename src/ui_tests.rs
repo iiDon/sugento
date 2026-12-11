@@ -485,3 +485,45 @@ fn columns_are_moved_and_removed_by_hand() {
     assert_eq!(gone.len(), start.len() - 1);
     assert!(!gone.contains(&"New column".to_owned()));
 }
+
+/// Opens the setup on the Team step with a repo that passes.
+fn team_step() -> App {
+    let mut app = test_app();
+    let _ = app.update(Message::NewProject);
+    let form = app.form.as_mut().unwrap();
+    form.step = 2;
+    form.checks = vec![crate::setup::RepoCheck::Good("a/b".to_owned())];
+    app
+}
+
+#[test]
+fn setup_next_works_with_the_recommended_team_untouched() {
+    let mut app = team_step();
+    interact(&mut app, |screen| {
+        screen.find("Recommended team").expect("the summary");
+        screen.click("Next").expect("the Next button");
+    });
+    // Next moved on; the team was not touched.
+    let form = app.form.as_ref().unwrap();
+    assert_eq!(form.step, 3);
+    assert!(!form.show_models);
+    assert_eq!(form.chief, "claude:fable");
+    assert_eq!(form.workers, "claude:haiku, claude:sonnet");
+}
+
+#[test]
+fn setup_change_models_opens_the_pickers_and_a_choice_is_saved() {
+    let mut app = team_step();
+    interact(&mut app, |screen| {
+        screen.click("Change models").expect("the link");
+    });
+    assert!(app.form.as_ref().unwrap().show_models);
+    // The worker chips are now clickable; drop one by message as a click would.
+    let _ = app.update(Message::FormToggleWorker("codex".to_owned()));
+    interact(&mut app, |screen| {
+        screen.find("Workers").expect("the worker picker");
+    });
+    let form = app.form.as_ref().unwrap();
+    assert_eq!(form.workers, "claude:haiku, claude:sonnet, codex");
+    assert!(form.touched);
+}
