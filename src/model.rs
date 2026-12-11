@@ -92,6 +92,12 @@ pub struct Entry {
     /// When it was said, in seconds; 0 for messages from older versions.
     #[serde(default)]
     pub at: u64,
+    /// What a reply asked the app to do, in short words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<String>,
+    /// Set on a question to the user, with how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<crate::question::Question>,
 }
 
 fn yes() -> bool {
@@ -144,10 +150,16 @@ pub struct Agent {
     /// The tool calls of the running turn and their results; not saved.
     #[serde(skip)]
     pub rows: Vec<crate::stream::Row>,
+    /// When the running turn started, in seconds.
+    #[serde(skip)]
+    pub turn_started: u64,
     /// The user pressed Stop or cancelled its task. Nothing starts it again
     /// but a message from the user; see `resume::may_start`.
     #[serde(default)]
     pub stopped_by_user: bool,
+    /// Its last turn ended without any action.
+    #[serde(default)]
+    pub silent: bool,
     #[serde(default)]
     pub resume: crate::resume::Resume,
 }
@@ -176,7 +188,9 @@ impl Agent {
             turn_text: String::new(),
             live: String::new(),
             rows: Vec::new(),
+            turn_started: 0,
             stopped_by_user: false,
+            silent: false,
             resume: Default::default(),
         }
     }
@@ -186,6 +200,8 @@ impl Agent {
             who,
             text: text.into(),
             at: now(),
+            chips: Vec::new(),
+            question: None,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {
@@ -317,6 +333,13 @@ pub struct Card {
     /// Events the lead and the orchestrator already heard about.
     #[serde(default)]
     pub told: Vec<String>,
+}
+
+impl Card {
+    /// The worker's task is over: it said `done`, or sent its report.
+    pub fn is_finished(&self) -> bool {
+        self.done || self.finished == Some(true)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

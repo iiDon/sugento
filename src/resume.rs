@@ -401,7 +401,7 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
             && agent.resume.nudges < MAX_NUDGES
             && project.cards.iter().any(|card| {
                 card.worker == agent.id
-                    && !card.done
+                    && !card.is_finished()
                     && !card.merged
                     && card.pr.is_none()
                     // Never push on a worker that asked the user something.
@@ -594,6 +594,28 @@ mod tests {
         project.agent_mut(id).unwrap().inbox.clear();
         started(&mut project, id, &[], &["[from lead] task".to_owned()]);
         (project, id, card)
+    }
+
+    #[test]
+    fn a_finished_worker_is_never_nudged() {
+        // How the card finished, and the nudges an idle worker then gets.
+        let cases: [(fn(&mut crate::model::Card), u32); 3] = [
+            (|c| c.finished = Some(false), 1),
+            (|c| c.finished = Some(true), 0),
+            (|c| c.done = true, 0),
+        ];
+        for (finish, nudges) in cases {
+            let (mut project, id, card) = working();
+            let agent = project.agent_mut(id).unwrap();
+            agent.ready = true;
+            agent.inbox.clear();
+            finish(project.cards.iter_mut().find(|c| c.id == card).unwrap());
+            tick(&mut project, NOW, 0);
+            tick(&mut project, NOW + IDLE_LIMIT, 0);
+            let agent = project.agent(id).unwrap();
+            assert_eq!(agent.resume.nudges, nudges);
+            assert_eq!(agent.inbox.len(), nudges as usize);
+        }
     }
 
     fn needs_user(project: &Project, id: AgentId, card: u64) -> (bool, bool) {
