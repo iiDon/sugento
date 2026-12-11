@@ -1408,7 +1408,14 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     } else {
         body.into()
     };
-    column![header, hline(), body]
+    // What the last scheduled check saw, above the boards.
+    let check: El<'a> = match app.state.current.and_then(|pi| app.watch.line(pi)) {
+        Some(line) if app.page == Page::Board => container(text(line).size(12).color(MUTED))
+            .padding([4, 16])
+            .into(),
+        _ => column![].into(),
+    };
+    column![header, hline(), check, body]
         .width(Fill)
         .height(Fill)
         .into()
@@ -3882,6 +3889,16 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Workers at the same time, whole project",
                 "The top limit for all repos together. The orchestrator and leads are not counted and never wait. A lower number is gentler on your usage limits.",
                 stepper(project.max_running.to_string(), Message::Parallel),
+            ),
+            setting(
+                "Orchestrator checks the leads",
+                "Every this many minutes. The app looks for free and wakes the orchestrator only if something needs action. 0 turns it off.",
+                stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck),
+            ),
+            setting(
+                "Leads check their workers",
+                "Every this many minutes, in the same way. 0 turns it off.",
+                stepper(project.lead_check_minutes.to_string(), Message::LeadCheck),
             ),
             setting(
                 "Decisions",
