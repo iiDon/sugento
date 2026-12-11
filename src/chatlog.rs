@@ -154,6 +154,7 @@ mod tests {
 
     fn entry(who: Who, text: &str, at: u64) -> Entry {
         Entry {
+            id: 0,
             who,
             text: text.to_owned(),
             at,

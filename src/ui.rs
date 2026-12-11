@@ -4490,6 +4490,8 @@ fn message_view<'a>(
     }
 }
 
+pub mod chat;
+
 /// How many of the newest entries the chat shows.
 pub const CHAT_SHOWN: usize = 120;
 
@@ -4579,140 +4581,85 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
     let entries = &agent.transcript[skip..];
     // What the agent is writing right now, without its action block.
-    let live = agent
-        .live
-        .split("```sugento")
-        .next()
-        .unwrap_or_default()
-        .trim();
-    let mut log = Column::new().spacing(14).padding(PAD);
-    if entries.is_empty() {
-        let help = if is_chief {
-            "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests."
-        } else {
-            "No messages yet. Write below to talk to this agent directly."
-        };
-        log = log.push(
-            column![
-                icon(Icon::Chat, 22.0, VIOLET),
-                text(help).size(13).color(MUTED)
-            ]
-            .spacing(12),
-        );
-    }
-    // The tool calls of the running turn are the last steps of the chat.
-    let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
-    let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
-    let mut index = 0;
-    // The finished turns show their answer; the rest is behind one row each.
-    let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
-    let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
-    while index < entries.len() {
-        if let Some(first) = folds[index] {
-            let key = (skip + first) | chatlog::TURN;
-            if first == index {
-                let hidden: Vec<&Entry> = entries
-                    .iter()
-                    .zip(&folds)
-                    .filter(|(_, fold)| **fold == Some(first))
-                    .map(|(entry, _)| entry)
-                    .collect();
-                let toggle = Message::ToggleSteps(agent.id, key);
-                log = log.push(turn_fold(&hidden, opened(key), toggle));
+    let live = chat::live_text(agent);
+    // The lines around the messages: the same with the new rows.
+    let help = entries.is_empty().then_some(if is_chief {
+        "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests."
+    } else {
+        "No messages yet. Write below to talk to this agent directly."
+    });
+    let (above, below) = chat::extras(app, agent, &status, &speaker, help);
+    let log: El<'a> = if let Some(view) = &app.chat_rows {
+        chat::log(app, view, agent, &speaker, above, below)
+    } else {
+        let mut log = Column::new().spacing(14).padding(PAD).extend(above);
+        // The tool calls of the running turn are the last steps of the chat.
+        let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
+        let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
+        let mut index = 0;
+        // The finished turns show their answer; the rest is behind one row each.
+        let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
+        let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
+        while index < entries.len() {
+            if let Some(first) = folds[index] {
+                let key = (skip + first) | chatlog::TURN;
+                if first == index {
+                    let hidden: Vec<&Entry> = entries
+                        .iter()
+                        .zip(&folds)
+                        .filter(|(_, fold)| **fold == Some(first))
+                        .map(|(entry, _)| entry)
+                        .collect();
+                    let toggle = Message::ToggleSteps(agent.id, key);
+                    log = log.push(turn_fold(&hidden, opened(key), toggle));
+                }
+                if !opened(key) {
+                    steps_left -= usize::from(entries[index].who == Who::Tool);
+                    index += 1;
+                    continue;
+                }
             }
-            if !opened(key) {
-                steps_left -= usize::from(entries[index].who == Who::Tool);
+            if entries[index].who == Who::Tool {
+                let from = index;
+                while index < entries.len()
+                    && entries[index].who == Who::Tool
+                    && folds[index] == folds[from]
+                {
+                    index += 1;
+                }
+                let running = agent.busy && index == entries.len() && live.is_empty();
+                let key = (agent.id, skip + from);
+                steps_left -= index - from;
+                log = log.push(steps(
+                    app,
+                    &entries[from..index],
+                    &rows[..rows.len().saturating_sub(steps_left)],
+                    running,
+                    app.steps_open.contains(&key),
+                    Message::ToggleSteps(key.0, key.1),
+                ));
+            } else {
+                let entry = &entries[index];
+                let key = (skip + index) | chatlog::MORE;
+                log = log.push(match &entry.question {
+                    Some(asked) => question_card(&app.texts, agent.id, entry, asked, &speaker),
+                    None => message_view(
+                        &app.texts,
+                        entry,
+                        &speaker,
+                        opened(key),
+                        Message::ToggleSteps(agent.id, key),
+                    ),
+                });
                 index += 1;
-                continue;
             }
         }
-        if entries[index].who == Who::Tool {
-            let from = index;
-            while index < entries.len()
-                && entries[index].who == Who::Tool
-                && folds[index] == folds[from]
-            {
-                index += 1;
-            }
-            let running = agent.busy && index == entries.len() && live.is_empty();
-            let key = (agent.id, skip + from);
-            steps_left -= index - from;
-            log = log.push(steps(
-                app,
-                &entries[from..index],
-                &rows[..rows.len().saturating_sub(steps_left)],
-                running,
-                app.steps_open.contains(&key),
-                Message::ToggleSteps(key.0, key.1),
-            ));
-        } else {
-            let entry = &entries[index];
-            let key = (skip + index) | chatlog::MORE;
-            log = log.push(match &entry.question {
-                Some(asked) => question_card(&app.texts, agent.id, entry, asked, &speaker),
-                None => message_view(
-                    &app.texts,
-                    entry,
-                    &speaker,
-                    opened(key),
-                    Message::ToggleSteps(agent.id, key),
-                ),
-            });
-            index += 1;
-        }
-    }
-    if agent.busy {
-        if !live.is_empty() {
-            log =
-                log.push(column![byline(Icon::Cpu, speaker.clone(), GREEN), rich(live)].spacing(6));
-        }
-        let doing = if !live.is_empty() {
-            "Writing".to_owned()
-        } else if agent.activity.is_empty() {
-            "Thinking".to_owned()
-        } else {
-            agent.activity.clone()
-        };
-        log = log.push(
-            row![typing(app, BLUE), text(doing).size(12).color(BLUE)]
-                .spacing(9)
-                .align_y(Center),
-        );
-    } else if matches!(agent.role, Role::Worker { .. })
-        && agent.ready
-        && !agent.inbox.is_empty()
-        && crate::resume::may_start(agent)
-    {
-        log = log.push(
-            row![
-                icon(Icon::Clock, 13.0, MUTED),
-                text("Waiting for a free worker slot").size(12).color(MUTED)
-            ]
-            .spacing(8)
-            .align_y(Center),
-        );
-    }
-    if matches!(
-        status,
-        Status::Failed(_)
-            | Status::StoppedEarly(_)
-            | Status::StoppedByUser
-            | Status::Paused { .. }
-            | Status::Closed
-    ) {
-        log = log.push(
-            column![
-                text(status.text(offset()))
-                    .size(12)
-                    .color(status_color(&status)),
-                button(labeled(Icon::Refresh, "Retry", BLUE))
-                    .padding([6, 10])
-                    .style(ghost(true))
-                    .on_press(Message::Retry(agent.id)),
-            ]
-            .spacing(8),
-        );
-    }
+        scrollable(log.extend(below))
+            .height(Fill)
+            .width(Fill)
+            .anchor_bottom()
+            .into()
+    };
 
     // One-click starters, so an empty box is never a dead end.
     let starters: &[&str] = if is_chief {
@@ -4829,7 +4776,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         container(tabs.wrap()).padding([8, 14]),
         hline(),
-        scrollable(log).height(Fill).width(Fill).anchor_bottom(),
+        log,
         hline(),
         container(foot).padding(14),
     ];
