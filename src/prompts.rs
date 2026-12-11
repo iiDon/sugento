@@ -14,6 +14,7 @@ Actions:
 - {"do":"tell","to":"<address>","text":"..."}  send a message to any agent
 - {"do":"report","text":"..."}  send an important report to the one you report to
 - {"do":"ask_user","text":"..."}  a decision only the human can make; add "options":["...","..."] to offer fixed answers
+- {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed)
 
 Rules:
 - Messages reach you as `[from <address>] text`.
@@ -62,6 +63,21 @@ pub fn preamble(project: &Project, agent: &Agent) -> String {
     )
 }
 
+/// All a reviewer turn is told. It starts a chat of its own, so it has not
+/// seen how the pull request was written.
+pub fn reviewer(number: u64, issue: Option<u64>) -> String {
+    let task = issue
+        .map(|issue| format!(" and the task, `gh issue view {issue}`"))
+        .unwrap_or_default();
+    format!(
+        "You review pull request #{number} for a desktop app called Sugento. You did not write it.
+Read only `gh pr diff {number}`{task}. Do not read other files, run tests, edit, commit, push or merge.
+Look for real problems: bugs, missing parts of the task, unsafe changes. Not style or taste.
+Post your review once with `gh pr review {number} --comment --body \"...\"`: your findings, each with its file and line, or exactly \"No findings\".
+Then end your reply with the same findings, short, and as the very last line `VERDICT: CLEAN` or `VERDICT: FINDINGS`. Then end your turn: never wait for checks or for the author."
+    )
+}
+
 /// What Autopilot adds to a role. `Ask me` adds nothing.
 fn autopilot(role: &Role) -> String {
     let own = match role {
@@ -73,13 +89,12 @@ fn autopilot(role: &Role) -> String {
 ",
         Role::Lead { .. } => "\
 - Keep the worker slots full: while work is waiting, start the next task as soon as a slot is free.
-- Every pull request is reviewed by an agent that did not write it: you, or another worker you ask. All agents share one GitHub account, so post the review with `gh pr review --comment`.
-- Merge with `gh pr merge --squash` when the checks are green (`gh pr checks`) and the review is clean. If checks are still running, end your turn and merge on a later one. The author never reviews or merges their own pull request.
+- The app has each worker's pull request reviewed and merges it when the review is clean and the checks are green. Do not review or merge those, and do not ask a worker to. The author never reviews or merges their own pull request.
 - A task that failed twice: park it (say why in a comment on its issue) and move on to the next one.
 ",
         Role::Worker { .. } => "\
 - Make design choices yourself and name them in your pull request.
-- Never review or merge your own pull request. When asked to review another worker's, post the review with `gh pr review --comment`, and merge it with `gh pr merge --squash` if its checks are green and the review is clean. If checks are still running, say so to your lead and end your turn.
+- Never review or merge a pull request: the app does both. Its review findings reach you as a message.
 - If something failed twice, stop retrying and report it to your lead, who parks the task and moves on.
 ",
     };
@@ -234,6 +249,7 @@ fn worker(project: &Project, repo: usize, card: u64) -> String {
         "## Your role: worker in the repo `{repo_name}`\n\
 You are in your own git worktree, already on the branch `{branch}`. Stay inside this folder. You report to `{lead}`.\n\
 Do exactly the one task you are given:\n\
+Show your progress on your card, so it never looks stuck: before you start, set 3 to 6 short steps with `set_steps`, the first one `doing`; as you finish each, mark it `done` and the next `doing` with `update_step`. Send each change in a `sugento` block in the middle of your work, not only at the end: it shows at once.\n\
 1. Make the change. Keep it small and focused. Run the project's tests or checks if they exist.\n\
 2. Commit, then `git push -u origin {branch}`.\n\
 3. Open a pull request with `gh pr create` (clear title and a short body). If your task names an issue, put `Closes #N` in the body so merging closes the issue.\n\

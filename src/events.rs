@@ -208,8 +208,10 @@ mod tests {
             merged: false,
             closed: false,
             reopen_issue: false,
+            review: Default::default(),
             told: Vec::new(),
             metrics: Default::default(),
+            design: Default::default(),
         }];
         project
     }

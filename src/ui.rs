@@ -8,6 +8,7 @@ use iced::widget::{
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
 use crate::add_repo::RepoLine;
+use crate::card_design::{self, StepState};
 use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
@@ -1085,6 +1086,52 @@ fn lead_x(project: &Project, shown: &[usize], index: usize, width: f32, board_wi
 /// Every card is this tall, so the place of each one is known and sparks
 /// can fly exactly from and to it.
 const CARD_H: f32 = 151.0;
+/// The progress part of a card with steps: a bar and the current step.
+const STEPS_H: f32 = 34.0;
+
+/// A card with steps is taller by its progress part.
+fn card_h(item: &Card) -> f32 {
+    CARD_H + steps_h(item)
+}
+
+fn steps_h(item: &Card) -> f32 {
+    if item.design.steps.is_empty() {
+        0.0
+    } else {
+        STEPS_H
+    }
+}
+
+/// One piece of the bar for each step, and "Step 3 of 5: Writing tests".
+fn steps_line<'a>(item: &'a Card, accent: Color) -> El<'a> {
+    let steps = &item.design.steps;
+    let mut bar = Row::new().spacing(z(3.0));
+    for step in steps {
+        let color = match step.state {
+            StepState::Done => GREEN,
+            StepState::Doing => accent,
+            StepState::Failed => RED,
+            StepState::Skipped => MUTED,
+            StepState::Todo => LINE,
+        };
+        bar = bar.push(
+            container(Space::new())
+                .width(Fill)
+                .height(z(4.0))
+                .style(panel(color, color, 2.0)),
+        );
+    }
+    let now = text(card_design::current(steps))
+        .size(z(12.0))
+        .color(TEXT)
+        .wrapping(text::Wrapping::None);
+    container(column![bar, container(now).width(Fill).clip(true)].spacing(z(6.0)))
+        .padding([0.0, z(12.0)])
+        .height(z(STEPS_H))
+        .clip(true)
+        .into()
+}
+
 /// Lanes do not grow wider than this; wider cards only waste room.
 const MAX_LANE: f32 = 330.0;
 /// Lanes are at least this tall.
@@ -1146,7 +1193,7 @@ fn opened(app: &App, card: u64) -> f32 {
 /// How tall a lane item is right now.
 fn item_height(app: &App, id: u64, item: &Item) -> f32 {
     match item {
-        Item::Card(_) => opened(app, id) * CARD_H,
+        Item::Card(card) => opened(app, id) * card_h(card),
         // The place stays open while the card shrinks and its spark
         // leaves, then closes.
         Item::Gone(_, t, how) => {
@@ -1194,15 +1241,18 @@ fn slot_of(
         .map(|(id, item)| item_height(app, *id, item) + 10.0)
         .sum();
     let y = top + 45.0 + 12.0 + above - app.lane_offset(repo, lane);
+    let height = card
+        .and_then(|id| project.cards.iter().find(|c| c.id == id))
+        .map_or(CARD_H, card_h);
     // Not when the place is scrolled out of the lane's window.
-    if y + CARD_H / 2.0 < top + 45.0 || y + CARD_H / 2.0 > top + lane_h {
+    if y + height / 2.0 < top + 45.0 || y + height / 2.0 > top + lane_h {
         return None;
     }
     Some(iced::Rectangle {
         x: place * (board_width + GAP) + 1.0 + at as f32 * (lane_width + 1.0) + 12.0,
         y,
         width: lane_width - 24.0,
-        height: CARD_H,
+        height,
     })
 }
 
@@ -1264,7 +1314,7 @@ fn sparks(
             continue;
         };
         all.push(Spark {
-            from: iced::Point::new(start.x + start.width / 2.0, start.y + CARD_H / 2.0),
+            from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
             plug: None,
             slot,
             fly,
@@ -2484,14 +2534,19 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .sum();
             let y = PLAIN_HEAD + 1.0 / z(1.0) + 12.0 + above;
             // Not when the place is below the window.
-            if y + CARD_H / 2.0 > size.height / z(1.0) {
+            let height = project
+                .cards
+                .iter()
+                .find(|c| c.id == card)
+                .map_or(CARD_H, card_h);
+            if y + height / 2.0 > size.height / z(1.0) {
                 return None;
             }
             Some(iced::Rectangle {
                 x: place * (lane_width + 1.0 / z(1.0)) + 12.0,
                 y,
                 width: lane_width - 24.0,
-                height: CARD_H,
+                height,
             })
         };
         let mut flying = Vec::new();
@@ -2503,7 +2558,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 continue;
             };
             flying.push(Spark {
-                from: iced::Point::new(start.x + start.width / 2.0, start.y + CARD_H / 2.0),
+                from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
                 plug: None,
                 slot: end,
                 fly,
@@ -2721,15 +2776,11 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
 
     // Who has the ball? A spinner means the agents are still on it, so the
     // user knows nobody is waiting for them.
-    let lead_busy = project.lead_of(item.repo).is_some_and(|lead| lead.busy);
-    let worker_busy = project.agent(item.worker).is_some_and(|a| a.busy);
     let ready = item.kind == Lane::Ready;
-    let reviewing = ready && (lead_busy || worker_busy);
-    let label: String = if reviewing {
-        "Lead is reviewing".to_owned()
-    } else if ready && item.pr.is_some() {
-        // The Merge button says it all; the room goes to the numbers.
-        String::new()
+    let reviewing = item.review.running;
+    let label: String = if reviewing || ready && item.pr.is_some() {
+        // The app's review of the pull request, in a word.
+        item.review.word().to_owned()
     } else if matches!(state, Status::Working { .. } | Status::Paused { .. }) {
         // Short enough for a card, with the time that matters.
         state.card_text(offset())
@@ -2899,17 +2950,21 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             (top, foot)
         }
     };
-    let body = column![
-        container(top).padding(z(12.0)).height(Fill).clip(true),
-        rule::horizontal(1).style(move |theme| rule::Style {
+    let mut body = column![container(top).padding(z(12.0)).height(Fill).clip(true)];
+    if !item.design.steps.is_empty() {
+        body = body.push(steps_line(item, accent));
+    }
+    let body = body
+        .push(rule::horizontal(1).style(move |theme| rule::Style {
             color: divider,
             ..line(theme)
-        }),
-        container(foot)
-            .padding([z(4.0), z(12.0)])
-            .height(z(36.0))
-            .align_y(Center),
-    ];
+        }))
+        .push(
+            container(foot)
+                .padding([z(4.0), z(12.0)])
+                .height(z(36.0))
+                .align_y(Center),
+        );
 
     // A working card breathes; a card that just arrived or moved is lit.
     let pulse = if working {
@@ -2921,7 +2976,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let glow = app.glow(item.id) * reveal;
     let face = button(body)
         .width(Fill)
-        .height(z(CARD_H))
+        .height(z(card_h(item)))
         .padding(z(0.0))
         .style(card(
             item.kind,
@@ -2934,7 +2989,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let open = opened(app, item.id);
     if open < 1.0 {
         container(face)
-            .height(Length::Fixed(z(open * CARD_H)))
+            .height(Length::Fixed(z(open * card_h(item))))
             .clip(true)
             .into()
     } else {
