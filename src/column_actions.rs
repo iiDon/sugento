@@ -3,12 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{BoardColumn, Kind, Project};
+use crate::model::{AgentId, BoardColumn, Kind, Project, Suggested};
 
 /// Most columns a board may have, not counting the one for merged work.
 const MAX: usize = 8;
 const NAME: usize = 24;
 const MEANING: usize = 90;
+const WHY: usize = 200;
+/// Unanswered suggestions one lead may have.
+const OPEN: usize = 2;
+/// Suggestions remembered.
+const KEPT: usize = 32;
 /// Invalid first sets after which the app makes the columns itself.
 const TRIES: u8 = 2;
 
@@ -412,18 +417,61 @@ pub fn reset(project: &mut Project) {
     replace(project, list);
 }
 
-/// `suggest_column`: a lead's idea as mail for the orchestrator.
-pub fn suggestion(spec: &Spec, why: &str) -> Result<String, String> {
-    if spec.name.trim().is_empty() || why.trim().is_empty() {
-        return Err("a suggestion needs a `name` and a `why`.".to_owned());
+/// `suggest_column`: a lead's idea as mail for the orchestrator. The same
+/// name is taken once, and a lead waits for an answer after `OPEN` ideas.
+pub fn suggest(
+    project: &mut Project,
+    lead: AgentId,
+    spec: &Spec,
+    why: &str,
+    plain: bool,
+) -> Result<String, String> {
+    let (name, meaning, kind) = read(spec, plain)?;
+    let why = why.trim();
+    if why.is_empty() || why.chars().count() >= WHY {
+        return Err(format!(
+            "a suggestion needs a `why` under {WHY} characters."
+        ));
     }
-    Ok(format!(
-        "I suggest a column `{}` (kind: {}): {} Why: {} Add it with `add_column`, or answer me with a short no and the reason.",
-        spec.name.trim(),
-        spec.kind.trim(),
-        spec.meaning.trim(),
-        why.trim()
-    ))
+    taken(project, &name, None)?;
+    // A name that became a column may be suggested again once it is gone.
+    let columns = &project.columns;
+    project
+        .suggested
+        .retain(|s| !columns.iter().any(|c| same_name(&c.name, &s.name)));
+    if project.suggested.iter().any(|s| same_name(&s.name, &name)) {
+        return Err(format!("`{name}` was suggested before."));
+    }
+    let open = project
+        .suggested
+        .iter()
+        .filter(|s| s.lead == lead && !s.answered)
+        .count();
+    if open >= OPEN {
+        return Err(format!(
+            "you have {OPEN} suggestions without an answer; wait for the orchestrator."
+        ));
+    }
+    let mail = format!(
+        "I suggest a column `{name}` (kind: {}): {meaning} Why: {why} Add it with `add_column`, or answer me with a short no and the reason.",
+        kind_word(kind)
+    );
+    project.suggested.push(Suggested {
+        lead,
+        name,
+        answered: false,
+    });
+    if project.suggested.len() > KEPT {
+        project.suggested.remove(0);
+    }
+    Ok(mail)
+}
+
+/// The orchestrator wrote to this lead: its open suggestions are answered.
+pub fn answered(project: &mut Project, lead: AgentId) {
+    for suggested in &mut project.suggested {
+        suggested.answered |= suggested.lead == lead;
+    }
 }
 
 /// Tells the team leads what the columns are now, with their next message:
@@ -701,9 +749,37 @@ mod tests {
 
     #[test]
     fn a_suggestion_says_why() {
-        let mail = suggestion(&spec("Releasing", "done"), "Releases take an hour.").unwrap();
+        let mut project = set_up();
+        let idea = spec("Releasing", "done");
+        let mail = suggest(&mut project, 7, &idea, "Releases take an hour.", false).unwrap();
         assert!(mail.contains("`Releasing` (kind: done)") && mail.contains("take an hour"));
-        assert!(suggestion(&spec("Releasing", "done"), " ").is_err());
+    }
+
+    #[test]
+    fn a_bad_or_repeated_suggestion_is_refused() {
+        let mut project = set_up();
+        let mut ask = |lead, spec: &Spec, why: &str| suggest(&mut project, lead, spec, why, false);
+        let long = "x".repeat(200);
+        assert!(ask(7, &spec("Releasing", "done"), " ").is_err());
+        assert!(ask(7, &spec("Releasing", "done"), &long).is_err());
+        assert!(ask(7, &spec(&long, "done"), "why").is_err());
+        assert!(ask(7, &spec("Releasing", ""), "why").is_err());
+        assert!(ask(7, &spec("Releasing", "later"), "why").is_err());
+        assert!(ask(7, &spec("writing code", "done"), "why").is_err());
+        let wordy = Spec {
+            meaning: long.clone(),
+            ..spec("Releasing", "done")
+        };
+        assert!(ask(7, &wordy, "why").is_err());
+
+        ask(7, &spec("Releasing", "done"), "why").unwrap();
+        assert!(ask(8, &spec("releasing", "done"), "why").is_err());
+        ask(7, &spec("Designing", "working"), "why").unwrap();
+        assert!(ask(7, &spec("Writing docs", "working"), "why").is_err());
+        // Another lead has its own limit, and an answer frees this one.
+        ask(8, &spec("Writing docs", "working"), "why").unwrap();
+        answered(&mut project, 7);
+        suggest(&mut project, 7, &spec("Measuring", "working"), "why", false).unwrap();
     }
 
     #[test]

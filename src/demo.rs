@@ -256,6 +256,7 @@ pub fn state() -> State {
         bad_column_sets: 0,
         profile: Default::default(),
         last_column_id: 0,
+        suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
     };

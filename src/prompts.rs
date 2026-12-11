@@ -211,7 +211,7 @@ Repos:\n{repos}",
 /// How a team lead asks for a column.
 const LEAD_COLUMNS: &str = "
 ## The board
-The orchestrator owns the columns; you keep every card in the column that matches its real status. A card must never look stuck: long tasks show steps. If one is missing, ask: {\"do\":\"suggest_column\",\"name\":\"Releasing\",\"meaning\":\"The release is being built.\",\"kind\":\"done\",\"why\":\"one line\"}. Kinds: needs-user, working, review, done.
+The orchestrator owns the columns; you keep every card in the column that matches its real status. A card must never look stuck: long tasks show steps. If one is missing, ask: {\"do\":\"suggest_column\",\"name\":\"Releasing\",\"meaning\":\"The release is being built.\",\"kind\":\"done\",\"why\":\"one short line\"}. Kinds: needs-user, working, review, done.
 ";
 
 fn lead(project: &Project, repo: usize) -> String {
