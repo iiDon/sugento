@@ -7,11 +7,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
-
 /// This program's version.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const LATEST: &str = "https://api.github.com/repos/iiDon/sugento/releases/latest";
+/// This address forwards to the page of the newest release, whose address
+/// ends in its version. Unlike GitHub's API it has no hourly limit.
+const LATEST: &str = "https://github.com/iiDon/sugento/releases/latest";
+const DOWNLOAD: &str = "https://github.com/iiDon/sugento/releases/download";
 /// Where a person can get a release by hand.
 pub const PAGE: &str = "https://sugento.dev/#download";
 /// The file of a release that is the Windows program itself.
@@ -50,12 +51,13 @@ pub fn newer(candidate: &str, current: &str) -> bool {
     numbers(candidate) > numbers(current)
 }
 
-/// Asks GitHub for the latest release. `None` when there is nothing newer,
-/// or when GitHub could not be reached.
-pub fn check() -> Option<Release> {
+/// Asks GitHub for the latest release. `Ok(None)` when there is nothing
+/// newer; an error when GitHub could not be reached.
+pub fn check() -> Result<Option<Release>, String> {
+    const UNREACHABLE: &str = "Could not reach GitHub. Check the connection and try again.";
     let output = quiet("curl")
         .args([
-            "-sL",
+            "-sI",
             "--max-time",
             "20",
             "-H",
@@ -63,27 +65,27 @@ pub fn check() -> Option<Release> {
             LATEST,
         ])
         .output()
-        .ok()?;
-    let answer: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let version = answer["tag_name"].as_str()?.trim_start_matches('v');
+        .map_err(|_| UNREACHABLE.to_owned())?;
+    let headers = String::from_utf8_lossy(&output.stdout);
+    let version = headers
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().starts_with("location:"))
+        .find_map(|line| line.trim().rsplit_once("/tag/v"))
+        .map(|(_, version)| version.trim().to_owned())
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| UNREACHABLE.to_owned())?;
     // `SUGENTO_UPDATE_TEST` makes any release count as newer, to try the
     // update without waiting for a real one.
     let forced = std::env::var_os("SUGENTO_UPDATE_TEST").is_some();
-    if !forced && !newer(version, CURRENT) {
-        return None;
+    if !forced && !newer(&version, CURRENT) {
+        return Ok(None);
     }
-    let zip = answer["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|asset| asset["name"] == ASSET)
-        .and_then(|asset| asset["browser_download_url"].as_str())
-        .filter(|_| cfg!(windows))
-        .unwrap_or_default();
-    Some(Release {
-        version: version.to_owned(),
-        zip: zip.to_owned(),
-    })
+    let zip = if cfg!(windows) {
+        format!("{DOWNLOAD}/v{version}/{ASSET}")
+    } else {
+        String::new()
+    };
+    Ok(Some(Release { version, zip }))
 }
 
 /// Turns a file or program error into a sentence.

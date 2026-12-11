@@ -214,11 +214,12 @@ fn main() -> iced::Result {
     // `sugento --self-update` updates without opening the window.
     if std::env::args().any(|arg| arg == "--self-update") {
         match update::check() {
-            Some(release) => match update::install(&release, false) {
+            Ok(Some(release)) => match update::install(&release, false) {
                 Ok(()) => println!("Updated to {}.", release.version),
                 Err(error) => println!("Update failed: {error}"),
             },
-            None => println!("Sugento {} is the latest version.", update::CURRENT),
+            Ok(None) => println!("Sugento {} is the latest version.", update::CURRENT),
+            Err(error) => println!("{error}"),
         }
         return Ok(());
     }
@@ -447,7 +448,7 @@ pub enum Message {
     /// The model search changed.
     ModelSearch(String),
     /// The look for a newer release came back.
-    UpdateFound(Option<update::Release>),
+    UpdateFound(Result<Option<update::Release>, String>),
     /// Look for a newer release now.
     CheckUpdate,
     /// The refresh button: read GitHub again and look for a newer release.
@@ -1580,8 +1581,7 @@ impl App {
                         async {
                             tokio::task::spawn_blocking(update::check)
                                 .await
-                                .ok()
-                                .flatten()
+                                .unwrap_or_else(|_| Err("The check stopped.".to_owned()))
                         },
                         Message::UpdateFound,
                     );
@@ -1804,20 +1804,29 @@ impl App {
                 }
                 self.checking = true;
                 self.checked = false;
+                self.update_error = None;
                 Task::perform(
                     async {
                         tokio::task::spawn_blocking(update::check)
                             .await
-                            .ok()
-                            .flatten()
+                            .unwrap_or_else(|_| Err("The check stopped.".to_owned()))
                     },
                     Message::UpdateFound,
                 )
             }
             Message::UpdateFound(release) => {
+                // A failed look by hand says so; a failed look in the
+                // background stays quiet and keeps what was known.
+                match release {
+                    Ok(release) => {
+                        self.checked = true;
+                        self.update_error = None;
+                        self.update = release;
+                    }
+                    Err(error) if self.checking => self.update_error = Some(error),
+                    Err(_) => {}
+                }
                 self.checking = false;
-                self.checked = true;
-                self.update = release;
                 Task::none()
             }
             Message::UpdateNow => {
