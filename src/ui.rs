@@ -702,7 +702,7 @@ fn project_list(app: &App) -> El<'_> {
             .saturating_sub(if waiting > 0 { 4 } else { 0 } + if many { 2 } else { 0 })
             .max(6);
         let repos = project.repos.len();
-        let sub = cut_title(
+        let sub = cut_cells(
             &format!(
                 "{repos} {} · {tasks} {}",
                 if repos == 1 { "repo" } else { "repos" },
@@ -714,7 +714,7 @@ fn project_list(app: &App) -> El<'_> {
         let mut item = row![
             tile,
             column![
-                text(cut_title(&project.name, room))
+                text(cut_cells(&project.name, room).into_owned())
                     .size(14)
                     .font(bold())
                     .wrapping(text::Wrapping::None),
@@ -783,7 +783,7 @@ fn project_list(app: &App) -> El<'_> {
                     state.scale_alpha(0.4),
                     8.0
                 )),
-                text(cut_title(&repo.name, name_room.saturating_sub(4).max(6)))
+                text(cut_cells(&repo.name, name_room.saturating_sub(4).max(6)).into_owned())
                     .size(13)
                     .font(if picked { bold() } else { iced::Font::DEFAULT })
                     .color(if picked { TEXT } else { MUTED })
@@ -998,39 +998,79 @@ fn side_layout(height: f32, cards: f32, cards_folded: f32) -> SideLayout {
     }
 }
 
+// Card heights in pixels. They are measured once by eye and rounded UP on
+// purpose: a too-big guess only folds the usage card a little early, while a
+// too-small one would squeeze the project list. The test
+// `the_list_keeps_its_minimum_for_every_mix_of_cards` fails if the guesses
+// ever let the list drop under `MIN_LIST`.
+const CARD_GAP: f32 = 10.0;
+const UPDATE_CARD: f32 = 120.0;
+const DEMO_CARD: f32 = 130.0;
+const NOTICE_CARD: f32 = 50.0;
+const MCP_CARD_BASE: f32 = 110.0;
+const MCP_LINE: f32 = 16.0;
+const USAGE_FOLDED: f32 = 34.0;
+const USAGE_HEAD: f32 = 34.0;
+const USAGE_TOOL: f32 = 30.0;
+const USAGE_METER: f32 = 46.0;
+const USAGE_NOTE: f32 = 16.0;
+
+/// What sits under the list, as plain numbers (so the sizes can be tested).
+#[derive(Default, Clone)]
+struct CardsIn {
+    update: bool,
+    demo: bool,
+    notice: bool,
+    /// Lines of each `.mcp.json` waiting for a yes.
+    mcp: Vec<usize>,
+    /// Per tool: its number of meters, and whether it has a note.
+    usage: Vec<(usize, bool)>,
+}
+
 /// A rough height of the cards under the list, whole and with usage folded.
+fn cards_estimate(c: &CardsIn) -> (f32, f32) {
+    let mut both = 0.0;
+    let mut add = |h: f32| both += h + CARD_GAP;
+    if c.update {
+        add(UPDATE_CARD);
+    }
+    if c.demo {
+        add(DEMO_CARD);
+    }
+    for lines in &c.mcp {
+        add(MCP_CARD_BASE + MCP_LINE * (*lines).min(MCP_LINES) as f32);
+    }
+    if c.notice {
+        add(NOTICE_CARD);
+    }
+    if c.usage.is_empty() {
+        return (both, both);
+    }
+    let tools: f32 = c
+        .usage
+        .iter()
+        .map(|(meters, note)| {
+            USAGE_TOOL + USAGE_METER * *meters as f32 + if *note { USAGE_NOTE } else { 0.0 }
+        })
+        .sum();
+    (
+        both + USAGE_HEAD + tools + CARD_GAP,
+        both + USAGE_FOLDED + CARD_GAP,
+    )
+}
+
 fn cards_height(app: &App) -> (f32, f32) {
-    let mut whole = 0.0;
-    let mut folded = 0.0;
-    let mut add = |h: f32| {
-        whole += h + 10.0;
-        folded += h + 10.0;
-    };
-    if app.update.is_some() {
-        add(120.0);
-    }
-    if app.is_demo() {
-        add(130.0);
-    }
-    for (_, ask) in &app.mcp_asks {
-        add(110.0 + 16.0 * ask.lines.len().min(MCP_LINES) as f32);
-    }
-    if app.notice.is_some() {
-        add(50.0);
-    }
-    if !app.usage.is_empty() {
-        let full: f32 = app
+    cards_estimate(&CardsIn {
+        update: app.update.is_some(),
+        demo: app.is_demo(),
+        notice: app.notice.is_some(),
+        mcp: app.mcp_asks.iter().map(|(_, a)| a.lines.len()).collect(),
+        usage: app
             .usage
             .iter()
-            .map(|u| {
-                30.0 + 46.0 * u.meters.len() as f32 + if u.note.is_some() { 16.0 } else { 0.0 }
-            })
-            .sum::<f32>()
-            + 34.0;
-        whole += full + 10.0;
-        folded += 34.0 + 10.0;
-    }
-    (whole, folded)
+            .map(|u| (u.meters.len(), u.note.is_some()))
+            .collect(),
+    })
 }
 
 fn sidebar(app: &App) -> El<'_> {
@@ -1156,6 +1196,60 @@ fn min_board(columns: usize) -> f32 {
 }
 
 /// `title` cut to at most `max` characters, ending in an ellipsis if cut.
+/// How many text cells a character takes: wide characters (CJK, Hangul,
+/// full-width forms, emoji) take two, joiners and marks take none.
+fn cells(c: char) -> usize {
+    match c as u32 {
+        0x200D | 0xFE00..=0xFE0F | 0x0300..=0x036F | 0x1F3FB..=0x1F3FF => 0,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// `title` cut to at most `max` cells, ending in an ellipsis if cut. Never
+/// cuts inside a joined emoji (or a letter with its marks): the whole group
+/// goes.
+fn cut_cells(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    // Groups: a base character plus what joins onto it.
+    let mut groups: Vec<(usize, usize)> = Vec::new(); // (start byte, cells)
+    let mut joined = false;
+    for (at, c) in title.char_indices() {
+        let w = cells(c);
+        if (w == 0 || joined) && !groups.is_empty() {
+            let last = groups.last_mut().unwrap();
+            last.1 = last.1.max(w);
+        } else {
+            groups.push((at, w));
+        }
+        joined = c == '\u{200D}';
+    }
+    let total: usize = groups.iter().map(|g| g.1).sum();
+    if total <= max {
+        return title.into();
+    }
+    let mut used = 0;
+    let mut end = 0;
+    for (at, w) in &groups {
+        if used + w + 1 > max {
+            break;
+        }
+        used += w;
+        end = groups
+            .iter()
+            .find(|g| g.0 > *at)
+            .map_or(title.len(), |g| g.0);
+    }
+    format!("{}\u{2026}", title[..end].trim_end()).into()
+}
+
 fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
     if title.chars().count() <= max {
         return title.into();
@@ -6062,6 +6156,71 @@ mod tests {
                 assert!(h - 350.0 >= MIN_LIST || h - 80.0 >= MIN_LIST);
             }
         }
+    }
+
+    #[test]
+    fn the_list_keeps_its_minimum_for_every_mix_of_cards() {
+        // Every mix of cards, at every height from the smallest window up.
+        for mask in 0..16u32 {
+            for mcp in [0usize, 1, 3, 40] {
+                for usage in [0usize, 1, 2] {
+                    let c = CardsIn {
+                        update: mask & 1 != 0,
+                        demo: mask & 2 != 0,
+                        notice: mask & 4 != 0,
+                        mcp: if mask & 8 != 0 { vec![mcp] } else { vec![] },
+                        usage: vec![(3, true); usage],
+                    };
+                    let (whole, folded) = cards_estimate(&c);
+                    assert!(folded <= whole);
+                    for h in (0..1600).step_by(10) {
+                        let h = h as f32;
+                        match side_layout(h, whole, folded) {
+                            SideLayout::Pinned => assert!(h - whole >= MIN_LIST),
+                            SideLayout::PinnedFolded => assert!(h - folded >= MIN_LIST),
+                            SideLayout::Scroll => assert!(h - folded < MIN_LIST),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_cards_means_the_list_gets_all_the_room() {
+        let (whole, folded) = cards_estimate(&CardsIn::default());
+        assert_eq!((whole, folded), (0.0, 0.0));
+        // Zero or one project: the list needs no more than MIN_LIST.
+        assert_eq!(side_layout(MIN_LIST, whole, folded), SideLayout::Pinned);
+        assert_eq!(
+            side_layout(MIN_LIST - 1.0, whole, folded),
+            SideLayout::Scroll
+        );
+        let lone = CardsIn {
+            demo: true,
+            ..CardsIn::default()
+        };
+        let (whole, folded) = cards_estimate(&lone);
+        assert_eq!(whole, folded);
+        assert_eq!(
+            side_layout(MIN_LIST + whole, whole, folded),
+            SideLayout::Pinned
+        );
+    }
+
+    #[test]
+    fn wide_characters_count_double_and_emoji_groups_stay_whole() {
+        assert_eq!(cut_cells("short", 20), "short");
+        // CJK takes two cells: four of them fit in 8, five do not.
+        assert_eq!(cut_cells("项目项目", 8), "项目项目");
+        assert_eq!(cut_cells("项目项目项", 8), "项目项\u{2026}");
+        // A family emoji joined with joiners is one group: cut before it.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let name = format!("ab{family}");
+        assert_eq!(cut_cells(&name, 3), "ab\u{2026}");
+        assert_eq!(cut_cells(&name, 4), name);
+        // Arabic letters with marks are never split from their marks.
+        assert_eq!(cut_cells("مَشروع", 3).chars().last(), Some('\u{2026}'));
     }
 
     #[test]
