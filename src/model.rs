@@ -98,6 +98,9 @@ pub struct Entry {
     /// Set on a question to the user, with how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<crate::question::Question>,
+    /// Set on the lines of a repo the orchestrator adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_line: Option<crate::add_repo::RepoLine>,
 }
 
 fn yes() -> bool {
@@ -202,6 +205,7 @@ impl Agent {
             at: now(),
             chips: Vec::new(),
             question: None,
+            repo_line: None,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {
