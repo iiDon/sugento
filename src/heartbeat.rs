@@ -208,12 +208,14 @@ fn cards(project: &Project, repo: usize, now: u64, minutes: u32) -> Vec<Finding>
                 && pr.review != "APPROVED"
                 && matches!(card.column, Column::InReview | Column::Ready)
         });
+        // `events` already told the lead about a missing PR or failing checks.
+        let told = !card.told.is_empty() && card.pr.as_ref().is_none_or(|pr| pr.checks_failed > 0);
         if let Some(pr) = review {
             found.push(finding(
                 format!("review:{}", pr.number),
                 format!("PR #{} ({name}) is waiting for review", pr.number),
             ));
-        } else if card.column == Column::NeedsYou {
+        } else if card.column == Column::NeedsYou && !told {
             found.push(finding(
                 format!("idle:{}:{}", card.id, card.label),
                 format!("{name} is idle on \"{}\": {}", card.title, card.label),
@@ -592,6 +594,8 @@ mod tests {
         let found = cards(&project, 0, 1000 + 300, 5);
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[1].key, "review:7");
+        project.cards[0].told = vec!["worker:1 ended its turn without a PR".to_owned()];
+        assert_eq!(cards(&project, 0, 1000 + 300, 5).len(), 1);
     }
 
     #[test]
