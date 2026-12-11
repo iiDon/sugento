@@ -231,6 +231,7 @@ fn the_who_may_call_table() {
         (Tool::MoveCard, true, true, false),
         (Tool::FinishCard, true, true, false),
         (Tool::ReopenCard, true, true, false),
+        (Tool::MoveToThread, true, false, false),
         (Tool::Spawn, false, true, false),
         (Tool::Queue, false, true, false),
         (Tool::RequestReview, false, true, false),

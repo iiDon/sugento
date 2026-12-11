@@ -313,6 +313,8 @@ pub enum Tool {
     MoveCard,
     FinishCard,
     ReopenCard,
+    /// Orchestrator only: the user's latest message is about a card.
+    MoveToThread,
     /// Team lead only: start or plan a worker, and ask for a review.
     Spawn,
     Queue,
@@ -332,7 +334,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 20] = [
+    pub const ALL: [Tool; 21] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -341,6 +343,7 @@ impl Tool {
         Tool::MoveCard,
         Tool::FinishCard,
         Tool::ReopenCard,
+        Tool::MoveToThread,
         Tool::Spawn,
         Tool::Queue,
         Tool::RequestReview,
@@ -365,6 +368,7 @@ impl Tool {
             Tool::MoveCard => "move_card",
             Tool::FinishCard => "finish_card",
             Tool::ReopenCard => "reopen_card",
+            Tool::MoveToThread => "move_to_thread",
             Tool::Spawn => "spawn",
             Tool::Queue => "queue",
             Tool::RequestReview => "request_review",
@@ -394,6 +398,7 @@ impl Tool {
             Tool::MoveCard => Some(Verb::MoveCard),
             Tool::FinishCard => Some(Verb::FinishCard),
             Tool::ReopenCard => Some(Verb::ReopenCard),
+            Tool::MoveToThread => Some(Verb::MoveToThread),
             Tool::Spawn => Some(Verb::Spawn),
             Tool::Queue => Some(Verb::Queue),
             Tool::RequestReview => Some(Verb::RequestReview),
@@ -458,6 +463,11 @@ impl Tool {
                     "reason": {"type": "string", "description": "One line."},
                 }),
                 json!(["card", "column"]),
+            ),
+            Tool::MoveToThread => (
+                "The user's latest message in General is about one card: move it and your answer to that card's thread. Say one line first.",
+                json!({"card": {"type": "integer"}}),
+                json!(["card"]),
             ),
             Tool::FinishCard => (
                 "End a card's task. Its worker is stopped and the card rests in a done column.",

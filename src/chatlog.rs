@@ -172,6 +172,7 @@ mod tests {
             mail: None,
             reply_to: None,
             thread: Default::default(),
+            moved_to: None,
         }
     }
 

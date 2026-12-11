@@ -144,6 +144,18 @@ fn has_words(text: &str, needle: &str) -> bool {
     })
 }
 
+/// What follows the last `@` of a text being written, when that `@` starts a
+/// word: the start of a card's name, for the picker.
+pub fn mention_typed(input: &str) -> Option<(usize, &str)> {
+    let at = input.rfind('@')?;
+    let typed = &input[at + 1..];
+    let word_start = input[..at]
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace);
+    (word_start && !typed.contains('\n') && typed.chars().count() <= 40).then_some((at, typed))
+}
+
 /// The cards that are still open; see `Project::homes`.
 pub struct Homes(std::collections::HashSet<u64>);
 
@@ -209,6 +221,9 @@ pub struct Entry {
     pub reply_to: Option<MailId>,
     #[serde(default, skip_serializing_if = "Thread::is_general")]
     pub thread: Thread,
+    /// Set on the quiet line that says a talk went on in a card's thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -397,6 +412,7 @@ impl Agent {
             mail: None,
             reply_to: None,
             thread: Thread::General,
+            moved_to: None,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {
@@ -879,6 +895,118 @@ impl Project {
                 _ => None,
             }
         })
+    }
+
+    /// The open card an `@` mention names: "@" right before its whole title
+    /// (case does not matter). The longest title wins; two of the same
+    /// length name nothing.
+    pub fn mentioned(&self, text: &str) -> Option<u64> {
+        let lower = text.to_lowercase();
+        let mut best: Vec<(usize, u64)> = Vec::new();
+        for card in self.cards.iter().filter(|c| !c.is_over()) {
+            let title = card.title.trim().to_lowercase();
+            if title.is_empty() {
+                continue;
+            }
+            let found = lower.match_indices(&title).any(|(at, found)| {
+                let after = lower[at + found.len()..].chars().next();
+                lower[..at].ends_with('@')
+                    && !lower[..at - 1]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                    && !after.is_some_and(char::is_alphanumeric)
+            });
+            if found {
+                best.push((title.chars().count(), card.id));
+            }
+        }
+        let longest = best.iter().map(|b| b.0).max()?;
+        let mut top = best.iter().filter(|b| b.0 == longest);
+        match (top.next(), top.next()) {
+            (Some(&(_, id)), None) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Up to `limit` open cards whose title has the words of `typed` in it,
+    /// for the `@` picker.
+    pub fn cards_matching(&self, typed: &str, limit: usize) -> Vec<(u64, String)> {
+        let typed = typed.trim().to_lowercase();
+        self.cards
+            .iter()
+            .filter(|c| !c.is_over() && c.title.to_lowercase().contains(&typed))
+            .take(limit)
+            .map(|c| (c.id, c.title.clone()))
+            .collect()
+    }
+
+    /// Moves the talk that starts at the chat entry `from` (a message and what
+    /// follows it, up to the next message of the user) into the thread of an
+    /// open card, and leaves one quiet line in General that opens it. What
+    /// the orchestrator says next in this turn goes there too.
+    pub fn move_talk(&mut self, chief: AgentId, from: u64, card: u64) -> Result<(), String> {
+        if !self.cards.iter().any(|c| c.id == card && !c.is_over()) {
+            return Err(format!("Card {card} is not open."));
+        }
+        let homes = self.homes();
+        let agent = self
+            .agent_mut(chief)
+            .filter(|a| a.role == Role::Chief)
+            .ok_or("Only the orchestrator's chat has threads.")?;
+        let start = agent
+            .transcript
+            .iter()
+            .position(|e| e.id == from)
+            .ok_or("That message is gone.")?;
+        let thread = Thread::Card(card);
+        if homes.of(agent.transcript[start].thread) == thread {
+            return Err(format!("It is already in the thread of card {card}."));
+        }
+        let end = agent.transcript[start + 1..]
+            .iter()
+            .position(|e| e.who == Who::User)
+            .map_or(agent.transcript.len(), |n| start + 1 + n);
+        for entry in &mut agent.transcript[start..end] {
+            entry.thread = thread;
+        }
+        // Only what is still being said moves with it.
+        if end == agent.transcript.len() && agent.busy {
+            agent.reply_thread = thread;
+        }
+        self.continued_line(chief, card);
+        Ok(())
+    }
+
+    /// The quiet line in General that opens the thread of a card.
+    pub fn continued_line(&mut self, chief: AgentId, card: u64) {
+        let Some(title) = self
+            .cards
+            .iter()
+            .find(|c| c.id == card)
+            .map(|c| c.title.clone())
+        else {
+            return;
+        };
+        let title: String = crate::card_design::clean(&title).chars().take(80).collect();
+        let Some(agent) = self.agent_mut(chief) else {
+            return;
+        };
+        agent.push(Who::System, format!("Continued in: {title} ->"));
+        if let Some(line) = agent.transcript.last_mut() {
+            line.moved_to = Some(card);
+        }
+    }
+
+    /// The id of the user's latest message in the orchestrator's chat.
+    pub fn last_user_entry(&self, chief: AgentId) -> Option<u64> {
+        let agent = self.agent(chief)?;
+        agent
+            .transcript
+            .iter()
+            .rev()
+            .find(|e| e.who == Who::User)
+            .map(|e| e.id)
     }
 
     /// The user has seen the thread of the orchestrator's chat. For General
