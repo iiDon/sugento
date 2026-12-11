@@ -5432,6 +5432,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     .align_y(Center)
                     .into(),
             ),
+            field(
+                "Reviewer",
+                "The model that reviews pull requests. Automatic takes the cheapest worker model that did not write the code.",
+                reviewer_chips(project),
+            ),
             setting(
                 "Self-fix tries",
                 "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
@@ -5895,6 +5900,26 @@ fn effort_row<'a>(spec: &ModelSpec, pick: fn(String) -> Message) -> El<'a> {
             right: 10.0,
         })
         .into()
+}
+
+/// One chip for "Automatic" and one for each worker model.
+fn reviewer_chips<'a>(project: &Project) -> El<'a> {
+    let now = project.reviewer_spec.as_ref();
+    let mut chips = vec![("Automatic".to_owned(), String::new(), now.is_none())];
+    for spec in &project.worker_specs {
+        let on = now.is_some_and(|n| n.same_model(spec));
+        chips.push((chip_label(spec), spec.label(), on));
+    }
+    let mut line = Row::new().spacing(6).align_y(Center);
+    for (name, value, on) in chips {
+        line = line.push(
+            button(text(name).size(12))
+                .padding([4, 10])
+                .style(ghost(on))
+                .on_press_maybe((!on).then(|| Message::ReviewerModel(value))),
+        );
+    }
+    line.wrap().into()
 }
 
 /// The four numbered steps at the top of the setup.

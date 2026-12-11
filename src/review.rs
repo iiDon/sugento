@@ -620,7 +620,10 @@ impl App {
         let Some(wrote) = project.agent(author).map(|a| a.spec.clone()) else {
             return Task::none();
         };
-        let spec = pick(&project.worker_specs, &wrote);
+        let spec = project
+            .reviewer_spec
+            .clone()
+            .unwrap_or_else(|| pick(&project.worker_specs, &wrote));
         let by = project.next();
         let card = &mut project.cards[index];
         card.review = Review {

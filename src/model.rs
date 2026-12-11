@@ -628,6 +628,10 @@ pub struct Project {
     pub chief_spec: ModelSpec,
     /// Models the leads may pick for workers. The first is the default.
     pub worker_specs: Vec<ModelSpec>,
+    /// The model every reviewer uses. None: the cheapest worker model that
+    /// is not the author's.
+    #[serde(default)]
+    pub reviewer_spec: Option<ModelSpec>,
     /// Let agents run any command without asking.
     pub full_access: bool,
     /// Workers get Sugento's server only, not their repo's `.mcp.json` too.
@@ -1287,6 +1291,7 @@ mod lane_tests {
             cards: Vec::new(),
             chief_spec: ModelSpec::parse("claude:fable").unwrap(),
             worker_specs: Vec::new(),
+            reviewer_spec: None,
             full_access: false,
             sugento_tools_only: false,
             next_id: 0,

@@ -355,6 +355,61 @@ fn click_nth(screen: &mut Simulator<'_, Message>, words: &'static str, nth: usiz
 }
 
 #[test]
+fn the_reviewer_model_is_picked_in_the_team_page() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen.click("Team").expect("the Team page button");
+    });
+    assert!(app.state.projects[0].reviewer_spec.is_none());
+    interact(&mut app, |screen| {
+        screen.find("Reviewer").expect("the field");
+        screen.find("Automatic").expect("the default chip");
+    });
+    let _ = app.update(Message::ReviewerModel("claude:haiku".to_owned()));
+    let spec = app.state.projects[0].reviewer_spec.clone();
+    assert_eq!(spec.unwrap().label(), "claude:haiku");
+    let _ = app.update(Message::ReviewerModel(String::new()));
+    assert!(app.state.projects[0].reviewer_spec.is_none());
+}
+
+/// Saves the Team page as images when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn reviewer_team_page_images() {
+    let size = iced::Size::new(1200.0, 900.0);
+    for (name, picked) in [
+        ("automatic", ""),
+        ("haiku", "claude:haiku"),
+        ("sonnet", "claude:sonnet"),
+    ] {
+        let mut app = demo_app();
+        let _ = app.update(Message::OpenSettings);
+        let _ = app.update(Message::ReviewerModel(picked.to_owned()));
+        app.settings.as_mut().unwrap().page = 1;
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        screen.find("Reviewer").expect("the field");
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+            snap.matches_image(std::path::Path::new(&dir).join(name))
+                .expect("save the image");
+        }
+    }
+}
+
+#[test]
+fn the_lead_is_told_to_pick_the_model_by_task_size() {
+    let app = demo_app();
+    let project = &app.state.projects[0];
+    let lead = project
+        .agents
+        .iter()
+        .find(|a| matches!(a.role, crate::model::Role::Lead { .. }))
+        .expect("a lead");
+    let text = crate::prompts::preamble(project, lead);
+    assert!(text.contains("cheap, fast model for a small fix"));
+}
+
+#[test]
 fn a_model_and_an_effort_are_picked_in_the_team_page() {
     let mut app = demo_app();
     // The tools are looked for on this computer's PATH: treat all as ready,

@@ -643,6 +643,8 @@ pub enum Message {
     PickChief(String),
     /// Add or drop a worker model; saved at once.
     ToggleWorker(String),
+    /// The model of every reviewer; an empty text means "automatic".
+    ReviewerModel(String),
     /// Zoom the boards so that all of them fit in the window.
     FitBoard,
     /// The conversation on a card's pull request arrived.
@@ -2793,6 +2795,9 @@ impl App {
                 }
                 self.save_settings(Saved::Chief);
                 Task::none()
+            }
+            Message::ReviewerModel(spec) => {
+                self.edit_project(|p| p.reviewer_spec = ModelSpec::parse(&spec))
             }
             Message::ToggleWorker(spec) => {
                 if let Some(settings) = &mut self.settings {
@@ -5721,6 +5726,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         cards: Vec::new(),
         chief_spec: chief_spec.clone(),
         worker_specs,
+        reviewer_spec: None,
         sugento_tools_only: false,
         full_access: form.full_access,
         next_id: 0,

@@ -248,7 +248,7 @@ For a larger request, also create one parent issue that lists the task issues as
    {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":12,\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
    Before you spawn or queue, check that no worker or queued task already exists for that issue.\n\
    Each worker gets its own git worktree and branch, so workers never overwrite each other. Do not give two workers the same files.\n\
-   Worker models you may pick: {}. Use the cheapest one that can do the task.\n\
+   Worker models you may pick: {}. Use the cheapest one that can do the task: a cheap, fast model for a small fix, a typo, a rename, a test or a docs change; the strongest for a new design, a hard bug or a change across many files.\n\
    When you plan several tasks, queue them all at once instead, and the app starts each one by itself: \
 {{\"do\":\"queue\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":13,\"branch\":\"short-branch-name\",\"model\":\"...\",\"files\":[\"src/ui.rs\"],\"after\":[12]}}. \
 `files` are the files or folders the task changes and `after` the issue numbers that must be merged first. \
