@@ -322,7 +322,7 @@ fn read_issues(text: &str, all: &mut Vec<Issue>) -> Result<[Option<String>; 2], 
 const PLAIN_LIMIT: usize = 100;
 
 /// The issues read from a repo, and what to tell the user if there are more.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Listed {
     pub issues: Vec<Issue>,
     pub partial: Option<String>,
