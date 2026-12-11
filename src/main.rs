@@ -5673,6 +5673,50 @@ pub(crate) mod tests {
         assert_eq!(project.cards[0].fix_attempts, 0);
     }
 
+    /// A merged card whose worker was kept, and one look at its folder.
+    fn kept_then_looked_at(folder: PathBuf, work: keep::Work) -> (App, u64, AgentId) {
+        let (mut app, card, worker) = merged_app();
+        let repo = app.state.projects[0].cards[0].repo;
+        app.state.projects[0].repos[repo].path = std::env::temp_dir();
+        app.state.projects[0].cards[0].worktree = folder.clone();
+        let _ = app.on_merged(0, card, found(work, None));
+        assert!(!app.state.projects[0].agent(worker).unwrap().kept.is_empty());
+        // The folder was already missed on an earlier look.
+        app.missing.insert(folder, 0);
+        let seen = status::folders(&app.state.projects[0])
+            .into_iter()
+            .map(|(folder, repo)| {
+                let found = status::look(&folder, &repo);
+                (folder, found)
+            })
+            .collect();
+        let _ = app.on_folders(seen);
+        (app, card, worker)
+    }
+
+    #[test]
+    fn a_kept_worker_whose_folder_was_deleted_closes_by_the_missing_folder_rule() {
+        let gone = std::env::temp_dir().join("sugento-keep-no-such-folder");
+        let (app, card, worker) = kept_then_looked_at(gone, keep::Work::Unknown);
+        let project = &app.state.projects[0];
+        let found = project.cards.iter().find(|c| c.id == card).unwrap();
+        assert!(found.closed);
+        // The worker and its chat stay.
+        assert!(project.agent(worker).is_some());
+    }
+
+    #[test]
+    fn a_kept_worker_whose_folder_is_there_is_never_closed() {
+        let there = std::env::temp_dir();
+        let (app, card, worker) = kept_then_looked_at(there, keep::Work::Unpushed);
+        let project = &app.state.projects[0];
+        assert!(!project.cards.iter().find(|c| c.id == card).unwrap().closed);
+        assert_eq!(
+            project.agent(worker).unwrap().kept,
+            "PR #5 merged; has unpushed work"
+        );
+    }
+
     #[test]
     fn removing_a_card_with_unpushed_work_warns_first() {
         let (mut app, card, worker) = merged_app();
