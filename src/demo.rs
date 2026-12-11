@@ -214,6 +214,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             worker: worker_id,
             issue: Some(100 + card_id),
             merged: false,
+            told: Vec::new(),
             pr: (pr > 0).then(|| PrInfo {
                 number: pr,
                 branch: branch.to_owned(),

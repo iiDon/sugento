@@ -273,6 +273,9 @@ pub struct Card {
     /// The pull request was merged. The card stays for the Shipped column.
     #[serde(default)]
     pub merged: bool,
+    /// Events the lead and the orchestrator already heard about.
+    #[serde(default)]
+    pub told: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
