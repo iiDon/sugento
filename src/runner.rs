@@ -15,6 +15,7 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 use crate::model::Provider;
+use crate::stream::{self as rows, Role, Row, State};
 
 /// What agents may do without asking when "full access" is off: read, edit
 /// files, and run git and the GitHub tool.
@@ -41,6 +42,8 @@ pub enum RunEvent {
     Text(String),
     /// A short line about what the agent is doing, such as "Editing main.rs".
     Tool(String),
+    /// A tool call or its result, for the live view of the turn (Claude only).
+    Row(Row),
     /// The turn ended. `error` is set when it failed.
     Finished { error: Option<String> },
 }
@@ -313,59 +316,38 @@ fn read_line(line: &str, running: &mut Running) {
         return;
     };
     match running.provider {
-        Provider::Claude => read_claude(&value, running),
+        Provider::Claude => read_claude(line, &value, &mut running.pending, &mut running.error),
         Provider::Codex => read_codex(&value, running),
         Provider::Gemini => read_gemini(&value, running),
     }
 }
 
-fn read_claude(value: &Value, running: &mut Running) {
-    let kind = value["type"].as_str().unwrap_or_default();
-    match kind {
-        "system" => {
-            if let Some(id) = value["session_id"].as_str() {
-                running.pending.push_back(RunEvent::Session(id.to_owned()));
+fn read_claude(
+    line: &str,
+    value: &Value,
+    pending: &mut VecDeque<RunEvent>,
+    error: &mut Option<String>,
+) {
+    if matches!(value["type"].as_str(), Some("system" | "result"))
+        && let Some(id) = value["session_id"].as_str()
+    {
+        pending.push_back(RunEvent::Session(id.to_owned()));
+    }
+    for row in rows::parse(line) {
+        let text = row.text().unwrap_or_default().to_owned();
+        match row.role {
+            Role::Assistant if row.state == State::Running => {
+                pending.push_back(RunEvent::Delta(text));
             }
-        }
-        "assistant" => {
-            let Some(parts) = value["message"]["content"].as_array() else {
-                return;
-            };
-            for part in parts {
-                match part["type"].as_str().unwrap_or_default() {
-                    "text" => {
-                        if let Some(text) = part["text"].as_str() {
-                            running.pending.push_back(RunEvent::Text(text.to_owned()));
-                        }
-                    }
-                    "tool_use" => {
-                        let name = part["name"].as_str().unwrap_or("tool");
-                        let line = describe_tool(name, &part["input"]);
-                        running.pending.push_back(RunEvent::Tool(line));
-                    }
-                    _ => {}
+            Role::Assistant => pending.push_back(RunEvent::Text(text)),
+            Role::System => *error = Some(text),
+            Role::Tool => {
+                if let Some((name, input)) = row.call() {
+                    pending.push_back(RunEvent::Tool(describe_tool(name, input)));
                 }
+                pending.push_back(RunEvent::Row(row));
             }
         }
-        // Words arriving while the message is still being written.
-        "stream_event" => {
-            let event = &value["event"];
-            if event["type"].as_str() == Some("content_block_delta")
-                && let Some(piece) = event["delta"]["text"].as_str()
-            {
-                running.pending.push_back(RunEvent::Delta(piece.to_owned()));
-            }
-        }
-        "result" => {
-            if let Some(id) = value["session_id"].as_str() {
-                running.pending.push_back(RunEvent::Session(id.to_owned()));
-            }
-            if value["is_error"].as_bool().unwrap_or(false) {
-                let text = value["result"].as_str().unwrap_or("The turn failed.");
-                running.error = Some(text.to_owned());
-            }
-        }
-        _ => {}
     }
 }
 
@@ -441,10 +423,86 @@ fn short(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Who;
     use iced::futures::StreamExt;
 
     /// Talks to the real Claude Code tool, so it is skipped by default.
     /// Run it with `cargo test -- --ignored`.
+    fn claude_events(lines: &[&str]) -> (Vec<RunEvent>, Option<String>) {
+        let (mut pending, mut error) = (VecDeque::new(), None);
+        for line in lines {
+            if let Ok(value) = serde_json::from_str(line) {
+                read_claude(line, &value, &mut pending, &mut error);
+            }
+        }
+        (pending.into(), error)
+    }
+
+    /// The live rows add to the chat; they must not change what is saved.
+    #[test]
+    fn the_saved_transcript_of_a_turn_is_what_it_was_before_live_rows() {
+        let (events, error) = claude_events(&[
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"o"}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"w/a.txt"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"alpha"}]}}"#,
+            "{broken",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"alpha"}]}}"#,
+            r#"{"type":"result","is_error":false,"result":"alpha","session_id":"s1"}"#,
+        ]);
+        assert_eq!(error, None);
+
+        let mut app = crate::tests::test_app();
+        // Demo mode: nothing is saved.
+        app.demo = true;
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.transcript.clear();
+
+        let _ = app.answer(id, "go");
+        let number = app.turns[&(0, id)].number;
+        for event in events {
+            let _ = app.on_run(0, id, number, event);
+        }
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.rows.len(), 1);
+        assert_eq!(agent.rows[0].result(), Some("alpha"));
+        let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
+
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let saved: Vec<(&Who, &str)> = agent
+            .transcript
+            .iter()
+            .map(|e| (&e.who, e.text.as_str()))
+            .collect();
+        assert_eq!(
+            saved,
+            [
+                (&Who::User, "go"),
+                (&Who::Agent, "ok"),
+                (&Who::Tool, "Reading a.txt"),
+                (&Who::Agent, "alpha"),
+            ]
+        );
+        assert!(agent.rows.is_empty());
+        assert_eq!(agent.session.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn a_usage_limit_in_stream_json_is_still_seen() {
+        let (_, error) = claude_events(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Claude AI usage limit reached|1800003600"}]},"error":"rate_limit"}"#,
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached|1800003600","session_id":"s1"}"#,
+        ]);
+        let error = error.expect("the turn failed");
+        assert!(crate::resume::limit(&error, true, 1_800_000_000, 0).is_some());
+    }
+
     #[test]
     #[ignore = "uses the real claude tool and a few tokens"]
     fn a_real_turn_gives_a_session_text_and_a_clean_finish() {

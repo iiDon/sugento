@@ -16,6 +16,7 @@ use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, State as Status};
+use crate::stream::{Row as LiveRow, State as RowState};
 use crate::style::CLAUDE;
 use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
@@ -3138,6 +3139,7 @@ fn step_icon(line: &str) -> Icon {
 fn steps<'a>(
     app: &App,
     entries: &'a [Entry],
+    rows: &'a [LiveRow],
     running: bool,
     open: bool,
     toggle: Message,
@@ -3146,7 +3148,8 @@ fn steps<'a>(
     let count = entries.len();
     let last_text = entries.last().map(|e| e.text.as_str()).unwrap_or_default();
     // One line that says how much happened; a click unfolds the steps.
-    let unfolded = open || running;
+    // Steps with live rows stay open, so results are seen as they arrive.
+    let unfolded = open || running || !rows.is_empty();
     let lead: El<'a> = if running {
         spinner(app, BLUE)
     } else {
@@ -3201,11 +3204,25 @@ fn steps<'a>(
         }
         let last = count - hidden - 1;
         for (index, entry) in entries[hidden..].iter().enumerate() {
-            let active = running && index == last;
+            // The last rows belong to the last steps.
+            let live = rows
+                .len()
+                .checked_sub(count - hidden - index)
+                .map(|at| &rows[at]);
+            let state = live.map(|r| r.state);
+            let active = match state {
+                Some(state) => state == RowState::Running,
+                None => running && index == last,
+            };
             let lead: El<'a> = if active {
                 spinner(app, BLUE)
             } else {
-                icon(step_icon(&entry.text), 13.0, MUTED)
+                match state {
+                    Some(RowState::Failed) => icon(Icon::Close, 13.0, ORANGE),
+                    Some(RowState::Done) => icon(Icon::CheckCircle, 13.0, GREEN),
+                    _ => icon(step_icon(&entry.text), 13.0, MUTED),
+                }
+                .into()
             };
             list = list.push(
                 row![
@@ -3218,6 +3235,29 @@ fn steps<'a>(
                 .spacing(9)
                 .align_y(Center),
             );
+            // What the tool gave back, as one short line under the step.
+            if let Some(preview) = live.and_then(LiveRow::result)
+                && !preview.is_empty()
+            {
+                let tint = if state == Some(RowState::Failed) {
+                    ORANGE
+                } else {
+                    MUTED.scale_alpha(0.7)
+                };
+                list = list.push(
+                    container(
+                        text(preview)
+                            .size(11)
+                            .font(iced::Font::MONOSPACE)
+                            .color(tint)
+                            .wrapping(text::Wrapping::None)
+                            .shaping(text::Shaping::Advanced),
+                    )
+                    .width(Fill)
+                    .padding(Padding::ZERO.left(22))
+                    .clip(true),
+                );
+            }
         }
         all = all.push(hline()).push(container(list).padding([9, 12]));
     }
@@ -3483,6 +3523,9 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .spacing(12),
         );
     }
+    // The tool calls of the running turn are the last steps of the chat.
+    let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
+    let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
     let mut index = 0;
     while index < entries.len() {
         if entries[index].who == Who::Tool {
@@ -3492,9 +3535,11 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             }
             let running = agent.busy && index == entries.len() && live.is_empty();
             let key = (agent.id, skip + from);
+            steps_left -= index - from;
             log = log.push(steps(
                 app,
                 &entries[from..index],
+                &rows[..rows.len().saturating_sub(steps_left)],
                 running,
                 app.steps_open.contains(&key),
                 Message::ToggleSteps(key.0, key.1),
