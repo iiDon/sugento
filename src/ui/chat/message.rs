@@ -2,7 +2,7 @@
 //! and its words.
 
 use chrono::{DateTime, Local, TimeZone};
-use iced::widget::{Column, Space, button, column, container, row, space, text, tooltip};
+use iced::widget::{Column, Space, button, column, container, image, row, space, text, tooltip};
 use iced::{Center, Color, Fill, Font, Padding};
 
 use super::Event;
@@ -14,6 +14,7 @@ use crate::Message;
 use crate::chatlog;
 use crate::icons::{Icon, icon};
 use crate::model::{Project, Who};
+use crate::paste;
 use crate::style::{
     BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, TEXT, VIOLET, bold, ghost, mix, panel,
 };
@@ -184,10 +185,44 @@ fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>) -> El<'a> {
         .into()
 }
 
+/// The sent images as small pictures; a click opens the file. After a restart
+/// there is no small copy, so a plain chip stands in.
+fn thumbnails<'a>(paths: &[&str], thumbs: &paste::Thumbs) -> El<'a> {
+    let items = paths.iter().enumerate().map(|(index, path)| {
+        // Sent before a restart: read the small picture back from the file.
+        let thumb = thumbs
+            .borrow_mut()
+            .entry((*path).to_owned())
+            .or_insert_with(|| {
+                let folder = crate::store::folder()?.join("images");
+                paste::thumb_from_file(std::path::Path::new(path), &folder)
+            })
+            .clone();
+        let face: El<'a> = match thumb {
+            Some(thumb) => image(thumb).width(72).height(72).into(),
+            None => text(format!("Image {}", index + 1))
+                .size(12)
+                .color(TEXT)
+                .into(),
+        };
+        button(face)
+            .padding(3)
+            .style(ghost(false))
+            .on_press(Message::OpenImage((*path).to_owned()))
+            .into()
+    });
+    iced::widget::Row::with_children(items)
+        .spacing(6)
+        .wrap()
+        .into()
+}
+
 /// What a message is drawn from, beside its row.
 pub struct Look<'a, 'p> {
     pub project: &'p Project,
     pub texts: &'a Texts,
+    /// Small pictures of sent images, by path.
+    pub thumbs: &'a paste::Thumbs,
     /// It follows another from the same sender: no header.
     pub stacked: bool,
     /// What it answers, and where a click on that goes.
@@ -203,8 +238,13 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     let Some(entry) = said.entry else {
         return Space::new().into();
     };
-    let words = entry.text.as_str();
     let from_user = entry.who == Who::User && said.sender == Party::User;
+    // The agent gets "Attached image: path" lines; the user sees thumbnails.
+    let (words, pictures) = if from_user {
+        paste::split_attached(&entry.text)
+    } else {
+        (entry.text.as_str(), Vec::new())
+    };
     let mut all = Column::new().spacing(6);
     if !look.stacked {
         let mut head = header(look.project, said);
@@ -227,6 +267,15 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     if from_user {
         // An editor alone is as wide as it may be, so the bubble is told the
         // width of its words.
+        if !pictures.is_empty() {
+            all = all.push(row![
+                space::horizontal(),
+                thumbnails(&pictures, look.thumbs)
+            ]);
+        }
+        if words.is_empty() {
+            return container(all.max_width(WIDEST)).align_right(Fill).into();
+        }
         let width = words_width(words, 13.0, Font::DEFAULT, 394.0);
         let ink = Ink {
             line_height: 1.3,

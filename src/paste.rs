@@ -115,6 +115,55 @@ pub fn with_images(text: &str, paths: &[PathBuf]) -> String {
     }
 }
 
+/// Splits a sent message into its text and the image paths on its last lines.
+pub fn split_attached(words: &str) -> (&str, Vec<&str>) {
+    let mut text = words;
+    let mut paths = Vec::new();
+    while let Some((before, last)) = text.rsplit_once('\n').or(Some(("", text))) {
+        let Some(path) = last.strip_prefix("Attached image: ") else {
+            break;
+        };
+        paths.push(path);
+        text = before;
+        if before.is_empty() {
+            break;
+        }
+    }
+    paths.reverse();
+    (text.trim_end(), paths)
+}
+
+/// Small pictures of sent images by saved path; `None` for a file that could
+/// not be read, so it is tried once.
+pub type Thumbs = std::cell::RefCell<std::collections::HashMap<String, Option<Handle>>>;
+
+/// The small picture of a saved image, read back from its file (for images
+/// sent before a restart). Only the app's own 8-bit RGBA PNGs are read.
+pub fn thumb_from_file(path: &Path, folder: &Path) -> Option<Handle> {
+    if !is_saved_image(path, folder) {
+        return None;
+    }
+    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?))
+        .read_info()
+        .ok()?;
+    let mut bytes = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut bytes).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    bytes.truncate(info.buffer_size());
+    Some(PastedImage::new(info.width, info.height, bytes).thumb)
+}
+
+/// Whether `path` is one of the app's own saved images, so a click may open it.
+pub fn is_saved_image(path: &Path, folder: &Path) -> bool {
+    path.parent() == Some(folder)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("image-") && name.ends_with(".png"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +193,39 @@ mod tests {
             with_images("Hello", &two),
             "Hello\n\nAttached image: a.png\nAttached image: b.png"
         );
+    }
+
+    #[test]
+    fn sent_text_is_split_from_its_image_lines() {
+        let (text, paths) = split_attached("Hello\n\nAttached image: a.png\nAttached image: b.png");
+        assert_eq!((text, paths), ("Hello", vec!["a.png", "b.png"]));
+        let (text, paths) = split_attached("Attached image: a.png");
+        assert_eq!((text, paths), ("", vec!["a.png"]));
+        let (text, paths) = split_attached("Just words\nAttached image: in the middle\nmore");
+        assert_eq!(
+            (text, paths.len()),
+            ("Just words\nAttached image: in the middle\nmore", 0)
+        );
+    }
+
+    #[test]
+    fn only_saved_images_in_the_folder_may_open() {
+        let folder = Path::new("data/images");
+        assert!(is_saved_image(&folder.join("image-1-0.png"), folder));
+        assert!(!is_saved_image(Path::new("data/secret.exe"), folder));
+        assert!(!is_saved_image(
+            &folder.join("..").join("image-1.png"),
+            folder
+        ));
+    }
+
+    #[test]
+    fn a_saved_image_gives_its_small_picture_back() {
+        let folder = std::env::temp_dir().join(format!("sugento-thumb-{}", std::process::id()));
+        let path = save(&folder, &sample()).expect("saved");
+        let folder = std::path::absolute(&folder).unwrap();
+        assert!(thumb_from_file(&path, &folder).is_some());
+        assert!(thumb_from_file(&path, Path::new("elsewhere")).is_none());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
