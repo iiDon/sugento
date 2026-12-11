@@ -841,8 +841,23 @@ fn without_a_profile_a_codex_turn_uses_the_block_and_says_so_in_the_log() {
     let missing = folder.join("no-such-home");
     app.mcp.as_mut().unwrap().use_codex_home(missing.clone());
     start_codex(&mut app, worker);
-    assert!(app.turns[&(0, worker)].pass.is_none());
+    let turn = &app.turns[&(0, worker)];
+    assert!(turn.pass.is_none());
+    let version = turn.instructions.as_deref().unwrap();
+    assert!(!version.contains("+tools"), "{version}");
     assert!(!missing.exists());
+    // Neither a new session nor one that had the tools is told it has them.
+    let project = &app.state.projects[0];
+    let mut agent = project.agent(worker).unwrap().clone();
+    for primed in [false, true] {
+        agent.primed = primed;
+        agent.instructions = format!("{}+tools", crate::prompts::version(project, &agent));
+        let (text, _) = crate::opening(project, &agent, true, false);
+        assert!(!text.contains(crate::prompts::TOOLS), "{text}");
+        assert!(text.ends_with(crate::NO_TOOLS), "{text}");
+    }
+    let (with, _) = crate::opening(project, &agent, true, true);
+    assert!(!with.contains(crate::NO_TOOLS));
     let log = std::fs::read_to_string(folder.join("calls.log")).unwrap();
     assert!(log.contains("runs without tools"), "{log}");
     let _ = std::fs::remove_dir_all(folder);

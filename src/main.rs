@@ -3579,34 +3579,9 @@ impl App {
                     continue;
                 }
             }
-            let tools = self.mcp.is_some() && has_mcp(agent.spec.provider);
-            let (preamble, instructions) = instructions_for(project, agent, tools);
-            let full_access = project.full_access;
-            let agent = &mut project.agents[index];
-            // Read by a turn that was stopped: said again.
-            agent.notes.append(&mut agent.reading);
-            let notes: Vec<String> = agent.notes.drain(..).collect();
-            let mail: Vec<String> = agent.inbox.drain(..).collect();
-            // Notes too: a failed turn leaves its mail there.
-            let told: Vec<String> = notes.iter().chain(&mail).cloned().collect();
-            agent.turn_mail = agent.mail_ids(told.iter());
-            let prompt = turn_prompt(preamble, steered, &notes, &mail);
-            agent.busy = true;
-            agent.in_flight = true;
-            agent.activity.clear();
-            agent.turn_text.clear();
-            agent.rows.clear();
-            agent.turn_started = model::now();
-            agent.heard = agent.turn_started;
-            agent.error.clear();
-            agent.reported = false;
-            agent.silent = false;
-
-            let id = agent.id;
-            resume::started(project, id, &notes, &mail);
-            let agent = &project.agents[index];
             self.last_turn += 1;
             let number = self.last_turn;
+            let id = agent.id;
             let server = self.mcp.as_ref().filter(|_| has_mcp(agent.spec.provider));
             let owner = mcp::Owner {
                 project: pi,
@@ -3630,6 +3605,31 @@ impl App {
                     None
                 }
             };
+            let wanted = server.is_some();
+            let (preamble, instructions) = opening(project, agent, wanted, pass.is_some());
+            let full_access = project.full_access;
+            let agent = &mut project.agents[index];
+            // Read by a turn that was stopped: said again.
+            agent.notes.append(&mut agent.reading);
+            let notes: Vec<String> = agent.notes.drain(..).collect();
+            let mail: Vec<String> = agent.inbox.drain(..).collect();
+            // Notes too: a failed turn leaves its mail there.
+            let told: Vec<String> = notes.iter().chain(&mail).cloned().collect();
+            agent.turn_mail = agent.mail_ids(told.iter());
+            let prompt = turn_prompt(preamble, steered, &notes, &mail);
+            agent.busy = true;
+            agent.in_flight = true;
+            agent.activity.clear();
+            agent.turn_text.clear();
+            agent.rows.clear();
+            agent.turn_started = model::now();
+            agent.heard = agent.turn_started;
+            agent.error.clear();
+            agent.reported = false;
+            agent.silent = false;
+
+            resume::started(project, id, &notes, &mail);
+            let agent = &project.agents[index];
             // A worker also gets its repo's own servers.
             if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
                 && let Some(found) = project.repos.get(*repo)
@@ -5053,6 +5053,24 @@ fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, O
     }
     (text, Some(version))
 }
+
+/// The instructions of a turn that should have Sugento's tools (`wanted`) and
+/// has them or not. Without them the agent is told so: an earlier turn of its
+/// session may have said otherwise.
+fn opening(
+    project: &Project,
+    agent: &Agent,
+    wanted: bool,
+    given: bool,
+) -> (String, Option<String>) {
+    let (mut text, version) = instructions_for(project, agent, given);
+    if wanted && !given {
+        text.push_str(NO_TOOLS);
+    }
+    (text, version)
+}
+
+const NO_TOOLS: &str = "You have no Sugento tools in this turn: use the `sugento` block.\n\n";
 
 fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[String]) -> String {
     let mut prompt = preamble;
