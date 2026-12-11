@@ -276,6 +276,9 @@ pub struct Card {
     /// The pull request was merged. The card stays for the Shipped column.
     #[serde(default)]
     pub merged: bool,
+    /// Events the lead and the orchestrator already heard about.
+    #[serde(default)]
+    pub told: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -311,6 +314,16 @@ pub struct Project {
     /// The board's columns: their order, names, and which are shown.
     #[serde(default = "default_lanes")]
     pub lanes: Vec<LaneSetup>,
+    /// Who makes the decisions: the user, or the agents themselves.
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    AskMe,
+    Autopilot,
 }
 
 /// One column of the board, as the user set it up.
@@ -601,6 +614,7 @@ mod lane_tests {
             max_running: 5,
             max_fix: 3,
             lanes,
+            mode: Mode::default(),
         };
         project.ensure_lanes();
         assert_eq!(project.lanes.len(), 5);

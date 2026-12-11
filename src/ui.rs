@@ -10,7 +10,7 @@ use iced::{Center, Color, Element, Fill, Length, Padding};
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
-use crate::model::{Agent, Card, Column as Lane, Entry, Project, Role, Who, ago};
+use crate::model::{Agent, Card, Column as Lane, Entry, Mode, Project, Role, Who, ago};
 use crate::model::{LaneSetup, Provider};
 use crate::paste::{self, PastedImage};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
@@ -3597,6 +3597,21 @@ fn setting<'a>(label: &'a str, help: &'a str, control: El<'a>) -> El<'a> {
     .into()
 }
 
+fn mode_picker<'a>(mode: Mode) -> El<'a> {
+    let choice = |label: &'a str, value: Mode| {
+        button(text(label).size(13).font(bold()))
+            .padding([7, 16])
+            .style(ghost(mode == value))
+            .on_press(Message::SetMode(value))
+    };
+    row![
+        choice("Ask me", Mode::AskMe),
+        choice("Autopilot", Mode::Autopilot)
+    ]
+    .spacing(4)
+    .into()
+}
+
 fn switch<'a>(on: bool, message: Message) -> El<'a> {
     let (label, tint) = if on { ("On", ORANGE) } else { ("Off", MUTED) };
     button(text(label).size(13).font(bold()))
@@ -3800,6 +3815,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Workers at the same time, whole project",
                 "The top limit for all repos together. The orchestrator and leads are not counted and never wait. A lower number is gentler on your usage limits.",
                 stepper(project.max_running.to_string(), Message::Parallel),
+            ),
+            setting(
+                "Decisions",
+                "Ask me: agents bring decisions to you. Autopilot: they decide, review and merge by themselves, and ask only before something that cannot be undone.",
+                mode_picker(project.mode),
             ),
             setting(
                 "Remove this project",

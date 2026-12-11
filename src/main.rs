@@ -7,6 +7,7 @@
 
 mod actions;
 mod demo;
+mod events;
 mod github;
 mod icons;
 mod map;
@@ -366,6 +367,7 @@ pub enum Message {
     SetWorkers(String),
     SaveSettings,
     ToggleAccess,
+    SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once.
     RepoWorkers(usize, i32),
@@ -1493,6 +1495,7 @@ impl App {
                     last_alert: String::new(),
                     fix_attempts: 0,
                     merged: false,
+                    told: Vec::new(),
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -2119,6 +2122,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
+            Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
             }),
@@ -3265,6 +3269,7 @@ impl App {
             );
             project.deliver(worker, "system", &text);
         }
+        events::after_poll(project, repo, prs, model::now());
         // A merged card leaves the board, and its worker's folder is removed.
         let mut tasks = Vec::new();
         for card_id in merged {
@@ -3416,6 +3421,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_running: 5,
         max_fix: 3,
         lanes: model::default_lanes(),
+        mode: Default::default(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
@@ -3690,6 +3696,7 @@ fn spawn_worker(
         last_alert: String::new(),
         fix_attempts: 0,
         merged: false,
+        told: Vec::new(),
     });
     agent_note(
         project,

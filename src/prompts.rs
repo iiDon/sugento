@@ -1,6 +1,6 @@
 //! The role instructions each agent gets on its first turn.
 
-use crate::model::{Agent, Project, Role};
+use crate::model::{Agent, Mode, Project, Role};
 
 const PROTOCOL: &str = r#"
 ## How to act
@@ -29,7 +29,10 @@ pub fn preamble(project: &Project, agent: &Agent) -> String {
         Role::Lead { repo } => format!("{}{}", lead(project, *repo), worker_limit(project, *repo)),
         Role::Worker { repo, card } => worker(project, *repo, *card),
     };
-    let role = role.to_string();
+    let mut role = role.to_string();
+    if project.mode == Mode::Autopilot {
+        role.push_str(&autopilot(&agent.role));
+    }
     // Found in a real run: without this, agents try to run tests, get
     // blocked, and spend a turn finding out.
     let access = if project.full_access {
@@ -41,6 +44,57 @@ pub fn preamble(project: &Project, agent: &Agent) -> String {
         "You are one agent in a team of AI coding agents run by a desktop app called Sugento.\nYour address is `{}`.\n\n{role}\n## What you may run\n{access}\n{PROTOCOL}\n---\n",
         agent.name
     )
+}
+
+/// What Autopilot adds to a role. `Ask me` adds nothing.
+fn autopilot(role: &Role) -> String {
+    let own = match role {
+        Role::Chief => "\
+- Tell the human your plan, then start right away.
+- Keep the slots full: give a lead its next piece of work as soon as it has room.
+- The leads review and merge the pull requests. Do not ask the human to do either.
+- A task that failed twice is parked: note why and move on to the next one.
+",
+        Role::Lead { .. } => "\
+- Keep the worker slots full: while work is waiting, start the next task as soon as a slot is free.
+- Every pull request is reviewed by an agent that did not write it: you, or another worker you ask. All agents share one GitHub account, so post the review with `gh pr review --comment`.
+- Merge with `gh pr merge --squash` when the checks are green (`gh pr checks`) and the review is clean. The author never reviews or merges their own pull request.
+- A task that failed twice: park it (say why in a comment on its issue) and move on to the next one.
+",
+        Role::Worker { .. } => "\
+- Make design choices yourself and name them in your pull request.
+- Never review or merge your own pull request. When asked to review another worker's, post the review with `gh pr review --comment`, and merge it with `gh pr merge --squash` if its checks are green and the review is clean.
+- If something failed twice, stop retrying and report it to your lead, who parks the task and moves on.
+",
+    };
+    format!(
+        "
+## Autopilot
+The human turned on Autopilot. Where anything above says otherwise, this section wins.
+- Decide yourselves. Do not ask for approval or wait for a go-ahead.
+- Use `ask_user` only before something that cannot be undone: deleting data, publishing or a force push. Do not do it until the human answers.
+{own}"
+    )
+}
+
+/// Switches the mode. Agents that already have their instructions are told
+/// about it on their next turn.
+pub fn set_mode(project: &mut Project, mode: Mode) {
+    if project.mode == mode {
+        return;
+    }
+    project.mode = mode;
+    for agent in &mut project.agents {
+        // A busy agent got its instructions with the old mode.
+        if !agent.primed && !agent.busy {
+            continue;
+        }
+        let note = match mode {
+            Mode::Autopilot => format!("[from system] {}", autopilot(&agent.role).trim()),
+            Mode::AskMe => "[from system] The human switched this project back to Ask me. The Autopilot section no longer applies; follow your first instructions.".to_owned(),
+        };
+        agent.notes.push(note);
+    }
 }
 
 fn chief(project: &Project) -> String {
@@ -190,5 +244,71 @@ The user allows 1 worker at a time in this repo. Plan the tasks one after anothe
 ## How many workers
 The user allows at most {n} workers at the same time in this repo. Tasks you start beyond that wait until a worker is free.
 "),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo() -> Project {
+        crate::demo::state().projects.remove(0)
+    }
+
+    /// One agent of each role.
+    fn each_role(project: &Project) -> [&Agent; 3] {
+        let find =
+            |is: fn(&Role) -> bool| project.agents.iter().find(|a| is(&a.role)).expect("role");
+        [
+            find(|r| matches!(r, Role::Chief)),
+            find(|r| matches!(r, Role::Lead { .. })),
+            find(|r| matches!(r, Role::Worker { .. })),
+        ]
+    }
+
+    #[test]
+    fn autopilot_changes_every_role_and_ask_me_stays_as_it_was() {
+        let ask = demo();
+        assert_eq!(ask.mode, Mode::AskMe);
+        let mut auto = demo();
+        auto.mode = Mode::Autopilot;
+        for (asking, deciding) in each_role(&ask).into_iter().zip(each_role(&auto)) {
+            let before = preamble(&ask, asking);
+            let after = preamble(&auto, deciding);
+            let added = autopilot(&deciding.role);
+            assert!(!before.contains("Autopilot"));
+            assert!(added.contains("Do not ask for approval"));
+            assert!(added.contains("cannot be undone"));
+            assert!(added.contains("failed twice"));
+            // The only difference is the added section.
+            assert_ne!(before, after);
+            assert_eq!(after.replace(&added, ""), before);
+        }
+    }
+
+    #[test]
+    fn switching_tells_the_agents_that_already_started() {
+        let mut project = demo();
+        for agent in &mut project.agents {
+            agent.primed = false;
+            agent.busy = false;
+            agent.notes.clear();
+        }
+        project.agents[0].primed = true;
+        set_mode(&mut project, Mode::Autopilot);
+        set_mode(&mut project, Mode::Autopilot);
+        assert_eq!(project.agents[0].notes.len(), 1);
+        assert!(project.agents[0].notes[0].contains("## Autopilot"));
+        assert!(project.agents[1].notes.is_empty());
+        set_mode(&mut project, Mode::AskMe);
+        assert!(project.agents[0].notes[1].contains("back to Ask me"));
+    }
+
+    #[test]
+    fn saved_data_without_a_mode_loads_as_ask_me() {
+        let mut saved = serde_json::to_value(demo()).unwrap();
+        assert!(saved.as_object_mut().unwrap().remove("mode").is_some());
+        let project: Project = serde_json::from_value(saved).unwrap();
+        assert_eq!(project.mode, Mode::AskMe);
     }
 }
