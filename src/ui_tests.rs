@@ -521,20 +521,51 @@ fn full_access_is_a_switch_that_shows_its_state() {
     assert!(!app.state.projects[0].full_access);
 }
 
+/// Clicks the "Save" that is on the same line as the name box showing `shown`.
+fn click_save_of(screen: &mut Simulator<'_, Message>, shown: &str) {
+    // The name box is a text input; the sidebar's copy of the name is not.
+    let y = screen
+        .find(move |c: Candidate<'_>| match c {
+            Candidate::TextInput { bounds, state, .. } if state.text() == shown => {
+                Some(bounds.center_y())
+            }
+            _ => None,
+        })
+        .expect("the repo name box");
+    let found = screen
+        .find(move |c: Candidate<'_>| match c {
+            Candidate::Text {
+                content: "Save",
+                bounds,
+                ..
+            } if (bounds.center_y() - y).abs() < 15.0 => Some(bounds),
+            _ => None,
+        })
+        .expect("the Save button of that repo");
+    screen.point_at(found.center());
+    let _ = screen.simulate(iced_test::simulator::click());
+}
+
 #[test]
 fn a_repo_is_saved_with_its_button_only_after_a_change() {
     let mut app = demo_app();
     let old = app.state.projects[0].repos[0].name.clone();
+    let other = app.state.projects[0].repos[1].name.clone();
     let _ = app.update(Message::OpenSettings);
     let tall = iced::Size::new(1200.0, 1600.0);
-    // The first "Save" is the project name's, the second is the first repo's.
     // Nothing changed: the repo's button is disabled and sends nothing.
-    interact_sized(&mut app, tall, |screen| click_nth(screen, "Save", 1));
+    interact_sized(&mut app, tall, |screen| click_save_of(screen, &old));
     assert_eq!(app.state.projects[0].repos[0].name, old);
     assert!(app.settings.as_ref().unwrap().saved.is_none());
     let _ = app.update(Message::SetRepoName(0, "renamed-repo".into()));
-    interact_sized(&mut app, tall, |screen| click_nth(screen, "Save", 1));
+    // A change to the same row's workers keeps the Save button: the typed
+    // name is still unsaved, so "Saved" must not hide it.
+    let _ = app.update(Message::RepoWorkers(0, 1));
+    interact_sized(&mut app, tall, |screen| {
+        click_save_of(screen, "renamed-repo");
+    });
     assert_eq!(app.state.projects[0].repos[0].name, "renamed-repo");
+    assert_eq!(app.state.projects[0].repos[1].name, other);
     assert_eq!(
         app.settings.as_ref().unwrap().saved,
         Some(crate::Saved::Repo(0))
@@ -603,6 +634,20 @@ fn saved_shows_at_the_changed_field_only_and_does_not_move_the_page() {
         Some(crate::Saved::Row(crate::Row::FixTries))
     );
     assert_eq!(saved_y(&mut app).len(), 1);
+    // Chief and FixTries are on one page: only the last one is marked, and
+    // it sits on the line of its own row.
+    let mut fix_y = 0.0;
+    interact(&mut app, |screen| {
+        fix_y = screen
+            .find("Self-fix tries")
+            .expect("the row")
+            .bounds()
+            .center_y();
+    });
+    assert!(
+        (saved_y(&mut app)[0] - fix_y).abs() < 40.0,
+        "beside Self-fix tries"
+    );
     // Typing clears it.
     let _ = app.update(Message::SetName("x".into()));
     assert!(app.settings.as_ref().unwrap().saved.is_none());

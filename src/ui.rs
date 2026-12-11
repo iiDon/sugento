@@ -5153,8 +5153,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         .repo_names
                         .get(&index)
                         .is_some_and(|typed| *typed != repo.name);
-                    // "Saved" takes the place of the button, so the row keeps its width.
-                    let beside: El<'a> = if settings.saved == Some(Saved::Repo(index)) {
+                    // "Saved" takes the place of the button, but never while a typed name is unsaved.
+                    let beside: El<'a> = if !changed && settings.saved == Some(Saved::Repo(index)) {
                         saved_note(settings, Saved::Repo(index))
                     } else {
                         button(text("Save").size(13).font(bold()))

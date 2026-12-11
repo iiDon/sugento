@@ -757,6 +757,8 @@ pub struct App {
     pub steps_open: std::collections::HashSet<(AgentId, usize)>,
     pub phase: f32,
     pub notice: Option<String>,
+    /// The last column add or remove was refused (for the "Saved" mark).
+    refused: bool,
     /// Why the app runs without a lock. Own slot, so other notices do not
     /// replace it; stays until the user dismisses it.
     pub lock_notice: Option<String>,
@@ -921,6 +923,7 @@ impl App {
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
             notice: None,
+            refused: false,
             lock_notice,
             focus: None,
             settings: None,
@@ -1987,15 +1990,25 @@ impl App {
             &message,
             self.settings.as_ref().is_some_and(|s| s.confirm_reset),
         );
-        let before = self.notice.clone();
+        let repos = |app: &App| {
+            app.state
+                .projects
+                .iter()
+                .map(|p| p.repos.len())
+                .sum::<usize>()
+        };
+        let before = repos(self);
+        self.refused = false;
         let task = self.update_inner(message);
-        if let (Some(mark), Some(settings)) = (mark, &mut self.settings) {
-            let refused = self.notice != before
-                && self
-                    .notice
-                    .as_deref()
-                    .is_some_and(|n| n.starts_with("Not removed") || n.starts_with("Not added"));
-            if !(refused && mark == Saved::Row(Row::Columns)) {
+        let (refused, changed) = (self.refused, repos(self) != before);
+        if let Some(settings) = &mut self.settings {
+            if changed {
+                // Rows moved: typed names and the marker no longer fit them.
+                settings.repo_names.clear();
+                settings.saved = None;
+            } else if let Some(mark) = mark
+                && !refused
+            {
                 settings.saved = Some(mark);
             }
         }
@@ -2763,6 +2776,7 @@ impl App {
                     why = column_actions::remove_at(p, index).err();
                 });
                 if let Some(why) = why {
+                    self.refused = true;
                     self.notice = Some(format!("Not removed: {why}"));
                 }
                 task
@@ -2773,6 +2787,7 @@ impl App {
                     why = column_actions::add_by_hand(p, kind).err();
                 });
                 if let Some(why) = why {
+                    self.refused = true;
                     self.notice = Some(format!("Not added: {why}"));
                 }
                 task
@@ -5051,12 +5066,7 @@ impl App {
             self.agent_popup = None;
         }
         if let Some(settings) = &mut self.settings {
-            // The rows after the removed one move up by one.
-            settings.repo_names = std::mem::take(&mut settings.repo_names)
-                .into_iter()
-                .filter(|(index, _)| *index != repo)
-                .map(|(index, name)| (if index > repo { index - 1 } else { index }, name))
-                .collect();
+            settings.repo_names.clear();
         }
         self.pulses.retain(|p| p.project != pi || p.lead != lead);
         self.issues.remove(&repo);
@@ -7100,6 +7110,40 @@ pub(crate) mod tests {
         // A second press does nothing.
         let _ = app.update(Message::UndoRepo(lead));
         assert_eq!(app.state.projects[0].repos.len(), repos);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn removing_a_repo_clears_typed_names_and_the_saved_mark() {
+        let (mut app, root, chief) = repo_app("typed", model::Mode::Autopilot);
+        ask_for_repo(&mut app, chief);
+        let lead = added_lead(&app).unwrap();
+        let names: Vec<String> = app.state.projects[0]
+            .repos
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let _ = app.update(Message::OpenSettings);
+        // Text typed on row 0 and a "Saved" on the removed row.
+        let _ = app.update(Message::SetRepoName(0, "typed".into()));
+        let last = names.len() - 1;
+        let _ = app.update(Message::RepoWorkers(last, 1));
+        assert_eq!(
+            app.settings.as_ref().unwrap().saved,
+            Some(Saved::Repo(last))
+        );
+        let _ = app.update(Message::UndoRepo(lead));
+        let settings = app.settings.as_ref().unwrap();
+        assert!(settings.repo_names.is_empty());
+        assert!(settings.saved.is_none());
+        // A Save now renames nothing.
+        let _ = app.update(Message::SaveRepoName(0));
+        let after: Vec<String> = app.state.projects[0]
+            .repos
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(after, names[..last]);
         let _ = std::fs::remove_dir_all(root);
     }
 
