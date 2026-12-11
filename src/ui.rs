@@ -11,6 +11,7 @@ use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
+use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Column as Lane, Entry, Mode, Project, Role, Who, ago};
 use crate::model::{LaneSetup, Provider};
 use crate::paste::{self, PastedImage};
@@ -967,7 +968,7 @@ fn lead_x(project: &Project, shown: &[usize], index: usize, width: f32, board_wi
 
 /// Every card is this tall, so the place of each one is known and sparks
 /// can fly exactly from and to it.
-const CARD_H: f32 = 128.0;
+const CARD_H: f32 = 151.0;
 /// Lanes do not grow wider than this; wider cards only waste room.
 const MAX_LANE: f32 = 330.0;
 /// Lanes are at least this tall.
@@ -2448,6 +2449,90 @@ fn tool_color(agent: Option<&Agent>) -> Color {
     }
 }
 
+/// Time, turns and tokens of a task, in one small line. Empty for a task
+/// from before they were counted, so every card keeps the same height.
+fn metrics_line<'a>(card: &Card) -> El<'a> {
+    let line = if card.metrics.measured() {
+        card.metrics.line(crate::model::now())
+    } else {
+        String::new()
+    };
+    container(
+        text(line)
+            .size(z(11.0))
+            .color(MUTED)
+            .wrapping(text::Wrapping::None),
+    )
+    .height(z(14.0))
+    .width(Fill)
+    .clip(true)
+    .into()
+}
+
+/// The numbers of every measured task, newest first, and their sum.
+fn metrics_table<'a>(project: &'a Project) -> El<'a> {
+    let now = crate::model::now();
+    let line = |name: String, m: &Metrics, strong: bool| {
+        let cell = |value: String, width: f32| {
+            let cell = text(value)
+                .size(12)
+                .wrapping(text::Wrapping::None)
+                .color(if strong { TEXT } else { MUTED });
+            container(cell).width(width)
+        };
+        row![
+            container(text(name).size(12).wrapping(text::Wrapping::None))
+                .width(Fill)
+                .clip(true),
+            cell(metrics::span(m.total_time()), 60.0),
+            cell(metrics::span(m.working), 60.0),
+            cell(metrics::span(m.message), 60.0),
+            cell(metrics::span(m.review), 60.0),
+            cell(metrics::span(m.checks), 60.0),
+            cell(m.turns.to_string(), 40.0),
+            cell(m.token_text(), 64.0),
+        ]
+        .spacing(8)
+    };
+    let mut cards: Vec<&Card> = project
+        .cards
+        .iter()
+        .filter(|c| c.metrics.measured())
+        .collect();
+    if cards.is_empty() {
+        return text("No task has been measured yet. New tasks show up here.")
+            .size(12)
+            .color(MUTED)
+            .into();
+    }
+    cards.sort_by_key(|c| std::cmp::Reverse(c.id));
+    let head =
+        |value: &'a str, width: f32| container(text(value).size(11).color(MUTED)).width(width);
+    let mut table = column![
+        row![
+            container(text("Task").size(11).color(MUTED)).width(Fill),
+            head("Total", 60.0),
+            head("Working", 60.0),
+            head("Message", 60.0),
+            head("Review", 60.0),
+            head("Checks", 60.0),
+            head("Turns", 40.0),
+            head("Tokens", 64.0),
+        ]
+        .spacing(8),
+        hline(),
+    ]
+    .spacing(8);
+    let all: Vec<Metrics> = cards.iter().map(|c| c.metrics.at(now)).collect();
+    for (card, m) in cards.iter().zip(&all) {
+        table = table.push(line(card.title.clone(), m, false));
+    }
+    table
+        .push(hline())
+        .push(line("All tasks".to_owned(), &metrics::sum(&all), true))
+        .into()
+}
+
 fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let accent = column_color(item.column);
     let state = status::of_card(project, item);
@@ -2487,6 +2572,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         ]
         .spacing(z(8.0))
         .align_y(Center),
+        metrics_line(item),
     ]
     .spacing(z(9.0));
     // The pull request and the issue sit in the bottom line.
@@ -2664,6 +2750,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                 container(text(sentence).size(z(12.0)).color(ORANGE))
                     .height(z(34.0))
                     .clip(true),
+                metrics_line(item),
             ]
             .spacing(z(8.0));
             let mut foot = Row::new().spacing(z(6.0)).align_y(Center);
@@ -4121,7 +4208,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     );
 
     // One page at a time; the list on the left moves between them.
-    const PAGES: [(Icon, &str, &str); 5] = [
+    const PAGES: [(Icon, &str, &str); 6] = [
         (
             Icon::Folder,
             "Project",
@@ -4139,6 +4226,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             "What agents may do on your computer.",
         ),
         (Icon::Settings, "App", "How Sugento itself looks."),
+        (
+            Icon::Clock,
+            "Speed",
+            "Time and tokens of each task, from start to merged.",
+        ),
     ];
     let page = settings.page.min(PAGES.len() - 1);
     let mut nav = Column::new().spacing(4).width(210);
@@ -4246,6 +4338,12 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             "Off: agents may read and edit files and run git and gh. On: they may run any command, which they need to run your tests.",
             switch(project.full_access, Message::ToggleAccess),
         )],
+        5 => column![
+            metrics_table(project),
+            text("Message: waiting to start, for a message or for you. Review: waiting for review or merge. A + after tokens means some turns gave no count, so the real number is higher. Leads and the orchestrator are not counted.")
+                .size(12)
+                .color(MUTED),
+        ],
         _ => column![
             setting(
                 "Updates",
