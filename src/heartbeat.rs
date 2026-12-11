@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use iced::Task;
 
 use crate::github::{self, Issue};
-use crate::model::{self, Agent, AgentId, Card, Column, Mode, Project, Role, Who};
+use crate::model::{self, Agent, AgentId, Card, Kind, Mode, Project, Role, Who};
 use crate::{App, Message, resume};
 
 /// An open turn this old, with mail waiting, is stuck.
@@ -222,21 +222,21 @@ fn action(project: &Project, card: &Card, name: &str) -> Option<Finding> {
     // `events` already told the lead about a missing PR or failing checks.
     let told = |failed: bool| !card.told.is_empty() && failed;
     let Some(pr) = &card.pr else {
-        return match card.column {
-            Column::NeedsYou if !told(true) => idle(),
+        return match card.kind {
+            Kind::NeedsYou if !told(true) => idle(),
             _ => None,
         };
     };
     if pr.state != "OPEN" {
         return None;
     }
-    match card.column {
-        Column::NeedsYou if pr.placement().2 && !told(pr.checks_failed > 0) => idle(),
-        Column::Ready if autopilot => Some(finding(
+    match card.kind {
+        Kind::NeedsYou if pr.placement().2 && !told(pr.checks_failed > 0) => idle(),
+        Kind::Ready if autopilot => Some(finding(
             format!("merge:{}", pr.number),
             format!("PR #{} ({name}) is ready to review and merge", pr.number),
         )),
-        Column::InReview
+        Kind::InReview
             if autopilot
                 && pr.review == "REVIEW_REQUIRED"
                 && pr.checks_passed == pr.checks_total =>
@@ -332,11 +332,11 @@ fn queued(project: &Project, repo: usize, issues: &[Issue]) -> Option<Finding> {
 /// The short picture of one repo that goes with the findings.
 pub fn status_text(project: &Project, repo: usize) -> String {
     let cards = || project.cards.iter().filter(|c| c.repo == repo);
-    let columns: Vec<String> = Column::ALL
+    let columns: Vec<String> = Kind::ALL
         .iter()
         .map(|column| {
-            let count = cards().filter(|c| c.column == *column).count();
-            format!("{} {count}", project.lane_title(*column))
+            let count = cards().filter(|c| c.kind == *column).count();
+            format!("{} {count}", project.column_title(*column))
         })
         .collect();
     let idle: Vec<String> = project
@@ -661,14 +661,14 @@ mod tests {
         card.needs_user = false;
         card.updated = 1000;
         card.pr = None;
-        card.column = Column::NeedsYou;
+        card.kind = Kind::NeedsYou;
         card.told.clear();
         project.cards = vec![card];
         project
     }
 
-    fn pr(project: &mut Project, column: Column, review: &str, failed: u32) {
-        project.cards[0].column = column;
+    fn pr(project: &mut Project, column: Kind, review: &str, failed: u32) {
+        project.cards[0].kind = column;
         project.cards[0].pr = Some(crate::model::PrInfo {
             number: 7,
             branch: String::new(),
@@ -729,35 +729,35 @@ mod tests {
             ),
             (
                 "waits for the user to merge",
-                |p| pr(p, Column::Ready, "APPROVED", 0),
+                |p| pr(p, Kind::Ready, "APPROVED", 0),
                 false,
             ),
             (
                 "autopilot: lead merges",
                 |p| {
                     p.mode = Mode::Autopilot;
-                    pr(p, Column::Ready, "APPROVED", 0);
+                    pr(p, Kind::Ready, "APPROVED", 0);
                 },
                 true,
             ),
             (
                 "waits for a human review",
-                |p| pr(p, Column::InReview, "REVIEW_REQUIRED", 0),
+                |p| pr(p, Kind::InReview, "REVIEW_REQUIRED", 0),
                 false,
             ),
             (
                 "autopilot: lead reviews",
                 |p| {
                     p.mode = Mode::Autopilot;
-                    pr(p, Column::InReview, "REVIEW_REQUIRED", 0);
+                    pr(p, Kind::InReview, "REVIEW_REQUIRED", 0);
                 },
                 true,
             ),
-            ("failing checks", |p| pr(p, Column::NeedsYou, "", 1), true),
+            ("failing checks", |p| pr(p, Kind::NeedsYou, "", 1), true),
             (
                 "closed PR",
                 |p| {
-                    pr(p, Column::NeedsYou, "", 0);
+                    pr(p, Kind::NeedsYou, "", 0);
                     p.cards[0].pr.as_mut().unwrap().state = "CLOSED".to_owned();
                 },
                 false,
@@ -876,11 +876,11 @@ mod tests {
         let lead = lead(&project);
         let text = message(&project, &lead, &one("PR #7 is waiting"));
         assert!(text.contains("- PR #7 is waiting"), "{text}");
-        for column in Column::ALL {
+        for column in Kind::ALL {
             let count = project
                 .cards
                 .iter()
-                .filter(|c| c.repo == 0 && c.column == column)
+                .filter(|c| c.repo == 0 && c.kind == column)
                 .count();
             assert!(
                 text.contains(&format!("{} {count}", column.title())),

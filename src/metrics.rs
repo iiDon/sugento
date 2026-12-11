@@ -323,7 +323,7 @@ pub fn short(count: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Column, PrInfo};
+    use crate::model::{Kind, PrInfo};
     use serde_json::json;
 
     fn tokens(input: u64, cached: u64, output: u64) -> Tokens {
@@ -502,7 +502,7 @@ mod tests {
         let card: Card = serde_json::from_str(old).unwrap();
         assert_eq!(card.metrics, Metrics::default());
         assert!(!card.metrics.measured());
-        assert_eq!(card.column, Column::Working);
+        assert_eq!(card.kind, Kind::Working);
 
         // And it stays unmeasured.
         let mut project = project();

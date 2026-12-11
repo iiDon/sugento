@@ -125,7 +125,7 @@ pub async fn merge(repo: PathBuf, number: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Column;
+    use crate::model::Kind;
 
     #[test]
     fn counts_checks_and_places_the_card() {
@@ -139,7 +139,7 @@ mod tests {
             (pr.checks_total, pr.checks_passed, pr.checks_failed),
             (3, 1, 1)
         );
-        assert_eq!(pr.placement().0, Column::NeedsYou);
+        assert_eq!(pr.placement().0, Kind::NeedsYou);
     }
 }
 
