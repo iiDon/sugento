@@ -210,6 +210,7 @@ mod tests {
             reopen_issue: false,
             told: Vec::new(),
             metrics: Default::default(),
+            design: Default::default(),
         }];
         project
     }

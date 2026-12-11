@@ -14,6 +14,7 @@ Actions:
 - {"do":"tell","to":"<address>","text":"..."}  send a message to any agent
 - {"do":"report","text":"..."}  send an important report to the one you report to
 - {"do":"ask_user","text":"..."}  a decision only the human can make; add "options":["...","..."] to offer fixed answers
+- {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed)
 
 Rules:
 - Messages reach you as `[from <address>] text`.

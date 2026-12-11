@@ -7,6 +7,7 @@
 
 mod actions;
 mod add_repo;
+mod card_design;
 mod chatlog;
 mod demo;
 mod events;
@@ -1586,6 +1587,7 @@ impl App {
                     reopen_issue: false,
                     told: Vec::new(),
                     metrics: Default::default(),
+                    design: Default::default(),
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -3672,6 +3674,16 @@ impl App {
                         agent_note(project, from, &note);
                     }
                 }
+                Action::SetSteps { card, steps } => {
+                    if let Err(why) = card_design::set_steps(project, from, card, &steps) {
+                        agent_note(project, from, &why);
+                    }
+                }
+                Action::UpdateStep { card, index, state } => {
+                    if let Err(why) = card_design::update_step(project, from, card, index, state) {
+                        agent_note(project, from, &why);
+                    }
+                }
             }
         }
         tasks
@@ -4504,6 +4516,7 @@ fn spawn_worker(
         reopen_issue: false,
         told: Vec::new(),
         metrics: metrics::Metrics::start(model::now()),
+        design: Default::default(),
     });
     agent_note(
         project,
