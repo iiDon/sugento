@@ -1561,3 +1561,85 @@ fn a_move_takes_only_the_exchange_and_keeps_what_was_read() {
     // What was read stays read in the card's thread.
     assert_eq!(agent.unread(project, there), 0);
 }
+
+/// Starts a turn on the orchestrator with `deliver` and returns its number.
+fn start_turn(app: &mut App, chief: u64, deliver: impl FnOnce(&mut model::Project)) -> u64 {
+    deliver(&mut app.state.projects[0]);
+    let _ = app.after_change(0);
+    app.turns[&(0, chief)].number
+}
+
+fn quiet_chief_app() -> (App, u64) {
+    let mut app = crate::tests::test_app();
+    let mut project = demo::state().projects.remove(0);
+    for agent in &mut project.agents {
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.cwd = Default::default();
+    }
+    let chief = project.chief().unwrap().id;
+    app.state.projects = vec![project];
+    app.state.current = Some(0);
+    (app, chief)
+}
+
+#[test]
+fn a_turn_takes_its_thread_and_its_starter_when_it_starts() {
+    use crate::runner::RunEvent;
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let finish = |app: &mut App, number| {
+        let _ = app.update(Message::Run(
+            0,
+            chief,
+            number,
+            RunEvent::Finished { error: None },
+        ));
+    };
+    // A turn the user started, in General.
+    let number = start_turn(&mut app, chief, |p| p.deliver(chief, "user", "plans"));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.turn_thread, model::Thread::General);
+    let starter = agent.turn_user_entry.expect("the user's message");
+    // Mail routes a card while it runs; a message written mid-turn waits.
+    let project = &mut app.state.projects[0];
+    project.agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
+    project.deliver(chief, "user", "later");
+    finish(&mut app, number);
+    // The next turn starts with that message, and in the card's thread.
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert!(agent.busy, "the waiting message starts the next turn");
+    assert_eq!(agent.turn_thread, model::Thread::Card(card));
+    assert!(agent.turn_user_entry.unwrap() > starter);
+    let number = app.turns[&(0, chief)].number;
+    finish(&mut app, number);
+    // A turn that only mail started has no starter.
+    let number = start_turn(&mut app, chief, |p| p.deliver(chief, "lead:web", "report"));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.turn_user_entry, None);
+    finish(&mut app, number);
+}
+
+#[test]
+fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
+    let (app, chief) = quiet_chief_app();
+    let mut app = app;
+    app.state.projects[0]
+        .agent_mut(chief)
+        .unwrap()
+        .push(model::Who::User, "old talk");
+    // As saved and loaded again: turn_mark is not saved.
+    let saved = serde_json::to_string(&app.state).unwrap();
+    let mut app = crate::tests::test_app();
+    app.state = serde_json::from_str::<model::State>(&saved).unwrap();
+    for agent in &mut app.state.projects[0].agents {
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.cwd = Default::default();
+    }
+    app.state.current = Some(0);
+    let _ = app.recover();
+    start_turn(&mut app, chief, |p| p.deliver(chief, "lead:web", "report"));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.turn_user_entry, None);
+}
