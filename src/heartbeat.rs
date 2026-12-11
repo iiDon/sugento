@@ -259,7 +259,9 @@ fn cards(project: &Project, repo: usize, now: u64, minutes: u32) -> Vec<Finding>
         let left_alone = worker
             .is_some_and(|a| a.busy || !a.inbox.is_empty() || a.needs_user || a.stopped_by_user);
         let age = now.saturating_sub(card.updated);
-        if left_alone || card.needs_user || age < every(minutes).as_secs() {
+        // A finished worker with no pull request has nothing left to chase.
+        let over = card.pr.is_none() && card.is_finished();
+        if over || left_alone || card.needs_user || age < every(minutes).as_secs() {
             continue;
         }
         let name = worker.map_or("a worker", |a| a.name.as_str());
@@ -686,7 +688,7 @@ mod tests {
     #[test]
     fn wake_or_no_wake() {
         type Case = (&'static str, fn(&mut Project), bool);
-        let cases: [Case; 16] = [
+        let cases: [Case; 18] = [
             ("user stopped the lead", |p| stop(p, p.agents[1].id), false),
             (
                 "user wrote to the stopped lead since",
@@ -714,6 +716,12 @@ mod tests {
                 true,
             ),
             ("merged", |p| p.cards[0].merged = true, false),
+            (
+                "finished by report, then a failed turn",
+                |p| p.cards[0].finished = Some(true),
+                false,
+            ),
+            ("said done", |p| p.cards[0].done = true, false),
             (
                 "events told the lead",
                 |p| p.cards[0].told = vec!["x".to_owned()],

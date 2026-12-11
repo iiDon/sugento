@@ -323,6 +323,13 @@ pub struct Card {
     pub told: Vec<String>,
 }
 
+impl Card {
+    /// The worker's task is over: it said `done`, or sent its report.
+    pub fn is_finished(&self) -> bool {
+        self.done || self.finished == Some(true)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Repo {
     pub name: String,
