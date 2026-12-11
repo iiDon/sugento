@@ -102,7 +102,21 @@ pub fn check(folder: &Path, approved: &BTreeMap<String, String>, name: &str) -> 
         Err(why) => return Load::Broken(why),
     };
     if files.is_empty() {
-        return Load::Nothing;
+        if left_out.is_empty() {
+            return Load::Nothing;
+        }
+        // Every file was refused: the user still hears why.
+        let more = left_out.len().saturating_sub(3);
+        let mut why = left_out
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        if more > 0 {
+            why.push_str(&format!("; and {more} more"));
+        }
+        return Load::Broken(format!("no file can be passed: {why}"));
     }
     let approvals: BTreeMap<String, String> = files
         .iter()
@@ -939,6 +953,28 @@ mod tests {
         drop(plugin);
         assert!(!path.exists(), "removed with the turn");
         let _ = std::fs::remove_dir_all(out);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn when_every_file_is_refused_the_user_is_told_why() {
+        let dir = repo("allrefused");
+        for part in ["skills", "commands", "agents"] {
+            let _ = std::fs::remove_dir_all(dir.join(".claude").join(part));
+        }
+        std::fs::create_dir_all(dir.join(".claude/agents")).unwrap();
+        std::fs::write(
+            dir.join(".claude/agents/h.md"),
+            "---\nname: h\nhooks: x\n---\n",
+        )
+        .unwrap();
+        let Load::Broken(why) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected the reason");
+        };
+        assert!(
+            why.contains("agents/h.md") && why.contains("`hooks`"),
+            "{why}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
