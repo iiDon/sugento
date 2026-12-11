@@ -12,6 +12,9 @@ use serde_json::Value;
 
 use crate::model::{Card, Project};
 
+/// The longest wait that counts for one turn's first output.
+const LONGEST_WAIT: Duration = Duration::from_secs(600);
+
 /// What a task is waiting on right now.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -143,8 +146,10 @@ impl Metrics {
 
     /// Notes how long a turn took to give its first output.
     pub fn answered(&mut self, after: Duration) {
-        self.first_output_ms += u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
-        self.answered += 1;
+        // A sleeping laptop or a long wait must not skew the average.
+        let ms = u64::try_from(after.min(LONGEST_WAIT).as_millis()).unwrap_or(0);
+        self.first_output_ms = self.first_output_ms.saturating_add(ms);
+        self.answered = self.answered.saturating_add(1);
     }
 
     /// Adds a count the tool reported. `running_total` says the count covers
@@ -244,8 +249,8 @@ pub fn sum<'a>(all: impl IntoIterator<Item = &'a Metrics>) -> Metrics {
         sum.review += one.review;
         sum.checks += one.checks;
         sum.turns += one.turns;
-        sum.first_output_ms += one.first_output_ms;
-        sum.answered += one.answered;
+        sum.first_output_ms = sum.first_output_ms.saturating_add(one.first_output_ms);
+        sum.answered = sum.answered.saturating_add(one.answered);
         sum.silent += one.silent;
         sum.tokens = match (sum.tokens, one.tokens) {
             (Some(a), Some(b)) => Some(a.plus(b)),
@@ -474,6 +479,15 @@ mod tests {
         m.answered(Duration::from_millis(1200));
         let all = sum([&m, &m]);
         assert_eq!((all.first_output_ms, all.answered), (13_000, 4));
+        // One sample is capped; the sums do not overflow.
+        let mut m = Metrics::start(1);
+        m.answered(Duration::from_secs(36_000));
+        assert_eq!(m.first_output_ms, 600_000);
+        m.first_output_ms = u64::MAX;
+        m.answered = u32::MAX;
+        m.answered(Duration::from_secs(1));
+        assert_eq!((m.first_output_ms, m.answered), (u64::MAX, u32::MAX));
+        assert_eq!(sum([&m, &m]).first_output_ms, u64::MAX);
     }
 
     #[test]
