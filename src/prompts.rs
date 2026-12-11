@@ -1,6 +1,8 @@
-//! The role instructions each agent gets on its first turn.
+//! The role instructions each agent gets on its first turn, and again when
+//! they change.
 
 use crate::model::{Agent, Mode, Project, Role};
+use sha2::{Digest, Sha256};
 
 const PROTOCOL: &str = r#"
 ## How to act
@@ -37,6 +39,23 @@ const HANDOUT: &str = "
 ";
 
 pub fn preamble(project: &Project, agent: &Agent) -> String {
+    let peers = match agent.role {
+        Role::Worker { card, .. } => other_workers(project, card),
+        _ => String::new(),
+    };
+    build(project, agent, &peers)
+}
+
+/// Changes whenever the agent's instructions do. The list of other workers is
+/// left out: it changes with every task and would resend them all the time.
+pub fn version(project: &Project, agent: &Agent) -> String {
+    Sha256::digest(build(project, agent, "").as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn build(project: &Project, agent: &Agent, peers: &str) -> String {
     let role = match &agent.role {
         Role::Chief => format!("{}{HANDOUT}", chief(project)),
         Role::Lead { repo } => format!(
@@ -44,7 +63,7 @@ pub fn preamble(project: &Project, agent: &Agent) -> String {
             lead(project, *repo),
             worker_limit(project, *repo)
         ),
-        Role::Worker { repo, card } => worker(project, *repo, *card),
+        Role::Worker { repo, card } => worker(project, *repo, *card, peers),
     };
     let mut role = role.to_string();
     if project.mode == Mode::Autopilot {
@@ -198,7 +217,21 @@ A queued task starts when a worker slot is free, its `after` issues are merged a
     )
 }
 
-fn worker(project: &Project, repo: usize, card: u64) -> String {
+fn other_workers(project: &Project, card: u64) -> String {
+    let peers: Vec<String> = project
+        .agents
+        .iter()
+        .filter(|a| matches!(a.role, Role::Worker { card: c, .. } if c != card))
+        .map(|a| format!("`{}`", a.name))
+        .collect();
+    if peers.is_empty() {
+        "none".to_owned()
+    } else {
+        peers.join(", ")
+    }
+}
+
+fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
     let repo_name = project
         .repos
         .get(repo)
@@ -214,12 +247,6 @@ fn worker(project: &Project, repo: usize, card: u64) -> String {
         .find(|c| c.id == card)
         .map(|c| c.branch.clone())
         .unwrap_or_default();
-    let peers: Vec<String> = project
-        .agents
-        .iter()
-        .filter(|a| matches!(a.role, Role::Worker { card: c, .. } if c != card))
-        .map(|a| format!("`{}`", a.name))
-        .collect();
     // The leads of the other repos, who know their own code best.
     let other_leads: Vec<String> = project
         .agents
@@ -257,16 +284,11 @@ Show your progress on your card, so it never looks stuck: before you start, set 
 If only a check or a review is left, report done now. Do not send the same news again with `tell` or `report`.\n\
 If you could not finish, do not use `done`: send one `report` that starts with \"failed:\" and says why, then end your turn. \"failed\" means only that you could not finish.\n\
 If you are sent more work after `done`, push it, answer the sender once with `tell`, and end your turn.\n\
-If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {}.\n\
+If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {peers}.\n\
 {ask_leads}\
 If you are blocked on a decision only a human can make, use `ask_user` and stop.\n\
 Extra action for you:\n\
-- {{\"do\":\"done\",\"summary\":\"...\"}}  your task is finished and the pull request is open\n",
-        if peers.is_empty() {
-            "none".to_owned()
-        } else {
-            peers.join(", ")
-        },
+- {{\"do\":\"done\",\"summary\":\"...\"}}  your task is finished and the pull request is open\n"
     )
 }
 
