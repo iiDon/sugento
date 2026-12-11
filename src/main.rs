@@ -4055,8 +4055,16 @@ impl App {
                     None => Vec::new(),
                 };
                 // A card action done through a tool is not tried again.
-                let mut found = found;
-                found.retain(|action| !used.iter().any(|u| did(u, action)));
+                let (skipped, found): (Vec<_>, Vec<_>) = found
+                    .into_iter()
+                    .partition(|action| used.iter().any(|u| did(u, action)));
+                for action in skipped {
+                    agent_note(
+                        &mut self.state.projects[pi],
+                        id,
+                        &dropped(&action, used.contains(&action)),
+                    );
+                }
                 let mut tasks = self.apply_actions(pi, id, found);
                 // A worker may just have opened a pull request: look right away.
                 if let Role::Worker { repo, card } = role {
@@ -5331,6 +5339,20 @@ fn did(used: &Action, wanted: &Action) -> bool {
         | (Action::ReopenCard { card, .. }, Action::ReopenCard { card: other, .. })
         | (Action::MoveCard { card, .. }, Action::MoveCard { card: other, .. }) => card == other,
         _ => used == wanted,
+    }
+}
+
+/// One plain line for an action of the block that was not carried out
+/// because a tool call of the turn already did it, or did it differently.
+fn dropped(action: &Action, same: bool) -> String {
+    let name = serde_json::to_value(action)
+        .ok()
+        .and_then(|value| value["do"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if same {
+        format!("Your `{name}` in the block was not repeated: you already did it with the tool.")
+    } else {
+        format!("Your `{name}` in the block was left out: the tool call of this turn stands.")
     }
 }
 

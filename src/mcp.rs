@@ -234,10 +234,12 @@ pub enum Tool {
     /// The steps on a task card.
     SetSteps,
     UpdateStep,
+    /// Orchestrator only: make a new repo.
+    AddRepo,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 16] = [
+    pub const ALL: [Tool; 17] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -254,6 +256,7 @@ impl Tool {
         Tool::SuggestColumn,
         Tool::SetSteps,
         Tool::UpdateStep,
+        Tool::AddRepo,
     ];
 
     pub fn name(self) -> &'static str {
@@ -274,6 +277,7 @@ impl Tool {
             Tool::SuggestColumn => "suggest_column",
             Tool::SetSteps => "set_steps",
             Tool::UpdateStep => "update_step",
+            Tool::AddRepo => "add_repo",
         }
     }
 
@@ -299,6 +303,7 @@ impl Tool {
             Tool::SuggestColumn => Some(Verb::SuggestColumn),
             Tool::SetSteps => Some(Verb::SetSteps),
             Tool::UpdateStep => Some(Verb::UpdateStep),
+            Tool::AddRepo => Some(Verb::AddRepo),
         }
     }
 
@@ -437,6 +442,15 @@ impl Tool {
                     "state": step_state(),
                 }),
                 json!(["index", "state"]),
+            ),
+            Tool::AddRepo => (
+                "Make a new repo and add it to the project. The user may be asked first.",
+                json!({
+                    "name": {"type": "string"},
+                    "folder": {"type": "string", "description": "One folder name; the app picks where it goes. Default: the name."},
+                    "why": {"type": "string"},
+                }),
+                json!(["name"]),
             ),
         };
         json!({
