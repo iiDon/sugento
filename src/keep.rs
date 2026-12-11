@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::model::PrInfo;
 
 /// A message from the lead this recent may still be what the worker is about
@@ -309,7 +311,7 @@ fn unpushed(folder: &Path, branches: &[String], merged: &[String]) -> Result<boo
         "--untracked-files=all",
         "--ignore-submodules=none",
     ];
-    if !git(folder, &status)?.trim().is_empty() {
+    if !git(folder, &status)?.trim().is_empty() && !only_pulled_lfs(folder)? {
         return Ok(true);
     }
     let refs: Vec<String> = branches
@@ -342,6 +344,93 @@ fn unpushed(folder: &Path, branches: &[String], merged: &[String]) -> Result<boo
         .filter(|id| git(folder, &["cat-file", "-e", &format!("{id}^{{commit}}")]).is_ok())
         .collect();
     ahead(&heads)
+}
+
+/// Is every change in the folder an LFS file whose real content was pulled?
+/// The app never starts git-lfs, so such a file shows as modified (pointer in
+/// the index, content on disk). It counts as unchanged only when ALL of this
+/// holds for every changed path, and any doubt answers `false` (keep):
+/// the only status is " M" (the index equals HEAD, nothing staged, no
+/// untracked file, no rename); HEAD holds a small, strictly formed pointer;
+/// and the file on disk is a plain file whose size and sha256 are the
+/// pointer's. A file that is still a pointer is not modified, so git never
+/// lists it; one with other content has other bytes, so it is kept.
+fn only_pulled_lfs(folder: &Path) -> Result<bool, String> {
+    let list = git(
+        folder,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    let mut any = false;
+    for entry in list.split('\0').filter(|entry| !entry.is_empty()) {
+        let Some(path) = entry.strip_prefix(" M ") else {
+            return Ok(false);
+        };
+        if !matches_pointer(folder, path) {
+            return Ok(false);
+        }
+        any = true;
+    }
+    Ok(any)
+}
+
+fn matches_pointer(folder: &Path, path: &str) -> bool {
+    let spec = format!("HEAD:{path}");
+    let Ok(size) = git(folder, &["cat-file", "-s", &spec]) else {
+        return false;
+    };
+    // A pointer is about 130 bytes; anything big is real content.
+    if size.trim().parse::<u64>().is_ok_and(|size| size > 512) {
+        return false;
+    }
+    let Ok(blob) = git(folder, &["cat-file", "blob", &spec]) else {
+        return false;
+    };
+    let Some((oid, bytes)) = parse_pointer(&blob) else {
+        return false;
+    };
+    let file = folder.join(path);
+    let Ok(meta) = std::fs::symlink_metadata(&file) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != bytes {
+        return false;
+    }
+    let Ok(content) = std::fs::read(&file) else {
+        return false;
+    };
+    let hash: String = Sha256::digest(&content)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    hash == oid
+}
+
+/// The oid (64 lowercase hex) and size of a git-lfs pointer; none unless the
+/// text is exactly the three lines of the v1 format.
+fn parse_pointer(text: &str) -> Option<(String, u64)> {
+    let mut lines = text.strip_suffix('\n')?.split('\n');
+    if lines.next()? != "version https://git-lfs.github.com/spec/v1" {
+        return None;
+    }
+    let oid = lines.next()?.strip_prefix("oid sha256:")?;
+    let size = lines.next()?.strip_prefix("size ")?;
+    if lines.next().is_some()
+        || oid.len() != 64
+        || !oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || size.is_empty()
+        || !size.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((oid.to_owned(), size.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -463,6 +552,78 @@ mod tests {
         let others = ["second".to_owned()];
         assert_eq!(look(&work, "task", &others, &[]).0, Work::None);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn pointer_for(content: &[u8]) -> String {
+        let hash: String = Sha256::digest(content)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{hash}\nsize {}\n",
+            content.len()
+        )
+    }
+
+    #[test]
+    fn pulled_lfs_content_is_not_work_but_anything_else_is() {
+        let (root, work) = repo("lfs");
+        let real = b"the real big file";
+        std::fs::write(work.join("big.bin"), pointer_for(real)).unwrap();
+        commit(&work, "lfs");
+        git(&work, &["push", "-q", "origin", "task"]).unwrap();
+        let seen = || look(&work, "task", &[], &[]).0;
+        assert_eq!(seen(), Work::None);
+
+        // The agent pulled the real content: shows modified, but no work.
+        std::fs::write(work.join("big.bin"), real).unwrap();
+        assert_eq!(seen(), Work::None);
+
+        // Same size, other bytes: kept.
+        std::fs::write(work.join("big.bin"), b"the real big FILE").unwrap();
+        assert_eq!(seen(), Work::Unpushed);
+        std::fs::write(work.join("big.bin"), real).unwrap();
+        assert_eq!(seen(), Work::None);
+
+        // Any other dirty file keeps it, next to a pulled one.
+        std::fs::write(work.join("new"), "x").unwrap();
+        assert_eq!(seen(), Work::Unpushed);
+        std::fs::remove_file(work.join("new")).unwrap();
+        assert_eq!(seen(), Work::None);
+
+        // Staged pulled content is a change in the index: kept.
+        git(&work, &["add", "big.bin"]).unwrap();
+        assert_eq!(seen(), Work::Unpushed);
+        git(&work, &["reset", "-q"]).unwrap();
+        assert_eq!(seen(), Work::None);
+
+        // An unpushed commit always blocks.
+        std::fs::write(work.join("other"), "y").unwrap();
+        commit(&work, "more");
+        assert_eq!(seen(), Work::Unpushed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_changed_ordinary_file_is_never_read_as_a_pulled_pointer() {
+        let (root, work) = repo("lfs-plain");
+        std::fs::write(work.join("a.txt"), "one").unwrap();
+        commit(&work, "a");
+        git(&work, &["push", "-q", "origin", "task"]).unwrap();
+        std::fs::write(work.join("a.txt"), "two").unwrap();
+        assert_eq!(look(&work, "task", &[], &[]).0, Work::Unpushed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_a_strict_pointer_parses() {
+        let good = pointer_for(b"abc");
+        assert_eq!(parse_pointer(&good).map(|p| p.1), Some(3));
+        assert!(parse_pointer(&good.replace("size 3", "size 3 ")).is_none());
+        assert!(parse_pointer(&format!("{good}extra\n")).is_none());
+        assert!(parse_pointer(good.trim_end()).is_none());
+        assert!(parse_pointer(&good.replace("sha256:", "sha256:A")).is_none());
+        assert!(parse_pointer("hello\n").is_none());
     }
 
     #[test]
