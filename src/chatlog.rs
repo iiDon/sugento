@@ -160,6 +160,9 @@ mod tests {
             chips: Vec::new(),
             question: None,
             repo_line: None,
+            mail: None,
+            reply_to: None,
+            thread: Default::default(),
         }
     }
 

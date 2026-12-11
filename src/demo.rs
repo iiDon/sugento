@@ -185,6 +185,7 @@ pub fn state() -> State {
         worker_specs: vec![spec("haiku"), spec("sonnet")],
         full_access: false,
         next_id: 0,
+        last_mail: 0,
         max_running: 5,
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
