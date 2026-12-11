@@ -13,6 +13,7 @@ mod map;
 mod model;
 mod paste;
 mod prompts;
+mod rename;
 mod runner;
 mod setup;
 mod store;
@@ -21,7 +22,7 @@ mod ui;
 mod update;
 mod usage;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -341,6 +342,8 @@ pub struct Settings {
     pub workers: String,
     pub error: Option<String>,
     pub saved: bool,
+    /// Repo names being typed, by repo, until the user saves them.
+    pub repo_names: BTreeMap<usize, String>,
     /// The delete button was pressed once; the next press deletes.
     pub confirm_delete: bool,
     /// Which page of the settings is open.
@@ -361,6 +364,8 @@ pub enum Message {
     OpenSettings,
     CloseSettings,
     SetName(String),
+    SetRepoName(usize, String),
+    SaveRepoName(usize),
     SetChief(String),
     SetWorkers(String),
     SaveSettings,
@@ -920,6 +925,7 @@ impl App {
                 .join(", "),
             error: None,
             saved: false,
+            repo_names: BTreeMap::new(),
             confirm_delete: false,
             page: 0,
         };
@@ -2060,6 +2066,7 @@ impl App {
                         .join(", "),
                     error: None,
                     saved: false,
+                    repo_names: BTreeMap::new(),
                     confirm_delete: false,
                     page: 0,
                 });
@@ -2070,6 +2077,13 @@ impl App {
                 Task::none()
             }
             Message::SetName(value) => self.edit_settings(|s| s.name = value),
+            Message::SetRepoName(repo, value) => self.edit_settings(|s| {
+                s.repo_names.insert(repo, value);
+            }),
+            Message::SaveRepoName(repo) => {
+                self.save_repo_name(repo);
+                Task::none()
+            }
             Message::SettingsPage(page) => {
                 if let Some(settings) = &mut self.settings {
                     settings.page = page;
@@ -2526,6 +2540,25 @@ impl App {
         self.save();
     }
 
+    /// Applies the name typed for one repo. Says why on the page if not.
+    fn save_repo_name(&mut self, repo: usize) {
+        let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
+            return;
+        };
+        let (Some(project), Some(name)) = (
+            self.state.projects.get_mut(pi),
+            settings.repo_names.get(&repo),
+        ) else {
+            return;
+        };
+        let result = rename::rename_repo(project, repo, name);
+        settings.error = result.clone().err();
+        if result.is_ok() {
+            settings.repo_names.remove(&repo);
+            self.save();
+        }
+    }
+
     /// Adds a repo, with its own team lead, to the current project.
     fn add_repo(&mut self, path: PathBuf) {
         let Some(project) = self
@@ -2548,17 +2581,10 @@ impl App {
             }
             return;
         }
-        let folder = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "repo".to_owned());
-        let mut name = model::slug(&folder).replace('/', "-");
-        if project.repos.iter().any(|r| r.name == name) {
-            name = format!("{name}-{}", project.repos.len() + 1);
-        }
+        let name = rename::default_name(&path, project.repos.iter().map(|r| r.name.as_str()));
         let index = project.repos.len();
         let id = project.next();
-        let lead = format!("lead:{name}");
+        let lead = format!("lead:{}", rename::slug(&name));
         project.agents.push(Agent::new(
             id,
             lead.clone(),
@@ -3359,14 +3385,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         if !path.join(".git").exists() {
             return Err(format!("{raw} is not a git repo (no .git inside)."));
         }
-        let folder = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "repo".to_owned());
-        let mut repo_name = model::slug(&folder).replace('/', "-");
-        if repos.iter().any(|r| r.name == repo_name) {
-            repo_name = format!("{repo_name}-{}", repos.len() + 1);
-        }
+        let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
         repos.push(Repo {
             name: repo_name,
             path,
@@ -3414,7 +3433,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         let repo = project.repos[index].clone();
         project.agents.push(Agent::new(
             id,
-            format!("lead:{}", repo.name),
+            format!("lead:{}", rename::slug(&repo.name)),
             Role::Lead { repo: index },
             chief_spec.clone(),
             repo.path,
@@ -3617,7 +3636,8 @@ fn spawn_worker(
         branch = format!("{branch}-{card_id}");
     }
     // Worktrees live next to the repo, in one shared folder.
-    let folder = format!("{}-{}", repo_info.name, branch.replace('/', "-"));
+    let repo_slug = rename::slug(&repo_info.name);
+    let folder = format!("{repo_slug}-{}", branch.replace('/', "-"));
     let worktree = repo_info
         .path
         .parent()

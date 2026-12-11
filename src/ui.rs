@@ -3640,7 +3640,16 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         repos = repos.push(
             row![
                 icon(Icon::Folder, 14.0, MUTED),
-                text(&repo.name).size(13).font(bold()),
+                container(text_field(
+                    "Repo name",
+                    settings.repo_names.get(&index).unwrap_or(&repo.name),
+                    move |name| Message::SetRepoName(index, name),
+                ))
+                .width(180),
+                button(text("Save").size(13).font(bold()))
+                    .padding([7, 12])
+                    .style(ghost(true))
+                    .on_press(Message::SaveRepoName(index)),
                 container(
                     text(repo.path.display().to_string())
                         .size(12)
