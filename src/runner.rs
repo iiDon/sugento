@@ -560,36 +560,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder);
     }
 
-    /// Every Claude turn without Sugento's server (reviewer turns, and all
-    /// roles when SUGENTO_MCP is off) must start no MCP server at all.
+    /// The Claude command of one turn, as text. `role` None means no Sugento
+    /// server (reviewer and helper turns, or any role with SUGENTO_MCP off).
+    fn claude_args(role: Option<crate::model::Role>, full_access: bool) -> Vec<String> {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder =
+            std::env::temp_dir().join(format!("sugento-strict-{}-{n}", std::process::id()));
+        let (server, _listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let mcp = role.map(|role| server.pass(owner, role).unwrap().attach());
+        let request = TurnRequest {
+            provider: Provider::Claude,
+            model: "m".to_owned(),
+            effort: String::new(),
+            cwd: std::env::temp_dir(),
+            session: None,
+            prompt: String::new(),
+            full_access,
+            mcp,
+        };
+        let (_, command) = command_for(&request);
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(folder);
+        args
+    }
+
+    /// No server of the repo or the user may start on its own: the strict
+    /// flag is there once, and the only config files are ours (or none).
+    fn assert_strict(args: &[String], ours: bool) {
+        let strict = args.iter().filter(|a| *a == "--strict-mcp-config");
+        assert_eq!(strict.count(), 1, "{args:?}");
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        if ours {
+            assert!(args[at + 1].ends_with(".json"), "{args:?}");
+        } else {
+            assert_eq!(args[at + 1..], [r#"{"mcpServers":{}}"#.to_owned()]);
+        }
+    }
+
     #[test]
-    fn a_claude_turn_without_our_server_is_strict_with_an_empty_config() {
-        for full_access in [true, false] {
-            for session in [None, Some("s1".to_owned())] {
-                let request = TurnRequest {
-                    provider: Provider::Claude,
-                    model: "m".to_owned(),
-                    effort: String::new(),
-                    cwd: std::env::temp_dir(),
-                    session,
-                    prompt: String::new(),
-                    full_access,
-                    mcp: None,
-                };
-                let (_, command) = command_for(&request);
-                let args: Vec<String> = command
-                    .as_std()
-                    .get_args()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect();
-                assert_eq!(
-                    args.iter().filter(|a| *a == "--strict-mcp-config").count(),
-                    1
-                );
-                let at = args.iter().position(|a| a == "--mcp-config").unwrap();
-                assert_eq!(args[at + 1], r#"{"mcpServers":{}}"#);
-                assert_eq!(args.len(), at + 2, "nothing else after the config");
-            }
+    fn a_reviewer_turn_is_strict_with_no_servers() {
+        // start_review sends `mcp: None`.
+        for full in [true, false] {
+            assert_strict(&claude_args(None, full), false);
+        }
+    }
+
+    #[test]
+    fn a_helper_turn_is_strict_with_no_servers() {
+        // Any other turn built without our server (SUGENTO_MCP off).
+        assert_strict(&claude_args(None, false), false);
+    }
+
+    #[test]
+    fn a_worker_turn_is_strict() {
+        for full in [true, false] {
+            let role = crate::model::Role::Worker { repo: 0, card: 1 };
+            assert_strict(&claude_args(Some(role), full), true);
+        }
+    }
+
+    #[test]
+    fn a_lead_turn_is_strict() {
+        for full in [true, false] {
+            let role = crate::model::Role::Lead { repo: 0 };
+            assert_strict(&claude_args(Some(role), full), true);
+        }
+    }
+
+    #[test]
+    fn an_orchestrator_turn_is_strict() {
+        for full in [true, false] {
+            assert_strict(&claude_args(Some(crate::model::Role::Chief), full), true);
         }
     }
 
