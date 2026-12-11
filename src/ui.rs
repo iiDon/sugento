@@ -4681,7 +4681,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     });
     let (above, below) = chat::extras(app, agent, &status, &speaker, help);
     let log: El<'a> = if let Some(view) = &app.chat_rows {
-        chat::log(app, view, agent, &speaker, above, below)
+        chat::log(app, view, project, agent, &speaker, above, below)
     } else {
         let mut log = Column::new().spacing(14).padding(PAD).extend(above);
         // The tool calls of the running turn are the last steps of the chat.

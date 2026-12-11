@@ -489,6 +489,8 @@ pub enum Message {
     ChatScrolled(f32, f32),
     /// One of the new chat rows came out this tall.
     ChatMeasured(AgentId, ui::chat::Key, f32),
+    /// Something inside the new chat.
+    Chat(ui::chat::Event),
     /// Show the boards or the plan and issues.
     ShowPage(Page),
     /// The issues of the repo in this folder arrived.
@@ -1704,6 +1706,7 @@ impl App {
         let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
         self.texts
             .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
+        ui::chat::sync(self);
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
@@ -1755,6 +1758,7 @@ impl App {
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
                     | Message::ChatMeasured(..)
+                    | Message::Chat(_)
                     | Message::PrTalk(..)
                     | Message::FitBoard
                     | Message::Zoom(_)
@@ -2644,8 +2648,9 @@ impl App {
                 if let Some(view) = &mut self.chat_rows {
                     view.measured(agent, key, height);
                 }
-                Task::none()
+                ui::chat::follow(self)
             }
+            Message::Chat(event) => ui::chat::update(self, event),
             Message::Send => self.send(),
             Message::Answer(id, text) => self.answer(id, &text),
             Message::Choose(id, question, button) => self.choose(id, question, button),

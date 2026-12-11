@@ -1,8 +1,12 @@
 //! Which rows to build: only those near the part of the chat on screen. The
 //! others are each stood in for by empty space of their height.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Instant;
+
+use super::text::Texts;
 
 use crate::model::AgentId;
 
@@ -15,6 +19,8 @@ pub enum Key {
     /// A run of steps, by its first.
     Steps(u64),
     Entry(u64),
+    /// Mail the agent sent, by its mail id.
+    Sent(u64),
     /// The lines under the messages, such as "Thinking".
     Below,
 }
@@ -30,6 +36,19 @@ pub struct View {
     pub height: f32,
     /// The height each thing came out, once it was built.
     heights: HashMap<(AgentId, Key), f32>,
+    /// The words of the shown messages, for selecting them.
+    pub texts: Texts,
+    /// The message a click on a quote went to, while it flashes.
+    pub jump: Option<Jump>,
+    /// The room under the newest item, as the last drawing had it.
+    pub under: Cell<f32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Jump {
+    pub agent: AgentId,
+    pub key: Key,
+    pub until: Instant,
 }
 
 impl Default for View {
@@ -39,6 +58,9 @@ impl Default for View {
             // Until the first scroll report: more than any window is tall.
             height: 2000.0,
             heights: HashMap::new(),
+            texts: Texts::default(),
+            jump: None,
+            under: Cell::new(0.0),
         }
     }
 }
@@ -51,6 +73,12 @@ impl View {
 
     pub fn measured(&mut self, agent: AgentId, key: Key, height: f32) {
         self.heights.insert((agent, key), height);
+    }
+
+    /// The jump in this chat that is still going on.
+    pub fn jumping(&self, agent: AgentId) -> Option<Key> {
+        let jump = self.jump.filter(|jump| jump.agent == agent)?;
+        (Instant::now() < jump.until).then_some(jump.key)
     }
 
     pub fn height_of(&self, agent: AgentId, key: Key) -> Option<f32> {
