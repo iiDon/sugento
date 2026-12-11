@@ -3723,11 +3723,11 @@ fn spawn_worker(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A new app that is kept away from the real data.
-    fn test_app() -> App {
+    pub(crate) fn test_app() -> App {
         static HOME: std::sync::Once = std::sync::Once::new();
         HOME.call_once(|| {
             let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));

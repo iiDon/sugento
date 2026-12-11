@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use iced::Task;
 
 use crate::github::{self, Issue};
-use crate::model::{self, Agent, AgentId, Column, Project, Role};
+use crate::model::{self, Agent, AgentId, Card, Column, Mode, Project, Role, Who};
 use crate::{App, Message};
 
 /// An open turn this old, with mail waiting, is stuck.
@@ -152,6 +152,39 @@ fn every(minutes: u32) -> Duration {
     Duration::from_secs(u64::from(minutes) * 60)
 }
 
+/// True when the user stopped this agent and has not written to it since. A
+/// check never wakes it or reports it.
+///
+/// Swap the body for `resume`'s `stopped` flag when #82 is merged. The stuck
+/// interrupt below must then clear that flag again.
+fn stopped_by_user(agent: &Agent) -> bool {
+    agent
+        .transcript
+        .iter()
+        .rev()
+        .find_map(|entry| match entry.who {
+            Who::User => Some(false),
+            Who::System if entry.text == "Stopped by you." => Some(true),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// True when the user cancelled the task of this issue and has not written to
+/// the lead since: its open issue is not work to pick up.
+fn cancelled(lead: &Agent, issue: u64) -> bool {
+    let mark = format!("(issue #{issue})");
+    lead.transcript
+        .iter()
+        .rev()
+        .take_while(|entry| entry.who != Who::User)
+        .any(|entry| {
+            entry.who == Who::System
+                && entry.text.starts_with("The user cancelled the task ")
+                && entry.text.contains(&mark)
+        })
+}
+
 /// The agents a checker looks after: the orchestrator the leads, a lead its
 /// workers.
 fn team<'a>(project: &'a Project, checker: &Agent) -> impl Iterator<Item = &'a Agent> {
@@ -174,7 +207,7 @@ fn waiting(
     minutes: u32,
 ) -> Vec<Finding> {
     let mut found = Vec::new();
-    for agent in team(project, checker) {
+    for agent in team(project, checker).filter(|a| !stopped_by_user(a)) {
         let (id, name) = (agent.id, &agent.name);
         if agent.needs_user {
             found.push(finding(
@@ -182,7 +215,8 @@ fn waiting(
                 format!("{name} has an unanswered question"),
             ));
         }
-        if agent.ready && mail_age(id) >= every(minutes) {
+        // Mail held back for a free slot is nothing anyone can act on.
+        if agent.busy && mail_age(id) >= every(minutes) {
             found.push(finding(
                 format!("mail:{id}"),
                 format!("{name} has had unread mail for {minutes} min or more"),
@@ -192,35 +226,62 @@ fn waiting(
     found
 }
 
-/// Cards nobody moves, and pull requests nobody reviews. `now` is Unix seconds.
+/// What an agent has to do about a card nobody is working on, if anything.
+/// A card that only waits for the user is not the agents' business.
+fn action(project: &Project, card: &Card, name: &str) -> Option<Finding> {
+    // In Autopilot the agents review and merge; otherwise the user does.
+    let autopilot = project.mode == Mode::Autopilot;
+    let idle = || {
+        Some(finding(
+            format!("idle:{}:{}", card.id, card.label),
+            format!("{name} is idle on \"{}\": {}", card.title, card.label),
+        ))
+    };
+    // `events` already told the lead about a missing PR or failing checks.
+    let told = |failed: bool| !card.told.is_empty() && failed;
+    let Some(pr) = &card.pr else {
+        return match card.column {
+            Column::NeedsYou if !told(true) => idle(),
+            _ => None,
+        };
+    };
+    if pr.state != "OPEN" {
+        return None;
+    }
+    match card.column {
+        Column::NeedsYou if pr.placement().2 && !told(pr.checks_failed > 0) => idle(),
+        Column::Ready if autopilot => Some(finding(
+            format!("merge:{}", pr.number),
+            format!("PR #{} ({name}) is ready to review and merge", pr.number),
+        )),
+        Column::InReview
+            if autopilot
+                && pr.review == "REVIEW_REQUIRED"
+                && pr.checks_passed == pr.checks_total =>
+        {
+            Some(finding(
+                format!("review:{}", pr.number),
+                format!("PR #{} ({name}) is waiting for review", pr.number),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Cards that need an agent and have not moved for an interval. `now` is Unix
+/// seconds.
 fn cards(project: &Project, repo: usize, now: u64, minutes: u32) -> Vec<Finding> {
     let mut found = Vec::new();
     for card in project.cards.iter().filter(|c| c.repo == repo && !c.merged) {
         let worker = project.agent(card.worker);
-        let working = worker.is_some_and(|a| a.busy || !a.inbox.is_empty() || a.needs_user);
+        let left_alone = worker
+            .is_some_and(|a| a.busy || !a.inbox.is_empty() || a.needs_user || stopped_by_user(a));
         let age = now.saturating_sub(card.updated);
-        if working || card.needs_user || age < every(minutes).as_secs() {
+        if left_alone || card.needs_user || age < every(minutes).as_secs() {
             continue;
         }
         let name = worker.map_or("a worker", |a| a.name.as_str());
-        let review = card.pr.as_ref().filter(|pr| {
-            pr.state == "OPEN"
-                && pr.review != "APPROVED"
-                && matches!(card.column, Column::InReview | Column::Ready)
-        });
-        // `events` already told the lead about a missing PR or failing checks.
-        let told = !card.told.is_empty() && card.pr.as_ref().is_none_or(|pr| pr.checks_failed > 0);
-        if let Some(pr) = review {
-            found.push(finding(
-                format!("review:{}", pr.number),
-                format!("PR #{} ({name}) is waiting for review", pr.number),
-            ));
-        } else if card.column == Column::NeedsYou && !told {
-            found.push(finding(
-                format!("idle:{}:{}", card.id, card.label),
-                format!("{name} is idle on \"{}\": {}", card.title, card.label),
-            ));
-        }
+        found.extend(action(project, card, name));
     }
     found
 }
@@ -228,7 +289,9 @@ fn cards(project: &Project, repo: usize, now: u64, minutes: u32) -> Vec<Finding>
 /// How many more workers may start in a repo.
 fn free_slots(project: &Project, repo: usize) -> usize {
     let (mut all, mut here) = (0, 0);
-    for agent in project.agents.iter().filter(|a| a.busy) {
+    // One with mail is about to take a slot.
+    let taken = |a: &&Agent| a.busy || !a.inbox.is_empty();
+    for agent in project.agents.iter().filter(taken) {
         if let Role::Worker { repo: r, .. } = agent.role {
             all += 1;
             here += usize::from(r == repo);
@@ -253,6 +316,11 @@ fn queued(project: &Project, repo: usize, issues: &[Issue]) -> Option<Finding> {
     let mut numbers: Vec<u64> = issues
         .iter()
         .filter(|i| i.open && i.sub_total == 0 && !taken(i.number))
+        .filter(|i| {
+            !project
+                .lead_of(repo)
+                .is_some_and(|l| cancelled(l, i.number))
+        })
         .map(|i| i.number)
         .collect();
     numbers.sort_unstable();
@@ -308,7 +376,7 @@ pub fn status_text(project: &Project, repo: usize) -> String {
 
 /// The turn a check starts.
 fn message(project: &Project, checker: &Agent, findings: &[Finding]) -> String {
-    let mut text = "Scheduled check. Act on these; if one can only wait, leave it.".to_owned();
+    let mut text = "Scheduled check. Act on these:".to_owned();
     for found in findings {
         text.push_str("\n- ");
         text.push_str(&found.text);
@@ -322,7 +390,7 @@ fn message(project: &Project, checker: &Agent, findings: &[Finding]) -> String {
 
 /// It can be woken: it had a turn before and has none now or coming.
 fn free(agent: &Agent) -> bool {
-    agent.primed && !agent.busy && agent.inbox.is_empty()
+    agent.primed && !agent.busy && agent.inbox.is_empty() && !stopped_by_user(agent)
 }
 
 impl App {
@@ -368,7 +436,10 @@ impl App {
         if checker.role == Role::Chief {
             stuck.push(id);
         }
-        stuck.retain(|agent| self.watch.stuck((pi, *agent), now));
+        stuck.retain(|agent| {
+            project.agent(*agent).is_some_and(|a| !stopped_by_user(a))
+                && self.watch.stuck((pi, *agent), now)
+        });
         let mut found = Vec::new();
         let mut tasks = Vec::new();
         for &agent in &stuck {
@@ -558,6 +629,7 @@ mod tests {
         let mut project = demo();
         let worker = team(&project, &lead).next().unwrap().id;
         project.agent_mut(worker).unwrap().needs_user = true;
+        project.agent_mut(worker).unwrap().busy = true;
         let found = waiting(&project, &lead, |_| 5 * MINUTE, 5);
         assert!(found.iter().any(|f| f.key == format!("ask:{worker}")));
         assert!(found.iter().any(|f| f.key == format!("mail:{worker}")));
@@ -567,35 +639,164 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
-    #[test]
-    fn idle_cards_and_reviews_are_found_after_the_interval() {
+    const WORKER: u64 = 900;
+    const CARD: u64 = 901;
+
+    /// One lead and one idle worker whose card stopped without a PR.
+    fn small() -> Project {
         let mut project = demo();
-        project.cards.truncate(2);
-        for card in &mut project.cards {
-            card.repo = 0;
-            card.merged = false;
-            card.needs_user = false;
-            card.updated = 1000;
+        project.mode = Mode::AskMe;
+        let mut worker = lead(&project);
+        worker.id = WORKER;
+        worker.name = "worker:900".to_owned();
+        worker.role = Role::Worker {
+            repo: 0,
+            card: CARD,
+        };
+        worker.transcript.clear();
+        let mut chief = project.chief().unwrap().clone();
+        let mut lead = lead(&project);
+        for agent in [&mut chief, &mut lead] {
+            agent.primed = true;
+            agent.transcript.clear();
         }
-        project.cards[0].pr = None;
-        project.cards[0].column = Column::NeedsYou;
-        project.cards[1].pr = Some(crate::model::PrInfo {
+        project.agents = vec![chief, lead, worker];
+        let mut card = project.cards[0].clone();
+        card.id = CARD;
+        card.repo = 0;
+        card.worker = WORKER;
+        card.merged = false;
+        card.needs_user = false;
+        card.updated = 1000;
+        card.pr = None;
+        card.column = Column::NeedsYou;
+        card.told.clear();
+        project.cards = vec![card];
+        project
+    }
+
+    fn pr(project: &mut Project, column: Column, review: &str, failed: u32) {
+        project.cards[0].column = column;
+        project.cards[0].pr = Some(crate::model::PrInfo {
             number: 7,
             branch: String::new(),
             state: "OPEN".to_owned(),
-            review: String::new(),
+            review: review.to_owned(),
             mergeable: String::new(),
-            checks_total: 0,
+            checks_total: failed,
             checks_passed: 0,
-            checks_failed: 0,
+            checks_failed: failed,
         });
-        project.cards[1].column = Column::InReview;
-        assert!(cards(&project, 0, 1000 + 299, 5).is_empty());
-        let found = cards(&project, 0, 1000 + 300, 5);
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert_eq!(found[1].key, "review:7");
-        project.cards[0].told = vec!["worker:1 ended its turn without a PR".to_owned()];
-        assert_eq!(cards(&project, 0, 1000 + 300, 5).len(), 1);
+    }
+
+    fn stop(project: &mut Project, id: AgentId) {
+        project
+            .agent_mut(id)
+            .unwrap()
+            .push(Who::System, "Stopped by you.");
+    }
+
+    #[test]
+    fn wake_or_no_wake() {
+        type Case = (&'static str, fn(&mut Project), bool);
+        let cases: [Case; 14] = [
+            ("stopped early", |_| {}, true),
+            ("too soon", |p| p.cards[0].updated = 1200, false),
+            ("worker busy", |p| p.agents[2].busy = true, false),
+            (
+                "card waits for the user",
+                |p| p.cards[0].needs_user = true,
+                false,
+            ),
+            ("user stopped the worker", |p| stop(p, WORKER), false),
+            (
+                "user wrote to it since",
+                |p| {
+                    stop(p, WORKER);
+                    p.agents[2].push(Who::User, "carry on");
+                },
+                true,
+            ),
+            ("merged", |p| p.cards[0].merged = true, false),
+            (
+                "events told the lead",
+                |p| p.cards[0].told = vec!["x".to_owned()],
+                false,
+            ),
+            (
+                "waits for the user to merge",
+                |p| pr(p, Column::Ready, "APPROVED", 0),
+                false,
+            ),
+            (
+                "autopilot: lead merges",
+                |p| {
+                    p.mode = Mode::Autopilot;
+                    pr(p, Column::Ready, "APPROVED", 0);
+                },
+                true,
+            ),
+            (
+                "waits for a human review",
+                |p| pr(p, Column::InReview, "REVIEW_REQUIRED", 0),
+                false,
+            ),
+            (
+                "autopilot: lead reviews",
+                |p| {
+                    p.mode = Mode::Autopilot;
+                    pr(p, Column::InReview, "REVIEW_REQUIRED", 0);
+                },
+                true,
+            ),
+            ("failing checks", |p| pr(p, Column::NeedsYou, "", 1), true),
+            (
+                "closed PR",
+                |p| {
+                    pr(p, Column::NeedsYou, "", 0);
+                    p.cards[0].pr.as_mut().unwrap().state = "CLOSED".to_owned();
+                },
+                false,
+            ),
+        ];
+        for (name, change, wakes) in cases {
+            let mut project = small();
+            change(&mut project);
+            let found = cards(&project, 0, 1000 + 300, 5);
+            let lead = lead(&project);
+            let mut watch = Watch::default();
+            let wake = watch.wake((0, lead.id), &found, free(&lead), true);
+            assert_eq!(wake, wakes, "{name}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_check_starts_a_turn_only_when_there_is_something_to_do() {
+        let mut app = crate::tests::test_app();
+        // Demo mode: nothing is saved.
+        app.demo = true;
+        let mut quiet = small();
+        quiet.cards.clear();
+        // No free slot, so GitHub is not asked.
+        quiet.max_running = 0;
+        let lead = lead(&quiet).id;
+        app.state.projects = vec![quiet];
+        app.turns.clear();
+
+        let _ = app.check(0, lead, Instant::now());
+        assert!(app.turns.is_empty());
+        assert!(app.watch.line(0).unwrap().ends_with("all moving"));
+
+        let mut busy = small();
+        busy.max_running = 0;
+        app.state.projects = vec![busy.clone()];
+        stop(&mut app.state.projects[0], lead);
+        let _ = app.check(0, lead, Instant::now());
+        assert!(app.turns.is_empty(), "a stopped lead is left alone");
+
+        app.state.projects = vec![busy];
+        let _ = app.check(0, lead, Instant::now());
+        assert!(app.turns.contains_key(&(0, lead)));
     }
 
     #[test]
@@ -618,6 +819,18 @@ mod tests {
         ];
         assert_eq!(queued(&project, repo, &issues).unwrap().key, "queued:#4");
         assert!(queued(&project, repo, &issues[..3]).is_none());
+        // A cancelled task stays cancelled.
+        let lead = project.lead_of(repo).unwrap().id;
+        project.agent_mut(lead).unwrap().push(
+            Who::System,
+            "The user cancelled the task \"x\" (issue #4). Do not restart it.",
+        );
+        assert!(queued(&project, repo, &issues).is_none());
+        project
+            .agent_mut(lead)
+            .unwrap()
+            .push(Who::User, "do #4 again");
+        assert!(queued(&project, repo, &issues).is_some());
         project.max_running = 0;
         assert!(queued(&project, repo, &issues).is_none());
     }
