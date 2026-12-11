@@ -34,6 +34,39 @@ pub fn sync(project: &mut Project) {
     }
 }
 
+/// A turn in the middle of its work, for screenshots of the live rows.
+pub fn live_turn(agent: &mut Agent) {
+    agent.busy = true;
+    agent.push(Who::User, "Is the checkout ready for gift cards?");
+    agent.push(Who::Agent, "I will look at the code and run the tests.");
+    let calls = [
+        ("1", "Read", "Reading Cart.tsx"),
+        ("2", "Read", "Reading coupons.ts"),
+        ("3", "Bash", "Running npm test"),
+    ];
+    let mut lines = Vec::new();
+    for (id, name, step) in calls {
+        agent.push(Who::Tool, step);
+        lines.push(format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{name}","input":{{}}}}]}}}}"#
+        ));
+    }
+    for (id, failed, content) in [
+        ("1", false, "export function Cart({ items }: Props) {"),
+        ("2", true, "File does not exist."),
+    ] {
+        lines.push(format!(
+            r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","is_error":{failed},"content":"{content}"}}]}}}}"#
+        ));
+    }
+    for line in lines {
+        for row in crate::stream::parse(&line) {
+            crate::stream::add(&mut agent.rows, row);
+        }
+    }
+    agent.activity = "Running npm test".to_owned();
+}
+
 /// A question with no yes or no, a failed turn, a task that stopped early and
 /// one that is done without a pull request.
 fn add_states(project: &mut Project) {
