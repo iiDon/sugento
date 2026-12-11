@@ -5909,6 +5909,11 @@ pub(crate) mod tests {
         let project = &app.state.projects[0];
         let found = project.cards.iter().find(|c| c.id == card).unwrap();
         assert!(found.closed);
+        // Its task was already marked merged when the worker was kept, so no
+        // item is left to start or to cancel.
+        let issue = found.issue.unwrap();
+        let items: Vec<_> = project.queue.iter().filter(|i| i.issue == issue).collect();
+        assert!(!items.is_empty() && items.iter().all(|i| i.merged && !i.cancelled));
         // The worker and its chat stay.
         assert!(project.agent(worker).is_some());
     }

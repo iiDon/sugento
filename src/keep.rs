@@ -167,7 +167,8 @@ pub fn look(folder: &Path, branch: &str, others: &[String], prs: &[PrInfo]) -> (
 }
 
 /// The local branches this worktree has been on, and those pointing at a
-/// commit it has been on: `git branch` leaves no other trace.
+/// commit it has been on: `git branch` leaves no other trace. A branch the
+/// user made by hand at such a commit counts too, which errs on keeping.
 fn branches(folder: &Path, own: &str, others: &[String]) -> Result<Vec<String>, String> {
     // In a plain folder git would answer for a repo further up.
     let top = git(folder, &["rev-parse", "--show-toplevel"])?;
