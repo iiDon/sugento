@@ -495,8 +495,8 @@ pub enum Message {
     /// Take an attached image out of the message box.
     RemoveImage(usize),
     Stop(AgentId),
-    /// Something happened in an agent's running turn.
-    Run(usize, AgentId, RunEvent),
+    /// An event from a turn: project, agent, turn number.
+    Run(usize, AgentId, u64, RunEvent),
     /// A worker's worktree was created (or not).
     Worktree(usize, u64, Result<(), String>),
     PollGithub,
@@ -602,8 +602,10 @@ pub struct App {
     moved: HashMap<(usize, u64), Instant>,
     started: Instant,
     demo_step: u64,
-    /// Lets the Stop button end a running turn.
-    handles: HashMap<(usize, AgentId), iced::task::Handle>,
+    /// The turn each busy agent is running.
+    turns: HashMap<(usize, AgentId), Turn>,
+    /// Number of the last turn started, so every turn has its own.
+    last_turn: u64,
     /// `--demo`: sample data, nothing runs and nothing is saved.
     demo: bool,
 }
@@ -681,7 +683,8 @@ impl App {
             moved: HashMap::new(),
             started: Instant::now(),
             demo_step: 0,
-            handles: HashMap::new(),
+            turns: HashMap::new(),
+            last_turn: 0,
             demo,
         };
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
@@ -2376,18 +2379,10 @@ impl App {
                 let Some(pi) = self.state.current else {
                     return Task::none();
                 };
-                if let Some(handle) = self.handles.remove(&(pi, id)) {
-                    handle.abort();
-                }
-                if let Some(agent) = self.state.projects[pi].agent_mut(id) {
-                    agent.busy = false;
-                    agent.activity.clear();
-                    agent.turn_text.clear();
-                    agent.push(Who::System, "Stopped by you.");
-                }
+                self.stop_turn(pi, id, "Stopped by you.");
                 self.after_change(pi)
             }
-            Message::Run(pi, id, event) => self.on_run(pi, id, event),
+            Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
             Message::Worktree(pi, card_id, result) => self.on_worktree(pi, card_id, result),
             Message::PollGithub => self.poll_all(),
             Message::Prs(pi, repo, Ok(prs)) => self.on_prs(pi, repo, &prs),
@@ -2418,8 +2413,8 @@ impl App {
                     return Task::none();
                 };
                 // Stop the worker at once.
-                if let Some(handle) = self.handles.remove(&(pi, card.worker)) {
-                    handle.abort();
+                if let Some(turn) = self.turns.remove(&(pi, card.worker)) {
+                    turn.handle.abort();
                 }
                 if let Some(worker) = project.agent_mut(card.worker) {
                     worker.busy = false;
@@ -2637,7 +2632,7 @@ impl App {
         let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
             return;
         };
-        if !self.handles.is_empty() {
+        if !self.turns.is_empty() {
             settings.error = Some("Stop the running agents first.".to_owned());
             return;
         }
@@ -2815,6 +2810,12 @@ impl App {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
+        // A busy agent does not make the user wait: its turn is stopped and a
+        // new one starts right away with the message.
+        let steered = self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
+        if steered {
+            self.interrupt(pi, id);
+        }
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
@@ -2825,36 +2826,76 @@ impl App {
             card.fix_attempts = 0;
         }
         project.deliver(id, "user", text);
-        self.after_change(pi)
+        self.after_change_steering(pi, steered.then_some(id))
+    }
+
+    /// Stops an agent's running turn and says why in its chat.
+    fn stop_turn(&mut self, pi: usize, id: AgentId, why: &str) -> Option<Turn> {
+        let turn = self.turns.remove(&(pi, id));
+        if let Some(turn) = &turn {
+            turn.handle.abort();
+        }
+        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+            agent.busy = false;
+            agent.activity.clear();
+            agent.turn_text.clear();
+            agent.live.clear();
+            agent.push(Who::System, why);
+        }
+        turn
+    }
+
+    /// Stops a turn because the user has something new to say.
+    fn interrupt(&mut self, pi: usize, id: AgentId) {
+        let turn = self.stop_turn(pi, id, "Interrupted to read your message.");
+        // A turn stopped this early may not have reached the tool, so its
+        // messages go into the next turn again.
+        let unsent = turn.and_then(|turn| turn.unsent);
+        if let (Some((notes, mail)), Some(agent)) = (unsent, self.state.projects[pi].agent_mut(id))
+        {
+            agent.notes.splice(0..0, notes);
+            for message in mail.into_iter().rev() {
+                agent.inbox.push_front(message);
+            }
+        }
     }
 
     /// Recomputes the board, saves, and starts any agent that has mail.
     fn after_change(&mut self, pi: usize) -> Task<Message> {
+        self.after_change_steering(pi, None)
+    }
+
+    /// Like `after_change`, when the user just interrupted the agent `steered`.
+    fn after_change_steering(&mut self, pi: usize, steered: Option<AgentId>) -> Task<Message> {
         if let Some(project) = self.state.projects.get_mut(pi) {
             project.refresh_cards();
         }
         self.save();
-        self.pump(pi)
+        self.pump(pi, steered)
     }
 
     /// Starts a turn for every free agent that has messages waiting.
-    fn pump(&mut self, pi: usize) -> Task<Message> {
+    /// An interrupted agent (`steered`) goes first and never waits.
+    fn pump(&mut self, pi: usize, steered: Option<AgentId>) -> Task<Message> {
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
-        let mut running = project.agents.iter().filter(|a| a.busy).count();
         let mut tasks = Vec::new();
-        for index in 0..project.agents.len() {
-            if running >= project.max_running {
-                break;
-            }
+        let first = project.agents.iter().position(|a| Some(a.id) == steered);
+        for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
             if agent.busy || !agent.ready || agent.inbox.is_empty() {
                 continue;
             }
+            let steered = first == Some(index);
+            // The interrupted agent only takes back the place it just had.
+            let team = project.agents.iter().map(|a| (&a.role, a.busy));
+            if !steered && !may_start(&agent.role, team, project.max_running) {
+                continue;
+            }
             // A worker waits while its repo already has as many workers
             // running as the user allows there.
-            if let Role::Worker { repo, .. } = agent.role {
+            if !steered && let Role::Worker { repo, .. } = agent.role {
                 let limit = project.repos.get(repo).map_or(0, |r| r.max_workers);
                 let busy = project
                     .agents
@@ -2867,23 +2908,19 @@ impl App {
                     continue;
                 }
             }
-            let mut prompt = if agent.primed {
+            let preamble = if agent.primed {
                 String::new()
             } else {
                 prompts::preamble(project, agent)
             };
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
-            for note in agent.notes.drain(..) {
-                prompt.push_str(&note);
-                prompt.push_str("\n\n");
-            }
+            let notes: Vec<String> = agent.notes.drain(..).collect();
             let mail: Vec<String> = agent.inbox.drain(..).collect();
-            prompt.push_str(&mail.join("\n\n"));
+            let prompt = turn_prompt(preamble, steered, &notes, &mail);
             agent.busy = true;
             agent.activity.clear();
             agent.turn_text.clear();
-            running += 1;
 
             let id = agent.id;
             let request = TurnRequest {
@@ -2894,18 +2931,40 @@ impl App {
                 prompt,
                 full_access,
             };
+            self.last_turn += 1;
+            let number = self.last_turn;
             let (task, handle) = Task::run(runner::run(request), move |event| {
-                Message::Run(pi, id, event)
+                Message::Run(pi, id, number, event)
             })
             .abortable();
-            self.handles.insert((pi, id), handle);
+            let unsent = Some((notes, mail));
+            self.turns.insert(
+                (pi, id),
+                Turn {
+                    number,
+                    handle,
+                    unsent,
+                },
+            );
             tasks.push(task);
         }
         project.refresh_cards();
         Task::batch(tasks)
     }
 
-    fn on_run(&mut self, pi: usize, id: AgentId, event: RunEvent) -> Task<Message> {
+    fn on_run(&mut self, pi: usize, id: AgentId, number: u64, event: RunEvent) -> Task<Message> {
+        // Events of a stopped turn can still arrive. They must not touch the
+        // turn that runs now.
+        let Some(turn) = self.turns.get_mut(&(pi, id)) else {
+            return Task::none();
+        };
+        if turn.number != number {
+            return Task::none();
+        }
+        // The tool answered, so it has the prompt.
+        if matches!(event, RunEvent::Session(_)) {
+            turn.unsent = None;
+        }
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -2947,7 +3006,7 @@ impl App {
                 agent.activity.clear();
                 let text = std::mem::take(&mut agent.turn_text);
                 let role = agent.role.clone();
-                self.handles.remove(&(pi, id));
+                self.turns.remove(&(pi, id));
                 if let Some(error) = error {
                     agent.needs_user = true;
                     agent.push(Who::System, format!("The turn failed: {error}"));
@@ -3256,8 +3315,8 @@ impl App {
         shipped.sort();
         let old: Vec<u64> = shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
         project.cards.retain(|c| !old.contains(&c.id));
-        if let Some(handle) = self.handles.remove(&(pi, worker)) {
-            handle.abort();
+        if let Some(turn) = self.turns.remove(&(pi, worker)) {
+            turn.handle.abort();
         }
         if self.selected == Some(worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
@@ -3274,8 +3333,8 @@ impl App {
         };
         let card: Card = project.cards.remove(position);
         project.agents.retain(|a| a.id != card.worker);
-        if let Some(handle) = self.handles.remove(&(pi, card.worker)) {
-            handle.abort();
+        if let Some(turn) = self.turns.remove(&(pi, card.worker)) {
+            turn.handle.abort();
         }
         if self.selected == Some(card.worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
@@ -3476,6 +3535,41 @@ fn moved_path(old: &Path, new: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// One running turn of an agent.
+struct Turn {
+    number: u64,
+    handle: iced::task::Handle,
+    /// The notes and messages in its prompt, until the tool is known to have them.
+    unsent: Option<(Vec<String>, Vec<String>)>,
+}
+
+/// May this agent start a turn? Only workers count toward the limit and wait;
+/// the orchestrator and the leads never do. `team` is every agent's role and
+/// whether it is busy.
+fn may_start<'a>(
+    role: &Role,
+    team: impl Iterator<Item = (&'a Role, bool)>,
+    max_running: usize,
+) -> bool {
+    let worker = |role: &Role| matches!(role, Role::Worker { .. });
+    !worker(role) || team.filter(|(r, busy)| *busy && worker(r)).count() < max_running
+}
+
+/// Joins everything a turn is told. `interrupted`: the user stopped the
+/// turn before this one to say something.
+fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[String]) -> String {
+    let mut prompt = preamble;
+    if interrupted {
+        prompt.push_str("The user interrupted your earlier turn with a new message.\n\n");
+    }
+    for note in notes {
+        prompt.push_str(note);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(&mail.join("\n\n"));
+    prompt
+}
+
 /// Adds a line to the agent's next turn without starting a turn for it.
 fn agent_note(project: &mut Project, id: AgentId, text: &str) {
     if let Some(agent) = project.agent_mut(id) {
@@ -3595,12 +3689,97 @@ fn spawn_worker(
 mod tests {
     use super::*;
 
+    /// A new app that is kept away from the real data.
+    fn test_app() -> App {
+        static HOME: std::sync::Once = std::sync::Once::new();
+        HOME.call_once(|| {
+            let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));
+            unsafe { std::env::set_var("SUGENTO_HOME", &home) };
+        });
+        App::boot().0
+    }
+
+    #[test]
+    fn only_workers_count_and_wait_for_a_slot() {
+        let chief = Role::Chief;
+        let lead = Role::Lead { repo: 0 };
+        let worker = Role::Worker { repo: 0, card: 1 };
+        let full = [(&worker, true), (&worker, true)];
+        assert!(may_start(&chief, full.into_iter(), 2));
+        assert!(may_start(&lead, full.into_iter(), 2));
+        assert!(!may_start(&worker, full.into_iter(), 2));
+        // A limit of 0 means no worker may start. It does not mean "no limit".
+        assert!(!may_start(&worker, [].into_iter(), 0));
+        assert!(may_start(&chief, [].into_iter(), 0));
+        assert!(may_start(&lead, [].into_iter(), 0));
+        // A limit of 1: one worker at a time.
+        assert!(may_start(&worker, [].into_iter(), 1));
+        assert!(!may_start(&worker, [(&worker, true)].into_iter(), 1));
+        // Busy chief and leads leave the worker slots free.
+        let busy = [
+            (&chief, true),
+            (&lead, true),
+            (&worker, true),
+            (&worker, false),
+        ];
+        assert!(may_start(&worker, busy.into_iter(), 2));
+    }
+
+    #[test]
+    fn the_prompt_says_when_the_user_interrupted() {
+        let notes = ["note".to_owned()];
+        let mail = [
+            "[from user] one".to_owned(),
+            "[from lead:web] two".to_owned(),
+        ];
+        assert_eq!(
+            turn_prompt(String::new(), true, &notes, &mail),
+            "The user interrupted your earlier turn with a new message.\n\n\
+             note\n\n[from user] one\n\n[from lead:web] two"
+        );
+        assert_eq!(
+            turn_prompt("role\n\n".to_owned(), false, &[], &mail[..1]),
+            "role\n\n[from user] one"
+        );
+    }
+
+    /// The tasks are dropped here, so no real tool is started.
+    #[test]
+    fn a_user_message_restarts_a_busy_agent_and_old_events_are_ignored() {
+        let mut app = test_app();
+        // Demo mode: nothing is saved.
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        app.state.projects[0].agent_mut(id).unwrap().busy = false;
+        app.state.projects[0].agent_mut(id).unwrap().inbox.clear();
+
+        let _ = app.answer(id, "first");
+        let old = app.turns[&(0, id)].number;
+        let _ = app.answer(id, "second");
+        let new = app.turns[&(0, id)].number;
+        assert_ne!(old, new);
+        // The first turn never reached the tool, so its message is sent again.
+        let (_, mail) = app.turns[&(0, id)].unsent.clone().unwrap();
+        assert_eq!(mail, ["[from user] first", "[from user] second"]);
+
+        let _ = app.on_run(0, id, old, RunEvent::Finished { error: None });
+        assert!(app.state.projects[0].agent(id).unwrap().busy);
+        assert_eq!(app.turns[&(0, id)].number, new);
+
+        // Mail from another agent waits for the turn to end.
+        app.state.projects[0].deliver(id, "lead:web", "later");
+        let _ = app.after_change(0);
+        assert_eq!(app.turns[&(0, id)].number, new);
+
+        let _ = app.on_run(0, id, new, RunEvent::Session("s".to_owned()));
+        assert!(app.turns[&(0, id)].unsent.is_none());
+    }
+
     #[test]
     fn the_demo_and_the_setup_steps_work() {
-        // Keep the test away from the real data.
-        let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));
-        unsafe { std::env::set_var("SUGENTO_HOME", &home) };
-        let (mut app, _) = App::boot();
+        let mut app = test_app();
         assert!(app.project().is_none());
 
         // The demo starts, moves by itself, and gives the real data back.
