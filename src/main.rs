@@ -11,6 +11,7 @@ mod github;
 mod icons;
 mod map;
 mod model;
+mod paste;
 mod prompts;
 mod runner;
 mod setup;
@@ -483,6 +484,12 @@ pub enum Message {
     SelectAgent(AgentId),
     Input(String),
     Send,
+    /// Ctrl+V in the message box: attach an image, or paste text.
+    PasteKey,
+    /// The clipboard's text, for a normal paste.
+    PasteText(Option<String>),
+    /// Take an attached image out of the message box.
+    RemoveImage(usize),
     Stop(AgentId),
     /// Something happened in an agent's running turn.
     Run(usize, AgentId, RunEvent),
@@ -504,6 +511,8 @@ pub struct App {
     pub input: String,
     /// The message box of the chat: several lines, with a cursor.
     pub editor: iced::widget::text_editor::Content,
+    /// Images pasted into the message box, sent with the next message.
+    pub images: Vec<paste::PastedImage>,
     /// Groups of steps in the chat that the user unfolded: the agent and
     /// the place of the group's first step.
     pub steps_open: std::collections::HashSet<(AgentId, usize)>,
@@ -619,6 +628,7 @@ impl App {
             selected: None,
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
+            images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
             notice: None,
@@ -681,6 +691,9 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
         }
+        if demo && std::env::args().any(|arg| arg == "--image") {
+            app.images.push(paste::sample());
+        }
         if demo && std::env::args().any(|arg| arg == "--nosidebar") {
             app.state.sidebar_open = false;
         }
@@ -709,6 +722,10 @@ impl App {
             args.nth(1)
         };
         let mut start = Task::none();
+        // `--paste` does what Ctrl+V does, once, with the real clipboard.
+        if demo && std::env::args().any(|arg| arg == "--paste") {
+            start = app.update(Message::PasteKey);
+        }
         if !demo {
             // `--setup <step>` opens the guided setup at a step, with an
             // optional `--repo <folder>` already filled in.
@@ -1520,6 +1537,9 @@ impl App {
                     | Message::OpenAgent(_)
                     | Message::ShowPage(_)
                     | Message::Edit(_)
+                    | Message::PasteKey
+                    | Message::PasteText(_)
+                    | Message::RemoveImage(_)
                     | Message::ToggleSteps(..)
                     | Message::PrTalk(..)
                     | Message::FitBoard
@@ -2308,6 +2328,31 @@ impl App {
                 self.input = self.editor.text().trim_end_matches('\n').to_owned();
                 Task::none()
             }
+            Message::PasteKey => match paste::clipboard_image() {
+                Some(image) => {
+                    if self.images.len() < paste::MAX_IMAGES {
+                        self.images.push(image);
+                    } else {
+                        self.notice = Some(format!(
+                            "A message can carry {} images at most.",
+                            paste::MAX_IMAGES
+                        ));
+                    }
+                    Task::none()
+                }
+                None => iced::clipboard::read().map(Message::PasteText),
+            },
+            Message::PasteText(Some(text)) => {
+                use iced::widget::text_editor::{Action, Edit};
+                self.update(Message::Edit(Action::Edit(Edit::Paste(text.into()))))
+            }
+            Message::PasteText(None) => Task::none(),
+            Message::RemoveImage(index) => {
+                if index < self.images.len() {
+                    self.images.remove(index);
+                }
+                Task::none()
+            }
             Message::ToggleSteps(agent, at) => {
                 if !self.steps_open.remove(&(agent, at)) {
                     self.steps_open.insert((agent, at));
@@ -2630,6 +2675,7 @@ impl App {
         self.popup = None;
         self.input.clear();
         self.editor = iced::widget::text_editor::Content::new();
+        self.images.clear();
         self.pulses.clear();
         self.births.clear();
         self.ghosts.clear();
@@ -2677,13 +2723,37 @@ impl App {
     fn send(&mut self) -> Task<Message> {
         let text = self.input.trim().to_owned();
         match self.selected {
-            Some(id) if !text.is_empty() => {
+            Some(id) if !text.is_empty() || !self.images.is_empty() => {
+                // Save first: the box is only cleared if every image is saved.
+                let paths = match self.save_images() {
+                    Ok(paths) => paths,
+                    Err(error) => {
+                        self.notice = Some(format!("Could not save the image: {error}"));
+                        return Task::none();
+                    }
+                };
+                let text = paste::with_images(&text, &paths);
+                self.images.clear();
                 self.input.clear();
                 self.editor = iced::widget::text_editor::Content::new();
                 self.answer(id, &text)
             }
             _ => Task::none(),
         }
+    }
+
+    /// Writes the attached images to files. Stops at the first one that
+    /// cannot be saved.
+    fn save_images(&self) -> Result<Vec<PathBuf>, String> {
+        if self.images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let folder = store::folder().ok_or("there is no data folder")?;
+        let folder = folder.join("images");
+        self.images
+            .iter()
+            .map(|image| paste::save(&folder, image))
+            .collect()
     }
 
     /// Gives an agent a message from the user and lets it carry on.

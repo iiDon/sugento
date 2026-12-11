@@ -1,0 +1,124 @@
+//! Pasting an image into the chat box: read it from the clipboard, keep it
+//! until the message is sent, then save it as a PNG file for the agent.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The most images one message can carry.
+pub const MAX_IMAGES: usize = 10;
+
+/// An image that waits in the message box.
+#[derive(Debug, Clone)]
+pub struct PastedImage {
+    pub width: u32,
+    pub height: u32,
+    /// Four bytes per pixel: red, green, blue, alpha.
+    pub rgba: Vec<u8>,
+}
+
+/// The image on the clipboard, if a paste should attach one. Text wins:
+/// some programs (spreadsheets, word processors) also put a picture of the
+/// copied text on the clipboard, and that must still paste as text.
+pub fn clipboard_image() -> Option<PastedImage> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    if clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
+        return None;
+    }
+    let image = clipboard.get_image().ok()?;
+    Some(PastedImage {
+        width: u32::try_from(image.width).ok()?,
+        height: u32::try_from(image.height).ok()?,
+        rgba: image.bytes.into_owned(),
+    })
+}
+
+/// A small made-up image, for demo screenshots.
+pub fn sample() -> PastedImage {
+    PastedImage {
+        width: 640,
+        height: 480,
+        rgba: vec![128; 640 * 480 * 4],
+    }
+}
+
+/// The short label of the chip, such as `Image 1 · 640×480`.
+pub fn label(number: usize, image: &PastedImage) -> String {
+    format!("Image {number} · {}×{}", image.width, image.height)
+}
+
+/// A new name every time: the clock, plus a counter for the same moment.
+fn file_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis());
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("image-{millis}-{next}.png")
+}
+
+/// Saves the image as a PNG in `folder` and gives back the full path.
+pub fn save(folder: &Path, image: &PastedImage) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let path = std::path::absolute(folder.join(file_name())).map_err(|error| error.to_string())?;
+    let file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let written = encoder.write_header().and_then(|mut writer| {
+        writer.write_image_data(&image.rgba)?;
+        writer.finish()
+    });
+    if let Err(error) = written {
+        // Never leave half a picture behind.
+        let _ = std::fs::remove_file(&path);
+        return Err(error.to_string());
+    }
+    Ok(path)
+}
+
+/// The message the agent gets: the text, then one line per image.
+pub fn with_images(text: &str, paths: &[PathBuf]) -> String {
+    let lines = paths
+        .iter()
+        .map(|path| format!("Attached image: {}", path.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    match (text.is_empty(), lines.is_empty()) {
+        (_, true) => text.to_owned(),
+        (true, false) => lines,
+        (false, false) => format!("{text}\n\n{lines}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_are_unique_safe_png_names() {
+        let (first, second) = (file_name(), file_name());
+        assert_ne!(first, second);
+        for name in [first, second] {
+            assert!(name.ends_with(".png"), "{name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_paths_are_added_to_the_message() {
+        let one = [PathBuf::from("a.png")];
+        let two = [PathBuf::from("a.png"), PathBuf::from("b.png")];
+        assert_eq!(with_images("Hello", &[]), "Hello");
+        assert_eq!(with_images("Hello", &one), "Hello\n\nAttached image: a.png");
+        assert_eq!(with_images("", &one), "Attached image: a.png");
+        assert_eq!(
+            with_images("Hello", &two),
+            "Hello\n\nAttached image: a.png\nAttached image: b.png"
+        );
+    }
+}
