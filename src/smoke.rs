@@ -59,6 +59,8 @@ pub fn run(args: &[String]) -> Option<i32> {
         }
     }
     if code == 0 {
+        // No other cards and no pull request list: there is no board and no
+        // network here. Everything else is the call the app makes.
         let (work, other) = crate::keep::look(&worktree, &branch, &[], &[]);
         println!("check-worktree: keep {work:?} other_pr {other:?}");
         if work == crate::keep::Work::Unknown {

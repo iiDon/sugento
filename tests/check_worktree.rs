@@ -110,7 +110,24 @@ fn hostile_repo_leaves_no_marker() {
     git(&repo, &["worktree", "remove", "--force", &slash(&control)]);
     git(&repo, &["branch", "-D", "control"]);
 
-    let out = app(&["--check-worktree", &repo.to_string_lossy()]);
+    // Config and home folders point at an empty folder: the run must leave it
+    // empty, which shows the real data folder is never used.
+    let fake_home = root.join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sugento"))
+        .env("APPDATA", &fake_home)
+        .env("XDG_CONFIG_HOME", &fake_home)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env_remove("SUGENTO_HOME")
+        .args(["--check-worktree", &repo.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_dir(&fake_home).unwrap().count(),
+        0,
+        "the run wrote to the app data folder"
+    );
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "exit {:?}: {text}", out.status.code());
     assert!(text.contains("check-worktree: add ok"), "output: {text}");
