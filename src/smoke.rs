@@ -18,7 +18,24 @@ pub fn run(args: &[String]) -> Option<i32> {
     // SAFETY: single-threaded start-up, before anything reads it.
     unsafe { std::env::set_var("SUGENTO_HOME", &home) };
     let worktree = home.join("worktree");
-    let branch = "sugento-check".to_owned();
+    // A name of its own, so a branch of the user is never touched. The test
+    // sets SUGENTO_CHECK_BRANCH to make a clash.
+    let branch = std::env::var("SUGENTO_CHECK_BRANCH").unwrap_or_else(|_| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        format!("sugento-check-{}-{nanos}", std::process::id())
+    });
+    let git = |args: &[&str]| crate::safe_git::command(&repo).args(args).output();
+    let exists = |name: &str| {
+        git(&["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")])
+            .is_ok_and(|out| out.status.success())
+    };
+    if exists(&branch) {
+        println!("check-worktree: error: branch {branch} already exists");
+        let _ = std::fs::remove_dir_all(&home);
+        return Some(2);
+    }
     let added = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -49,14 +66,33 @@ pub fn run(args: &[String]) -> Option<i32> {
             code = 1;
         }
     }
-    // Leave no worktree entry or branch in the repo.
-    for args in [
-        &["worktree", "remove", "--force", &worktree.to_string_lossy()][..],
-        &["worktree", "prune"][..],
-        &["branch", "-D", &branch][..],
-    ] {
-        let _ = crate::safe_git::command(&repo).args(args).output();
+    // Leave no worktree entry or branch in the repo. The branch is ours: it
+    // did not exist when this run started.
+    let mut failed = Vec::new();
+    let mut step = |what: &str, args: &[&str]| {
+        if !git(args).is_ok_and(|out| out.status.success()) {
+            failed.push(what.to_owned());
+        }
+    };
+    if worktree.exists() {
+        step(
+            "worktree remove",
+            &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+        );
     }
-    let _ = std::fs::remove_dir_all(&home);
+    step("worktree prune", &["worktree", "prune"]);
+    if exists(&branch) {
+        step("branch delete", &["branch", "-D", &branch]);
+    }
+    if std::fs::remove_dir_all(&home).is_err() && home.exists() {
+        failed.push("temp folder remove".to_owned());
+    }
+    if !failed.is_empty() {
+        println!(
+            "check-worktree: error: cleanup failed: {}",
+            failed.join(", ")
+        );
+        code = 1;
+    }
     Some(code)
 }

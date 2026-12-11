@@ -130,7 +130,7 @@ fn hostile_repo_leaves_no_marker() {
     assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 1);
     let branch = Command::new("git")
         .current_dir(&repo)
-        .args(["branch", "--list", "sugento-check"])
+        .args(["branch", "--list", "sugento-check*"])
         .output()
         .unwrap();
     assert!(branch.stdout.is_empty(), "branch left behind");
@@ -147,5 +147,39 @@ fn hostile_repo_leaves_no_marker() {
             String::from_utf8_lossy(&out.stdout)
         );
     }
+
+    // A branch of the user's with the run's name: refuse, and leave it alone.
+    git(&repo, &["branch", "mine"]);
+    let before = Command::new("git")
+        .current_dir(&repo)
+        .args(["rev-parse", "mine"])
+        .output()
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sugento"))
+        .env("SUGENTO_CHECK_BRANCH", "mine")
+        .args(["--check-worktree", &repo.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let after = Command::new("git")
+        .current_dir(&repo)
+        .args(["rev-parse", "mine"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        before.stdout, after.stdout,
+        "the user's branch was changed or deleted"
+    );
+    let list = Command::new("git")
+        .current_dir(&repo)
+        .args(["worktree", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 1);
     let _ = std::fs::remove_dir_all(&root);
 }
