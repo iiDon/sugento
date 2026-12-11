@@ -144,6 +144,10 @@ pub struct Agent {
     pub session: Option<String>,
     /// True once the agent has been given its role instructions.
     pub primed: bool,
+    /// `prompts::version` of the instructions it was last given; empty means
+    /// never, as in data saved before this was kept.
+    #[serde(default)]
+    pub instructions: String,
     /// False while a worker's worktree is still being created.
     #[serde(default = "yes")]
     pub ready: bool,
@@ -221,6 +225,7 @@ impl Agent {
             cwd,
             session: None,
             primed: false,
+            instructions: String::new(),
             ready: true,
             needs_user: false,
             error: String::new(),
