@@ -470,7 +470,7 @@ pub enum Message {
     /// Show the boards or the plan and issues.
     ShowPage(Page),
     /// The issues of the repo in this folder arrived.
-    Issues(PathBuf, Result<Vec<github::Issue>, String>),
+    Issues(PathBuf, Result<github::Listed, String>),
     /// The Plan tab's Refresh button.
     RefreshPlan,
     /// Open the popup of the orchestrator or a team lead.
@@ -1922,10 +1922,7 @@ impl App {
                     .sample(&repos.unwrap_or_default(), model::now() - age, refreshing);
                 Task::none()
             }
-            Message::Issues(path, found) => {
-                self.plan_arrived(path, found);
-                Task::none()
-            }
+            Message::Issues(path, found) => self.plan_arrived(path, found),
             Message::RefreshPlan => self.load_plan(true),
             Message::OpenAgent(id) => {
                 self.selected = Some(id);

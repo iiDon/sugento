@@ -170,6 +170,28 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(read_issues(r#"{"data":{"repository":null}}"#, &mut all).is_err());
     }
+
+    #[test]
+    fn a_list_that_was_cut_short_says_so() {
+        let more = || Some("CURSOR".to_owned());
+        assert_eq!(cut_note(&[None, None]), None);
+        assert_eq!(
+            cut_note(&[more(), None]).unwrap(),
+            "Showing the newest 400 open issues only"
+        );
+        assert_eq!(
+            cut_note(&[more(), more()]).unwrap(),
+            "Showing the newest 400 open and 400 closed issues only"
+        );
+        let plain = |count: usize| {
+            let list = vec![r#"{"number":1,"state":"OPEN"}"#; count];
+            read_plain(&format!("[{}]", list.join(","))).unwrap()
+        };
+        assert_eq!(plain(100).partial, None);
+        let cut = plain(101);
+        assert_eq!(cut.issues.len(), 100);
+        assert_eq!(cut.partial.unwrap(), "Showing the newest 100 issues only");
+    }
 }
 
 /// What was said on a pull request: every comment and review with text,
@@ -277,10 +299,37 @@ fn read_issues(text: &str, all: &mut Vec<Issue>) -> Result<[Option<String>; 2], 
     Ok(next)
 }
 
+/// The most issues the plain fallback lists.
+const PLAIN_LIMIT: usize = 100;
+
+/// The issues read from a repo, and what to tell the user if there are more.
+#[derive(Debug)]
+pub struct Listed {
+    pub issues: Vec<Issue>,
+    pub partial: Option<String>,
+}
+
+/// Says which lists still had more pages when the paging stopped.
+fn cut_note(next: &[Option<String>; 2]) -> Option<String> {
+    let most = ISSUE_PAGES * 100;
+    let lists = match (&next[0], &next[1]) {
+        (None, None) => return None,
+        (Some(_), None) => format!("{most} open"),
+        (None, Some(_)) => format!("{most} closed"),
+        (Some(_), Some(_)) => format!("{most} open and {most} closed"),
+    };
+    Some(format!("Showing the newest {lists} issues only"))
+}
+
+/// The issues of a repo, as many as are read.
+pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
+    list_all_issues(repo).await.map(|listed| listed.issues)
+}
+
 /// The issues of a repo, open and closed, with their sub-issue progress and
 /// linked pull requests. Falls back to a plain list when GitHub cannot answer
 /// the richer question.
-pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
+pub async fn list_all_issues(repo: PathBuf) -> Result<Listed, String> {
     let mut all = Vec::new();
     let mut next: [Option<String>; 2] = [None, None];
     for page in 0..ISSUE_PAGES {
@@ -330,11 +379,16 @@ pub async fn list_issues(repo: PathBuf) -> Result<Vec<Issue>, String> {
             break;
         }
     }
-    Ok(all)
+    Ok(Listed {
+        issues: all,
+        partial: cut_note(&next),
+    })
 }
 
 /// The newest issues of a repo without sub-issue facts.
-async fn list_issues_plain(repo: PathBuf) -> Result<Vec<Issue>, String> {
+async fn list_issues_plain(repo: PathBuf) -> Result<Listed, String> {
+    // One more than is shown tells whether there are more.
+    let limit = (PLAIN_LIMIT + 1).to_string();
     let text = run(
         "gh",
         &repo,
@@ -344,14 +398,18 @@ async fn list_issues_plain(repo: PathBuf) -> Result<Vec<Issue>, String> {
             "--state",
             "all",
             "--limit",
-            "100",
+            &limit,
             "--json",
             "number,title,state,labels,url",
         ],
     )
     .await?;
-    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    Ok(value
+    read_plain(&text)
+}
+
+fn read_plain(text: &str) -> Result<Listed, String> {
+    let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let mut issues: Vec<Issue> = value
         .as_array()
         .into_iter()
         .flatten()
@@ -368,5 +426,9 @@ async fn list_issues_plain(repo: PathBuf) -> Result<Vec<Issue>, String> {
             url: item["url"].as_str().unwrap_or_default().to_owned(),
             ..Issue::default()
         })
-        .collect())
+        .collect();
+    let partial = (issues.len() > PLAIN_LIMIT)
+        .then(|| format!("Showing the newest {PLAIN_LIMIT} issues only"));
+    issues.truncate(PLAIN_LIMIT);
+    Ok(Listed { issues, partial })
 }
