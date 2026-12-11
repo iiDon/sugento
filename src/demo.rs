@@ -274,6 +274,66 @@ pub fn plan_options(app: &mut App) {
     }
 }
 
+/// Gives the project `count` columns (4 to 8) and spreads the cards over
+/// them, for screenshots of a board that does not fit.
+pub fn columns(project: &mut Project, count: usize) {
+    const ALL: [(&str, &str, Kind); 8] = [
+        ("Planning", "An agent is reading the issue.", Kind::Working),
+        (
+            "Writing code",
+            "An agent is writing the code.",
+            Kind::Working,
+        ),
+        ("Being tested", "Checks are running.", Kind::InReview),
+        ("In review", "Waiting for review.", Kind::InReview),
+        ("Waiting for you", "Answer to move it on.", Kind::NeedsYou),
+        (
+            "Ready to merge",
+            "All green; merge when you like.",
+            Kind::Ready,
+        ),
+        ("Releasing", "The release is being built.", Kind::Ready),
+        ("Live", "Merged and released.", Kind::Shipped),
+    ];
+    let picks: &[usize] = match count {
+        ..=4 => &[1, 3, 4, 5],
+        5 => &[1, 2, 3, 4, 5],
+        6 => &[1, 2, 3, 4, 5, 6],
+        7 => &[0, 1, 2, 3, 4, 5, 6],
+        _ => &[0, 1, 2, 3, 4, 5, 6, 7],
+    };
+    project.columns = picks
+        .iter()
+        .zip(1..)
+        .map(|(&at, id)| {
+            let (name, meaning, kind) = ALL[at];
+            crate::model::BoardColumn {
+                id,
+                name: name.to_owned(),
+                meaning: meaning.to_owned(),
+                kind,
+                shown: true,
+                folded: None,
+                by_user: false,
+            }
+        })
+        .collect();
+    // "Releasing" stays empty, to show a column that collapses by itself.
+    for (at, card) in project.cards.iter_mut().enumerate() {
+        let of_kind: Vec<u64> = project
+            .columns
+            .iter()
+            .filter(|c| c.kind == card.kind && c.name != "Releasing")
+            .map(|c| c.id)
+            .collect();
+        let over = card.kind;
+        card.marks.placed = of_kind
+            .get(at % of_kind.len().max(1))
+            .map(|&column| crate::card_tools::Placed { column, over });
+    }
+    project.refresh_cards();
+}
+
 pub fn state() -> State {
     let repos = ["web", "api", "mobile"];
     let mut project = Project {
@@ -302,6 +362,11 @@ pub fn state() -> State {
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
         columns: crate::model::default_columns(),
+        bad_column_sets: 0,
+        profile: Default::default(),
+        last_column_id: 0,
+        user_order: false,
+        suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
     };

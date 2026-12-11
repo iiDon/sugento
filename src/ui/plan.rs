@@ -427,7 +427,7 @@ fn card_button<'a>(project: &'a Project, card: &'a Card) -> El<'a> {
     let who = project.agents.iter().find(|agent| agent.id == card.worker);
     let column = project
         .column_for(card)
-        .map_or_else(String::new, |at| at.name.clone());
+        .map_or_else(|| card.kind.title().to_owned(), |at| at.name.clone());
     let label = match who {
         Some(agent) => format!("{} · {column}", agent.name),
         None => column,
