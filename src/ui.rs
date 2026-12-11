@@ -4868,7 +4868,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         container(tabs.wrap()).padding([8, 14]),
         hline(),
-        strip::view(app, project),
+        strip::view(app),
         hline(),
         log,
         hline(),

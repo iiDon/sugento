@@ -1017,7 +1017,7 @@ impl App {
             .into_iter()
             .flatten()
             .any(|opened| opened.elapsed() < POPUP + Duration::from_millis(60));
-        let frames = if sliding || self.sliding() {
+        let frames = if sliding || self.sliding() || self.strip.glowing() {
             iced::window::frames().map(|_| Message::Frame)
         } else {
             Subscription::none()
@@ -1334,7 +1334,6 @@ impl App {
 
     /// Notices cards that are new or changed column, so they can light up.
     fn watch_cards(&mut self) {
-        self.strip.look(&self.state.projects);
         let mut live = std::collections::HashSet::new();
         for (pi, project) in self.state.projects.iter().enumerate() {
             for card in &project.cards {
@@ -1694,6 +1693,18 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // These alone change no card's state.
+        if !matches!(
+            message,
+            Message::Tick
+                | Message::Frame
+                | Message::Mouse(_)
+                | Message::Ctrl(_)
+                | Message::Wheel(_)
+                | Message::Run(.., RunEvent::Delta(_))
+        ) {
+            self.strip.changed();
+        }
         let task = self.apply(message);
         self.sync_texts();
         task
@@ -1795,6 +1806,8 @@ impl App {
                     }
                 }
                 self.watch_cards();
+                self.strip
+                    .tick(self.ticks, &self.state.projects, self.state.current);
                 // About once a second: retries after a limit, and the watchdog.
                 if self.ticks % 30 == 7 && !self.demo {
                     let task = self.resume_tick();
