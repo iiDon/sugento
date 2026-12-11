@@ -16,7 +16,7 @@ use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
-use crate::model::{BoardColumn, ModelSpec, Provider};
+use crate::model::{BoardColumn, EFFORTS, ModelSpec, Provider};
 use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
@@ -206,12 +206,12 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 .push(field(
                     "Model of the orchestrator and team leads",
                     "",
-                    model_picker(app, 0, vec![chief.clone()], Message::QuickChief).into(),
+                    model_picker(app, false, vec![chief.clone()], Message::QuickChief).into(),
                 ))
                 .push(field(
                     "Worker models",
                     "",
-                    model_picker(app, 1, picked.clone(), Message::QuickWorker).into(),
+                    model_picker(app, true, picked.clone(), Message::QuickWorker).into(),
                 ))
                 .push(setting(
                     "Workers at the same time",
@@ -2804,10 +2804,21 @@ fn tool_mark<'a>(provider: Provider, size: f32) -> El<'a> {
     .into()
 }
 
+/// The words on a model chip. A long unknown id is cut, so the chip stays on
+/// its card; the hover shows it whole.
+fn chip_label(spec: &ModelSpec) -> String {
+    let name = words::model(spec);
+    let mut label = cut_title(&name, 24).into_owned();
+    if !spec.effort.is_empty() {
+        label = format!("{label} · {}", spec.effort);
+    }
+    label
+}
+
 /// A model as shown everywhere: its tool's initial and its short name. The
 /// full name is on hover.
 fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
-    let name = text(words::model(spec))
+    let name = text(chip_label(spec))
         .size(size)
         .color(TEXT)
         .wrapping(text::Wrapping::None);
@@ -4582,6 +4593,7 @@ fn message_view<'a>(
 }
 
 pub mod chat;
+pub mod strip;
 
 /// How many of the newest entries the chat shows.
 pub const CHAT_SHOWN: usize = 120;
@@ -4867,6 +4879,8 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         container(tabs.wrap()).padding([8, 14]),
         hline(),
+        strip::view(app),
+        hline(),
         log,
         hline(),
         container(foot).padding(14),
@@ -5123,14 +5137,14 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     };
     let chief_chips = model_picker(
         app,
-        0,
+        false,
         vec![settings.chief.trim().to_owned()],
         Message::PickChief,
     );
     let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
     let worker_chips = model_picker(
         app,
-        1,
+        true,
         picked.iter().map(|s| s.to_string()).collect(),
         Message::ToggleWorker,
     );
@@ -5227,12 +5241,12 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         1 => column![
             field(
                 "Orchestrator and team leads",
-                "Your best model: it plans and manages. Click one to pick it.",
+                "One model. It plans and manages, so pick your best.",
                 chief_chips.into(),
             ),
             field(
                 "Workers",
-                "Models for the tasks. Click to add or drop one; team leads pick one per task. They can come from other tools than the orchestrator.",
+                "Pick one or more, from any company. Team leads choose one per task.",
                 worker_chips.into(),
             ),
             field(
@@ -5377,50 +5391,103 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     .into()
 }
 
-/// Every model on offer, by tool: (tool key, tool name, models as
-/// (name, the text Sugento stores, what it is good at)).
-#[allow(clippy::type_complexity)]
-const CATALOG: [(&str, &str, &[(&str, &str, &str)]); 3] = [
+/// One model on offer.
+struct Offer {
+    /// The text Sugento stores.
+    spec: &'static str,
+    about: &'static str,
+    /// Speed and cost from 1 to 3; 0 when it depends on the user's setting.
+    speed: usize,
+    cost: usize,
+}
+
+const fn offer(spec: &'static str, about: &'static str, speed: usize, cost: usize) -> Offer {
+    Offer {
+        spec,
+        about,
+        speed,
+        cost,
+    }
+}
+
+/// Every model on offer, grouped by tool: (tool key, company, models).
+const CATALOG: [(&str, Provider, &[Offer]); 3] = [
     (
         "claude",
-        "Claude",
+        Provider::Claude,
         &[
-            ("Fable", "claude:fable", "Most powerful; best for planning"),
-            ("Opus", "claude:opus", "Deep reasoning for hard problems"),
-            ("Sonnet", "claude:sonnet", "Best for everyday tasks"),
-            ("Haiku", "claude:haiku", "Fastest and cheapest"),
+            offer("claude:fable", "Most powerful; best for planning", 1, 3),
+            offer("claude:opus", "Deep reasoning for hard problems", 2, 3),
+            offer("claude:sonnet", "Best for everyday tasks", 2, 2),
+            offer("claude:haiku", "Fastest and cheapest", 3, 1),
         ],
     ),
     (
         "codex",
-        "Codex",
-        &[("Codex", "codex", "The model your Codex is set to")],
+        Provider::Codex,
+        &[offer("codex", "The model your Codex is set to", 0, 0)],
     ),
     (
         "gemini",
-        "Gemini",
+        Provider::Gemini,
         &[
-            ("Pro", "gemini:pro", "Most capable"),
-            ("Flash", "gemini:flash", "Fast and cheap"),
+            offer("gemini:pro", "Most capable", 2, 2),
+            offer("gemini:flash", "Fast and cheap", 3, 1),
         ],
     ),
 ];
 
-/// A model picker: search on top, the tools on the left, and the chosen
-/// tool's models on the right. `which` is 0 for the orchestrator's picker
-/// and 1 for the workers', so each remembers its own tool.
+/// Three small dots, `filled` of them lit.
+fn rating<'a>(label: &'a str, filled: usize) -> El<'a> {
+    let mut line = row![text(label).size(12).color(MUTED)]
+        .spacing(3)
+        .align_y(Center);
+    for place in 0..3 {
+        let ink = if place < filled { TEXT } else { LINE };
+        line = line.push(container(Space::new().width(5).height(5)).style(panel(ink, ink, 3.0)));
+    }
+    line.into()
+}
+
+/// A picked model on top of the picker, with a button to drop it.
+fn picked_chip<'a>(spec: &ModelSpec, drop: Option<Message>) -> El<'a> {
+    let mut chip = row![model_chip(spec, 13.0)].spacing(8).align_y(Center);
+    if let Some(drop) = drop {
+        chip = chip.push(
+            button(icon(Icon::Close, 11.0, MUTED))
+                .padding(3)
+                .style(ghost(false))
+                .on_press(drop),
+        );
+    }
+    container(chip)
+        .padding([5, 10])
+        .style(panel(CARD, VIOLET.scale_alpha(0.6), 9.0))
+        .into()
+}
+
+/// A model picker: the picked models on top, then every model of every tool
+/// in one list, so a mix of companies shows at once. With `many` false there
+/// is always exactly one.
 fn model_picker<'a>(
     app: &'a App,
-    which: usize,
+    many: bool,
     picked: Vec<String>,
     pick: fn(String) -> Message,
 ) -> El<'a> {
-    let ready = |key: &str| app.tools.iter().any(|t| t.key == key && t.state.ready());
-    let tint = |key: &str| match key {
-        "claude" => CLAUDE,
-        "gemini" => BLUE,
-        _ => TEXT,
-    };
+    let chosen: Vec<(String, ModelSpec)> = picked
+        .iter()
+        .filter_map(|p| ModelSpec::parse(p).map(|spec| (p.clone(), spec)))
+        .collect();
+    let mut selected = Row::new().spacing(8).align_y(Center);
+    selected = selected.push(text("Selected").size(12).color(MUTED));
+    if chosen.is_empty() {
+        selected = selected.push(text("Nothing yet. Pick below.").size(12).color(ORANGE));
+    }
+    for (stored, spec) in &chosen {
+        selected = selected.push(picked_chip(spec, many.then(|| pick(stored.clone()))));
+    }
+
     let words = app.model_search.trim().to_lowercase();
     let search = row![
         icon(Icon::Eye, 14.0, MUTED),
@@ -5438,132 +5505,143 @@ fn model_picker<'a>(
     .spacing(8)
     .align_y(Center);
 
-    // Start on the tool of what is picked now.
-    let at = app.model_tool[which].unwrap_or_else(|| {
-        CATALOG
-            .iter()
-            .position(|(_, _, models)| {
-                models
-                    .iter()
-                    .any(|(_, spec, _)| picked.first().is_some_and(|p| p == spec))
-            })
-            .unwrap_or(0)
-    });
-    let mut tools = Column::new().spacing(2).width(150);
-    for (index, (key, name, models)) in CATALOG.iter().enumerate() {
-        let usable = ready(key);
-        let chosen = models
-            .iter()
-            .filter(|(_, spec, _)| picked.iter().any(|p| p == spec))
-            .count();
-        let mut face = row![
-            dot(if usable {
-                tint(key)
-            } else {
-                MUTED.scale_alpha(0.4)
-            }),
-            text(*name)
-                .size(13)
-                .color(if usable { TEXT } else { MUTED })
-                .width(Fill),
-        ]
-        .spacing(9)
-        .align_y(Center);
-        if chosen > 0 {
-            face = face.push(text(chosen.to_string()).size(SMALL).color(VIOLET));
-        }
-        tools = tools.push(
-            button(face)
-                .width(Fill)
-                .padding([8, 10])
-                .style(nav(index == at && words.is_empty()))
-                .on_press(Message::ModelTool(which, index)),
-        );
-    }
-
     let mut models = Column::new().spacing(2).width(Fill);
     let mut shown = 0;
-    for (index, (key, tool_name, list)) in CATALOG.iter().enumerate() {
-        if words.is_empty() && index != at {
+    for (key, provider, offers) in CATALOG.iter() {
+        let tool = app.tools.iter().find(|t| t.key == *key);
+        let usable = tool.is_some_and(|t| t.state.ready());
+        let found: Vec<(&Offer, ModelSpec)> = offers
+            .iter()
+            .filter_map(|o| ModelSpec::parse(o.spec).map(|spec| (o, spec)))
+            .filter(|(o, spec)| {
+                words.is_empty()
+                    || words::full_model(spec).to_lowercase().contains(&words)
+                    || o.spec.contains(words.as_str())
+            })
+            .collect();
+        if found.is_empty() {
             continue;
         }
-        let usable = ready(key);
-        if words.is_empty() {
-            models = models.push(
-                container(
-                    row![
-                        text(*tool_name).size(12).font(bold()).color(MUTED),
-                        space::horizontal(),
-                        text(if usable { "" } else { "not installed" })
-                            .size(SMALL)
-                            .color(ORANGE),
-                    ]
-                    .align_y(Center),
-                )
-                .padding([4, 10]),
-            );
-        }
-        for (name, spec, about) in list.iter() {
-            let full = format!("{tool_name} {name}");
-            if !words.is_empty()
-                && !full.to_lowercase().contains(&words)
-                && !spec.contains(words.as_str())
-            {
-                continue;
-            }
+        // A tool that cannot be used stays in the list and says what to do.
+        let missing = match tool.map(|t| (&t.state, t)) {
+            Some((ToolState::Missing, t)) => format!("Not installed. {}", t.install),
+            Some((ToolState::SignedOut, t)) => format!("Not signed in. {}", t.sign_in),
+            Some((ToolState::Checking, _)) => "Checking…".to_owned(),
+            _ => String::new(),
+        };
+        models = models.push(
+            container(
+                row![
+                    tool_mark(*provider, 18.0),
+                    text(words::tool(*provider)).size(13).font(bold()),
+                    text(missing).size(12).color(ORANGE).width(Fill),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .padding([6, 10]),
+        );
+        for (offered, spec) in found {
             shown += 1;
-            let on = picked.iter().any(|p| p == spec);
+            let current = chosen.iter().find(|(_, c)| c.same_model(&spec));
+            let on = current.is_some();
             let mut face = row![
-                dot(if usable {
-                    tint(key)
-                } else {
-                    MUTED.scale_alpha(0.4)
-                }),
-                text(if words.is_empty() {
-                    (*name).to_owned()
-                } else {
-                    full
-                })
-                .size(14)
-                .font(bold())
-                .color(if usable { TEXT } else { MUTED }),
-                text(*about)
-                    .size(12)
-                    .color(MUTED)
-                    .width(Fill)
-                    .wrapping(text::Wrapping::None),
+                text(words::model(&spec))
+                    .size(14)
+                    .font(bold())
+                    .color(if usable { TEXT } else { MUTED })
+                    .width(110),
+                text(offered.about).size(12).color(MUTED).width(Fill),
             ]
             .spacing(10)
             .align_y(Center);
-            if on {
-                face = face.push(icon(Icon::CheckCircle, 15.0, VIOLET));
+            if offered.speed > 0 {
+                face = face
+                    .push(rating("Speed", offered.speed))
+                    .push(rating("Cost", offered.cost));
             }
+            face = face.push(
+                container(if on {
+                    icon(Icon::CheckCircle, 15.0, VIOLET)
+                } else {
+                    Space::new().into()
+                })
+                .width(15),
+            );
+            // A second click on a worker model drops it; the orchestrator's
+            // model is only ever replaced.
+            let clicked = match current {
+                Some((stored, _)) => stored.clone(),
+                None => offered.spec.to_owned(),
+            };
             models = models.push(
                 button(face)
                     .width(Fill)
-                    .padding([9, 10])
+                    .padding(Padding {
+                        left: 36.0,
+                        ..Padding::from([8, 10])
+                    })
                     .style(nav(on))
-                    .on_press_maybe((usable || on).then(|| pick((*spec).to_owned()))),
+                    .on_press_maybe((usable || on).then(|| pick(clicked))),
             );
+            // Gemini has no effort setting.
+            if let Some((_, current)) = current
+                && *provider != Provider::Gemini
+            {
+                models = models.push(effort_row(current, pick));
+            }
         }
     }
     if shown == 0 {
         models = models
             .push(container(text("No model matches.").size(12).color(MUTED)).padding([9, 10]));
     }
-    container(column![
-        container(search).padding([6, 12]),
-        hline(),
-        row![
-            container(tools).padding(6),
-            container(rule::vertical(1).style(line)).height(170),
-            container(models).padding(6).width(Fill),
-        ],
-    ])
-    .width(Fill)
-    .clip(true)
-    .style(panel(BG, LINE, 12.0))
+    column![
+        selected.wrap(),
+        container(column![
+            container(search).padding([6, 12]),
+            hline(),
+            container(models).padding(6),
+        ])
+        .width(Fill)
+        .style(panel(BG, LINE, 12.0))
+    ]
+    .spacing(10)
     .into()
+}
+
+/// How hard the picked model thinks. "Default" leaves it to the tool.
+fn effort_row<'a>(spec: &ModelSpec, pick: fn(String) -> Message) -> El<'a> {
+    let mut line = row![text("Effort").size(12).color(MUTED)]
+        .spacing(6)
+        .align_y(Center);
+    for effort in std::iter::once("").chain(EFFORTS) {
+        let on = spec.effort == effort;
+        let name = match effort {
+            "" => "Default",
+            "low" => "Low",
+            "medium" => "Medium",
+            _ => "High",
+        };
+        let wanted = ModelSpec {
+            effort: effort.to_owned(),
+            ..spec.clone()
+        };
+        line = line.push(
+            button(text(name).size(12))
+                .padding([3, 10])
+                .style(ghost(on))
+                .on_press_maybe((!on).then(|| pick(wanted.label()))),
+        );
+    }
+    container(line)
+        .padding(Padding {
+            top: 2.0,
+            bottom: 6.0,
+            left: 36.0,
+            right: 10.0,
+        })
+        .into()
 }
 
 /// The four numbered steps at the top of the setup.
@@ -5765,14 +5843,14 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             ));
             let chiefs = model_picker(
                 app,
-                0,
+                false,
                 vec![form.chief.trim().to_owned()],
                 Message::FormChief,
             );
             let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
             let workers = model_picker(
                 app,
-                1,
+                true,
                 picked.iter().map(|s| s.to_string()).collect(),
                 Message::FormToggleWorker,
             );
@@ -6068,6 +6146,16 @@ mod tests {
         assert_eq!(
             cut_title("Waiting for the reviewer", 12),
             "Waiting for\u{2026}"
+        );
+    }
+
+    #[test]
+    fn a_long_model_id_is_cut_on_its_chip() {
+        let label = |raw| chip_label(&ModelSpec::parse(raw).unwrap());
+        assert_eq!(label("claude:sonnet@high"), "Sonnet 5.5 · high");
+        assert_eq!(
+            label("codex:some-very-long-unknown-model-name@low"),
+            "some-very-long-unknown-\u{2026} · low"
         );
     }
 
