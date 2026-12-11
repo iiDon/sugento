@@ -19,7 +19,6 @@ use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
 use crate::model::{BoardColumn, EFFORTS, ModelSpec, Profile, Provider};
-use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
@@ -35,7 +34,6 @@ use crate::words;
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
-use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
 
 /// The colour that goes with a state.
@@ -573,48 +571,6 @@ fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
     row![icon(which, 15.0, tint), text(label).size(13)]
         .spacing(8)
         .align_y(Center)
-}
-
-/// The keys of the message box: Enter sends, and a paste is handled by the
-/// app, so an image can be attached. Every other key does its usual job.
-fn chat_key(press: KeyPress) -> Option<Binding<Message>> {
-    let enter = matches!(
-        press.key,
-        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-    );
-    if enter && !press.modifiers.shift() {
-        return Some(Binding::Custom(Message::Send));
-    }
-    match Binding::from_key_press(press) {
-        Some(Binding::Paste) => Some(Binding::Custom(Message::PasteKey)),
-        other => other,
-    }
-}
-
-/// One chip per image in the message box, each with a button to remove it.
-fn image_chips<'a>(images: &'a [PastedImage]) -> El<'a> {
-    let chips = Row::with_children(images.iter().enumerate().map(|(index, image)| {
-        let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
-            .width(20)
-            .height(20)
-            .padding(0)
-            .style(ghost(true))
-            .on_press(Message::RemoveImage(index));
-        container(
-            row![
-                icon(Icon::Image, 13.0, MUTED),
-                text(paste::label(index + 1, image)).size(12).color(TEXT),
-                remove,
-            ]
-            .spacing(7)
-            .align_y(Center),
-        )
-        .padding([3, 6])
-        .style(panel(CARD, LINE, 8.0))
-        .into()
-    }))
-    .spacing(6);
-    chips.wrap().into()
 }
 
 /// A small rounded tag, such as a status.
@@ -4268,7 +4224,8 @@ fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
 
 /// A question in the chat: its buttons while open, then the receipt.
 fn question_card<'a>(
-    texts: &'a Texts,
+    // The question, as the chat view it is part of shows words.
+    words: El<'a>,
     agent: AgentId,
     entry: &'a Entry,
     asked: &'a Question,
@@ -4332,7 +4289,7 @@ fn question_card<'a>(
                 copy_button(body),
             ]
             .align_y(Center),
-            chat_text(texts, Kind::Markdown, body, 13.0, TEXT).unwrap_or_else(|| rich(body)),
+            words,
             foot
         ]
         .spacing(8),
@@ -4475,6 +4432,103 @@ mod update_card;
 /// How many of the newest entries the chat shows.
 pub const CHAT_SHOWN: usize = 120;
 
+/// The messages of the chat: the new view, or the old one when the user asked
+/// for it in the settings.
+fn chat_log<'a>(
+    app: &'a App,
+    project: &'a Project,
+    agent: &'a Agent,
+    speaker: &str,
+    above: Option<El<'a>>,
+    below: Vec<El<'a>>,
+) -> El<'a> {
+    if !app.state.old_chat {
+        return chat::log(app, project, agent, speaker, above, below);
+    }
+    let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
+    let entries = &agent.transcript[skip..];
+    let live = chat::live_text(agent);
+    let mut log = Column::new().spacing(14).padding(PAD).extend(above);
+    // The tool calls of the running turn are the last steps of the chat.
+    let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
+    let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
+    let mut index = 0;
+    // The finished turns show their answer; the rest is behind one row each.
+    let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
+    let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
+    while index < entries.len() {
+        if let Some(first) = folds[index] {
+            let key = (skip + first) | chatlog::TURN;
+            if first == index {
+                let hidden: Vec<&Entry> = entries
+                    .iter()
+                    .zip(&folds)
+                    .filter(|(_, fold)| **fold == Some(first))
+                    .map(|(entry, _)| entry)
+                    .collect();
+                let toggle = Message::ToggleSteps(agent.id, key);
+                log = log.push(turn_fold(&hidden, opened(key), toggle));
+            }
+            if !opened(key) {
+                steps_left -= usize::from(entries[index].who == Who::Tool);
+                index += 1;
+                continue;
+            }
+        }
+        if entries[index].who == Who::Tool {
+            let from = index;
+            while index < entries.len()
+                && entries[index].who == Who::Tool
+                && folds[index] == folds[from]
+            {
+                index += 1;
+            }
+            let running = agent.busy && index == entries.len() && live.is_empty();
+            let key = (agent.id, skip + from);
+            steps_left -= index - from;
+            log = log.push(steps(
+                app,
+                &entries[from..index],
+                &rows[..rows.len().saturating_sub(steps_left)],
+                running,
+                app.steps_open.contains(&key),
+                Message::ToggleSteps(key.0, key.1),
+            ));
+        } else {
+            let entry = &entries[index];
+            let key = (skip + index) | chatlog::MORE;
+            log = log.push(match (&entry.question, &entry.report) {
+                (Some(asked), _) => {
+                    let body = question::text(entry);
+                    let words = chat_text(&app.texts, Kind::Markdown, body, 13.0, TEXT)
+                        .unwrap_or_else(|| rich(body));
+                    question_card(words, agent.id, entry, asked, speaker)
+                }
+                (None, Some(report)) => update_card::view(
+                    entry,
+                    report,
+                    speaker,
+                    opened(key),
+                    Message::ToggleSteps(agent.id, key),
+                ),
+                (None, None) => message_view(
+                    &app.texts,
+                    entry,
+                    speaker,
+                    opened(key),
+                    Message::ToggleSteps(agent.id, key),
+                ),
+            });
+            index += 1;
+        }
+    }
+    scrollable(log.extend(below))
+        .height(Fill)
+        .width(Fill)
+        .anchor_bottom()
+        .into()
+}
+
 fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let chief_id = project.chief().map(|a| a.id);
     let Some(agent) = app.selected.and_then(|id| project.agent(id)) else {
@@ -4490,23 +4544,15 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .into();
     };
     let is_chief = agent.role == Role::Chief;
-    let (title, speaker, hint) = match &agent.role {
-        Role::Chief => (
-            "Orchestrator".to_owned(),
-            "Orchestrator".to_owned(),
-            "Tell the orchestrator what to build…",
-        ),
+    let (title, speaker) = match &agent.role {
+        Role::Chief => ("Orchestrator".to_owned(), "Orchestrator".to_owned()),
         Role::Lead { repo } => {
             let name = project
                 .repos
                 .get(*repo)
                 .map(|r| r.name.as_str())
                 .unwrap_or_default();
-            (
-                format!("Team lead · {name}"),
-                format!("Lead of {name}"),
-                "Message this team lead…",
-            )
+            (format!("Team lead · {name}"), format!("Lead of {name}"))
         }
         Role::Worker { card, .. } => (
             project
@@ -4516,7 +4562,6 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .map(|c| c.title.clone())
                 .unwrap_or_else(|| "Worker".to_owned()),
             "Worker".to_owned(),
-            "Message this worker…",
         ),
     };
     let tool = tool_color(Some(agent));
@@ -4558,169 +4603,14 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill),
     );
 
-    let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
-    let entries = &agent.transcript[skip..];
-    // What the agent is writing right now, without its action block.
-    let live = chat::live_text(agent);
-    // The lines around the messages: the same with the new rows.
-    let help = entries.is_empty().then_some(if is_chief {
+    // The lines around the messages: the same in both views.
+    let help = agent.transcript.is_empty().then_some(if is_chief {
         "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests."
     } else {
         "No messages yet. Write below to talk to this agent directly."
     });
     let (above, below) = chat::extras(app, agent, &status, &speaker, help);
-    let log: El<'a> = if let Some(view) = &app.chat_rows {
-        chat::log(app, view, project, agent, &speaker, above, below)
-    } else {
-        let mut log = Column::new().spacing(14).padding(PAD).extend(above);
-        // The tool calls of the running turn are the last steps of the chat.
-        let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
-        let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
-        let mut index = 0;
-        // The finished turns show their answer; the rest is behind one row each.
-        let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
-        let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
-        while index < entries.len() {
-            if let Some(first) = folds[index] {
-                let key = (skip + first) | chatlog::TURN;
-                if first == index {
-                    let hidden: Vec<&Entry> = entries
-                        .iter()
-                        .zip(&folds)
-                        .filter(|(_, fold)| **fold == Some(first))
-                        .map(|(entry, _)| entry)
-                        .collect();
-                    let toggle = Message::ToggleSteps(agent.id, key);
-                    log = log.push(turn_fold(&hidden, opened(key), toggle));
-                }
-                if !opened(key) {
-                    steps_left -= usize::from(entries[index].who == Who::Tool);
-                    index += 1;
-                    continue;
-                }
-            }
-            if entries[index].who == Who::Tool {
-                let from = index;
-                while index < entries.len()
-                    && entries[index].who == Who::Tool
-                    && folds[index] == folds[from]
-                {
-                    index += 1;
-                }
-                let running = agent.busy && index == entries.len() && live.is_empty();
-                let key = (agent.id, skip + from);
-                steps_left -= index - from;
-                log = log.push(steps(
-                    app,
-                    &entries[from..index],
-                    &rows[..rows.len().saturating_sub(steps_left)],
-                    running,
-                    app.steps_open.contains(&key),
-                    Message::ToggleSteps(key.0, key.1),
-                ));
-            } else {
-                let entry = &entries[index];
-                let key = (skip + index) | chatlog::MORE;
-                let toggle = Message::ToggleSteps(agent.id, key);
-                log = log.push(match (&entry.question, &entry.report) {
-                    (Some(asked), _) => question_card(&app.texts, agent.id, entry, asked, &speaker),
-                    (None, Some(report)) => {
-                        update_card::view(entry, report, &speaker, opened(key), toggle)
-                    }
-                    (None, None) => message_view(&app.texts, entry, &speaker, opened(key), toggle),
-                });
-                index += 1;
-            }
-        }
-        scrollable(log.extend(below))
-            .height(Fill)
-            .width(Fill)
-            .anchor_bottom()
-            .into()
-    };
-
-    // One-click starters, so an empty box is never a dead end.
-    let starters: &[&str] = if is_chief {
-        &["What needs me?", "Status report", "Plan a feature: "]
-    } else {
-        &["What are you doing?", "What is blocking you?"]
-    };
-    let chips = Row::with_children(starters.iter().map(|&label| {
-        button(text(label.trim_end_matches(": ")).size(12))
-            .padding([5, 10])
-            .style(ghost(true))
-            .on_press(Message::Input(label.to_owned()))
-            .into()
-    }))
-    .spacing(6);
-    // The message box: several lines, Enter sends, Shift+Enter starts a new
-    // line. Stop and Send sit inside it.
-    let editor = iced::widget::text_editor(&app.editor)
-        .placeholder(match question::pending(agent) {
-            Some(_) => "Type your answer…",
-            None => hint,
-        })
-        .on_action(Message::Edit)
-        .key_binding(chat_key)
-        .padding(4)
-        .size(14)
-        .style(|theme, status| {
-            let mut look = iced::widget::text_editor::default(theme, status);
-            look.background = iced::Background::Color(Color::TRANSPARENT);
-            look.border = iced::Border::default();
-            look.placeholder = MUTED;
-            look.value = TEXT;
-            look
-        });
-    let mut buttons = row![
-        text("Enter sends  ·  Shift+Enter: new line")
-            .size(SMALL)
-            .color(MUTED),
-        space::horizontal(),
-    ]
-    .spacing(8)
-    .align_y(Center);
-    if agent.busy {
-        buttons = buttons.push(
-            button(labeled(Icon::Stop, "Stop", RED))
-                .padding([6, 10])
-                .style(ghost(true))
-                .on_press(Message::Stop(agent.id)),
-        );
-    }
-    let can_send = !app.input.trim().is_empty() || !app.images.is_empty();
-    buttons = buttons.push(
-        button(center(icon(
-            Icon::Send,
-            15.0,
-            if can_send { Color::BLACK } else { MUTED },
-        )))
-        .width(34)
-        .height(34)
-        .padding(0)
-        .style(solid(VIOLET))
-        .on_press_maybe(can_send.then_some(Message::Send)),
-    );
-    let mut writing = column![].spacing(8);
-    if !app.images.is_empty() {
-        writing = writing.push(image_chips(&app.images));
-    }
-    let composer = container(
-        writing
-            .push(container(editor).max_height(170).clip(true))
-            .push(buttons),
-    )
-    .padding(10)
-    .style(panel(
-        BG,
-        if can_send {
-            VIOLET.scale_alpha(0.6)
-        } else {
-            LINE
-        },
-        14.0,
-    ));
-    let foot = column![chips, composer].spacing(10);
+    let log = chat_log(app, project, agent, &speaker, above, below);
 
     // Jump between the orchestrator and the team leads without leaving
     // the chat.
@@ -4758,7 +4648,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         log,
         hline(),
-        container(foot).padding(14),
+        container(chat::composer(app, agent)).padding(14),
     ];
     container(content)
         .width(app.state.chat)
@@ -5254,6 +5144,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Subscription usage",
                 "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
                 switch(app.state.show_usage, Message::ToggleUsage),
+            ),
+            setting(
+                "Use the old chat view",
+                "The chat as it looked before the rebuild. It will be removed in a later release.",
+                switch(app.state.old_chat, Message::ToggleOldChat),
             ),
             setting(
                 "Zoom",
@@ -6093,53 +5988,31 @@ mod tests {
             )
         );
     }
-    use iced::keyboard::key::{Code, Named, Physical};
-    use iced::keyboard::{Key, Modifiers};
-    use iced::widget::text_editor::Status;
 
-    /// A key press in the focused message box.
-    fn press(key: Key, code: Code, modifiers: Modifiers, text: &str) -> KeyPress {
-        KeyPress {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: Physical::Code(code),
-            modifiers,
-            text: Some(text.into()),
-            status: Status::Focused { is_hovered: false },
+    /// An app on the demo's chief, and whether its chat is the old view: that
+    /// one is a bare scrolling list, the new one has the chips above its list.
+    fn old_view_is_shown(old_chat: bool) -> bool {
+        let mut app = crate::tests::test_app();
+        let project = crate::demo::state().projects.remove(0);
+        app.selected = Some(project.agents[0].id);
+        app.state.projects = vec![project.clone()];
+        app.state.current = Some(0);
+        if old_chat {
+            let _ = app.update(Message::ToggleOldChat);
         }
-    }
-
-    fn v(modifiers: Modifiers, text: &str) -> KeyPress {
-        press(Key::Character("v".into()), Code::KeyV, modifiers, text)
-    }
-
-    fn enter(modifiers: Modifiers) -> KeyPress {
-        press(Key::Named(Named::Enter), Code::Enter, modifiers, "\r")
+        let chief = &project.agents[0];
+        let log = chat_log(&app, &project, chief, "Orchestrator", None, Vec::new());
+        log.as_widget().tag() != iced::advanced::widget::tree::Tag::stateless()
     }
 
     #[test]
-    fn ctrl_v_asks_for_a_paste() {
-        // Windows sends a control character as the text of Ctrl+V.
-        let binding = chat_key(v(Modifiers::COMMAND, "\u{16}"));
-        assert!(matches!(binding, Some(Binding::Custom(Message::PasteKey))));
+    fn the_new_chat_view_is_the_default() {
+        assert!(!old_view_is_shown(false));
     }
 
     #[test]
-    fn plain_v_is_typed() {
-        let binding = chat_key(v(Modifiers::empty(), "v"));
-        assert!(matches!(binding, Some(Binding::Insert('v'))));
-    }
-
-    #[test]
-    fn enter_sends() {
-        let binding = chat_key(enter(Modifiers::empty()));
-        assert!(matches!(binding, Some(Binding::Custom(Message::Send))));
-    }
-
-    #[test]
-    fn shift_enter_does_not_send() {
-        let binding = chat_key(enter(Modifiers::SHIFT));
-        assert!(matches!(binding, Some(Binding::Enter)));
+    fn the_setting_brings_back_the_old_chat_view() {
+        assert!(old_view_is_shown(true));
     }
 
     #[test]

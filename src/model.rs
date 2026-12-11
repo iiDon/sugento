@@ -994,6 +994,9 @@ pub struct State {
     /// subscription is.
     #[serde(default = "yes")]
     pub show_usage: bool,
+    /// Show the chat as it was before the rebuild. Kept for one release.
+    #[serde(default)]
+    pub old_chat: bool,
     /// False to hide the map with the orchestrator and team leads and
     /// show only the boards.
     #[serde(default = "yes")]
@@ -1027,6 +1030,7 @@ impl Default for State {
             sidebar_open: true,
             chat_open: true,
             show_usage: true,
+            old_chat: false,
             show_map: true,
             sidebar: default_sidebar(),
             chat: default_chat(),
