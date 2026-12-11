@@ -19,7 +19,7 @@ use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
-use crate::status::{self, State as Status};
+use crate::status::{self, Attention, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
 use crate::style::CLAUDE;
 use crate::style::{
@@ -35,10 +35,11 @@ use iced::widget::{rich_text, span};
 /// The colour that goes with a state.
 fn status_color(state: &Status) -> Color {
     match state {
-        Status::NeedsAnswer { .. } | Status::Failed(_) | Status::StoppedEarly(_) => ORANGE,
+        Status::NeedsAnswer { .. } => RED,
+        Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
-        Status::Paused { .. } | Status::Closed => MUTED,
-        Status::Done { .. } | Status::WaitingForLead | Status::Idle => GREEN,
+        Status::WaitingFor { .. } | Status::StoppedByUser | Status::Closed => MUTED,
+        Status::Done { .. } | Status::Idle => GREEN,
     }
 }
 
@@ -641,11 +642,7 @@ fn sidebar(app: &App) -> El<'_> {
     .spacing(6);
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
-        let waiting = project
-            .cards
-            .iter()
-            .filter(|c| c.kind == Lane::NeedsYou)
-            .count();
+        let waiting = status::needs_you_count(project, None);
         let tasks = project.cards.iter().filter(|c| !c.merged).count();
         // A project with several repos opens up to show them. Clicking the
         // project shows all boards; clicking a repo shows only that one.
@@ -687,7 +684,7 @@ fn sidebar(app: &App) -> El<'_> {
         .spacing(10)
         .align_y(Center);
         if waiting > 0 {
-            item = item.push(pill(waiting.to_string(), ORANGE));
+            item = item.push(pill(waiting.to_string(), RED));
         }
         if many {
             let arrow = if active && app.tree_open {
@@ -722,11 +719,7 @@ fn sidebar(app: &App) -> El<'_> {
         let mut branches = Column::new().spacing(2);
         for (place, repo) in project.repos.iter().enumerate() {
             let picked = app.focus == Some(place);
-            let asks = project
-                .cards
-                .iter()
-                .filter(|c| c.repo == place && c.kind == Lane::NeedsYou)
-                .count();
+            let asks = status::needs_you_count(project, Some(place));
             let open = project
                 .cards
                 .iter()
@@ -1394,6 +1387,11 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
 fn status_line<'a>(project: &Project) -> El<'a> {
     let states = status::of_project(project);
     let tint = if states.iter().any(Status::needs_you) {
+        RED
+    } else if states
+        .iter()
+        .any(|s| s.attention() == Some(Attention::Problem))
+    {
         ORANGE
     } else {
         MUTED
@@ -1952,11 +1950,14 @@ fn map_canvas<'a>(
             Mood::Idle
         }
     };
-    let state_word = |agent: &Agent| match mood(agent) {
-        Mood::NeedsUser => "needs you",
-        Mood::Busy => "working",
-        Mood::Idle => "idle",
-    };
+    let state_word =
+        |agent: &Agent| match (status::of_agent(project, agent).attention(), mood(agent)) {
+            (Some(Attention::NeedsYou), _) => "needs you",
+            (_, Mood::Busy) => "working",
+            (Some(Attention::Problem), _) => "problem",
+            (Some(Attention::Waiting), _) => "waiting",
+            _ => "idle",
+        };
     let mut leads = Vec::new();
     let mut flows = Vec::new();
     for (index, repo) in project.repos.iter().enumerate() {
@@ -2688,7 +2689,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else if ready && item.pr.is_some() {
         // The Merge button says it all; the room goes to the numbers.
         String::new()
-    } else if matches!(state, Status::Working { .. } | Status::Paused { .. }) {
+    } else if matches!(state, Status::Working { .. }) {
         // Short enough for a card, with the time that matters.
         state.card_text(offset())
     } else {
@@ -2705,11 +2706,16 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             .height(z(14.0)),
         );
     }
+    // Grey for waiting on an agent; otherwise the column's color.
+    let label_color = match state.attention() {
+        Some(_) => status_color(&state),
+        None => accent,
+    };
     foot = foot.push(
         container(
             text(label)
                 .size(z(12.0))
-                .color(accent)
+                .color(label_color)
                 .wrapping(text::Wrapping::None),
         )
         .width(Fill)
@@ -2754,17 +2760,24 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         crate::style::TASK_LINE
     };
-    // A card that needs the user says why, with buttons to act on the spot.
-    let waiting_on_you = project
-        .agent(item.worker)
-        .filter(|_| state.needs_you() && !item.merged);
+    // A question, a problem or a stop says why, with buttons to act on the spot.
+    let waiting_on_you = project.agent(item.worker).filter(|_| {
+        let stuck = matches!(
+            state.attention(),
+            Some(Attention::NeedsYou | Attention::Problem)
+        ) || state == Status::StoppedByUser;
+        stuck && !item.merged
+    });
     let (top, foot) = match waiting_on_you {
         None => (top, foot),
         Some(agent) => {
             let sentence = match &state {
-                Status::NeedsAnswer { question, .. } => question.clone(),
+                Status::NeedsAnswer { question, .. } => {
+                    format!("Needs you: {}", question.lines().next().unwrap_or_default())
+                }
                 other => other.text(offset()),
             };
+            let tint = status_color(&state);
             // Icon buttons in the same look as Allow and Deny.
             let tool = |which: Icon, message: Message| {
                 button(icon(which, z(13.0), BLUE))
@@ -2819,14 +2832,14 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             let top = column![
                 container(
                     row![
-                        icon(Icon::Alert, z(15.0), ORANGE),
+                        icon(Icon::Alert, z(15.0), tint),
                         text(&item.title).size(z(13.0)).font(bold()).width(Fill)
                     ]
                     .spacing(z(8.0))
                 )
                 .height(z(18.0))
                 .clip(true),
-                container(text(sentence).size(z(12.0)).color(ORANGE))
+                container(text(sentence).size(z(12.0)).color(tint))
                     .height(z(34.0))
                     .clip(true),
                 metrics_line(item),
@@ -2847,6 +2860,9 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                         .push(reply("Deny", RED, Message::Choose(agent.id, id, 1))),
                     None => foot.push(reply("Reply", BLUE, Message::ChatWith(agent.id))),
                 },
+                Status::Paused { .. } => {
+                    foot.push(reply("Retry now", BLUE, Message::Retry(agent.id)))
+                }
                 _ => foot.push(reply("Retry", BLUE, Message::Retry(agent.id))),
             };
             // Icons only, so all four fit on a narrow card.
@@ -4077,11 +4093,17 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     }
     if matches!(
         status,
-        Status::Failed(_) | Status::StoppedEarly(_) | Status::Closed
+        Status::Failed(_)
+            | Status::StoppedEarly(_)
+            | Status::StoppedByUser
+            | Status::Paused { .. }
+            | Status::Closed
     ) {
         log = log.push(
             column![
-                text(status.text(offset())).size(12).color(ORANGE),
+                text(status.text(offset()))
+                    .size(12)
+                    .color(status_color(&status)),
                 button(labeled(Icon::Refresh, "Retry", BLUE))
                     .padding([6, 10])
                     .style(ghost(true))
