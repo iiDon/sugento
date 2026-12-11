@@ -254,7 +254,11 @@ fn action(project: &Project, card: &Card, name: &str) -> Option<Finding> {
 /// seconds.
 fn cards(project: &Project, repo: usize, now: u64, minutes: u32) -> Vec<Finding> {
     let mut found = Vec::new();
-    for card in project.cards.iter().filter(|c| c.repo == repo && !c.merged) {
+    for card in project
+        .cards
+        .iter()
+        .filter(|c| c.repo == repo && !c.is_over())
+    {
         let worker = project.agent(card.worker);
         let left_alone = worker
             .is_some_and(|a| a.busy || !a.inbox.is_empty() || a.needs_user || a.stopped_by_user);
@@ -347,7 +351,7 @@ pub fn status_text(project: &Project, repo: usize) -> String {
         .map(|a| a.name.clone())
         .collect();
     let waiting: Vec<String> = cards()
-        .filter(|c| !c.merged)
+        .filter(|c| !c.is_over())
         .filter_map(|c| c.pr.as_ref())
         .filter(|pr| pr.state == "OPEN" && pr.review != "APPROVED")
         .map(|pr| format!("#{}", pr.number))
@@ -772,6 +776,19 @@ mod tests {
             let wake = watch.wake((0, lead.id), &found, free(&lead), true);
             assert_eq!(wake, wakes, "{name}: {found:?}");
         }
+    }
+
+    #[test]
+    fn an_ended_card_is_not_chased() {
+        let mut project = small();
+        pr(&mut project, Kind::NeedsYou, "", 1);
+        assert!(!cards(&project, 0, 1000 + 300, 5).is_empty());
+        project.cards[0].marks.ended = Some(crate::card_tools::Ended {
+            outcome: crate::card_tools::Outcome::Failed,
+            summary: "x".to_owned(),
+            column: 5,
+        });
+        assert!(cards(&project, 0, 1000 + 300, 5).is_empty());
     }
 
     #[test]
