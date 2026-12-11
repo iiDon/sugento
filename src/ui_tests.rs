@@ -486,10 +486,14 @@ fn columns_are_moved_and_removed_by_hand() {
     assert!(!gone.contains(&"New column".to_owned()));
 }
 
-/// Opens the setup on the Team step with a repo that passes.
+/// Opens the setup on the Team step with a repo that passes and every tool
+/// ready, so the test does not depend on what is installed.
 fn team_step() -> App {
     let mut app = test_app();
     let _ = app.update(Message::NewProject);
+    for tool in &mut app.tools {
+        tool.state = ToolState::Ready("test".to_owned());
+    }
     let form = app.form.as_mut().unwrap();
     form.step = 2;
     form.checks = vec![crate::setup::RepoCheck::Good("a/b".to_owned())];
@@ -501,6 +505,8 @@ fn setup_next_works_with_the_recommended_team_untouched() {
     let mut app = team_step();
     interact(&mut app, |screen| {
         screen.find("Recommended team").expect("the summary");
+        screen.find("Plans the work").expect("who does what");
+        screen.find("Write the code").expect("who does what");
         screen.click("Next").expect("the Next button");
     });
     // Next moved on; the team was not touched.
@@ -512,18 +518,69 @@ fn setup_next_works_with_the_recommended_team_untouched() {
 }
 
 #[test]
-fn setup_change_models_opens_the_pickers_and_a_choice_is_saved() {
+fn setup_change_models_opens_the_pickers_and_a_click_is_saved() {
     let mut app = team_step();
     interact(&mut app, |screen| {
         screen.click("Change models").expect("the link");
     });
     assert!(app.form.as_ref().unwrap().show_models);
-    // The worker chips are now clickable; drop one by message as a click would.
-    let _ = app.update(Message::FormToggleWorker("codex".to_owned()));
-    interact(&mut app, |screen| {
-        screen.find("Workers").expect("the worker picker");
+    // A tall window, so the workers' list is in reach. The last "Opus 5.5"
+    // is the row of the workers' list.
+    interact_sized(&mut app, iced::Size::new(1024.0, 4000.0), |screen| {
+        let last = count_text(screen, "Opus 5.5") - 1;
+        click_nth(screen, "Opus 5.5", last);
     });
     let form = app.form.as_ref().unwrap();
-    assert_eq!(form.workers, "claude:haiku, claude:sonnet, codex");
+    assert_eq!(form.workers, "claude:haiku, claude:sonnet, claude:opus");
     assert!(form.touched);
+}
+
+#[test]
+fn setup_warns_and_opens_the_pickers_when_the_tool_is_not_ready() {
+    for (state, words) in [
+        (ToolState::Missing, "Not installed"),
+        (ToolState::SignedOut, "Not signed in"),
+    ] {
+        let mut app = team_step();
+        for tool in &mut app.tools {
+            if tool.key == "claude" {
+                tool.state = state.clone();
+            }
+        }
+        interact(&mut app, |screen| {
+            let warned = screen.find(|c: Candidate<'_>| match c {
+                Candidate::Text { content, .. } if content.contains(words) => Some(()),
+                _ => None,
+            });
+            assert!(warned.is_ok(), "{words} should show");
+            // The pickers are open: there is no card.
+            assert!(screen.find("Recommended team").is_err());
+            assert!(screen.find("Workers").is_ok());
+        });
+    }
+}
+
+/// Saves the Team step as images when SUGENTO_EVIDENCE names a folder, at the
+/// smallest window. Next must be inside the window in the card version.
+#[test]
+fn setup_team_step_images_and_next_is_in_view() {
+    let size = iced::Size::new(1100.0, 640.0);
+    for (name, open) in [("before-pickers", true), ("after-card", false)] {
+        let mut app = team_step();
+        app.form.as_mut().unwrap().show_models = open;
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let next = screen.find("Next").expect("the Next button").bounds();
+        if !open {
+            assert!(
+                next.y + next.height <= size.height,
+                "Next ends at {}, below the window",
+                next.y + next.height
+            );
+        }
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+            snap.matches_image(std::path::Path::new(&dir).join(name))
+                .expect("save the image");
+        }
+    }
 }
