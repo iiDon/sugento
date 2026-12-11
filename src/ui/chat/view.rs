@@ -18,6 +18,7 @@ use super::window::{self, Jump, Key, Reading, View};
 use crate::chatlog;
 use crate::icons::{Icon, icon};
 use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Who};
+use crate::question;
 use crate::status::State as Status;
 use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid};
 use crate::ui::{
@@ -48,9 +49,7 @@ pub enum Event {
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
-    let Some(view) = &mut app.chat_rows else {
-        return Task::none();
-    };
+    let view = &mut app.chat_rows;
     match event {
         Event::Select(key, part, editor, action) => {
             view.texts.perform(key, part, editor, action);
@@ -85,7 +84,8 @@ fn shown(app: &App) -> Option<(&Project, &Agent)> {
 /// Scrolls the message a jump goes to into the middle of the chat. Asked again
 /// as the rows on the way get their real heights.
 pub fn follow(app: &App) -> Task<Message> {
-    let Some((view, (project, agent))) = app.chat_rows.as_ref().zip(shown(app)) else {
+    let view = &app.chat_rows;
+    let Some((project, agent)) = shown(app) else {
         return Task::none();
     };
     let Some(key) = view.jumping(agent.id) else {
@@ -114,7 +114,8 @@ fn scroll_to(from_end: f32) -> Task<Message> {
 /// Opens or closes a run of steps, a turn or a long message. Scrolled up, the
 /// row that was clicked stays where it is.
 pub fn hold(app: &mut App, key: usize) {
-    let Some((view, (project, agent))) = app.chat_rows.as_ref().zip(shown(app)) else {
+    let view = &app.chat_rows;
+    let Some((project, agent)) = shown(app) else {
         return;
     };
     if view.from_end <= 1.0 {
@@ -137,22 +138,16 @@ pub fn hold(app: &mut App, key: usize) {
         newest: agent.last_entry,
     };
     drop(list);
-    if let Some(view) = &mut app.chat_rows {
-        view.reading = Some(reading);
-    }
+    app.chat_rows.reading = Some(reading);
 }
 
 /// Keeps what the user is reading in place. The list counts its offset from the
 /// newest end, so it moves up by itself when something is added below.
 pub fn keep(app: &mut App) -> Task<Message> {
-    let Some(from_end) = app.chat_rows.as_ref().map(|view| view.from_end) else {
-        return Task::none();
-    };
+    let from_end = app.chat_rows.from_end;
     // At the newest end the list follows by itself.
     if from_end <= 1.0 || shown(app).is_none() {
-        if let Some(view) = &mut app.chat_rows {
-            view.reading = None;
-        }
+        app.chat_rows.reading = None;
         return Task::none();
     }
     let Some((project, agent)) = shown(app) else {
@@ -162,11 +157,10 @@ pub fn keep(app: &mut App) -> Task<Message> {
     // start from their old height.
     if !lines_below(agent, &crate::status::of_agent(project, agent)) {
         let id = agent.id;
-        if let Some(view) = &mut app.chat_rows {
-            view.forget(id, Key::Below);
-        }
+        app.chat_rows.forget(id, Key::Below);
     }
-    let Some((view, (project, agent))) = app.chat_rows.as_ref().zip(shown(app)) else {
+    let view = &app.chat_rows;
+    let Some((project, agent)) = shown(app) else {
         return Task::none();
     };
     let list = List::new(app, project, agent);
@@ -201,9 +195,7 @@ pub fn keep(app: &mut App) -> Task<Message> {
     };
     let jumping = view.jumping(agent.id).is_some();
     drop(list);
-    let Some(view) = &mut app.chat_rows else {
-        return Task::none();
-    };
+    let view = &mut app.chat_rows;
     // The user wrote something: show it.
     if own {
         view.reading = None;
@@ -220,9 +212,7 @@ pub fn keep(app: &mut App) -> Task<Message> {
 
 /// Keeps the selectable words in step with the chat on screen.
 pub fn sync(app: &mut App) {
-    let Some(view) = &mut app.chat_rows else {
-        return;
-    };
+    let view = &mut app.chat_rows;
     let found = app
         .state
         .current
@@ -251,11 +241,14 @@ pub fn sync(app: &mut App) {
         .iter()
         .chain(&sent)
         .filter_map(|row| row.entry)
-        .filter(|entry| entry.question.is_none() && entry.who != Who::Tool)
+        .filter(|entry| entry.who != Who::Tool)
         .flat_map(|entry| {
+            // A question card shows the question without its buttons' line.
+            let asked = entry.question.as_ref().map(|_| question::text(entry));
             let plain = entry.who == Who::User;
             // A long reply is also shown cut, until it is opened.
-            [Some(entry.text.as_str()), chatlog::cut(&entry.text)]
+            let words = asked.unwrap_or(&entry.text);
+            [Some(words), chatlog::cut(words)]
                 .into_iter()
                 .flatten()
                 .map(move |words| (plain, words))
@@ -264,8 +257,7 @@ pub fn sync(app: &mut App) {
 }
 
 /// The lines above the messages (the help of an empty chat) and under them:
-/// the words being written, what the agent is doing and how to retry. The old
-/// view shows them too.
+/// the words being written, what the agent is doing and how to retry.
 pub fn extras<'a>(
     app: &'a App,
     agent: &'a Agent,
@@ -568,16 +560,15 @@ impl<'a> List<'a> {
 }
 
 /// The chat as a scrolling list that builds only the rows near the screen.
-#[allow(clippy::too_many_arguments)]
 pub fn log<'a>(
     app: &'a App,
-    view: &'a View,
     project: &'a Project,
     agent: &'a Agent,
     speaker: &str,
     above: Option<El<'a>>,
     below: Vec<El<'a>>,
 ) -> El<'a> {
+    let view = &app.chat_rows;
     let list = List::new(app, project, agent);
     let key_of = |at: usize| list.entry_key(at);
     let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
@@ -627,7 +618,7 @@ pub fn log<'a>(
                 if let Some(entry) = said.entry
                     && let Some(asked) = &entry.question
                 {
-                    return question_card(&app.texts, agent.id, entry, asked, speaker);
+                    return question_card(&view.texts, agent.id, entry, asked, speaker);
                 }
                 if said.kind == Kind::System {
                     return message::note(&view.texts, said);
@@ -753,7 +744,7 @@ mod tests {
         agent.push(Who::Tool, "Reading b");
         agent.push(Who::Agent, "Done.");
         let rows = rows_of(&agent, 0);
-        let folds = chatlog::folds(&agent.transcript, None);
+        let folds = tools::folds(&rows, None);
         assert_eq!(
             items(&rows, &[], &folds, |_| false),
             [Item::Entry(0), Item::Fold(1), Item::Entry(3)]
@@ -815,11 +806,10 @@ mod tests {
     #[test]
     fn what_is_read_stays_put_and_the_users_message_is_shown() {
         let mut app = crate::tests::test_app();
-        app.chat_rows = Some(View::default());
         app.state.projects = vec![crate::demo::state().projects.remove(0)];
         app.state.current = Some(0);
         app.selected = Some(app.state.projects[0].agents[0].id);
-        let from_end = |app: &App| app.chat_rows.as_ref().unwrap().from_end;
+        let from_end = |app: &App| app.chat_rows.from_end;
         let say = |app: &mut App, who| {
             app.state.projects[0].agents[0].push(who, "more");
         };
@@ -828,7 +818,7 @@ mod tests {
         let _ = keep(&mut app);
         assert_eq!(from_end(&app), 0.0);
         // Scrolled up: nothing moves until something is added below.
-        app.chat_rows.as_mut().unwrap().from_end = 500.0;
+        app.chat_rows.from_end = 500.0;
         let _ = keep(&mut app);
         let _ = keep(&mut app);
         assert_eq!(from_end(&app), 500.0);
@@ -848,7 +838,6 @@ mod tests {
     /// An app on the demo's chief, scrolled up 500 while a turn runs.
     fn live_app() -> App {
         let mut app = crate::tests::test_app();
-        app.chat_rows = Some(View::default());
         app.state.projects = vec![crate::demo::state().projects.remove(0)];
         app.state.current = Some(0);
         let chief = &mut app.state.projects[0].agents[0];
@@ -856,7 +845,7 @@ mod tests {
         chief.busy = true;
         chief.turn_started = chief.transcript.last().unwrap().at;
         app.selected = Some(chief.id);
-        app.chat_rows.as_mut().unwrap().from_end = 500.0;
+        app.chat_rows.from_end = 500.0;
         app
     }
 
@@ -864,10 +853,9 @@ mod tests {
     fn a_live_turn_does_not_move_what_is_read() {
         let mut app = live_app();
         let id = app.selected.unwrap();
-        let from_end = |app: &App| app.chat_rows.as_ref().unwrap().from_end;
+        let from_end = |app: &App| app.chat_rows.from_end;
         let grow = |app: &mut App, height| {
-            let view = app.chat_rows.as_mut().unwrap();
-            view.measured(id, Key::Below, height);
+            app.chat_rows.measured(id, Key::Below, height);
             let _ = keep(app);
         };
         grow(&mut app, 100.0);
@@ -902,7 +890,7 @@ mod tests {
         let _ = keep(&mut app);
         // The steps showed under the row, so the view moved down with them, and
         // the older message of the user does not send it to the end.
-        assert_eq!(app.chat_rows.as_ref().unwrap().from_end, 500.0 + 34.0 + GAP);
+        assert_eq!(app.chat_rows.from_end, 500.0 + 34.0 + GAP);
     }
 
     #[test]
@@ -916,8 +904,7 @@ mod tests {
         // The two receivers number their entries alike.
         let ids = [1, 2].map(|at| project.agents[at].transcript.last().unwrap().id);
         assert_eq!(ids[0], ids[1]);
-        let mut app = crate::tests::test_app();
-        app.chat_rows = Some(View::default());
+        let app = crate::tests::test_app();
         let chief = &project.agents[0];
         let list = List::new(&app, &project, chief);
         for mail in [first, second] {

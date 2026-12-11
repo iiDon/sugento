@@ -31,7 +31,6 @@ mod resume;
 mod review;
 mod roles;
 mod runner;
-mod select;
 mod setup;
 mod status;
 mod store;
@@ -541,8 +540,6 @@ pub enum Message {
     Grab(Side),
     /// Put a text on the clipboard.
     Copy(String),
-    /// The mouse or keys moved in a message's text (message, block).
-    Select(u64, usize, iced::widget::text_editor::Action),
     LaneTitle(usize, String),
     /// Move a column one place left (-1) or right (1).
     LaneMove(usize, i32),
@@ -587,11 +584,9 @@ pub struct App {
     pub input: String,
     /// The message box of the chat: several lines, with a cursor.
     pub editor: iced::widget::text_editor::Content,
-    /// The selectable text of the messages in the open chat.
-    pub texts: select::Texts,
-    /// Set when the new chat rows are switched on (`SUGENTO_CHAT_ROWS=1`):
-    /// where they are scrolled to and how tall they came out.
-    pub chat_rows: Option<ui::chat::View>,
+    /// What the chat keeps between frames: where it is scrolled to, how tall
+    /// its messages came out and their selectable words.
+    pub chat_rows: ui::chat::View,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -723,10 +718,7 @@ impl App {
             selected: None,
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
-            texts: Default::default(),
-            chat_rows: std::env::var_os("SUGENTO_CHAT_ROWS")
-                .is_some_and(|set| set == "1")
-                .then(Default::default),
+            chat_rows: Default::default(),
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -933,7 +925,7 @@ impl App {
         } else {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
-        app.sync_texts();
+        ui::chat::sync(&mut app);
         (app, Task::batch([serving, recovered, start, check]))
     }
 
@@ -1701,23 +1693,9 @@ impl App {
             self.strip.changed();
         }
         let task = self.apply(message);
-        self.sync_texts();
+        ui::chat::sync(self);
         let kept = ui::chat::keep(self);
         Task::batch([task, kept])
-    }
-
-    /// Keeps the chat's selectable text in step with the chat on screen.
-    fn sync_texts(&mut self) {
-        let agent = self
-            .state
-            .current
-            .and_then(|index| self.state.projects.get(index))
-            .zip(self.selected)
-            .and_then(|(project, id)| project.agent(id));
-        let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
-        self.texts
-            .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
-        ui::chat::sync(self);
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
@@ -1728,7 +1706,6 @@ impl App {
                 Message::Tick
                     | Message::Quit
                     | Message::SelectAgent(_)
-                    | Message::Select(..)
                     | Message::Input(_)
                     | Message::Focus(_)
                     | Message::OpenCard(_)
@@ -2210,10 +2187,6 @@ impl App {
                 self.notice = Some("Copied.".to_owned());
                 iced::clipboard::write(text)
             }
-            Message::Select(key, part, action) => {
-                self.texts.perform(key, part, action);
-                Task::none()
-            }
             Message::Mouse(event) => {
                 use iced::mouse::{Button, Event};
                 match event {
@@ -2636,15 +2609,11 @@ impl App {
                 Task::none()
             }
             Message::ChatScrolled(from_end, height) => {
-                if let Some(view) = &mut self.chat_rows {
-                    view.scrolled(from_end, height);
-                }
+                self.chat_rows.scrolled(from_end, height);
                 Task::none()
             }
             Message::ChatMeasured(agent, key, height) => {
-                if let Some(view) = &mut self.chat_rows {
-                    view.measured(agent, key, height);
-                }
+                self.chat_rows.measured(agent, key, height);
                 ui::chat::follow(self)
             }
             Message::Chat(event) => ui::chat::update(self, event),
