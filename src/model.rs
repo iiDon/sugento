@@ -169,6 +169,10 @@ pub struct Agent {
     /// Actions that are still to be carried out.
     #[serde(default)]
     pub outbox: crate::outbox::Outbox,
+    /// A turn is running. Saved, unlike `busy`, so the next start of the app
+    /// knows that closing it cut the turn.
+    #[serde(default)]
+    pub in_flight: bool,
     #[serde(skip)]
     pub busy: bool,
     #[serde(skip)]
@@ -218,6 +222,7 @@ impl Agent {
             notes: Vec::new(),
             unsent: None,
             outbox: Default::default(),
+            in_flight: false,
             busy: false,
             activity: String::new(),
             turn_text: String::new(),
