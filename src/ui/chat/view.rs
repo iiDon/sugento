@@ -23,7 +23,7 @@ use crate::question;
 use crate::status::State as Status;
 use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid};
 use crate::ui::{
-    El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing,
+    El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing, update_card,
 };
 use crate::{App, Message};
 
@@ -688,6 +688,13 @@ pub fn log<'a>(
                     let words = question::text(entry);
                     let words = view.texts.show(false, words, Default::default());
                     return question_card(words, agent.id, entry, asked, speaker);
+                }
+                if let Some(entry) = said.entry
+                    && let Some(report) = &entry.report
+                {
+                    let key = entry.id as usize | chatlog::MORE;
+                    let toggle = Message::ToggleSteps(agent.id, key);
+                    return update_card::view(entry, report, speaker, opened(key), toggle);
                 }
                 if said.kind == Kind::System {
                     return message::note(&view.texts, said);

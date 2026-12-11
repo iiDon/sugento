@@ -37,6 +37,7 @@ mod runner;
 mod select;
 mod setup;
 mod status;
+mod status_card;
 mod store;
 mod stream;
 mod style;
@@ -912,6 +913,15 @@ impl App {
             if let Some(id) = asking {
                 app.selected = Some(id);
             }
+        }
+        // `--update` puts a status report in the orchestrator's chat.
+        if demo
+            && std::env::args().any(|arg| arg == "--update")
+            && let Some(chief) = app.selected
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(agent) = project.agent_mut(chief)
+        {
+            demo::status_report(agent);
         }
         // `--ended` shows cards that a lead ended, one for each outcome, on the
         // board without the map and the side panes, so the done column fits.
@@ -4315,6 +4325,10 @@ impl App {
                     question::allowed(agent, &shown, model::now())?;
                 }
                 ask_user(project, from, &text, options);
+            }
+            Action::StatusReport(report) => {
+                let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
+                status_card::add(agent, report, model::now())?;
             }
             Action::AddRepo {
                 name,
