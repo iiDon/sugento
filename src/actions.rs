@@ -40,6 +40,17 @@ pub enum Action {
     },
     /// Send an important report to whoever the agent reports to.
     Report { text: String },
+    /// Orchestrator only: make a new repo and add it to the project.
+    AddRepo {
+        name: String,
+        /// One folder name; the app picks where it goes. Default: `name`.
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        why: String,
+        #[serde(default)]
+        github: Option<String>,
+    },
     /// A decision only the human can make.
     AskUser {
         text: String,
@@ -62,6 +73,7 @@ fn label(action: &Action) -> String {
         Action::Spawn { title, .. } => format!("started worker: {title}"),
         Action::Queue { title, .. } => format!("queued: {title}"),
         Action::Report { .. } => "report".into(),
+        Action::AddRepo { name, .. } => format!("add repo: {name}"),
         Action::AskUser { .. } => "asked you".into(),
         Action::Done { .. } => "done".into(),
     }

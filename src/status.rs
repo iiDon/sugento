@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::model::{Agent, Card, Column, PrInfo, Project, Role, Who, now};
+use crate::model::{Agent, Card, Kind, PrInfo, Project, Role, Who, now};
 
 /// A finished worker's pull request is looked for this long before the task
 /// counts as done without one.
@@ -218,18 +218,14 @@ impl State {
     }
 
     /// The column of a card in this state.
-    pub fn column(&self) -> Column {
+    pub fn kind(&self) -> Kind {
         match self {
-            State::Closed => Column::Shipped,
-            State::NeedsAnswer { .. } | State::Failed(_) | State::StoppedEarly(_) => {
-                Column::NeedsYou
-            }
-            State::WaitingForReview | State::ChecksRunning { .. } => Column::InReview,
-            State::Working { step, .. } if step == "Looking for the pull request" => {
-                Column::InReview
-            }
-            State::Done { .. } => Column::Ready,
-            _ => Column::Working,
+            State::Closed => Kind::Shipped,
+            State::NeedsAnswer { .. } | State::Failed(_) | State::StoppedEarly(_) => Kind::NeedsYou,
+            State::WaitingForReview | State::ChecksRunning { .. } => Kind::InReview,
+            State::Working { step, .. } if step == "Looking for the pull request" => Kind::InReview,
+            State::Done { .. } => Kind::Ready,
+            _ => Kind::Working,
         }
     }
 
@@ -995,7 +991,7 @@ mod tests {
         project.refresh_cards();
         let closed = card(&project, id);
         assert!(!closed.needs_user);
-        assert_eq!(closed.column, Column::Shipped);
+        assert_eq!(closed.kind, Kind::Shipped);
         assert_eq!(closed.label, "Closed: its folder was removed");
         // The worker and its chat stay.
         let agent = project.agent(closed.worker).unwrap();
@@ -1159,11 +1155,11 @@ mod tests {
         };
         let done = load(false, false);
         assert_eq!(of_card(&done, &done.cards[0]), State::Done { ready: false });
-        assert_eq!(done.cards[0].column, Column::Ready);
+        assert_eq!(done.cards[0].kind, Kind::Ready);
         // It stays done: moving there does not start the wait again.
         let mut again = done.clone();
         again.refresh_cards();
-        assert_eq!(again.cards[0].column, Column::Ready);
+        assert_eq!(again.cards[0].kind, Kind::Ready);
         // Judged once only, and a failure after the report does not count.
         let failed = load(true, false);
         assert_eq!(failed.cards[0].finished, Some(false));

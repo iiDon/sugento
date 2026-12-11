@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{self, Event};
-use crate::model::{Card, Column, Project, Role};
+use crate::model::{Card, Kind, Project, Role};
 
 /// One planned task.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -91,7 +91,7 @@ pub fn silent_exits(project: &Project, repo: usize, now: u64) -> Vec<u64> {
         .iter()
         .filter(|card| {
             card.repo == repo
-                && card.column == Column::NeedsYou
+                && card.kind == Kind::NeedsYou
                 && now >= card.updated + SETTLE
                 && project.agent(card.worker).is_some_and(|a| {
                     a.silent
