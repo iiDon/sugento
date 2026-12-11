@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use crate::model::{
-    Agent, Card, Column, ModelSpec, PrInfo, Project, Provider, Repo, Role, State, Who, now,
+    Agent, Card, Kind, ModelSpec, PrInfo, Project, Provider, Repo, Role, State, Who, now,
 };
 
 fn spec(model: &str) -> ModelSpec {
@@ -25,7 +25,7 @@ pub fn sync(project: &mut Project) {
                     crate::status::State::Paused { until }.text(crate::resume::local_offset());
                 continue;
             }
-            agent.busy = card.column == Column::Working;
+            agent.busy = card.kind == Kind::Working;
             if agent.busy {
                 agent.activity = card.label.clone();
                 agent.error.clear();
@@ -71,11 +71,11 @@ pub fn live_turn(agent: &mut Agent) {
 /// one that is done without a pull request.
 fn add_states(project: &mut Project) {
     let cards = [
-        (0, "Choose the gift card amounts", Column::NeedsYou),
-        (0, "Send the gift card by email", Column::NeedsYou),
-        (0, "Search orders by name", Column::NeedsYou),
-        (0, "Check the store docs", Column::Ready),
-        (0, "Cache the product images", Column::Working),
+        (0, "Choose the gift card amounts", Kind::NeedsYou),
+        (0, "Send the gift card by email", Kind::NeedsYou),
+        (0, "Search orders by name", Kind::NeedsYou),
+        (0, "Check the store docs", Kind::Ready),
+        (0, "Cache the product images", Kind::Working),
     ];
     for (index, (repo, title, column)) in cards.into_iter().enumerate() {
         let card_id = project.next();
@@ -114,7 +114,7 @@ fn add_states(project: &mut Project) {
             worker: worker_id,
             issue: Some(100 + card_id),
             pr: None,
-            column,
+            kind: column,
             label: String::new(),
             // These stay put (the demo only moves older ones), apart from the
             // finished one, which must be old enough to count as done.
@@ -188,7 +188,7 @@ pub fn state() -> State {
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
-        lanes: crate::model::default_lanes(),
+        columns: crate::model::default_columns(),
         mode: Default::default(),
         queue: Vec::new(),
     };
@@ -251,12 +251,12 @@ I have briefed all three leads. They are opening the GitHub issues now.",
     }
 
     // (repo, title, branch, column, label, pr, minutes ago, model)
-    let cards: [(usize, &str, &str, Column, &str, u64, u64, &str); 9] = [
+    let cards: [(usize, &str, &str, Kind, &str, u64, u64, &str); 9] = [
         (
             0,
             "Gift card purchase page",
             "gift-card-purchase",
-            Column::Ready,
+            Kind::Ready,
             "Mergeable",
             326,
             180,
@@ -266,7 +266,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             0,
             "Pick final card artwork layout",
             "gift-card-artwork",
-            Column::NeedsYou,
+            Kind::NeedsYou,
             "Input needed",
             322,
             2,
@@ -276,7 +276,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             0,
             "Show balance in the header",
             "header-balance",
-            Column::Working,
+            Kind::Working,
             "Editing Header.tsx",
             0,
             14,
@@ -286,7 +286,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             0,
             "Checkout accepts gift cards",
             "checkout-gift-card",
-            Column::InReview,
+            Kind::InReview,
             "17/44 passed",
             415,
             18,
@@ -296,7 +296,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             1,
             "Rate-limit the redeem endpoint",
             "redeem-rate-limit",
-            Column::NeedsYou,
+            Kind::NeedsYou,
             "CI failing",
             320,
             11,
@@ -306,7 +306,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             1,
             "Gift card expiry job",
             "gift-card-expiry",
-            Column::InReview,
+            Kind::InReview,
             "Awaiting review",
             324,
             60,
@@ -316,7 +316,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             2,
             "Redeem screen",
             "redeem-screen",
-            Column::Working,
+            Kind::Working,
             "Running npm test",
             0,
             18,
@@ -326,7 +326,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             2,
             "Scan gift card QR code",
             "scan-qr",
-            Column::Working,
+            Kind::Working,
             "Reading Camera.kt",
             0,
             60,
@@ -336,7 +336,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             2,
             "Balance widget",
             "balance-widget",
-            Column::NeedsYou,
+            Kind::NeedsYou,
             "Changes requested",
             331,
             22,
@@ -356,7 +356,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             spec(model),
             PathBuf::new(),
         );
-        worker.busy = column == Column::Working;
+        worker.busy = column == Kind::Working;
         worker.activity = label.to_owned();
         if label == "Input needed" {
             worker.needs_user = true;
@@ -412,7 +412,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
                 },
                 checks_failed: u32::from(failing),
             }),
-            column,
+            kind: column,
             label: label.to_owned(),
             updated: now().saturating_sub(minutes * 60),
             needs_user: label == "Input needed",
