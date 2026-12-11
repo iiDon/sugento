@@ -582,8 +582,6 @@ mod tests {
     use crate::model::Who;
     use iced::futures::StreamExt;
 
-    /// Talks to the real Claude Code tool, so it is skipped by default.
-    /// Run it with `cargo test -- --ignored`.
     #[test]
     fn our_server_is_named_last_and_no_token_is_inherited() {
         let folder = std::env::temp_dir().join(format!("sugento-order-{}", std::process::id()));
@@ -768,6 +766,8 @@ mod tests {
         assert!(crate::resume::limit(&error, true, 1_800_000_000, 0).is_some());
     }
 
+    /// Talks to the real Claude Code tool, so it is skipped by default.
+    /// Run it with `cargo test -- --ignored`.
     #[test]
     #[ignore = "uses the real claude tool and a few tokens"]
     fn a_real_turn_gives_a_session_text_and_a_clean_finish() {
