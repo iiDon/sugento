@@ -3,6 +3,7 @@
 //! `derive` is pure: it only looks at the facts it is given. The rest of this
 //! file collects those facts from a project.
 
+use crate::card_tools::Outcome;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,8 @@ const PR_GRACE: u64 = 60;
 pub struct Facts<'a> {
     /// The card's folder was removed.
     pub folder_gone: bool,
+    /// Its lead ended the task.
+    pub ended: Option<Outcome>,
     /// The folder of a new worker is still being made.
     pub setting_up: bool,
     /// A turn is running.
@@ -55,6 +58,8 @@ pub struct Facts<'a> {
 pub enum State {
     /// Its folder was removed.
     Closed,
+    /// Its lead ended the task.
+    Ended(Outcome),
     Working {
         step: String,
         /// Seconds since the last activity; none while it waits to start.
@@ -95,6 +100,9 @@ pub enum State {
 }
 
 pub fn derive(facts: &Facts) -> State {
+    if let Some(outcome) = facts.ended {
+        return State::Ended(outcome);
+    }
     if facts.folder_gone {
         return State::Closed;
     }
@@ -258,7 +266,7 @@ impl State {
     /// The column of a card in this state.
     pub fn kind(&self) -> Kind {
         match self {
-            State::Closed => Kind::Shipped,
+            State::Closed | State::Ended(_) => Kind::Shipped,
             State::NeedsAnswer { .. }
             | State::Failed(_)
             | State::StoppedEarly(_)
@@ -286,6 +294,7 @@ impl State {
     pub fn text(&self, offset: i64) -> String {
         match self {
             State::Closed => "Closed: its folder was removed".to_owned(),
+            State::Ended(outcome) => format!("Ended: {}", outcome.word().to_lowercase()),
             State::Working { step, quiet: None } => step.clone(),
             State::Working {
                 step,
@@ -421,6 +430,7 @@ fn card_facts<'a>(project: &'a Project, card: &'a Card) -> Facts<'a> {
             ..Facts::default()
         });
     facts.folder_gone = card.closed;
+    facts.ended = card.marks.ended.as_ref().map(|ended| ended.outcome);
     facts.setting_up = worker.is_some_and(|a| !a.ready);
     facts.task = true;
     facts.pr = card.pr.as_ref();
@@ -463,7 +473,7 @@ fn of_part(project: &Project, repo: Option<usize>) -> Vec<State> {
     let cards = project
         .cards
         .iter()
-        .filter(|c| !c.merged && repo.is_none_or(|repo| c.repo == repo))
+        .filter(|c| !c.is_over() && repo.is_none_or(|repo| c.repo == repo))
         .map(|c| of_card(project, c));
     let bosses = project
         .agents
