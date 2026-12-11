@@ -180,8 +180,8 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                     model_picker(app, 1, picked.clone(), Message::QuickWorker).into(),
                 ))
                 .push(setting(
-                    "Agents at the same time",
-                    "The top limit for the whole project.",
+                    "Workers at the same time",
+                    "The top limit for the whole project. The orchestrator and leads are not counted.",
                     stepper(project.max_running.to_string(), Message::Parallel),
                 ));
         }
@@ -3367,13 +3367,11 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .spacing(9)
                 .align_y(Center),
         );
-    } else if !agent.inbox.is_empty() {
+    } else if matches!(agent.role, Role::Worker { .. }) && agent.ready && !agent.inbox.is_empty() {
         log = log.push(
             row![
                 icon(Icon::Clock, 13.0, MUTED),
-                text("Queued, waiting for a free slot")
-                    .size(12)
-                    .color(MUTED)
+                text("Waiting for a free worker slot").size(12).color(MUTED)
             ]
             .spacing(8)
             .align_y(Center),
@@ -3788,8 +3786,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 repos.into()
             ),
             setting(
-                "Agents at the same time, whole project",
-                "The top limit for all repos together, the orchestrator and leads included. A lower number is gentler on your usage limits.",
+                "Workers at the same time, whole project",
+                "The top limit for all repos together. The orchestrator and leads are not counted and never wait. A lower number is gentler on your usage limits.",
                 stepper(project.max_running.to_string(), Message::Parallel),
             ),
             setting(
