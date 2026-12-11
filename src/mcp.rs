@@ -32,7 +32,7 @@ use crate::actions::Action;
 use crate::model::{AgentId, Project, Role};
 use crate::roles::{self, Caller, Verb};
 
-mod private;
+pub(crate) mod private;
 pub mod project;
 
 /// The name the server has in the tools' config; tools show as `mcp__sugento__*`.

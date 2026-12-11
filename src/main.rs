@@ -872,6 +872,13 @@ impl App {
             mcp_shown: Default::default(),
             nudged: Default::default(),
         };
+        // Before any turn starts: the private place for the repo's CLAUDE.md
+        // text, cleared of what a crash left.
+        if let Some(folder) = store::folder().filter(|_| !demo) {
+            if let Err(error) = runner::use_notes_folder(folder.join("notes")) {
+                eprintln!("sugento: no folder for the repo's CLAUDE.md text: {error}");
+            }
+        }
         // Before any turn starts, so each one gets its tools.
         let serving = app.start_mcp();
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
@@ -971,6 +978,8 @@ impl App {
         let recovered = if demo {
             Task::none()
         } else {
+            // Before any session is resumed, so none ever has two writers.
+            end_leftovers(&app.state.projects);
             app.restart_cut_turns()
         };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.
@@ -2746,6 +2755,7 @@ impl App {
                     state
                 });
                 self.demo = false;
+                end_leftovers(&self.state.projects);
                 self.reset_screen();
                 Task::perform(setup::check_all(), Message::ToolsChecked)
             }
@@ -5304,6 +5314,20 @@ enum Halt {
     User,
     /// The app's own reason (a new message, a removed card, closing).
     App,
+}
+
+/// Ends the agent processes a crashed run left behind, and from now on notes
+/// the ones this run starts. Only those working in a project's worktrees.
+fn end_leftovers(projects: &[Project]) {
+    let Some(folder) = store::folder() else {
+        return;
+    };
+    let worktrees: Vec<PathBuf> = projects
+        .iter()
+        .flat_map(|project| &project.repos)
+        .filter_map(|repo| Some(repo.path.parent()?.join(".sugento-worktrees")))
+        .collect();
+    runner::leftovers::start(folder.join("running"), &worktrees);
 }
 
 /// May this agent start a turn? Only workers count toward the limit and wait;
