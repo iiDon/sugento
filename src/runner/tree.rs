@@ -25,10 +25,10 @@ pub(super) use platform::end;
 /// How long a tool has to end by itself before it is killed.
 const GRACE: Duration = Duration::from_secs(2);
 
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))]
 struct ReadingOver(std::sync::Weak<Mutex<Inner>>);
 
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))]
 impl Drop for ReadingOver {
     /// Frees the slot for the next reading; a no-op after `update`.
     fn drop(&mut self) {
@@ -160,7 +160,7 @@ struct Inner {
     root: Option<platform::Root>,
     held: Option<platform::Held>,
     /// Adds up the CPU time of processes that come and go (macOS and Linux).
-    #[cfg(unix)]
+    #[cfg_attr(windows, allow(dead_code))]
     cpu: cpu::Counter,
     /// For the next start, should the app die now. Dropped after `held`.
     note: Option<leftovers::Note>,
@@ -286,9 +286,6 @@ mod cpu {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
-    /// A reading that has not come back after this long is given up.
-    pub const GIVE_UP: Duration = Duration::from_secs(120);
-
     /// Adds up how much each process rose between two readings. A process
     /// counts only if both readings have it, so one missed for a reading and
     /// seen again does not count twice, and a new one starts at no rise.
@@ -309,15 +306,13 @@ mod cpu {
             self.any.then_some(self.rises)
         }
 
-        /// A new reading may start: none runs (or one that ran too long, such
-        /// as a hung `ps`, is given up), and the last is old enough.
+        /// A new reading may start: none runs (each one ends by itself, as
+        /// `ps` is killed after its deadline), and the last is old enough.
         pub fn due(&self, now: Instant, every: Duration) -> bool {
-            let age = self.read_at.map(|at| now.saturating_duration_since(at));
-            match age {
-                None => true,
-                Some(age) if self.reading => age >= GIVE_UP,
-                Some(age) => age >= every,
-            }
+            !self.reading
+                && self
+                    .read_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= every)
         }
 
         pub fn begin(&mut self, now: Instant) {
@@ -457,12 +452,23 @@ mod cpu {
         }
 
         #[test]
-        fn a_reading_that_never_returns_is_given_up() {
-            let mut counter = Counter::default();
+        fn the_guard_frees_the_slot_also_in_a_panic() {
+            use super::super::{ReadingOver, Tree};
+            use std::sync::Arc;
+            let tree = Tree::default();
             let start = Instant::now();
-            counter.begin(start);
-            assert!(!counter.due(start + GIVE_UP - SECOND, 30 * SECOND));
-            assert!(counter.due(start + GIVE_UP, 30 * SECOND));
+            tree.lock().cpu.begin(start);
+            assert!(!tree.lock().cpu.due(start + 60 * SECOND, 30 * SECOND));
+            let weak = Arc::downgrade(&tree.0);
+            let result = std::panic::catch_unwind(move || {
+                let _over = ReadingOver(weak);
+                panic!("ps broke");
+            });
+            assert!(result.is_err());
+            assert!(tree.lock().cpu.due(start + 60 * SECOND, 30 * SECOND));
+            // A guard of a tree that is gone does nothing.
+            let weak = Arc::downgrade(&Tree::default().0);
+            drop(ReadingOver(weak));
         }
 
         #[test]
@@ -733,16 +739,39 @@ mod platform {
         }
     }
 
+    /// How long `ps` has to answer before it is killed.
+    const PS_DEADLINE: Duration = Duration::from_secs(10);
+
     /// The pid and CPU time of the group and all it started. A missing or
     /// failing `ps` gives nothing.
     pub fn read_cpu(group: i32) -> Option<Vec<(i32, String, Duration)>> {
-        let output = std::process::Command::new("ps")
+        let mut child = std::process::Command::new("ps")
             .args(["-A", "-o", "pid=,ppid=,pgid=,time=,lstart="])
             .env("LC_ALL", "C")
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        // Read on a thread of its own, so a full pipe cannot block `ps`
+        // while this one waits for it.
+        let mut stdout = child.stdout.take()?;
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = std::thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let done = std::io::Read::read_to_end(&mut stdout, &mut bytes);
+            let _ = send.send(done.map(|_| bytes));
+        });
+        let bytes = reader
             .ok()
-            .filter(|output| output.status.success())?;
-        let list: Vec<super::cpu::Line> = String::from_utf8_lossy(&output.stdout)
+            .and_then(|_| receive.recv_timeout(PS_DEADLINE).ok())
+            .and_then(Result::ok);
+        // Always ended here: killed if it is still running, then collected.
+        let _ = child.kill();
+        let status = child.wait().ok();
+        let bytes = bytes.filter(|_| status.is_some_and(|status| status.success()))?;
+        let output = String::from_utf8_lossy(&bytes).into_owned();
+        let list: Vec<super::cpu::Line> = output
             .lines()
             .filter_map(|line| {
                 let mut words = line.split_whitespace();
