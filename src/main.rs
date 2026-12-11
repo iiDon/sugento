@@ -3921,6 +3921,9 @@ impl App {
                     )
                     .into());
                 }
+                if *role == Role::Chief {
+                    column_actions::answered(project, target);
+                }
                 let reply_to = answers(project, from, target);
                 project.deliver_reply(target, &from_name, &text, reply_to);
                 // It now waits for the one it reports to.
@@ -4100,12 +4103,12 @@ impl App {
                 column_actions::tell_leads(project);
             }
             Action::SuggestColumn { spec, why } => {
-                let mail = column_actions::suggestion(&spec, &why)
-                    .map_err(|why| format!("`suggest_column` was refused: {why}"))?;
                 let chief = project
                     .chief()
                     .map(|a| a.id)
                     .ok_or("There is no orchestrator.")?;
+                let mail = column_actions::suggest(project, from, &spec, &why, false)
+                    .map_err(|why| format!("`suggest_column` was refused: {why}"))?;
                 project.deliver(chief, &from_name, &mail);
                 self.note_pulse(pi, from, chief);
             }
@@ -4771,6 +4774,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         columns: Vec::new(),
         bad_column_sets: 0,
         last_column_id: 0,
+        suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
     };
@@ -5405,6 +5409,40 @@ pub(crate) mod tests {
                 "[from system] worker:{card} finished when PR #5 merged; start a new worker to continue."
             )
         );
+    }
+
+    #[test]
+    fn a_suggested_column_is_only_mail_from_a_lead() {
+        let (mut app, _, worker) = merged_app();
+        let project = &mut app.state.projects[0];
+        let chief = project.chief().unwrap().id;
+        let lead = project.lead_of(0).unwrap().id;
+        let agent = project.agent_mut(chief).unwrap();
+        agent.inbox.clear();
+        (agent.busy, agent.ready) = (false, true);
+        resume::user_stopped(agent);
+        let board = project.columns.clone();
+        let idea = || Action::SuggestColumn {
+            spec: column_actions::Spec {
+                name: "Releasing".to_owned(),
+                meaning: "The release is being built.".to_owned(),
+                kind: "done".to_owned(),
+            },
+            why: "Releases take an hour.".to_owned(),
+        };
+
+        let _ = app.apply_actions(0, worker, vec![idea()]);
+        let _ = app.apply_actions(0, chief, vec![idea()]);
+        assert!(app.state.projects[0].suggested.is_empty());
+
+        let _ = app.apply_actions(0, lead, vec![idea()]);
+        let _ = app.apply_actions(0, lead, vec![idea()]);
+        let project = &app.state.projects[0];
+        assert_eq!(project.columns, board);
+        assert_eq!(project.agent(chief).unwrap().inbox.len(), 1);
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, chief)));
+        assert!(app.state.projects[0].agent(chief).unwrap().stopped_by_user);
     }
 
     #[test]

@@ -554,6 +554,15 @@ pub struct Repo {
     pub max_workers: usize,
 }
 
+/// A column a lead asked the orchestrator for.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Suggested {
+    pub lead: AgentId,
+    pub name: String,
+    /// The orchestrator has written to the lead since.
+    pub answered: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Project {
     pub name: String,
@@ -594,6 +603,9 @@ pub struct Project {
     /// that still names a removed column would jump into a new one.
     #[serde(default)]
     pub last_column_id: u64,
+    /// The columns the leads asked for.
+    #[serde(default)]
+    pub suggested: Vec<Suggested>,
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
@@ -1143,6 +1155,7 @@ mod lane_tests {
             columns,
             bad_column_sets: 0,
             last_column_id: 0,
+            suggested: Vec::new(),
             mode: Mode::default(),
             queue: Vec::new(),
         }
