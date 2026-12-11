@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use crate::card_tools::{self, Outcome};
 use crate::model::{
     Agent, Card, Kind, ModelSpec, PrInfo, Project, Provider, Repo, Role, State, Who, now,
 };
@@ -136,7 +137,7 @@ fn add_states(project: &mut Project) {
             told: Vec::new(),
             metrics: Default::default(),
             design: Default::default(),
-            picked: None,
+            marks: Default::default(),
         });
     }
 }
@@ -215,7 +216,10 @@ pub fn columns(project: &mut Project, count: usize) {
             .filter(|c| c.kind == card.kind && c.name != "Releasing")
             .map(|c| c.id)
             .collect();
-        card.picked = of_kind.get(at % of_kind.len().max(1)).copied();
+        let over = card.kind;
+        card.marks.placed = of_kind
+            .get(at % of_kind.len().max(1))
+            .map(|&column| crate::card_tools::Placed { column, over });
     }
     project.refresh_cards();
 }
@@ -451,7 +455,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             told: Vec::new(),
             metrics: Default::default(),
             design: Default::default(),
-            picked: None,
+            marks: Default::default(),
             pr: (pr > 0).then(|| PrInfo {
                 number: pr,
                 branch: branch.to_owned(),
@@ -550,5 +554,27 @@ I have briefed all three leads. They are opening the GitHub issues now.",
         current: Some(0),
         scale: 1.0,
         ..State::default()
+    }
+}
+/// Ends three cards, for screenshots of the done column.
+pub fn end_cards(project: &mut Project) {
+    let Some(chief) = project.chief().map(|a| a.id) else {
+        return;
+    };
+    let ends = [
+        (4, Outcome::Success, "Login page shipped and checked"),
+        (0, Outcome::Cancelled, "The user no longer needs it"),
+        (1, Outcome::Failed, "The library cannot do this"),
+    ];
+    for (place, outcome, summary) in ends {
+        let Some(id) = project.cards.get(place).map(|c| c.id) else {
+            continue;
+        };
+        if card_tools::finish(project, chief, id, outcome, None, summary).is_ok()
+            && let Some(card) = project.cards.iter_mut().find(|c| c.id == id)
+        {
+            card.kind = Kind::Shipped;
+            card.label = summary.to_owned();
+        }
     }
 }

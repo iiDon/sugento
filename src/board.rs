@@ -175,7 +175,14 @@ pub struct Motion {
 impl Motion {
     /// Notes the columns a project's board shows now. The first look at a
     /// project animates nothing; neither does `still` (reduce motion).
-    pub fn watch(&mut self, project: usize, now_shown: Vec<BoardColumn>, still: bool, at: Instant) {
+    /// Called on every tick, so it copies the columns only when they changed.
+    pub fn watch<'a>(
+        &mut self,
+        project: usize,
+        shown: impl Iterator<Item = &'a BoardColumn> + Clone,
+        still: bool,
+        at: Instant,
+    ) {
         let first = !self.projects.contains_key(&project);
         let seen = self.projects.entry(project).or_default();
         seen.born.retain(|_, born| since(at, *born) < GROW);
@@ -190,9 +197,10 @@ impl Motion {
         {
             seen.reordered = None;
         }
-        if seen.columns == now_shown {
+        if shown.clone().eq(seen.columns.iter()) {
             return;
         }
+        let now_shown: Vec<BoardColumn> = shown.cloned().collect();
         if !first && !still {
             let ids = |columns: &[BoardColumn]| columns.iter().map(|c| c.id).collect::<Vec<_>>();
             let (before, after) = (ids(&seen.columns), ids(&now_shown));
@@ -403,9 +411,9 @@ mod tests {
         let start = Instant::now();
         let mut motion = Motion::default();
         // A new project has no columns, then gets them all.
-        motion.watch(0, Vec::new(), false, start);
+        motion.watch(0, [].iter(), false, start);
         let columns = default_columns()[..4].to_vec();
-        motion.watch(0, columns.clone(), false, start);
+        motion.watch(0, columns.iter(), false, start);
         assert_eq!(grown(&motion, &columns, start), [0.0; 4]);
         let early = grown(&motion, &columns, after(start, 0.2));
         assert!(early[0] > early[1] && early[1] > early[2] && early[2] > early[3]);
@@ -417,13 +425,13 @@ mod tests {
         let start = Instant::now();
         let mut motion = Motion::default();
         let columns = default_columns()[..4].to_vec();
-        motion.watch(0, columns.clone(), false, start);
+        motion.watch(0, columns.iter(), false, start);
         assert_eq!(grown(&motion, &columns, start), [1.0; 4]);
         let mut changed = columns.clone();
         changed.swap(0, 1);
         changed[0].name = "QA".to_owned();
         changed.pop();
-        motion.watch(0, changed.clone(), true, start);
+        motion.watch(0, changed.iter(), true, start);
         assert_eq!(grown(&motion, &changed, start), [1.0; 3]);
         assert!(motion.renaming(0, changed[0].id, start).is_none());
     }
@@ -433,16 +441,16 @@ mod tests {
         let start = Instant::now();
         let mut motion = Motion::default();
         let columns = default_columns()[..4].to_vec();
-        motion.watch(0, columns.clone(), false, start);
+        motion.watch(0, columns.iter(), false, start);
         let mut fewer = columns.clone();
         fewer.remove(1);
-        motion.watch(0, fewer.clone(), false, start);
+        motion.watch(0, fewer.iter(), false, start);
         let drawn = motion.drawn(0, fewer.iter().collect(), after(start, 0.5));
         assert_eq!(drawn.len(), 4);
         assert!(drawn[1].closing && drawn[1].grow == 1.0);
         let drawn = motion.drawn(0, fewer.iter().collect(), after(start, 0.8));
         assert!(drawn[1].grow < 1.0);
-        motion.watch(0, fewer.clone(), false, after(start, 1.1));
+        motion.watch(0, fewer.iter(), false, after(start, 1.1));
         assert_eq!(grown(&motion, &fewer, after(start, 1.1)), [1.0; 3]);
     }
 
@@ -451,11 +459,11 @@ mod tests {
         let start = Instant::now();
         let mut motion = Motion::default();
         let columns = default_columns()[..3].to_vec();
-        motion.watch(0, columns.clone(), false, start);
+        motion.watch(0, columns.iter(), false, start);
         let mut changed = columns.clone();
         changed.swap(0, 2);
         changed[1].name = "QA".to_owned();
-        motion.watch(0, changed.clone(), false, start);
+        motion.watch(0, changed.iter(), false, start);
         let id = changed[1].id;
         assert_eq!(
             motion.renaming(0, id, start).map(|(old, _)| old),
