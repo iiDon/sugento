@@ -103,7 +103,8 @@ pub fn summary<'a>(steps: impl IntoIterator<Item = &'a str>) -> String {
 ///
 /// A turn runs from one message to the agent to the next. Once it is over,
 /// only its last answer stays, with whatever the user may need: replies that
-/// asked the app to do something, and the app's own notes. Entries from
+/// asked the app to do something, questions to the user, and the app's own
+/// notes. Entries from
 /// `running_since` on belong to the turn that runs now and never fold.
 pub fn folds(entries: &[Entry], running_since: Option<u64>) -> Vec<Option<usize>> {
     let mut folds = vec![None; entries.len()];
@@ -117,7 +118,7 @@ pub fn folds(entries: &[Entry], running_since: Option<u64>) -> Vec<Option<usize>
         let over = |entry: &Entry| running_since.is_none_or(|since| entry.at < since);
         let answer = (from..end).rev().find(|&at| {
             let entry = &entries[at];
-            entry.who == Who::Agent && !entry.text.is_empty()
+            entry.who == Who::Agent && !entry.text.is_empty() && entry.question.is_none()
         });
         if let Some(answer) = answer.filter(|_| entries[from..end].iter().all(over)) {
             let mut first = None;
@@ -125,7 +126,7 @@ pub fn folds(entries: &[Entry], running_since: Option<u64>) -> Vec<Option<usize>
                 let entry = &entries[at];
                 let hidden = match entry.who {
                     Who::Tool => true,
-                    Who::Agent => entry.chips.is_empty(),
+                    Who::Agent => entry.chips.is_empty() && entry.question.is_none(),
                     _ => false,
                 };
                 if hidden {
@@ -148,6 +149,7 @@ mod tests {
             text: text.to_owned(),
             at,
             chips: Vec::new(),
+            question: None,
         }
     }
 
@@ -176,6 +178,25 @@ mod tests {
             summary(["Running x", "Searching the code", "Searching the code"]),
             "Ran 1 command and did 2 searches"
         );
+    }
+
+    #[test]
+    fn a_question_never_folds_and_is_not_the_answer() {
+        let mut entries = vec![
+            entry(Who::User, "do it", 1),
+            entry(Who::Tool, "Reading a", 1),
+            entry(Who::Agent, "May I?", 1),
+            entry(Who::Agent, "Done.", 1),
+            entry(Who::Agent, "Which one?", 1),
+        ];
+        for at in [2, 4] {
+            entries[at].question = Some(crate::question::Question {
+                id: at as u64,
+                options: Vec::new(),
+                answer: crate::question::Answer::Pending,
+            });
+        }
+        assert_eq!(folds(&entries, None), [None, Some(1), None, None, None]);
     }
 
     #[test]

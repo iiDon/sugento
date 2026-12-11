@@ -95,6 +95,9 @@ pub struct Entry {
     /// What a reply asked the app to do, in short words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chips: Vec<String>,
+    /// Set on a question to the user, with how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<crate::question::Question>,
 }
 
 fn yes() -> bool {
@@ -194,6 +197,7 @@ impl Agent {
             text: text.into(),
             at: now(),
             chips: Vec::new(),
+            question: None,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {

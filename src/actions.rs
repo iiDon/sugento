@@ -41,7 +41,12 @@ pub enum Action {
     /// Send an important report to whoever the agent reports to.
     Report { text: String },
     /// A decision only the human can make.
-    AskUser { text: String },
+    AskUser {
+        text: String,
+        /// Fixed answers the user may pick from.
+        #[serde(default)]
+        options: Vec<String>,
+    },
     /// Workers only: the task is finished.
     Done {
         #[serde(default)]

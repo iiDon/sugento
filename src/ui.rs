@@ -11,9 +11,10 @@ use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
-use crate::model::{Agent, Card, Column as Lane, Entry, Mode, Project, Role, Who, ago};
+use crate::model::{Agent, AgentId, Card, Column as Lane, Entry, Mode, Project, Role, Who, ago};
 use crate::model::{LaneSetup, Provider};
 use crate::paste::{self, PastedImage};
+use crate::question::{self, Answer, Question};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
@@ -2666,25 +2667,20 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             ]
             .spacing(z(8.0));
             let mut foot = Row::new().spacing(z(6.0)).align_y(Center);
+            // Only a real, open yes/no question gets bare buttons.
+            let yes_no = question::pending(agent)
+                .filter(|(_, open)| {
+                    matches!(state, Status::NeedsAnswer { yes_no: true, .. })
+                        && open.options.is_empty()
+                })
+                .map(|(_, open)| open.id);
             foot = match &state {
-                // Only a yes/no question can be answered with a button.
-                Status::NeedsAnswer { yes_no: true, .. } => foot
-                    .push(reply(
-                        "Allow",
-                        GREEN,
-                        Message::Answer(agent.id, "Yes, go ahead.".to_owned()),
-                    ))
-                    .push(reply(
-                        "Deny",
-                        RED,
-                        Message::Answer(
-                            agent.id,
-                            "No, do not do that. Find another way, or stop and report.".to_owned(),
-                        ),
-                    )),
-                Status::NeedsAnswer { .. } => {
-                    foot.push(reply("Reply", BLUE, Message::ChatWith(agent.id)))
-                }
+                Status::NeedsAnswer { .. } => match yes_no {
+                    Some(id) => foot
+                        .push(reply("Allow", GREEN, Message::Choose(agent.id, id, 0)))
+                        .push(reply("Deny", RED, Message::Choose(agent.id, id, 1))),
+                    None => foot.push(reply("Reply", BLUE, Message::ChatWith(agent.id))),
+                },
                 _ => foot.push(reply("Retry", BLUE, Message::Retry(agent.id))),
             };
             // Icons only, so all four fit on a narrow card.
@@ -3380,6 +3376,77 @@ fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
     .into()
 }
 
+/// A question in the chat: its buttons while open, then the receipt.
+fn question_card<'a>(
+    agent: AgentId,
+    entry: &'a Entry,
+    asked: &'a Question,
+    speaker: &str,
+) -> El<'a> {
+    let (tint, label) = match &asked.answer {
+        Answer::Pending => (ORANGE, "asks you"),
+        Answer::Answered(_) => (GREEN, "asked"),
+        Answer::Cancelled => (MUTED, "asked"),
+    };
+    let body = question::text(entry);
+    let note = |which: Icon, ink: Color, words: String| -> El<'a> {
+        row![
+            icon(which, 13.0, ink),
+            text(words)
+                .size(12)
+                .color(ink)
+                .shaping(text::Shaping::Advanced)
+        ]
+        .spacing(8)
+        .align_y(Center)
+        .into()
+    };
+    let foot: El<'a> = match &asked.answer {
+        Answer::Pending => {
+            let choices = question::choices(body, &asked.options);
+            if choices.is_empty() {
+                text("Reply in the box below.").size(12).color(MUTED).into()
+            } else {
+                Row::with_children(choices.into_iter().enumerate().map(|(at, choice)| {
+                    let deny = choice.label == "Deny";
+                    let press = button(
+                        text(choice.label)
+                            .size(12)
+                            .font(bold())
+                            .shaping(text::Shaping::Advanced),
+                    )
+                    .padding([6, 12])
+                    .on_press(Message::Choose(agent, asked.id, at));
+                    if deny {
+                        press.style(ghost(true)).into()
+                    } else {
+                        press.style(solid(VIOLET)).into()
+                    }
+                }))
+                .spacing(8)
+                .wrap()
+                .into()
+            }
+        }
+        Answer::Answered(chosen) => {
+            note(Icon::CheckCircle, GREEN, format!("You answered: {chosen}"))
+        }
+        Answer::Cancelled => note(Icon::Close, MUTED, "Cancelled before an answer".to_owned()),
+    };
+    container(
+        column![
+            byline(Icon::Alert, format!("{speaker} {label}"), tint),
+            rich(body),
+            foot
+        ]
+        .spacing(8),
+    )
+    .width(Fill)
+    .padding(12)
+    .style(panel(mix(LANE, tint, 0.06), tint.scale_alpha(0.35), 12.0))
+    .into()
+}
+
 /// One message in the chat.
 fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message) -> El<'a> {
     match &entry.who {
@@ -3609,13 +3676,17 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 Message::ToggleSteps(key.0, key.1),
             ));
         } else {
+            let entry = &entries[index];
             let key = (skip + index) | chatlog::MORE;
-            log = log.push(message_view(
-                &entries[index],
-                &speaker,
-                opened(key),
-                Message::ToggleSteps(agent.id, key),
-            ));
+            log = log.push(match &entry.question {
+                Some(asked) => question_card(agent.id, entry, asked, &speaker),
+                None => message_view(
+                    entry,
+                    &speaker,
+                    opened(key),
+                    Message::ToggleSteps(agent.id, key),
+                ),
+            });
             index += 1;
         }
     }
@@ -3683,7 +3754,10 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     // The message box: several lines, Enter sends, Shift+Enter starts a new
     // line. Stop and Send sit inside it.
     let editor = iced::widget::text_editor(&app.editor)
-        .placeholder(hint)
+        .placeholder(match question::pending(agent) {
+            Some(_) => "Type your answer…",
+            None => hint,
+        })
         .on_action(Message::Edit)
         .key_binding(chat_key)
         .padding(4)
