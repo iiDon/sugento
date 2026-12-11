@@ -211,6 +211,7 @@ mod tests {
             review: Default::default(),
             told: Vec::new(),
             metrics: Default::default(),
+            design: Default::default(),
         }];
         project
     }
