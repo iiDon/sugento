@@ -295,11 +295,17 @@ fn free_slots(project: &Project, repo: usize) -> usize {
 /// A free slot while open issues wait for a worker. Epics (issues with
 /// sub-issues) and issues that have a card do not count.
 fn queued(project: &Project, repo: usize, issues: &[Issue]) -> Option<Finding> {
+    // The app starts what is in the task queue by itself (and never what the
+    // user cancelled there), so the lead has nothing to do about those.
     let taken = |number| {
         project
             .cards
             .iter()
             .any(|c| c.repo == repo && !c.merged && c.issue == Some(number))
+            || project
+                .queue
+                .iter()
+                .any(|item| item.repo == repo && item.issue == number)
     };
     let mut numbers: Vec<u64> = issues
         .iter()
@@ -815,6 +821,14 @@ mod tests {
         ];
         assert_eq!(queued(&project, repo, &issues).unwrap().key, "queued:#4");
         assert!(queued(&project, repo, &issues[..3]).is_none());
+        // The task queue starts its own issues.
+        project.queue.push(crate::queue::Item {
+            repo,
+            issue: 4,
+            ..crate::queue::Item::default()
+        });
+        assert!(queued(&project, repo, &issues).is_none());
+        project.queue.clear();
         // A cancelled task stays cancelled.
         let lead = project.lead_of(repo).unwrap().id;
         project.agent_mut(lead).unwrap().push(
