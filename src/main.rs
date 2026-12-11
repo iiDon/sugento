@@ -22,6 +22,7 @@ mod queue;
 mod rename;
 mod resume;
 mod runner;
+mod select;
 mod setup;
 mod status;
 mod store;
@@ -510,6 +511,8 @@ pub enum Message {
     Grab(Side),
     /// Put a text on the clipboard.
     Copy(String),
+    /// The mouse or keys moved in a message's text (message, block).
+    Select(u64, usize, iced::widget::text_editor::Action),
     LaneTitle(usize, String),
     /// Move a column one place left (-1) or right (1).
     LaneMove(usize, i32),
@@ -547,6 +550,8 @@ pub struct App {
     pub input: String,
     /// The message box of the chat: several lines, with a cursor.
     pub editor: iced::widget::text_editor::Content,
+    /// The selectable text of the messages in the open chat.
+    pub texts: select::Texts,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -674,6 +679,7 @@ impl App {
             selected: None,
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
+            texts: Default::default(),
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -865,6 +871,7 @@ impl App {
         } else {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
+        app.sync_texts();
         (app, Task::batch([recovered, start, check]))
     }
 
@@ -1589,12 +1596,32 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.apply(message);
+        self.sync_texts();
+        task
+    }
+
+    /// Keeps the chat's selectable text in step with the chat on screen.
+    fn sync_texts(&mut self) {
+        let agent = self
+            .state
+            .current
+            .and_then(|index| self.state.projects.get(index))
+            .zip(self.selected)
+            .and_then(|(project, id)| project.agent(id));
+        let entries = agent.map(|a| a.transcript.as_slice()).unwrap_or_default();
+        self.texts
+            .sync(&entries[entries.len().saturating_sub(ui::CHAT_SHOWN)..]);
+    }
+
+    fn apply(&mut self, message: Message) -> Task<Message> {
         // The demo only shows the screen: picking things works, nothing else.
         if self.demo
             && !matches!(
                 message,
                 Message::Tick
                     | Message::SelectAgent(_)
+                    | Message::Select(..)
                     | Message::Input(_)
                     | Message::Focus(_)
                     | Message::OpenCard(_)
@@ -2074,6 +2101,10 @@ impl App {
             Message::Copy(text) => {
                 self.notice = Some("Copied.".to_owned());
                 iced::clipboard::write(text)
+            }
+            Message::Select(key, part, action) => {
+                self.texts.perform(key, part, action);
+                Task::none()
             }
             Message::Mouse(event) => {
                 use iced::mouse::{Button, Event};
