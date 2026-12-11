@@ -341,6 +341,7 @@ pub fn state() -> State {
         repos: repos
             .iter()
             .map(|name| Repo {
+                mcp_approved: None,
                 name: (*name).to_owned(),
                 path: PathBuf::from(format!("C:/code/acme/{name}")),
                 max_workers: match *name {
@@ -355,6 +356,7 @@ pub fn state() -> State {
         chief_spec: spec("fable"),
         worker_specs: vec![spec("haiku"), spec("sonnet")],
         full_access: false,
+        sugento_tools_only: false,
         next_id: 0,
         last_mail: 0,
         max_running: 5,
