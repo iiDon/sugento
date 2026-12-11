@@ -1569,6 +1569,6 @@ impl Agent {
 
     /// Takes all held messages out, oldest first.
     pub fn unhold_all(&mut self) -> Vec<Held> {
-        self.held.drain(..).collect()
+        std::mem::take(&mut self.held)
     }
 }
