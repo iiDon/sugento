@@ -365,6 +365,7 @@ pub enum Message {
     SetWorkers(String),
     SaveSettings,
     ToggleAccess,
+    SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once.
     RepoWorkers(usize, i32),
@@ -2111,6 +2112,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
+            Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
             }),
@@ -3399,6 +3401,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_running: 5,
         max_fix: 3,
         lanes: model::default_lanes(),
+        mode: Default::default(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
