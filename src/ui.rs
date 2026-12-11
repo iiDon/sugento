@@ -1014,6 +1014,78 @@ fn lane_title<'a>(title: &'a str, wide: f32, color: Color) -> El<'a> {
     if cut { tip(label, title) } else { label.into() }
 }
 
+/// What the header of the column for questions counts, on the boards of
+/// `repos`: questions for the user, problems, and cards the user stopped.
+/// The first is the same number as in the sidebar.
+fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
+    // The orchestrator is in no repo: it counts when every board is shown.
+    let needs = if repos.len() == project.repos.len() {
+        status::needs_you_count(project, None)
+    } else {
+        repos
+            .iter()
+            .map(|&repo| status::needs_you_count(project, Some(repo)))
+            .sum()
+    };
+    let (mut problems, mut stopped) = (0, 0);
+    for card in &project.cards {
+        if card.merged || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
+            continue;
+        }
+        let state = status::of_card(project, card);
+        problems += usize::from(state.attention() == Some(Attention::Problem));
+        stopped += usize::from(state == Status::StoppedByUser);
+    }
+    [needs, problems, stopped]
+}
+
+/// The number in a column's header. The column for questions also holds
+/// problems, so it says which is which: "1 needs you · 1 problem".
+fn lane_count<'a>(
+    project: &Project,
+    repos: &[usize],
+    lane: Lane,
+    cards: usize,
+    plain: Color,
+) -> El<'a> {
+    let part = |words: String, color: Color| -> El<'a> {
+        text(words)
+            .size(z(12.0))
+            .font(bold())
+            .color(color)
+            .wrapping(text::Wrapping::None)
+            .into()
+    };
+    let [needs, problems, stopped] = if lane == Lane::NeedsYou {
+        call_counts(project, repos)
+    } else {
+        [0; 3]
+    };
+    let mut parts = Vec::new();
+    if needs > 0 {
+        let verb = if needs == 1 { "needs" } else { "need" };
+        parts.push((format!("{needs} {verb} you"), RED));
+    }
+    if problems > 0 {
+        let noun = if problems == 1 { "problem" } else { "problems" };
+        parts.push((format!("{problems} {noun}"), ORANGE));
+    }
+    if stopped > 0 {
+        parts.push((format!("{stopped} stopped"), MUTED));
+    }
+    if parts.is_empty() {
+        return part(cards.to_string(), plain);
+    }
+    let mut line = Row::new().spacing(z(5.0));
+    for (at, (words, color)) in parts.into_iter().enumerate() {
+        if at > 0 {
+            line = line.push(part("·".to_owned(), MUTED));
+        }
+        line = line.push(part(words, color));
+    }
+    line.into()
+}
+
 /// How far to move a fade strip so it sits on the edge of the view. A strip
 /// lies on one edge of the board; if that edge is in view there is nothing
 /// hidden there, and the strip moves far out of sight.
@@ -2208,13 +2280,13 @@ fn board<'a>(
                 )),
                 lane_title(&setup.name, lane_width, mix(TEXT, tint, flash)),
                 space::horizontal(),
-                container(
-                    text(count.to_string())
-                        .size(z(12.0))
-                        .font(bold())
-                        .wrapping(text::Wrapping::None)
-                        .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
-                )
+                container(lane_count(
+                    project,
+                    &[repo],
+                    lane,
+                    count,
+                    mix(TEXT, tint, 0.5 + 0.5 * flash)
+                ))
                 .padding([z(1.0), z(7.0)])
                 .style(panel(
                     tint.scale_alpha(0.10 + 0.22 * flash),
@@ -2448,13 +2520,13 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     )),
                     lane_title(&setup.name, lane_width, mix(TEXT, tint, flash)),
                     space::horizontal(),
-                    container(
-                        text(cards_here.to_string())
-                            .size(z(12.0))
-                            .font(bold())
-                            .wrapping(text::Wrapping::None)
-                            .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
-                    )
+                    container(lane_count(
+                        project,
+                        &repos,
+                        lane,
+                        cards_here,
+                        mix(TEXT, tint, 0.5 + 0.5 * flash)
+                    ))
                     .padding([z(1.0), z(7.0)])
                     .style(panel(
                         tint.scale_alpha(0.10 + 0.22 * flash),
@@ -5704,6 +5776,36 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_column_header_says_the_same_needs_you_number_as_the_sidebar() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let all: Vec<usize> = (0..project.repos.len()).collect();
+        for agent in &mut project.agents {
+            agent.needs_user = false;
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.error.clear();
+            agent.resume = Default::default();
+        }
+        let mut cards = project.cards.iter().filter(|c| c.repo == 0 && !c.merged);
+        let (asking, broken) = (cards.next().unwrap().worker, cards.next().unwrap().worker);
+        project.agent_mut(broken).unwrap().error = "No network.".to_owned();
+        // A lead has no card, and its question still counts.
+        for id in [asking, project.lead_of(0).unwrap().id] {
+            let agent = project.agent_mut(id).unwrap();
+            agent.needs_user = true;
+            crate::question::ask(agent, id, "Which one?", Vec::new());
+        }
+        project.refresh_cards();
+        let [needs, problems, _] = call_counts(&project, &all);
+        assert_eq!(needs, status::needs_you_count(&project, None));
+        assert_eq!((needs, problems > 0), (2, true));
+        for &repo in &all {
+            let [needs, ..] = call_counts(&project, &[repo]);
+            assert_eq!(needs, status::needs_you_count(&project, Some(repo)));
+        }
+    }
 
     #[test]
     fn a_failed_check_is_said_even_while_the_worker_works() {
