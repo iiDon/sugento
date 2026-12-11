@@ -735,10 +735,17 @@ const INTERPRETERS: [&str; 6] = ["bash", "sh", "python", "python3", "node", "pws
 /// A folder name that goes into a shell command as it is: no space, quote,
 /// `$`, backslash or anything else a shell would read.
 fn shell_plain(path: &str) -> bool {
+    // `~` is plain inside a Windows short name (`RUNNER~1`), but a shell
+    // expands it at the start of a word or after `:`.
+    let mut before = None;
     !path.is_empty()
-        && path
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '.' | '_' | '-'))
+        && path.chars().all(|c| {
+            let ok = c.is_ascii_alphanumeric()
+                || matches!(c, '/' | ':' | '.' | '_' | '-')
+                || (c == '~' && before.is_some_and(|b| b != ':'));
+            before = Some(c);
+            ok
+        })
 }
 
 /// A hook command that is exactly one plain shape: an optional interpreter
@@ -2202,7 +2209,8 @@ mod tests {
         }
         assert_eq!(unchecked_repo_path("echo hi"), None);
         // A folder a shell would read is never used.
-        for bad in ["/a b", "/a\"c", "/a$b", "C:\\x", "/a'b", ""] {
+        assert!(shell_plain("C:/Users/RUNNER~1/Temp"));
+        for bad in ["/a b", "/a\"c", "/a$b", "C:\\x", "/a'b", "", "~/x", "C:~x"] {
             assert_eq!(
                 point_at_copy("bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh", bad),
                 None
