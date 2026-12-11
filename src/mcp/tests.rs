@@ -99,7 +99,7 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["whoami", "send"]);
+    assert_eq!(names, ["whoami", "send", "check_mail", "ask"]);
 
     let (_, reply) = post(port, &token, &rpc("tools/call", json!({"name": "whoami"})));
     assert_eq!(reply["result"]["isError"], false);
@@ -196,6 +196,8 @@ fn the_who_may_call_table() {
         (Tool::Whoami, true, true, true),
         (Tool::Send, true, true, true),
         (Tool::ReportDone, false, false, true),
+        (Tool::CheckMail, true, true, true),
+        (Tool::Ask, true, true, true),
     ];
     assert_eq!(rows.len(), Tool::ALL.len());
     for (tool, by_chief, by_lead, by_worker) in rows {
@@ -475,5 +477,57 @@ fn without_a_connection_the_block_works_and_tools_are_refused() {
     end(&mut app, worker, &block);
     assert_eq!(told(&app, lead, "block-4711"), 1);
     assert_eq!(told(&app, lead, "tool-4711"), 0);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn check_mail_hands_over_waiting_messages_once() {
+    let (mut app, folder) = app("mail");
+    let (_, worker, _) = team(&mut app);
+    let token = start(&mut app, worker);
+    let none = tool(&mut app, &token, "1", Tool::CheckMail, json!({}));
+    assert_eq!(none.unwrap(), "No new messages.");
+    app.state.projects[0].deliver(worker, "user", "mail-4711");
+    // A repeat of the request gets the same answer.
+    for _ in 0..2 {
+        let read = tool(&mut app, &token, "2", Tool::CheckMail, json!({}));
+        assert_eq!(read.unwrap(), "[from user] mail-4711");
+    }
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(agent.inbox.is_empty());
+    assert!(agent.heard_from("user").is_some());
+    // A limit gives the message back for the retry.
+    let number = app.turns[&(0, worker)].number;
+    let error = Some("usage limit reached, resets in 1 hour".to_owned());
+    let _ = app.on_run(0, worker, number, RunEvent::Finished { error });
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(agent.inbox.iter().any(|m| m.contains("mail-4711")));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn ask_returns_at_once_and_cannot_flood() {
+    let (mut app, folder) = app("ask");
+    let (_, worker, _) = team(&mut app);
+    let token = start(&mut app, worker);
+    let question = json!({"question": "which\u{202E} one?", "options": ["a", "b"]});
+    let asked = tool(&mut app, &token, "1", Tool::Ask, question.clone());
+    assert!(asked.unwrap().starts_with("Asked."));
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    let (entry, kept) = crate::question::pending(agent).unwrap();
+    assert_eq!(crate::question::text(entry), "which one?");
+    assert_eq!(kept.options, ["a", "b"]);
+    assert!(agent.needs_user);
+    let why = tool(&mut app, &token, "2", Tool::Ask, question).unwrap_err();
+    assert!(why.contains("already asked"), "{why}");
+    for id in ["3", "4"] {
+        let other = json!({"question": id});
+        assert!(tool(&mut app, &token, id, Tool::Ask, other).is_ok());
+    }
+    let why = tool(&mut app, &token, "5", Tool::Ask, json!({"question": "x"})).unwrap_err();
+    assert!(why.contains("3 questions"), "{why}");
+    let bad = json!({"question": "x", "options": "a"});
+    let why = tool(&mut app, &token, "6", Tool::Ask, bad).unwrap_err();
+    assert!(why.contains("`options`"), "{why}");
     let _ = std::fs::remove_dir_all(folder);
 }

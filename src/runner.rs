@@ -479,6 +479,8 @@ fn describe_tool(name: &str, input: &Value) -> String {
             format!("Telling {}", short(to, 40))
         }
         "mcp__sugento__report_done" => "Reporting the task".to_owned(),
+        "mcp__sugento__check_mail" => "Reading messages".to_owned(),
+        "mcp__sugento__ask" => "Asking you".to_owned(),
         other => other.to_owned(),
     }
 }

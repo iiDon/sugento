@@ -201,16 +201,28 @@ pub enum Tool {
     Send,
     /// `done` (or a `report` that the task failed), during the turn.
     ReportDone,
+    /// The messages waiting for the caller, without ending its turn.
+    CheckMail,
+    /// `ask_user`, during the turn.
+    Ask,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::Whoami, Tool::Send, Tool::ReportDone];
+    pub const ALL: [Tool; 5] = [
+        Tool::Whoami,
+        Tool::Send,
+        Tool::ReportDone,
+        Tool::CheckMail,
+        Tool::Ask,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Tool::Whoami => "whoami",
             Tool::Send => "send",
             Tool::ReportDone => "report_done",
+            Tool::CheckMail => "check_mail",
+            Tool::Ask => "ask",
         }
     }
 
@@ -221,9 +233,10 @@ impl Tool {
     /// The action of the block this tool stands in for.
     pub fn replaces(self) -> Option<Verb> {
         match self {
-            Tool::Whoami => None,
+            Tool::Whoami | Tool::CheckMail => None,
             Tool::Send => Some(Verb::Tell),
             Tool::ReportDone => Some(Verb::Done),
+            Tool::Ask => Some(Verb::AskUser),
         }
     }
 
@@ -255,6 +268,19 @@ impl Tool {
                 }),
                 json!(["outcome", "did"]),
             ),
+            Tool::CheckMail => (
+                "The messages that arrived for you since your turn began. They are not sent again.",
+                json!({}),
+                json!([]),
+            ),
+            Tool::Ask => (
+                "Ask the user for a decision only a human can make. It returns at once; the answer arrives later as a message.",
+                json!({
+                    "question": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}, "description": "Fixed answers to offer."},
+                }),
+                json!(["question"]),
+            ),
         };
         json!({
             "name": self.name(),
@@ -285,7 +311,18 @@ impl Tool {
         };
         let needed = |name: &str| optional(name)?.ok_or(format!("`{name}` is missing."));
         Ok(match self {
-            Tool::Whoami => None,
+            Tool::Whoami | Tool::CheckMail => None,
+            Tool::Ask => {
+                let options = match given.get("options") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(options) => serde_json::from_value(options.clone())
+                        .map_err(|_| "`options` must be a list of texts.")?,
+                };
+                Some(Action::AskUser {
+                    text: needed("question")?.to_owned(),
+                    options,
+                })
+            }
             Tool::Send => Some(Action::Tell {
                 to: needed("to")?.to_owned(),
                 text: needed("text")?.to_owned(),
@@ -683,6 +720,13 @@ impl crate::App {
             Ok(action) => action,
             Err(why) => return refuse(&who, &why),
         };
+        if call.tool == Tool::CheckMail {
+            let (result, task) = self.read_mail(key);
+            if let Some(turn) = self.turns.get_mut(&key) {
+                turn.answers.insert(call.id.clone(), result.clone());
+            }
+            return (who, result, task);
+        }
         let Some(action) = action else {
             return (who, Ok(whoami(project, &caller).to_string()), Task::none());
         };
@@ -698,6 +742,8 @@ impl crate::App {
                 let task = Task::batch(started.into_iter().chain([changed]));
                 let result = if self.save_failed.get() {
                     Err("It was done, but could not be saved. Do not repeat it.".to_owned())
+                } else if call.tool == Tool::Ask {
+                    Ok("Asked. The answer will arrive as a message.".to_owned())
                 } else {
                     Ok("Done.".to_owned())
                 };
@@ -710,6 +756,28 @@ impl crate::App {
             Err(refused) => (Err(refused.why), Task::none()),
         };
         (who, result, task)
+    }
+
+    /// Hands the waiting messages to the turn that is running.
+    fn read_mail(
+        &mut self,
+        (pi, id): (usize, AgentId),
+    ) -> (Result<String, String>, Task<crate::Message>) {
+        let agent = self
+            .state
+            .projects
+            .get_mut(pi)
+            .and_then(|p| p.agent_mut(id));
+        let Some(agent) = agent.filter(|a| !a.inbox.is_empty()) else {
+            return (Ok("No new messages.".to_owned()), Task::none());
+        };
+        let mail: Vec<String> = agent.inbox.drain(..).collect();
+        // So a reply can name what it answers, and a limit gives them back.
+        let ids = agent.mail_ids(mail.iter());
+        agent.turn_mail.extend(ids);
+        crate::resume::read(agent, &mail);
+        let task = self.after_change(pi);
+        (Ok(mail.join("\n\n")), task)
     }
 }
 

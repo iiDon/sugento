@@ -33,7 +33,7 @@ Never sleep, poll or run a watch loop, and never repeat a command until its resu
 /// Added after the instructions when the agent has Sugento's tools.
 pub const TOOLS: &str = "
 ## Tools
-You have Sugento's tools. Call `mcp__sugento__send` instead of the `tell` action and, as a worker, `mcp__sugento__report_done` instead of `done` (or of a `failed:` report). They act at once and say why when refused. All other actions stay in the `sugento` block. Write `tell` or `done` in the block only if you have no such tools.
+You have Sugento's tools. Call `mcp__sugento__send` instead of the `tell` action, `mcp__sugento__ask` instead of `ask_user` and, as a worker, `mcp__sugento__report_done` instead of `done` (or of a `failed:` report). They act at once and say why when refused. `mcp__sugento__check_mail` shows messages that arrived during your turn. All other actions stay in the `sugento` block. Write `tell`, `done` or `ask_user` in the block only if you have no such tools.
 If a turn of yours was cut off (a restart, a stop, an error), its calls may already have run: check before you repeat them.
 ---
 ";

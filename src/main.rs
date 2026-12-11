@@ -3922,7 +3922,12 @@ impl App {
                 }
                 self.note_pulse(pi, from, parent);
             }
-            Action::AskUser { text, options } => ask_user(project, from, &text, options),
+            Action::AskUser { text, options } => {
+                if let Some(agent) = project.agent(from) {
+                    question::allowed(agent, &plain(&text), model::now())?;
+                }
+                ask_user(project, from, &text, options);
+            }
             Action::AddRepo {
                 name,
                 folder,
@@ -4962,12 +4967,16 @@ fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[St
     prompt
 }
 
-/// With tools connected, these two are not carried out from the block.
+/// With tools connected, what a tool does is not carried out from the block.
 fn by_block(connected: bool, action: &Action) -> bool {
-    !(connected && matches!(action, Action::Tell { .. } | Action::Done { .. }))
+    let by_tool = matches!(
+        action,
+        Action::Tell { .. } | Action::Done { .. } | Action::AskUser { .. }
+    );
+    !(connected && by_tool)
 }
 
-const NOT_BY_BLOCK: &str = "A `tell` or `done` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send` or `mcp__sugento__report_done`.";
+const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
 
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
 
@@ -4985,12 +4994,21 @@ fn answers(project: &Project, from: AgentId, to: AgentId) -> Option<MailId> {
     project.agent(from)?.heard_from(to)
 }
 
+/// Without control characters or ones that reorder or hide text.
+fn plain(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(card_design::clean).collect();
+    lines.join("\n").trim().to_owned()
+}
+
 /// An agent needs a human decision: light it up and move its card.
 fn ask_user(project: &mut Project, id: AgentId, text: &str, options: Vec<String>) {
+    let text = plain(text);
+    let options = options.iter().map(|o| card_design::clean(o));
+    let options: Vec<String> = options.filter(|o| !o.is_empty()).collect();
     let question = project.next();
     if let Some(agent) = project.agent_mut(id) {
         agent.needs_user = true;
-        question::ask(agent, question, text, options);
+        question::ask(agent, question, &text, options);
     }
     for card in project.cards.iter_mut().filter(|c| c.worker == id) {
         card.needs_user = true;

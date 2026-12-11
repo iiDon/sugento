@@ -301,6 +301,11 @@ pub fn started(project: &mut Project, id: AgentId, notes: &[String], mail: &[Str
     }
 }
 
+/// The running turn read more mail; a limit puts it back too.
+pub fn read(agent: &mut Agent, mail: &[String]) {
+    agent.resume.sent.1.extend_from_slice(mail);
+}
+
 /// A turn went well. After a limit, the lead and orchestrator hear of it.
 pub fn succeeded(project: &mut Project, id: AgentId) {
     let Some(agent) = project.agent_mut(id) else {
