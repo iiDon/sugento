@@ -8,9 +8,7 @@ use std::path::PathBuf;
 /// Returns the exit code when the switch was given (and has been handled).
 /// 0 only when the add and the keep check both worked.
 pub fn run(args: &[String]) -> Option<i32> {
-    let Some(at) = args.iter().position(|a| a == "--check-worktree") else {
-        return None;
-    };
+    let at = args.iter().position(|a| a == "--check-worktree")?;
     let Some(repo) = args.get(at + 1).map(PathBuf::from) else {
         println!("check-worktree: error: give a repo folder");
         return Some(2);
