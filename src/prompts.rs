@@ -13,7 +13,7 @@ The app reads your reply. To make something happen, END your reply with ONE fenc
 Actions:
 - {"do":"tell","to":"<address>","text":"..."}  send a message to any agent
 - {"do":"report","text":"..."}  send an important report to the one you report to
-- {"do":"ask_user","text":"..."}  a decision only the human can make
+- {"do":"ask_user","text":"..."}  a decision only the human can make; add "options":["...","..."] to offer fixed answers
 
 Rules:
 - Messages reach you as `[from <address>] text`.
