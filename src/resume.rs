@@ -397,14 +397,12 @@ fn continue_cut(project: &mut Project, id: AgentId) {
     agent.push(Who::System, CUT);
     // The turn may have said its last word before the app closed. Such
     // actions are still waiting and are carried out right after this.
-    let waiting = agent.outbox.take();
-    let over = waiting.iter().any(|action| {
+    let over = agent.outbox.waiting().any(|action| {
         matches!(
             action,
             Action::Done { .. } | Action::Report { .. } | Action::AskUser { .. }
         )
     });
-    agent.outbox.store(waiting);
 
     let Some(agent) = project.agent(id) else {
         return;

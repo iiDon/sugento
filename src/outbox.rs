@@ -51,6 +51,11 @@ impl Outbox {
         self.pending.len() > before
     }
 
+    /// What is still to be carried out, left where it is.
+    pub fn waiting(&self) -> impl Iterator<Item = &Action> {
+        self.pending.iter().map(|p| &p.action)
+    }
+
     /// Takes everything out to carry it out, in the order it arrived. The
     /// caller saves only after that.
     pub fn take(&mut self) -> Vec<Action> {
