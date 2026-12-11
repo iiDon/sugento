@@ -16,6 +16,7 @@ use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Rol
 use crate::model::{BoardColumn, Provider};
 use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
+use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
@@ -25,6 +26,7 @@ use crate::style::{
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
+use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
 use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
@@ -3475,10 +3477,141 @@ fn byline<'a>(which: Icon, name: String, color: Color) -> El<'a> {
     .into()
 }
 
+/// The look of one run of selectable text.
+#[derive(Clone, Copy)]
+struct Ink {
+    size: f32,
+    color: Color,
+    font: iced::Font,
+    line_height: f32,
+}
+
+fn mark_format(mark: &Mark, _: &iced::Theme) -> highlighter::Format<iced::Font> {
+    let (color, font) = match mark {
+        Mark::Bold => (TEXT, Some(bold())),
+        Mark::Code => (mix(VIOLET, TEXT, 0.45), Some(iced::Font::MONOSPACE)),
+        Mark::Bullet => (VIOLET, None),
+    };
+    highlighter::Format {
+        color: Some(color),
+        font,
+    }
+}
+
+/// Text that can be selected with the mouse and copied with Ctrl+C: a text
+/// editor with no frame, as tall as its words, that takes no edits.
+fn selectable<'a>(
+    key: u64,
+    at: usize,
+    part: &'a select::Part,
+    ink: Ink,
+) -> iced::widget::TextEditor<'a, Painter, Message> {
+    let marks = match &part.block {
+        Block::Text(_, marks) => marks.clone(),
+        _ => Default::default(),
+    };
+    iced::widget::text_editor(&part.content)
+        .on_action(move |action| Message::Select(key, at, action))
+        .highlight_with::<Painter>((key, at, marks), mark_format)
+        .size(ink.size)
+        .font(ink.font)
+        .line_height(ink.line_height)
+        .padding(0)
+        .style(move |theme, status| {
+            let mut look = iced::widget::text_editor::default(theme, status);
+            look.background = iced::Background::Color(Color::TRANSPARENT);
+            look.border = iced::Border::default();
+            look.value = ink.color;
+            look.selection = BLUE.scale_alpha(0.4);
+            look
+        })
+}
+
+/// How wide plain words are when wrapped at `most`.
+fn words_width(words: &str, size: f32, most: f32) -> f32 {
+    use iced::advanced::text::{Paragraph, Renderer, Text};
+    let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+        content: words,
+        bounds: iced::Size::new(most, f32::INFINITY),
+        size: size.into(),
+        line_height: text::LineHeight::default(),
+        font: iced::Font::DEFAULT,
+        align_x: text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::Word,
+    });
+    // A pixel to spare, so that rounding never wraps a word more.
+    paragraph.min_width().ceil() + 1.0
+}
+
+/// A small button that copies `words`.
+fn copy_button<'a>(words: &str) -> El<'a> {
+    button(icon(Icon::Copy, 12.0, MUTED))
+        .padding([3, 6])
+        .style(ghost(false))
+        .on_press(Message::Copy(words.to_owned()))
+        .into()
+}
+
+/// A message's blocks, selectable, with a Copy button on each code block.
+fn chat_text<'a>(
+    texts: &'a Texts,
+    kind: Kind,
+    source: &str,
+    size: f32,
+    color: Color,
+) -> Option<El<'a>> {
+    let key = select::key(kind, source);
+    let parts = texts.get(key)?;
+    let words = Ink {
+        size,
+        color,
+        font: iced::Font::DEFAULT,
+        line_height: 1.45,
+    };
+    let blocks = parts
+        .iter()
+        .enumerate()
+        .map(|(at, part)| match &part.block {
+            Block::Heading(_) => selectable(
+                key,
+                at,
+                part,
+                Ink {
+                    size: 14.0,
+                    color: TEXT,
+                    font: bold(),
+                    ..words
+                },
+            )
+            .into(),
+            Block::Text(..) => selectable(key, at, part, words).into(),
+            Block::Code(code) => {
+                let ink = Ink {
+                    size: 12.0,
+                    color: mix(VIOLET, TEXT, 0.6),
+                    font: iced::Font::MONOSPACE,
+                    line_height: 1.3,
+                };
+                let area = container(selectable(key, at, part, ink))
+                    .width(Fill)
+                    .padding(Padding::new(10.0).right(36.0))
+                    .style(panel(BG, LINE, 8.0));
+                let copy = container(copy_button(code)).align_right(Fill).padding(6);
+                iced::widget::stack![area, copy].into()
+            }
+        });
+    Some(Column::with_children(blocks).spacing(6).into())
+}
+
 /// A message's words. A long one shows its first part until opened.
-fn long<'a>(words: &'a str, open: bool, toggle: Message) -> El<'a> {
+fn long<'a>(texts: &'a Texts, words: &'a str, open: bool, toggle: Message) -> El<'a> {
+    let shown = |source: &'a str| {
+        chat_text(texts, Kind::Markdown, source, 13.0, TEXT).unwrap_or_else(|| rich(source))
+    };
     let Some(first) = chatlog::cut(words) else {
-        return rich(words);
+        return shown(words);
     };
     let link = button(
         text(if open { "Show less" } else { "Show more" })
@@ -3488,7 +3621,7 @@ fn long<'a>(words: &'a str, open: bool, toggle: Message) -> El<'a> {
     .padding([3, 6])
     .style(ghost(false))
     .on_press(toggle);
-    column![rich(if open { words } else { first }), link]
+    column![shown(if open { words } else { first }), link]
         .spacing(6)
         .into()
 }
@@ -3541,6 +3674,7 @@ fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
 
 /// A question in the chat: its buttons while open, then the receipt.
 fn question_card<'a>(
+    texts: &'a Texts,
     agent: AgentId,
     entry: &'a Entry,
     asked: &'a Question,
@@ -3598,8 +3732,13 @@ fn question_card<'a>(
     };
     container(
         column![
-            byline(Icon::Alert, format!("{speaker} {label}"), tint),
-            rich(body),
+            row![
+                byline(Icon::Alert, format!("{speaker} {label}"), tint),
+                space::horizontal(),
+                copy_button(body),
+            ]
+            .align_y(Center),
+            chat_text(texts, Kind::Markdown, body, 13.0, TEXT).unwrap_or_else(|| rich(body)),
             foot
         ]
         .spacing(8),
@@ -3611,25 +3750,52 @@ fn question_card<'a>(
 }
 
 /// One message in the chat.
-fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message) -> El<'a> {
+fn message_view<'a>(
+    texts: &'a Texts,
+    entry: &'a Entry,
+    speaker: &str,
+    open: bool,
+    toggle: Message,
+) -> El<'a> {
     match &entry.who {
-        Who::User => row![
-            space::horizontal(),
-            container(
-                text(&entry.text)
+        Who::User => {
+            let key = select::key(Kind::Plain, &entry.text);
+            let bubble: El<'a> = match texts.get(key).and_then(<[_]>::first) {
+                // An editor alone is as wide as it may be, so it is told
+                // the width of its words.
+                Some(part) => selectable(
+                    key,
+                    0,
+                    part,
+                    Ink {
+                        size: 13.0,
+                        color: TEXT,
+                        font: iced::Font::DEFAULT,
+                        line_height: 1.3,
+                    },
+                )
+                .width(words_width(&entry.text, 13.0, 394.0))
+                .into(),
+                None => text(&entry.text)
                     .size(13)
-                    .color(TEXT)
                     .shaping(text::Shaping::Advanced)
-            )
-            .max_width(420)
-            .padding([9, 13])
-            .style(panel(
-                mix(CARD, VIOLET, 0.30),
-                VIOLET.scale_alpha(0.5),
-                14.0
-            )),
-        ]
-        .into(),
+                    .into(),
+            };
+            row![
+                space::horizontal(),
+                copy_button(&entry.text),
+                container(bubble)
+                    .max_width(420)
+                    .padding([9, 13])
+                    .style(panel(
+                        mix(CARD, VIOLET, 0.30),
+                        VIOLET.scale_alpha(0.5),
+                        14.0
+                    )),
+            ]
+            .spacing(4)
+            .into()
+        }
         Who::Agent => {
             let mut head = row![
                 byline(Icon::Cpu, speaker.to_owned(), GREEN),
@@ -3640,16 +3806,11 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
             // A reply can be nothing but its actions.
             if !entry.text.is_empty() {
                 // Copy the answer.
-                head = head.push(
-                    button(icon(Icon::Copy, 12.0, MUTED))
-                        .padding([3, 6])
-                        .style(ghost(false))
-                        .on_press(Message::Copy(entry.text.clone())),
-                );
+                head = head.push(copy_button(&entry.text));
             }
             all = all.push(head);
             if !entry.text.is_empty() {
-                all = all.push(long(&entry.text, open, toggle));
+                all = all.push(long(texts, &entry.text, open, toggle));
             }
             if !entry.chips.is_empty() {
                 all = all.push(action_chips(&entry.chips));
@@ -3658,8 +3819,13 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
         }
         Who::From(from) => container(
             column![
-                byline(Icon::Chat, format!("{from} reports"), BLUE),
-                long(&entry.text, open, toggle)
+                row![
+                    byline(Icon::Chat, format!("{from} reports"), BLUE),
+                    space::horizontal(),
+                    copy_button(&entry.text),
+                ]
+                .align_y(Center),
+                long(texts, &entry.text, open, toggle)
             ]
             .spacing(6),
         )
@@ -3670,7 +3836,12 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
         Who::System => container(
             row![
                 icon(Icon::Alert, 13.0, ORANGE),
-                inline(&entry.text, 12.0, MUTED)
+                container(
+                    chat_text(texts, Kind::Note, &entry.text, 12.0, MUTED)
+                        .unwrap_or_else(|| inline(&entry.text, 12.0, MUTED))
+                )
+                .width(Fill),
+                copy_button(&entry.text),
             ]
             .spacing(8),
         )
@@ -3685,6 +3856,9 @@ fn message_view<'a>(entry: &'a Entry, speaker: &str, open: bool, toggle: Message
         Who::Tool => fact(step_icon(&entry.text), entry.text.clone(), MUTED),
     }
 }
+
+/// How many of the newest entries the chat shows.
+pub const CHAT_SHOWN: usize = 120;
 
 fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let chief_id = project.chief().map(|a| a.id);
@@ -3769,7 +3943,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill),
     );
 
-    let skip = agent.transcript.len().saturating_sub(120);
+    let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
     let entries = &agent.transcript[skip..];
     // What the agent is writing right now, without its action block.
     let live = agent
@@ -3842,8 +4016,9 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let entry = &entries[index];
             let key = (skip + index) | chatlog::MORE;
             log = log.push(match &entry.question {
-                Some(asked) => question_card(agent.id, entry, asked, &speaker),
+                Some(asked) => question_card(&app.texts, agent.id, entry, asked, &speaker),
                 None => message_view(
+                    &app.texts,
                     entry,
                     &speaker,
                     opened(key),
