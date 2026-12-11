@@ -14,7 +14,7 @@ use super::row::{
 use super::window::{self, Jump, Key, View};
 use crate::chatlog;
 use crate::icons::{Icon, icon};
-use crate::model::{Agent, AgentId, Entry, Project, Role, Who};
+use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Who};
 use crate::status::State as Status;
 use crate::style::{BLUE, GREEN, MUTED, VIOLET, panel};
 use crate::ui::{
@@ -384,26 +384,17 @@ impl<'a> List<'a> {
             .collect()
     }
 
-    /// Where a click on a quote of this message goes, when it is listed.
-    fn target(&self, me: &Agent, quote: &Quote) -> Option<Key> {
-        let Quote::Message {
-            holder,
-            entry,
-            from,
-            ..
-        } = quote
-        else {
+    /// Where a click on a quote of the mail `mail` goes, when it is listed.
+    fn target(&self, me: &Agent, mail: MailId, quote: &Quote) -> Option<Key> {
+        let Quote::Message { holder, entry, .. } = quote else {
             return None;
         };
+        // Mail sent from here is another chat's entry, and entry ids are per
+        // chat: only its mail id names it.
         let key = if *holder == me.id {
             Key::Entry(*entry)
-        } else if *from == Party::Agent(&me.name) {
-            let sent = self.sent.iter().find(|row| {
-                row.entry.is_some_and(|e| e.id == *entry) && matches!(row.receiver, Party::Agent(_))
-            })?;
-            Key::Sent(sent.mail?)
         } else {
-            return None;
+            Key::Sent(mail)
         };
         self.keys.contains(&key).then_some(key)
     }
@@ -491,7 +482,7 @@ pub fn log<'a>(
                 };
                 let quote = said.reply_to.map(|mail| {
                     let quote = quoted(project, mail);
-                    let target = list.target(agent, &quote);
+                    let target = list.target(agent, mail, &quote);
                     (quote, target)
                 });
                 let above = at.checked_sub(1).and_then(|at| list.row(&list.items[at]));
@@ -631,5 +622,26 @@ mod tests {
         next.at = rows[1].at;
         next.reply_to = Some(1);
         assert!(!stacks(&rows[1], &next));
+    }
+
+    #[test]
+    fn a_quote_of_sent_mail_goes_to_that_mail() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let (one, two) = (project.agents[1].id, project.agents[2].id);
+        project.deliver(one, "chief", "For the first");
+        let first = project.last_mail;
+        project.deliver(two, "chief", "For the second");
+        let second = project.last_mail;
+        // The two receivers number their entries alike.
+        let ids = [1, 2].map(|at| project.agents[at].transcript.last().unwrap().id);
+        assert_eq!(ids[0], ids[1]);
+        let mut app = crate::tests::test_app();
+        app.chat_rows = Some(View::default());
+        let chief = &project.agents[0];
+        let list = List::new(&app, &project, chief);
+        for mail in [first, second] {
+            let found = list.target(chief, mail, &quoted(&project, mail));
+            assert_eq!(found, Some(Key::Sent(mail)));
+        }
     }
 }
