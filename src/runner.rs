@@ -245,7 +245,10 @@ fn codex_command(request: &TurnRequest) -> Command {
     if let Some(session) = &request.session {
         command.args(["resume", session]);
     }
-    command.args(["--json", "--skip-git-repo-check"]);
+    // Security: load no user config, so no user-level MCP servers and no
+    // saved project trust (an untrusted repo's `.codex/config.toml` stays
+    // ignored). Login still works: auth uses CODEX_HOME.
+    command.args(["--json", "--skip-git-repo-check", "--ignore-user-config"]);
     if !request.model.is_empty() {
         command.args(["-m", &request.model]);
     }
@@ -764,6 +767,36 @@ mod tests {
         let setting = "-c model_reasoning_effort=\"high\"";
         assert!(args("high", codex_command).contains(setting));
         assert!(!args("", codex_command).contains("model_reasoning_effort"));
+    }
+
+    /// Security fix: every Codex start, fresh or resumed, in any mode, skips
+    /// the user config (user MCP servers and project trust). Codex gets no
+    /// Sugento MCP server, so the command is the same for every role.
+    #[test]
+    fn every_codex_start_ignores_user_config() {
+        for session in [None, Some("s1".to_owned())] {
+            for full_access in [true, false] {
+                let request = TurnRequest {
+                    provider: Provider::Codex,
+                    model: "m".to_owned(),
+                    effort: String::new(),
+                    cwd: std::env::temp_dir(),
+                    session: session.clone(),
+                    prompt: String::new(),
+                    full_access,
+                    mcp: None,
+                };
+                let args: Vec<String> = codex_command(&request)
+                    .as_std()
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let count = args.iter().filter(|a| *a == "--ignore-user-config").count();
+                assert_eq!(count, 1, "{args:?}");
+                // It must come before the final "-" (the prompt marker).
+                assert_eq!(args.last().map(String::as_str), Some("-"));
+            }
+        }
     }
 
     /// The live rows add to the chat; they must not change what is saved.
