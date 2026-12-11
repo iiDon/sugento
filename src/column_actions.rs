@@ -966,6 +966,7 @@ mod tests {
                 outcome: crate::card_tools::Outcome::Success,
                 summary: "x".into(),
                 column: gone,
+                cancelled_issue: false,
             });
             if by_set {
                 set(&mut project, &four(), false).unwrap();

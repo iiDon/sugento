@@ -7,6 +7,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Fill, Length, Padding};
 
+use crate::Left;
 use crate::add_repo::RepoLine;
 use crate::board::MIN_COLUMN;
 use crate::card_design::{self, StepState};
@@ -1428,22 +1429,173 @@ const PLAIN_HEAD: f32 = 44.0;
 /// Height of the hint in a lane without cards.
 const HINT_H: f32 = 60.0;
 
-/// How a card left its lane.
-#[derive(Clone, Copy, PartialEq)]
-enum Left {
-    /// To another lane: it shrinks into a spark and flies there.
-    Moved,
-    /// Merged: it celebrates in its place.
-    Shipped,
-    /// Taken off the board: it shrinks away.
-    Removed,
-}
-
 /// Something in a lane: a card, or the place a card just left.
 enum Item<'a> {
     Card(&'a Card),
     /// Title, seconds since it left, and how it left.
     Gone(String, f32, Left),
+    /// The button under the newest finished cards: how many are older, and
+    /// whether they show.
+    Older(usize, bool),
+    /// The button of a done column's archive: how many are in it, and whether
+    /// it shows.
+    Archive(usize, bool),
+    /// The field that finds an archived card.
+    Search,
+    /// An archived card, while the archive shows. It is not counted.
+    Past(&'a Card),
+}
+
+/// How many cards a done column shows before it folds the older ones.
+const NEWEST_SHOWN: usize = 5;
+/// Height of the button that folds them.
+const OLDER_H: f32 = 32.0;
+/// The id of that button's item; no card has it.
+const OLDER_ID: u64 = u64::MAX;
+const ARCHIVE_ID: u64 = u64::MAX - 1;
+const SEARCH_ID: u64 = u64::MAX - 2;
+/// Height of the field that searches the archive.
+const SEARCH_H: f32 = 32.0;
+
+/// Folds the older cards of a done column behind a button. The items are
+/// newest first; the places cards just left do not count.
+fn fold_older<'a>(
+    app: &App,
+    project: &Project,
+    lane: u64,
+    mut items: Vec<(u64, Item<'a>)>,
+) -> Vec<(u64, Item<'a>)> {
+    let done = project
+        .column(lane)
+        .is_some_and(|at| at.kind == Lane::Shipped);
+    let cards = items
+        .iter()
+        .filter(|(_, item)| matches!(item, Item::Card(_)))
+        .count();
+    let older = cards.saturating_sub(NEWEST_SHOWN);
+    if !done || older == 0 {
+        return items;
+    }
+    let open = app.older_shown(lane);
+    if !open {
+        let mut seen = 0;
+        items.retain(|(_, item)| {
+            if !matches!(item, Item::Card(_)) {
+                return true;
+            }
+            seen += 1;
+            seen <= NEWEST_SHOWN
+        });
+    }
+    items.push((OLDER_ID, Item::Older(older, open)));
+    items
+}
+
+/// Adds the archive under a done column: its button and, while it shows, the
+/// search field and the cards that match, newest first.
+fn add_archive<'a>(
+    app: &App,
+    project: &'a Project,
+    repos: &[usize],
+    lane: u64,
+    items: &mut Vec<(u64, Item<'a>)>,
+) {
+    let mut past: Vec<&Card> = project
+        .cards
+        .iter()
+        .filter(|c| {
+            c.is_archived()
+                && repos.contains(&c.repo)
+                && project.column_for(c).is_some_and(|at| at.id == lane)
+        })
+        .collect();
+    if past.is_empty() {
+        return;
+    }
+    let open = app.archive_shown(lane);
+    items.push((ARCHIVE_ID, Item::Archive(past.len(), open)));
+    if !open {
+        return;
+    }
+    items.push((SEARCH_ID, Item::Search));
+    past.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+    let words = app.archive_search.trim().to_lowercase();
+    for card in past {
+        let issue = card.issue.map_or(String::new(), |n| format!("#{n}"));
+        let text = format!("{} {} {} {issue}", card.title, card.label, card.branch);
+        if text.to_lowercase().contains(&words) {
+            items.push((card.id, Item::Past(card)));
+        }
+    }
+}
+
+/// How many cards a lane holds, the folded ones too.
+fn cards_in(items: &[(u64, Item)]) -> usize {
+    items
+        .iter()
+        .map(|(_, item)| match item {
+            Item::Card(_) => 1,
+            Item::Older(older, false) => *older,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// "Show 3 older", or the way back.
+fn older_button<'a>(lane: u64, older: usize, open: bool) -> El<'a> {
+    let words = if open {
+        "Hide older".to_owned()
+    } else {
+        format!("Show {older} older")
+    };
+    quiet_button(words, Message::ToggleOlder(lane))
+}
+
+/// "Archive (3)", which opens and closes it.
+fn archive_button<'a>(lane: u64, count: usize, open: bool) -> El<'a> {
+    let words = if open {
+        "Hide archive".to_owned()
+    } else {
+        format!("Archive ({count})")
+    };
+    quiet_button(words, Message::ToggleArchive(lane))
+}
+
+fn archive_search<'a>(app: &'a App) -> El<'a> {
+    container(
+        text_input("Search the archive…", &app.archive_search)
+            .on_input(Message::ArchiveSearch)
+            .size(z(12.0))
+            .padding(z(8.0)),
+    )
+    .height(z(SEARCH_H))
+    .into()
+}
+
+/// A wide, quiet button under a column's cards.
+fn quiet_button<'a>(words: String, press: Message) -> El<'a> {
+    button(
+        container(text(words).size(z(12.0)).color(MUTED))
+            .center_x(Fill)
+            .center_y(Fill),
+    )
+    .width(Fill)
+    .height(z(OLDER_H))
+    .padding(0)
+    .style(|_, status| {
+        let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: over.then_some(iced::Background::Color(PANEL)),
+            border: iced::Border {
+                color: LINE,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(press)
+    .into()
 }
 
 /// What a lane shows, top to bottom, each with its id. The newest arrival
@@ -1470,20 +1622,19 @@ fn plain_items<'a>(
         .iter()
         .filter(|c| repos.contains(&c.repo) && app.reveal(c.id) > 0.0)
         .filter(|c| project.column_for(c).is_some_and(|l| l.id == column))
+        .filter(|c| !c.is_archived())
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for &repo in repos {
-        for (id, updated, title, t, to, shipped) in app.ghosts(repo, column) {
-            let how = match to {
-                Some(_) if shipped => Left::Shipped,
-                Some(_) => Left::Moved,
-                None => Left::Removed,
-            };
+        for (id, updated, title, t, how) in app.ghosts(repo, column) {
             all.push((updated, id, Item::Gone(title, t, how)));
         }
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    all.into_iter().map(|(_, id, item)| (id, item)).collect()
+    let items = all.into_iter().map(|(_, id, item)| (id, item)).collect();
+    let mut items = fold_older(app, project, column, items);
+    add_archive(app, project, repos, column, &mut items);
+    items
 }
 
 /// How far a card has opened in its place (0 to 1).
@@ -1502,11 +1653,14 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
             let wait = if *how == Left::Shipped {
                 1.25
             } else {
-                SHRINK + 0.15
+                how.hold() + SHRINK + 0.15
             };
             let close = ((t - wait) / 0.45).clamp(0.0, 1.0);
             CARD_H * (1.0 - close * close * (3.0 - 2.0 * close))
         }
+        Item::Older(..) | Item::Archive(..) => OLDER_H,
+        Item::Search => SEARCH_H,
+        Item::Past(card) => card_h(card),
     }
 }
 
@@ -1597,7 +1751,7 @@ fn sparks(
             color: VIOLET,
         });
     }
-    for (repo, from, to, card, fly, open) in app.hops() {
+    for (repo, from, to, card, fly, open, how) in app.hops() {
         let start = slot_of(
             app,
             project,
@@ -1629,7 +1783,7 @@ fn sparks(
             slot,
             fly,
             open,
-            color: color_of(project, to),
+            color: hop_color(project, to, how),
         });
     }
     let mut cheers = Vec::new();
@@ -2242,10 +2396,7 @@ fn board<'a>(
     let lane_view = |lane: &columns::Lane<'a>, corners: (bool, bool), last: bool| -> El<'a> {
         let setup = lane.column;
         let items = lane_items(app, project, repo, setup.id);
-        let count = items
-            .iter()
-            .filter(|(_, item)| matches!(item, Item::Card(_)))
-            .count();
+        let count = cards_in(&items);
         let tint = column_color(setup.kind);
         // The title lights up when a card arrives in this column.
         let flash = app
@@ -2268,6 +2419,12 @@ fn board<'a>(
             let height = item_height(app, id, &item);
             match item {
                 Item::Card(card) => list = list.push(card_view(app, project, card)),
+                Item::Older(older, open) => list = list.push(older_button(setup.id, older, open)),
+                Item::Archive(count, open) => {
+                    list = list.push(archive_button(setup.id, count, open))
+                }
+                Item::Search => list = list.push(archive_search(app)),
+                Item::Past(card) => list = list.push(card_view(app, project, card)),
                 // A card that left: it shrinks into a spark right where it
                 // was. A moving one then flies off; a removed one fades.
                 Item::Gone(title, t, how) => {
@@ -2330,10 +2487,29 @@ fn board<'a>(
         .into()
 }
 
+/// The colour of the spark on its way to column `to`.
+fn hop_color(project: &Project, to: u64, how: Left) -> Color {
+    match how {
+        Left::Ended(outcome) => outcome_color(outcome),
+        _ => color_of(project, to),
+    }
+}
+
 /// A card that left its lane: it shrinks into a spark right where it was.
 /// A moving one then flies off; a removed one fades. `wide` is the card's
 /// width before zoom.
 fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wide: f32) -> El<'a> {
+    // An ended card first shows its outcome in its place, then leaves.
+    let outcome = match how {
+        Left::Ended(outcome) => Some(outcome),
+        _ => None,
+    };
+    let shown = match outcome {
+        // Success has its own celebration, drawn on top.
+        Some(outcome) if outcome != Outcome::Success => (t / how.hold() * 1.6).min(1.0),
+        _ => 0.0,
+    };
+    let t = (t - how.hold()).max(0.0);
     let k = if how == Left::Shipped {
         0.0
     } else {
@@ -2341,19 +2517,23 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     };
     let k = k * k * (3.0 - 2.0 * k);
     let fade = match how {
-        Left::Moved if t < SHRINK => 1.0,
-        Left::Moved => 0.0,
+        Left::Moved | Left::Ended(_) if t < SHRINK => 1.0,
+        Left::Moved | Left::Ended(_) => 0.0,
         Left::Removed => (1.0 - (t - SHRINK) / 0.3).clamp(0.0, 1.0),
         // The celebration is drawn on top; the place only stays open.
         Left::Shipped => 0.0,
     };
-    let tint = if how == Left::Shipped { GREEN } else { tint };
+    let tint = match outcome {
+        Some(outcome) => mix(tint, outcome_color(outcome), shown.max(k)),
+        None if how == Left::Shipped => GREEN,
+        None => tint,
+    };
     let wide = z(wide);
     let shape = container(
         text(title)
             .size(z(14.0))
             .font(bold())
-            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0)))
+            .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0) * (1.0 - 0.4 * shown)))
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
@@ -2361,7 +2541,12 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     .padding(z(12.0) * (1.0 - k))
     .clip(true)
     .style(panel(
-        mix(crate::style::TASK, mix(tint, Color::WHITE, 0.5), k).scale_alpha(fade),
+        mix(
+            mix(crate::style::TASK, tint, 0.28 * shown),
+            mix(tint, Color::WHITE, 0.5),
+            k,
+        )
+        .scale_alpha(fade),
         tint.scale_alpha(fade),
         12.0 - 6.0 * k,
     ));
@@ -2397,10 +2582,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let setup = lane.column;
             let tint = column_color(setup.kind);
             let items = plain_items(app, project, &repos, setup.id);
-            let cards_here = items
-                .iter()
-                .filter(|(_, item)| matches!(item, Item::Card(_)))
-                .count();
+            let cards_here = cards_in(&items);
             let flash = repos
                 .iter()
                 .map(|&repo| app.lane_flash(repo, setup.id))
@@ -2435,6 +2617,10 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 let height = item_height(app, id, &item);
                 list = match item {
                     Item::Card(card) => list.push(card_view(app, project, card)),
+                    Item::Older(older, open) => list.push(older_button(setup.id, older, open)),
+                    Item::Archive(count, open) => list.push(archive_button(setup.id, count, open)),
+                    Item::Search => list.push(archive_search(app)),
+                    Item::Past(card) => list.push(card_view(app, project, card)),
                     // A merged card has no celebration here: it shrinks
                     // away in green.
                     Item::Gone(title, t, Left::Shipped) => list.push(gone_view(
@@ -2491,7 +2677,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             })
         };
         let mut flying = Vec::new();
-        for (repo, from, to, card, fly, open) in app.hops() {
+        for (repo, from, to, card, fly, open, how) in app.hops() {
             if !repos.contains(&repo) {
                 continue;
             }
@@ -2504,12 +2690,27 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 slot: end,
                 fly,
                 open,
-                color: color_of(project, to),
+                color: hop_color(project, to, how),
             });
+        }
+        let mut cheers = Vec::new();
+        for (repo, from, card, t) in app.cheers() {
+            // A merged card has no celebration here, an ended one has.
+            let ended = project
+                .cards
+                .iter()
+                .any(|c| c.id == card && c.marks.ended.is_some());
+            if let Some(slot) = slot(from, card).filter(|_| ended && repos.contains(&repo)) {
+                cheers.push(Cheer {
+                    slot,
+                    t,
+                    lead: slot.center(),
+                });
+            }
         }
         let effects = canvas(Sparks {
             sparks: flying,
-            cheers: Vec::new(),
+            cheers,
             zoom: z(1.0),
         })
         .width(Fill)
@@ -3477,6 +3678,16 @@ fn card_popup<'a>(
         "Cancel task stops the worker. Remove card clears it from the board."
     };
     actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
+    if item.is_over() {
+        let away = !item.is_archived();
+        let word = if away { "Archive card" } else { "Unarchive" };
+        actions = actions.push(
+            button(labeled(Icon::Folder, word, MUTED))
+                .padding([9, 14])
+                .style(ghost(true))
+                .on_press(Message::ArchiveCard(item.id, away)),
+        );
+    }
     if !item.is_over() {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
@@ -5858,6 +6069,96 @@ mod tests {
         assert_eq!(cut_title("short", 20), "short");
         assert_eq!(cut_title("abcdefghij", 5), "abcd\u{2026}");
         assert_eq!(cut_title("مشروع-طويل-جدا-جدا", 6).chars().count(), 6);
+    }
+
+    #[test]
+    fn an_archived_card_leaves_the_column_and_is_found_by_search() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let mut card = project.cards[0].clone();
+        let repo = card.repo;
+        (card.merged, card.kind, card.title) = (true, Lane::Shipped, "Login page".into());
+        let id = card.id;
+        project.cards = vec![card];
+        let ids = |app: &App| -> Vec<u64> {
+            let items = plain_items(app, &app.state.projects[0], &[repo], done);
+            items.iter().map(|(id, _)| *id).collect()
+        };
+        assert_eq!(ids(&app), [id]);
+        let _ = app.update(Message::ArchiveCard(id, true));
+        assert_eq!(ids(&app), [ARCHIVE_ID]);
+        let _ = app.update(Message::ToggleArchive(done));
+        let _ = app.update(Message::ArchiveSearch(" LOGIN ".into()));
+        assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id]);
+        // Letters beyond ASCII match in either case too.
+        app.state.projects[0].cards[0].title = "Écran de paiement, صفحة الدفع".into();
+        for words in ["éCRAN", "صفحة"] {
+            let _ = app.update(Message::ArchiveSearch(words.into()));
+            assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID, id], "{words}");
+        }
+        let _ = app.update(Message::ArchiveSearch("checkout".into()));
+        assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID]);
+        let _ = app.update(Message::ArchiveCard(id, false));
+        assert_eq!(ids(&app), [id]);
+    }
+
+    #[test]
+    fn the_fold_button_shows_only_when_a_card_is_older() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let mut card = project.cards[0].clone();
+        let repo = card.repo;
+        (card.merged, card.kind) = (true, Lane::Shipped);
+        project.cards.clear();
+        for older in [0, 1] {
+            let project = &mut app.state.projects[0];
+            while project.cards.len() < NEWEST_SHOWN + older {
+                card.id = project.cards.len() as u64 + 1;
+                project.cards.push(card.clone());
+            }
+            let items = plain_items(&app, &app.state.projects[0], &[repo], done);
+            let button = items.iter().find_map(|(_, item)| match item {
+                Item::Older(count, _) => Some(*count),
+                _ => None,
+            });
+            assert_eq!(button, (older > 0).then_some(older));
+            assert_eq!(items.len(), NEWEST_SHOWN + older);
+        }
+    }
+
+    #[test]
+    fn a_done_column_folds_its_older_cards() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let repo = project.cards[0].repo;
+        let mut card = project.cards[0].clone();
+        (card.merged, card.kind) = (true, Lane::Shipped);
+        project.cards.clear();
+        for n in 1..=NEWEST_SHOWN as u64 + 2 {
+            (card.id, card.updated) = (n, n);
+            project.cards.push(card.clone());
+        }
+        let ids = |app: &App| -> Vec<u64> {
+            let project = &app.state.projects[0];
+            let items = plain_items(app, project, &[repo], done);
+            assert_eq!(cards_in(&items), NEWEST_SHOWN + 2);
+            items.iter().map(|(id, _)| *id).collect()
+        };
+        // Newest first, then the button.
+        assert_eq!(ids(&app), [7, 6, 5, 4, 3, OLDER_ID]);
+        let _ = app.update(Message::ToggleOlder(done));
+        assert_eq!(ids(&app), [7, 6, 5, 4, 3, 2, 1, OLDER_ID]);
+        let _ = app.update(Message::ToggleOlder(done));
+        assert_eq!(ids(&app).len(), NEWEST_SHOWN + 1);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use crate::card_tools;
 use crate::model::{self, State};
 
 /// Where the data lives. `SUGENTO_HOME` moves it, which keeps test runs
@@ -47,6 +48,10 @@ fn load_from(path: &Path, blocked: &AtomicBool, keep: impl Fn(&Path) -> bool) ->
         Err(error) if error.kind() == ErrorKind::NotFound => return State::default(),
         Err(_) => None,
     };
+    let state = state.map(|mut state: State| {
+        state.projects.iter_mut().for_each(card_tools::upgrade);
+        state
+    });
     state.unwrap_or_else(|| {
         if !keep(path) {
             eprintln!(
@@ -332,6 +337,19 @@ mod tests {
             ]
         );
         assert!(project.columns.iter().all(|c| !c.meaning.is_empty()));
+    }
+
+    #[test]
+    fn a_card_cancelled_before_the_upgrade_can_still_be_taken_up_again() {
+        let path = std::env::temp_dir().join(format!("sugento-ended-{}.json", std::process::id()));
+        std::fs::write(&path, include_str!("testdata/state-cancelled-card.json")).unwrap();
+        let mut state = load_from(&path, &AtomicBool::new(false), |_| true);
+        std::fs::remove_file(&path).unwrap();
+        let project = &mut state.projects[0];
+        assert!(project.queue[0].cancelled);
+        card_tools::reopen(project, 2, 4, None, "needed after all").unwrap();
+        assert!(!project.queue[0].cancelled);
+        assert_eq!(project.queue[0].card, Some(4));
     }
 
     #[test]
