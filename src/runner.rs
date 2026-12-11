@@ -18,6 +18,8 @@ use crate::metrics::{self, Tokens};
 use crate::model::Provider;
 use crate::stream::{self as rows, Role, Row, State};
 
+mod build_cache;
+
 /// What agents may do without asking when "full access" is off: read, edit
 /// files, and run git and the GitHub tool.
 const SAFE_TOOLS: &str =
@@ -123,6 +125,10 @@ async fn start(request: &TurnRequest) -> Result<Running, String> {
         // make the child think it is a nested session.
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    // Codex's own sandbox would stop the cache from writing its files.
+    if request.provider != Provider::Codex || request.full_access {
+        command.envs(build_cache::vars(&request.cwd));
+    }
     // No black console window for each agent.
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
