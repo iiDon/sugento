@@ -126,7 +126,18 @@ fn check_for(
     name: &str,
     with_settings: bool,
 ) -> Load {
-    let found = match gather(folder) {
+    check_with(folder, approved, name, with_settings, copies_possible())
+}
+
+/// `copies`: whether checked copies of hook scripts can be made at all.
+fn check_with(
+    folder: &Path,
+    approved: &BTreeMap<String, String>,
+    name: &str,
+    with_settings: bool,
+    copies: bool,
+) -> Load {
+    let found = match gather(folder, copies) {
         Ok(found) => found,
         Err(why) => return Load::Broken(why),
     };
@@ -139,6 +150,10 @@ fn check_for(
         settings_refused,
     } = found;
     let settings = settings.filter(|_| with_settings);
+    if !with_settings {
+        // Notes about settings are for the lead's question, not for this turn.
+        left_out.retain(|line| !line.starts_with("settings.json:"));
+    }
     // Scripts count only where hooks are passed: they are part of the approval.
     let hooks: Vec<File> = match &settings {
         Some(settings) if settings.has_hooks => {
@@ -286,7 +301,7 @@ struct Found {
 }
 
 /// The files that may be passed, and what was left out and why.
-fn gather(folder: &Path) -> Result<Found, String> {
+fn gather(folder: &Path, copies: bool) -> Result<Found, String> {
     let root = folder.canonicalize().map_err(|e| e.to_string())?;
     let mut found = Found {
         files: Vec::new(),
@@ -319,7 +334,7 @@ fn gather(folder: &Path) -> Result<Found, String> {
     if std::fs::symlink_metadata(&file).is_ok() {
         let parsed = match std::fs::symlink_metadata(&file) {
             Ok(meta) if meta.is_file() && !is_link(&meta) => read_bytes(&root, &file)
-                .and_then(|bytes| parse_settings(&bytes, &mut found.left_out, &scripts)),
+                .and_then(|bytes| parse_settings(&bytes, &mut found.left_out, &scripts, copies)),
             _ => Err("it is not a plain file".to_owned()),
         };
         match parsed {
@@ -722,9 +737,11 @@ fn unchecked_repo_path(command: &str) -> Option<String> {
         .iter()
         .filter_map(|needle| command.find(needle))
         .min()?;
+    // After the last space or quote before it (whatever its width).
     let from = command[..at]
-        .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rfind(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
+        .map_or(0, |(i, c)| i + c.len_utf8());
     let word: String = command[from..]
         .chars()
         .take_while(|c| !c.is_whitespace())
@@ -820,7 +837,11 @@ fn copies_possible() -> bool {
 
 /// The copy of the settings with every hook command of the plain shape
 /// pointed at the private scripts in `dir`. Others are left as they are.
-fn rewritten(json: &[u8], dir: &str) -> std::io::Result<Vec<u8>> {
+fn rewritten(
+    json: &[u8],
+    dir: &str,
+    copied: &std::collections::BTreeSet<String>,
+) -> std::io::Result<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_slice(json)?;
     if let Some(events) = value.get_mut("hooks").and_then(|h| h.as_object_mut()) {
         for entries in events.values_mut().filter_map(|e| e.as_array_mut()) {
@@ -828,7 +849,9 @@ fn rewritten(json: &[u8], dir: &str) -> std::io::Result<Vec<u8>> {
                 let hooks = entry.get_mut("hooks").and_then(|h| h.as_array_mut());
                 for hook in hooks.into_iter().flatten() {
                     let command = hook.get("command").and_then(|c| c.as_str());
-                    if let Some((command, _)) = command.and_then(|c| point_at_copy(c, dir)) {
+                    // Only a script that was copied: never a path that is not there.
+                    let copy = command.and_then(|c| point_at_copy(c, dir));
+                    if let Some((command, _)) = copy.filter(|(_, script)| copied.contains(script)) {
                         hook["command"] = command.into();
                     }
                 }
@@ -1022,6 +1045,7 @@ fn parse_settings(
     bytes: &[u8],
     ignored: &mut Vec<String>,
     scripts: &std::collections::BTreeSet<String>,
+    copies: bool,
 ) -> Result<Option<Settings>, String> {
     use serde_json::{Map, Value, json};
     let text = plain_text(bytes)?;
@@ -1030,7 +1054,6 @@ fn parse_settings(
     else {
         return Err("it is not a JSON object".to_owned());
     };
-    let copies = copies_possible();
     let mut used = std::collections::BTreeSet::new();
     let mut hook_lines = Vec::new();
     let mut env_lines = Vec::new();
@@ -1105,13 +1128,10 @@ fn parse_settings(
                             }
                             // The command as it runs: a plain one is pointed at
                             // the checked copy, any other is left as it is.
-                            let copy = if copies {
-                                // Only for a script that was read and passed.
-                                point_at_copy(command, "/private")
-                                    .filter(|(_, script)| scripts.contains(script))
-                            } else {
-                                None
-                            };
+                            // Only for a script that was read and passed.
+                            let shaped = point_at_copy(command, "/private")
+                                .filter(|(_, script)| scripts.contains(script));
+                            let copy = shaped.clone().filter(|_| copies);
                             let runs = match &copy {
                                 Some((text, _)) => text.replacen("/private", PRIVATE, 1),
                                 None => command.to_owned(),
@@ -1123,6 +1143,13 @@ fn parse_settings(
                             if let Some((_, script)) = copy {
                                 hook_lines.push(format!(
                                     "  runs the checked copy of {script} (shown below)"
+                                ));
+                                used.insert(script);
+                            } else if let Some((_, script)) = shaped {
+                                // Hashed and shown, so a change asks again,
+                                // but it runs where the turn runs.
+                                hook_lines.push(format!(
+                                    "  WARNING: checked copies are off here (the path of Sugento's private folder has a character a shell would read). {script} is checked now, but the command runs the file in the turn's working folder, which can change without a question."
                                 ));
                                 used.insert(script);
                             } else if let Some(word) = unchecked_repo_path(command) {
@@ -1349,7 +1376,12 @@ fn write_settings(
                 )?;
             }
         }
-        json = rewritten(&json, &private_hooks_dir(folder, &name).unwrap_or_default())?;
+        let copied = scripts.iter().map(|(rel, _)| rel.clone()).collect();
+        json = rewritten(
+            &json,
+            &private_hooks_dir(folder, &name).unwrap_or_default(),
+            &copied,
+        )?;
         *copies = Some(dir);
     }
     let file = SettingsFile(folder.join(format!("{name}.settings.json")));
@@ -2300,6 +2332,93 @@ mod tests {
             assert!(json.contains("$CLAUDE_PROJECT_DIR"), "{json}");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn a_wide_space_in_a_command_does_not_crash_the_reading() {
+        for command in [
+            "bash\u{a0}./x.sh",
+            "echo\u{3000}.claude/x",
+            "\u{3000}\u{3000}../x",
+            "é./x",
+            "\u{1F600} $CLAUDE_PROJECT_DIR/x",
+        ] {
+            assert!(unchecked_repo_path(command).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_was_not_copied_is_never_pointed_at_a_missing_path() {
+        let json = br#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"bash $CLAUDE_PROJECT_DIR/.claude/hooks/gone.sh"}]}]}}"#;
+        let none = std::collections::BTreeSet::new();
+        let out = rewritten(json, "/p/x", &none).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("$CLAUDE_PROJECT_DIR")
+        );
+        let some = ["hooks/gone.sh".to_owned()].into();
+        let out = String::from_utf8(rewritten(json, "/p/x", &some).unwrap()).unwrap();
+        assert!(out.contains("bash /p/x/gone.sh"), "{out}");
+        // Through the writer: one script copied, the other not.
+        let dir = hooked(
+            "hook-partial",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/gone.sh",
+        );
+        let out = std::env::temp_dir().join(format!("sugento-claude-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let bundle = Bundle {
+            name: "sugplug".to_owned(),
+            files: Vec::new(),
+            settings: Some(json.to_vec()),
+            hooks: vec![("hooks/other.sh".to_owned(), b"echo".to_vec())],
+        };
+        let written = write_all_in(Some(&out), &[bundle]);
+        let file = std::fs::read_to_string(&written.settings.as_ref().unwrap().0).unwrap();
+        assert!(file.contains("$CLAUDE_PROJECT_DIR"), "{file}");
+        let _ = std::fs::remove_dir_all(out);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn without_copies_the_script_is_still_hashed_and_a_change_asks_again() {
+        let dir = hooked(
+            "hook-nocopy",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/check.sh",
+        );
+        let Load::Unapproved(ask) = check_with(&dir, &BTreeMap::new(), "sugplug", true, false)
+        else {
+            panic!("expected a question");
+        };
+        let shown = ask.lines.concat();
+        assert!(shown.contains("checked copies are off"), "{shown}");
+        assert!(!shown.contains("runs the checked copy"), "{shown}");
+        assert!(shown.contains("echo checked"), "{shown}");
+        assert!(ask.approvals.contains_key("hooks/check.sh"));
+        let approved = ask.approvals;
+        assert!(matches!(
+            check_with(&dir, &approved, "sugplug", true, false),
+            Load::Ready(_)
+        ));
+        std::fs::write(dir.join(".claude/hooks/check.sh"), "echo changed\n").unwrap();
+        assert!(matches!(
+            check_with(&dir, &approved, "sugplug", true, false),
+            Load::Unapproved(_)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_repo_with_only_settings_gives_the_orchestrator_no_notice() {
+        let dir = with_settings("chief-only-settings", SETTINGS_TEXT);
+        for part in ["skills", "commands", "agents"] {
+            let _ = std::fs::remove_dir_all(dir.join(".claude").join(part));
+        }
+        let repos = [repo_struct(&dir, approve(&dir))];
+        let turn = for_turn(Some(&Role::Chief), &repos);
+        assert!(turn.broken.is_empty() && turn.bundles.is_empty() && turn.asks.is_empty());
+        assert_eq!(check_for(&dir, &BTreeMap::new(), "x", false), Load::Nothing);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
