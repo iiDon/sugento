@@ -46,6 +46,8 @@ pub struct Facts<'a> {
     pub boss: &'a str,
     /// The user stopped the last turn.
     pub stopped_by_user: bool,
+    /// Its pull request merged, but the worker stays.
+    pub kept: bool,
     pub now: u64,
 }
 
@@ -142,6 +144,10 @@ pub fn derive(facts: &Facts) -> State {
     }
     if facts.queued {
         return waiting("Waiting to start");
+    }
+    // The merged pull request says nothing about what the worker still has.
+    if facts.kept {
+        return State::Idle;
     }
     if let Some(pr) = facts.pr {
         return pull_request(pr);
@@ -400,6 +406,7 @@ fn agent_facts<'a>(project: &'a Project, agent: &'a Agent) -> Facts<'a> {
         reported: agent.reported,
         paused_until: agent.resume.paused_until,
         stopped_by_user: agent.stopped_by_user,
+        kept: !agent.kept.is_empty(),
         now: now(),
         ..Facts::default()
     }
