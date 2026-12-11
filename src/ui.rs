@@ -2791,14 +2791,21 @@ fn tool_mark<'a>(provider: Provider, size: f32) -> El<'a> {
     .into()
 }
 
-/// A model as shown everywhere: its tool's initial and its short name. The
-/// full name is on hover.
-fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
-    let mut label = words::model(spec);
+/// The words on a model chip. A long unknown id is cut, so the chip stays on
+/// its card; the hover shows it whole.
+fn chip_label(spec: &ModelSpec) -> String {
+    let name = words::model(spec);
+    let mut label = cut_title(&name, 24).into_owned();
     if !spec.effort.is_empty() {
         label = format!("{label} · {}", spec.effort);
     }
-    let name = text(label)
+    label
+}
+
+/// A model as shown everywhere: its tool's initial and its short name. The
+/// full name is on hover.
+fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
+    let name = text(chip_label(spec))
         .size(size)
         .color(TEXT)
         .wrapping(text::Wrapping::None);
@@ -6086,6 +6093,16 @@ mod tests {
         assert_eq!(
             cut_title("Waiting for the reviewer", 12),
             "Waiting for\u{2026}"
+        );
+    }
+
+    #[test]
+    fn a_long_model_id_is_cut_on_its_chip() {
+        let label = |raw| chip_label(&ModelSpec::parse(raw).unwrap());
+        assert_eq!(label("claude:sonnet@high"), "Sonnet 5.5 · high");
+        assert_eq!(
+            label("codex:some-very-long-unknown-model-name@low"),
+            "some-very-long-unknown-\u{2026} · low"
         );
     }
 
