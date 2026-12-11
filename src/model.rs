@@ -665,8 +665,27 @@ impl Project {
     /// Whether the board shows this column. Closed and ended cards rest in
     /// Shipped, so it shows while there is one, or they would be out of sight.
     pub fn shows(&self, lane: &BoardColumn) -> bool {
-        let rests = |c: &Card| c.closed || c.marks.ended.is_some();
-        lane.shown || lane.kind == Kind::Shipped && self.cards.iter().any(rests)
+        // A card a lead put in a hidden column must not vanish.
+        let rests = |c: &Card| {
+            (c.closed || c.marks.ended.is_some() || c.marks.placed.is_some())
+                && self.column_for(c).is_some_and(|at| at.id == lane.id)
+        };
+        lane.shown || self.cards.iter().any(rests)
+    }
+
+    /// The column a card sits in: where its lead put it, else the first one
+    /// of its kind.
+    pub fn column_for(&self, card: &Card) -> Option<&BoardColumn> {
+        let marks = &card.marks;
+        let ended = marks.ended.as_ref().map(|ended| ended.column);
+        let chosen = ended.or(marks.placed.map(|placed| placed.column));
+        chosen
+            .and_then(|id| self.column(id))
+            .or_else(|| self.column_of(card.kind))
+    }
+
+    pub fn column(&self, id: u64) -> Option<&BoardColumn> {
+        self.columns.iter().find(|column| column.id == id)
     }
 
     /// A worker whose task its lead ended.
@@ -787,6 +806,11 @@ impl Project {
                 }
             });
             let label = line.unwrap_or(label);
+            // A lead's move holds until the state changes to another kind.
+            let placed = card.marks.placed.filter(|placed| {
+                self.column(placed.column)
+                    .is_some_and(|at| column == placed.over || column == at.kind)
+            });
             let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock:
             // not when it ends in Done, and not on the way back.
@@ -797,6 +821,7 @@ impl Project {
             }
             card.kind = column;
             card.label = label;
+            card.marks.placed = placed;
         }
         crate::metrics::observe(self, now());
     }

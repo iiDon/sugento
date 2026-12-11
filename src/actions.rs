@@ -78,7 +78,19 @@ pub enum Action {
         summary: String,
     },
     /// Leads and the orchestrator: take an ended task up again.
-    ReopenCard { card: u64, reason: String },
+    ReopenCard {
+        card: u64,
+        #[serde(default)]
+        column: Option<String>,
+        reason: String,
+    },
+    /// Leads and the orchestrator: put a card in another column.
+    MoveCard {
+        card: u64,
+        column: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// The steps on a task card. A worker may leave out `card`.
     SetSteps {
         #[serde(default)]
@@ -109,6 +121,7 @@ fn label(action: &Action) -> String {
             format!("ended card {card}: {}", outcome.word().to_lowercase())
         }
         Action::ReopenCard { card, .. } => format!("reopened card {card}"),
+        Action::MoveCard { card, column, .. } => format!("moved card {card} to {column}"),
         Action::SetSteps { .. } => "set steps".into(),
         Action::UpdateStep { index, .. } => format!("updated step {index}"),
     }

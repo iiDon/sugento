@@ -1209,7 +1209,7 @@ fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
         ),
     };
     let time = project
-        .column_of(item.kind)
+        .column_for(item)
         .and_then(|column| card_design::in_column(&column.name, item.updated, now))
         .unwrap_or_default();
     container(
@@ -1295,21 +1295,16 @@ enum Item<'a> {
 
 /// What a lane shows, top to bottom, each with its id. The newest arrival
 /// is on top.
-fn lane_items<'a>(
-    app: &App,
-    project: &'a Project,
-    repo: usize,
-    lane: Lane,
-) -> Vec<(u64, Item<'a>)> {
+fn lane_items<'a>(app: &App, project: &'a Project, repo: usize, lane: u64) -> Vec<(u64, Item<'a>)> {
     let mut all: Vec<(u64, u64, Item<'a>)> = project
         .cards
         .iter()
-        .filter(|c| c.repo == repo && c.kind == lane && app.reveal(c.id) > 0.0)
+        .filter(|c| c.repo == repo && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
-    for (id, updated, title, t, to) in app.ghosts(repo, lane) {
+    for (id, updated, title, t, to, shipped) in app.ghosts(repo, lane) {
         let how = match to {
-            Some(Lane::Shipped) => Left::Shipped,
+            Some(_) if shipped => Left::Shipped,
             Some(_) => Left::Moved,
             None => Left::Removed,
         };
@@ -1317,6 +1312,11 @@ fn lane_items<'a>(
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     all.into_iter().map(|(_, id, item)| (id, item)).collect()
+}
+
+/// Whether the card sits in the column with this id.
+fn in_lane(project: &Project, card: &Card, lane: u64) -> bool {
+    project.column_for(card).is_some_and(|at| at.id == lane)
 }
 
 /// How far a card has opened in its place (0 to 1).
@@ -1352,14 +1352,14 @@ fn slot_of(
     board_width: f32,
     lane_h: f32,
     repo: usize,
-    lane: Lane,
+    lane: u64,
     card: Option<u64>,
 ) -> Option<iced::Rectangle> {
-    let lanes: Vec<Lane> = project
+    let lanes: Vec<u64> = project
         .columns
         .iter()
         .filter(|l| project.shows(l))
-        .map(|l| l.kind)
+        .map(|l| l.id)
         .collect();
     let (lane_width, _) = column_width(board_width - 2.0, lanes.len());
     let place = shown.iter().position(|&r| r == repo)? as f32;
@@ -1408,7 +1408,7 @@ fn sparks(
             board_width,
             lane_h,
             repo,
-            Lane::Working,
+            project.column_of(Lane::Working).map_or(0, |at| at.id),
             None,
         ) else {
             continue;
@@ -1453,7 +1453,7 @@ fn sparks(
             slot,
             fly,
             open,
-            color: column_color(to),
+            color: project.column(to).map_or(MUTED, |at| column_color(at.kind)),
         });
     }
     let mut cheers = Vec::new();
@@ -1956,7 +1956,10 @@ fn plan_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let status: El<'a> = match (card, issue.open) {
                 (_, false) => pill("Done".to_owned(), VIOLET),
                 (Some(card), true) => {
-                    pill(project.column_title(card.kind), column_color(card.kind))
+                    let name = project
+                        .column_for(card)
+                        .map_or_else(String::new, |at| at.name.clone());
+                    pill(name, column_color(card.kind))
                 }
                 (None, true) if issue.sub_done > 0 => pill("In progress".to_owned(), ORANGE),
                 (None, true) => pill("Todo".to_owned(), GREEN),
@@ -2358,17 +2361,17 @@ fn board<'a>(
     // `corners` says which top corners of the board this lane touches, so
     // its title bar follows the round frame; `last` lanes take what is left.
     let lane_view = |setup: &'a BoardColumn, corners: (bool, bool), last: bool| -> El<'a> {
-        let lane = setup.kind;
+        let (lane, kind) = (setup.id, setup.kind);
         let items = lane_items(app, project, repo, lane);
         let count = items
             .iter()
             .filter(|(_, item)| matches!(item, Item::Card(_)))
             .count();
-        let tint = column_color(lane);
+        let tint = column_color(kind);
         // The title lights up when a card arrives in this column.
         let flash = app
             .lane_flash(repo, lane)
-            .max(if lane == Lane::Working { lit } else { 0.0 });
+            .max(if kind == Lane::Working { lit } else { 0.0 });
         let head = container(
             row![
                 // A dot with a soft ring in the column's colour.
@@ -2391,7 +2394,7 @@ fn board<'a>(
                 container(lane_count(
                     project,
                     &[repo],
-                    lane,
+                    kind,
                     count,
                     mix(TEXT, tint, 0.5 + 0.5 * flash)
                 ))
@@ -2552,18 +2555,18 @@ fn plain_items<'a>(
     app: &App,
     project: &'a Project,
     repos: &[usize],
-    lane: Lane,
+    lane: u64,
 ) -> Vec<(u64, Item<'a>)> {
     let mut all: Vec<(u64, u64, Item<'a>)> = project
         .cards
         .iter()
-        .filter(|c| repos.contains(&c.repo) && c.kind == lane && app.reveal(c.id) > 0.0)
+        .filter(|c| repos.contains(&c.repo) && in_lane(project, c, lane) && app.reveal(c.id) > 0.0)
         .map(|c| (c.updated, c.id, Item::Card(c)))
         .collect();
     for &repo in repos {
-        for (id, updated, title, t, to) in app.ghosts(repo, lane) {
+        for (id, updated, title, t, to, shipped) in app.ghosts(repo, lane) {
             let how = match to {
-                Some(Lane::Shipped) => Left::Shipped,
+                Some(_) if shipped => Left::Shipped,
                 Some(_) => Left::Moved,
                 None => Left::Removed,
             };
@@ -2598,8 +2601,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         };
         let mut lanes = Row::new().width(wide).height(Fill);
         for (place, setup) in shown.iter().enumerate() {
-            let lane = setup.kind;
-            let tint = column_color(lane);
+            let (lane, kind) = (setup.id, setup.kind);
+            let tint = column_color(kind);
             let items = plain_items(app, project, &repos, lane);
             let cards_here = items
                 .iter()
@@ -2631,7 +2634,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     container(lane_count(
                         project,
                         &repos,
-                        lane,
+                        kind,
                         cards_here,
                         mix(TEXT, tint, 0.5 + 0.5 * flash)
                     ))
@@ -2705,8 +2708,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             );
         }
         // Where a card sits in this layout, measured before zoom.
-        let slot = |lane: Lane, card: u64| -> Option<iced::Rectangle> {
-            let place = shown.iter().position(|setup| setup.kind == lane)? as f32;
+        let slot = |lane: u64, card: u64| -> Option<iced::Rectangle> {
+            let place = shown.iter().position(|setup| setup.id == lane)? as f32;
             let items = plain_items(app, project, &repos, lane);
             let index = items.iter().position(|(id, _)| *id == card)?;
             let above: f32 = items[..index]
@@ -2744,7 +2747,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 slot: end,
                 fly,
                 open,
-                color: column_color(to),
+                color: project.column(to).map_or(MUTED, |at| column_color(at.kind)),
             });
         }
         let effects = canvas(Sparks {
@@ -3378,10 +3381,12 @@ fn card_popup<'a>(
         })
     };
 
-    let mut pills = Row::new()
-        .spacing(8)
-        .align_y(Center)
-        .push(pill(project.column_title(item.kind), accent));
+    let mut pills = Row::new().spacing(8).align_y(Center).push(pill(
+        project
+            .column_for(item)
+            .map_or_else(String::new, |at| at.name.clone()),
+        accent,
+    ));
     if let Some(ended) = &item.marks.ended {
         pills = pills.push(pill(
             ended.outcome.word().to_owned(),
