@@ -19,7 +19,7 @@ fn spec(model: &str) -> ModelSpec {
 pub fn sync(project: &mut Project) {
     for card in &mut project.cards {
         if let Some(agent) = project.agents.iter_mut().find(|a| a.id == card.worker) {
-            if agent.resume.paused() {
+            if agent.resume.paused_until > crate::model::now() {
                 let until = agent.resume.paused_until;
                 card.label =
                     crate::status::State::Paused { until }.text(crate::resume::local_offset());

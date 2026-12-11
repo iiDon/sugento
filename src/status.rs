@@ -340,14 +340,15 @@ pub fn question(agent: &Agent) -> Option<&str> {
 fn agent_facts(agent: &Agent) -> Facts<'_> {
     Facts {
         running: agent.busy,
-        queued: !agent.inbox.is_empty(),
+        // Mail waiting for a stopped agent is not work: nothing runs it.
+        queued: !agent.inbox.is_empty() && !agent.stopped_by_user,
         step: &agent.activity,
         last_activity: agent.transcript.last().map_or(0, |entry| entry.at),
         error: (!agent.error.is_empty()).then_some(agent.error.as_str()),
         question: question(agent),
         reported: agent.reported,
         paused_until: agent.resume.paused_until,
-        stopped_by_user: agent.resume.stopped,
+        stopped_by_user: agent.stopped_by_user,
         now: now(),
         ..Facts::default()
     }

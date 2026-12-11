@@ -2458,7 +2458,7 @@ impl App {
                 let Some(pi) = self.state.current else {
                     return Task::none();
                 };
-                self.stop_turn(pi, id, "Stopped by you.");
+                self.stop_by_user(pi, id);
                 self.after_change(pi)
             }
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
@@ -2499,6 +2499,7 @@ impl App {
                     worker.busy = false;
                     worker.inbox.clear();
                     worker.activity.clear();
+                    resume::user_stopped(worker);
                     worker.push(Who::System, "Task cancelled by you. Stopped.");
                 }
                 // The lead checks whether that is safe and reports upward;
@@ -2911,7 +2912,7 @@ impl App {
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
-            agent.resume.wake();
+            resume::user_wrote(agent);
         }
         // An answer from the user clears "Needs you" on that worker's card.
         for card in project.cards.iter_mut().filter(|c| c.worker == id) {
@@ -2920,6 +2921,14 @@ impl App {
         }
         project.deliver(id, "user", text);
         self.after_change_steering(pi, steered.then_some(id))
+    }
+
+    /// The user pressed Stop.
+    fn stop_by_user(&mut self, pi: usize, id: AgentId) {
+        self.stop_turn(pi, id, "Stopped by you.");
+        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+            resume::user_stopped(agent);
+        }
     }
 
     /// Tries again: makes the worker's folder if that failed, otherwise asks
@@ -2980,7 +2989,6 @@ impl App {
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
-            agent.resume.stopped = true;
             agent.resume.paused_until = 0;
             agent.push(Who::System, why);
         }
@@ -3103,7 +3111,7 @@ impl App {
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
-            if agent.busy || !agent.ready || agent.inbox.is_empty() || agent.resume.paused() {
+            if agent.busy || !agent.ready || agent.inbox.is_empty() || !resume::may_start(agent) {
                 continue;
             }
             // No turn is ever started in a missing folder.
@@ -3954,7 +3962,11 @@ pub(crate) mod tests {
             let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));
             unsafe { std::env::set_var("SUGENTO_HOME", &home) };
         });
-        App::boot().0
+        let mut app = App::boot().0;
+        // Other tests save to the same folder: always start empty.
+        app.state = Default::default();
+        app.selected = None;
+        app
     }
 
     /// An app with the demo's chief and leads, one queued task and no cards.
