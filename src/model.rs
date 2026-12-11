@@ -333,12 +333,18 @@ pub struct Card {
     /// Closing it cancelled its queued issue; opening it again undoes that.
     #[serde(default)]
     pub reopen_issue: bool,
+    /// What the app's own reviewer said about its pull request.
+    #[serde(default)]
+    pub review: crate::review::Review,
     /// Events the lead and the orchestrator already heard about.
     #[serde(default)]
     pub told: Vec<String>,
     /// Time and tokens spent on the task.
     #[serde(default)]
     pub metrics: crate::metrics::Metrics,
+    /// What the agents put on the card: steps and more.
+    #[serde(default)]
+    pub design: crate::card_design::Design,
 }
 
 impl Card {

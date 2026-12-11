@@ -118,18 +118,37 @@ fn read_pr(value: &Value) -> PrInfo {
     }
 }
 
-/// Merges a pull request. Only ever called from the Merge button.
-pub async fn merge(repo: PathBuf, number: u64) -> Result<(), String> {
+/// Merges a pull request: from the Merge button, or after the app's own
+/// review. `head` is the reviewed commit; GitHub refuses if the branch has
+/// moved past it.
+pub async fn merge(repo: PathBuf, number: u64, head: Option<String>) -> Result<(), String> {
     let number = number.to_string();
-    run("gh", &repo, &["pr", "merge", &number, "--squash"])
+    run("gh", &repo, &merge_args(&number, head.as_deref()))
         .await
         .map(|_| ())
+}
+
+fn merge_args<'a>(number: &'a str, head: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec!["pr", "merge", number, "--squash"];
+    if let Some(head) = head {
+        args.extend(["--match-head-commit", head]);
+    }
+    args
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Kind;
+
+    #[test]
+    fn a_merge_after_a_review_is_pinned_to_its_commit() {
+        assert_eq!(
+            merge_args("7", Some("abc")),
+            ["pr", "merge", "7", "--squash", "--match-head-commit", "abc"]
+        );
+        assert_eq!(merge_args("7", None), ["pr", "merge", "7", "--squash"]);
+    }
 
     #[test]
     fn counts_checks_and_places_the_card() {
