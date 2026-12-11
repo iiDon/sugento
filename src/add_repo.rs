@@ -237,7 +237,14 @@ fn run_limited(
                 if done.status.success() {
                     Ok(String::from_utf8_lossy(&done.stdout).into_owned())
                 } else {
-                    Err(String::from_utf8_lossy(&done.stderr).trim().to_owned())
+                    // The message may be on either stream, or on neither.
+                    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+                    let (err, out) = (text(&done.stderr), text(&done.stdout));
+                    Err(match (err.is_empty(), out.is_empty()) {
+                        (false, _) => err,
+                        (true, false) => out,
+                        (true, true) => format!("`gh` stopped with {}", done.status),
+                    })
                 }
             }
             Ok(Err(error)) => {
@@ -497,6 +504,32 @@ pub(crate) mod tests {
             assert_eq!(path.file_name().unwrap(), name);
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failing_command_always_gives_a_reason() {
+        let shell = |script: &str| {
+            let (program, flag) = if cfg!(windows) {
+                ("cmd", "/c")
+            } else {
+                ("sh", "-c")
+            };
+            let mut c = tokio::process::Command::new(program);
+            c.args([flag, script]).current_dir(std::env::temp_dir());
+            c
+        };
+        let wait = std::time::Duration::from_secs(20);
+        // On stdout only, then on neither stream.
+        let said = run_limited(shell("echo oops& exit 3"), wait).unwrap_err();
+        assert!(said.contains("oops") || cfg!(not(windows)), "{said}");
+        let on_stdout = if cfg!(windows) {
+            "echo oops& exit 3"
+        } else {
+            "echo oops; exit 3"
+        };
+        assert_eq!(run_limited(shell(on_stdout), wait).unwrap_err(), "oops");
+        let none = run_limited(shell("exit 3"), wait).unwrap_err();
+        assert!(none.starts_with("`gh` stopped with"), "{none}");
     }
 
     #[test]

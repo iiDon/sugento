@@ -4659,25 +4659,34 @@ impl App {
                         continue;
                     };
                     // The notice, also in Autopilot where nobody clicked.
+                    // Without an owner `gh create` never ran. With one, it may
+                    // have made the repo and failed later, on the push.
+                    let ran = account.is_some();
                     let owner = account.map_or(String::new(), |a| format!(" under {a}"));
                     let notice = match &result {
                         Ok(()) => format!("Created the PRIVATE GitHub repo {name}{owner}."),
-                        // After a timeout GitHub may have made it anyway.
-                        Err(why) if add_repo::timed_out(why) => format!(
-                            "The PRIVATE GitHub repo {name}{owner} did not answer in time; it may exist on GitHub, so check there. It is not retried."
+                        Err(_) if ran => format!(
+                            "Making the PRIVATE GitHub repo {name}{owner} failed; it may already exist on GitHub, so check there. It is not retried."
                         ),
-                        Err(_) => format!("The PRIVATE GitHub repo {name}{owner} was not created."),
+                        Err(_) => format!("The PRIVATE GitHub repo {name} was not created."),
                     };
                     agent.push(Who::System, notice);
                     let news = match result {
                         Ok(()) => format!(
                             "The private GitHub repo of `{lead}` was made and the first commit pushed (origin)."
                         ),
-                        Err(why) if add_repo::timed_out(&why) => format!(
-                            "The private GitHub repo of `{lead}` did not answer in time and may exist on GitHub (check there); the local repo stays. It is not retried."
-                        ),
+                        Err(why) if ran => {
+                            let reason = if add_repo::timed_out(&why) {
+                                "it did not answer in time".to_owned()
+                            } else {
+                                add_repo::tidy_why(&why)
+                            };
+                            format!(
+                                "Making the private GitHub repo of `{lead}` failed ({reason}). GitHub may already have the repo, so check there before asking again; the local repo stays. It is not retried."
+                            )
+                        }
                         Err(why) => format!(
-                            "The private GitHub repo of `{lead}` could not be made ({}); the local repo stays and has no GitHub address. It is not retried.",
+                            "The private GitHub repo of `{lead}` was not created ({}); the local repo stays and has no GitHub address. It is not retried.",
                             add_repo::tidy_why(&why)
                         ),
                     };
@@ -7019,25 +7028,14 @@ pub(crate) mod tests {
             if made.is_ok() {
                 assert_eq!(notice, "Created the PRIVATE GitHub repo admin under octo.");
             } else {
-                let late = add_repo::timed_out(made.as_ref().unwrap_err());
-                let word = if late {
-                    "may exist on GitHub"
-                } else {
-                    "was not created"
-                };
-                assert!(notice.contains(word), "{notice}");
+                // gh ran, so it may have made the repo before it failed.
+                assert!(notice.contains("may already exist on GitHub"), "{notice}");
             }
             let news = agent.inbox.back().unwrap();
             if made.is_ok() {
                 assert!(news.contains("was made"), "{news}");
             } else {
-                let late = add_repo::timed_out(made.as_ref().unwrap_err());
-                let word = if late {
-                    "may exist on GitHub"
-                } else {
-                    "could not be made"
-                };
-                assert!(news.contains(word), "{news}");
+                assert!(news.contains("GitHub may already have the repo"), "{news}");
                 assert!(news.contains("not retried"), "{news}");
                 assert!(added_lead(&app).is_some());
             }
