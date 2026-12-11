@@ -899,7 +899,12 @@ fn mcp_card<'a>(
                 .wrapping(text::Wrapping::Glyph),
         );
     }
-    let lines = container(scrollable(lines)).max_height(220);
+    // Room for the scrollbar, which lies over the right edge.
+    let lines = scrollable(lines.padding(Padding {
+        right: 14.0,
+        ..Padding::ZERO
+    }));
+    let lines = container(lines).max_height(220);
     let mut body = column![text(title).size(13).font(bold()), lines].spacing(8);
     if !all {
         let more = format!("Show {} more lines", ask.lines.len() - shown);
@@ -911,10 +916,14 @@ fn mcp_card<'a>(
     }
     let approve = Message::ApproveMcp(folder.to_path_buf(), ask.hash.clone());
     body = body.push(
-        button(text("Approve").size(12).color(Color::BLACK))
-            .padding([6, 10])
-            .style(solid(VIOLET))
-            .on_press_maybe(all.then_some(approve)),
+        button(
+            text("Approve")
+                .size(12)
+                .color(if all { Color::BLACK } else { MUTED }),
+        )
+        .padding([6, 10])
+        .style(solid(VIOLET))
+        .on_press_maybe(all.then_some(approve)),
     );
     container(body)
         .width(Fill)
