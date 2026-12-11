@@ -582,6 +582,10 @@ pub struct Suggested {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Project {
+    /// Tells this project from the others for as long as it exists, also
+    /// when the ones before it are deleted. Not an index.
+    #[serde(default = "fresh_key")]
+    pub key: u64,
     pub name: String,
     pub repos: Vec<Repo>,
     pub agents: Vec<Agent>,
@@ -639,6 +643,17 @@ pub struct Project {
     /// The tasks the leads planned, in the order they should start.
     #[serde(default)]
     pub queue: Vec<crate::queue::Item>,
+}
+
+/// A number no other project has: counted up from the start time.
+pub fn fresh_key() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |t| t.as_nanos() as u64);
+    NEXT.fetch_max(now, Ordering::SeqCst);
+    NEXT.fetch_add(1, Ordering::SeqCst)
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1202,6 +1217,7 @@ mod lane_tests {
 
     fn project(columns: Vec<BoardColumn>) -> Project {
         Project {
+            key: fresh_key(),
             name: "p".to_owned(),
             repos: Vec::new(),
             agents: Vec::new(),

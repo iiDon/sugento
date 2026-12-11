@@ -508,6 +508,9 @@ pub enum Message {
     ChangeFolder(usize),
     /// Take back a repo the orchestrator added, by its team lead.
     UndoRepo(AgentId),
+    /// Undo of a repo, again once its stopped lead is gone, in project `.0`.
+    /// The project is named by its key: its index may have changed.
+    UndoAfter(u64, AgentId),
     /// The folder picked for a repo (project, repo).
     FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
@@ -799,6 +802,10 @@ pub struct App {
     demo_step: u64,
     /// The turn each busy agent is running.
     turns: HashMap<(usize, AgentId), Turn>,
+    /// Processes of stopped turns that may not have ended yet.
+    ending: Vec<((usize, AgentId), Tree)>,
+    /// The app is closing: nothing new is started.
+    closing: bool,
     reviews: review::Reviews,
     /// Number of the last turn started, so every turn has its own.
     last_turn: u64,
@@ -913,6 +920,8 @@ impl App {
             demo_step: 0,
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
+            ending: Vec::new(),
+            closing: false,
             reviews: Default::default(),
             last_turn: 0,
             missing: HashMap::new(),
@@ -2355,7 +2364,7 @@ impl App {
                     // The new version is running: this one closes.
                     Ok(()) => {
                         self.halt_all();
-                        iced::exit()
+                        exit_when_ended()
                     }
                     Err(error) => {
                         self.update_error = Some(error);
@@ -2736,6 +2745,17 @@ impl App {
             }
             Message::ChangeFolder(repo) => self.pick_folder_for(repo),
             Message::UndoRepo(lead) => self.undo_repo(lead),
+            Message::UndoAfter(key, lead) => {
+                // The project may have been deleted meanwhile.
+                let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
+                    return Task::none();
+                };
+                // The user may have gone to another project meanwhile.
+                let shown = std::mem::replace(&mut self.state.current, Some(pi));
+                let task = self.undo_repo(lead);
+                self.state.current = shown;
+                task
+            }
             Message::FolderChanged(pi, repo, path) => {
                 if let Some(path) = path {
                     self.change_folder(pi, repo, path);
@@ -3001,7 +3021,7 @@ impl App {
             Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
                 self.halt_all();
-                iced::exit()
+                exit_when_ended()
             }
             Message::CancelCard(card_id) => {
                 let Some(pi) = self.state.current else {
@@ -3317,7 +3337,13 @@ impl App {
         let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
             return;
         };
-        if !self.turns.is_empty() || self.reviews.any_running() {
+        // The keys of what is still ending are project numbers.
+        self.ending.retain(|(_, tree)| !tree.gone());
+        if !self.turns.is_empty()
+            || !self.ending.is_empty()
+            || self.reviews.any_running()
+            || self.reviews.any_ending()
+        {
             settings.error = Some("Stop the running agents first.".to_owned());
             return;
         }
@@ -3602,8 +3628,9 @@ impl App {
         self.after_change_steering(pi, steered.then_some(id))
     }
 
-    /// The only way an agent's process is stopped. When it returns, neither
-    /// the tool nor anything it started is left running.
+    /// The only way an agent's process is stopped. It returns at once; the
+    /// tool and all it started are asked to end and then killed. Until they
+    /// are gone, `ending_of` lists them.
     fn halt(&mut self, pi: usize, id: AgentId, why: Halt) {
         // Marked first, so nothing can start it again in between.
         if why == Halt::User
@@ -3619,15 +3646,27 @@ impl App {
         if let Some(turn) = self.turns.remove(&(pi, id)) {
             // First, so nothing it calls from here on is carried out.
             drop(turn.pass);
-            // The tree dies before the task, which holds the pipes.
+            // The tree is told to end before the task, which holds the pipes.
             turn.tree.kill();
             turn.handle.abort();
+            self.ending.retain(|(_, tree)| !tree.gone());
+            self.ending.push(((pi, id), turn.tree));
         }
+    }
+
+    /// The stopped processes of an agent that have not ended yet.
+    fn ending_of(&self, pi: usize, id: AgentId) -> Vec<Tree> {
+        self.ending
+            .iter()
+            .filter(|(key, tree)| *key == (pi, id) && !tree.gone())
+            .map(|(_, tree)| tree.clone())
+            .collect()
     }
 
     /// The app is closing. What was running is picked up on the next start,
     /// so no agent counts as stopped by the user.
     fn halt_all(&mut self) {
+        self.closing = true;
         let running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
         for (pi, id) in running {
             self.halt(pi, id, Halt::App);
@@ -3864,6 +3903,9 @@ impl App {
     /// Starts a turn for every free agent that has messages waiting.
     /// An interrupted agent (`steered`) goes first and never waits.
     fn pump(&mut self, pi: usize, steered: Option<AgentId>) -> Task<Message> {
+        if self.closing {
+            return Task::none();
+        }
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -4004,10 +4046,18 @@ impl App {
                 mcp: pass.as_ref().map(mcp::Pass::attach),
             };
             let tree = Tree::default();
-            let (task, handle) = Task::run(runner::run(request, tree.clone()), move |event| {
-                Message::Run(pi, id, number, event)
-            })
-            .abortable();
+            // An earlier turn of this agent may still be ending, in the same
+            // folder and chat session. This one starts after it.
+            let earlier: Vec<Tree> = self
+                .ending
+                .iter()
+                .filter(|(key, _)| *key == (pi, id))
+                .map(|(_, tree)| tree.clone())
+                .collect();
+            let run_tree = tree.clone();
+            let events = runner::tree::after(earlier, move || runner::run(request, run_tree));
+            let (task, handle) =
+                Task::run(events, move |event| Message::Run(pi, id, number, event)).abortable();
             project.agents[index].unsent = Some((notes, mail));
             self.turns.insert(
                 (pi, id),
@@ -4870,6 +4920,15 @@ impl App {
         }
         // The user's Undo wins over a running turn.
         self.halt(pi, lead, Halt::App);
+        // Its folder can only be removed once its processes are gone.
+        let earlier = self.ending_of(pi, lead);
+        if !earlier.is_empty() {
+            // It stays busy meanwhile, so no new turn starts in its folder.
+            let key = self.state.projects[pi].key;
+            return Task::perform(runner::tree::ended(earlier), move |()| {
+                Message::UndoAfter(key, lead)
+            });
+        }
         let shared = self.state.projects.iter().enumerate().any(|(other, p)| {
             p.repos
                 .iter()
@@ -5191,11 +5250,19 @@ impl App {
                 }
             }
             None => {
-                if let Some(repo) = project.repos.get(repo) {
-                    let remove = github::remove_worktree(repo.path.clone(), worktree);
+                let path = project.repos.get(repo).map(|repo| repo.path.clone());
+                self.ship_card(pi, card_id);
+                if let Some(path) = path {
+                    // A folder a process is still in cannot be removed.
+                    let mut earlier = self.ending_of(pi, worker);
+                    // The reviewer works in the same folder.
+                    earlier.extend(self.reviews.ending_of(pi, card_id));
+                    let remove = async move {
+                        runner::tree::ended(earlier).await;
+                        github::remove_worktree(path, worktree).await;
+                    };
                     tasks.push(Task::future(remove).discard());
                 }
-                self.ship_card(pi, card_id);
             }
         }
         tasks.push(self.after_change(pi));
@@ -5267,6 +5334,8 @@ impl App {
         shipped.sort();
         let old: Vec<u64> = shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
         project.cards.retain(|c| !old.contains(&c.id));
+        // The worker's folder is removed by the caller, after `ending_of`
+        // says its tree is gone; nothing else here touches a folder.
         self.halt(pi, worker, Halt::App);
         if !closed && self.selected == Some(worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
@@ -5295,11 +5364,22 @@ impl App {
         let card: Card = project.cards.remove(position);
         self.reviews.abort(pi, card.id);
         project.agents.retain(|a| a.id != card.worker);
+        // No folder is removed here: the branch and its worktree are left as
+        // they are, and agent ids are never used again, so nothing starts in
+        // them. The stopped tree is listed in `ending` until it is gone.
         self.halt(pi, card.worker, Halt::App);
         if self.selected == Some(card.worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
         }
     }
+}
+
+/// Closes the window once the stopped agents are gone: on macOS and Linux
+/// they would otherwise be left running.
+fn exit_when_ended() -> Task<Message> {
+    Task::future(runner::tree::all_ended())
+        .discard()
+        .chain(iced::exit())
 }
 
 /// What was found about a card whose pull request merged.
@@ -5383,6 +5463,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
     }
 
     let mut project = Project {
+        key: model::fresh_key(),
         name,
         repos,
         agents: Vec::new(),
@@ -5980,7 +6061,7 @@ pub(crate) mod tests {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        store::TEST_FOLDER.with(|folder| *folder.borrow_mut() = Some(own));
+        store::TEST_FOLDER.with(|folder| *folder.borrow_mut() = Some(store::TestFolder(own)));
         let mut app = App::boot().0;
         // Start empty.
         app.state = Default::default();
@@ -6947,6 +7028,106 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn undo_after_a_stop_finds_its_project_by_key() {
+        let (mut app, root, chief) = repo_app("key", model::Mode::Autopilot);
+        ask_for_repo(&mut app, chief);
+        let lead = added_lead(&app).unwrap();
+        let key = app.state.projects[0].key;
+        // Another project in front: the index of ours changed.
+        let mut other = demo::state().projects.remove(0);
+        other.key = key + 1;
+        app.state.projects.insert(0, other);
+        app.state.current = Some(0);
+        let repos = app.state.projects[1].repos.len();
+        let _ = app.update(Message::UndoAfter(key, lead));
+        assert_eq!(app.state.projects[1].repos.len(), repos - 1);
+        assert_eq!(app.state.current, Some(0));
+        // Deleted meanwhile: nothing happens, nothing panics.
+        app.state.projects.clear();
+        app.state.current = None;
+        let _ = app.update(Message::UndoAfter(key, lead));
+        assert!(app.state.projects.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_project_cannot_go_while_a_stop_is_ending() {
+        use runner::tree::tests::{runtime, started};
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let _ = app.update(Message::OpenSettings);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        let _ = app.answer(id, "go");
+        let tree = app.turns[&(0, id)].tree.clone();
+        runtime().block_on(started(&tree));
+        app.halt(0, id, Halt::App);
+        let projects = app.state.projects.len();
+        // A stop that has not ended yet.
+        let other = Tree::default();
+        let _stop = runner::tree::pretend_stopping(&other);
+        app.ending.push(((0, id), other));
+        app.delete_project();
+        assert_eq!(app.state.projects.len(), projects);
+        assert!(app.settings.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn a_removed_card_leaves_its_worker_ending_in_the_list() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let card = app.state.projects[0].cards[0].clone();
+        let worker = card.worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(worker, "go");
+        let tree = app.turns[&(0, worker)].tree.clone();
+        runner::tree::tests::runtime().block_on(runner::tree::tests::started(&tree));
+        app.demo = false;
+        let _ = app.dismiss(0, card.id);
+        assert!(app.state.projects[0].agent(worker).is_none());
+        assert!(!app.turns.contains_key(&(0, worker)));
+        let listed = app
+            .ending
+            .iter()
+            .any(|((pi, id), _)| (*pi, *id) == (0, worker));
+        assert!(listed);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(app.ending_of(0, worker)));
+        assert!(tree.gone());
+    }
+
+    #[test]
+    fn pump_does_not_restart_what_the_user_stopped() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        let _ = app.answer(id, "go");
+        app.demo = false;
+        let _ = app.update(Message::Stop(id));
+        // Autopilot and the heartbeat ask directly, with mail waiting.
+        app.state.projects[0].deliver(id, "user", "again?");
+        let _ = app.pump(0, None);
+        let _ = app.pump(0, Some(id));
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        let ending = app.ending_of(0, id);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+    }
+
+    #[test]
     fn the_first_output_of_a_turn_is_timed_once() {
         let mut app = test_app();
         app.demo = true;
@@ -6988,6 +7169,12 @@ pub(crate) mod tests {
             assert!(ended(&mut output).await);
         });
         assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        // Mail from the team does not wake it.
+        app.state.projects[0].deliver(id, "system", "carry on");
+        let _ = app.after_change(0);
+        assert!(!app.turns.contains_key(&(0, id)));
+        runtime().block_on(runner::tree::ended(app.ending_of(0, id)));
+        assert!(app.ending_of(0, id).is_empty());
     }
 
     #[test]
