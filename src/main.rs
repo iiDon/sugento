@@ -16,6 +16,7 @@ mod model;
 mod outbox;
 mod paste;
 mod prompts;
+mod question;
 mod queue;
 mod rename;
 mod resume;
@@ -367,6 +368,8 @@ pub enum Message {
     ChatWith(AgentId),
     /// Answer an agent that is waiting for the user, straight from its card.
     Answer(AgentId, String),
+    /// A button on a question: the agent, the question, the button.
+    Choose(AgentId, u64, usize),
     /// Try again after a failed or unfinished turn.
     Retry(AgentId),
     OpenSettings,
@@ -650,6 +653,7 @@ impl App {
         if !demo {
             for project in &mut state.projects {
                 project.refresh_cards();
+                question::adopt(project);
             }
         }
         for project in &mut state.projects {
@@ -722,6 +726,16 @@ impl App {
         }
         // For screenshots of the demo: `--popup` opens a card, `--solo` one board,
         // `--plan` the Plan page.
+        // `--ask` opens the chat of a worker with an open question.
+        if demo && std::env::args().any(|arg| arg == "--ask") {
+            let asking = app.project().and_then(|p| {
+                let mut all = p.agents.iter();
+                all.find(|a| question::pending(a).is_some()).map(|a| a.id)
+            });
+            if let Some(id) = asking {
+                app.selected = Some(id);
+            }
+        }
         if demo && std::env::args().any(|arg| arg == "--popup") {
             let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
             if let Some(id) = card {
@@ -2456,6 +2470,7 @@ impl App {
             }
             Message::Send => self.send(),
             Message::Answer(id, text) => self.answer(id, &text),
+            Message::Choose(id, question, button) => self.choose(id, question, button),
             Message::Retry(id) => self.retry(id),
             Message::Stop(id) => {
                 let Some(pi) = self.state.current else {
@@ -2503,6 +2518,7 @@ impl App {
                     worker.inbox.clear();
                     worker.activity.clear();
                     resume::user_stopped(worker);
+                    question::cancel(worker);
                     worker.push(Who::System, "Task cancelled by you. Stopped.");
                 }
                 // The lead checks whether that is safe and reports upward;
@@ -2901,6 +2917,28 @@ impl App {
             .collect()
     }
 
+    /// The user pressed a button on a question. Only the first press counts.
+    fn choose(&mut self, id: AgentId, question: u64, button: usize) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let Some(agent) = self.state.projects[pi].agent_mut(id) else {
+            return Task::none();
+        };
+        let choice = question::pending(agent)
+            .filter(|(_, open)| open.id == question)
+            .and_then(|(entry, open)| {
+                question::choices(question::text(entry), &open.options)
+                    .into_iter()
+                    .nth(button)
+            });
+        let Some(choice) = choice else {
+            return Task::none();
+        };
+        question::answer(agent, &choice.label);
+        self.answer(id, &choice.reply)
+    }
+
     /// Gives an agent a message from the user and lets it carry on.
     fn answer(&mut self, id: AgentId, text: &str) -> Task<Message> {
         let Some(pi) = self.state.current else {
@@ -2915,6 +2953,8 @@ impl App {
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
+            // A typed message answers an open question too.
+            question::answer(agent, text);
             resume::user_wrote(agent);
         }
         // An answer from the user clears "Needs you" on that worker's card.
@@ -2931,6 +2971,7 @@ impl App {
         self.stop_turn(pi, id, "Stopped by you.");
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.unsent = None;
+            question::cancel(agent);
             resume::user_stopped(agent);
         }
     }
@@ -3254,6 +3295,7 @@ impl App {
                             agent.outbox.clear();
                         }
                     } else if let Some(agent) = project.agent_mut(id) {
+                        question::cancel(agent);
                         agent.needs_user = false;
                         agent.push(Who::System, format!("The turn failed: {error}"));
                         agent.error = error;
@@ -3306,7 +3348,7 @@ impl App {
             match action {
                 Action::Tell { to, text } => {
                     if to.trim().eq_ignore_ascii_case("user") {
-                        ask_user(project, from, &text);
+                        ask_user(project, from, &text, Vec::new());
                         continue;
                     }
                     match project.resolve(&to) {
@@ -3333,7 +3375,7 @@ impl App {
                         self.note_pulse(pi, from, parent);
                     }
                 }
-                Action::AskUser { text } => ask_user(project, from, &text),
+                Action::AskUser { text, options } => ask_user(project, from, &text, options),
                 Action::Done { summary } => {
                     if let Role::Worker { card, .. } = role {
                         if let Some(item) = project.cards.iter_mut().find(|c| c.id == card) {
@@ -3853,10 +3895,11 @@ fn agent_note(project: &mut Project, id: AgentId, text: &str) {
 }
 
 /// An agent needs a human decision: light it up and move its card.
-fn ask_user(project: &mut Project, id: AgentId, text: &str) {
+fn ask_user(project: &mut Project, id: AgentId, text: &str, options: Vec<String>) {
+    let question = project.next();
     if let Some(agent) = project.agent_mut(id) {
         agent.needs_user = true;
-        agent.push(Who::Agent, format!("Needs you: {text}"));
+        question::ask(agent, question, text, options);
     }
     for card in project.cards.iter_mut().filter(|c| c.worker == id) {
         card.needs_user = true;
