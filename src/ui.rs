@@ -192,16 +192,17 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
         Role::Chief => {
             let chief = project.chief_spec.label();
             let picked: Vec<String> = project.worker_specs.iter().map(|s| s.label()).collect();
+            let team: Vec<String> = [chief.clone()].into_iter().chain(picked.clone()).collect();
             controls = controls
                 .push(field(
                     "Model of the orchestrator and team leads",
                     "",
-                    model_picker(app, false, vec![chief.clone()], Message::QuickChief).into(),
+                    model_picker(app, false, vec![chief.clone()], &team, Message::QuickChief).into(),
                 ))
                 .push(field(
                     "Worker models",
                     "",
-                    model_picker(app, true, picked.clone(), Message::QuickWorker).into(),
+                    model_picker(app, true, picked.clone(), &team, Message::QuickWorker).into(),
                 ))
                 .push(setting(
                     "Workers at the same time",
@@ -5035,21 +5036,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         repos = repos.push(text(error).size(12).color(RED));
     }
 
-    let mut save_row = row![
-        button(text("Save").size(13).font(bold()))
-            .padding([8, 18])
-            .style(solid(VIOLET))
-            .on_press(Message::SaveSettings)
-    ]
-    .spacing(12)
-    .align_y(Center);
-    if settings.saved {
-        save_row = save_row.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
-    }
-    if let Some(error) = &settings.error {
-        save_row = save_row.push(text(error).size(12).color(RED));
-    }
-
     let mut lanes = Column::new().spacing(8);
     for (index, lane) in project.columns.iter().enumerate() {
         lanes = lanes.push(
@@ -5082,10 +5068,15 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     } else {
         "Remove project"
     };
+    let team: Vec<String> = std::iter::once(&*settings.chief)
+        .chain(settings.workers.split(','))
+        .map(|m| m.trim().to_owned())
+        .collect();
     let chief_chips = model_picker(
         app,
         false,
         vec![settings.chief.trim().to_owned()],
+        &team,
         Message::PickChief,
     );
     let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
@@ -5093,6 +5084,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         app,
         true,
         picked.iter().map(|s| s.to_string()).collect(),
+        &team,
         Message::ToggleWorker,
     );
 
@@ -5196,21 +5188,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Pick one or more, from any company. Team leads choose one per task.",
                 worker_chips.into(),
             ),
-            field(
-                "Something else",
-                "Type any model as tool:model, such as claude:opus or gemini:pro. Several workers are separated by commas.",
-                column![
-                    text_field("claude:fable", &settings.chief, Message::SetChief),
-                    text_field(
-                        "claude:haiku, claude:sonnet",
-                        &settings.workers,
-                        Message::SetWorkers
-                    ),
-                    save_row,
-                ]
-                .spacing(8)
-                .into(),
-            ),
             setting(
                 "Self-fix tries",
                 "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
@@ -5311,13 +5288,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     ]
     .spacing(18)
     .max_width(720);
-    if page != 1 {
-        if settings.saved {
-            content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
-        }
-        if let Some(error) = &settings.error {
-            content = content.push(text(error).size(12).color(RED));
-        }
+    if settings.saved {
+        content = content.push(fact(Icon::CheckCircle, "Saved".into(), GREEN));
+    }
+    if let Some(error) = &settings.error {
+        content = content.push(text(error).size(12).color(RED));
     }
     let content = content.push(body.spacing(16));
 
@@ -5420,6 +5395,9 @@ fn model_picker<'a>(
     app: &'a App,
     many: bool,
     picked: Vec<String>,
+    // Every model of the team: those not in the catalog were typed in an
+    // older version, and are listed too.
+    team: &[String],
     pick: fn(String) -> Message,
 ) -> El<'a> {
     let chosen: Vec<(String, ModelSpec)> = picked
@@ -5457,13 +5435,12 @@ fn model_picker<'a>(
     for (key, provider, offers) in CATALOG.iter() {
         let tool = app.tools.iter().find(|t| t.key == *key);
         let usable = tool.is_some_and(|t| t.state.ready());
-        let found: Vec<(&Offer, ModelSpec)> = offers
-            .iter()
-            .filter_map(|o| ModelSpec::parse(o.spec).map(|spec| (o, spec)))
-            .filter(|(o, spec)| {
+        let found: Vec<(ModelSpec, &str, usize, usize)> = listed(*provider, offers, team)
+            .into_iter()
+            .filter(|(spec, ..)| {
                 words.is_empty()
                     || words::full_model(spec).to_lowercase().contains(&words)
-                    || o.spec.contains(words.as_str())
+                    || spec.label().to_lowercase().contains(&words)
             })
             .collect();
         if found.is_empty() {
@@ -5488,7 +5465,7 @@ fn model_picker<'a>(
             )
             .padding([6, 10]),
         );
-        for (offered, spec) in found {
+        for (spec, about, speed, cost) in found {
             shown += 1;
             let current = chosen.iter().find(|(_, c)| c.same_model(&spec));
             let on = current.is_some();
@@ -5498,14 +5475,12 @@ fn model_picker<'a>(
                     .font(bold())
                     .color(if usable { TEXT } else { MUTED })
                     .width(110),
-                text(offered.about).size(12).color(MUTED).width(Fill),
+                text(about).size(12).color(MUTED).width(Fill),
             ]
             .spacing(10)
             .align_y(Center);
-            if offered.speed > 0 {
-                face = face
-                    .push(rating("Speed", offered.speed))
-                    .push(rating("Cost", offered.cost));
+            if speed > 0 {
+                face = face.push(rating("Speed", speed)).push(rating("Cost", cost));
             }
             face = face.push(
                 container(if on {
@@ -5519,7 +5494,7 @@ fn model_picker<'a>(
             // model is only ever replaced.
             let clicked = match current {
                 Some((stored, _)) => stored.clone(),
-                None => offered.spec.to_owned(),
+                None => spec.label(),
             };
             models = models.push(
                 button(face)
@@ -5555,6 +5530,29 @@ fn model_picker<'a>(
     ]
     .spacing(10)
     .into()
+}
+
+/// What a tool's group lists: the catalog, then the team's other models of
+/// that tool, as (model, what it is good at, speed, cost).
+fn listed(
+    provider: Provider,
+    offers: &'static [Offer],
+    team: &[String],
+) -> Vec<(ModelSpec, &'static str, usize, usize)> {
+    let mut list: Vec<(ModelSpec, &'static str, usize, usize)> = offers
+        .iter()
+        .filter_map(|o| Some((ModelSpec::parse(o.spec)?, o.about, o.speed, o.cost)))
+        .collect();
+    for spec in team.iter().filter_map(|raw| ModelSpec::parse(raw)) {
+        if spec.provider == provider && !list.iter().any(|(known, ..)| known.same_model(&spec)) {
+            let plain = ModelSpec {
+                effort: String::new(),
+                ..spec
+            };
+            list.push((plain, "Added by hand earlier", 0, 0));
+        }
+    }
+    list
 }
 
 /// How hard the picked model thinks. "Default" leaves it to the tool.
@@ -5788,10 +5786,15 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 "Build your team",
                 "Your smartest model plans and manages. Cheaper, faster models do the tasks. They can come from different tools.",
             ));
+            let team: Vec<String> = std::iter::once(&*form.chief)
+                .chain(form.workers.split(','))
+                .map(|m| m.trim().to_owned())
+                .collect();
             let chiefs = model_picker(
                 app,
                 false,
                 vec![form.chief.trim().to_owned()],
+                &team,
                 Message::FormChief,
             );
             let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
@@ -5799,6 +5802,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 app,
                 true,
                 picked.iter().map(|s| s.to_string()).collect(),
+                &team,
                 Message::FormToggleWorker,
             );
             content = content
@@ -5817,34 +5821,6 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
                     switch(form.full_access, Message::FormToggleAccess),
                 ));
-            let advanced_label = if form.advanced {
-                "Hide custom models"
-            } else {
-                "Type a custom model"
-            };
-            content = content.push(
-                button(labeled(Icon::Settings, advanced_label, MUTED))
-                    .padding([7, 12])
-                    .style(ghost(false))
-                    .on_press(Message::FormToggleAdvanced),
-            );
-            if form.advanced {
-                content = content
-                    .push(field(
-                        "Orchestrator model",
-                        "Written as tool:model, for example claude:opus or codex:gpt-5.",
-                        text_field("claude:fable", &form.chief, Message::FormChief),
-                    ))
-                    .push(field(
-                        "Worker models",
-                        "Separated by commas.",
-                        text_field(
-                            "claude:haiku, claude:sonnet",
-                            &form.workers,
-                            Message::FormWorkers,
-                        ),
-                    ));
-            }
         }
         _ => {
             const IDEAS: [&str; 3] = [

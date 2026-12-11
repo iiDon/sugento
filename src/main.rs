@@ -330,8 +330,6 @@ pub struct Form {
     pub chief: String,
     pub workers: String,
     pub full_access: bool,
-    /// Whether the model and access settings are shown.
-    pub advanced: bool,
     pub error: Option<String>,
     /// Which setup step is on screen: tools, repos, team, first task.
     pub step: usize,
@@ -351,7 +349,6 @@ impl Default for Form {
             chief: "claude:fable".to_owned(),
             workers: "claude:haiku, claude:sonnet".to_owned(),
             full_access: false,
-            advanced: false,
             error: None,
             step: 0,
             checks: vec![setup::RepoCheck::Empty],
@@ -400,8 +397,6 @@ pub enum Message {
     SetName(String),
     SetRepoName(usize, String),
     SaveRepoName(usize),
-    SetChief(String),
-    SetWorkers(String),
     SaveSettings,
     ToggleAccess,
     SetMode(model::Mode),
@@ -441,9 +436,7 @@ pub enum Message {
     FormBrowse(usize),
     FormBrowsed(usize, Option<PathBuf>),
     FormChief(String),
-    FormWorkers(String),
     FormToggleAccess,
-    FormToggleAdvanced,
     FormCreate,
     FormCancel,
     FormStep(usize),
@@ -2313,8 +2306,6 @@ impl App {
                 self.save_settings();
                 Task::none()
             }
-            Message::SetChief(value) => self.edit_settings(|s| s.chief = value),
-            Message::SetWorkers(value) => self.edit_settings(|s| s.workers = value),
             Message::SaveSettings => {
                 self.save_settings();
                 Task::none()
@@ -2526,14 +2517,9 @@ impl App {
                 form.chief = value;
                 form.touched = true;
             }),
-            Message::FormWorkers(value) => self.edit_form(|form| {
-                form.workers = value;
-                form.touched = true;
-            }),
             Message::FormToggleAccess => {
                 self.edit_form(|form| form.full_access = !form.full_access)
             }
-            Message::FormToggleAdvanced => self.edit_form(|form| form.advanced = !form.advanced),
             Message::FormCancel => {
                 self.form = None;
                 Task::none()
@@ -2793,8 +2779,7 @@ impl App {
             .collect();
         let (Some(chief), false, false) = (chief, name.is_empty(), workers.is_empty()) else {
             settings.error = Some(
-                "Need a name, an orchestrator model like claude:fable, and at least one worker model."
-                    .to_owned(),
+                "Need a name, an orchestrator model and at least one worker model.".to_owned(),
             );
             return;
         };
@@ -4540,15 +4525,14 @@ fn build_project(form: &Form) -> Result<Project, String> {
     if repos.is_empty() {
         return Err("Add at least one repo folder.".to_owned());
     }
-    let chief_spec = ModelSpec::parse(&form.chief)
-        .ok_or("Orchestrator model must look like claude:fable or codex.")?;
+    let chief_spec = ModelSpec::parse(&form.chief).ok_or("Pick a model for the orchestrator.")?;
     let worker_specs: Vec<ModelSpec> = form
         .workers
         .split(',')
         .filter_map(ModelSpec::parse)
         .collect();
     if worker_specs.is_empty() {
-        return Err("Add at least one worker model, such as claude:haiku.".to_owned());
+        return Err("Pick at least one worker model.".to_owned());
     }
 
     let mut project = Project {
