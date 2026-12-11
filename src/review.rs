@@ -24,7 +24,6 @@ const LOOK_EVERY: u64 = 30;
 const FINDINGS_MOST: usize = 3000;
 /// How long GitHub gets to move the branch after an update was asked for.
 const UPDATE_WAIT: u64 = 120;
-const NEEDS_LABEL: &str = "Review findings";
 const CLEAN: &str = "VERDICT: CLEAN";
 const FINDINGS: &str = "VERDICT: FINDINGS";
 
@@ -54,6 +53,8 @@ pub struct Review {
     pub updating: bool,
     /// GitHub refused the merge; it is left to the user.
     pub refused: bool,
+    /// Findings came back and no fix try was left.
+    pub spent: bool,
     /// Unix seconds before which nothing new is started: after a usage limit
     /// or while an update is on its way.
     pub wait_until: u64,
@@ -68,8 +69,10 @@ impl Review {
             _ if self.running => "Reviewing",
             Verdict::None => "",
             Verdict::Clean => "Review: clean",
+            // The important words come first: a narrow card cuts the end.
+            Verdict::Findings if self.spent => "Check it: not fixed",
             Verdict::Findings => "Review: findings",
-            Verdict::Failed => "Review failed",
+            Verdict::Failed => "Check it: review failed",
         }
     }
 }
@@ -222,8 +225,7 @@ pub fn verdict(reply: &str) -> (Verdict, String) {
 /// left. A card the user stopped gets nothing and uses no try.
 pub fn fix_task(card: &mut Card, max_fix: u32, found: &str) -> Option<String> {
     if card.fix_attempts >= max_fix {
-        card.needs_user = true;
-        card.needs_label = NEEDS_LABEL.to_owned();
+        card.review.spent = true;
         return None;
     }
     card.fix_attempts += 1;
@@ -632,16 +634,16 @@ impl App {
                 card.review.head.clear();
                 card.review.wait_until = resume::retry_at(limit.reset, at);
             } else {
-                card.review.verdict = Verdict::Failed;
-                self.notice = Some(format!("Review of #{} failed: {error}", card.review.pr));
+                self.review_failed(pi, card_id, &error);
             }
             return;
         }
         let (found, rest) = verdict(reply);
-        card.review.verdict = found;
-        if found == Verdict::Clean && card.needs_label == NEEDS_LABEL {
-            card.needs_user = false;
+        if found == Verdict::Failed {
+            self.review_failed(pi, card_id, "the reviewer gave no clear verdict");
+            return;
         }
+        card.review.verdict = found;
         let (author, repo, pr) = (card.worker, card.repo, card.review.pr);
         let stopped = project.agent(author).is_none_or(|a| a.stopped_by_user);
         if found != Verdict::Findings || stopped || broken {
@@ -661,6 +663,26 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A review that crashed or gave no verdict is never taken as clean. The
+    /// user is told on the card, in the author's chat and at the top.
+    fn review_failed(&mut self, pi: usize, card_id: u64, why: &str) {
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        let Some(card) = project.cards.iter_mut().find(|c| c.id == card_id) else {
+            return;
+        };
+        card.review.verdict = Verdict::Failed;
+        let (author, pr) = (card.worker, card.review.pr);
+        let text = format!(
+            "The review of pull request #{pr} failed: {why}. It was not merged. Check it yourself, or push a new commit to have it reviewed again."
+        );
+        if let Some(agent) = project.agent_mut(author) {
+            agent.push(Who::System, text.clone());
+        }
+        self.notice = Some(text);
     }
 
     /// The user stopped an agent: reviews of its pull requests end too, and
@@ -952,9 +974,30 @@ mod tests {
         assert_eq!(app.state.projects[0].cards[0].fix_attempts, 3);
         assert_eq!(mail(&app), 1);
         app.finish_review(0, 100, "Still broken.\nVERDICT: FINDINGS", None);
+        // The words stay after the board is worked out again.
+        app.state.projects[0].refresh_cards();
         let card = &app.state.projects[0].cards[0];
-        assert_eq!((card.fix_attempts, card.needs_user), (3, true));
+        assert_eq!(card.fix_attempts, 3);
+        assert_eq!(card.review.word(), "Check it: not fixed");
         assert_eq!(mail(&app), 1);
+    }
+
+    #[test]
+    fn a_failed_review_tells_the_user() {
+        let crashed = ("", Some("the tool crashed".to_owned()));
+        for (reply, error) in [("Looks fine to me.", None), crashed] {
+            let mut app = app(1);
+            app.state.projects[0].cards[0].review = clean();
+            app.finish_review(0, 100, reply, error);
+            app.state.projects[0].refresh_cards();
+            let project = &app.state.projects[0];
+            let card = &project.cards[0];
+            assert_eq!(card.review.word(), "Check it: review failed");
+            assert!(app.notice.as_ref().unwrap().contains("Check it yourself"));
+            let chat = &project.agent(200).unwrap().transcript;
+            assert!(chat.last().unwrap().text.contains("It was not merged"));
+            assert_eq!(auto(&card.review, &facts("a")), Step::Nothing);
+        }
     }
 
     #[test]
