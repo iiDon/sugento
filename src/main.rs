@@ -3854,7 +3854,11 @@ pub(crate) mod tests {
             let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));
             unsafe { std::env::set_var("SUGENTO_HOME", &home) };
         });
-        App::boot().0
+        let mut app = App::boot().0;
+        // Other tests save to the same folder: always start empty.
+        app.state = Default::default();
+        app.selected = None;
+        app
     }
 
     /// An app with the demo's chief and leads, one queued task and no cards.

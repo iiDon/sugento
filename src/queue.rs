@@ -165,10 +165,12 @@ fn slots(project: &Project) -> Slots {
                 .cards
                 .iter()
                 .any(|c| c.id == card && setup_failed(project, c));
-            let holds = agent.busy || !agent.ready || !agent.inbox.is_empty();
+            // Mail waiting for a stopped worker runs nothing, so it holds no slot.
+            let mail = !agent.inbox.is_empty() && !agent.stopped_by_user;
+            let holds = agent.busy || !agent.ready || mail;
             // Nor does one that gave up on a usage limit and waits for the user.
             // A pause that ends by itself keeps its slot.
-            let gave_up = agent.needs_user && agent.resume.paused();
+            let gave_up = agent.needs_user && agent.resume.paused_until > crate::model::now();
             (holds && !failed && !gave_up).then_some(repo)
         })
         .collect();
@@ -611,6 +613,11 @@ mod tests {
         worker.resume.paused_until = u64::MAX;
         assert_eq!(slots(&project).total, 0);
         project.agents[0].needs_user = true;
+        assert_eq!(slots(&project).total, 1);
+        // So does one the user stopped, whatever mail waits for it.
+        let worker = &mut project.agents[0];
+        worker.needs_user = false;
+        crate::resume::user_stopped(worker);
         assert_eq!(slots(&project).total, 1);
     }
 
