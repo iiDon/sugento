@@ -679,7 +679,7 @@ pub struct App {
     board_at: iced::widget::scrollable::AbsoluteOffset,
     /// What the middle showed at the last tick; when it changes, the board
     /// view goes back to its resting place.
-    view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool)>,
+    view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool, bool)>,
     /// The column every card was in at the last look, to notice moves.
     seen: HashMap<(usize, u64), u64>,
     /// Columns that are coming, going or moving.
@@ -1831,6 +1831,8 @@ impl App {
                     self.page == Page::Board,
                     self.settings.is_some(),
                     self.form.is_some(),
+                    // The board appears when the columns are set up.
+                    self.project().is_some_and(|p| p.columns.is_empty()),
                 ));
                 // `--demo --fit` presses the Fit button by itself once the
                 // window has settled (used for recordings).

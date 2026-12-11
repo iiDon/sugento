@@ -94,14 +94,9 @@ pub(super) fn lanes<'a>(
             lane
         })
         .collect();
-    // A board that is complete fills its room; one that is still building
-    // itself is only as wide as what has grown.
-    let total = if lanes.iter().all(|l| l.grow >= 1.0) {
-        width
-    } else {
-        (x - 1.0).max(0.0)
-    };
-    (lanes, total)
+    // The board keeps its full width while columns grow inside it, so the
+    // map above it does not jump.
+    (lanes, width)
 }
 
 /// A column's content as it comes, goes or moves: clipped to what has grown,
