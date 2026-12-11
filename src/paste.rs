@@ -115,6 +115,33 @@ pub fn with_images(text: &str, paths: &[PathBuf]) -> String {
     }
 }
 
+/// Splits a sent message into its text and the image paths on its last lines.
+pub fn split_attached(words: &str) -> (&str, Vec<&str>) {
+    let mut text = words;
+    let mut paths = Vec::new();
+    while let Some((before, last)) = text.rsplit_once('\n').or(Some(("", text))) {
+        let Some(path) = last.strip_prefix("Attached image: ") else {
+            break;
+        };
+        paths.push(path);
+        text = before;
+        if before.is_empty() {
+            break;
+        }
+    }
+    paths.reverse();
+    (text.trim_end(), paths)
+}
+
+/// Whether `path` is one of the app's own saved images, so a click may open it.
+pub fn is_saved_image(path: &Path, folder: &Path) -> bool {
+    path.parent() == Some(folder)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("image-") && name.ends_with(".png"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +171,29 @@ mod tests {
             with_images("Hello", &two),
             "Hello\n\nAttached image: a.png\nAttached image: b.png"
         );
+    }
+
+    #[test]
+    fn sent_text_is_split_from_its_image_lines() {
+        let (text, paths) = split_attached("Hello\n\nAttached image: a.png\nAttached image: b.png");
+        assert_eq!((text, paths), ("Hello", vec!["a.png", "b.png"]));
+        let (text, paths) = split_attached("Attached image: a.png");
+        assert_eq!((text, paths), ("", vec!["a.png"]));
+        let (text, paths) = split_attached("Just words\nAttached image: in the middle\nmore");
+        assert_eq!(
+            (text, paths.len()),
+            ("Just words\nAttached image: in the middle\nmore", 0)
+        );
+    }
+
+    #[test]
+    fn only_saved_images_in_the_folder_may_open() {
+        let folder = Path::new("data/images");
+        assert!(is_saved_image(&folder.join("image-1-0.png"), folder));
+        assert!(!is_saved_image(Path::new("data/secret.exe"), folder));
+        assert!(!is_saved_image(
+            &folder.join("..").join("image-1.png"),
+            folder
+        ));
     }
 }

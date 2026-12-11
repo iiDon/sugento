@@ -914,3 +914,76 @@ fn sending_to_a_lead_keeps_the_open_card_thread() {
         1
     );
 }
+
+/// A sent message shows its images as thumbnails, not as "Attached image"
+/// lines. Saves snapshots when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn sent_images_show_as_thumbnails() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    let pic = crate::paste::sample();
+    let path = "C:/data/images/image-1-0.png";
+    app.sent_thumbs.insert(path.to_owned(), pic.thumb.clone());
+    let project = &mut app.state.projects[0];
+    project.agents[1].transcript.clear();
+    project.agents[1].push(
+        model::Who::User,
+        &format!(
+            "Look at this\n\nAttached image: {path}\nAttached image: C:/data/images/image-2-0.png"
+        ),
+    );
+    app.selected = Some(lead);
+    app.images.push(pic);
+    let size = iced::Size::new(1024.0, 768.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    // The path lines are gone; the second image has no small copy, so a chip.
+    assert!(screen.find("Image 2").is_ok(), "chip for the unknown image");
+    assert!(
+        screen
+            .find(|c: Candidate<'_>| match c {
+                Candidate::Text { content, .. } => content.contains("Attached image").then_some(()),
+                _ => None,
+            })
+            .is_err()
+    );
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join("thumbs-sent-and-box"))
+            .expect("save the image");
+    }
+    // A click on the chip asks the app to open that file.
+    screen.click("Image 2").expect("click the chip");
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::OpenImage(p) if p.ends_with("image-2-0.png")))
+    );
+}
+
+/// More evidence for the same feature: a narrow window, and an image sent
+/// without any text.
+#[test]
+fn sent_images_more_snapshots() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    let pic = crate::paste::sample();
+    let path = "C:/data/images/image-1-0.png";
+    app.sent_thumbs.insert(path.to_owned(), pic.thumb);
+    let agent = &mut app.state.projects[0].agents[1];
+    agent.transcript.clear();
+    agent.push(model::Who::User, &format!("Attached image: {path}"));
+    app.selected = Some(lead);
+    for (name, size) in [
+        ("thumbs-only-image", iced::Size::new(1024.0, 768.0)),
+        ("thumbs-narrow", iced::Size::new(760.0, 600.0)),
+    ] {
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    }
+}

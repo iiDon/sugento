@@ -736,6 +736,7 @@ pub fn log<'a>(
                 let look = Look {
                     project,
                     texts: &view.texts,
+                    thumbs: &app.sent_thumbs,
                     stacked: above.is_some_and(|above| stacks(above, said)),
                     quote,
                     open: opened(key),

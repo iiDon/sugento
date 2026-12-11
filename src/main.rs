@@ -740,6 +740,8 @@ pub enum Message {
     PasteText(Option<String>),
     /// Take an attached image out of the message box.
     RemoveImage(usize),
+    /// Open a sent image in the system's viewer.
+    OpenImage(String),
     Stop(AgentId),
     /// An event from a turn: project, agent, turn number.
     Run(usize, AgentId, u64, RunEvent),
@@ -781,6 +783,8 @@ pub struct App {
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
+    /// Small pictures of the images sent in this run, by saved path.
+    pub sent_thumbs: HashMap<String, iced::widget::image::Handle>,
     /// Groups of steps in the chat that the user unfolded: the agent and
     /// the place of the group's first step.
     pub steps_open: std::collections::HashSet<(AgentId, usize)>,
@@ -951,6 +955,7 @@ impl App {
             thread_project: 0,
             escaped: None,
             images: Vec::new(),
+            sent_thumbs: HashMap::new(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
             notice: None,
@@ -2197,6 +2202,7 @@ impl App {
                     | Message::PasteKey
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
+                    | Message::OpenImage(_)
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
                     | Message::ChatMeasured(..)
@@ -3154,6 +3160,24 @@ impl App {
                 self.update(Message::Edit(Action::Edit(Edit::Paste(text.into()))))
             }
             Message::PasteText(None) => Task::none(),
+            Message::OpenImage(path) => {
+                let path = PathBuf::from(path);
+                let saved = store::folder()
+                    .is_some_and(|folder| paste::is_saved_image(&path, &folder.join("images")));
+                if saved && path.is_file() {
+                    let mut shell = std::process::Command::new(if cfg!(windows) {
+                        "explorer"
+                    } else if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    });
+                    if shell.arg(&path).spawn().is_err() {
+                        self.notice = Some("Could not open the image.".to_owned());
+                    }
+                }
+                Task::none()
+            }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {
                     self.images.remove(index);
@@ -3725,6 +3749,10 @@ impl App {
                     let _ = self.apply_message(Message::OpenThread(model::Thread::General));
                 }
                 let text = paste::with_images(&text, &paths);
+                for (path, image) in paths.iter().zip(&self.images) {
+                    self.sent_thumbs
+                        .insert(path.display().to_string(), image.thumb.clone());
+                }
                 self.images.clear();
                 self.input.clear();
                 if let Some(id) = self.selected {
