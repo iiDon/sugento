@@ -111,7 +111,9 @@ fn found(project: &Project, repo: usize, prs: &[PrInfo], now: u64) -> Vec<(u64, 
                 }
             }
             // The board already gave up waiting for a pull request.
+            // Not about a worker the user stopped: they know.
             None if idle
+                && !worker.stopped_by_user
                 && card.pr.is_none()
                 && !card.needs_user
                 && card.column == Column::NeedsYou
@@ -298,6 +300,19 @@ mod tests {
         after_poll(&mut project, 0, &failing, 1000);
         after_poll(&mut project, 0, &failing, 1000);
         told(&project, &["PR #12: checks still fail after 3 fix tries"]);
+    }
+
+    #[test]
+    fn a_worker_the_user_stopped_is_not_reported_as_without_a_pr() {
+        let mut project = project();
+        project.cards[0].column = Column::NeedsYou;
+        crate::resume::user_stopped(&mut project.agents[2]);
+        after_poll(&mut project, 0, &[], 3000);
+        told(&project, &[]);
+        // Once the user writes, it counts again.
+        crate::resume::user_wrote(&mut project.agents[2]);
+        after_poll(&mut project, 0, &[], 3000);
+        told(&project, &["worker:7 ended its turn without a PR"]);
     }
 
     #[test]

@@ -127,6 +127,10 @@ pub struct Agent {
     /// The message being written right now, shown while it streams in.
     #[serde(skip)]
     pub live: String,
+    /// The user pressed Stop or cancelled its task. Nothing starts it again
+    /// but a message from the user; see `resume::may_start`.
+    #[serde(default)]
+    pub stopped_by_user: bool,
     #[serde(default)]
     pub resume: crate::resume::Resume,
 }
@@ -150,6 +154,7 @@ impl Agent {
             activity: String::new(),
             turn_text: String::new(),
             live: String::new(),
+            stopped_by_user: false,
             resume: Default::default(),
         }
     }
@@ -454,7 +459,9 @@ impl Project {
         let agents = &self.agents;
         for card in &mut self.cards {
             let worker = agents.iter().find(|a| a.id == card.worker);
-            let busy = worker.is_some_and(|a| a.busy || !a.inbox.is_empty());
+            // Mail waiting for a stopped worker is not work: nothing runs it.
+            let busy =
+                worker.is_some_and(|a| a.busy || (!a.inbox.is_empty() && !a.stopped_by_user));
             let (column, label) = if card.merged {
                 (Column::Shipped, "Merged".to_owned())
             } else if card.needs_user {
