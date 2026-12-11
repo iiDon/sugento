@@ -691,6 +691,10 @@ pub struct App {
     demo: bool,
     /// The MCP server, when it is switched on (`SUGENTO_MCP=1`).
     mcp: Option<mcp::Server>,
+    /// The last save did not reach the disk.
+    save_failed: std::cell::Cell<bool>,
+    /// Agents woken to use their tools, so that is not done twice in a row.
+    nudged: std::collections::HashSet<(usize, AgentId)>,
 }
 
 impl App {
@@ -781,6 +785,8 @@ impl App {
             looking: false,
             demo,
             mcp: None,
+            save_failed: Default::default(),
+            nudged: Default::default(),
         };
         // Before any turn starts, so each one gets its tools.
         let serving = app.start_mcp();
@@ -1021,7 +1027,7 @@ impl App {
 
     fn save(&self) {
         if !self.demo {
-            store::save(&self.state);
+            self.save_failed.set(!store::save(&self.state));
         }
     }
 
@@ -3509,7 +3515,8 @@ impl App {
                     continue;
                 }
             }
-            let (preamble, instructions) = instructions_for(project, agent);
+            let tools = self.mcp.is_some() && agent.spec.provider == Provider::Claude;
+            let (preamble, instructions) = instructions_for(project, agent, tools);
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
             let notes: Vec<String> = agent.notes.drain(..).collect();
@@ -3544,7 +3551,10 @@ impl App {
                 agent: id,
                 turn: number,
             };
-            let pass = match server.map(|server| server.pass(owner)).transpose() {
+            let pass = match server
+                .map(|server| server.pass(owner, agent.role.clone()))
+                .transpose()
+            {
                 Ok(pass) => pass,
                 Err(error) => {
                     self.notice = Some(format!("{} runs without tools: {error}", agent.name));
@@ -3574,6 +3584,9 @@ impl App {
                     tree,
                     instructions,
                     pass,
+                    connected: false,
+                    used: Vec::new(),
+                    answers: HashMap::new(),
                 },
             );
             tasks.push(task);
@@ -3628,6 +3641,18 @@ impl App {
                 }
                 Task::none()
             }
+            RunEvent::Tools(connected) => {
+                if turn.pass.is_some() {
+                    turn.connected = connected;
+                    if !connected {
+                        self.notice = Some(format!(
+                            "{}: Sugento's tools did not connect; the action block is used.",
+                            agent.name
+                        ));
+                    }
+                }
+                Task::none()
+            }
             RunEvent::Delta(piece) => {
                 agent.live.push_str(&piece);
                 Task::none()
@@ -3637,7 +3662,8 @@ impl App {
                 agent.turn_text.push_str(&text);
                 agent.turn_text.push('\n');
                 let clean = actions::strip(&text);
-                let chips = actions::chips(&text);
+                let connected = turn.connected;
+                let chips = actions::chips(&text, |a| by_block(connected, a));
                 if !clean.is_empty() || !chips.is_empty() {
                     let reply_to = agent.answering();
                     agent.push(Who::Agent, clean);
@@ -3650,13 +3676,18 @@ impl App {
                 // Steps show while the agent works. The end of the turn does
                 // them again, in order, and reports what was refused.
                 for action in actions::parse(&text).0 {
+                    if !by_block(connected, &action) {
+                        continue;
+                    }
                     let _ = card_design::apply(project, id, &action);
                 }
                 let Some(agent) = project.agent_mut(id) else {
                     return Task::none();
                 };
                 // Save its actions at once; they are carried out when the turn ends.
-                let stored = agent.outbox.store(actions::parse_calls(&agent.turn_text).0);
+                let mut calls = actions::parse_calls(&agent.turn_text).0;
+                calls.retain(|(_, action)| by_block(connected, action));
+                let stored = agent.outbox.store(calls);
                 project.refresh_cards();
                 if stored {
                     self.save();
@@ -3685,7 +3716,9 @@ impl App {
                 let mut broke = None;
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
-                self.turns.remove(&(pi, id));
+                let turn = self.turns.remove(&(pi, id));
+                let connected = turn.as_ref().is_some_and(|t| t.connected);
+                let used = turn.map(|t| t.used).unwrap_or_default();
                 if let Some(error) = error {
                     if resume::failed(project, id, &error) {
                         // The retry asks for these again.
@@ -3707,9 +3740,25 @@ impl App {
                 } else {
                     resume::succeeded(project, id);
                 }
-                let (calls, problems) = actions::parse_calls(&text);
+                let (mut calls, problems) = actions::parse_calls(&text);
+                // Left undone because the turn had tools, and not done
+                // through them either: wake the agent to use them.
+                let missed = calls.iter().any(|(_, action)| {
+                    !by_block(connected, action) && !used.contains(&Verb::of(action))
+                });
+                calls.retain(|(_, action)| by_block(connected, action));
+                if !missed {
+                    self.nudged.remove(&(pi, id));
+                } else {
+                    let wake = broke.is_none() && self.nudged.insert((pi, id));
+                    agent_note(project, id, NOT_BY_BLOCK);
+                    if wake && let Some(agent) = project.agent_mut(id) {
+                        agent.inbox.extend(agent.notes.pop());
+                    }
+                }
                 // Showing steps is no last word.
                 let silent = broke.is_none()
+                    && used.is_empty()
                     && calls.iter().all(|(_, a)| card_design::is_step(a))
                     && problems.is_empty();
                 for problem in problems {
@@ -4792,6 +4841,12 @@ struct Turn {
     tree: Tree,
     /// The turn's right to call the MCP server; dropped with the turn.
     pass: Option<mcp::Pass>,
+    /// The tool said Sugento's server is connected.
+    connected: bool,
+    /// The block actions this turn did through tools.
+    used: Vec<Verb>,
+    /// The answers given, by request, so a repeated request acts once.
+    answers: HashMap<String, Result<String, String>>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
 }
@@ -4823,12 +4878,18 @@ const UPDATED: &str = "Your instructions were updated. They replace the earlier 
 
 /// The instructions a turn starting now must carry, and their version: all of
 /// them on the first turn, and once more after they changed.
-fn instructions_for(project: &Project, agent: &Agent) -> (String, Option<String>) {
-    let version = prompts::version(project, agent);
+fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, Option<String>) {
+    let mut version = prompts::version(project, agent);
+    if tools {
+        version.push_str("+tools");
+    }
     if agent.primed && agent.instructions == version {
         return (String::new(), None);
     }
     let mut text = prompts::preamble(project, agent);
+    if tools {
+        text.push_str(prompts::TOOLS);
+    }
     if agent.primed {
         text = format!("{UPDATED}\n{text}");
     }
@@ -4847,6 +4908,13 @@ fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[St
     prompt.push_str(&mail.join("\n\n"));
     prompt
 }
+
+/// With tools connected, these two are not carried out from the block.
+fn by_block(connected: bool, action: &Action) -> bool {
+    !(connected && matches!(action, Action::Tell { .. } | Action::Done { .. }))
+}
+
+const NOT_BY_BLOCK: &str = "A `tell` or `done` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send` or `mcp__sugento__report_done`.";
 
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
 
@@ -5487,7 +5555,7 @@ pub(crate) mod tests {
         *chief = serde_json::from_value(saved).unwrap();
         let sent = |app: &App| {
             let project = &app.state.projects[0];
-            instructions_for(project, project.agent(id).unwrap())
+            instructions_for(project, project.agent(id).unwrap(), false)
         };
         let end = |app: &mut App, started: bool| {
             let number = app.turns[&(0, id)].number;
@@ -5524,11 +5592,14 @@ pub(crate) mod tests {
         let mut project = demo::state().projects.remove(0);
         let mut agent = project.chief().unwrap().clone();
         agent.primed = false;
-        let (text, version) = instructions_for(&project, &agent);
+        let (text, version) = instructions_for(&project, &agent, false);
         assert_eq!(text, prompts::preamble(&project, &agent));
         agent.primed = true;
         agent.instructions = version.unwrap();
-        assert_eq!(instructions_for(&project, &agent), (String::new(), None));
+        assert_eq!(
+            instructions_for(&project, &agent, false),
+            (String::new(), None)
+        );
 
         // Another worker coming or going is not an update.
         let worker = |a: &&Agent| matches!(a.role, Role::Worker { .. });

@@ -45,6 +45,8 @@ pub struct TurnRequest {
 pub enum RunEvent {
     /// The tool's session id; the next turn passes it back to continue the chat.
     Session(String),
+    /// Whether the tool is connected to Sugento's MCP server (Claude only).
+    Tools(bool),
     /// A few words of a message that is still being written.
     Delta(String),
     /// A finished piece of text the agent wrote.
@@ -377,6 +379,14 @@ fn read_claude(
     {
         pending.push_back(RunEvent::Session(id.to_owned()));
     }
+    if value["type"] == "system" && value["subtype"] == "init" {
+        let connected = value["mcp_servers"].as_array().is_some_and(|servers| {
+            servers
+                .iter()
+                .any(|s| s["name"] == mcp::NAME && s["status"] == "connected")
+        });
+        pending.push_back(RunEvent::Tools(connected));
+    }
     if let Some(tokens) = metrics::claude_usage(value) {
         pending.push_back(RunEvent::Usage {
             tokens,
@@ -464,6 +474,11 @@ fn describe_tool(name: &str, input: &Value) -> String {
             let command = input["command"].as_str().unwrap_or_default();
             format!("Running {}", short(command, 40))
         }
+        "mcp__sugento__send" => {
+            let to = input["to"].as_str().unwrap_or_default();
+            format!("Telling {}", short(to, 40))
+        }
+        "mcp__sugento__report_done" => "Reporting the task".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -615,11 +630,14 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("sugento-real-mcp-{}", std::process::id()));
         let (server, listener) = mcp::Server::bind(folder.clone()).unwrap();
         let pass = server
-            .pass(mcp::Owner {
-                project: 0,
-                agent: 1,
-                turn: 1,
-            })
+            .pass(
+                mcp::Owner {
+                    project: 0,
+                    agent: 1,
+                    turn: 1,
+                },
+                crate::model::Role::Lead { repo: 0 },
+            )
             .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -656,6 +674,7 @@ mod tests {
             })
             .collect();
         println!("{said}");
+        assert!(events.iter().any(|e| matches!(e, RunEvent::Tools(true))));
         assert!(said.contains("tester-4711"), "{said}");
         assert!(matches!(
             events.last(),

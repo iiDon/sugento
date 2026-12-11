@@ -29,12 +29,11 @@ pub fn load() -> State {
         .unwrap_or_default()
 }
 
-pub fn save(state: &State) {
+/// Says whether the data reached the disk.
+pub fn save(state: &State) -> bool {
     // One backup for each start of the app.
     static BACKED_UP: AtomicBool = AtomicBool::new(false);
-    if let Some(path) = file() {
-        save_to(&path, state, &BLOCKED, &BACKED_UP);
-    }
+    file().is_some_and(|path| save_to(&path, state, &BLOCKED, &BACKED_UP))
 }
 
 /// Reads the data. A file that is there but cannot be read is copied aside
@@ -81,9 +80,9 @@ fn keep_bad_copy(path: &Path) -> bool {
     false
 }
 
-fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicBool) {
+fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicBool) -> bool {
     if blocked.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -95,9 +94,11 @@ fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicB
             Err(error) => eprintln!("Could not back up {}: {error}", path.display()),
         }
     }
-    if let Err(error) = write(path, state) {
+    let written = write(path, state);
+    if let Err(error) = &written {
         eprintln!("Could not save {}: {error}", path.display());
     }
+    written.is_ok()
 }
 
 fn write(path: &Path, state: &State) -> std::io::Result<()> {

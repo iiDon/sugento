@@ -30,6 +30,14 @@ To wait for anything (a reply, a worker, a check, a review), end your turn. The 
 Never sleep, poll or run a watch loop, and never repeat a command until its result changes.
 "#;
 
+/// Added after the instructions when the agent has Sugento's tools.
+pub const TOOLS: &str = "
+## Tools
+You have Sugento's tools. Call `mcp__sugento__send` instead of the `tell` action and, as a worker, `mcp__sugento__report_done` instead of `done` (or of a `failed:` report). They act at once and say why when refused. All other actions stay in the `sugento` block. Write `tell` or `done` in the block only if you have no such tools.
+If a turn of yours was cut off (a restart, a stop, an error), its calls may already have run: check before you repeat them.
+---
+";
+
 /// How the orchestrator and the leads hand out work.
 const HANDOUT: &str = "
 ## Handing out work
