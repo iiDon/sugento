@@ -22,6 +22,7 @@ mod runner;
 mod setup;
 mod status;
 mod store;
+mod stream;
 mod style;
 mod ui;
 mod update;
@@ -732,6 +733,14 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
+        }
+        if demo
+            && std::env::args().any(|arg| arg == "--live")
+            && let Some(chief) = app.selected
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(agent) = project.agent_mut(chief)
+        {
+            demo::live_turn(agent);
         }
         if demo && std::env::args().any(|arg| arg == "--image") {
             app.images.push(paste::sample());
@@ -3154,6 +3163,7 @@ impl App {
             agent.busy = true;
             agent.activity.clear();
             agent.turn_text.clear();
+            agent.rows.clear();
             agent.error.clear();
             agent.reported = false;
 
@@ -3237,8 +3247,13 @@ impl App {
                 project.refresh_cards();
                 Task::none()
             }
+            RunEvent::Row(row) => {
+                stream::add(&mut agent.rows, row);
+                Task::none()
+            }
             RunEvent::Finished { error } => {
                 agent.busy = false;
+                agent.rows.clear();
                 agent.live.clear();
                 agent.activity.clear();
                 let mut text = std::mem::take(&mut agent.turn_text);

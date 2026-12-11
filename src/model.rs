@@ -135,6 +135,9 @@ pub struct Agent {
     /// The message being written right now, shown while it streams in.
     #[serde(skip)]
     pub live: String,
+    /// The tool calls of the running turn and their results; not saved.
+    #[serde(skip)]
+    pub rows: Vec<crate::stream::Row>,
     /// The user pressed Stop or cancelled its task. Nothing starts it again
     /// but a message from the user; see `resume::may_start`.
     #[serde(default)]
@@ -164,6 +167,7 @@ impl Agent {
             activity: String::new(),
             turn_text: String::new(),
             live: String::new(),
+            rows: Vec::new(),
             stopped_by_user: false,
             resume: Default::default(),
         }
