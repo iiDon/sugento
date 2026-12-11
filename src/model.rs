@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::status;
+use crate::{card_tools, status};
 
 pub type AgentId = u64;
 /// Names one piece of mail in its project. Only the app gives them out.
@@ -218,6 +218,10 @@ pub struct Agent {
     /// What the running turn was told, until the tool is known to have it.
     #[serde(default)]
     pub unsent: Option<crate::outbox::Unsent>,
+    /// Mail `check_mail` handed to the running turn. Kept until the turn
+    /// ends well, so a failed or cut turn does not lose it.
+    #[serde(default)]
+    pub reading: Vec<String>,
     /// Actions that are still to be carried out.
     #[serde(default)]
     pub outbox: crate::outbox::Outbox,
@@ -284,6 +288,7 @@ impl Agent {
             turn_mail: Vec::new(),
             notes: Vec::new(),
             unsent: None,
+            reading: Vec::new(),
             outbox: Default::default(),
             in_flight: false,
             busy: false,
@@ -538,6 +543,11 @@ impl Card {
         self.done || self.finished == Some(true) || self.marks.ended.is_some()
     }
 
+    /// Off the board because the user put it away.
+    pub fn is_archived(&self) -> bool {
+        self.marks.archived && self.is_over()
+    }
+
     /// Nothing more happens to it by itself: merged, or ended by its lead.
     pub fn is_over(&self) -> bool {
         self.merged || self.marks.ended.is_some()
@@ -552,6 +562,9 @@ pub struct Repo {
     /// time. 0 means no fixed number: the lead decides.
     #[serde(default)]
     pub max_workers: usize,
+    /// SHA-256 of the `.mcp.json` the user said yes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_approved: Option<String>,
 }
 
 /// A column a lead asked the orchestrator for.
@@ -575,6 +588,10 @@ pub struct Project {
     pub worker_specs: Vec<ModelSpec>,
     /// Let agents run any command without asking.
     pub full_access: bool,
+    /// Workers get Sugento's server only, not their repo's `.mcp.json` too.
+    /// The orchestrator and the leads never get anything else.
+    #[serde(default)]
+    pub sugento_tools_only: bool,
     pub next_id: u64,
     /// The last mail id given out. Not `next_id`, which numbers the cards.
     #[serde(default)]
@@ -920,6 +937,8 @@ impl Project {
                 self.column(placed.column)
                     .is_some_and(|at| column == placed.over || column == at.kind)
             });
+            let at = |card: &Card| self.column_for(card).map(|c| (c.id, c.name.clone()));
+            let before = at(&self.cards[index]);
             let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock:
             // not when it ends in Done, and not on the way back.
@@ -931,6 +950,18 @@ impl Project {
             card.kind = column;
             card.label = label;
             card.marks.placed = placed;
+            // The app's own moves go into the history too. Ending a card
+            // writes its own line.
+            let card = &self.cards[index];
+            let moved = self.column_for(card).filter(|to| {
+                card.marks.ended.is_none() && before.as_ref().is_some_and(|from| from.0 != to.id)
+            });
+            if let Some(name) = moved.map(|to| to.name.clone()) {
+                card_tools::record(
+                    &mut self.cards[index],
+                    format!("moved to {name} by the app"),
+                );
+            }
         }
         crate::metrics::observe(self, now());
     }
@@ -959,6 +990,9 @@ pub struct State {
     /// subscription is.
     #[serde(default = "yes")]
     pub show_usage: bool,
+    /// Show the chat as it was before the rebuild. Kept for one release.
+    #[serde(default)]
+    pub old_chat: bool,
     /// False to hide the map with the orchestrator and team leads and
     /// show only the boards.
     #[serde(default = "yes")]
@@ -992,6 +1026,7 @@ impl Default for State {
             sidebar_open: true,
             chat_open: true,
             show_usage: true,
+            old_chat: false,
             show_map: true,
             sidebar: default_sidebar(),
             chat: default_chat(),
@@ -1170,6 +1205,7 @@ mod lane_tests {
             chief_spec: ModelSpec::parse("claude:fable").unwrap(),
             worker_specs: Vec::new(),
             full_access: false,
+            sugento_tools_only: false,
             next_id: 0,
             last_mail: 0,
             max_running: 5,
@@ -1298,5 +1334,20 @@ mod effort_tests {
         assert_eq!(picked, ["claude:sonnet@high", "codex"]);
         toggle_model(&mut picked, "claude:sonnet@high".to_owned());
         assert_eq!(picked, ["codex"]);
+    }
+}
+
+#[cfg(test)]
+mod typed_model_tests {
+    use super::*;
+
+    /// Models that could only be typed (the boxes are gone) still load.
+    #[test]
+    fn a_typed_model_survives_saving_and_loading() {
+        let old = r#"[{"provider":"Codex","model":"gpt-5"},{"provider":"Claude","model":"claude-opus-4-1"}]"#;
+        let specs: Vec<ModelSpec> = serde_json::from_str(old).unwrap();
+        let labels: Vec<String> = specs.iter().map(ModelSpec::label).collect();
+        assert_eq!(labels, ["codex:gpt-5", "claude:claude-opus-4-1"]);
+        assert_eq!(ModelSpec::parse(&labels[0]), Some(specs[0].clone()));
     }
 }
