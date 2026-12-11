@@ -163,10 +163,11 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
             let _ = stdin.shutdown().await;
         });
     }
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("`{program}` gave no output stream"))?;
+    let Some(stdout) = child.stdout.take() else {
+        // Nothing kills a dropped child any more.
+        let _ = child.start_kill();
+        return Err(format!("`{program}` gave no output stream"));
+    };
     let stderr = child.stderr.take().map(|mut stream| {
         tokio::spawn(async move {
             let mut text = String::new();

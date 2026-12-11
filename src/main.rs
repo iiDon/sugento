@@ -4376,12 +4376,14 @@ impl App {
             return Task::none();
         }
         // The user's Undo wins over a running turn.
-        if self.turns.contains_key(&(pi, lead)) {
-            self.stop_turn(pi, lead, "Stopped to undo this repo.");
-        }
+        self.halt(pi, lead, Halt::App);
         // Its folder can only be removed once its processes are gone.
         let earlier = self.ending_of(pi, lead);
         if !earlier.is_empty() {
+            if let Some(agent) = self.state.projects[pi].agent_mut(lead) {
+                agent.busy = false;
+                agent.in_flight = false;
+            }
             return Task::perform(runner::tree::ended(earlier), move |()| {
                 Message::UndoRepo(lead)
             });

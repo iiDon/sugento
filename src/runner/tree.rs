@@ -317,6 +317,9 @@ mod platform {
         fn drop(&mut self) {
             // SAFETY: the handle is ours until it is closed here.
             unsafe { TerminateJobObject(self.0, 1) };
+            // Reached only when a tree is dropped without `kill`, which waits
+            // on its own thread. A folder cannot be removed before this.
+            self.wait(Duration::from_secs(2));
             // SAFETY: closed once.
             unsafe { CloseHandle(self.0) };
         }
@@ -575,8 +578,12 @@ mod platform {
             .id()
             .and_then(|pid| i32::try_from(pid).ok())
             // 0 and 1 would mean far more than this tree.
-            .filter(|pid| *pid > 1)
-            .ok_or_else(|| io::Error::other("the new process is already gone"))?;
+            .filter(|pid| *pid > 1);
+        let Some(pid) = pid else {
+            // Nothing kills a dropped child any more.
+            let _ = child.start_kill();
+            return Err(io::Error::other("the new process is already gone"));
+        };
         let held = Held {
             group: pid,
             shared: None,
