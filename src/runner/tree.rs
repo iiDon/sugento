@@ -25,6 +25,10 @@ pub(super) use platform::end;
 /// How long a tool has to end by itself before it is killed.
 const GRACE: Duration = Duration::from_secs(2);
 
+/// How seldom the process list is read for CPU time (macOS and Linux).
+#[cfg(unix)]
+const CPU_EVERY: Duration = Duration::from_secs(30);
+
 /// How long closing the app waits for stopped trees.
 const EXIT_CAP: Duration = Duration::from_secs(5);
 
@@ -140,6 +144,7 @@ struct Inner {
     root: Option<platform::Root>,
     held: Option<platform::Held>,
     /// Adds up the CPU time of processes that come and go (macOS and Linux).
+    #[cfg(unix)]
     cpu: cpu::Counter,
     /// For the next start, should the app die now. Dropped after `held`.
     note: Option<leftovers::Note>,
@@ -198,19 +203,53 @@ impl Tree {
         !self.lock().stopping
     }
 
-    /// The CPU time all of the tree has used so far, where the system tells.
-    /// Only a rise matters: it shows something in the tree is working.
+    /// How much CPU the tree has used so far, where the system tells. Only
+    /// a rise matters: it shows something in the tree is working. Never
+    /// waits: no reading this time if the tree is busy being spawned.
+    #[cfg(windows)]
     pub fn cpu_time(&self) -> Option<Duration> {
-        // Not the UI thread's to wait for: `spawn` holds the lock meanwhile,
-        // and then there is no reading this time.
-        let mut guard = match self.0.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        let inner = &mut *guard;
-        let held = inner.held.as_ref()?;
-        held.cpu_time(&mut inner.cpu)
+        self.try_lock()?.held.as_ref()?.cpu_time()
+    }
+
+    /// The same on macOS and Linux, from the process list. The reading is
+    /// made on a thread of its own, at most once per `CPU_EVERY`, and this
+    /// returns the last one; the tree's lock is not held while `ps` runs.
+    #[cfg(unix)]
+    pub fn cpu_time(&self) -> Option<Duration> {
+        let mut inner = self.try_lock()?;
+        let total = inner.cpu.total();
+        let now = std::time::Instant::now();
+        if inner.cpu.due(now, CPU_EVERY)
+            && let Some(group) = inner.held.as_ref().map(platform::Held::group)
+        {
+            inner.cpu.begin(now);
+            drop(inner);
+            let weak = Arc::downgrade(&self.0);
+            let job = move || {
+                let list = platform::read_cpu(group);
+                // The tree may be gone by now: then nobody wants the answer.
+                if let Some(tree) = weak.upgrade() {
+                    let mut inner = tree.lock().unwrap_or_else(PoisonError::into_inner);
+                    match list {
+                        Some(list) => inner.cpu.update(&list),
+                        None => inner.cpu.fail(),
+                    }
+                }
+            };
+            if std::thread::Builder::new().spawn(job).is_err() {
+                self.lock().cpu.fail();
+            }
+        }
+        total
+    }
+
+    /// The lock, unless someone holds it.
+    fn try_lock(&self) -> Option<MutexGuard<'_, Inner>> {
+        match self.0.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// The tool ended by itself: what it left running on purpose stays.
@@ -228,32 +267,53 @@ impl Tree {
 #[cfg_attr(windows, allow(dead_code))]
 mod cpu {
     use std::collections::BTreeMap;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    /// Adds up CPU time over processes that start and end. A process that is
-    /// gone keeps what it used, so the total never falls.
+    /// Adds up how much each process rose between two readings. A process
+    /// counts only if both readings have it, so one missed for a reading and
+    /// seen again does not count twice, and a new one starts at no rise.
     #[derive(Default)]
     pub struct Counter {
-        live: BTreeMap<i32, Duration>,
-        gone: Duration,
+        last: BTreeMap<i32, Duration>,
+        rises: Duration,
+        read_at: Option<Instant>,
+        reading: bool,
+        any: bool,
     }
 
     impl Counter {
-        pub fn total(&mut self, now: &[(i32, Duration)]) -> Duration {
-            let ended: Vec<i32> = self
-                .live
-                .keys()
-                .filter(|pid| !now.iter().any(|(p, _)| p == *pid))
-                .copied()
-                .collect();
-            for pid in ended {
-                self.gone += self.live.remove(&pid).unwrap_or_default();
-            }
+        /// The total rise so far; none before the first reading is in.
+        pub fn total(&self) -> Option<Duration> {
+            self.any.then_some(self.rises)
+        }
+
+        /// A new reading may start: none runs, and the last is old enough.
+        pub fn due(&self, now: Instant, every: Duration) -> bool {
+            !self.reading
+                && self
+                    .read_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= every)
+        }
+
+        pub fn begin(&mut self, now: Instant) {
+            self.reading = true;
+            self.read_at = Some(now);
+        }
+
+        /// The reading failed: what is known stays as it was.
+        pub fn fail(&mut self) {
+            self.reading = false;
+        }
+
+        pub fn update(&mut self, now: &[(i32, Duration)]) {
             for (pid, time) in now {
-                let seen = self.live.entry(*pid).or_default();
-                *seen = (*seen).max(*time);
+                if let Some(old) = self.last.get(pid) {
+                    self.rises += time.saturating_sub(*old);
+                }
             }
-            self.gone + self.live.values().sum::<Duration>()
+            self.last = now.iter().copied().collect();
+            self.reading = false;
+            self.any = true;
         }
     }
 
@@ -318,12 +378,37 @@ mod cpu {
         }
 
         #[test]
-        fn the_total_does_not_fall_when_children_end() {
+        fn a_process_seen_again_after_a_miss_is_no_rise() {
             let mut counter = Counter::default();
-            assert_eq!(counter.total(&[(1, SECOND), (2, 3 * SECOND)]), 4 * SECOND);
-            // Process 2 ended; a new process 3 started.
-            assert_eq!(counter.total(&[(1, SECOND), (3, SECOND)]), 5 * SECOND);
-            assert_eq!(counter.total(&[(1, 2 * SECOND), (3, SECOND)]), 6 * SECOND);
+            assert_eq!(counter.total(), None);
+            counter.update(&[(1, 10 * SECOND), (2, 5 * SECOND)]);
+            assert_eq!(counter.total(), Some(Duration::ZERO));
+            // Process 2 is missed once.
+            counter.update(&[(1, 12 * SECOND)]);
+            assert_eq!(counter.total(), Some(2 * SECOND));
+            // It is back with the same CPU time: nothing rose.
+            counter.update(&[(1, 12 * SECOND), (2, 5 * SECOND)]);
+            assert_eq!(counter.total(), Some(2 * SECOND));
+            // A new process is no rise; a real rise is.
+            counter.update(&[(1, 12 * SECOND), (2, 6 * SECOND), (3, 30 * SECOND)]);
+            assert_eq!(counter.total(), Some(3 * SECOND));
+        }
+
+        #[test]
+        fn a_reading_runs_alone_and_not_too_often() {
+            let mut counter = Counter::default();
+            let start = Instant::now();
+            let every = 30 * SECOND;
+            assert!(counter.due(start, every));
+            counter.begin(start);
+            assert!(!counter.due(start + 60 * SECOND, every));
+            counter.fail();
+            assert!(!counter.due(start + 10 * SECOND, every));
+            assert!(counter.due(start + 30 * SECOND, every));
+            // A failed reading leaves what was known.
+            counter.update(&[(1, SECOND)]);
+            counter.fail();
+            assert_eq!(counter.total(), Some(Duration::ZERO));
         }
     }
 }
@@ -443,7 +528,7 @@ mod platform {
         }
 
         /// User and kernel time of every process the job ever had.
-        pub fn cpu_time(&self, _: &mut super::cpu::Counter) -> Option<Duration> {
+        pub fn cpu_time(&self) -> Option<Duration> {
             let mut info = Accounting::default();
             // SAFETY: the pointer and size describe `info`.
             let done = unsafe {
@@ -571,28 +656,34 @@ mod platform {
     }
 
     impl Held {
-        /// CPU time of the group and what it started, from the process list.
-        /// Short-lived children are kept by `counter`, so the sum only rises.
-        pub fn cpu_time(&self, counter: &mut super::cpu::Counter) -> Option<Duration> {
-            let output = std::process::Command::new("ps")
-                .args(["-A", "-o", "pid=,ppid=,pgid=,time="])
-                .env("LC_ALL", "C")
-                .output()
-                .ok()?;
-            let list: Vec<(i32, i32, i32, Duration)> = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| {
-                    let mut words = line.split_whitespace();
-                    Some((
-                        words.next()?.parse().ok()?,
-                        words.next()?.parse().ok()?,
-                        words.next()?.parse().ok()?,
-                        super::cpu::parse_time(words.next()?)?,
-                    ))
-                })
-                .collect();
-            Some(counter.total(&super::cpu::of_tree(&list, self.group)))
+        /// The process group of the tool.
+        pub fn group(&self) -> i32 {
+            self.group
         }
+    }
+
+    /// The pid and CPU time of the group and all it started. A missing or
+    /// failing `ps` gives nothing.
+    pub fn read_cpu(group: i32) -> Option<Vec<(i32, Duration)>> {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,pgid=,time="])
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        let list: Vec<(i32, i32, i32, Duration)> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                Some((
+                    words.next()?.parse().ok()?,
+                    words.next()?.parse().ok()?,
+                    words.next()?.parse().ok()?,
+                    super::cpu::parse_time(words.next()?)?,
+                ))
+            })
+            .collect();
+        Some(super::cpu::of_tree(&list, group))
     }
 
     /// Dropping it kills the tree.
