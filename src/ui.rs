@@ -21,6 +21,7 @@ use crate::style::{
 };
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::widget::text::Span;
+use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{rich_text, span};
 
 /// Every pane starts with a bar of this height, so their lines meet.
@@ -538,6 +539,22 @@ fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
     row![icon(which, 15.0, tint), text(label).size(13)]
         .spacing(8)
         .align_y(Center)
+}
+
+/// The keys of the message box: Enter sends, and a paste is handled by the
+/// app, so an image can be attached. Every other key does its usual job.
+fn chat_key(press: KeyPress) -> Option<Binding<Message>> {
+    let enter = matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+    );
+    if enter && !press.modifiers.shift() {
+        return Some(Binding::Custom(Message::Send));
+    }
+    match Binding::from_key_press(press) {
+        Some(Binding::Paste) => Some(Binding::Custom(Message::PasteKey)),
+        other => other,
+    }
 }
 
 /// One chip per image in the message box, each with a button to remove it.
@@ -3382,22 +3399,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let editor = iced::widget::text_editor(&app.editor)
         .placeholder(hint)
         .on_action(Message::Edit)
-        .key_binding(|press| {
-            use iced::widget::text_editor::Binding;
-            let enter = matches!(
-                press.key,
-                iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-            );
-            if enter && !press.modifiers.shift() {
-                Some(Binding::Custom(Message::Send))
-            } else {
-                match Binding::from_key_press(press) {
-                    // An image on the clipboard is attached, not pasted.
-                    Some(Binding::Paste) => Some(Binding::Custom(Message::PasteKey)),
-                    other => other,
-                }
-            }
-        })
+        .key_binding(chat_key)
         .padding(4)
         .size(14)
         .style(|theme, status| {
@@ -4480,4 +4482,57 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::key::{Code, Named, Physical};
+    use iced::keyboard::{Key, Modifiers};
+    use iced::widget::text_editor::Status;
+
+    /// A key press in the focused message box.
+    fn press(key: Key, code: Code, modifiers: Modifiers, text: &str) -> KeyPress {
+        KeyPress {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(code),
+            modifiers,
+            text: Some(text.into()),
+            status: Status::Focused { is_hovered: false },
+        }
+    }
+
+    fn v(modifiers: Modifiers, text: &str) -> KeyPress {
+        press(Key::Character("v".into()), Code::KeyV, modifiers, text)
+    }
+
+    fn enter(modifiers: Modifiers) -> KeyPress {
+        press(Key::Named(Named::Enter), Code::Enter, modifiers, "\r")
+    }
+
+    #[test]
+    fn ctrl_v_asks_for_a_paste() {
+        // Windows sends a control character as the text of Ctrl+V.
+        let binding = chat_key(v(Modifiers::COMMAND, "\u{16}"));
+        assert!(matches!(binding, Some(Binding::Custom(Message::PasteKey))));
+    }
+
+    #[test]
+    fn plain_v_is_typed() {
+        let binding = chat_key(v(Modifiers::empty(), "v"));
+        assert!(matches!(binding, Some(Binding::Insert('v'))));
+    }
+
+    #[test]
+    fn enter_sends() {
+        let binding = chat_key(enter(Modifiers::empty()));
+        assert!(matches!(binding, Some(Binding::Custom(Message::Send))));
+    }
+
+    #[test]
+    fn shift_enter_does_not_send() {
+        let binding = chat_key(enter(Modifiers::SHIFT));
+        assert!(matches!(binding, Some(Binding::Enter)));
+    }
 }

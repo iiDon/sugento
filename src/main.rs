@@ -722,6 +722,10 @@ impl App {
             args.nth(1)
         };
         let mut start = Task::none();
+        // `--paste` does what Ctrl+V does, once, with the real clipboard.
+        if demo && std::env::args().any(|arg| arg == "--paste") {
+            start = app.update(Message::PasteKey);
+        }
         if !demo {
             // `--setup <step>` opens the guided setup at a step, with an
             // optional `--repo <folder>` already filled in.
