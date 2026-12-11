@@ -88,6 +88,8 @@ struct Running {
     _plugins: Vec<crate::claude_files::PluginDir>,
     /// The turn's private settings file (repo hooks and env); removed with it.
     _settings: Option<crate::claude_files::SettingsFile>,
+    /// The private copies of the approved hook scripts; removed with it.
+    _hooks: Option<crate::claude_files::PluginDir>,
 }
 
 enum Step {
@@ -239,6 +241,7 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         _notes: notes,
         _plugins: written.plugins,
         _settings: written.settings,
+        _hooks: written.hooks,
     })
 }
 

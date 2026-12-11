@@ -869,7 +869,13 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
     }
     for (folder, ask) in &app.claude_asks {
         let name = folder_name(folder);
-        let title = format!("{name}: approve `.claude` skills, commands and agents?");
+        let title = if ask.commands {
+            format!(
+                "{name}: approve shell commands that run on this computer, env variables and `.claude` files?"
+            )
+        } else {
+            format!("{name}: approve `.claude` skills, commands and agents?")
+        };
         let approve = Message::ApproveClaude(folder.clone(), ask.approvals.clone());
         foot = foot.push(ask_card(app, title, &ask.hash, &ask.lines, approve));
     }

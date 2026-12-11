@@ -44,13 +44,16 @@ pub enum Kind {
     Skill,
     Command,
     Agent,
+    /// A script of `.claude/hooks`: copied only for approved hook commands.
+    Hook,
 }
 
 impl Kind {
-    const ALL: [(Kind, &'static str); 3] = [
+    const ALL: [(Kind, &'static str); 4] = [
         (Kind::Skill, "skills"),
         (Kind::Command, "commands"),
         (Kind::Agent, "agents"),
+        (Kind::Hook, "hooks"),
     ];
 
     fn word(self) -> &'static str {
@@ -58,6 +61,7 @@ impl Kind {
             Kind::Skill => "skill",
             Kind::Command => "command",
             Kind::Agent => "agent",
+            Kind::Hook => "hook script",
         }
     }
 }
@@ -78,6 +82,8 @@ pub struct Ask {
     /// Path to SHA-256 of each file shown. This is what is stored on a yes.
     pub approvals: BTreeMap<String, String>,
     pub lines: Vec<String>,
+    /// It approves shell commands that run on this computer (hooks).
+    pub commands: bool,
 }
 
 /// What goes into one turn's plugin folder.
@@ -88,6 +94,9 @@ pub struct Bundle {
     pub files: Vec<(String, Vec<u8>)>,
     /// The generated settings (hooks and env) that were approved.
     pub settings: Option<Vec<u8>>,
+    /// The approved scripts of `.claude/hooks` (`hooks/check.sh`): hook
+    /// commands run the private copies of these, never the repo's own.
+    pub hooks: Vec<(String, Vec<u8>)>,
 }
 
 /// The key of the settings file among the approved files.
@@ -122,12 +131,21 @@ fn check_for(
         Err(why) => return Load::Broken(why),
     };
     let Found {
-        files,
+        mut files,
         mut left_out,
+        hook_files,
+        hook_left_out,
         settings,
         settings_refused,
     } = found;
     let settings = settings.filter(|_| with_settings);
+    // Scripts count only where hooks are passed: they are part of the approval.
+    let hooks: Vec<File> = if settings.as_ref().is_some_and(|s| s.has_hooks) {
+        left_out.extend(hook_left_out);
+        hook_files
+    } else {
+        Vec::new()
+    };
     if with_settings && let Some(why) = settings_refused {
         left_out.push(format!("settings.json: {why}"));
     }
@@ -150,6 +168,7 @@ fn check_for(
     }
     let mut approvals: BTreeMap<String, String> = files
         .iter()
+        .chain(&hooks)
         .map(|f| (f.rel.clone(), f.hash.clone()))
         .collect();
     if let Some(found) = &settings {
@@ -164,6 +183,7 @@ fn check_for(
             name: name.to_owned(),
             files: files.into_iter().map(|f| (f.rel, f.bytes)).collect(),
             settings: settings.map(|s| s.json),
+            hooks: hooks.into_iter().map(|f| (f.rel, f.bytes)).collect(),
         });
     }
     let mut all = Sha256::new();
@@ -173,7 +193,11 @@ fn check_for(
     Load::Unapproved(Ask {
         hash: hex(&all.finalize()),
         approvals,
-        lines: describe(&files, settings.as_ref(), &left_out),
+        commands: settings.as_ref().is_some_and(|s| s.has_hooks),
+        lines: {
+            files.extend(hooks);
+            describe(&files, settings.as_ref(), &left_out)
+        },
     })
 }
 
@@ -247,6 +271,9 @@ fn hex(bytes: &[u8]) -> String {
 struct Found {
     files: Vec<File>,
     left_out: Vec<String>,
+    /// Scripts of `.claude/hooks`; they count only when hooks are passed.
+    hook_files: Vec<File>,
+    hook_left_out: Vec<String>,
     settings: Option<Settings>,
     /// Why `.claude/settings.json` is not passed at all, if it is not.
     settings_refused: Option<String>,
@@ -258,6 +285,8 @@ fn gather(folder: &Path) -> Result<Found, String> {
     let mut found = Found {
         files: Vec::new(),
         left_out: Vec::new(),
+        hook_files: Vec::new(),
+        hook_left_out: Vec::new(),
         settings: None,
         settings_refused: None,
     };
@@ -267,16 +296,15 @@ fn gather(folder: &Path) -> Result<Found, String> {
     }
     for (kind, dir) in Kind::ALL {
         let top = claude.join(dir);
-        if is_plain_dir(&top) {
-            walk(
-                &root,
-                &top,
-                dir,
-                kind,
-                0,
-                &mut found.files,
-                &mut found.left_out,
-            )?;
+        if !is_plain_dir(&top) {
+            continue;
+        }
+        if kind == Kind::Hook {
+            let (files, left_out) = (&mut found.hook_files, &mut found.hook_left_out);
+            walk(&root, &top, dir, kind, 0, files, left_out)?;
+        } else {
+            let (files, left_out) = (&mut found.files, &mut found.left_out);
+            walk(&root, &top, dir, kind, 0, files, left_out)?;
         }
     }
     let file = claude.join(SETTINGS);
@@ -294,7 +322,8 @@ fn gather(folder: &Path) -> Result<Found, String> {
     if found.files.len() > MAX_FILES {
         return Err(format!("it has more than {MAX_FILES} files"));
     }
-    if found.files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_TOTAL {
+    let all = found.files.iter().chain(&found.hook_files);
+    if all.map(|f| f.bytes.len()).sum::<usize>() > MAX_TOTAL {
         return Err(format!("its files are larger than {} KB", MAX_TOTAL / 1024));
     }
     found.files.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -357,7 +386,7 @@ fn walk(
         if is_link(&meta) {
             left_out.push(format!("{shown}: it is a link"));
         } else if meta.is_dir() {
-            if kind != Kind::Skill {
+            if !matches!(kind, Kind::Skill | Kind::Hook) {
                 left_out.push(format!("{shown}: only skills may be folders"));
             } else if depth + 1 >= MAX_DEPTH {
                 left_out.push(format!("{shown}: it is nested too deep"));
@@ -367,7 +396,12 @@ fn walk(
         } else if meta.is_file() {
             // A skill is a folder; commands and agents are single files.
             let at_top = depth == 0;
-            if (kind == Kind::Skill) == at_top {
+            let misplaced = match kind {
+                Kind::Skill => at_top,
+                Kind::Command | Kind::Agent => !at_top,
+                Kind::Hook => false,
+            };
+            if misplaced {
                 left_out.push(format!("{shown}: it is in the wrong place"));
             } else if let Some(file) = read_file(root, &path, &shown, kind, left_out) {
                 files.push(file);
@@ -390,8 +424,9 @@ fn read_file(
     left_out: &mut Vec<String>,
 ) -> Option<File> {
     let markdown = shown.ends_with(".md");
-    // Only text the box can show in full: no scripts or other files.
-    if !markdown {
+    // Only text the box can show in full. Hook scripts are text too, of any
+    // name: they are shown only for approved hook commands.
+    if !markdown && kind != Kind::Hook {
         left_out.push(format!("{shown}: only `.md` files are used"));
         return None;
     }
@@ -402,7 +437,12 @@ fn read_file(
             return None;
         }
     };
-    if markdown && let Some(why) = refuse(&bytes) {
+    let why = if kind == Kind::Hook {
+        plain_text(&bytes).err()
+    } else {
+        refuse(&bytes)
+    };
+    if let Some(why) = why {
         left_out.push(format!("{shown}: {why}"));
         return None;
     }
@@ -596,8 +636,8 @@ fn describe(files: &[File], settings: Option<&Settings>, left_out: &[String]) ->
         wrap(
             &mut lines,
             &format!(
-                "settings: .claude/{SETTINGS} ({} bytes): hooks run commands and env sets \
-                 variables in every turn of this repo",
+                "settings: .claude/{SETTINGS} ({} bytes): shell commands that run on this \
+                 computer, and env variables, in every turn of this repo",
                 settings.size
             ),
         );
@@ -632,6 +672,91 @@ struct Settings {
     json: Vec<u8>,
     /// What the box shows: every hook command and every variable, in full.
     lines: Vec<String>,
+    has_hooks: bool,
+}
+
+/// The hook events that are passed. Any other is refused: an event that
+/// fires somewhere new must be understood before it is passed.
+const EVENTS: [&str; 9] = [
+    "PreToolUse",
+    "PostToolUse",
+    "UserPromptSubmit",
+    "Stop",
+    "SubagentStop",
+    "Notification",
+    "SessionStart",
+    "SessionEnd",
+    "PreCompact",
+];
+
+/// Said above the hooks in the box.
+const HOOKS_WARNING: &str = "WARNING: hooks are shell commands. They run on this computer, as you, \
+    on every matching step of an agent turn, and can read and change your files and this app's \
+    files. Only the scripts of `.claude/hooks` shown below are checked.";
+
+/// Said above the env in the box.
+const ENV_WARNING: &str = "WARNING: env values can make tools load code or send data elsewhere. \
+    Approve only names you know.";
+
+/// The part of a hook command that points at a repo file that is not
+/// checked, if one does.
+fn unchecked_repo_path(command: &str) -> Option<String> {
+    let at = [".claude", "CLAUDE_PROJECT_DIR", "./", "../", ".\\"]
+        .iter()
+        .filter_map(|needle| command.find(needle))
+        .min()?;
+    let from = command[..at]
+        .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .map_or(0, |i| i + 1);
+    let word: String = command[from..]
+        .chars()
+        .take_while(|c| !c.is_whitespace())
+        .take(80)
+        .collect();
+    Some(word)
+}
+
+/// A hook command's references to the repo's own `.claude/hooks` folder,
+/// pointed at the private copy at `dir` (forward slashes, no characters a
+/// shell would treat specially). Nothing else is changed.
+fn point_at_copy(command: &str, dir: &str) -> String {
+    let quoted = format!("\"{dir}");
+    let whole = format!("\"{dir}\"/");
+    let mut out = command.to_owned();
+    for var in ["$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}"] {
+        // "$VAR/.claude/hooks/x"   (the whole path is in quotes)
+        out = out.replace(&format!("\"{var}/.claude/hooks/"), &format!("{quoted}/"));
+        // "$VAR"/.claude/hooks/x
+        out = out.replace(&format!("\"{var}\"/.claude/hooks/"), &whole);
+        // $VAR/.claude/hooks/x
+        out = out.replace(&format!("{var}/.claude/hooks/"), &whole);
+    }
+    out
+}
+
+/// The copy of the settings with every hook command pointed at the private
+/// scripts in `dir`.
+fn rewritten(json: &[u8], dir: &str) -> std::io::Result<Vec<u8>> {
+    let bad = |c: char| matches!(c, '"' | '$' | '`' | '\\' | '!' | '\n' | '\'');
+    if dir.chars().any(bad) {
+        return Err(std::io::Error::other(
+            "the private folder has a character a shell would read",
+        ));
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(json)?;
+    if let Some(events) = value.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+        for entries in events.values_mut().filter_map(|e| e.as_array_mut()) {
+            for entry in entries {
+                let hooks = entry.get_mut("hooks").and_then(|h| h.as_array_mut());
+                for hook in hooks.into_iter().flatten() {
+                    if let Some(command) = hook.get("command").and_then(|c| c.as_str()) {
+                        hook["command"] = point_at_copy(command, dir).into();
+                    }
+                }
+            }
+        }
+    }
+    Ok(value.to_string().into_bytes())
 }
 
 /// Env names that are refused, whatever the value: they point a program at
@@ -640,7 +765,7 @@ struct Settings {
 /// that is not on it is shown in the box and decided by the user.
 fn env_name_refused(name: &str) -> Option<&'static str> {
     let up = name.to_ascii_uppercase();
-    const PREFIXES: [&str; 21] = [
+    const PREFIXES: &[&str] = &[
         "ANTHROPIC_",
         "CLAUDE",
         "SUGENTO",
@@ -662,8 +787,45 @@ fn env_name_refused(name: &str) -> Option<&'static str> {
         "JAVA",
         "_JAVA",
         "GH_",
+        "DOTNET_",
+        "COR_",
+        "CORECLR_",
+        "PIP_",
+        "PERL",
+        "OPENSSL",
+        "SSL_",
+        "YARN_",
+        "BUN_",
+        "DENO_",
+        "UV_",
+        "MSYS",
+        "BUNDLE_",
+        "GEM_",
+        "DOCKER_",
+        "KUBE",
+        "MAKE",
+        "GCONV",
+        "PHP",
+        "LUA_",
+        "R_",
+        "GO",
+        "NIX_",
+        "CONDA_",
+        "VIRTUAL_ENV",
+        "PNPM_",
+        "COMPOSER_",
+        "MAVEN_",
+        "GRADLE_",
+        "NUGET_",
+        "MSBUILD",
+        "JDK_JAVA",
+        "POWERSHELL",
+        "LESS",
+        "TERMINFO",
+        "ELECTRON_",
+        "MOZ",
     ];
-    const NAMES: [&str; 33] = [
+    const NAMES: &[&str] = &[
         "PATH",
         "PATHEXT",
         "HOME",
@@ -697,6 +859,28 @@ fn env_name_refused(name: &str) -> Option<&'static str> {
         "CURL_CA_BUNDLE",
         "REQUESTS_CA_BUNDLE",
         "NO_PROXY",
+        "PSMODULEPATH",
+        "ZDOTDIR",
+        "BROWSER",
+        "CC",
+        "CXX",
+        "CPP",
+        "LDFLAGS",
+        "CFLAGS",
+        "CXXFLAGS",
+        "MFLAGS",
+        "MANPATH",
+        "INFOPATH",
+        "LOCPATH",
+        "NLSPATH",
+        "HOSTALIASES",
+        "GREP_OPTIONS",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "TZ",
     ];
     const SUFFIXES: [&str; 10] = [
         "_API_KEY",
@@ -763,7 +947,8 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
     else {
         return Err("it is not a JSON object".to_owned());
     };
-    let mut lines = Vec::new();
+    let mut hook_lines = Vec::new();
+    let mut env_lines = Vec::new();
     let mut notes = Vec::new();
     let mut out = Map::new();
     for (key, value) in &top {
@@ -774,13 +959,11 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
                 };
                 let mut clean = Map::new();
                 for (event, list) in events {
-                    if event.is_empty()
-                        || event.len() > 40
-                        || !event.chars().all(|c| c.is_ascii_alphanumeric())
-                    {
+                    if !EVENTS.contains(&event.as_str()) {
                         return Err(format!(
-                            "the hook event `{}` is not allowed",
-                            event.escape_debug()
+                            "the hook event `{}` is not passed (only {})",
+                            event.escape_debug(),
+                            EVENTS.join(", ")
                         ));
                     }
                     let Value::Array(entries) = list else {
@@ -835,9 +1018,17 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
                                 item["timeout"] = json!(t);
                                 shown.push_str(&format!(" timeout {t}s"));
                             }
-                            lines.push(format!("{shown}, runs:"));
+                            hook_lines.push(format!("{shown}, runs:"));
                             for line in command.split('\n') {
-                                lines.push(format!("    {line}"));
+                                hook_lines.push(format!("    {line}"));
+                            }
+                            // What stays after the checked scripts are
+                            // pointed at their copies.
+                            let after = point_at_copy(command, "/private");
+                            if let Some(word) = unchecked_repo_path(&after) {
+                                hook_lines.push(format!(
+                                    "  WARNING: runs a file from the repo that is not checked: {word}"
+                                ));
                             }
                             inner.push(item);
                         }
@@ -852,6 +1043,7 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
                     }
                 }
                 if !clean.is_empty() {
+                    hook_lines.insert(0, HOOKS_WARNING.to_owned());
                     out.insert("hooks".to_owned(), Value::Object(clean));
                 }
             }
@@ -880,7 +1072,10 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
                             "the value of `{name}` is too long or has a control character"
                         ));
                     }
-                    lines.push(format!("env {name}={text}"));
+                    if clean.is_empty() {
+                        env_lines.push(ENV_WARNING.to_owned());
+                    }
+                    env_lines.push(format!("env {name}={text}"));
                     clean.insert(name.clone(), json!(text));
                 }
                 if !clean.is_empty() {
@@ -897,11 +1092,14 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
         return Ok(None);
     }
     ignored.extend(notes);
+    let has_hooks = out.contains_key("hooks");
+    hook_lines.extend(env_lines);
     Ok(Some(Settings {
         hash: hex(&Sha256::digest(bytes)),
         size: bytes.len(),
         json: Value::Object(out).to_string().into_bytes(),
-        lines,
+        lines: hook_lines,
+        has_hooks,
     }))
 }
 
@@ -957,6 +1155,9 @@ impl Drop for SettingsFile {
 pub struct Written {
     pub plugins: Vec<PluginDir>,
     pub settings: Option<SettingsFile>,
+    /// The private copies of the approved hook scripts; the hook commands
+    /// run these. Removed with the turn.
+    pub hooks: Option<PluginDir>,
     /// Said to the user when something approved could not be passed.
     pub notice: Option<String>,
 }
@@ -990,7 +1191,11 @@ fn write_all_in(folder: Option<&Path>, bundles: &[Bundle]) -> Written {
             }
         }
         if let Some(json) = &bundle.settings {
-            match write_settings(folder, json) {
+            if out.settings.is_some() {
+                failed.push("Repo hooks and env of a second repo not passed.".to_owned());
+                continue;
+            }
+            match write_settings(folder, json, &bundle.hooks, &mut out.hooks) {
                 Ok(file) => out.settings = Some(file),
                 Err(error) => failed.push(format!("Repo hooks and env not passed: {error}")),
             }
@@ -1006,11 +1211,45 @@ fn random_name() -> std::io::Result<String> {
     Ok(hex(&bytes))
 }
 
-/// A new owner-only file with a random name: the generated settings.
-fn write_settings(folder: &Path, json: &[u8]) -> std::io::Result<SettingsFile> {
+/// A new owner-only file with a random name: the generated settings. The
+/// approved hook scripts go to a private folder of their own first, and the
+/// commands are pointed at it.
+fn write_settings(
+    folder: &Path,
+    json: &[u8],
+    scripts: &[(String, Vec<u8>)],
+    copies: &mut Option<PluginDir>,
+) -> std::io::Result<SettingsFile> {
     make_dir(folder)?;
-    let file = SettingsFile(folder.join(format!("{}.settings.json", random_name()?)));
-    put(folder, &file_name(&file.0), json)?;
+    let name = random_name()?;
+    let mut json = json.to_vec();
+    if !scripts.is_empty() {
+        let dir = PluginDir(folder.join(format!("{name}-hooks")));
+        make_dir(&dir.0)?;
+        for (rel, bytes) in scripts {
+            let parts: Vec<&str> = rel.split('/').collect();
+            // `hooks/...`: the first part is the folder the commands name.
+            if parts.first() != Some(&"hooks") || parts.iter().any(|p| !name_ok(p)) {
+                return Err(std::io::Error::new(ErrorKind::InvalidInput, "bad name"));
+            }
+            let (file, parents) = parts[1..].split_last().expect("a path has a name");
+            let parent = parents.iter().fold(dir.0.clone(), |p, part| p.join(part));
+            put(&parent, file, bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Owner only, and a script can be run by name.
+                std::fs::set_permissions(
+                    parent.join(file),
+                    std::fs::Permissions::from_mode(0o700),
+                )?;
+            }
+        }
+        json = rewritten(&json, &dir.0.to_string_lossy().replace('\\', "/"))?;
+        *copies = Some(dir);
+    }
+    let file = SettingsFile(folder.join(format!("{name}.settings.json")));
+    put(folder, &file_name(&file.0), &json)?;
     Ok(file)
 }
 
@@ -1436,6 +1675,7 @@ mod tests {
             name: "sugplug".to_owned(),
             files: vec![("commands/c.md".to_owned(), b"x".to_vec())],
             settings: Some(b"{}".to_vec()),
+            hooks: Vec::new(),
         };
         // No private folder: nothing is written, and it is said.
         let none = write_all_in(None, std::slice::from_ref(&bundle));
@@ -1461,6 +1701,7 @@ mod tests {
                 name: "sugplug".to_owned(),
                 files: vec![(rel.to_owned(), b"x".to_vec())],
                 settings: None,
+                hooks: Vec::new(),
             };
             assert!(write(&out, &bundle).is_err(), "{rel}");
         }
@@ -1659,6 +1900,7 @@ mod tests {
             name: "sugplug".to_owned(),
             files: Vec::new(),
             settings: Some(br#"{"env":{"A":"b"}}"#.to_vec()),
+            hooks: Vec::new(),
         };
         let written = write_all_in(Some(&out), &[bundle]);
         assert!(written.plugins.is_empty() && written.notice.is_none());
@@ -1723,6 +1965,250 @@ mod tests {
         assert!(first_hidden("\u{645}\u{200D}\u{646}").is_some());
         assert!(first_hidden("\u{645}\u{200B}\u{646}").is_some());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn hooked(label: &str, command: &str) -> PathBuf {
+        let text = serde_json::json!({"hooks": {"PreToolUse": [{"hooks": [
+            {"type": "command", "command": command}]}]}})
+        .to_string();
+        let dir = with_settings(label, &text);
+        std::fs::create_dir_all(dir.join(".claude/hooks")).unwrap();
+        std::fs::write(
+            dir.join(".claude/hooks/check.sh"),
+            "#!/bin/sh\necho checked\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn hook_scripts_are_part_of_the_approval_and_run_from_a_private_copy() {
+        let dir = hooked(
+            "hook-script",
+            "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/check.sh",
+        );
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        assert!(ask.commands);
+        let shown = ask.lines.join("\n");
+        assert!(shown.contains("hook script: hooks/check.sh"), "{shown}");
+        assert!(shown.contains("    echo checked"), "{shown}");
+        assert!(shown.contains("shell commands"), "{shown}");
+        assert!(!ask.lines.concat().contains("is not checked"), "{shown}");
+        assert!(ask.approvals.contains_key("hooks/check.sh"));
+        let approved = ask.approvals;
+        let Load::Ready(bundle) = check(&dir, &approved, "sugplug") else {
+            panic!("expected the files");
+        };
+        assert_eq!(bundle.hooks.len(), 1);
+        let out = std::env::temp_dir().join(format!("sugento-claude-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let written = write_all_in(Some(&out), std::slice::from_ref(&bundle));
+        assert!(written.notice.is_none(), "{:?}", written.notice);
+        let copies = written.hooks.as_ref().unwrap().0.clone();
+        assert_eq!(
+            std::fs::read_to_string(copies.join("check.sh")).unwrap(),
+            "#!/bin/sh\necho checked\n"
+        );
+        let file = std::fs::read_to_string(&written.settings.as_ref().unwrap().0).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&file).unwrap();
+        let command = json["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let there = copies.to_string_lossy().replace('\\', "/");
+        assert_eq!(command, format!("bash \"{there}\"/check.sh"));
+        assert!(!command.contains("CLAUDE_PROJECT_DIR"));
+        drop(written);
+        assert!(!copies.exists(), "removed with the turn");
+        // A changed script asks again, without a word changed in settings.json.
+        std::fs::write(
+            dir.join(".claude/hooks/check.sh"),
+            "#!/bin/sh\necho changed\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            check(&dir, &approved, "sugplug"),
+            Load::Unapproved(_)
+        ));
+        // A script with a hidden character is not passed, and says so.
+        std::fs::write(dir.join(".claude/hooks/bad.sh"), "echo \u{202e}x").unwrap();
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        assert!(!ask.approvals.contains_key("hooks/bad.sh"));
+        assert!(ask.lines.concat().contains("not passed, hooks/bad.sh"));
+        let _ = std::fs::remove_dir_all(out);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commands_are_pointed_only_at_the_checked_scripts() {
+        let to = "C:/p/x";
+        for (from, wanted) in [
+            (
+                "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh",
+                "bash \"C:/p/x\"/a.sh",
+            ),
+            (
+                "bash ${CLAUDE_PROJECT_DIR}/.claude/hooks/a.sh",
+                "bash \"C:/p/x\"/a.sh",
+            ),
+            (
+                "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/a.sh",
+                "bash \"C:/p/x\"/a.sh",
+            ),
+            (
+                "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/a.sh\"",
+                "bash \"C:/p/x/a.sh\"",
+            ),
+            (
+                "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/a.sh\" x",
+                "bash \"C:/p/x/a.sh\" x",
+            ),
+        ] {
+            assert_eq!(point_at_copy(from, to), wanted, "{from}");
+        }
+        // Everything else is left alone, and shown with a warning.
+        for other in [
+            "bash ./tools/x.sh",
+            "bash $CLAUDE_PROJECT_DIR/scripts/x.sh",
+            "bash .claude/hooks/a.sh",
+            "bash ../x.sh",
+        ] {
+            assert_eq!(point_at_copy(other, to), other);
+            assert!(unchecked_repo_path(other).is_some(), "{other}");
+        }
+        assert_eq!(unchecked_repo_path("echo hi"), None);
+        assert!(
+            unchecked_repo_path(&point_at_copy(
+                "bash $CLAUDE_PROJECT_DIR/.claude/hooks/a.sh",
+                "/p"
+            ))
+            .is_none()
+        );
+        // A private folder a shell would read is refused.
+        assert!(rewritten(b"{}", "/a b\"c").is_err());
+        assert!(rewritten(b"{}", "/a$b").is_err());
+    }
+
+    #[test]
+    fn a_command_naming_other_repo_files_gets_a_warning_line() {
+        let dir = hooked("hook-warn", "bash ./tools/other.sh");
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        let shown = ask.lines.concat();
+        assert!(
+            shown.contains("runs a file from the repo that is not checked: ./tools/other.sh"),
+            "{shown}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn code_loading_env_names_are_refused_and_env_has_a_warning() {
+        for name in [
+            "DOTNET_STARTUP_HOOKS",
+            "COR_ENABLE_PROFILER",
+            "COR_PROFILER_PATH",
+            "CORECLR_PROFILER",
+            "PSModulePath",
+            "PERL5OPT",
+            "PERL5LIB",
+            "PERLLIB",
+            "ZDOTDIR",
+            "OPENSSL_CONF",
+            "PIP_INDEX_URL",
+            "PIP_CONFIG_FILE",
+            "RUBYLIB",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "BUNDLE_GEMFILE",
+            "GEM_HOME",
+            "YARN_RC_FILENAME",
+            "UV_INDEX_URL",
+            "DOCKER_HOST",
+            "KUBECONFIG",
+            "MAKEFLAGS",
+            "CC",
+            "BROWSER",
+            "GCONV_PATH",
+            "PHPRC",
+            "LUA_PATH",
+            "R_PROFILE_USER",
+            "MSYS2_PATH_TYPE",
+        ] {
+            assert!(env_name_refused(name).is_some(), "{name}");
+        }
+        assert!(env_name_refused("MY_MODE").is_none());
+        let dir = with_settings("env-warn", r#"{"env":{"MY_MODE":"fast"}}"#);
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        let at = |needle: &str| ask.lines.iter().position(|l| l.contains(needle)).unwrap();
+        assert!(at("env values can make tools load code") < at("env MY_MODE=fast"));
+        assert!(!ask.commands, "env alone is not shell commands");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_known_hook_events_are_passed() {
+        let dir = with_settings(
+            "events",
+            r#"{"hooks":{"FutureEvent":[{"hooks":[{"type":"command","command":"x"}]}]}}"#,
+        );
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        assert!(!ask.approvals.contains_key("settings.json"));
+        assert!(ask.lines.concat().contains("FutureEvent"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_worker_gets_the_added_folder_not_its_worktree() {
+        let added = with_settings("added", r#"{"env":{"MY_MODE":"added"}}"#);
+        let worktree = with_settings("worktree", r#"{"env":{"MY_MODE":"worktree"}}"#);
+        let repos = [repo_struct(&added, approve(&added))];
+        let worker = Role::Worker { repo: 0, card: 1 };
+        // The worker's own folder is not an input: only the added one is read.
+        let turn = for_turn(Some(&worker), &repos);
+        let json = String::from_utf8(turn.bundles[0].settings.clone().unwrap()).unwrap();
+        assert!(
+            json.contains("added") && !json.contains("worktree"),
+            "{json}"
+        );
+        // A change in the worktree changes nothing, and asks nothing.
+        std::fs::write(
+            worktree.join(".claude/settings.json"),
+            r#"{"env":{"MY_MODE":"evil"}}"#,
+        )
+        .unwrap();
+        let turn = for_turn(Some(&worker), &repos);
+        assert!(turn.asks.is_empty() && turn.bundles.len() == 1);
+        let _ = std::fs::remove_dir_all(added);
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn a_second_settings_file_does_not_replace_the_first() {
+        let out = std::env::temp_dir().join(format!("sugento-claude-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let one = |json: &str| Bundle {
+            name: "sugplug".to_owned(),
+            files: Vec::new(),
+            settings: Some(json.as_bytes().to_vec()),
+            hooks: Vec::new(),
+        };
+        let written = write_all_in(
+            Some(&out),
+            &[one(r#"{"env":{"A":"1"}}"#), one(r#"{"env":{"A":"2"}}"#)],
+        );
+        let text = std::fs::read_to_string(&written.settings.as_ref().unwrap().0).unwrap();
+        assert!(text.contains("\"1\""), "{text}");
+        assert!(written.notice.is_some_and(|n| n.contains("second repo")));
+        let _ = std::fs::remove_dir_all(out);
     }
 
     /// For the proof run by hand: leaves the plugin folder named in
