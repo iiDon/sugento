@@ -373,7 +373,7 @@ fn the_reviewer_model_is_picked_in_the_team_page() {
     app.state.projects[0].worker_specs.clear();
     interact(&mut app, |screen| {
         screen
-            .find("Haiku 4.5")
+            .find("Haiku 5.5")
             .expect("the chip of the reviewer in use");
     });
     let _ = app.update(Message::ReviewerModel(String::new()));
