@@ -3374,7 +3374,11 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .spacing(9)
                 .align_y(Center),
         );
-    } else if matches!(agent.role, Role::Worker { .. }) && agent.ready && !agent.inbox.is_empty() {
+    } else if matches!(agent.role, Role::Worker { .. })
+        && agent.ready
+        && !agent.inbox.is_empty()
+        && !agent.resume.paused()
+    {
         log = log.push(
             row![
                 icon(Icon::Clock, 13.0, MUTED),

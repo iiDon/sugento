@@ -21,12 +21,9 @@ pub enum Event {
     NoPr {
         worker: String,
     },
-    // Sent by the usage limit handling (#55), which is not on main yet.
-    #[allow(dead_code)]
     Paused {
         worker: String,
     },
-    #[allow(dead_code)]
     Resumed {
         worker: String,
     },

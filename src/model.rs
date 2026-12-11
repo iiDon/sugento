@@ -127,6 +127,8 @@ pub struct Agent {
     /// The message being written right now, shown while it streams in.
     #[serde(skip)]
     pub live: String,
+    #[serde(default)]
+    pub resume: crate::resume::Resume,
 }
 
 impl Agent {
@@ -148,6 +150,7 @@ impl Agent {
             activity: String::new(),
             turn_text: String::new(),
             live: String::new(),
+            resume: Default::default(),
         }
     }
 
