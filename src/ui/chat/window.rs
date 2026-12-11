@@ -45,8 +45,8 @@ pub struct View {
     pub reading: Option<Reading>,
     /// What the words were last made for.
     pub synced: Option<(AgentId, u64, usize, u64)>,
-    /// The conversation picked with a chip, and in which agent's chat.
-    pub filter: (AgentId, Filter),
+    /// The conversation picked with a chip, for each chat that is narrowed.
+    pub filters: HashMap<AgentId, Filter>,
     /// The room under the newest item, as the last drawing had it.
     pub under: Cell<f32>,
 }
@@ -80,7 +80,7 @@ impl Default for View {
             jump: None,
             reading: None,
             synced: None,
-            filter: (0, Filter::All),
+            filters: HashMap::new(),
             under: Cell::new(0.0),
         }
     }
@@ -102,16 +102,21 @@ impl View {
 
     /// What this chat is narrowed to.
     pub fn filter_of(&self, agent: AgentId) -> &Filter {
-        match &self.filter {
-            (id, filter) if *id == agent => filter,
-            _ => &Filter::All,
+        self.filters.get(&agent).unwrap_or(&Filter::All)
+    }
+
+    pub fn narrow(&mut self, agent: AgentId, filter: Filter) {
+        if filter == Filter::All {
+            self.filters.remove(&agent);
+        } else {
+            self.filters.insert(agent, filter);
         }
     }
 
     /// The user wrote: a conversation with another agent would hide it.
-    pub fn show_mine(&mut self) {
-        if matches!(self.filter.1, Filter::With(_)) {
-            self.filter.1 = Filter::All;
+    pub fn show_mine(&mut self, agent: AgentId) {
+        if matches!(self.filter_of(agent), Filter::With(_)) {
+            self.narrow(agent, Filter::All);
         }
     }
 

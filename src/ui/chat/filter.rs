@@ -24,10 +24,14 @@ pub enum Filter {
 }
 
 impl Filter {
-    /// Whether a row is part of this conversation. Steps and app notes belong
-    /// to none: they show only in `All`.
+    /// Whether a row shows. Errors and other app notes, and questions, are
+    /// never hidden: the user may have to act on them. Steps belong to no
+    /// conversation, so they show only in `All`.
     pub fn shows(&self, row: &Row) -> bool {
-        let said = matches!(row.kind, Kind::Message | Kind::Mail | Kind::Question);
+        if matches!(row.kind, Kind::System | Kind::Question) {
+            return true;
+        }
+        let said = matches!(row.kind, Kind::Message | Kind::Mail);
         let between = |party: Party| row.sender == party || row.receiver == party;
         match self {
             Filter::All => true,
@@ -98,6 +102,20 @@ mod tests {
     use super::*;
     use crate::model::Who;
     use crate::ui::chat::row::{rows, sent};
+
+    #[test]
+    fn errors_and_questions_are_never_hidden() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let chief = &mut project.agents[0];
+        chief.transcript.clear();
+        crate::question::ask(chief, 9, "Which one?", Vec::new());
+        chief.push(Who::System, "The turn failed.");
+        let rows = rows(chief, 0);
+        assert_eq!([rows[0].kind, rows[1].kind], [Kind::Question, Kind::System]);
+        for filter in [Filter::Me, Filter::With("lead:web".to_owned())] {
+            assert!(rows.iter().all(|row| filter.shows(row)), "{filter:?}");
+        }
+    }
 
     #[test]
     fn each_chip_shows_its_own_conversation() {
