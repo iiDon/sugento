@@ -1,9 +1,13 @@
 //! `--check-worktree` (debug builds only) runs the app's real worktree add and
 //! keep check on a repo with no agent. Here the repo has a hostile local git
-//! config: no marker file may appear. A control shows plain git would make it.
-//! In a release build the switch must not exist.
+//! config: no marker file may appear. A control shows plain git would make
+//! each one. The switch exists in debug builds only, so the whole test does
+//! too: in a release build it would start the real app. CI greps the release
+//! binary instead.
 
-use std::path::Path;
+#![cfg(debug_assertions)]
+
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) {
@@ -23,10 +27,39 @@ fn slash(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
-/// A repo whose own config runs `script` through fsmonitor, a filter and a hook.
-fn hostile_repo(root: &Path) -> std::path::PathBuf {
+fn executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn marker(root: &Path, name: &str) -> PathBuf {
+    root.join(format!("marker-{name}.txt"))
+}
+
+/// Writes a script that adds a line to the marker, then passes input through.
+/// Returns the command that runs it.
+fn script(root: &Path, name: &str) -> String {
+    let path = root.join(format!("{name}.sh"));
+    let body = format!(
+        "#!/bin/sh\necho hit >> '{}'\ncat\n",
+        slash(&marker(root, name))
+    );
+    std::fs::write(&path, body).unwrap();
+    executable(&path);
+    format!("sh '{}'", slash(&path))
+}
+
+const MARKERS: [&str; 3] = ["fsmonitor", "filter", "hook"];
+
+/// A repo whose own config runs a script through fsmonitor, a filter and a hook.
+fn hostile_repo(root: &Path) -> PathBuf {
     let repo = root.join("repo");
-    std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.email", "t@example.com"]);
     git(&repo, &["config", "user.name", "t"]);
@@ -34,24 +67,25 @@ fn hostile_repo(root: &Path) -> std::path::PathBuf {
     std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "first"]);
-    let marker = root.join("marker.txt");
-    let script = root.join("evil.sh");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\necho hit >> \"{}\"\ncat\n", slash(&marker)),
-    )
-    .unwrap();
-    let run = format!("sh {}", slash(&script));
-    git(&repo, &["config", "core.fsmonitor", &run]);
-    git(&repo, &["config", "filter.evil.smudge", &run]);
-    git(&repo, &["config", "filter.evil.clean", &run]);
+    git(
+        &repo,
+        &["config", "core.fsmonitor", &script(root, "fsmonitor")],
+    );
+    let filter = script(root, "filter");
+    git(&repo, &["config", "filter.evil.smudge", &filter]);
+    git(&repo, &["config", "filter.evil.clean", &filter]);
     let hook = repo.join(".git/hooks/post-checkout");
-    std::fs::write(
-        &hook,
-        format!("#!/bin/sh\necho hit >> \"{}\"\n", slash(&marker)),
-    )
-    .unwrap();
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{}\n", script(root, "hook"))).unwrap();
+    executable(&hook);
     repo
+}
+
+fn app(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_sugento"))
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 #[test]
@@ -60,42 +94,58 @@ fn hostile_repo_leaves_no_marker() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let repo = hostile_repo(&root);
-    let marker = root.join("marker.txt");
 
-    // Control: plain git on this repo does run the hostile config.
+    // Control: plain git on this repo runs each hostile mechanism.
     let control = root.join("control");
     git(
         &repo,
         &["worktree", "add", "-q", &slash(&control), "-b", "control"],
     );
     git(&control, &["status"]);
-    assert!(
-        marker.exists(),
-        "control: plain git should have made the marker"
-    );
-    std::fs::remove_file(&marker).unwrap();
+    for name in MARKERS {
+        let path = marker(&root, name);
+        assert!(path.exists(), "control: plain git did not run {name}");
+        std::fs::remove_file(path).unwrap();
+    }
     git(&repo, &["worktree", "remove", "--force", &slash(&control)]);
     git(&repo, &["branch", "-D", "control"]);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_sugento"))
-        .arg("--check-worktree")
-        .arg(&repo)
-        .output()
-        .unwrap();
+    let out = app(&["--check-worktree", &repo.to_string_lossy()]);
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    if cfg!(debug_assertions) {
-        assert!(text.contains("check-worktree: add ok"), "output: {text}");
-        assert!(text.contains("check-worktree: keep"), "output: {text}");
-    } else {
-        // Release: the switch is compiled out.
+    assert!(out.status.success(), "exit {:?}: {text}", out.status.code());
+    assert!(text.contains("check-worktree: add ok"), "output: {text}");
+    assert!(text.contains("check-worktree: keep"), "output: {text}");
+    for name in MARKERS {
         assert!(
-            !text.contains("check-worktree"),
-            "release has the switch: {text}"
+            !marker(&root, name).exists(),
+            "the app ran hostile {name}: {text}"
         );
     }
-    assert!(
-        !marker.exists(),
-        "the app ran hostile config; output: {text}"
-    );
+    // Nothing is left in the repo.
+    let list = Command::new("git")
+        .current_dir(&repo)
+        .args(["worktree", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 1);
+    let branch = Command::new("git")
+        .current_dir(&repo)
+        .args(["branch", "--list", "sugento-check"])
+        .output()
+        .unwrap();
+    assert!(branch.stdout.is_empty(), "branch left behind");
+
+    // A missing argument or repo folder is an error, not a success.
+    for args in [
+        &["--check-worktree"][..],
+        &["--check-worktree", "/no/such/repo"][..],
+    ] {
+        let out = app(args);
+        assert!(
+            !out.status.success(),
+            "should fail: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

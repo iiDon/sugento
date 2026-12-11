@@ -255,8 +255,8 @@ fn main() -> iced::Result {
     fix_path();
     // Debug builds only: see src/smoke.rs.
     #[cfg(debug_assertions)]
-    if smoke::run(&std::env::args().collect::<Vec<_>>()) {
-        return Ok(());
+    if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
     }
     update::tidy();
     // `sugento --path` prints where the app looks for git, gh and the

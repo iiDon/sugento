@@ -5,14 +5,15 @@
 
 use std::path::PathBuf;
 
-/// Returns true when the switch was given (and has been handled).
-pub fn run(args: &[String]) -> bool {
+/// Returns the exit code when the switch was given (and has been handled).
+/// 0 only when the add and the keep check both worked.
+pub fn run(args: &[String]) -> Option<i32> {
     let Some(at) = args.iter().position(|a| a == "--check-worktree") else {
-        return false;
+        return None;
     };
     let Some(repo) = args.get(at + 1).map(PathBuf::from) else {
         println!("check-worktree: error: give a repo folder");
-        return true;
+        return Some(2);
     };
     let home = std::env::temp_dir().join(format!("sugento-check-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&home);
@@ -26,17 +27,38 @@ pub fn run(args: &[String]) -> bool {
         .map_err(|e| e.to_string())
         .and_then(|rt| {
             rt.block_on(crate::github::add_worktree(
-                repo,
+                repo.clone(),
                 worktree.clone(),
                 branch.clone(),
             ))
         });
+    let mut code = 0;
     match added {
         Ok(()) => println!("check-worktree: add ok"),
-        Err(error) => println!("check-worktree: add failed: {error}"),
+        Err(error) => {
+            println!(
+                "check-worktree: error: add failed: {}",
+                error.replace('\n', " ")
+            );
+            code = 1;
+        }
     }
-    let (work, other) = crate::keep::look(&worktree, &branch, &[], &[]);
-    println!("check-worktree: keep {work:?} other_pr {other:?}");
+    if code == 0 {
+        let (work, other) = crate::keep::look(&worktree, &branch, &[], &[]);
+        println!("check-worktree: keep {work:?} other_pr {other:?}");
+        if work == crate::keep::Work::Unknown {
+            println!("check-worktree: error: keep check could not tell");
+            code = 1;
+        }
+    }
+    // Leave no worktree entry or branch in the repo.
+    for args in [
+        &["worktree", "remove", "--force", &worktree.to_string_lossy()][..],
+        &["worktree", "prune"][..],
+        &["branch", "-D", &branch][..],
+    ] {
+        let _ = crate::safe_git::command(&repo).args(args).output();
+    }
     let _ = std::fs::remove_dir_all(&home);
-    true
+    Some(code)
 }
