@@ -135,7 +135,8 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        // No `kill_on_drop`: it would cut short the grace of `Tree::kill`.
+        // The tree itself ends what is dropped without a kill.
         // When the app itself is started from inside Claude Code, these would
         // make the child think it is a nested session.
         .env_remove("CLAUDECODE")

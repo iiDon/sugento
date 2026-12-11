@@ -49,6 +49,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use iced::futures::StreamExt;
 use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
@@ -712,6 +713,10 @@ pub struct App {
     demo_step: u64,
     /// The turn each busy agent is running.
     turns: HashMap<(usize, AgentId), Turn>,
+    /// Processes of stopped turns that may not have ended yet.
+    ending: Vec<((usize, AgentId), Tree)>,
+    /// The app is closing: nothing new is started.
+    closing: bool,
     reviews: review::Reviews,
     /// Number of the last turn started, so every turn has its own.
     last_turn: u64,
@@ -812,6 +817,8 @@ impl App {
             demo_step: 0,
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
+            ending: Vec::new(),
+            closing: false,
             reviews: Default::default(),
             last_turn: 0,
             missing: HashMap::new(),
@@ -2220,7 +2227,7 @@ impl App {
                     // The new version is running: this one closes.
                     Ok(()) => {
                         self.halt_all();
-                        iced::exit()
+                        exit_when_ended()
                     }
                     Err(error) => {
                         self.update_error = Some(error);
@@ -2809,7 +2816,7 @@ impl App {
             Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
                 self.halt_all();
-                iced::exit()
+                exit_when_ended()
             }
             Message::CancelCard(card_id) => {
                 let Some(pi) = self.state.current else {
@@ -3392,8 +3399,9 @@ impl App {
         self.after_change_steering(pi, steered.then_some(id))
     }
 
-    /// The only way an agent's process is stopped. When it returns, neither
-    /// the tool nor anything it started is left running.
+    /// The only way an agent's process is stopped. It returns at once; the
+    /// tool and all it started are asked to end and then killed. Until they
+    /// are gone, `ending_of` lists them.
     fn halt(&mut self, pi: usize, id: AgentId, why: Halt) {
         // Marked first, so nothing can start it again in between.
         if why == Halt::User
@@ -3409,15 +3417,27 @@ impl App {
         if let Some(turn) = self.turns.remove(&(pi, id)) {
             // First, so nothing it calls from here on is carried out.
             drop(turn.pass);
-            // The tree dies before the task, which holds the pipes.
+            // The tree is told to end before the task, which holds the pipes.
             turn.tree.kill();
             turn.handle.abort();
+            self.ending.retain(|(_, tree)| !tree.gone());
+            self.ending.push(((pi, id), turn.tree));
         }
+    }
+
+    /// The stopped processes of an agent that have not ended yet.
+    fn ending_of(&self, pi: usize, id: AgentId) -> Vec<Tree> {
+        self.ending
+            .iter()
+            .filter(|(key, tree)| *key == (pi, id) && !tree.gone())
+            .map(|(_, tree)| tree.clone())
+            .collect()
     }
 
     /// The app is closing. What was running is picked up on the next start,
     /// so no agent counts as stopped by the user.
     fn halt_all(&mut self) {
+        self.closing = true;
         let running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
         for (pi, id) in running {
             self.halt(pi, id, Halt::App);
@@ -3654,6 +3674,9 @@ impl App {
     /// Starts a turn for every free agent that has messages waiting.
     /// An interrupted agent (`steered`) goes first and never waits.
     fn pump(&mut self, pi: usize, steered: Option<AgentId>) -> Task<Message> {
+        if self.closing {
+            return Task::none();
+        }
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -3752,10 +3775,19 @@ impl App {
                 mcp: pass.as_ref().map(mcp::Pass::attach),
             };
             let tree = Tree::default();
-            let (task, handle) = Task::run(runner::run(request, tree.clone()), move |event| {
-                Message::Run(pi, id, number, event)
-            })
-            .abortable();
+            // An earlier turn of this agent may still be ending, in the same
+            // folder and chat session. This one starts after it.
+            let earlier: Vec<Tree> = self
+                .ending
+                .iter()
+                .filter(|(key, _)| *key == (pi, id))
+                .map(|(_, tree)| tree.clone())
+                .collect();
+            let run_tree = tree.clone();
+            let events = iced::futures::stream::once(runner::tree::ended(earlier))
+                .flat_map(move |()| runner::run(request.clone(), run_tree.clone()));
+            let (task, handle) =
+                Task::run(events, move |event| Message::Run(pi, id, number, event)).abortable();
             project.agents[index].unsent = Some((notes, mail));
             self.turns.insert(
                 (pi, id),
@@ -4344,7 +4376,16 @@ impl App {
             return Task::none();
         }
         // The user's Undo wins over a running turn.
-        self.halt(pi, lead, Halt::App);
+        if self.turns.contains_key(&(pi, lead)) {
+            self.stop_turn(pi, lead, "Stopped to undo this repo.");
+        }
+        // Its folder can only be removed once its processes are gone.
+        let earlier = self.ending_of(pi, lead);
+        if !earlier.is_empty() {
+            return Task::perform(runner::tree::ended(earlier), move |()| {
+                Message::UndoRepo(lead)
+            });
+        }
         let shared = self.state.projects.iter().enumerate().any(|(other, p)| {
             p.repos
                 .iter()
@@ -4667,11 +4708,17 @@ impl App {
                 }
             }
             None => {
-                if let Some(repo) = project.repos.get(repo) {
-                    let remove = github::remove_worktree(repo.path.clone(), worktree);
+                let path = project.repos.get(repo).map(|repo| repo.path.clone());
+                self.ship_card(pi, card_id);
+                if let Some(path) = path {
+                    // A folder a process is still in cannot be removed.
+                    let earlier = self.ending_of(pi, worker);
+                    let remove = async move {
+                        runner::tree::ended(earlier).await;
+                        github::remove_worktree(path, worktree).await;
+                    };
                     tasks.push(Task::future(remove).discard());
                 }
-                self.ship_card(pi, card_id);
             }
         }
         tasks.push(self.after_change(pi));
@@ -4776,6 +4823,14 @@ impl App {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
         }
     }
+}
+
+/// Closes the window once the stopped agents are gone: on macOS and Linux
+/// they would otherwise be left running.
+fn exit_when_ended() -> Task<Message> {
+    Task::future(runner::tree::all_ended())
+        .discard()
+        .chain(iced::exit())
 }
 
 /// What was found about a card whose pull request merged.
@@ -6182,6 +6237,12 @@ pub(crate) mod tests {
             assert!(ended(&mut output).await);
         });
         assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        // Mail from the team does not wake it.
+        app.state.projects[0].deliver(id, "system", "carry on");
+        let _ = app.after_change(0);
+        assert!(!app.turns.contains_key(&(0, id)));
+        runtime().block_on(runner::tree::ended(app.ending_of(0, id)));
+        assert!(app.ending_of(0, id).is_empty());
     }
 
     #[test]

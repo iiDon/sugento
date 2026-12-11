@@ -528,6 +528,9 @@ impl App {
         facts: &Facts,
         path: PathBuf,
     ) -> Task<Message> {
+        if self.closing {
+            return Task::none();
+        }
         let project = &mut self.state.projects[pi];
         let busy = project
             .agents
