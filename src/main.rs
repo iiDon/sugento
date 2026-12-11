@@ -5971,8 +5971,17 @@ pub(crate) mod tests {
             let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));
             unsafe { std::env::set_var("SUGENTO_HOME", &home) };
         });
+        // Each test has its own folder, so saves never meet: on Windows a save
+        // that renames onto a file another test is reading is denied.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let own = std::env::temp_dir().join(format!(
+            "sugento-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        store::TEST_FOLDER.with(|folder| *folder.borrow_mut() = Some(own));
         let mut app = App::boot().0;
-        // Other tests save to the same folder: always start empty.
+        // Start empty.
         app.state = Default::default();
         app.selected = None;
         app.turns.clear();

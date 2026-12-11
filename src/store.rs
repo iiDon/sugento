@@ -12,7 +12,18 @@ use crate::model::{self, State};
 /// away from the real data. A debug or test build without it uses
 /// `Sugento-dev`, never the real `Sugento` folder.
 pub fn folder() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(own) = TEST_FOLDER.with(|own| own.borrow().clone()) {
+        return Some(own);
+    }
     folder_in(std::env::var_os("SUGENTO_HOME"), dirs::config_dir())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own data folder, so tests never share one `state.json`.
+    pub(crate) static TEST_FOLDER: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn folder_in(home: Option<std::ffi::OsString>, config: Option<PathBuf>) -> Option<PathBuf> {
@@ -128,7 +139,7 @@ fn write(path: &Path, state: &State) -> std::io::Result<()> {
     // Write to a second file first, so a crash never leaves half a file.
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, path)
+    rename(&temporary, path)
 }
 
 /// Copies the file to `state.json.bak`. A file that does not load as a `State`
@@ -146,7 +157,35 @@ fn back_up(path: &Path) -> std::io::Result<()> {
     // A copy that fails halfway must not damage the older backup.
     let temporary = path.with_extension("json.bak.tmp");
     std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path.with_extension("json.bak"))
+    rename(&temporary, &path.with_extension("json.bak"))
+}
+
+/// Renames a file. On Windows, antivirus or a reader can hold the target for
+/// a moment and the rename then fails with "Access is denied", so it is tried
+/// a few more times.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_denied(
+        || std::fs::rename(from, to),
+        10,
+        std::time::Duration::from_millis(30),
+    )
+}
+
+fn retry_denied(
+    mut operation: impl FnMut() -> std::io::Result<()>,
+    tries: u32,
+    wait: std::time::Duration,
+) -> std::io::Result<()> {
+    let mut left = if cfg!(windows) { tries } else { 0 };
+    loop {
+        match operation() {
+            Err(error) if left > 0 && error.kind() == ErrorKind::PermissionDenied => {
+                left -= 1;
+                std::thread::sleep(wait);
+            }
+            other => return other,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +338,30 @@ mod tests {
         let backup = std::fs::read_to_string(folder.join("state.json.bak")).unwrap();
         assert_eq!(backup, good);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_denied_rename_is_tried_again() {
+        let wait = std::time::Duration::from_millis(1);
+        let mut fails = 2;
+        let result = retry_denied(
+            || {
+                if fails > 0 {
+                    fails -= 1;
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            },
+            5,
+            wait,
+        );
+        assert!(result.is_ok());
+        // Other errors, and a denial that never ends, are given back.
+        let other = retry_denied(|| Err(ErrorKind::NotFound.into()), 5, wait);
+        assert_eq!(other.unwrap_err().kind(), ErrorKind::NotFound);
+        let denied = retry_denied(|| Err(ErrorKind::PermissionDenied.into()), 2, wait);
+        assert!(denied.is_err());
     }
 
     #[test]
