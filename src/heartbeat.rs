@@ -155,8 +155,8 @@ fn every(minutes: u32) -> Duration {
 /// True when the user stopped this agent and has not written to it since. A
 /// check never wakes it or reports it.
 ///
-/// Swap the body for `resume`'s `stopped` flag when #82 is merged. The stuck
-/// interrupt below must then clear that flag again.
+/// Stand-in, replaced by #86 (the shared stop rule). With `resume`'s `stopped`
+/// flag, the stuck interrupt below must clear it again.
 fn stopped_by_user(agent: &Agent) -> bool {
     agent
         .transcript
@@ -699,7 +699,16 @@ mod tests {
     #[test]
     fn wake_or_no_wake() {
         type Case = (&'static str, fn(&mut Project), bool);
-        let cases: [Case; 14] = [
+        let cases: [Case; 16] = [
+            ("user stopped the lead", |p| stop(p, p.agents[1].id), false),
+            (
+                "user wrote to the stopped lead since",
+                |p| {
+                    stop(p, p.agents[1].id);
+                    p.agents[1].push(Who::User, "carry on");
+                },
+                true,
+            ),
             ("stopped early", |_| {}, true),
             ("too soon", |p| p.cards[0].updated = 1200, false),
             ("worker busy", |p| p.agents[2].busy = true, false),
