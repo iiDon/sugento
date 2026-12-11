@@ -180,7 +180,9 @@ fn check_for(
     }
     let mut approved = approved.clone();
     if !with_settings {
+        // What only a lead's approval covers: the settings and their scripts.
         approved.remove(SETTINGS);
+        approved.retain(|path, _| !path.starts_with("hooks/"));
     }
     if approvals == approved {
         return Load::Ready(Bundle {
@@ -311,11 +313,13 @@ fn gather(folder: &Path) -> Result<Found, String> {
             walk(&root, &top, dir, kind, 0, files, left_out)?;
         }
     }
+    let scripts: std::collections::BTreeSet<String> =
+        found.hook_files.iter().map(|f| f.rel.clone()).collect();
     let file = claude.join(SETTINGS);
     if std::fs::symlink_metadata(&file).is_ok() {
         let parsed = match std::fs::symlink_metadata(&file) {
             Ok(meta) if meta.is_file() && !is_link(&meta) => read_bytes(&root, &file)
-                .and_then(|bytes| parse_settings(&bytes, &mut found.left_out)),
+                .and_then(|bytes| parse_settings(&bytes, &mut found.left_out, &scripts)),
             _ => Err("it is not a plain file".to_owned()),
         };
         match parsed {
@@ -1014,7 +1018,11 @@ fn only_keys(
 /// The hooks and env of a settings file. `Ok(None)`: it has neither. `Err`:
 /// the whole file is not passed, and nothing of it is. Other top-level keys
 /// are only listed in `ignored`.
-fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Settings>, String> {
+fn parse_settings(
+    bytes: &[u8],
+    ignored: &mut Vec<String>,
+    scripts: &std::collections::BTreeSet<String>,
+) -> Result<Option<Settings>, String> {
     use serde_json::{Map, Value, json};
     let text = plain_text(bytes)?;
     let Value::Object(top) =
@@ -1098,7 +1106,9 @@ fn parse_settings(bytes: &[u8], ignored: &mut Vec<String>) -> Result<Option<Sett
                             // The command as it runs: a plain one is pointed at
                             // the checked copy, any other is left as it is.
                             let copy = if copies {
+                                // Only for a script that was read and passed.
                                 point_at_copy(command, "/private")
+                                    .filter(|(_, script)| scripts.contains(script))
                             } else {
                                 None
                             };
@@ -2236,6 +2246,58 @@ mod tests {
             );
             assert!(!ask.approvals.contains_key("hooks/check.sh"), "{label}");
             assert!(!shown.contains("checked copy"), "{label}: {shown}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn the_orchestrator_keeps_its_files_when_hook_scripts_were_approved() {
+        let dir = hooked(
+            "hook-chief",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/check.sh",
+        );
+        let approved = approve(&dir);
+        assert!(approved.contains_key("hooks/check.sh"));
+        let repos = [repo_struct(&dir, approved)];
+        let turn = for_turn(Some(&Role::Chief), &repos);
+        assert_eq!(turn.bundles.len(), 1);
+        assert!(turn.bundles[0].settings.is_none() && turn.bundles[0].hooks.is_empty());
+        assert_eq!(turn.bundles[0].files.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_or_missing_script_is_never_called_a_checked_copy() {
+        let command = "bash $CLAUDE_PROJECT_DIR/.claude/hooks/check.sh";
+        for label in ["hidden", "missing", "toobig"] {
+            let dir = hooked(&format!("script-{label}"), command);
+            let script = dir.join(".claude/hooks/check.sh");
+            match label {
+                "hidden" => std::fs::write(&script, "echo \u{202e}x").unwrap(),
+                "missing" => std::fs::remove_file(&script).unwrap(),
+                _ => std::fs::write(&script, vec![b'x'; MAX_FILE as usize + 1]).unwrap(),
+            }
+            let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+                panic!("{label}: expected a question");
+            };
+            let shown = ask.lines.concat();
+            assert!(!shown.contains("checked copy"), "{label}: {shown}");
+            assert!(
+                shown.contains("runs a file from the repo that is not checked"),
+                "{label}"
+            );
+            assert!(
+                shown.contains("$CLAUDE_PROJECT_DIR/.claude/hooks/check.sh"),
+                "{label}"
+            );
+            assert!(!ask.approvals.contains_key("hooks/check.sh"), "{label}");
+            // Approved as shown, the command stays as it is.
+            let Load::Ready(bundle) = check(&dir, &ask.approvals, "sugplug") else {
+                panic!("{label}: expected the files");
+            };
+            assert!(bundle.hooks.is_empty());
+            let json = String::from_utf8(bundle.settings.unwrap()).unwrap();
+            assert!(json.contains("$CLAUDE_PROJECT_DIR"), "{json}");
             let _ = std::fs::remove_dir_all(dir);
         }
     }
