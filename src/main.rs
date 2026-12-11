@@ -47,6 +47,7 @@ mod store;
 mod stream;
 mod style;
 mod table;
+mod thread_brief;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
@@ -3510,6 +3511,7 @@ impl App {
             if agent.spec.provider != chief.provider {
                 agent.session = None;
                 agent.primed = false;
+                agent.chats.clear();
             }
             agent.spec = chief.clone();
         }
@@ -3935,9 +3937,10 @@ impl App {
                 let choice = question::choices(question::text(entry), &open.options)
                     .into_iter()
                     .nth(button)?;
-                Some((choice, entry.repo_line.clone(), entry.thread))
+                let asked = question::text(entry).to_owned();
+                Some((choice, entry.repo_line.clone(), entry.thread, asked))
             });
-        let Some((choice, repo_line, thread)) = choice else {
+        let Some((choice, repo_line, thread, asked)) = choice else {
             return Task::none();
         };
         question::answer(agent, &choice.label);
@@ -3965,7 +3968,13 @@ impl App {
             }
             return self.after_change(pi);
         }
-        // The answer belongs to the thread of the question.
+        // The answer belongs to the thread of the question, and is a decision
+        // the other threads should know.
+        if let model::Thread::Card(card) = thread {
+            let asked: String = asked.chars().take(60).collect();
+            let what = format!("asked \"{asked}\", answered \"{}\"", choice.label);
+            thread_brief::decide(&mut self.state.projects[pi], card, &what);
+        }
         self.tell_card(id, thread);
         let task = self.answer(id, &choice.reply);
         self.file_message(id, thread);
@@ -4297,6 +4306,16 @@ impl App {
             return Task::none();
         };
         let mut tasks = Vec::new();
+        // A closed card's thread is archived: its chat is not kept.
+        let open: Vec<u64> = project
+            .cards
+            .iter()
+            .filter(|c| !c.is_over())
+            .map(|c| c.id)
+            .collect();
+        for agent in &mut project.agents {
+            agent.chats.retain(|card, _| open.contains(card));
+        }
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
@@ -4365,9 +4384,22 @@ impl App {
                 }
             };
             let wanted = server.is_some();
-            let (preamble, instructions) = opening(project, agent, wanted, pass.is_some());
+            let card = thread_card(project, agent);
+            let (preamble, instructions) = opening_in(project, agent, wanted, pass.is_some(), card);
+            // A card thread has its own short chat: it is told the card and
+            // the project, not the General history.
+            // The brief is sent again only when it changed (or the chat is new).
+            let brief = card.and_then(|card| Some((card, thread_brief::brief(project, card)?)));
+            let said = brief.as_ref().and_then(|(card, brief)| {
+                let held = agent.chats.get(card);
+                held.is_none_or(|c| c.session.is_none() || c.brief != *brief)
+                    .then_some(brief.clone())
+            });
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
+            if let Some(said) = said {
+                agent.notes.insert(0, said);
+            }
             // Read by a turn that was stopped: said again.
             agent.notes.append(&mut agent.reading);
             let notes: Vec<String> = agent.notes.drain(..).collect();
@@ -4455,7 +4487,10 @@ impl App {
                 model: agent.spec.model.clone(),
                 effort: agent.spec.effort.clone(),
                 cwd: agent.cwd.clone(),
-                session: agent.session.clone(),
+                session: match &brief {
+                    Some((card, _)) => agent.chats.get(card).and_then(|c| c.session.clone()),
+                    None => agent.session.clone(),
+                },
                 prompt,
                 full_access,
                 mcp: pass.as_ref().map(mcp::Pass::attach),
@@ -4487,6 +4522,7 @@ impl App {
                     used: Vec::new(),
                     answers: HashMap::new(),
                     sent: Some(Instant::now()),
+                    chat: brief,
                 },
             );
             tasks.push(task);
@@ -4570,13 +4606,23 @@ impl App {
                 Task::none()
             }
             RunEvent::Session(session) => {
-                agent.session = Some(session);
-                agent.primed = true;
                 // The tool answered, so it has the prompt.
                 let given = turn.instructions.take();
                 let new = given.is_some();
-                if let Some(version) = given {
-                    agent.instructions = version;
+                if let Some((card, brief)) = &turn.chat {
+                    // A card thread has its own chat; General keeps its own.
+                    let chat = agent.chats.entry(*card).or_default();
+                    chat.session = Some(session);
+                    chat.brief = brief.clone();
+                    if let Some(version) = given {
+                        chat.instructions = version;
+                    }
+                } else {
+                    agent.session = Some(session);
+                    agent.primed = true;
+                    if let Some(version) = given {
+                        agent.instructions = version;
+                    }
                 }
                 if agent.unsent.take().is_some() || new {
                     self.save();
@@ -4972,6 +5018,7 @@ impl App {
             } => {
                 let column = column.as_deref();
                 let worker = card_tools::finish(project, from, card, outcome, column, &summary)?;
+                thread_brief::decide(project, card, &format!("ended: {summary}"));
                 self.halt(pi, worker, Halt::App);
                 self.reviews.abort(pi, card);
             }
@@ -5938,6 +5985,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
+        decisions: Vec::new(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
@@ -6152,6 +6200,9 @@ struct Turn {
     instructions: Option<String>,
     /// When the prompt was sent; taken at the first output.
     sent: Option<Instant>,
+    /// Set when the turn runs in a card thread's own chat: the card, and the
+    /// brief the turn was given (kept once the tool has the prompt).
+    chat: Option<(u64, String)>,
 }
 
 /// Why an agent's process is stopped.
@@ -6196,18 +6247,30 @@ const UPDATED: &str = "Your instructions were updated. They replace the earlier 
 /// The instructions a turn starting now must carry, and their version: all of
 /// them on the first turn, and once more after they changed.
 fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, Option<String>) {
+    instructions_in(project, agent, tools, (agent.primed, &agent.instructions))
+}
+
+/// `instructions_for`, for a chat that has `given`: whether it has any
+/// instructions, and of which version. A card thread has a chat of its own.
+fn instructions_in(
+    project: &Project,
+    agent: &Agent,
+    tools: bool,
+    given: (bool, &str),
+) -> (String, Option<String>) {
     let mut version = prompts::version(project, agent);
     if tools {
         version.push_str("+tools");
     }
-    if agent.primed && agent.instructions == version {
+    let (primed, held) = given;
+    if primed && held == version {
         return (String::new(), None);
     }
     let mut text = prompts::preamble(project, agent);
     if tools {
         text.push_str(prompts::TOOLS);
     }
-    if agent.primed {
+    if primed {
         text = format!("{UPDATED}\n{text}");
     }
     (text, Some(version))
@@ -6216,13 +6279,43 @@ fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, O
 /// The instructions of a turn that should have Sugento's tools (`wanted`) and
 /// has them or not. Without them the agent is told so: an earlier turn of its
 /// session may have said otherwise.
+#[cfg(test)]
 fn opening(
     project: &Project,
     agent: &Agent,
     wanted: bool,
     given: bool,
 ) -> (String, Option<String>) {
-    let (mut text, version) = instructions_for(project, agent, given);
+    opening_in(project, agent, wanted, given, None)
+}
+
+/// The orchestrator chat of a card thread, when the next turn is in one: its
+/// card. Only the orchestrator has them, and only for a card that is open.
+fn thread_card(project: &Project, agent: &Agent) -> Option<u64> {
+    match project.home(agent.reply_thread) {
+        model::Thread::Card(card) if agent.role == Role::Chief => Some(card),
+        _ => None,
+    }
+}
+
+/// `opening` for the chat of card thread `chat`, if the turn is in one.
+fn opening_in(
+    project: &Project,
+    agent: &Agent,
+    wanted: bool,
+    given: bool,
+    chat: Option<u64>,
+) -> (String, Option<String>) {
+    let held = chat.map(|card| agent.chats.get(&card).cloned().unwrap_or_default());
+    let (mut text, version) = match &held {
+        Some(held) => instructions_in(
+            project,
+            agent,
+            given,
+            (held.session.is_some(), &held.instructions),
+        ),
+        None => instructions_for(project, agent, given),
+    };
     if wanted && !given {
         text.push_str(NO_TOOLS);
     }

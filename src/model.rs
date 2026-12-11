@@ -231,6 +231,18 @@ fn yes() -> bool {
     true
 }
 
+/// What the orchestrator's chat for one card thread remembers.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ThreadChat {
+    pub session: Option<String>,
+    /// prompts::version of the instructions this chat was last given.
+    #[serde(default)]
+    pub instructions: String,
+    /// The brief this chat was last given, so only a change is sent again.
+    #[serde(default)]
+    pub brief: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Agent {
     pub id: AgentId,
@@ -267,6 +279,10 @@ pub struct Agent {
     /// else the card id). Newer ones from the agent count as unread.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seen: BTreeMap<u64, u64>,
+    /// The orchestrator's own short chat for each open card thread (key is the
+    /// card id). General keeps session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chats: BTreeMap<u64, ThreadChat>,
     /// The thread the agent's next words go to: where the user last wrote.
     #[serde(skip)]
     pub reply_thread: Thread,
@@ -392,6 +408,7 @@ impl Agent {
             outbox: Default::default(),
             in_flight: false,
             seen: BTreeMap::new(),
+            chats: BTreeMap::new(),
             reply_thread: Thread::General,
             turn_thread: Thread::General,
             turn_user_entry: None,
@@ -754,6 +771,10 @@ pub struct Project {
     /// The tasks the leads planned, in the order they should start.
     #[serde(default)]
     pub queue: Vec<crate::queue::Item>,
+    /// One line for each decision made in a card thread, so the other
+    /// threads know it. Newest last; see 	hread_brief.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
 }
 
 /// A number no other project has: counted up from the start time.
@@ -1566,6 +1587,7 @@ mod lane_tests {
             suggested: Vec::new(),
             mode: Mode::default(),
             queue: Vec::new(),
+            decisions: Vec::new(),
         }
     }
 

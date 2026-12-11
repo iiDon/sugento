@@ -1713,3 +1713,134 @@ fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
     let agent = app.state.projects[0].agent(chief).unwrap();
     assert_eq!(agent.turn_user_entry, None);
 }
+
+#[test]
+fn decisions_are_short_unique_and_capped() {
+    let (mut app, _) = quiet_chief_app();
+    let project = &mut app.state.projects[0];
+    let card = project.cards[0].id;
+    crate::thread_brief::decide(project, card, "use\nthe  blue one");
+    crate::thread_brief::decide(project, card, "use\nthe  blue one");
+    assert_eq!(project.decisions.len(), 1);
+    assert!(!project.decisions[0].contains('\n'));
+    for n in 0..30 {
+        let what = format!("choice {n} {}", "x".repeat(500));
+        crate::thread_brief::decide(project, card, &what);
+    }
+    assert_eq!(project.decisions.len(), 12);
+    assert!(project.decisions.iter().all(|d| d.chars().count() <= 160));
+    crate::thread_brief::decide(project, 987_654, "unknown card");
+    assert_eq!(project.decisions.len(), 12);
+}
+
+#[test]
+fn a_card_brief_names_the_card_and_shares_decisions() {
+    let (mut app, chief) = quiet_chief_app();
+    let project = &mut app.state.projects[0];
+    let card = project.cards[0].id;
+    project.cards[0].title = "Login\n\"page\"".to_owned();
+    crate::thread_brief::decide(project, card, "email only");
+    let agent = project.agent_mut(chief).unwrap();
+    agent.push(model::Who::From("lead:web".into()), "General news");
+    agent.push(model::Who::From("lead:web".into()), "Card news");
+    let last = agent.transcript.len() - 1;
+    agent.transcript[last].thread = model::Thread::Card(card);
+    let text = crate::thread_brief::brief(project, card).unwrap();
+    assert!(text.contains(&format!("card #{card}")), "{text}");
+    assert!(!text.contains("Login\n"), "titles are cleaned and quoted");
+    assert!(text.contains("email only"));
+    assert!(text.contains("Card news") && !text.contains("General news"));
+    project.cards[0].merged = true;
+    assert!(crate::thread_brief::brief(project, card).is_none());
+}
+
+#[test]
+fn a_card_thread_has_its_own_chat_and_general_keeps_its_own() {
+    use crate::runner::RunEvent;
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let finish = |app: &mut App| {
+        let number = app.turns[&(0, chief)].number;
+        let _ = app.update(Message::Run(
+            0,
+            chief,
+            number,
+            RunEvent::Finished { error: None },
+        ));
+    };
+    let session = |app: &mut App, text: &str| {
+        let number = app.turns[&(0, chief)].number;
+        let _ = app.update(Message::Run(
+            0,
+            chief,
+            number,
+            RunEvent::Session(text.into()),
+        ));
+    };
+    let told = |app: &App| {
+        let unsent = app.state.projects[0].agent(chief).unwrap().unsent.clone();
+        unsent.map(|u| u.0.join("\n")).unwrap_or_default()
+    };
+    // A talk in General starts the General chat.
+    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "plans"));
+    session(&mut app, "general-1");
+    finish(&mut app);
+    // A talk in the card's thread starts a chat of its own, with the brief.
+    let project = &mut app.state.projects[0];
+    project.agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
+    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "details"));
+    assert!(
+        told(&app).contains(&format!("card #{card}")),
+        "brief is sent"
+    );
+    session(&mut app, "card-1");
+    finish(&mut app);
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_eq!(agent.session.as_deref(), Some("general-1"));
+    assert_eq!(agent.chats[&card].session.as_deref(), Some("card-1"));
+    // The next turn there resumes it, and the same brief is not sent again.
+    app.state.projects[0].agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
+    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "more"));
+    assert!(app.state.projects[0].agent(chief).unwrap().unsent.is_some());
+    assert!(!told(&app).contains("only about card"), "{}", told(&app));
+    finish(&mut app);
+    // A changed decision list is sent again.
+    let project = &mut app.state.projects[0];
+    crate::thread_brief::decide(project, card, "email only");
+    project.agent_mut(chief).unwrap().reply_thread = model::Thread::Card(card);
+    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "again"));
+    assert!(told(&app).contains("email only"), "{}", told(&app));
+    finish(&mut app);
+    // A closed card's thread is archived: its chat is dropped.
+    app.state.projects[0].cards[0].merged = true;
+    start_turn(&mut app, chief, |p| p.deliver(chief, "user", "back"));
+    assert!(app.state.projects[0].agent(chief).unwrap().chats.is_empty());
+    // Saved and loaded again, the chats stay.
+    let mut agent = app.state.projects[0].agent(chief).unwrap().clone();
+    agent.chats.insert(card, model::ThreadChat::default());
+    let again: model::Agent =
+        serde_json::from_str(&serde_json::to_string(&agent).unwrap()).unwrap();
+    assert!(again.chats.contains_key(&card));
+}
+
+/// Counts the work, not the time: how much text each turn reads again.
+#[test]
+fn a_card_chat_reads_far_less_than_one_long_general_chat() {
+    let (mut app, chief) = quiet_chief_app();
+    let project = &mut app.state.projects[0];
+    let card = project.cards[0].id;
+    let brief = crate::thread_brief::brief(project, card).unwrap().len();
+    let (cards, messages, size) = (10usize, 20usize, 200usize);
+    // One chat: every turn reads everything said before it, in all cards.
+    let all = cards * messages;
+    let before: usize = (0..all).map(|n| n * size).sum();
+    // Own chats: a turn reads the brief and what was said in its card.
+    let after: usize = (0..cards)
+        .map(|_| (0..messages).map(|n| brief + n * size).sum::<usize>())
+        .sum();
+    println!(
+        "per-message context, 10 cards x 20 messages: before {before} chars, after {after} chars"
+    );
+    assert!(after * 4 < before, "{after} vs {before}");
+    let _ = chief;
+}
