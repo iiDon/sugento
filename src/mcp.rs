@@ -24,6 +24,7 @@ use iced::Task;
 use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::{SinkExt, Stream};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -57,11 +58,6 @@ impl Secret {
         Ok(Self(bytes.iter().map(|b| format!("{b:02x}")).collect()))
     }
 
-    /// For the one tool that can only take a token from its environment.
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-
     /// The text with the token hidden.
     pub fn hide(&self, text: &str) -> String {
         text.replace(&self.0, "***")
@@ -77,8 +73,6 @@ impl fmt::Debug for Secret {
 /// What the tool needs to reach the server for one turn.
 #[derive(Clone, Debug)]
 pub struct Attach {
-    /// Where our server listens.
-    pub url: String,
     /// The config file that names the server and holds the token.
     pub config: PathBuf,
     /// The filtered copy of the repo's servers, loaded before ours.
@@ -141,7 +135,12 @@ pub struct Server {
     port: u16,
     folder: PathBuf,
     tokens: Tokens,
+    /// Where Codex keeps its config; see `use_codex_home`.
+    codex_home: Option<PathBuf>,
 }
+
+/// How a Codex profile of ours ends.
+pub const PROFILE: &str = ".config.toml";
 
 impl Server {
     /// Opens the port and clears the config files a crash left behind. Serve
@@ -163,6 +162,7 @@ impl Server {
             port: listener.local_addr()?.port(),
             folder,
             tokens: Tokens::default(),
+            codex_home: None,
         };
         Ok((server, listener))
     }
@@ -178,24 +178,81 @@ impl Server {
         iced::stream::channel(32, async move |calls| accept(listener, door, calls).await)
     }
 
-    /// A new token for one turn, and its config file.
+    /// Codex reads a named profile from its home folder only, so that is
+    /// where its file goes. Profiles a crash of this app left are removed;
+    /// the name keeps apart other copies of the app, which share the folder.
+    pub fn use_codex_home(&mut self, home: PathBuf) {
+        let ours = self.profiles();
+        for entry in std::fs::read_dir(&home).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&ours) && name.ends_with(PROFILE) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        self.codex_home = Some(home);
+    }
+
+    /// How the names of this app's profiles start.
+    fn profiles(&self) -> String {
+        let hash = Sha256::digest(self.folder.as_os_str().as_encoded_bytes());
+        let tag: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("sugento-{tag}-")
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    /// A new token for one turn of Claude Code, and its config file.
     pub fn pass(&self, owner: Owner, role: Role) -> io::Result<Pass> {
         let token = Secret::random()?;
         let config = self
             .folder
             .join(format!("{}-{}.json", std::process::id(), owner.turn));
-        let url = format!("http://127.0.0.1:{}/mcp", self.port);
         let text = json!({"mcpServers": {NAME: {
             "type": "http",
-            "url": url,
+            "url": self.url(),
             "headers": {"Authorization": format!("Bearer {}", token.0)},
         }}})
         .to_string();
+        self.issue(owner, role, token, config, &text)
+    }
+
+    /// The same for Codex: a profile that holds the header, so the token is
+    /// in no environment and on no command line.
+    pub fn pass_codex(&self, owner: Owner, role: Role) -> io::Result<Pass> {
+        let token = Secret::random()?;
+        let home = self
+            .codex_home
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Codex's folder is not known"))?;
+        std::fs::create_dir_all(home)?;
+        let (ours, pid) = (self.profiles(), std::process::id());
+        let config = home.join(format!("{ours}{pid}-{}{PROFILE}", owner.turn));
+        // The values are a local address and hex digits: nothing to escape.
+        let text = format!(
+            "[mcp_servers.{NAME}]\nurl = \"{}\"\n\
+             http_headers = {{ \"Authorization\" = \"Bearer {}\" }}\n\
+             default_tools_approval_mode = \"approve\"\n",
+            self.url(),
+            token.0
+        );
+        self.issue(owner, role, token, config, &text)
+    }
+
+    fn issue(
+        &self,
+        owner: Owner,
+        role: Role,
+        token: Secret,
+        config: PathBuf,
+        text: &str,
+    ) -> io::Result<Pass> {
         let mut file = private::create(&config)?;
         // Held from here on, so a failed write leaves no file behind.
         let pass = Pass {
             attach: Attach {
-                url,
                 config,
                 project: None,
                 token: token.clone(),

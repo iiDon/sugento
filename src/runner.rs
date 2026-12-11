@@ -145,10 +145,6 @@ fn command_for(request: &TurnRequest) -> (&'static str, Command) {
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         // No token ever reaches a child this way, not even an inherited one.
         .env_remove("SUGENTO_TOKEN");
-    // The one exception: Codex takes a token from its environment only.
-    if let (Provider::Codex, Some(attach)) = (request.provider, &request.mcp) {
-        command.env("SUGENTO_TOKEN", attach.token.expose());
-    }
     // Codex's own sandbox would stop the cache from writing its files.
     if request.provider != Provider::Codex || request.full_access {
         command.envs(build_cache::vars(&request.cwd));
@@ -240,6 +236,11 @@ fn claude_command(request: &TurnRequest) -> Command {
 
 fn codex_command(request: &TurnRequest) -> Command {
     let mut command = Command::new("codex");
+    // Our server and its token are in a profile of their own. The flag goes
+    // before `exec`: `exec resume` does not take it.
+    if let Some(profile) = request.mcp.as_ref().and_then(|a| profile(&a.config)) {
+        command.args(["-p", profile]);
+    }
     command.arg("exec");
     if let Some(session) = &request.session {
         command.args(["resume", session]);
@@ -258,15 +259,14 @@ fn codex_command(request: &TurnRequest) -> Command {
             "sandbox_workspace_write.network_access=true",
         ]);
     }
-    if let Some(attach) = &request.mcp {
-        let set = |key: &str, value: &str| format!("mcp_servers.{}.{key}=\"{value}\"", mcp::NAME);
-        command.args(["-c", &set("url", &attach.url)]);
-        command.args(["-c", &set("bearer_token_env_var", "SUGENTO_TOKEN")]);
-        command.args(["-c", &set("default_tools_approval_mode", "approve")]);
-    }
     // "-" means: read the prompt from standard input.
     command.arg("-");
     command
+}
+
+/// The name Codex knows a profile file by.
+fn profile(config: &Path) -> Option<&str> {
+    config.file_name()?.to_str()?.strip_suffix(mcp::PROFILE)
 }
 
 /// Plugins bring servers of their own, which cannot be switched off by name.
@@ -643,13 +643,15 @@ mod tests {
     fn a_real_codex_turn_calls_the_mcp_server() {
         let folder =
             std::env::temp_dir().join(format!("sugento-real-codex-{}", std::process::id()));
-        let (server, listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let (mut server, listener) = mcp::Server::bind(folder.clone()).unwrap();
+        let home = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from);
+        server.use_codex_home(home.unwrap_or_else(|| dirs::home_dir().unwrap().join(".codex")));
         let owner = mcp::Owner {
             project: 0,
             agent: 1,
             turn: 1,
         };
-        let pass = server.pass(owner, crate::model::Role::Chief).unwrap();
+        let pass = server.pass_codex(owner, crate::model::Role::Chief).unwrap();
         let attach = pass.attach();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -677,6 +679,47 @@ mod tests {
         println!("{events:?}");
         assert!(server.listed(&attach.token));
         assert!(format!("{events:?}").contains("tester-4711"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn codex_gets_its_token_from_a_file_only() {
+        let folder = std::env::temp_dir().join(format!("sugento-profile-{}", std::process::id()));
+        let home = folder.join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let (mut server, _listener) = mcp::Server::bind(folder.join("mcp")).unwrap();
+        server.use_codex_home(home.clone());
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 1,
+            turn: 1,
+        };
+        let pass = server.pass_codex(owner, crate::model::Role::Chief).unwrap();
+        let attach = pass.attach();
+        let text = std::fs::read_to_string(&attach.config).unwrap();
+        let token = text.split("Bearer ").nth(1).unwrap();
+        let token = token.split('"').next().unwrap().to_owned();
+        let request = TurnRequest {
+            provider: Provider::Codex,
+            model: String::new(),
+            cwd: folder.clone(),
+            session: Some("s1".to_owned()),
+            prompt: String::new(),
+            full_access: true,
+            mcp: Some(attach.clone()),
+        };
+        let (_, command) = command_for(&request);
+        assert!(!format!("{:?}", command.as_std()).contains(&token));
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args[0], "-p");
+        assert_eq!(args[2..4], ["exec", "resume"]);
+        // Nothing else holds the token: no file for Claude was written.
+        assert_eq!(std::fs::read_dir(folder.join("mcp")).unwrap().count(), 0);
+        // A crash leaves the file; the next start removes it, and only ours.
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        server.use_codex_home(home.clone());
+        assert!(!attach.config.exists());
+        assert!(home.join("config.toml").exists());
         let _ = std::fs::remove_dir_all(folder);
     }
 

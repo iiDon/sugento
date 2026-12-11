@@ -972,7 +972,11 @@ impl App {
             return Task::none();
         };
         match mcp::Server::bind(folder.join("mcp")) {
-            Ok((server, listener)) => {
+            Ok((mut server, listener)) => {
+                let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+                if let Some(home) = codex.or_else(|| Some(dirs::home_dir()?.join(".codex"))) {
+                    server.use_codex_home(home);
+                }
                 let serving = Task::run(server.serve(listener), Message::Mcp);
                 self.mcp = Some(server);
                 serving
@@ -3608,7 +3612,10 @@ impl App {
                 turn: number,
             };
             let mut pass = match server
-                .map(|server| server.pass(owner, agent.role.clone()))
+                .map(|server| match agent.spec.provider {
+                    Provider::Codex => server.pass_codex(owner, agent.role.clone()),
+                    _ => server.pass(owner, agent.role.clone()),
+                })
                 .transpose()
             {
                 Ok(pass) => pass,
