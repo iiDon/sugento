@@ -1791,10 +1791,17 @@ impl App {
         ) {
             self.strip.changed();
         }
+        // News from the GitHub threads may give the orchestrator a message to
+        // act on, so it must start a turn like after any other change.
+        let news = if matches!(message, Message::Tick) {
+            self.take_repo_events()
+        } else {
+            Task::none()
+        };
         let task = self.apply(message);
         self.sync_texts();
         let kept = ui::chat::keep(self);
-        Task::batch([task, kept])
+        Task::batch([news, task, kept])
     }
 
     /// Keeps the chat's selectable text in step with the chat on screen.
@@ -1876,7 +1883,6 @@ impl App {
         }
         match message {
             Message::Tick => {
-                self.take_repo_events();
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
@@ -4385,7 +4391,8 @@ impl App {
     }
 
     /// Picks up what the GitHub threads found.
-    fn take_repo_events(&mut self) {
+    fn take_repo_events(&mut self) -> Task<Message> {
+        let mut changed = Vec::new();
         while let Ok(event) = self.repo_events.1.try_recv() {
             match event {
                 add_repo::Event::Account {
@@ -4411,6 +4418,7 @@ impl App {
                         Ok(path) => self.repo_card(pi, chief, request, &path, Some(account)),
                         Err(why) => self.tell_repo_refused(pi, chief, &why),
                     }
+                    changed.push(pi);
                 }
                 add_repo::Event::Published {
                     project: pi,
@@ -4453,9 +4461,13 @@ impl App {
                         ),
                     };
                     agent.inbox.push_back(format!("[from system] {news}"));
+                    changed.push(pi);
                 }
             }
         }
+        changed.sort_unstable();
+        changed.dedup();
+        Task::batch(changed.into_iter().map(|pi| self.after_change(pi)))
     }
 
     /// Tells the orchestrator a repo request was refused and wakes it.
@@ -6566,7 +6578,7 @@ pub(crate) mod tests {
     /// Picks up the GitHub threads' news until `done` holds.
     fn pump(app: &mut App, done: impl Fn(&App) -> bool) {
         for _ in 0..500 {
-            app.take_repo_events();
+            let _ = app.take_repo_events();
             if done(app) {
                 return;
             }
@@ -6646,6 +6658,8 @@ pub(crate) mod tests {
             let (mut app, root, chief) = repo_app(&format!("gh-{label}"), model::Mode::Autopilot);
             let (gh, calls) = fake_gh(made.clone());
             app.gh = gh;
+            // Busy, so the news stays in the inbox for this test to read.
+            app.state.projects[0].agent_mut(chief).unwrap().busy = true;
             let _ = app.apply_actions(0, chief, github_block(""));
             assert!(root.join("admin").join(".git").is_dir());
             pump(&mut app, |app| app.github_running == 0);
@@ -6717,11 +6731,33 @@ pub(crate) mod tests {
                 .unwrap();
         };
         done(&app);
-        app.take_repo_events();
+        let _ = app.take_repo_events();
         assert_eq!(app.github_running, 1);
         done(&app);
-        app.take_repo_events();
+        let _ = app.take_repo_events();
         assert_eq!(app.github_running, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_github_result_wakes_an_idle_orchestrator() {
+        let (mut app, root, chief) = repo_app("gh-wake", model::Mode::Autopilot);
+        app.repo_events
+            .0
+            .send(add_repo::Event::Published {
+                project: 0,
+                chief,
+                lead: "lead:admin".to_owned(),
+                name: "admin".to_owned(),
+                account: Some("octo".to_owned()),
+                result: Ok(()),
+            })
+            .unwrap();
+        let _ = app.take_repo_events();
+        // The news was handed to a turn that started, not left waiting.
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        assert!(agent.busy, "the orchestrator did not start a turn");
+        assert!(agent.inbox.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
