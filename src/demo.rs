@@ -41,6 +41,7 @@ pub fn state() -> State {
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
         lanes: crate::model::default_lanes(),
+        mode: Default::default(),
     };
 
     let id = project.next();

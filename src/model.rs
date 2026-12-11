@@ -314,6 +314,16 @@ pub struct Project {
     /// The board's columns: their order, names, and which are shown.
     #[serde(default = "default_lanes")]
     pub lanes: Vec<LaneSetup>,
+    /// Who makes the decisions: the user, or the agents themselves.
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    AskMe,
+    Autopilot,
 }
 
 /// One column of the board, as the user set it up.
@@ -606,6 +616,7 @@ mod lane_tests {
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
             lanes,
+            mode: Mode::default(),
         };
         project.ensure_lanes();
         assert_eq!(project.lanes.len(), 5);
