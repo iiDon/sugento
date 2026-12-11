@@ -190,7 +190,7 @@ fn cost(spec: &ModelSpec) -> u8 {
 pub fn pick(workers: &[ModelSpec], author: &ModelSpec) -> ModelSpec {
     workers
         .iter()
-        .filter(|spec| *spec != author)
+        .filter(|spec| !spec.same_model(author))
         .min_by_key(|spec| cost(spec))
         .unwrap_or(author)
         .clone()
@@ -557,6 +557,7 @@ impl App {
         let request = TurnRequest {
             provider: spec.provider,
             model: spec.model.clone(),
+            effort: spec.effort.clone(),
             cwd: path,
             session: None,
             prompt: prompts::reviewer(facts.number, card.issue),
@@ -944,6 +945,14 @@ mod tests {
         assert_eq!(pick(&list, &list[0]), list[2]);
         assert_eq!(pick(&list, &list[2]), list[0]);
         assert_eq!(pick(&list[..1], &list[0]), list[0]);
+    }
+
+    #[test]
+    fn another_effort_does_not_make_it_another_model() {
+        let author = spec("claude:sonnet");
+        let list = [spec("claude:sonnet@high"), spec("claude:opus")];
+        assert_eq!(pick(&list, &author), list[1]);
+        assert_eq!(pick(&list[..1], &author), author);
     }
 
     #[test]

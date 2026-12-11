@@ -35,6 +35,8 @@ const SAFE_TOOLS: &str =
 pub struct TurnRequest {
     pub provider: Provider,
     pub model: String,
+    /// Empty: the tool's own default.
+    pub effort: String,
     pub cwd: PathBuf,
     pub session: Option<String>,
     pub prompt: String,
@@ -210,6 +212,9 @@ fn claude_command(request: &TurnRequest) -> Command {
     if !request.model.is_empty() {
         command.args(["--model", &request.model]);
     }
+    if !request.effort.is_empty() {
+        command.args(["--effort", &request.effort]);
+    }
     if let Some(session) = &request.session {
         command.args(["--resume", session]);
     }
@@ -248,6 +253,10 @@ fn codex_command(request: &TurnRequest) -> Command {
     command.args(["--json", "--skip-git-repo-check"]);
     if !request.model.is_empty() {
         command.args(["-m", &request.model]);
+    }
+    if !request.effort.is_empty() {
+        let setting = format!("model_reasoning_effort=\"{}\"", request.effort);
+        command.args(["-c", &setting]);
     }
     if request.full_access {
         command.arg("--dangerously-bypass-approvals-and-sandbox");
@@ -597,6 +606,7 @@ mod tests {
         let request = TurnRequest {
             provider: Provider::Claude,
             model: String::new(),
+            effort: String::new(),
             cwd: folder.clone(),
             session: None,
             prompt: String::new(),
@@ -692,6 +702,33 @@ mod tests {
         (pending.into(), error)
     }
 
+    #[test]
+    fn the_effort_reaches_claude_and_codex() {
+        let args = |effort: &str, build: fn(&TurnRequest) -> Command| {
+            let request = TurnRequest {
+                provider: Provider::Claude,
+                model: String::new(),
+                effort: effort.to_owned(),
+                cwd: std::env::temp_dir(),
+                session: None,
+                prompt: String::new(),
+                full_access: true,
+                mcp: None,
+            };
+            build(&request)
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(args("high", claude_command).contains("--effort high"));
+        assert!(!args("", claude_command).contains("--effort"));
+        let setting = "-c model_reasoning_effort=\"high\"";
+        assert!(args("high", codex_command).contains(setting));
+        assert!(!args("", codex_command).contains("model_reasoning_effort"));
+    }
+
     /// The live rows add to the chat; they must not change what is saved.
     #[test]
     fn the_saved_transcript_of_a_turn_is_what_it_was_before_live_rows() {
@@ -782,6 +819,7 @@ mod tests {
                 TurnRequest {
                     provider: Provider::Claude,
                     model: "haiku".to_owned(),
+                    effort: String::new(),
                     cwd: std::env::temp_dir(),
                     session: None,
                     prompt: "Reply with exactly: pong".to_owned(),
@@ -835,6 +873,7 @@ mod tests {
                 TurnRequest {
                     provider: Provider::Claude,
                     model: "haiku".to_owned(),
+                    effort: String::new(),
                     cwd: std::env::temp_dir(),
                     session: None,
                     prompt: "Call the mcp__sugento__whoami tool, then run the shell command \
