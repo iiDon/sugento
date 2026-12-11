@@ -659,7 +659,10 @@ fn mail_read_in_a_turn_survives_a_failure_a_restart_and_a_stop() {
         .unsent
         .iter()
         .flat_map(|(notes, mail)| notes.iter().chain(mail));
-    assert!(told.chain(sent).any(|m| m.contains("kept-4711")));
+    assert_eq!(
+        told.chain(sent).filter(|m| m.contains("kept-4711")).count(),
+        1
+    );
 
     // A turn that ends well is the end of it.
     let (mut app, third) = self::app("keep-done");
