@@ -200,6 +200,15 @@ pub struct Agent {
     pub silent: bool,
     #[serde(default)]
     pub resume: crate::resume::Resume,
+    /// When its last turn ended, in seconds; 0 if unknown.
+    #[serde(default)]
+    pub turn_ended: u64,
+    /// Why a worker stays after its pull request merged; empty otherwise.
+    #[serde(default)]
+    pub kept: String,
+    /// The user pressed Remove card once while its folder had unpushed work.
+    #[serde(skip)]
+    pub remove_warned: bool,
 }
 
 impl Agent {
@@ -233,6 +242,9 @@ impl Agent {
             stopped_by_user: false,
             silent: false,
             resume: Default::default(),
+            turn_ended: 0,
+            kept: String::new(),
+            remove_warned: false,
         }
     }
 
@@ -707,6 +719,16 @@ impl Project {
                 };
                 (state.kind(), label)
             };
+            // A plain line from the app wins over the state's words.
+            let line = self.agent(card.worker).and_then(|worker| {
+                if worker.remove_warned {
+                    Some("Unpushed work: Remove card again to remove it".to_owned())
+                } else {
+                    let idle = !worker.busy && !worker.kept.is_empty();
+                    idle.then(|| worker.kept.clone())
+                }
+            });
+            let label = line.unwrap_or(label);
             let card = &mut self.cards[index];
             // Waiting for the pull request must not restart its own clock:
             // not when it ends in Done, and not on the way back.
