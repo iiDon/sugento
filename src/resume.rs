@@ -1,0 +1,757 @@
+//! Keeps agents going after a failed turn.
+//!
+//! - A usage or rate limit pauses the agent. It keeps its mail and the turn is
+//!   tried again after the reset time, or every 10 minutes. With no reset time
+//!   it gives up after 6 retries and waits for the user.
+//! - A watchdog starts an agent again when it has work but sat idle.
+
+use serde::{Deserialize, Serialize};
+
+use crate::events::{self, Event};
+use crate::model::{AgentId, Project, Role, Who};
+
+/// Time between tries when a limit gives no reset time.
+const RETRY_EVERY: u64 = 600;
+/// A little extra, so the retry does not arrive just before the reset.
+const GRACE: u64 = 60;
+/// How long an agent with work may sit idle.
+const IDLE_LIMIT: u64 = 600;
+/// How often a quiet worker is reminded of its task before it is left alone.
+const MAX_NUDGES: u32 = 3;
+/// How often a limit with no reset time is retried.
+const MAX_TRIES: u32 = 6;
+/// `paused_until` of an agent that gave up: held until the user writes to it.
+const HELD: u64 = u64::MAX;
+const GAVE_UP: &str = "Failed: limit";
+
+const NUDGE: &str = "Your task is not finished and you have been idle for a while. \
+                     Carry on. If it is already finished, say so with `done`.";
+
+/// What is remembered about one agent.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Resume {
+    /// Unix seconds of the next try after a limit; 0 when not paused.
+    pub paused_until: u64,
+    /// The last turn failed.
+    pub failed: bool,
+    /// Reminders sent since the user last wrote to this agent.
+    pub nudges: u32,
+    /// Limits in a row that gave no reset time.
+    pub tries: u32,
+    /// Paused by a limit and no turn has gone well since.
+    pub limited: bool,
+    /// The user stopped its turn: no retry and no watchdog.
+    pub stopped: bool,
+    /// Since when the watchdog has seen it idle; 0 when it is not.
+    #[serde(skip)]
+    idle_since: u64,
+    /// The notes and messages of the turn that is running.
+    #[serde(skip)]
+    sent: (Vec<String>, Vec<String>),
+}
+
+impl Resume {
+    pub fn paused(&self) -> bool {
+        self.paused_until > crate::model::now()
+    }
+
+    /// The user wrote to the agent: try right away.
+    pub fn wake(&mut self) {
+        self.paused_until = 0;
+        self.nudges = 0;
+        self.tries = 0;
+        self.stopped = false;
+    }
+}
+
+/// A usage or rate limit, with the reset time if the text gives one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Limit {
+    pub reset: Option<u64>,
+}
+
+/// Reads the error of a turn. `offset` is the local time zone in seconds.
+pub fn limit(text: &str, failed: bool, now: u64, offset: i64) -> Option<Limit> {
+    if !failed {
+        return None;
+    }
+    let text = text.to_lowercase();
+    let has = |phrase: &str| text.contains(phrase);
+    const PHRASES: [&str; 8] = [
+        "usage limit",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "resource_exhausted",
+        "quota exceeded for",
+        "exceeded your current quota",
+        "quota will reset",
+    ];
+    // "5-hour limit reached ∙ resets 3am", "hit your limit · resets 3pm"
+    let resets = (has("limit reached") || (has("hit your") && has("limit"))) && has("reset");
+    let found = resets || PHRASES.into_iter().any(has) || status_429(&text);
+    found.then(|| Limit {
+        reset: reset_time(&text, now, offset),
+    })
+}
+
+/// Is 429 given as an HTTP status? A bare number may be a line or a size.
+fn status_429(text: &str) -> bool {
+    const BEFORE: [&str; 6] = [
+        "error: ",
+        "status ",
+        "status: ",
+        "status code ",
+        "http ",
+        "code\": ",
+    ];
+    BEFORE.iter().any(|before| {
+        text.match_indices(&format!("{before}429"))
+            .any(|(at, found)| {
+                let next = text[at + found.len()..].chars().next();
+                !next.is_some_and(|c| c.is_ascii_alphanumeric())
+            })
+    })
+}
+
+/// Finds when the limit ends, in Unix seconds. `text` is lower case.
+fn reset_time(text: &str, now: u64, offset: i64) -> Option<u64> {
+    // "claude ai usage limit reached|1736000000"
+    if let Some((_, rest)) = text.split_once('|') {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.len() == 10 {
+            return digits.parse().ok();
+        }
+    }
+    // "try again in 3 hours 42 minutes", "reset after 4h32m10s"
+    const AFTER: [&str; 6] = [
+        "try again in",
+        "retry in",
+        "retry after",
+        "retry-after:",
+        "reset after",
+        "resets in",
+    ];
+    for phrase in AFTER {
+        if let Some((_, rest)) = text.split_once(phrase)
+            && let Some(seconds) = duration(rest)
+        {
+            return Some(now + seconds);
+        }
+    }
+    // "resets 3pm", "resets at 7:30pm (Asia/Riyadh)"
+    let (_, rest) = text.split_once("reset")?;
+    let wanted = clock(rest)?;
+    let today = (now as i64 + offset).rem_euclid(86_400);
+    let mut wait = wanted as i64 - today;
+    // A time that has only just passed means "now", not "tomorrow".
+    if wait < -300 {
+        wait += 86_400;
+    }
+    Some((now as i64 + wait.max(0)) as u64)
+}
+
+/// Reads "3 hours 42 minutes" or "4h32m10s" as seconds.
+fn duration(text: &str) -> Option<u64> {
+    let mut rest = text;
+    let mut total = 0.0;
+    let mut found = false;
+    loop {
+        rest = rest.trim_start_matches([' ', ',']);
+        rest = rest.strip_prefix("and ").unwrap_or(rest);
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let Ok(number) = rest[..end].trim_end_matches('.').parse::<f64>() else {
+            break;
+        };
+        rest = rest[end..].trim_start();
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let unit = match &rest[..end] {
+            "d" | "day" | "days" => 86_400.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            // A bare number, as in "retry-after: 60", is seconds.
+            "" | "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "ms" => 0.001,
+            _ => break,
+        };
+        total += number * unit;
+        found = true;
+        rest = &rest[end..];
+    }
+    found.then_some(f64::ceil(total) as u64)
+}
+
+/// The first clock time near the start of `text` ("3pm", "15:00"), as seconds
+/// after midnight.
+fn clock(text: &str) -> Option<u32> {
+    let bytes: Vec<u8> = text.bytes().take(48).collect();
+    let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let mut i = 0;
+    while i < bytes.len() {
+        if !digit(i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while digit(i) {
+            i += 1;
+        }
+        if i - start > 2 {
+            continue;
+        }
+        let mut hour: u32 = text[start..i].parse().ok()?;
+        let mut minute = 0;
+        let mut colon = false;
+        if bytes.get(i) == Some(&b':') && digit(i + 1) && digit(i + 2) {
+            minute = text[i + 1..i + 3].parse().ok()?;
+            colon = true;
+            i += 3;
+        }
+        let after = text[i..].trim_start();
+        let pm = after.starts_with("pm");
+        let am = after.starts_with("am");
+        if am || pm {
+            hour = hour % 12 + if pm { 12 } else { 0 };
+        }
+        if (colon || am || pm) && hour < 24 && minute < 60 {
+            return Some(hour * 3600 + minute * 60);
+        }
+    }
+    None
+}
+
+/// When to try the turn again.
+pub fn retry_at(reset: Option<u64>, now: u64) -> u64 {
+    match reset {
+        // A week is the longest limit; anything later was misread.
+        Some(time) if time > now => (time + GRACE).min(now + 8 * 86_400),
+        _ => now + RETRY_EVERY,
+    }
+}
+
+/// The watchdog: should an agent that has work be started now? `idle_since`
+/// is kept up to date.
+pub fn should_start(has_work: bool, busy: bool, idle_since: &mut u64, now: u64) -> bool {
+    if busy || !has_work {
+        *idle_since = 0;
+        return false;
+    }
+    if *idle_since == 0 {
+        *idle_since = now;
+    }
+    let due = now.saturating_sub(*idle_since) >= IDLE_LIMIT;
+    if due {
+        *idle_since = now;
+    }
+    due
+}
+
+fn paused_text(until: u64, offset: i64) -> String {
+    if until == HELD {
+        return GAVE_UP.to_owned();
+    }
+    let day = (until as i64 + offset).rem_euclid(86_400);
+    format!(
+        "Paused: limit, resumes at {:02}:{:02}",
+        day / 3600,
+        day % 3600 / 60
+    )
+}
+
+/// A turn is starting with these notes and messages. After a failed turn the
+/// agent and its card no longer wait for the user.
+pub fn started(project: &mut Project, id: AgentId, notes: &[String], mail: &[String]) {
+    let Some(agent) = project.agent_mut(id) else {
+        return;
+    };
+    agent.resume.sent = (notes.to_vec(), mail.to_vec());
+    agent.resume.paused_until = 0;
+    if std::mem::take(&mut agent.resume.failed) {
+        agent.needs_user = false;
+        for card in project.cards.iter_mut().filter(|c| c.worker == id) {
+            card.needs_user = false;
+        }
+    }
+}
+
+/// A turn went well. After a limit, the lead and orchestrator hear of it.
+pub fn succeeded(project: &mut Project, id: AgentId) {
+    let Some(agent) = project.agent_mut(id) else {
+        return;
+    };
+    agent.resume.tries = 0;
+    if std::mem::take(&mut agent.resume.limited) {
+        report(project, id, |worker| Event::Resumed { worker });
+    }
+}
+
+/// Tells about a worker's card. Other agents have no card and no event.
+fn report(project: &mut Project, id: AgentId, event: fn(String) -> Event) {
+    let Some(agent) = project.agent(id) else {
+        return;
+    };
+    if let Role::Worker { card, .. } = agent.role {
+        let event = event(agent.name.clone());
+        events::tell(project, card, &event);
+    }
+}
+
+/// A turn failed. True when it was a limit: the agent keeps its mail and the
+/// turn is to be run again, so nothing it asked for may be done now.
+pub fn failed(project: &mut Project, id: AgentId, error: &str) -> bool {
+    pause(project, id, error, crate::model::now(), local_offset())
+}
+
+fn pause(project: &mut Project, id: AgentId, error: &str, now: u64, offset: i64) -> bool {
+    let Some(agent) = project.agent_mut(id) else {
+        return false;
+    };
+    agent.resume.failed = true;
+    let Some(found) = limit(error, true, now, offset) else {
+        return false;
+    };
+    if found.reset.is_some_and(|time| time > now) {
+        agent.resume.tries = 0;
+    } else {
+        agent.resume.tries += 1;
+    }
+    let gave_up = agent.resume.tries > MAX_TRIES;
+    let until = if gave_up {
+        HELD
+    } else {
+        retry_at(found.reset, now)
+    };
+    agent.resume.paused_until = until;
+    agent.resume.limited = true;
+    let (notes, mail) = std::mem::take(&mut agent.resume.sent);
+    agent.notes.splice(0..0, notes);
+    for message in mail.into_iter().rev() {
+        agent.inbox.push_front(message);
+    }
+    agent.activity = paused_text(until, offset);
+    let mut line = format!("{}\n{error}", agent.activity);
+    agent.needs_user |= gave_up;
+    if gave_up {
+        line = format!("{line}\nStill limited after {MAX_TRIES} retries. Write to try again.");
+    }
+    agent.push(Who::System, line);
+    if gave_up {
+        for card in project.cards.iter_mut().filter(|c| c.worker == id) {
+            card.needs_user = true;
+            card.needs_label = GAVE_UP.to_owned();
+        }
+    }
+    report(project, id, |worker| Event::Paused { worker });
+    true
+}
+
+/// Ends pauses that are over and runs the watchdog. True when some agent
+/// should get a turn.
+fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
+    let mut start = false;
+    let mut relabel = false;
+    let mut nudge = Vec::new();
+    for agent in &mut project.agents {
+        if agent.resume.stopped {
+            agent.resume.idle_since = 0;
+            continue;
+        }
+        let until = agent.resume.paused_until;
+        if until > 0 && !agent.busy {
+            agent.resume.idle_since = 0;
+            if now >= until {
+                agent.resume.paused_until = 0;
+                agent.activity.clear();
+                (start, relabel) = (true, true);
+            } else if agent.activity.is_empty() {
+                // The text is not saved, so bring it back after a restart.
+                agent.activity = paused_text(until, offset);
+                relabel = true;
+            }
+            continue;
+        }
+        let unfinished = matches!(agent.role, Role::Worker { .. })
+            && agent.resume.nudges < MAX_NUDGES
+            && project.cards.iter().any(|card| {
+                card.worker == agent.id
+                    && !card.done
+                    && !card.merged
+                    && card.pr.is_none()
+                    // Never push on a worker that asked the user something.
+                    && (!card.needs_user || agent.resume.failed)
+            });
+        let has_work = agent.ready && (!agent.inbox.is_empty() || unfinished);
+        if should_start(has_work, agent.busy, &mut agent.resume.idle_since, now) {
+            start = true;
+            if agent.inbox.is_empty() {
+                agent.resume.nudges += 1;
+                nudge.push(agent.id);
+            }
+        }
+    }
+    for id in nudge {
+        project.deliver(id, "system", NUDGE);
+    }
+    if relabel {
+        project.refresh_cards();
+    }
+    start
+}
+
+impl crate::App {
+    /// Called from the app's tick.
+    pub(crate) fn resume_tick(&mut self) -> iced::Task<crate::Message> {
+        let (now, offset) = (crate::model::now(), local_offset());
+        let mut tasks = Vec::new();
+        for pi in 0..self.state.projects.len() {
+            if tick(&mut self.state.projects[pi], now, offset) {
+                tasks.push(self.after_change(pi));
+            }
+        }
+        iced::Task::batch(tasks)
+    }
+}
+
+/// The local time zone, in seconds east of UTC.
+#[cfg(windows)]
+fn local_offset() -> i64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Fills year, month, weekday, day, hour, minute, second, millisecond.
+        fn GetLocalTime(time: *mut [u16; 8]);
+    }
+    let mut time = [0u16; 8];
+    // SAFETY: `time` has the size and layout of a Windows SYSTEMTIME.
+    unsafe { GetLocalTime(&mut time) };
+    let local = i64::from(time[4]) * 60 + i64::from(time[5]);
+    let utc = (crate::model::now() % 86_400 / 60) as i64;
+    // Zones run from -12 to +14 hours, in steps of 15 minutes.
+    let minutes = (local - utc + 720).rem_euclid(1440) - 720;
+    (minutes + 7).div_euclid(15) * 15 * 60
+}
+
+/// The local time zone, in seconds east of UTC.
+#[cfg(not(windows))]
+fn local_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let out = std::process::Command::new("date").arg("+%z").output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        // "+0330" is 3 hours 30 minutes.
+        let value: i64 = text.ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        (value / 100 * 60 + value % 100) * 60
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Midnight UTC, so clock times are easy to read.
+    const NOW: u64 = 1_800_000_000 - 1_800_000_000 % 86_400;
+
+    fn reset_of(text: &str) -> Option<u64> {
+        limit(text, true, NOW, 0).expect(text).reset
+    }
+
+    #[test]
+    fn limits_are_told_apart_from_other_errors() {
+        for text in [
+            "Claude AI usage limit reached|1800003600",
+            "You've hit your limit · resets 3pm (Europe/London)",
+            "5-hour limit reached ∙ resets 3am",
+            "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}",
+            "You've hit your usage limit. Upgrade to Pro or try again in 3 hours 42 minutes.",
+            "Quota exceeded for quota metric 'Gemini 2.5 Pro Requests'",
+            "[429] RESOURCE_EXHAUSTED",
+            "unexpected status 429 Too Many Requests",
+            "request failed with HTTP 429",
+        ] {
+            assert!(limit(text, true, NOW, 0).is_some(), "{text}");
+            assert_eq!(limit(text, false, NOW, 0), None, "no failure: {text}");
+        }
+        for text in [
+            "Could not start `claude`: program not found",
+            "Context limit reached",
+            "error at byte 14290",
+            "Disk quota exceeded",
+            "error: file limit reached",
+            "src/main.rs: line 429",
+            "http 4290",
+            "the quota table is missing",
+            "the token resets at 3pm",
+            "The agent's tool stopped with an error.",
+        ] {
+            assert_eq!(limit(text, true, NOW, 0), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_reset_time_is_read_from_the_text() {
+        assert_eq!(
+            reset_of("Claude AI usage limit reached|1800003600"),
+            Some(1_800_003_600)
+        );
+        assert_eq!(reset_of("limit reached ∙ resets 3am"), Some(NOW + 3 * 3600));
+        assert_eq!(
+            reset_of("You've hit your session limit · resets 7:30pm (Asia/Riyadh)"),
+            Some(NOW + 19 * 3600 + 1800)
+        );
+        assert_eq!(
+            reset_of("usage limit, resets Oct 6 at 15:00"),
+            Some(NOW + 15 * 3600)
+        );
+        assert_eq!(
+            reset_of("usage limit. try again in 2 days 3 hours 5 minutes."),
+            Some(NOW + 2 * 86_400 + 3 * 3600 + 300)
+        );
+        assert_eq!(
+            reset_of("Your quota will reset after 4h32m10s."),
+            Some(NOW + 4 * 3600 + 32 * 60 + 10)
+        );
+        assert_eq!(reset_of("HTTP 429 retry-after: 60"), Some(NOW + 60));
+        assert_eq!(reset_of("rate limit exceeded"), None);
+        // 3pm in a zone three hours ahead of UTC is 12:00 UTC.
+        let found = limit("usage limit, resets at 3pm", true, NOW, 3 * 3600);
+        assert_eq!(found.unwrap().reset, Some(NOW + 12 * 3600));
+        // Just passed means now; long passed means tomorrow.
+        let later = NOW + 3 * 3600 + 30;
+        let found = limit("usage limit, resets 3am", true, later, 0);
+        assert_eq!(found.unwrap().reset, Some(later));
+        let found = limit("usage limit, resets 1am", true, later, 0);
+        assert_eq!(found.unwrap().reset, Some(NOW + 25 * 3600));
+    }
+
+    #[test]
+    fn a_retry_waits_for_the_reset_or_ten_minutes() {
+        assert_eq!(retry_at(Some(NOW + 3600), NOW), NOW + 3600 + GRACE);
+        assert_eq!(retry_at(None, NOW), NOW + 600);
+        assert_eq!(retry_at(Some(NOW - 5), NOW), NOW + 600);
+        assert_eq!(retry_at(Some(NOW + 90 * 86_400), NOW), NOW + 8 * 86_400);
+        assert_eq!(
+            paused_text(NOW + 3660, 3 * 3600),
+            paused_text(NOW + 14_460, 0)
+        );
+    }
+
+    #[test]
+    fn the_watchdog_starts_after_ten_idle_minutes() {
+        let mut since = 0;
+        assert!(!should_start(true, false, &mut since, NOW));
+        assert!(!should_start(true, false, &mut since, NOW + 599));
+        assert!(should_start(true, false, &mut since, NOW + 600));
+        // It then waits another ten minutes.
+        assert!(!should_start(true, false, &mut since, NOW + 601));
+        // Being busy or having no work starts the count over.
+        assert!(!should_start(true, true, &mut since, NOW + 5000));
+        assert_eq!(since, 0);
+        assert!(!should_start(false, false, &mut since, NOW + 9000));
+        assert_eq!(since, 0);
+    }
+
+    /// The demo's first worker, in the middle of a turn.
+    fn working() -> (Project, AgentId, u64) {
+        let mut project = crate::demo::state().projects.remove(0);
+        let (id, card) = project
+            .cards
+            .iter()
+            .find(|c| c.pr.is_none() && !c.needs_user)
+            .map(|c| (c.worker, c.id))
+            .unwrap();
+        project.agent_mut(id).unwrap().busy = false;
+        project.agent_mut(id).unwrap().inbox.clear();
+        started(&mut project, id, &[], &["[from lead] task".to_owned()]);
+        (project, id, card)
+    }
+
+    fn needs_user(project: &Project, id: AgentId, card: u64) -> (bool, bool) {
+        let card = project.cards.iter().find(|c| c.id == card).unwrap();
+        (project.agent(id).unwrap().needs_user, card.needs_user)
+    }
+
+    #[test]
+    fn a_limit_keeps_the_mail_and_retries() {
+        let (mut project, id, card) = working();
+        assert!(pause(&mut project, id, "usage limit reached", NOW, 0));
+        let agent = project.agent(id).unwrap();
+        assert_eq!(agent.inbox, ["[from lead] task"]);
+        assert_eq!(agent.activity, "Paused: limit, resumes at 00:10");
+        assert_eq!(needs_user(&project, id, card), (false, false));
+
+        tick(&mut project, NOW + 599, 0);
+        assert_eq!(project.agent(id).unwrap().resume.paused_until, NOW + 600);
+        assert!(tick(&mut project, NOW + 600, 0));
+        assert_eq!(project.agent(id).unwrap().resume.paused_until, 0);
+    }
+
+    /// Through the app itself. The tasks are dropped, so no tool is started.
+    #[test]
+    fn a_turn_that_hits_a_limit_is_not_restarted_at_once() {
+        use crate::runner::RunEvent;
+
+        let mut app = crate::tests::test_app();
+        // Demo mode: nothing is saved.
+        app.demo = true;
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        app.state.projects[0].agent_mut(id).unwrap().busy = false;
+        app.state.projects[0].agent_mut(id).unwrap().inbox.clear();
+
+        let _ = app.answer(id, "go");
+        let number = app.turns[&(0, id)].number;
+        // The tool has the prompt, then runs into the limit.
+        let _ = app.on_run(0, id, number, RunEvent::Session("s".to_owned()));
+        // It had already asked for the user, which the retry will do again.
+        let asked = "```sugento\n[{\"do\":\"ask_user\",\"text\":\"Which one?\"}]\n```";
+        let _ = app.on_run(0, id, number, RunEvent::Text(asked.to_owned()));
+        let error = Some("Claude AI usage limit reached".to_owned());
+        let _ = app.on_run(0, id, number, RunEvent::Finished { error });
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.busy && !agent.needs_user);
+        assert_eq!(agent.inbox, ["[from user] go"]);
+        assert!(agent.activity.starts_with("Paused: limit, resumes at "));
+
+        // The pause holds, even when the app looks for agents with mail.
+        let _ = app.after_change(0);
+        assert!(!app.state.projects[0].agent(id).unwrap().busy);
+
+        // Writing to the agent tries again right away.
+        let _ = app.answer(id, "now");
+        assert!(app.state.projects[0].agent(id).unwrap().busy);
+    }
+
+    #[test]
+    fn a_limit_with_no_reset_time_is_given_up_after_six_retries() {
+        let (mut project, id, card) = working();
+        let mail = ["[from lead] task".to_owned()];
+        let mut now = NOW;
+        for _ in 0..MAX_TRIES {
+            assert!(pause(&mut project, id, "rate limit", now, 0));
+            now += RETRY_EVERY;
+            assert!(tick(&mut project, now, 0));
+            project.agent_mut(id).unwrap().inbox.clear();
+            started(&mut project, id, &[], &mail);
+        }
+        assert!(pause(&mut project, id, "rate limit", now, 0));
+        let agent = project.agent(id).unwrap();
+        assert!(agent.resume.paused());
+        assert_eq!(agent.activity, GAVE_UP);
+        assert_eq!(agent.inbox, mail);
+        assert_eq!(needs_user(&project, id, card), (true, true));
+        tick(&mut project, now + 30 * 86_400, 0);
+        assert_eq!(project.agent(id).unwrap().resume.paused_until, HELD);
+
+        // A turn that goes well starts the count again.
+        let agent = project.agent_mut(id).unwrap();
+        agent.resume.wake();
+        agent.resume.tries = 3;
+        succeeded(&mut project, id);
+        assert_eq!(project.agent(id).unwrap().resume.tries, 0);
+    }
+
+    #[test]
+    fn the_lead_hears_of_the_pause_and_the_resume_once() {
+        let (mut project, id, _) = working();
+        let lead = project.parent_of(id).unwrap();
+        project.agent_mut(lead).unwrap().inbox.clear();
+
+        // Limited twice in a row: one message.
+        pause(&mut project, id, "rate limit", NOW, 0);
+        pause(&mut project, id, "rate limit", NOW, 0);
+        succeeded(&mut project, id);
+        succeeded(&mut project, id);
+
+        let worker = project.agent(id).unwrap().name.clone();
+        let mail = &project.agent(lead).unwrap().inbox;
+        assert_eq!(
+            *mail,
+            [
+                format!("[from system] {worker} is paused by a usage limit"),
+                format!("[from system] {worker} resumed after a usage limit"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_turn_after_a_failed_one_no_longer_needs_the_user() {
+        let (mut project, id, card) = working();
+        assert!(!pause(&mut project, id, "it broke", NOW, 0));
+        // What the app does for an ordinary error.
+        project.agent_mut(id).unwrap().needs_user = true;
+        project
+            .cards
+            .iter_mut()
+            .find(|c| c.id == card)
+            .unwrap()
+            .needs_user = true;
+        started(&mut project, id, &[], &[]);
+        assert_eq!(needs_user(&project, id, card), (false, false));
+
+        // A question to the user is not a failure and stays.
+        project.agent_mut(id).unwrap().needs_user = true;
+        started(&mut project, id, &[], &[]);
+        assert!(project.agent(id).unwrap().needs_user);
+    }
+
+    #[test]
+    fn a_worker_the_user_stopped_is_left_alone() {
+        let mut app = crate::tests::test_app();
+        // Demo mode: nothing is saved.
+        app.demo = true;
+        let (project, id, _) = working();
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+
+        app.stop_turn(0, id, "Stopped by you.");
+        let project = &mut app.state.projects[0];
+        tick(project, NOW, 0);
+        tick(project, NOW + 2 * IDLE_LIMIT, 0);
+        assert!(project.agent(id).unwrap().inbox.is_empty());
+        project.agent_mut(id).unwrap().resume.paused_until = NOW;
+        assert!(!tick(project, NOW + 1, 0));
+
+        // Writing to it puts it back under watch.
+        let _ = app.answer(id, "carry on");
+        assert!(!app.state.projects[0].agent(id).unwrap().resume.stopped);
+    }
+
+    #[test]
+    fn a_stop_during_a_limit_pause_ends_the_pause() {
+        let mut app = crate::tests::test_app();
+        // Demo mode: nothing is saved.
+        app.demo = true;
+        let (mut project, id, _) = working();
+        assert!(pause(&mut project, id, "usage limit reached", NOW, 0));
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+
+        app.stop_turn(0, id, "Stopped by you.");
+        let project = &mut app.state.projects[0];
+        assert_eq!(project.agent(id).unwrap().resume.paused_until, 0);
+        // The time the pause would have ended starts nothing.
+        assert!(!tick(project, NOW + 86_400, 0));
+        assert!(!project.agent(id).unwrap().busy);
+    }
+
+    #[test]
+    fn a_quiet_worker_is_reminded_a_few_times() {
+        let (mut project, id, _) = working();
+        let mut now = NOW;
+        tick(&mut project, now, 0);
+        for round in 1..=MAX_NUDGES + 2 {
+            now += IDLE_LIMIT;
+            tick(&mut project, now, 0);
+            let agent = project.agent_mut(id).unwrap();
+            assert_eq!(agent.resume.nudges, round.min(MAX_NUDGES));
+            assert_eq!(agent.inbox.len(), usize::from(round <= MAX_NUDGES));
+            agent.inbox.clear();
+            tick(&mut project, now, 0);
+        }
+    }
+}
