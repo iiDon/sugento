@@ -61,6 +61,8 @@ jobs:
           app=dmg/Sugento.app
           mkdir -p $app/Contents/MacOS $app/Contents/Resources dist
           cp target/${{ matrix.target }}/release/sugento $app/Contents/MacOS/sugento
+          # The plain program: the app's own updater downloads this one.
+          cp target/${{ matrix.target }}/release/sugento dist/sugento-macos-${{ matrix.arch }}
           sed "s/VERSION/$version/g" packaging/macos/Info.plist > $app/Contents/Info.plist
           mkdir Sugento.iconset
           for size in 16 32 128 256; do
