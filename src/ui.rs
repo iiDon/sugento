@@ -2941,6 +2941,90 @@ fn link_row<'a>(
 /// The details of one card, on top of everything. `progress` goes from 0 to
 /// 1 while it slides in. `github` is the repo's `owner/name` there, which
 /// turns the rows into links.
+/// The next thing to do about a card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next {
+    Retry,
+    Answer,
+    Merge,
+    /// Nothing to do; the chat is there if the user wants it.
+    Chat,
+}
+
+/// One plain sentence about a card, trouble first, and the next step.
+fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (String, Next) {
+    let say = |words: &str, next| (words.to_owned(), next);
+    if item.closed {
+        return say("Closed: its folder was removed.", Next::Retry);
+    }
+    if item.merged {
+        return say("Merged. Nothing for you to do.", Next::Chat);
+    }
+    // What is wrong with the pull request counts even while someone works.
+    let trouble = item.pr.as_ref().and_then(|pr| {
+        if pr.checks_failed > 0 {
+            Some("A check failed on the pull request.")
+        } else if pr.review == "CHANGES_REQUESTED" {
+            Some("The reviewer asked for changes.")
+        } else if pr.mergeable == "CONFLICTING" {
+            Some("The pull request has a merge conflict.")
+        } else {
+            None
+        }
+    });
+    match state {
+        Status::NeedsAnswer { question, .. } => {
+            let mut cut: String = question.chars().take(200).collect();
+            if cut.len() < question.len() {
+                cut.push('…');
+            }
+            (format!("The worker asks: {cut}"), Next::Answer)
+        }
+        Status::Failed(why) | Status::StoppedEarly(why) => {
+            let why = why.trim_end_matches('.');
+            if has_worker {
+                (format!("{why}. Press Retry to try again."), Next::Retry)
+            } else {
+                (format!("{why}."), Next::Chat)
+            }
+        }
+        Status::Working { step, .. } => match trouble {
+            Some(trouble) => (
+                format!("{trouble} The worker is busy ({step}), nothing for you to do."),
+                Next::Chat,
+            ),
+            None => (
+                format!("The worker is busy: {step}. Nothing for you to do."),
+                Next::Chat,
+            ),
+        },
+        Status::Paused { .. } => (
+            format!("{}. Nothing for you to do.", state.text(offset)),
+            Next::Chat,
+        ),
+        Status::ChecksRunning { passed, total } => (
+            format!("Checks are running: {passed} of {total} passed. Nothing for you to do yet."),
+            Next::Chat,
+        ),
+        Status::WaitingForReview => say(
+            "Waiting for a review. Nothing for you to do yet.",
+            Next::Chat,
+        ),
+        Status::WaitingForLead => say(
+            "Waiting for the team lead. Nothing for you to do.",
+            Next::Chat,
+        ),
+        Status::Done { ready: true } if item.column == Lane::Ready => {
+            say("All checks passed. You can merge it.", Next::Merge)
+        }
+        Status::Done { ready: true } => {
+            say("All checks passed. Nothing for you to do yet.", Next::Chat)
+        }
+        Status::Done { .. } => say("Finished. Nothing for you to do.", Next::Chat),
+        Status::Closed | Status::Idle => say("Nothing is running right now.", Next::Chat),
+    }
+}
+
 fn card_popup<'a>(
     project: &'a Project,
     item: &'a Card,
@@ -2967,14 +3051,7 @@ fn card_popup<'a>(
 
     let head = row![
         column![
-            row![
-                pill(project.lane_title(item.column), accent),
-                text(status::of_card(project, item).text(offset()))
-                    .size(12)
-                    .color(accent)
-            ]
-            .spacing(10)
-            .align_y(Center),
+            row![pill(project.lane_title(item.column), accent)],
             text(&item.title).size(20).font(bold()),
         ]
         .spacing(10)
@@ -2984,32 +3061,6 @@ fn card_popup<'a>(
     .spacing(12);
 
     let mut facts = Column::new().spacing(1);
-    facts = facts.push(link_row(
-        Icon::Folder,
-        "Repo",
-        github.map(str::to_owned).unwrap_or(repo),
-        TEXT,
-        page(String::new()),
-        false,
-    ));
-    facts = facts.push(link_row(
-        Icon::Branch,
-        "Branch",
-        item.branch.clone(),
-        TEXT,
-        page(format!("/tree/{}", item.branch)),
-        true,
-    ));
-    if let Some(issue) = item.issue {
-        facts = facts.push(link_row(
-            Icon::Alert,
-            "Issue",
-            format!("#{issue}"),
-            TEXT,
-            page(format!("/issues/{issue}")),
-            false,
-        ));
-    }
     match &item.pr {
         Some(pr) => {
             let review = match pr.review.as_str() {
@@ -3052,6 +3103,32 @@ fn card_popup<'a>(
             ));
         }
     }
+    facts = facts.push(link_row(
+        Icon::Folder,
+        "Repo",
+        github.map(str::to_owned).unwrap_or(repo),
+        TEXT,
+        page(String::new()),
+        false,
+    ));
+    facts = facts.push(link_row(
+        Icon::Branch,
+        "Branch",
+        item.branch.clone(),
+        TEXT,
+        page(format!("/tree/{}", item.branch)),
+        true,
+    ));
+    if let Some(issue) = item.issue {
+        facts = facts.push(link_row(
+            Icon::Alert,
+            "Issue",
+            format!("#{issue}"),
+            TEXT,
+            page(format!("/issues/{issue}")),
+            false,
+        ));
+    }
     if let Some(agent) = worker {
         facts = facts.push(link_row(
             Icon::Cpu,
@@ -3075,8 +3152,11 @@ fn card_popup<'a>(
     }
     facts = facts.push(link_row(
         Icon::Clock,
-        "Here since",
-        ago(item.updated),
+        "Last change",
+        match ago(item.updated) {
+            t if t == "now" => "just now".to_owned(),
+            t => t,
+        },
         MUTED,
         None,
         false,
@@ -3135,34 +3215,97 @@ fn card_popup<'a>(
     }
     body = body.push(hline()).push(activity);
 
-    let mut actions = Row::new().spacing(10).align_y(Center);
+    let state = status::of_card(project, item);
+    let ready_pr = item.column == Lane::Ready && item.pr.is_some();
+    let (sentence, next) = verdict(item, &state, worker.is_some(), offset());
+    let tone = match next {
+        _ if state.needs_you() => RED,
+        Next::Retry => ORANGE,
+        Next::Merge => GREEN,
+        Next::Answer => RED,
+        Next::Chat => accent,
+    };
+    // One filled button for the next step; the others stay quiet.
+    let mut steps = Row::new().spacing(10).align_y(Center);
     if let Some(agent) = worker {
-        actions = actions.push(
-            button(labeled(Icon::Chat, "Chat with this worker", Color::BLACK))
-                .padding([9, 14])
-                .style(solid(VIOLET))
-                .on_press(Message::ChatWith(agent.id)),
-        );
+        let chat = Message::ChatWith(agent.id);
+        match next {
+            Next::Retry => {
+                steps = steps.push(
+                    button(labeled(Icon::Refresh, "Retry", Color::BLACK))
+                        .padding([9, 14])
+                        .style(solid(VIOLET))
+                        .on_press(Message::Retry(agent.id)),
+                );
+            }
+            Next::Answer => {
+                steps = steps.push(
+                    button(labeled(Icon::Chat, "Answer in chat", Color::BLACK))
+                        .padding([9, 14])
+                        .style(solid(VIOLET))
+                        .on_press(chat.clone()),
+                );
+            }
+            Next::Merge | Next::Chat => {}
+        }
     }
-    if item.column == Lane::Ready && item.pr.is_some() {
-        actions = actions.push(
-            button(labeled(Icon::Merge, "Merge", Color::BLACK))
-                .padding([9, 14])
-                .style(solid(GREEN))
-                .on_press(Message::Merge(item.id)),
-        );
+    if ready_pr {
+        let merge = button(labeled(
+            Icon::Merge,
+            "Merge",
+            if next == Next::Merge {
+                Color::BLACK
+            } else {
+                GREEN
+            },
+        ))
+        .padding([9, 14])
+        .on_press(Message::Merge(item.id));
+        steps = steps.push(if next == Next::Merge {
+            merge.style(solid(GREEN))
+        } else {
+            merge.style(ghost(true))
+        });
     }
-    if item.closed
-        && let Some(agent) = worker
+    if let Some(agent) = worker
+        && next != Next::Answer
     {
-        actions = actions.push(
-            button(labeled(Icon::Refresh, "Retry", BLUE))
-                .padding([9, 12])
-                .style(ghost(true))
-                .on_press(Message::Retry(agent.id)),
-        );
+        let main = next == Next::Chat && !ready_pr;
+        let chat = button(labeled(
+            Icon::Chat,
+            "Chat with this worker",
+            if main { Color::BLACK } else { MUTED },
+        ))
+        .padding([9, 14])
+        .on_press(Message::ChatWith(agent.id));
+        steps = steps.push(if main {
+            chat.style(solid(VIOLET))
+        } else {
+            chat.style(ghost(true))
+        });
     }
-    actions = actions.push(space::horizontal());
+    let summary = container(
+        column![
+            text(sentence)
+                .size(14)
+                .shaping(text::Shaping::Advanced)
+                .width(Fill),
+            steps.wrap()
+        ]
+        .spacing(12),
+    )
+    .width(Fill)
+    .padding(14)
+    .style(panel(mix(PANEL, tone, 0.08), tone.scale_alpha(0.45), 12.0));
+
+    // Destructive actions sit apart at the bottom, with what they do.
+    let mut actions = Row::new().spacing(10).align_y(Center);
+    let about = if item.merged {
+        "Remove card clears it from the board."
+    } else {
+        "Cancel task stops the worker. Remove card clears it from the board."
+    };
+    actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
     if !item.merged {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
@@ -3191,6 +3334,7 @@ fn card_popup<'a>(
     let sheet = container(
         column![
             head,
+            summary,
             hline(),
             scrollable(body).height(Fill),
             hline(),
@@ -5230,6 +5374,33 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_check_is_said_even_while_the_worker_works() {
+        let project = crate::demo::state().projects.remove(0);
+        let mut card = project
+            .cards
+            .iter()
+            .find(|c| c.pr.is_some() && !c.merged && !c.closed)
+            .unwrap()
+            .clone();
+        card.pr.as_mut().unwrap().checks_failed = 1;
+        let working = crate::status::State::Working {
+            step: "Pushing".to_owned(),
+            quiet: None,
+        };
+        let (sentence, next) = verdict(&card, &working, true, 0);
+        assert!(sentence.starts_with("A check failed"), "{sentence}");
+        assert_eq!(next, Next::Chat);
+        let failed = crate::status::State::Failed("It broke.".to_owned());
+        assert_eq!(
+            verdict(&card, &failed, true, 0),
+            (
+                "It broke. Press Retry to try again.".to_owned(),
+                Next::Retry
+            )
+        );
+    }
     use iced::keyboard::key::{Code, Named, Physical};
     use iced::keyboard::{Key, Modifiers};
     use iced::widget::text_editor::Status;
