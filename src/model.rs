@@ -1,7 +1,7 @@
 //! The data of the app: projects, repos, agents and board cards.
 //! Everything here is saved to disk, except fields marked `serde(skip)`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -127,12 +127,32 @@ pub enum Who {
 }
 
 /// The chat thread an entry belongs to.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Thread {
     #[default]
     General,
     /// The thread of one card, by its id.
     Card(u64),
+}
+
+/// The cards that are still open; see `Project::homes`.
+pub struct Homes(std::collections::HashSet<u64>);
+
+impl Homes {
+    /// Where a message of this thread is shown: its card's while the card is
+    /// open, else General.
+    pub fn of(&self, thread: Thread) -> Thread {
+        match thread {
+            Thread::Card(id) if self.0.contains(&id) => thread,
+            _ => Thread::General,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often the open cards were collected, for the speed test.
+    pub static HOMES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Thread {
@@ -222,6 +242,9 @@ pub struct Agent {
     /// else the card id). Newer ones from the agent count as unread.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seen: BTreeMap<u64, u64>,
+    /// The thread the agent's next words go to: where the user last wrote.
+    #[serde(skip)]
+    pub reply_thread: Thread,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
     /// The mail the latest turn was told, so what it sends can answer it.
@@ -285,14 +308,22 @@ pub struct Agent {
 impl Agent {
     /// How many messages in the thread the user has not seen yet.
     pub fn unread(&self, project: &Project, thread: Thread) -> usize {
+        self.unreads(project).get(&thread).copied().unwrap_or(0)
+    }
+
+    /// The unread count of every thread, from one pass over the chat.
+    pub fn unreads(&self, project: &Project) -> HashMap<Thread, usize> {
         // Each message is read by its own thread's mark, so opening General
         // does not cover what is still filed under an open card.
-        let seen_in = |t: Thread| self.seen.get(&t.key()).copied().unwrap_or(0);
-        self.transcript
-            .iter()
-            .filter(|e| project.home(e.thread) == thread && e.id > seen_in(e.thread))
-            .filter(|e| matches!(e.who, Who::Agent | Who::From(_)))
-            .count()
+        let homes = project.homes();
+        let mut counts = HashMap::new();
+        for e in &self.transcript {
+            let seen = self.seen.get(&e.thread.key()).copied().unwrap_or(0);
+            if e.id > seen && matches!(e.who, Who::Agent | Who::From(_)) {
+                *counts.entry(homes.of(e.thread)).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// The user has seen everything in the thread so far.
@@ -324,6 +355,7 @@ impl Agent {
             outbox: Default::default(),
             in_flight: false,
             seen: BTreeMap::new(),
+            reply_thread: Thread::General,
             busy: false,
             activity: String::new(),
             turn_text: String::new(),
@@ -783,10 +815,41 @@ impl Project {
     /// The thread a message is shown in: its card's, while the card is open;
     /// General when the card is over or gone. Every message has one home.
     pub fn home(&self, thread: Thread) -> Thread {
-        match thread {
-            Thread::Card(id) if self.cards.iter().any(|c| c.id == id && !c.is_over()) => thread,
-            _ => Thread::General,
-        }
+        self.homes().of(thread)
+    }
+
+    /// The open cards, kept once so many messages can be placed without
+    /// looking at every card each time.
+    pub fn homes(&self) -> Homes {
+        #[cfg(test)]
+        HOMES_BUILT.with(|n| n.set(n.get() + 1));
+        Homes(
+            self.cards
+                .iter()
+                .filter(|c| !c.is_over())
+                .map(|c| c.id)
+                .collect(),
+        )
+    }
+
+    /// The open card a text names: "card #12", or its exact title.
+    pub fn card_named(&self, text: &str) -> Option<u64> {
+        let lower = text.to_lowercase();
+        let open = || self.cards.iter().filter(|c| !c.is_over());
+        let by_number = lower.match_indices("card #").find_map(|(at, tag)| {
+            let digits: String = lower[at + tag.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            let id: u64 = digits.parse().ok()?;
+            open().find(|c| c.id == id).map(|c| c.id)
+        });
+        by_number.or_else(|| {
+            open()
+                .filter(|c| c.title.chars().count() >= 6)
+                .find(|c| lower.contains(&c.title.to_lowercase()))
+                .map(|c| c.id)
+        })
     }
 
     /// The user has seen the thread of the orchestrator's chat. For General
@@ -796,11 +859,12 @@ impl Project {
         let Some(at) = self.agents.iter().position(|a| a.role == Role::Chief) else {
             return;
         };
+        let homes = self.homes();
         let moved: Vec<Thread> = self.agents[at]
             .transcript
             .iter()
             .map(|e| e.thread)
-            .filter(|t| *t != thread && self.home(*t) == thread)
+            .filter(|t| *t != thread && homes.of(*t) == thread)
             .collect();
         let chief = &mut self.agents[at];
         chief.mark_read(thread);

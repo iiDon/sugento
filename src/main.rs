@@ -3668,7 +3668,9 @@ impl App {
                     .project()
                     .and_then(|p| p.agent(id))
                     .is_some_and(|a| a.role == model::Role::Chief);
-                if in_chief {
+                // A message written in a card thread stays there.
+                let thread = self.open_thread();
+                if in_chief && thread == model::Thread::General {
                     let _ = self.apply_message(Message::OpenThread(model::Thread::General));
                 }
                 let text = paste::with_images(&text, &paths);
@@ -3678,7 +3680,11 @@ impl App {
                     self.chat_rows.show_mine(id);
                 }
                 self.editor = iced::widget::text_editor::Content::new();
-                self.answer(id, &text)
+                let task = self.answer(id, &text);
+                if in_chief {
+                    self.file_message(id, thread);
+                }
+                task
             }
             _ => Task::none(),
         }
@@ -3696,6 +3702,43 @@ impl App {
             .iter()
             .map(|image| paste::save(&folder, image))
             .collect()
+    }
+
+    /// The message the user just wrote to the orchestrator belongs to the
+    /// thread it was written in, and the answer will go there too. In a card
+    /// thread the orchestrator is told which card it is about.
+    fn file_message(&mut self, id: AgentId, thread: model::Thread) {
+        let Some(project) = self
+            .state
+            .current
+            .and_then(|at| self.state.projects.get_mut(at))
+        else {
+            return;
+        };
+        let note = match thread {
+            model::Thread::Card(card) => project.cards.iter().find(|c| c.id == card).map(|c| {
+                format!(
+                    "The user wrote this in the thread of card #{card}: {}. It is about that card.",
+                    c.title
+                )
+            }),
+            model::Thread::General => None,
+        };
+        let Some(agent) = project.agent_mut(id) else {
+            return;
+        };
+        agent.reply_thread = thread;
+        if let Some(entry) = agent
+            .transcript
+            .iter_mut()
+            .rev()
+            .find(|e| e.who == Who::User)
+        {
+            entry.thread = thread;
+        }
+        if let Some(note) = note {
+            agent.notes.push(format!("[from system] {note}"));
+        }
     }
 
     /// The user pressed a button on a question. Only the first press counts.
@@ -4336,7 +4379,9 @@ impl App {
                 if !clean.is_empty() || !chips.is_empty() {
                     let reply_to = agent.answering();
                     agent.push(Who::Agent, clean);
+                    let thread = agent.reply_thread;
                     if let Some(entry) = agent.transcript.last_mut() {
+                        entry.thread = thread;
                         entry.chips = chips;
                         entry.reply_to = reply_to;
                     }
@@ -4566,6 +4611,7 @@ impl App {
                     .ok_or("There is nobody to report to.")?;
                 let reply_to = answers(project, from, parent);
                 project.deliver_reply(parent, &from_name, &text, reply_to);
+                route_to_card(project, parent, &text);
                 if let Some(agent) = project.agent_mut(from) {
                     agent.reported = true;
                 }
@@ -4585,6 +4631,7 @@ impl App {
                     question::allowed(agent, &shown, model::now())?;
                 }
                 ask_user(project, from, &text, options);
+                route_to_card(project, from, &shown);
             }
             Action::StatusReport(report) => {
                 let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
@@ -6040,6 +6087,32 @@ fn agent_note(project: &mut Project, id: AgentId, text: &str) {
         agent.notes.push(format!("[from system] {text}"));
         agent.push(Who::System, text);
     }
+}
+
+/// The newest entry of the orchestrator's chat is about a card when its text
+/// names one: it moves to that card's thread, and General gets one quiet
+/// line, so nothing is said twice. Other chats and other texts stay as they
+/// are.
+fn route_to_card(project: &mut Project, to: AgentId, text: &str) {
+    let Some(card) = project.card_named(text) else {
+        return;
+    };
+    let title = project
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .map(|c| c.title.clone())
+        .unwrap_or_default();
+    let Some(agent) = project.agent_mut(to).filter(|a| a.role == Role::Chief) else {
+        return;
+    };
+    let thread = model::Thread::Card(card);
+    let Some(entry) = agent.transcript.last_mut() else {
+        return;
+    };
+    entry.thread = thread;
+    agent.reply_thread = thread;
+    agent.push(Who::System, format!("Update in card #{card}: {title}"));
 }
 
 /// The mail from `to` that a message `from` sends now answers.

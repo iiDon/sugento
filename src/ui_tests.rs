@@ -797,41 +797,207 @@ fn open_first_card_thread(app: &mut App) -> u64 {
 }
 
 #[test]
-fn sending_from_a_card_thread_goes_back_to_general() {
+fn sending_from_a_card_thread_stays_in_that_thread() {
     let mut app = chief_app();
-    open_first_card_thread(&mut app);
-    app.input = "hello".to_owned();
     let id = open_first_card_thread(&mut app);
-    let project = &mut app.state.projects[0];
-    let chief = project
-        .agents
-        .iter_mut()
-        .find(|a| a.role == model::Role::Chief)
-        .unwrap();
-    chief.push(model::Who::Agent, "while open");
-    chief.transcript.last_mut().unwrap().thread = model::Thread::Card(id);
+    app.input = "hello".to_owned();
     let _ = app.update(Message::Send);
-    assert_eq!(app.open_thread(), model::Thread::General);
-    // The draft was sent, and the user's message is General's.
+    assert_eq!(app.open_thread(), model::Thread::Card(id));
     assert!(app.input.is_empty());
     let project = &app.state.projects[0];
-    let mine = project
-        .chief()
-        .unwrap()
+    let chief = project.chief().unwrap();
+    let mine = chief
         .transcript
         .iter()
         .find(|e| e.who == model::Who::User && e.text == "hello")
         .expect("the sent message");
-    assert_eq!(project.home(mine.thread), model::Thread::General);
-    // What was open is read; nothing is unread when the user leaves it.
-    let project = &app.state.projects[0];
-    assert_eq!(
-        project
-            .chief()
-            .unwrap()
-            .unread(project, model::Thread::Card(id)),
-        0
+    assert_eq!(project.home(mine.thread), model::Thread::Card(id));
+    // The answer will go there too, and the orchestrator knows the card.
+    assert_eq!(chief.reply_thread, model::Thread::Card(id));
+    assert!(
+        chief
+            .notes
+            .iter()
+            .any(|n| n.contains(&format!("card #{id}")))
     );
+    // From General, a message stays in General.
+    let _ = app.update(Message::OpenThread(model::Thread::General));
+    app.input = "plans".to_owned();
+    let _ = app.update(Message::Send);
+    let chief = app.state.projects[0].chief().unwrap();
+    let plans = chief.transcript.iter().find(|e| e.text == "plans").unwrap();
+    assert_eq!(plans.thread, model::Thread::General);
+    assert_eq!(chief.reply_thread, model::Thread::General);
+}
+
+fn chief_mut(project: &mut model::Project) -> &mut model::Agent {
+    project
+        .agents
+        .iter_mut()
+        .find(|a| a.role == model::Role::Chief)
+        .unwrap()
+}
+
+fn card_id(project: &model::Project, title: &str) -> u64 {
+    project.cards.iter().find(|c| c.title == title).unwrap().id
+}
+
+#[test]
+fn a_report_naming_a_card_goes_to_its_thread_with_one_quiet_line() {
+    let mut app = chief_app();
+    let project = &mut app.state.projects[0];
+    let id = card_id(project, "Gift card purchase page");
+    let chief = project.chief().unwrap().id;
+    let before = project.chief().unwrap().transcript.len();
+    let (card_before, general_before) = {
+        let chief = project.chief().unwrap();
+        (
+            chief.unread(project, model::Thread::Card(id)),
+            chief.unread(project, model::Thread::General),
+        )
+    };
+    let text = format!("card #{id} is merged and green");
+    project.deliver_reply(chief, "lead:x", &text, None);
+    crate::route_to_card(project, chief, &text);
+    let talk = &project.chief().unwrap().transcript[before..];
+    assert_eq!(talk.len(), 2);
+    assert_eq!(talk[0].thread, model::Thread::Card(id));
+    assert_eq!(talk[0].text, text);
+    // The quiet line is General's and does not repeat the report.
+    assert_eq!(talk[1].thread, model::Thread::General);
+    assert_eq!(talk[1].who, model::Who::System);
+    assert!(!talk[1].text.contains("merged and green"));
+    // Every message is in exactly one thread, and the report is unread there.
+    let chief = project.chief().unwrap();
+    assert_eq!(
+        chief.unread(project, model::Thread::Card(id)),
+        card_before + 1
+    );
+    assert_eq!(
+        chief.unread(project, model::Thread::General),
+        general_before
+    );
+}
+
+#[test]
+fn a_title_names_a_card_and_an_unknown_card_stays_in_general() {
+    let mut app = chief_app();
+    let project = &mut app.state.projects[0];
+    let id = card_id(project, "Gift card purchase page");
+    let chief = project.chief().unwrap().id;
+    for (text, want) in [
+        (
+            "The Gift card purchase page is ready",
+            model::Thread::Card(id),
+        ),
+        ("card #999999 is ready", model::Thread::General),
+        ("All quiet", model::Thread::General),
+    ] {
+        let before = project.chief().unwrap().transcript.len();
+        project.deliver_reply(chief, "lead:x", text, None);
+        crate::route_to_card(project, chief, text);
+        let chief = project.chief().unwrap();
+        assert_eq!(chief.transcript[before].thread, want, "{text}");
+        // Nothing named: no extra line either.
+        let lines = chief.transcript.len() - before;
+        assert_eq!(lines, if want == model::Thread::General { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn a_question_for_a_card_marks_its_thread_until_answered() {
+    let mut app = chief_app();
+    let title = "Checkout accepts gift cards";
+    let shown: &'static str = Box::leak(
+        crate::ui::cut_title(title, 24)
+            .into_owned()
+            .into_boxed_str(),
+    );
+    let project = &mut app.state.projects[0];
+    let id = card_id(project, title);
+    let chief = project.chief().unwrap().id;
+    let text = format!("Which layout for card #{id}?");
+    crate::ask_user(project, chief, &text, Vec::new());
+    crate::route_to_card(project, chief, &text);
+    let thread = model::Thread::Card(id);
+    let marked = |app: &App| {
+        let project = &app.state.projects[0];
+        let list = crate::ui::threads::lines(project, project.chief().unwrap(), app.open_thread());
+        list.iter().find(|l| l.thread == thread).unwrap().needs_you
+    };
+    assert!(marked(&app));
+    // The headless click: the row is there, and opening it shows the question.
+    interact_sized(&mut app, iced::Size::new(2400.0, 1600.0), |screen| {
+        screen.find("Needs you").expect("the marker on the row");
+        screen.click(shown).expect("the thread of the card");
+    });
+    assert_eq!(app.thread, thread);
+    assert!(marked(&app), "reading it is not answering it");
+    let _ = app.update(Message::Answer(chief, "Blue".to_owned()));
+    assert!(!marked(&app));
+}
+
+#[test]
+fn the_thread_list_does_its_work_once_not_once_per_thread() {
+    let mut app = chief_app();
+    let project = &mut app.state.projects[0];
+    let template = project.cards.iter().find(|c| !c.is_over()).unwrap().clone();
+    for n in 0..30u64 {
+        let mut card = template.clone();
+        card.id = 1000 + n;
+        card.title = format!("Speed card {n}");
+        project.cards.push(card);
+    }
+    let chief = chief_mut(project);
+    // `push` keeps only the newest 400, so the long chat is built by hand.
+    chief.push(model::Who::Agent, "x");
+    let mut entry = chief.transcript.pop().unwrap();
+    chief.transcript.clear();
+    chief.seen.clear();
+    for n in 0..5000u64 {
+        entry.id = n + 1;
+        entry.thread = model::Thread::Card(1000 + n % 30);
+        chief.transcript.push(entry.clone());
+    }
+    chief.last_entry = 5000;
+    let project = &app.state.projects[0];
+    let chief = project.chief().unwrap();
+    model::HOMES_BUILT.with(|n| n.set(0));
+    let list = crate::ui::threads::lines(project, chief, model::Thread::General);
+    // The open cards are collected once, however many threads there are.
+    assert!(model::HOMES_BUILT.with(|n| n.get()) <= 2);
+    assert!(list.len() >= 31);
+    let total: usize = list.iter().map(|l| l.unread).sum();
+    assert_eq!(total, 5000);
+}
+
+/// Saves two images when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn card_thread_images() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = chief_app();
+    let title = "Gift card purchase page";
+    let project = &mut app.state.projects[0];
+    let id = card_id(project, title);
+    let chief = project.chief().unwrap().id;
+    let q = format!("Which layout for card #{id}?");
+    crate::ask_user(project, chief, &q, Vec::new());
+    crate::route_to_card(project, chief, &q);
+    let report = format!("Card #{id} is merged: the page shows the price and a Buy button.");
+    project.deliver_reply(chief, "lead:shop", &report, None);
+    crate::route_to_card(project, chief, &report);
+    let size = iced::Size::new(1600.0, 1000.0);
+    let shoot = |app: &App, name: &str| {
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    shoot(&app, "thread-row-needs-you");
+    let _ = app.update(Message::OpenThread(model::Thread::Card(id)));
+    shoot(&app, "card-thread-routed-report");
 }
 
 #[test]

@@ -1270,7 +1270,7 @@ fn cut_cells(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
 }
 
 /// `title` cut to at most `max` characters, ending in an ellipsis if cut.
-fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
+pub(crate) fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
     if title.chars().count() <= max {
         return title.into();
     }

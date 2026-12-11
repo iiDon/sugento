@@ -1,6 +1,8 @@
 //! The thread list of the orchestrator chat (issue #142): General first, then
 //! the card threads, the ones that need the user before the rest.
 
+use std::collections::HashMap;
+
 use iced::Center;
 use iced::widget::{Row, button, container, row, text};
 
@@ -23,21 +25,29 @@ pub struct Line {
 /// needs the user; a card that is over keeps its talk but leaves the list.
 /// The open thread is on screen, so it has no unread messages.
 pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
+    // One pass each over the chat, not one per thread.
+    let unreads = chief.unreads(project);
     let count = |thread| {
         if thread == open {
             0
         } else {
-            chief.unread(project, thread)
+            unreads.get(&thread).copied().unwrap_or(0)
         }
     };
+    let mut newest: HashMap<Thread, u64> = HashMap::new();
+    for e in &chief.transcript {
+        newest.insert(e.thread, e.id);
+    }
+    // A question that waits for the user, in the thread it was asked in.
+    let asked = crate::question::pending(chief).map(|(e, _)| project.home(e.thread));
     let mut cards: Vec<(bool, u64, Line)> = project
         .cards
         .iter()
         .filter(|card| !card.is_over())
         .filter_map(|card| {
             let thread = Thread::Card(card.id);
-            let talk = chief.transcript.iter().rev().find(|e| e.thread == thread);
-            let needs_you = status::of_card(project, card).needs_you();
+            let talk = newest.get(&thread).copied();
+            let needs_you = status::of_card(project, card).needs_you() || asked == Some(thread);
             if talk.is_none() && !needs_you && open != thread {
                 return None;
             }
@@ -47,7 +57,7 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
                 needs_you,
                 unread: count(thread),
             };
-            Some((needs_you, talk.map_or(0, |e| e.id), line))
+            Some((needs_you, talk.unwrap_or(0), line))
         })
         .collect();
     // Needs the user first, then the newest talk.
@@ -55,7 +65,7 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
     let general = Line {
         thread: Thread::General,
         title: "General".to_owned(),
-        needs_you: false,
+        needs_you: asked == Some(Thread::General),
         unread: count(Thread::General),
     };
     std::iter::once(general)
@@ -85,6 +95,9 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
         } else {
             title.color(TEXT)
         });
+        if line.needs_you {
+            label = label.push(text("Needs you").size(11).color(ORANGE));
+        }
         if line.unread > 0 {
             label = label.push(
                 container(text(line.unread.to_string()).size(11).font(bold()))
