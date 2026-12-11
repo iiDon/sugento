@@ -135,6 +135,15 @@ pub enum Thread {
     Card(u64),
 }
 
+/// Whether `needle` is in `text` as whole words, not inside a longer word.
+fn has_words(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(at, found)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + found.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
 /// The cards that are still open; see `Project::homes`.
 pub struct Homes(std::collections::HashSet<u64>);
 
@@ -856,7 +865,7 @@ impl Project {
         by_number.or_else(|| {
             let named: Vec<(usize, u64)> = open()
                 .map(|c| (c.title.to_lowercase(), c.id))
-                .filter(|(t, _)| t.chars().count() >= 6 && lower.contains(t.as_str()))
+                .filter(|(t, _)| t.chars().count() >= 6 && has_words(&lower, t))
                 .map(|(t, id)| (t.chars().count(), id))
                 .collect();
             let longest = named.iter().map(|n| n.0).max()?;

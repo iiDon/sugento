@@ -1028,6 +1028,9 @@ fn a_card_is_named_by_a_whole_number_or_its_longest_unique_title() {
     assert_eq!(project.card_named("login page for admins ok"), None);
     project.cards[2].title = "Other thing".to_owned();
     assert_eq!(project.card_named("login page for admins ok"), Some(123));
+    // Whole words only.
+    assert_eq!(project.card_named("the other thinglike"), None);
+    assert_eq!(project.card_named("the other thing, done"), Some(234));
 }
 
 #[test]
