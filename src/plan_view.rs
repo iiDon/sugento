@@ -145,6 +145,30 @@ fn has_open_pr(issue: &Issue) -> bool {
 }
 
 impl View {
+    fn fold(&mut self, key: (PathBuf, u64)) {
+        if !self.open.remove(&key) {
+            self.open.insert(key);
+        }
+    }
+
+    /// Opens the side panel on an issue. Text that is already there shows
+    /// while GitHub is asked again.
+    fn show(&mut self, key: (PathBuf, u64)) {
+        self.talks.entry(key.clone()).or_default().error = None;
+        self.selected = Some(key);
+    }
+
+    fn arrived(&mut self, key: (PathBuf, u64), found: Result<Detail, String>) {
+        let talk = self.talks.entry(key).or_default();
+        match found {
+            Ok(detail) => {
+                talk.detail = Some(detail);
+                talk.error = None;
+            }
+            Err(error) => talk.error = Some(error),
+        }
+    }
+
     /// Whether anything narrows the list.
     pub fn filtering(&self) -> bool {
         !self.search.trim().is_empty()
@@ -253,9 +277,25 @@ impl View {
             let known: HashSet<u64> = list.iter().map(|issue| issue.number).collect();
             let mut children = Children::new();
             let mut top = Vec::new();
+            let parent_of: HashMap<u64, u64> = list
+                .iter()
+                .filter_map(|issue| Some((issue.number, issue.parent?)))
+                .filter(|(_, parent)| known.contains(parent))
+                .collect();
+            // Bad data could make parents go round in a circle. Such issues
+            // are listed on their own, so that none of them vanishes.
+            let looped = |number: u64| {
+                let up = |at: &u64| parent_of.get(at).copied();
+                std::iter::successors(up(&number), up)
+                    .take(parent_of.len())
+                    .any(|at| at == number)
+            };
             for issue in list {
-                match issue.parent.filter(|parent| known.contains(parent)) {
-                    Some(parent) => children.entry(parent).or_default().push(issue),
+                match parent_of
+                    .get(&issue.number)
+                    .filter(|_| !looped(issue.number))
+                {
+                    Some(&parent) => children.entry(parent).or_default().push(issue),
                     None => top.push(issue),
                 }
             }
@@ -309,7 +349,9 @@ impl View {
         // Closed sub-issues are part of their parent's story, so they stay.
         let seen = issue.open || self.closed || (depth > 0 && !filtering);
         let wanted = seen && self.matches(issue, work(repo, issue));
-        if !wanted && below.is_empty() {
+        // A finished parent is not kept only for its finished sub-issues.
+        let kept = !below.is_empty() && (filtering || below.iter().any(|line| line.issue.open));
+        if !wanted && !kept {
             return;
         }
         // A search shows what it found, folded or not.
@@ -350,18 +392,14 @@ impl App {
                 view.has_worker = false;
                 view.needs_you = false;
             }
-            Msg::Fold(repo, number) => {
-                let key = (repo, number);
-                if !view.open.remove(&key) {
-                    view.open.insert(key);
-                }
-            }
+            Msg::Fold(repo, number) => view.fold((repo, number)),
             Msg::Show(repo, number) => {
-                let key = (repo.clone(), number);
-                view.selected = Some(key.clone());
-                // What is already there shows while GitHub is asked again.
-                view.talks.entry(key).or_default().error = None;
-                if !self.demo {
+                view.show((repo.clone(), number));
+                if self.demo {
+                    // The demo asks nobody, so there is nothing to wait for.
+                    let talk = view.talks.entry((repo, number)).or_default();
+                    talk.detail.get_or_insert_default();
+                } else {
                     return Task::perform(
                         github::issue_detail(repo.clone(), number),
                         move |found| Message::Plan(Msg::Detail(repo.clone(), number, found)),
@@ -369,16 +407,7 @@ impl App {
                 }
             }
             Msg::Hide => view.selected = None,
-            Msg::Detail(repo, number, found) => {
-                let talk = view.talks.entry((repo, number)).or_default();
-                match found {
-                    Ok(detail) => {
-                        talk.detail = Some(detail);
-                        talk.error = None;
-                    }
-                    Err(error) => talk.error = Some(error),
-                }
-            }
+            Msg::Detail(repo, number, found) => view.arrived((repo, number), found),
         }
         Task::none()
     }
@@ -501,6 +530,53 @@ mod tests {
                 named("Done", &[5, 2]),
             ]
         );
+    }
+
+    #[test]
+    fn a_finished_epic_is_hidden_until_closed_ones_are_shown() {
+        let mut list = vec![
+            issue(1, None, &["epic"]),
+            issue(2, Some(1), &[]),
+            issue(3, Some(1), &[]),
+        ];
+        list.iter_mut().for_each(|issue| issue.open = false);
+        let mut view = View::default();
+        assert!(shown(&view, &list).is_empty());
+        view.closed = true;
+        assert_eq!(shown(&view, &list), [named("", &[1])]);
+        // An open sub-issue keeps its closed parent in sight.
+        view.closed = false;
+        list[1].open = true;
+        assert_eq!(shown(&view, &list), [named("", &[1])]);
+    }
+
+    #[test]
+    fn parents_in_a_circle_are_still_listed() {
+        let list = [issue(1, Some(2), &[]), issue(2, Some(1), &[])];
+        assert_eq!(shown(&View::default(), &list), [named("Other", &[2, 1])]);
+    }
+
+    #[test]
+    fn the_panel_keeps_its_text_while_asking_again() {
+        let key = (PathBuf::from("repo"), 4);
+        let mut view = View::default();
+        view.fold(key.clone());
+        assert!(view.open.contains(&key));
+        view.fold(key.clone());
+        assert!(view.open.is_empty());
+        view.show(key.clone());
+        assert_eq!(view.selected, Some(key.clone()));
+        let detail = Detail {
+            body: "Text".to_owned(),
+            ..Detail::default()
+        };
+        view.arrived(key.clone(), Ok(detail));
+        view.arrived(key.clone(), Err("no such host".to_owned()));
+        assert!(view.talks[&key].error.is_some());
+        view.show(key.clone());
+        let talk = &view.talks[&key];
+        assert!(talk.error.is_none());
+        assert_eq!(talk.detail.as_ref().unwrap().body, "Text");
     }
 
     #[test]

@@ -17,6 +17,7 @@ fn spec(model: &str) -> ModelSpec {
     ModelSpec {
         provider: Provider::Claude,
         model: model.to_owned(),
+        effort: String::new(),
     }
 }
 
