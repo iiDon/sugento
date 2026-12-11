@@ -3932,7 +3932,8 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
-        columns: Vec::new(),
+        // TEMPORARY until #119/#120: the orchestrator will create the columns from the first prompt; remove this line then.
+        columns: model::default_columns(),
         mode: Default::default(),
         queue: Vec::new(),
     };
@@ -4259,6 +4260,21 @@ pub(crate) mod tests {
         }];
         app.state.projects = vec![project];
         app
+    }
+
+    // TEMPORARY until #119/#120: a new project will then start with none.
+    #[test]
+    fn a_new_project_has_the_four_columns() {
+        let repo = std::env::temp_dir().join(format!("sugento-new-{}", std::process::id()));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let form = Form {
+            name: "p".to_owned(),
+            repos: vec![repo.display().to_string()],
+            ..Form::default()
+        };
+        let project = build_project(&form).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+        assert_eq!(project.columns, model::default_columns());
     }
 
     #[test]
