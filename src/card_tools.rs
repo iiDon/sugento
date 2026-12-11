@@ -75,6 +75,17 @@ pub struct Marks {
     pub archived: bool,
 }
 
+/// Data saved by an earlier version marked the cancel of an ended card on the
+/// card itself; it belongs to the ending. A card that has ended is never
+/// closed, so the card's mark cannot be one from closing it.
+pub fn upgrade(project: &mut Project) {
+    for card in &mut project.cards {
+        if let Some(ended) = &mut card.marks.ended {
+            ended.cancelled_issue |= std::mem::take(&mut card.reopen_issue);
+        }
+    }
+}
+
 /// The card the sender may change.
 fn target(project: &Project, from: AgentId, id: u64) -> Result<&Card, String> {
     let sender = project.agent(from).ok_or("Unknown agent.")?;
@@ -440,12 +451,6 @@ mod tests {
         let cancelled = |p: &Project| p.queue.iter().any(|i| i.issue == issue && i.cancelled);
         finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
         assert!(cancelled(&p));
-        // Closing a card writes its own flag; it must not lose this cancel.
-        p.cards
-            .iter_mut()
-            .find(|c| c.id == id)
-            .unwrap()
-            .reopen_issue = false;
         reopen(&mut p, lead, id, None, "needed after all").unwrap();
         assert!(!cancelled(&p));
         let item = p.queue.iter().find(|i| i.issue == issue).unwrap();
@@ -464,6 +469,32 @@ mod tests {
         assert_eq!(history.last().unwrap().text, "archived by you");
         reopen(&mut p, lead, id, None, "again").unwrap();
         assert!(!card(&p, id).marks.archived);
+    }
+
+    #[test]
+    fn a_missing_folder_does_not_close_a_cancelled_card_or_lose_its_cancel() {
+        let (mut p, id, worker, lead) = team();
+        p.queue.clear();
+        let folder = std::path::PathBuf::from("gone");
+        let opened = p.cards.iter_mut().find(|c| c.id == id).unwrap();
+        (opened.worktree, opened.finished, opened.pr) = (folder.clone(), Some(false), None);
+        let issue = opened.issue.unwrap();
+        p.agent_mut(worker).unwrap().ready = true;
+        // Two looks that miss the folder, far enough apart to close a card.
+        let look = |p: &mut Project| {
+            let seen = [(folder.clone(), crate::status::Seen::Missing)].into();
+            let mut missing = Default::default();
+            crate::status::check_folders(p, &seen, &mut missing, 1000);
+            crate::status::check_folders(p, &seen, &mut missing, 5000);
+        };
+        let mut open = p.clone();
+        look(&mut open);
+        assert!(card(&open, id).closed, "an open card does close");
+        finish(&mut p, lead, id, Outcome::Cancelled, None, "x").unwrap();
+        look(&mut p);
+        assert!(!card(&p, id).closed);
+        reopen(&mut p, lead, id, None, "needed after all").unwrap();
+        assert!(!p.queue.iter().any(|i| i.issue == issue && i.cancelled));
     }
 
     #[test]
