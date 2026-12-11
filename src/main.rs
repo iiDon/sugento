@@ -4432,8 +4432,8 @@ impl App {
                     // The notice, also in Autopilot where nobody clicked.
                     let owner = account.map_or(String::new(), |a| format!(" under {a}"));
                     let notice = match &result {
-                        Ok(()) => format!("Created the private GitHub repo {name}{owner}."),
-                        Err(_) => format!("The private GitHub repo {name}{owner} was not created."),
+                        Ok(()) => format!("Created the PRIVATE GitHub repo {name}{owner}."),
+                        Err(_) => format!("The PRIVATE GitHub repo {name}{owner} was not created."),
                     };
                     agent.push(Who::System, notice);
                     let news = match result {
@@ -6652,10 +6652,10 @@ pub(crate) mod tests {
             // Nobody clicked, so the chat says what was made and under whom.
             let notice = &agent.transcript.last().unwrap().text;
             if made.is_ok() {
-                assert_eq!(notice, "Created the private GitHub repo admin under octo.");
+                assert_eq!(notice, "Created the PRIVATE GitHub repo admin under octo.");
             } else {
                 assert!(
-                    notice.contains("admin under octo was not created"),
+                    notice.contains("GitHub repo admin under octo was not created"),
                     "{notice}"
                 );
             }

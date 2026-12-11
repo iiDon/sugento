@@ -206,56 +206,62 @@ pub type Gh = std::sync::Arc<dyn Fn(&Path, &[String]) -> Result<String, String> 
 /// How long `gh` may take before it is given up on.
 const GH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Runs a command and gives back what it printed. After `wait` the command
+/// and everything it started (`gh` starts git for `--push`) is killed, through
+/// the same process tree the agents' tools use.
+fn run_limited(
+    mut command: tokio::process::Command,
+    wait: std::time::Duration,
+) -> Result<String, String> {
+    command
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let tree = crate::runner::Tree::default();
+        let child = tree
+            .spawn(&mut command)
+            .map_err(|error| format!("Could not start `{}`: {error}.", "gh"))?;
+        match tokio::time::timeout(wait, child.wait_with_output()).await {
+            Ok(Ok(done)) => {
+                // It ended by itself.
+                tree.release();
+                if done.status.success() {
+                    Ok(String::from_utf8_lossy(&done.stdout).into_owned())
+                } else {
+                    Err(String::from_utf8_lossy(&done.stderr).trim().to_owned())
+                }
+            }
+            Ok(Err(error)) => {
+                tree.kill();
+                Err(error.to_string())
+            }
+            Err(_) => {
+                tree.kill();
+                Err(format!(
+                    "`gh` took longer than {} seconds",
+                    wait.as_secs().max(1)
+                ))
+            }
+        }
+    })
+}
+
 /// The real `gh`, stopped after 30 seconds. It is never started again by
 /// itself.
 pub fn real_gh() -> Gh {
     std::sync::Arc::new(|folder, args| {
-        use std::io::Read;
-        let mut command = std::process::Command::new("gh");
-        command
-            .args(args)
-            .current_dir(folder)
-            .env("GH_PROMPT_DISABLED", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("Could not start `gh`: {error}."))?;
-        let started = std::time::Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if started.elapsed() < GH_WAIT => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "`gh` took longer than {} seconds",
-                        GH_WAIT.as_secs()
-                    ));
-                }
-                Err(error) => return Err(error.to_string()),
-            }
-        };
-        let mut read = |pipe: Option<&mut dyn Read>| {
-            let mut text = String::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe.read_to_string(&mut text);
-            }
-            text
-        };
-        let out = read(child.stdout.as_mut().map(|p| p as &mut dyn Read));
-        let err = read(child.stderr.as_mut().map(|p| p as &mut dyn Read));
-        if status.success() {
-            Ok(out)
-        } else {
-            Err(err.trim().to_owned())
-        }
+        let mut command = tokio::process::Command::new("gh");
+        command.args(args).current_dir(folder);
+        run_limited(command, GH_WAIT)
     })
 }
 
@@ -483,6 +489,24 @@ pub(crate) mod tests {
             assert_eq!(path.file_name().unwrap(), name);
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_command_that_takes_too_long_is_killed() {
+        let mut slow = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        slow.current_dir(std::env::temp_dir());
+        let started = std::time::Instant::now();
+        let result = run_limited(slow, std::time::Duration::from_millis(300));
+        assert!(result.unwrap_err().contains("took longer"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
