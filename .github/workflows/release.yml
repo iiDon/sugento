@@ -123,5 +123,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The app's updater checks its download against this list. It is
+          # written outside dist first, so it does not list itself.
+          (cd dist && sha256sum -- *) > SHA256SUMS.txt
+          mv SHA256SUMS.txt dist/
+          cat dist/SHA256SUMS.txt
           ls -la dist
           gh release create "$GITHUB_REF_NAME" dist/* --title "Sugento ${GITHUB_REF_NAME#v}" --notes-from-tag --verify-tag

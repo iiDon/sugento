@@ -2,10 +2,13 @@
 //!
 //! The check asks GitHub for the latest release of the project. It sends
 //! nothing about the user. Installing downloads the program file of the release,
-//! swaps the program file and starts the new one.
+//! checks it against the release's checksum list, swaps the program file and
+//! starts the new one.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use sha2::{Digest, Sha256};
 
 /// This program's version.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -13,6 +16,8 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// ends in its version. Unlike GitHub's API it has no hourly limit.
 const LATEST: &str = "https://github.com/iiDon/sugento/releases/latest";
 const DOWNLOAD: &str = "https://github.com/iiDon/sugento/releases/download";
+/// The file of a release that lists the SHA-256 of every other file.
+const SUMS: &str = "SHA256SUMS.txt";
 /// Where a person can get a release by hand.
 pub const PAGE: &str = "https://sugento.dev/#download";
 
@@ -168,6 +173,50 @@ pub fn tidy() {
     }
 }
 
+/// The hash listed for `name` in a checksum list written by `sha256sum`.
+fn listed_hash<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (hash, file) = (parts.next()?, parts.next()?);
+        // `*` before the name means the file was read as binary.
+        (file.strip_prefix('*').unwrap_or(file) == name).then_some(hash)
+    })
+}
+
+/// The SHA-256 of the bytes, in lower-case hex.
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// True when the list has a hash for `name` and it is the hash of `bytes`.
+fn matches_list(sums: &str, name: &str, bytes: &[u8]) -> bool {
+    listed_hash(sums, name).is_some_and(|hash| hash.eq_ignore_ascii_case(&sha256(bytes)))
+}
+
+/// Checks the downloaded `file` against the checksum list of the release it
+/// came from. `address` is where the file was downloaded from.
+fn verify(file: &Path, address: &str) -> Result<(), String> {
+    const NO_LIST: &str = "Could not get the checksum list of this release. Nothing was installed.";
+    const MISMATCH: &str = "The download did not match its checksum. Nothing was installed.";
+    let (release, name) = address.rsplit_once('/').ok_or(NO_LIST)?;
+    let output = quiet("curl")
+        .args(["-sfL", "--max-time", "30"])
+        .arg(format!("{release}/{SUMS}"))
+        .output()
+        .map_err(fail("Could not start the download"))?;
+    if !output.status.success() {
+        return Err(NO_LIST.to_owned());
+    }
+    let bytes = std::fs::read(file).map_err(fail("Could not read the download"))?;
+    if !matches_list(&String::from_utf8_lossy(&output.stdout), name, &bytes) {
+        return Err(MISMATCH.to_owned());
+    }
+    Ok(())
+}
+
 /// Downloads the release and puts it in place of this program. With
 /// `restart`, it also starts the new program; when that returns `Ok`, this
 /// one should close.
@@ -193,6 +242,11 @@ pub fn install(release: &Release, restart: bool) -> Result<(), String> {
         .unwrap_or(0);
     if !done.success() || size < 1_000_000 {
         return Err("The download failed. Check the connection and try again.".to_owned());
+    }
+    // Nothing that fails the check is kept or installed.
+    if let Err(error) = verify(&fresh, &release.zip) {
+        let _ = std::fs::remove_file(&fresh);
+        return Err(error);
     }
     // A running program cannot be overwritten on Windows, but it can be
     // renamed. So the old file steps aside and the new one takes its name.
@@ -229,8 +283,56 @@ pub fn install(release: &Release, restart: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asset, bundle, newer, numbers, old_file, version_in};
+    use super::{
+        asset, bundle, listed_hash, matches_list, newer, numbers, old_file, sha256, version_in,
+    };
     use std::path::Path;
+
+    /// The SHA-256 of `abc`, from the standard's own example.
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn hashes_bytes() {
+        assert_eq!(sha256(b"abc"), ABC);
+    }
+
+    #[test]
+    fn finds_the_hash_of_a_file() {
+        let sums = "11aa  first\n22bb  second\n";
+        assert_eq!(listed_hash(sums, "second"), Some("22bb"));
+    }
+
+    #[test]
+    fn reads_the_list_in_its_other_forms() {
+        for sums in [
+            "11aa *app.exe\n",
+            "  11aa     app.exe  \n",
+            "11aa  app.exe\r\n22bb  other\r\n",
+        ] {
+            assert_eq!(listed_hash(sums, "app.exe"), Some("11aa"), "{sums:?}");
+        }
+    }
+
+    #[test]
+    fn finds_no_hash_for_a_missing_name() {
+        assert_eq!(listed_hash("11aa  app.exe.zip\n", "app.exe"), None);
+        assert_eq!(listed_hash("app.exe\n", "app.exe"), None);
+        assert_eq!(listed_hash("", "app.exe"), None);
+    }
+
+    #[test]
+    fn compares_the_download_with_the_list() {
+        let list = |hash: &str| format!("{hash}  app\r\n");
+        assert!(matches_list(&list(ABC), "app", b"abc"));
+        assert!(matches_list(
+            &list(&ABC.to_ascii_uppercase()),
+            "app",
+            b"abc"
+        ));
+        assert!(!matches_list(&list(ABC), "app", b"abd"));
+        assert!(!matches_list(&list(ABC), "other", b"abc"));
+        assert!(!matches_list("", "app", b"abc"));
+    }
 
     #[test]
     fn picks_the_download() {
