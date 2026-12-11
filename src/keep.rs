@@ -4,7 +4,6 @@
 //! folder. When git cannot say, or takes too long, everything is kept.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,24 +80,40 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     run(command, GIT_LIMIT)
 }
 
-/// Runs a command and gives up on it after `limit`. Its output goes to temp
-/// files, not pipes: a helper git started and left behind cannot hold anything
-/// of ours open, and no thread is left waiting.
+/// Runs a command and gives up on it after `limit`. Its output goes to files
+/// in a private folder, not pipes: a helper git started and left behind cannot
+/// hold anything of ours open, and no thread is left waiting. The folder is
+/// new and ours alone, so nobody can aim a link at a file of the user's.
 fn run(mut command: Command, limit: Duration) -> Result<String, String> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let deadline = Instant::now() + limit;
-    let base = format!(
-        "sugento-git-{}-{}",
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "sugento-git-{}-{}-{nanos}",
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
-    );
-    let [out, err] = ["out", "err"].map(|end| std::env::temp_dir().join(format!("{base}.{end}")));
+    ));
+    #[allow(unused_mut)] // only used on Unix
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    if let Err(error) = make.create(&dir) {
+        return Err(error.to_string());
+    }
     let result = (|| {
-        let file = |path: &Path| File::create(path).map_err(|error| error.to_string());
+        let file = |name: &str| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            options
+                .open(dir.join(name))
+                .map_err(|error| error.to_string())
+        };
         let mut child = command
             .stdin(Stdio::null())
-            .stdout(file(&out)?)
-            .stderr(file(&err)?)
+            .stdout(file("out")?)
+            .stderr(file("err")?)
             .spawn()
             .map_err(|error| error.to_string())?;
         let status = loop {
@@ -112,8 +127,8 @@ fn run(mut command: Command, limit: Duration) -> Result<String, String> {
             }
             thread::sleep(Duration::from_millis(5));
         };
-        let path = if status.success() { &out } else { &err };
-        let text = std::fs::read(path).map_err(|error| error.to_string())?;
+        let name = if status.success() { "out" } else { "err" };
+        let text = std::fs::read(dir.join(name)).map_err(|error| error.to_string())?;
         let text = String::from_utf8_lossy(&text).into_owned();
         if status.success() {
             Ok(text)
@@ -122,8 +137,7 @@ fn run(mut command: Command, limit: Duration) -> Result<String, String> {
         }
     })();
     // A leftover helper may still hold a file on Windows; that is only litter.
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(&err);
+    let _ = std::fs::remove_dir_all(&dir);
     result
 }
 
@@ -163,6 +177,10 @@ fn branches(folder: &Path, own: &str, others: &[String]) -> Result<Vec<String>, 
     }
     // The reflog of HEAD is the worktree's own.
     let log = git(folder, &["log", "-g", "--format=%H %gs", "HEAD"])?;
+    if log.trim().is_empty() {
+        // Without a reflog nothing says where the worktree started.
+        return Err("no reflog".to_owned());
+    }
     let (commits, moves): (Vec<&str>, Vec<&str>) =
         log.lines().filter_map(|line| line.split_once(' ')).unzip();
     // The commit it started from is the user's: a branch there is theirs.
