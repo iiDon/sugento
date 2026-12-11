@@ -1,0 +1,113 @@
+{
+  "projects": [
+    {
+      "name": "shop",
+      "repos": [{ "name": "web", "path": "/home/sam/code/web", "max_workers": 2 }],
+      "agents": [
+        {
+          "id": 1,
+          "name": "chief",
+          "role": "Chief",
+          "spec": { "provider": "Claude", "model": "opus" },
+          "cwd": "/home/sam/code",
+          "session": "session-chief",
+          "primed": true,
+          "ready": true,
+          "needs_user": false,
+          "transcript": [
+            { "who": "User", "text": "Add a login page.", "at": 1750000000 },
+            { "who": "Agent", "text": "I asked the web lead.", "at": 1750000010 }
+          ],
+          "inbox": [],
+          "notes": []
+        },
+        {
+          "id": 2,
+          "name": "lead:web",
+          "role": { "Lead": { "repo": 0 } },
+          "spec": { "provider": "Claude", "model": "opus" },
+          "cwd": "/home/sam/code/web",
+          "session": "session-lead",
+          "primed": true,
+          "ready": true,
+          "needs_user": false,
+          "transcript": [
+            { "who": { "From": "chief" }, "text": "Add a login page.", "at": 1750000011 },
+            { "who": "Tool", "text": "Reading main.rs", "at": 1750000012 }
+          ],
+          "inbox": ["[from worker:3] The pull request is open."],
+          "notes": ["worker:3 is working on it."]
+        },
+        {
+          "id": 3,
+          "name": "worker:3",
+          "role": { "Worker": { "repo": 0, "card": 4 } },
+          "spec": { "provider": "Codex", "model": "" },
+          "cwd": "/home/sam/code/.sugento-worktrees/web-login",
+          "session": null,
+          "primed": true,
+          "ready": true,
+          "needs_user": false,
+          "transcript": [
+            { "who": { "From": "lead:web" }, "text": "Add a login page.", "at": 1750000020 },
+            { "who": "System", "text": "The worktree is ready.", "at": 1750000021 }
+          ],
+          "inbox": [],
+          "notes": []
+        }
+      ],
+      "cards": [
+        {
+          "id": 4,
+          "repo": 0,
+          "title": "Add the login page",
+          "branch": "login",
+          "worktree": "/home/sam/code/.sugento-worktrees/web-login",
+          "worker": 3,
+          "issue": 12,
+          "pr": {
+            "number": 7,
+            "branch": "login",
+            "state": "OPEN",
+            "review": "REVIEW_REQUIRED",
+            "mergeable": "MERGEABLE",
+            "checks_total": 3,
+            "checks_passed": 3,
+            "checks_failed": 0
+          },
+          "column": "InReview",
+          "label": "Awaiting review",
+          "updated": 1750000100,
+          "needs_user": false,
+          "needs_label": "",
+          "done": true,
+          "last_alert": "",
+          "fix_attempts": 0,
+          "merged": false
+        }
+      ],
+      "chief_spec": { "provider": "Claude", "model": "opus" },
+      "worker_specs": [{ "provider": "Codex", "model": "" }],
+      "full_access": false,
+      "next_id": 4,
+      "max_running": 5,
+      "max_fix": 3,
+      "lanes": [
+        { "column": "Working", "title": "Building", "shown": true },
+        { "column": "InReview", "title": "Checking", "shown": true },
+        { "column": "NeedsYou", "title": "Your call", "shown": true },
+        { "column": "Ready", "title": "Ready to ship", "shown": true },
+        { "column": "Shipped", "title": "Shipped", "shown": false }
+      ]
+    }
+  ],
+  "current": 0,
+  "scale": 1.0,
+  "sidebar": 232.0,
+  "board_zoom": 1.0,
+  "sidebar_open": true,
+  "chat_open": true,
+  "show_usage": true,
+  "show_map": true,
+  "chat": 372.0
+}
