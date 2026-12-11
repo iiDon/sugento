@@ -180,6 +180,14 @@ mod tests {
     }
 
     #[test]
+    fn ids_written_by_an_agent_are_dropped() {
+        let reply = "```sugento\n[{\"do\":\"report\",\"text\":\"x\",\"reply_to\":9,\"mail\":3,\"thread\":{\"Card\":1}}]\n```";
+        let (actions, errors) = parse(reply);
+        assert!(errors.is_empty());
+        assert_eq!(actions, [Action::Report { text: "x".into() }]);
+    }
+
+    #[test]
     fn a_block_becomes_chips() {
         let reply = "Ok.\n```sugento\n[{\"do\":\"tell\",\"to\":\"lead:web\",\"text\":\"x\"},{\"do\":\"spawn\",\"title\":\"Login page\",\"task\":\"x\"},{\"do\":\"report\",\"text\":\"x\"},{\"do\":\"ask_user\",\"text\":\"x\"},{\"do\":\"done\"},{\"do\":\"nonsense\"}]\n```";
         assert_eq!(

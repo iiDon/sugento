@@ -36,6 +36,7 @@ mod table;
 mod ui;
 mod update;
 mod usage;
+mod words;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -44,7 +45,9 @@ use std::time::{Duration, Instant};
 use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
-use model::{Agent, AgentId, Card, Kind, ModelSpec, PrInfo, Project, Repo, Role, State, Who};
+use model::{
+    Agent, AgentId, Card, Kind, MailId, ModelSpec, PrInfo, Project, Repo, Role, State, Who,
+};
 use runner::{RunEvent, TurnRequest};
 
 /// How long the dot on a map line travels.
@@ -3345,6 +3348,9 @@ impl App {
             let agent = &mut project.agents[index];
             let notes: Vec<String> = agent.notes.drain(..).collect();
             let mail: Vec<String> = agent.inbox.drain(..).collect();
+            // Notes too: a failed turn leaves its mail there.
+            let told: Vec<String> = notes.iter().chain(&mail).cloned().collect();
+            agent.turn_mail = agent.mail_ids(told.iter());
             let prompt = turn_prompt(preamble, steered, &notes, &mail);
             agent.busy = true;
             agent.activity.clear();
@@ -3433,9 +3439,11 @@ impl App {
                 let clean = actions::strip(&text);
                 let chips = actions::chips(&text);
                 if !clean.is_empty() || !chips.is_empty() {
+                    let reply_to = agent.answering();
                     agent.push(Who::Agent, clean);
                     if let Some(entry) = agent.transcript.last_mut() {
                         entry.chips = chips;
+                        entry.reply_to = reply_to;
                     }
                 }
                 agent.activity = "Thinking".to_owned();
@@ -3575,7 +3583,14 @@ impl App {
                             );
                         }
                         Some(target) if target != from => {
-                            project.deliver(target, &from_name, &text);
+                            let reply_to = answers(project, from, target);
+                            project.deliver_reply(target, &from_name, &text, reply_to);
+                            // It now waits for the one it reports to.
+                            if project.parent_of(from) == Some(target)
+                                && let Some(agent) = project.agent_mut(from)
+                            {
+                                agent.reported = true;
+                            }
                             self.note_pulse(pi, from, target);
                         }
                         _ => {
@@ -3596,7 +3611,8 @@ impl App {
                         continue;
                     }
                     if let Some(parent) = project.parent_of(from) {
-                        project.deliver(parent, &from_name, &text);
+                        let reply_to = answers(project, from, parent);
+                        project.deliver_reply(parent, &from_name, &text, reply_to);
                         if let Some(agent) = project.agent_mut(from) {
                             agent.reported = true;
                         }
@@ -3643,7 +3659,8 @@ impl App {
                         }
                         if let Some(parent) = project.parent_of(from) {
                             let text = format!("Task finished. {summary}");
-                            project.deliver(parent, &from_name, &text);
+                            let reply_to = answers(project, from, parent);
+                            project.deliver_reply(parent, &from_name, &text, reply_to);
                         }
                     }
                 }
@@ -4212,6 +4229,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         worker_specs,
         full_access: form.full_access,
         next_id: 0,
+        last_mail: 0,
         max_running: 5,
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
@@ -4435,6 +4453,12 @@ fn agent_note(project: &mut Project, id: AgentId, text: &str) {
     }
 }
 
+/// The mail from `to` that a message `from` sends now answers.
+fn answers(project: &Project, from: AgentId, to: AgentId) -> Option<MailId> {
+    let to = &project.agent(to)?.name;
+    project.agent(from)?.heard_from(to)
+}
+
 /// An agent needs a human decision: light it up and move its card.
 fn ask_user(project: &mut Project, id: AgentId, text: &str, options: Vec<String>) {
     let question = project.next();
@@ -4513,6 +4537,9 @@ fn spawn_worker(
         None => format!("[from {lead_name}] Your task: {title}\n\n{task}"),
     });
     worker.push(Who::From(lead_name), format!("{title}\n\n{task}"));
+    if let Some(entry) = worker.transcript.last_mut() {
+        entry.mail = Some(project.new_mail());
+    }
     project.agents.push(worker);
     project.cards.push(Card {
         id: card_id,
@@ -4658,6 +4685,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn telling_the_lead_means_waiting_for_the_lead() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let worker = project.cards[0].worker;
+        let lead = project.lead_of(0).unwrap().name.clone();
+        let agent = project.agent_mut(worker).unwrap();
+        agent.ready = true;
+        agent.inbox.clear();
+        let tell = actions::Action::Tell {
+            to: lead.clone(),
+            text: "Which API?".into(),
+        };
+        let _ = app.apply_actions(0, worker, vec![tell]);
+        let project = &app.state.projects[0];
+        assert!(matches!(
+            status::of_card(project, &project.cards[0]),
+            status::State::WaitingFor { name, .. } if name == lead
+        ));
+    }
+
+    #[test]
     fn a_report_finishes_the_task_for_good() {
         let mut app = queue_app(0);
         let _ = app.start_queued(0);
@@ -4728,7 +4777,7 @@ pub(crate) mod tests {
         let worker = project.agent(project.cards[0].worker).unwrap();
         let state = status::of_card(project, &project.cards[0]);
         assert!(worker.error.contains("failed 3 times"));
-        assert!(state.needs_you());
+        assert_eq!(state.attention(), Some(status::Attention::Problem));
         let _ = app.on_worktree(0, last, Err("again".to_owned()));
         assert_eq!(breaker_mail(&app), 1);
     }

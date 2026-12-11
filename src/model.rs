@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::status;
 
 pub type AgentId = u64;
+/// Names one piece of mail in its project. Only the app gives them out.
+pub type MailId = u64;
 
 /// Which command-line tool runs the agent. Each uses the subscription the
 /// user is already logged in to.
@@ -85,6 +87,21 @@ pub enum Who {
     Tool,
 }
 
+/// The chat thread an entry belongs to.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Thread {
+    #[default]
+    General,
+    /// The thread of one card, by its id.
+    Card(u64),
+}
+
+impl Thread {
+    fn is_general(&self) -> bool {
+        *self == Thread::General
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Entry {
     pub who: Who,
@@ -101,6 +118,14 @@ pub struct Entry {
     /// Set on the lines of a repo the orchestrator adds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_line: Option<crate::add_repo::RepoLine>,
+    /// Set on an entry that was delivered as mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<MailId>,
+    /// The mail this one answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MailId>,
+    #[serde(default, skip_serializing_if = "Thread::is_general")]
+    pub thread: Thread,
 }
 
 fn yes() -> bool {
@@ -132,6 +157,9 @@ pub struct Agent {
     pub transcript: Vec<Entry>,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
+    /// The mail the latest turn was told, so what it sends can answer it.
+    #[serde(default)]
+    pub turn_mail: Vec<MailId>,
     /// Extra info added to the next turn without starting one.
     #[serde(default)]
     pub notes: Vec<String>,
@@ -186,6 +214,7 @@ impl Agent {
             reported: false,
             transcript: Vec::new(),
             inbox: VecDeque::new(),
+            turn_mail: Vec::new(),
             notes: Vec::new(),
             unsent: None,
             outbox: Default::default(),
@@ -210,11 +239,70 @@ impl Agent {
             chips: Vec::new(),
             question: None,
             repo_line: None,
+            mail: None,
+            reply_to: None,
+            thread: Thread::General,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {
             self.transcript.drain(0..100);
         }
+    }
+
+    /// The ids of these inbox lines (`[from x] text`), oldest first. The id
+    /// is on the chat entry that was written when the line was delivered.
+    pub fn mail_ids<'a>(&self, lines: impl DoubleEndedIterator<Item = &'a String>) -> Vec<MailId> {
+        let mut found = Vec::new();
+        for line in lines.rev() {
+            let Some((from, said)) = line
+                .strip_prefix("[from ")
+                .and_then(|rest| rest.split_once("] "))
+            else {
+                continue;
+            };
+            let who = sender(from);
+            // The newest one not taken yet, so equal lines keep their own.
+            let newest = |fits: &dyn Fn(&str) -> bool| {
+                self.transcript.iter().rev().find_map(|entry| {
+                    let id = entry.mail.filter(|id| !found.contains(id))?;
+                    (entry.who == who && fits(&entry.text)).then_some(id)
+                })
+            };
+            // A new task's line says more than its chat entry does.
+            let id = newest(&|text| text == said)
+                .or_else(|| newest(&|text| !text.is_empty() && said.ends_with(text)));
+            found.extend(id);
+        }
+        found.reverse();
+        found
+    }
+
+    /// The newest mail from `from` that the latest turn was told.
+    pub fn heard_from(&self, from: &str) -> Option<MailId> {
+        let who = sender(from);
+        self.turn_mail.iter().rev().copied().find(|id| {
+            self.transcript
+                .iter()
+                .any(|entry| entry.mail == Some(*id) && entry.who == who)
+        })
+    }
+
+    /// The mail a reply in this turn answers: the user's message, or the only
+    /// one there was.
+    pub fn answering(&self) -> Option<MailId> {
+        self.heard_from("user").or(match self.turn_mail[..] {
+            [only] => Some(only),
+            _ => None,
+        })
+    }
+}
+
+/// Who wrote a message with this sender name.
+fn sender(from: &str) -> Who {
+    match from {
+        "user" => Who::User,
+        "system" => Who::System,
+        other => Who::From(other.to_owned()),
     }
 }
 
@@ -381,6 +469,9 @@ pub struct Project {
     /// Let agents run any command without asking.
     pub full_access: bool,
     pub next_id: u64,
+    /// The last mail id given out. Not `next_id`, which numbers the cards.
+    #[serde(default)]
+    pub last_mail: MailId,
     /// How many agents may run at the same time, to protect usage limits.
     #[serde(default = "default_parallel")]
     pub max_running: usize,
@@ -468,6 +559,11 @@ impl Project {
         self.next_id
     }
 
+    pub fn new_mail(&mut self) -> MailId {
+        self.last_mail += 1;
+        self.last_mail
+    }
+
     pub fn agent(&self, id: AgentId) -> Option<&Agent> {
         self.agents.iter().find(|a| a.id == id)
     }
@@ -523,16 +619,19 @@ impl Project {
 
     /// Puts a message in an agent's inbox. Its next turn starts when it is free.
     pub fn deliver(&mut self, to: AgentId, from: &str, text: &str) {
+        self.deliver_reply(to, from, text, None);
+    }
+
+    /// Like `deliver`, for mail that answers an earlier one.
+    pub fn deliver_reply(&mut self, to: AgentId, from: &str, text: &str, reply_to: Option<MailId>) {
+        let id = self.new_mail();
         if let Some(agent) = self.agent_mut(to) {
             agent.inbox.push_back(format!("[from {from}] {text}"));
-            let who = if from == "user" {
-                Who::User
-            } else if from == "system" {
-                Who::System
-            } else {
-                Who::From(from.to_owned())
-            };
-            agent.push(who, text);
+            agent.push(sender(from), text);
+            if let Some(entry) = agent.transcript.last_mut() {
+                entry.mail = Some(id);
+                entry.reply_to = reply_to;
+            }
         }
     }
 
@@ -717,6 +816,88 @@ pub fn slug(raw: &str) -> String {
 }
 
 #[cfg(test)]
+mod mail_tests {
+    use super::*;
+
+    fn two_agents() -> (Project, AgentId, AgentId) {
+        let mut project = crate::demo::state().projects.remove(0);
+        for agent in &mut project.agents {
+            agent.inbox.clear();
+            agent.transcript.clear();
+        }
+        let lead = project.lead_of(0).unwrap().id;
+        let chief = project.chief().unwrap().id;
+        (project, chief, lead)
+    }
+
+    #[test]
+    fn mail_gets_ids_that_stay_unique_after_a_save() {
+        let (mut project, chief, lead) = two_agents();
+        project.deliver(lead, "chief", "ok");
+        project.deliver(lead, "chief", "ok");
+        project.deliver(chief, "user", "go");
+        let saved = serde_json::to_string(&project).unwrap();
+        let mut project: Project = serde_json::from_str(&saved).unwrap();
+        project.deliver_reply(chief, "lead:web", "done", Some(1));
+        let ids = |agent: AgentId| {
+            let entries = &project.agent(agent).unwrap().transcript;
+            entries.iter().map(|e| e.mail).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(lead), [Some(1), Some(2)]);
+        assert_eq!(ids(chief), [Some(3), Some(4)]);
+        let chief = project.agent(chief).unwrap();
+        assert_eq!(chief.transcript[1].reply_to, Some(1));
+        let lead = project.agent(lead).unwrap();
+        assert_eq!(lead.mail_ids(lead.inbox.iter()), [1, 2]);
+    }
+
+    #[test]
+    fn a_new_task_line_finds_its_shorter_entry() {
+        let (mut project, _, lead) = two_agents();
+        let agent = project.agent_mut(lead).unwrap();
+        agent.push(Who::From("chief".to_owned()), "Page\n\nBuild it");
+        agent.transcript[0].mail = Some(7);
+        let line = "[from chief] Your task (issue #1): Page\n\nBuild it".to_owned();
+        assert_eq!(agent.mail_ids([line].iter()), [7]);
+    }
+
+    #[test]
+    fn an_old_entry_is_in_the_general_thread_and_stays_small() {
+        let old: Entry = serde_json::from_str(r#"{"who":"User","text":"hi","at":1}"#).unwrap();
+        assert_eq!((old.mail, old.reply_to), (None, None));
+        assert_eq!(old.thread, Thread::General);
+        let saved = serde_json::to_string(&old).unwrap();
+        assert!(!saved.contains("thread") && !saved.contains("mail"));
+        let card = Entry {
+            thread: Thread::Card(4),
+            ..old
+        };
+        let saved = serde_json::to_string(&card).unwrap();
+        let loaded: Entry = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.thread, Thread::Card(4));
+    }
+
+    #[test]
+    fn old_saved_files_load_with_no_ids() {
+        for old in [
+            include_str!("testdata/state-0.10.13.json"),
+            include_str!("testdata/state-0.11.1.json"),
+        ] {
+            let state: State = serde_json::from_str(old).expect("old data loads");
+            let project = &state.projects[0];
+            assert_eq!(project.last_mail, 0);
+            for agent in &project.agents {
+                assert!(agent.turn_mail.is_empty());
+                assert!(agent.mail_ids(agent.inbox.iter()).is_empty());
+                assert!(agent.transcript.iter().all(|e| e.mail.is_none()
+                    && e.reply_to.is_none()
+                    && e.thread == Thread::General));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod lane_tests {
     use super::*;
 
@@ -730,6 +911,7 @@ mod lane_tests {
             worker_specs: Vec::new(),
             full_access: false,
             next_id: 0,
+            last_mail: 0,
             max_running: 5,
             max_fix: 3,
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
