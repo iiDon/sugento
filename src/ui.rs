@@ -48,9 +48,11 @@ fn offset() -> i64 {
 const BAR: f32 = 64.0;
 const PAD: f32 = 20.0;
 const GAP: f32 = 20.0;
-/// A board narrower than this shows its four lanes two by two.
-const WIDE_BOARD: f32 = 780.0;
-const MIN_BOARD: f32 = 500.0;
+/// A column is never narrower than this, so a card's title and model chip
+/// stay readable. When the columns do not fit, the board scrolls sideways.
+const MIN_COLUMN: f32 = 300.0;
+/// Width of the soft fade at an edge that hides more columns.
+const FADE: f32 = 36.0;
 /// "All" shows at most this many boards side by side.
 const MAX_BOARDS: usize = 3;
 
@@ -942,18 +944,98 @@ fn shown_repos(app: &App, project: &Project) -> Vec<usize> {
     }
 }
 
-/// How wide one lane of a board is, and how many lanes go in one row.
-/// All of them when there is room, otherwise two.
-fn lane_size(board_width: f32, lanes: usize) -> (f32, usize) {
-    let lanes = lanes.max(1);
-    let per_row = if board_width >= WIDE_BOARD / 4.0 * lanes as f32 {
-        lanes
+/// How wide each column is when `columns` of them share `width`, with a
+/// one-pixel line between neighbours, and whether the board must scroll
+/// sideways because they would get narrower than `MIN_COLUMN`.
+fn column_width(width: f32, columns: usize) -> (f32, bool) {
+    let columns = columns.max(1) as f32;
+    let share = ((width - (columns - 1.0)) / columns).floor();
+    if share >= MIN_COLUMN {
+        (share, false)
     } else {
-        lanes.min(2)
+        (MIN_COLUMN, true)
+    }
+}
+
+/// The width of a board with all its columns at their narrowest.
+fn min_board(columns: usize) -> f32 {
+    // One line between columns and two pixels for the frame.
+    columns.max(1) as f32 * (MIN_COLUMN + 1.0) + 1.0
+}
+
+/// `title` cut to at most `max` characters, ending in an ellipsis if cut.
+fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if title.chars().count() <= max {
+        return title.into();
+    }
+    let kept: String = title.chars().take(max.saturating_sub(1)).collect();
+    format!("{}\u{2026}", kept.trim_end()).into()
+}
+
+/// A column's title on one line. One too long for a column this wide (before
+/// zoom) is cut, and shows whole in a tooltip.
+fn lane_title<'a>(title: &'a str, wide: f32, color: Color) -> El<'a> {
+    // The dot, the count badge and the gaps take about 140 pixels.
+    let shown = cut_title(title, ((wide - 140.0) / 8.0).max(1.0) as usize);
+    let cut = shown != title;
+    let label = text(shown.into_owned())
+        .size(z(13.0))
+        .font(bold())
+        .color(color)
+        .wrapping(text::Wrapping::None);
+    if cut { tip(label, title) } else { label.into() }
+}
+
+/// How far to move a fade strip so it sits on the edge of the view. A strip
+/// lies on one edge of the board; if that edge is in view there is nothing
+/// hidden there, and the strip moves far out of sight.
+fn fade_shift(strip: iced::Rectangle, view: iced::Rectangle, left: bool) -> iced::Vector {
+    let shift = if left {
+        (strip.x < view.x - 0.5).then(|| view.x - strip.x)
+    } else {
+        let (edge, end) = (strip.x + strip.width, view.x + view.width);
+        (edge > end + 0.5).then(|| end - edge)
     };
-    // Two pixels for the frame and one for each line between lanes.
-    let width = (board_width - 2.0 - (per_row as f32 - 1.0)) / per_row as f32;
-    (width.floor(), per_row)
+    match shift {
+        Some(x) => iced::Vector::new(x, 0.0),
+        None => iced::Vector::new(0.0, 1.0e7),
+    }
+}
+
+/// A soft fade at each side of the view where the board goes on out of sight.
+/// `content` is the whole board inside its scrollable.
+fn edge_fades<'a>(app: &App, content: El<'a>) -> El<'a> {
+    // The strips are drawn above everything else, so they stay away while a
+    // popup covers the board.
+    let covered = app.popup().is_some() || app.agent_popup().is_some();
+    let strip = |left: bool| -> El<'a> {
+        let (from, to) = if left {
+            (BG, BG.scale_alpha(0.0))
+        } else {
+            (BG.scale_alpha(0.0), BG)
+        };
+        // A quarter turn runs the gradient from left to right.
+        let fade = iced::gradient::Linear::new(std::f32::consts::FRAC_PI_2)
+            .add_stop(0.0, from)
+            .add_stop(1.0, to);
+        let shade =
+            container(Space::new().width(FADE).height(Fill)).style(move |_| container::Style {
+                background: Some(iced::Background::Gradient(fade.into())),
+                ..container::Style::default()
+            });
+        iced::widget::float(shade)
+            .translate(move |strip, view| fade_shift(strip, view, left))
+            .into()
+    };
+    let mut layers = stack![content];
+    if !covered {
+        layers = layers.push(
+            row![strip(true), space::horizontal(), strip(false)]
+                .width(Fill)
+                .height(Fill),
+        );
+    }
+    layers.into()
 }
 
 /// Where a repo's team lead stands on the map. With every board on screen,
@@ -1064,11 +1146,10 @@ fn slot_of(
         .filter(|l| project.shows(l))
         .map(|l| l.column)
         .collect();
-    let (lane_width, per_row) = lane_size(board_width, lanes.len());
+    let (lane_width, _) = column_width(board_width - 2.0, lanes.len());
     let place = shown.iter().position(|&r| r == repo)? as f32;
     let at = lanes.iter().position(|l| *l == lane)?;
-    // Every row of lanes is equally tall.
-    let top = map::HEIGHT + 1.0 + (at / per_row) as f32 * (lane_h + 1.0);
+    let top = map::HEIGHT + 1.0;
     let items = lane_items(app, project, repo, lane);
     let index = match card {
         Some(id) => items.iter().position(|(other, _)| *other == id)?,
@@ -1084,7 +1165,7 @@ fn slot_of(
         return None;
     }
     Some(iced::Rectangle {
-        x: place * (board_width + GAP) + 1.0 + (at % per_row) as f32 * (lane_width + 1.0) + 12.0,
+        x: place * (board_width + GAP) + 1.0 + at as f32 * (lane_width + 1.0) + 12.0,
         y,
         width: lane_width - 24.0,
         height: CARD_H,
@@ -1341,30 +1422,20 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     .height(BAR);
     let body = iced::widget::responsive(move |size| {
         // Zoomed in, the same window holds less; zoomed out, more.
-        let width = ((size.width - 2.0 * PAD) / z(1.0)).max(MIN_BOARD);
+        let width = (size.width - 2.0 * PAD) / z(1.0);
         let shown = shown_repos(app, project);
         let boards_count = shown.len().max(1) as f32;
+        let lanes = project
+            .lanes
+            .iter()
+            .filter(|lane| project.shows(lane))
+            .count()
+            .max(1);
         // Remember the zoom at which every board would fit side by side
         // and in height, for the Fit button.
-        let needed = boards_count * MIN_BOARD + (boards_count - 1.0) * GAP;
-        let rows = if project
-            .lanes
-            .iter()
-            .filter(|lane| project.shows(lane))
-            .count()
-            > 2
-        {
-            2.0
-        } else {
-            1.0
-        };
-        let tall = map::HEIGHT + rows * MIN_LANE_H + 8.0;
-        let all_lanes = project
-            .lanes
-            .iter()
-            .filter(|lane| project.shows(lane))
-            .count()
-            .max(1) as f32;
+        let needed = boards_count * min_board(lanes) + (boards_count - 1.0) * GAP;
+        let tall = map::HEIGHT + MIN_LANE_H + 8.0;
+        let all_lanes = lanes as f32;
         let room_w = size.width - 2.0 * PAD;
         let room_h = size.height - 2.0 * PAD;
         // The widest the boards ever get, with every lane in one row.
@@ -1377,27 +1448,19 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             (room_w / needed).min(room_h / tall).min(1.0)
         };
         app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.5, 2.0));
-        let board_width = ((width - (boards_count - 1.0) * GAP) / boards_count).max(MIN_BOARD);
-        // With all lanes in one row, a board stops growing once its lanes
-        // are wide enough.
-        let lanes = project
-            .lanes
-            .iter()
-            .filter(|lane| project.shows(lane))
-            .count()
-            .max(1);
-        let (_, per_row) = lane_size(board_width, lanes);
-        let board_width = if per_row == lanes {
-            board_width.min(lanes as f32 * (MAX_LANE + 1.0) + 1.0)
+        let share = (width - (boards_count - 1.0) * GAP) / boards_count;
+        // A board is as wide as its columns need at least, and stops growing
+        // once they are wide enough.
+        let board_width = if column_width(share - 2.0, lanes).1 {
+            min_board(lanes)
         } else {
-            board_width
+            share.min(lanes as f32 * (MAX_LANE + 1.0) + 1.0)
         };
         let width = boards_count * board_width + (boards_count - 1.0) * GAP;
-        // Lanes share the room that is left under the map, so the cards
+        // Lanes take the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
-        let rows = lanes.div_ceil(per_row) as f32;
         let room = size.height / z(1.0) - 2.0 * PAD - map::HEIGHT - 6.0;
-        let lane_h = ((room - (rows - 1.0)) / rows).floor().max(MIN_LANE_H);
+        let lane_h = room.floor().max(MIN_LANE_H);
         let boards = Row::with_children(
             shown
                 .iter()
@@ -1414,7 +1477,8 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // some empty room, so the view can be dragged freely, but not far.
         let spare = ((size.width - 2.0 * PAD - z(width)) / 2.0).max(0.0);
         let (slack_x, slack_y) = crate::SLACK;
-        scrollable(container(stack![content, effects]).padding(Padding {
+        let content = edge_fades(app, stack![content, effects].into());
+        scrollable(container(content).padding(Padding {
             top: PAD + slack_y,
             bottom: PAD + slack_y,
             left: PAD + slack_x + spare,
@@ -1997,7 +2061,7 @@ fn board<'a>(
         .iter()
         .filter(|lane| project.shows(lane))
         .collect();
-    let (lane_width, per_row) = lane_size(board_width, shown.len());
+    let (lane_width, _) = column_width(board_width - 2.0, shown.len());
     // `corners` says which top corners of the board this lane touches, so
     // its title bar follows the round frame; `last` lanes take what is left.
     let lane_view = |setup: &'a LaneSetup, corners: (bool, bool), last: bool| -> El<'a> {
@@ -2029,15 +2093,13 @@ fn board<'a>(
                     tint.scale_alpha(0.45),
                     9.0
                 )),
-                text(&setup.title)
-                    .size(z(13.0))
-                    .font(bold())
-                    .color(mix(TEXT, tint, flash)),
+                lane_title(&setup.title, lane_width, mix(TEXT, tint, flash)),
                 space::horizontal(),
                 container(
                     text(count.to_string())
                         .size(z(12.0))
                         .font(bold())
+                        .wrapping(text::Wrapping::None)
                         .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
                 )
                 .padding([z(1.0), z(7.0)])
@@ -2119,24 +2181,13 @@ fn board<'a>(
             .height(Fill)
             .into()
     };
-    let mut lanes = Column::new().height(Length::Shrink);
-    for (at, group) in shown.chunks(per_row).enumerate() {
-        if at > 0 {
-            lanes = lanes.push(hline());
+    let mut lanes = Row::new().height(z(lane_h));
+    for (place, setup) in shown.iter().enumerate() {
+        if place > 0 {
+            lanes = lanes.push(vline());
         }
-        let mut line = Row::new().height(z(lane_h));
-        for (place, setup) in group.iter().enumerate() {
-            if place > 0 {
-                line = line.push(vline());
-            }
-            let last = place + 1 == group.len();
-            line = line.push(lane_view(
-                setup,
-                (at == 0 && place == 0, at == 0 && last),
-                last,
-            ));
-        }
-        lanes = lanes.push(line);
+        let last = place + 1 == shown.len();
+        lanes = lanes.push(lane_view(setup, (place == 0, last), last));
     }
     container(lanes)
         .width(z(board_width))
@@ -2248,8 +2299,16 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .collect();
         let count = shown.len().max(1) as f32;
         // Width of one lane, before zoom; one pixel between lanes is a line.
-        let lane_width = ((size.width - (count - 1.0)) / count / z(1.0)).max(1.0);
-        let mut lanes = Row::new().width(Fill).height(Fill);
+        let (lane_width, scrolls) = column_width(size.width / z(1.0), shown.len());
+        // All lanes side by side: the window, or more when they do not fit.
+        // Always a fixed width: "fill" has no meaning inside a view that
+        // scrolls sideways.
+        let wide = if scrolls {
+            count * z(lane_width) + count - 1.0
+        } else {
+            size.width
+        };
+        let mut lanes = Row::new().width(wide).height(Fill);
         for (place, setup) in shown.iter().enumerate() {
             let lane = setup.column;
             let tint = column_color(lane);
@@ -2279,15 +2338,13 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                         tint.scale_alpha(0.45),
                         9.0
                     )),
-                    text(&setup.title)
-                        .size(z(13.0))
-                        .font(bold())
-                        .color(mix(TEXT, tint, flash)),
+                    lane_title(&setup.title, lane_width, mix(TEXT, tint, flash)),
                     space::horizontal(),
                     container(
                         text(cards_here.to_string())
                             .size(z(12.0))
                             .font(bold())
+                            .wrapping(text::Wrapping::None)
                             .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
                     )
                     .padding([z(1.0), z(7.0)])
@@ -2355,7 +2412,11 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             }
             lanes = lanes.push(
                 column![head, hline(), cards]
-                    .width(Length::FillPortion(1))
+                    .width(if scrolls {
+                        Length::Fixed(z(lane_width))
+                    } else {
+                        Fill
+                    })
                     .height(Fill),
             );
         }
@@ -2404,7 +2465,14 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         })
         .width(Fill)
         .height(Fill);
-        stack![lanes, effects].into()
+        let content = stack![lanes, effects].width(wide).height(Fill);
+        scrollable(edge_fades(app, content.into()))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .width(Fill)
+            .height(Fill)
+            .into()
     })
     .into()
 }
@@ -5034,5 +5102,58 @@ mod tests {
     fn shift_enter_does_not_send() {
         let binding = chat_key(enter(Modifiers::SHIFT));
         assert!(matches!(binding, Some(Binding::Enter)));
+    }
+
+    #[test]
+    fn four_columns_share_a_wide_window() {
+        assert_eq!(column_width(1603.0, 4), (400.0, false));
+        // Exactly the narrowest that fits.
+        assert_eq!(column_width(1203.0, 4), (MIN_COLUMN, false));
+        assert_eq!(column_width(1202.0, 4), (MIN_COLUMN, true));
+    }
+
+    #[test]
+    fn five_columns_in_a_narrow_window_scroll() {
+        assert_eq!(column_width(700.0, 5), (MIN_COLUMN, true));
+    }
+
+    #[test]
+    fn one_column_takes_the_window() {
+        assert_eq!(column_width(900.0, 1), (900.0, false));
+        assert_eq!(column_width(200.0, 1), (MIN_COLUMN, true));
+        assert_eq!(column_width(900.0, 0), (900.0, false));
+    }
+
+    #[test]
+    fn eight_columns_scroll_until_the_window_holds_them() {
+        assert_eq!(column_width(1480.0, 8), (MIN_COLUMN, true));
+        assert_eq!(column_width(2567.0, 8), (320.0, false));
+    }
+
+    #[test]
+    fn a_long_column_title_ends_in_an_ellipsis() {
+        assert_eq!(cut_title("Ready to ship", 20), "Ready to ship");
+        assert_eq!(
+            cut_title("Waiting for the reviewer", 12),
+            "Waiting for\u{2026}"
+        );
+    }
+
+    #[test]
+    fn fades_show_only_on_the_cut_side() {
+        let at = |x: f32, width: f32| iced::Rectangle {
+            x,
+            y: 0.0,
+            width,
+            height: 10.0,
+        };
+        let view = at(100.0, 500.0);
+        let hidden = iced::Vector::new(0.0, 1.0e7);
+        // Board starts 40 pixels left of the view: moved onto the left edge.
+        assert_eq!(fade_shift(at(60.0, FADE), view, true).x, 40.0);
+        assert_eq!(fade_shift(at(100.0, FADE), view, true), hidden);
+        // Board ends 200 pixels right of the view.
+        assert_eq!(fade_shift(at(764.0, FADE), view, false).x, -200.0);
+        assert_eq!(fade_shift(at(564.0, FADE), view, false), hidden);
     }
 }
