@@ -1281,6 +1281,93 @@ enum Item<'a> {
     Card(&'a Card),
     /// Title, seconds since it left, and how it left.
     Gone(String, f32, Left),
+    /// The button under the newest finished cards: how many are older, and
+    /// whether they show.
+    Older(usize, bool),
+}
+
+/// How many cards a done column shows before it folds the older ones.
+const NEWEST_SHOWN: usize = 5;
+/// Height of the button that folds them.
+const OLDER_H: f32 = 32.0;
+/// The id of that button's item; no card has it.
+const OLDER_ID: u64 = u64::MAX;
+
+/// Folds the older cards of a done column behind a button. The items are
+/// newest first; the places cards just left do not count.
+fn fold_older<'a>(
+    app: &App,
+    project: &Project,
+    lane: u64,
+    mut items: Vec<(u64, Item<'a>)>,
+) -> Vec<(u64, Item<'a>)> {
+    let done = project
+        .column(lane)
+        .is_some_and(|at| at.kind == Lane::Shipped);
+    let cards = items
+        .iter()
+        .filter(|(_, item)| matches!(item, Item::Card(_)))
+        .count();
+    let older = cards.saturating_sub(NEWEST_SHOWN);
+    if !done || older == 0 {
+        return items;
+    }
+    let open = app.older_shown(lane);
+    if !open {
+        let mut seen = 0;
+        items.retain(|(_, item)| {
+            if !matches!(item, Item::Card(_)) {
+                return true;
+            }
+            seen += 1;
+            seen <= NEWEST_SHOWN
+        });
+    }
+    items.push((OLDER_ID, Item::Older(older, open)));
+    items
+}
+
+/// How many cards a lane holds, the folded ones too.
+fn cards_in(items: &[(u64, Item)]) -> usize {
+    items
+        .iter()
+        .map(|(_, item)| match item {
+            Item::Card(_) => 1,
+            Item::Older(older, false) => *older,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// "Show 3 older", or the way back.
+fn older_button<'a>(lane: u64, older: usize, open: bool) -> El<'a> {
+    let words = if open {
+        "Hide older".to_owned()
+    } else {
+        format!("Show {older} older")
+    };
+    button(
+        container(text(words).size(z(12.0)).color(MUTED))
+            .center_x(Fill)
+            .center_y(Fill),
+    )
+    .width(Fill)
+    .height(z(OLDER_H))
+    .padding(0)
+    .style(|_, status| {
+        let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: over.then_some(iced::Background::Color(PANEL)),
+            border: iced::Border {
+                color: LINE,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(Message::ToggleOlder(lane))
+    .into()
 }
 
 /// What a lane shows, top to bottom, each with its id. The newest arrival
@@ -1296,7 +1383,8 @@ fn lane_items<'a>(app: &App, project: &'a Project, repo: usize, lane: u64) -> Ve
         all.push((updated, id, Item::Gone(title, t, how)));
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    all.into_iter().map(|(_, id, item)| (id, item)).collect()
+    let items = all.into_iter().map(|(_, id, item)| (id, item)).collect();
+    fold_older(app, project, lane, items)
 }
 
 /// Whether the card sits in the column with this id.
@@ -1325,6 +1413,7 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
             let close = ((t - wait) / 0.45).clamp(0.0, 1.0);
             CARD_H * (1.0 - close * close * (3.0 - 2.0 * close))
         }
+        Item::Older(..) => OLDER_H,
     }
 }
 
@@ -2350,10 +2439,7 @@ fn board<'a>(
     let lane_view = |setup: &'a BoardColumn, corners: (bool, bool), last: bool| -> El<'a> {
         let (lane, kind) = (setup.id, setup.kind);
         let items = lane_items(app, project, repo, lane);
-        let count = items
-            .iter()
-            .filter(|(_, item)| matches!(item, Item::Card(_)))
-            .count();
+        let count = cards_in(&items);
         let tint = column_color(kind);
         // The title lights up when a card arrives in this column.
         let flash = app
@@ -2433,6 +2519,7 @@ fn board<'a>(
             let height = item_height(app, id, &item);
             match item {
                 Item::Card(card) => list = list.push(card_view(app, project, card)),
+                Item::Older(older, open) => list = list.push(older_button(lane, older, open)),
                 // A card that left: it shrinks into a spark right where it
                 // was. A moving one then flies off; a removed one fades.
                 Item::Gone(title, t, how) => {
@@ -2584,7 +2671,8 @@ fn plain_items<'a>(
         }
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    all.into_iter().map(|(_, id, item)| (id, item)).collect()
+    let items = all.into_iter().map(|(_, id, item)| (id, item)).collect();
+    fold_older(app, project, lane, items)
 }
 
 /// The board without the map: one plain column per lane across the whole
@@ -2614,10 +2702,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let (lane, kind) = (setup.id, setup.kind);
             let tint = column_color(kind);
             let items = plain_items(app, project, &repos, lane);
-            let cards_here = items
-                .iter()
-                .filter(|(_, item)| matches!(item, Item::Card(_)))
-                .count();
+            let cards_here = cards_in(&items);
             let flash = repos
                 .iter()
                 .map(|&repo| app.lane_flash(repo, lane))
@@ -2684,6 +2769,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 let height = item_height(app, id, &item);
                 list = match item {
                     Item::Card(card) => list.push(card_view(app, project, card)),
+                    Item::Older(older, open) => list.push(older_button(lane, older, open)),
                     // A merged card has no celebration here: it shrinks
                     // away in green.
                     Item::Gone(title, t, Left::Shipped) => list.push(gone_view(
@@ -5942,6 +6028,35 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_done_column_folds_its_older_cards() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let done = project.column_of(Lane::Shipped).unwrap().id;
+        let repo = project.cards[0].repo;
+        let mut card = project.cards[0].clone();
+        (card.merged, card.kind) = (true, Lane::Shipped);
+        project.cards.clear();
+        for n in 1..=NEWEST_SHOWN as u64 + 2 {
+            (card.id, card.updated) = (n, n);
+            project.cards.push(card.clone());
+        }
+        let ids = |app: &App| -> Vec<u64> {
+            let project = &app.state.projects[0];
+            let items = plain_items(app, project, &[repo], done);
+            assert_eq!(cards_in(&items), NEWEST_SHOWN + 2);
+            items.iter().map(|(id, _)| *id).collect()
+        };
+        // Newest first, then the button.
+        assert_eq!(ids(&app), [7, 6, 5, 4, 3, OLDER_ID]);
+        let _ = app.update(Message::ToggleOlder(done));
+        assert_eq!(ids(&app), [7, 6, 5, 4, 3, 2, 1, OLDER_ID]);
+        let _ = app.update(Message::ToggleOlder(done));
+        assert_eq!(ids(&app).len(), NEWEST_SHOWN + 1);
+    }
 
     #[test]
     fn the_column_header_says_the_same_needs_you_number_as_the_sidebar() {

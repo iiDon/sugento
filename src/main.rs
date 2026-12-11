@@ -540,6 +540,8 @@ pub enum Message {
     IssueTab(bool),
     /// Fold or unfold an issue's sub-issues.
     ToggleIssue(usize, u64),
+    /// Show or fold the older cards of a done column.
+    ToggleOlder(u64),
     /// Show a tool's models in a model picker (picker, tool).
     ModelTool(usize, usize),
     /// The model search changed.
@@ -685,6 +687,8 @@ pub struct App {
     pub issues_closed: bool,
     /// Issues whose sub-issues are unfolded: (repo, number).
     pub issues_open: std::collections::HashSet<(usize, u64)>,
+    /// Done columns that show their older cards: project and column.
+    older_open: std::collections::HashSet<(usize, u64)>,
     /// False when the open project's list of repos is folded away.
     pub tree_open: bool,
     /// How far that list is unfolded (0 to 1), while it slides.
@@ -793,6 +797,7 @@ impl App {
             issue_filter: String::new(),
             issues_closed: false,
             issues_open: std::collections::HashSet::new(),
+            older_open: std::collections::HashSet::new(),
             tree_open: true,
             tree: 1.0,
             lane_at: HashMap::new(),
@@ -1295,6 +1300,12 @@ impl App {
             .collect()
     }
 
+    /// Does this done column of the open project show its older cards?
+    pub fn older_shown(&self, column: u64) -> bool {
+        let current = self.state.current;
+        current.is_some_and(|project| self.older_open.contains(&(project, column)))
+    }
+
     /// Cards on their way to another column: repo, from, to, the card, how
     /// far the spark has flown and how far the card has opened (0 to 1), and
     /// how it left.
@@ -1785,6 +1796,7 @@ impl App {
                     | Message::IssueFilter(_)
                     | Message::IssueTab(_)
                     | Message::ToggleIssue(..)
+                    | Message::ToggleOlder(_)
                     | Message::Frame
                     | Message::ToggleTree
                     | Message::OpenAgent(_)
@@ -2222,6 +2234,13 @@ impl App {
             Message::IssueTab(closed) => {
                 self.issues_closed = closed;
                 Task::none()
+            }
+            Message::ToggleOlder(lane) => {
+                if let Some(project) = self.state.current
+                    && !self.older_open.remove(&(project, lane))
+                {
+                    self.older_open.insert((project, lane));
+                }
             }
             Message::ToggleIssue(repo, number) => {
                 if !self.issues_open.remove(&(repo, number)) {
