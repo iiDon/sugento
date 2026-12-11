@@ -43,7 +43,7 @@ use iced::{Element, Subscription, Task, Theme};
 
 use actions::Action;
 use model::{Agent, AgentId, Card, Kind, ModelSpec, PrInfo, Project, Repo, Role, State, Who};
-use runner::{RunEvent, TurnRequest};
+use runner::{RunEvent, Tree, TurnRequest};
 
 /// How long the dot on a map line travels.
 const PULSE: Duration = Duration::from_millis(1400);
@@ -244,6 +244,8 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1480.0, 880.0),
+            // Closing goes through `Message::Quit`, which stops the agents.
+            exit_on_close_request: false,
             min_size: Some(iced::Size::new(1100.0, 640.0)),
             icon: iced::window::icon::from_rgba(ICON.to_vec(), 64, 64).ok(),
             ..iced::window::Settings::default()
@@ -366,6 +368,8 @@ pub struct Settings {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// The window's close button.
+    Quit,
     /// Show one repo's board big (`Some`) or all boards (`None`).
     Focus(Option<usize>),
     OpenCard(u64),
@@ -943,6 +947,7 @@ impl App {
         };
         Subscription::batch([
             iced::time::every(TICK).map(|_| Message::Tick),
+            iced::window::close_requests().map(|_| Message::Quit),
             escape,
             frames,
         ])
@@ -1623,6 +1628,7 @@ impl App {
             && !matches!(
                 message,
                 Message::Tick
+                    | Message::Quit
                     | Message::SelectAgent(_)
                     | Message::Select(..)
                     | Message::Input(_)
@@ -2019,7 +2025,10 @@ impl App {
                 self.updating = false;
                 match result {
                     // The new version is running: this one closes.
-                    Ok(()) => iced::exit(),
+                    Ok(()) => {
+                        self.halt_all();
+                        iced::exit()
+                    }
                     Err(error) => {
                         self.update_error = Some(error);
                         Task::none()
@@ -2564,6 +2573,10 @@ impl App {
                 }
                 self.poll_project(pi)
             }
+            Message::Quit => {
+                self.halt_all();
+                iced::exit()
+            }
             Message::CancelCard(card_id) => {
                 let Some(pi) = self.state.current else {
                     return Task::none();
@@ -2579,14 +2592,12 @@ impl App {
                     return Task::none();
                 };
                 // Stop the worker at once.
-                if let Some(turn) = self.turns.remove(&(pi, card.worker)) {
-                    turn.handle.abort();
-                }
+                self.halt(pi, card.worker, Halt::User);
+                let project = &mut self.state.projects[pi];
                 if let Some(worker) = project.agent_mut(card.worker) {
                     worker.busy = false;
                     worker.inbox.clear();
                     worker.activity.clear();
-                    resume::user_stopped(worker);
                     question::cancel(worker);
                     worker.push(Who::System, "Task cancelled by you. Stopped.");
                 }
@@ -3056,13 +3067,43 @@ impl App {
         self.after_change_steering(pi, steered.then_some(id))
     }
 
+    /// The only way an agent's process is stopped. When it returns, neither
+    /// the tool nor anything it started is left running.
+    fn halt(&mut self, pi: usize, id: AgentId, why: Halt) {
+        // Marked first, so nothing can start it again in between.
+        if why == Halt::User
+            && let Some(agent) = self
+                .state
+                .projects
+                .get_mut(pi)
+                .and_then(|p| p.agent_mut(id))
+        {
+            resume::user_stopped(agent);
+        }
+        // Without its entry, late output of the turn is ignored.
+        if let Some(turn) = self.turns.remove(&(pi, id)) {
+            // The tree dies before the task, which holds the pipes.
+            turn.tree.kill();
+            turn.handle.abort();
+        }
+    }
+
+    /// The app is closing. What was running is picked up on the next start,
+    /// so no agent counts as stopped by the user.
+    fn halt_all(&mut self) {
+        let running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
+        for (pi, id) in running {
+            self.halt(pi, id, Halt::App);
+        }
+    }
+
     /// The user pressed Stop.
     fn stop_by_user(&mut self, pi: usize, id: AgentId) {
+        self.halt(pi, id, Halt::User);
         self.stop_turn(pi, id, "Stopped by you.");
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.unsent = None;
             question::cancel(agent);
-            resume::user_stopped(agent);
         }
     }
 
@@ -3134,10 +3175,7 @@ impl App {
 
     /// Stops an agent's running turn and says why in its chat.
     fn stop_turn(&mut self, pi: usize, id: AgentId, why: &str) {
-        let turn = self.turns.remove(&(pi, id));
-        if let Some(turn) = &turn {
-            turn.handle.abort();
-        }
+        self.halt(pi, id, Halt::App);
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.busy = false;
             agent.activity.clear();
@@ -3356,12 +3394,20 @@ impl App {
             };
             self.last_turn += 1;
             let number = self.last_turn;
-            let (task, handle) = Task::run(runner::run(request), move |event| {
+            let tree = Tree::default();
+            let (task, handle) = Task::run(runner::run(request, tree.clone()), move |event| {
                 Message::Run(pi, id, number, event)
             })
             .abortable();
             project.agents[index].unsent = Some((notes, mail));
-            self.turns.insert((pi, id), Turn { number, handle });
+            self.turns.insert(
+                (pi, id),
+                Turn {
+                    number,
+                    handle,
+                    tree,
+                },
+            );
             tasks.push(task);
         }
         project.refresh_cards();
@@ -3794,9 +3840,7 @@ impl App {
             return Task::none();
         }
         // The user's Undo wins over a running turn.
-        if let Some(turn) = self.turns.remove(&(pi, lead)) {
-            turn.handle.abort();
-        }
+        self.halt(pi, lead, Halt::App);
         let shared = self.state.projects.iter().enumerate().any(|(other, p)| {
             p.repos
                 .iter()
@@ -4106,9 +4150,7 @@ impl App {
         shipped.sort();
         let old: Vec<u64> = shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
         project.cards.retain(|c| !old.contains(&c.id));
-        if let Some(turn) = self.turns.remove(&(pi, worker)) {
-            turn.handle.abort();
-        }
+        self.halt(pi, worker, Halt::App);
         if !closed && self.selected == Some(worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
         }
@@ -4124,9 +4166,7 @@ impl App {
         };
         let card: Card = project.cards.remove(position);
         project.agents.retain(|a| a.id != card.worker);
-        if let Some(turn) = self.turns.remove(&(pi, card.worker)) {
-            turn.handle.abort();
-        }
+        self.halt(pi, card.worker, Halt::App);
         if self.selected == Some(card.worker) && self.state.current == Some(pi) {
             self.selected = self.state.projects[pi].chief().map(|a| a.id);
         }
@@ -4364,6 +4404,17 @@ fn moved_path(old: &Path, new: &Path, path: &Path) -> PathBuf {
 struct Turn {
     number: u64,
     handle: iced::task::Handle,
+    /// The tool's process and everything it starts.
+    tree: Tree,
+}
+
+/// Why an agent's process is stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    /// Stop or Cancel: nothing but a message from the user starts it again.
+    User,
+    /// The app's own reason (a new message, a removed card, closing).
+    App,
 }
 
 /// May this agent start a turn? Only workers count toward the limit and wait;
@@ -4945,6 +4996,50 @@ pub(crate) mod tests {
         assert!(added_lead(&app).is_none());
         assert_eq!(std::fs::read_to_string(work).unwrap(), "kept");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stop_kills_the_tree_of_the_turn() {
+        use runner::tree::tests::{ended, runtime, started};
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        let _ = app.answer(id, "go");
+        runtime().block_on(async {
+            let (_child, mut output) = started(&app.turns[&(0, id)].tree).await;
+            // The demo ignores the button.
+            app.demo = false;
+            let _ = app.update(Message::Stop(id));
+            assert!(ended(&mut output).await);
+        });
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+    }
+
+    #[test]
+    fn an_automatic_stop_is_not_a_stop_by_the_user() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+
+        // A new message interrupts the turn; closing the app ends it.
+        let _ = app.answer(id, "go");
+        app.interrupt(0, id);
+        assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        let _ = app.after_change(0);
+        assert!(app.turns.contains_key(&(0, id)));
+        let _ = app.update(Message::Quit);
+        assert!(app.turns.is_empty());
+        assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
     }
 
     #[test]
