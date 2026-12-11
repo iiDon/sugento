@@ -39,6 +39,8 @@ mod runner;
 mod safe_git;
 mod select;
 mod setup;
+#[cfg(debug_assertions)]
+mod smoke;
 mod status;
 mod status_card;
 mod store;
@@ -252,6 +254,11 @@ fn expand(folder: &str) -> String {
 
 fn main() -> iced::Result {
     fix_path();
+    // Debug builds only: see src/smoke.rs.
+    #[cfg(debug_assertions)]
+    if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     update::tidy();
     // `sugento --path` prints where the app looks for git, gh and the
     // coding tools: for finding out why a tool shows as missing.
