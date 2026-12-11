@@ -7,6 +7,7 @@
 
 mod actions;
 mod add_repo;
+mod board;
 mod card_design;
 mod chatlog;
 mod demo;
@@ -113,6 +114,15 @@ fn tint_title_bar(_window: &dyn iced::window::Window) {}
 
 /// The board view's resting place: the boards in the window, the empty
 /// room out of sight.
+/// The tick at which `--demo --born` sets the columns up.
+const BORN_TICK: u64 = 300;
+
+/// The value that follows `name` on the command line.
+fn argument(name: &str) -> Option<String> {
+    let mut args = std::env::args().skip_while(move |arg| arg != name);
+    args.nth(1)
+}
+
 fn home(skip: f32) -> iced::widget::scrollable::AbsoluteOffset {
     iced::widget::scrollable::AbsoluteOffset {
         x: SLACK.0,
@@ -305,9 +315,11 @@ pub const BOARD: &str = "board";
 pub struct Ghost {
     project: usize,
     repo: usize,
-    column: Kind,
+    column: u64,
     /// The column it went to; `None` when the card was taken off the board.
-    to: Option<Kind>,
+    to: Option<u64>,
+    /// True when it went to the column for merged work.
+    shipped: bool,
     card: u64,
     /// When the card last changed before it left, which decides its place
     /// in the old column.
@@ -464,7 +476,13 @@ pub enum Message {
     /// the map and the boards.
     Wheel(f32),
     /// The cards of one column (repo, column) were scrolled this far down.
-    LaneScrolled(usize, Kind, f32),
+    LaneScrolled(usize, u64, f32),
+    /// Collapse a column (`true`) or open it again.
+    FoldColumn(u64, bool),
+    /// Scroll the boards sideways to here.
+    JumpTo(f32),
+    /// Turn board animations off or on.
+    ToggleMotion,
     /// Open a page of the settings.
     SettingsPage(usize),
     /// Pick the model of the orchestrator and leads; saved at once.
@@ -654,7 +672,7 @@ pub struct App {
     /// How far that list is unfolded (0 to 1), while it slides.
     pub tree: f32,
     /// How far each column's cards are scrolled down.
-    lane_at: HashMap<(usize, Kind), f32>,
+    lane_at: HashMap<(usize, u64), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
     panes: [f32; 2],
     /// Where the board area is scrolled to, kept so zooming does not scroll.
@@ -663,7 +681,9 @@ pub struct App {
     /// view goes back to its resting place.
     view_key: Option<(Option<usize>, Option<usize>, bool, bool, bool)>,
     /// The column every card was in at the last look, to notice moves.
-    seen: HashMap<(usize, u64), Kind>,
+    seen: HashMap<(usize, u64), u64>,
+    /// Columns that are coming, going or moving.
+    pub motion: board::Motion,
     /// Repo and title of every card on the boards, so a card that is taken
     /// away can still fade out where it was.
     faces: HashMap<(usize, u64), (usize, String, u64)>,
@@ -685,6 +705,8 @@ pub struct App {
     pub watch: heartbeat::Watch,
     /// `--demo`: sample data, nothing runs and nothing is saved.
     demo: bool,
+    /// `--demo --born`: the columns still to be set up.
+    born_later: Vec<model::BoardColumn>,
 }
 
 impl App {
@@ -734,6 +756,7 @@ impl App {
             pulses: Vec::new(),
             births: Vec::new(),
             ghosts: Vec::new(),
+            motion: board::Motion::default(),
             cursor: None,
             panning: false,
             grabbed: None,
@@ -774,6 +797,7 @@ impl App {
             missing: HashMap::new(),
             looking: false,
             demo,
+            born_later: Vec::new(),
         };
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
         // The demo runs no checks; show what the line looks like.
@@ -803,6 +827,21 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--closed") {
             app.selected = demo::close_one(&mut app.state.projects[0]);
+        }
+        // `--columns <n>` gives the demo n columns; `--born` starts it with
+        // none and sets them up after a moment.
+        if demo && let Some(count) = argument("--columns").and_then(|n| n.parse().ok()) {
+            demo::columns(&mut app.state.projects[0], count);
+        }
+        // `--folded` collapses the second column.
+        if demo
+            && std::env::args().any(|arg| arg == "--folded")
+            && let Some(column) = app.state.projects[0].columns.get_mut(1)
+        {
+            column.folded = Some(true);
+        }
+        if demo && std::env::args().any(|arg| arg == "--born") {
+            app.born_later = std::mem::take(&mut app.state.projects[0].columns);
         }
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
@@ -1073,9 +1112,18 @@ impl App {
         (seconds / TICK.as_secs_f32()).round() as u64
     }
 
-    /// Where the board view rests.
+    /// Where the board view rests. The plain board has no room around it.
     fn home(&self) -> iced::widget::scrollable::AbsoluteOffset {
-        home(0.0)
+        if self.state.show_map {
+            home(0.0)
+        } else {
+            iced::widget::scrollable::AbsoluteOffset::default()
+        }
+    }
+
+    /// How far the boards are scrolled sideways.
+    pub fn board_x(&self) -> f32 {
+        self.board_at.x
     }
 
     /// True while a side pane or the repo list is still sliding.
@@ -1145,7 +1193,7 @@ impl App {
     }
 
     /// How far the cards of a column are scrolled down.
-    pub fn lane_offset(&self, repo: usize, column: Kind) -> f32 {
+    pub fn lane_offset(&self, repo: usize, column: u64) -> f32 {
         self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
     }
 
@@ -1169,7 +1217,11 @@ impl App {
     /// Cards that just left this column of this repo: id, the time that
     /// decides its place, title, seconds since it left, and whether it is
     /// on its way to another column.
-    pub fn ghosts(&self, repo: usize, column: Kind) -> Vec<(u64, u64, String, f32, Option<Kind>)> {
+    pub fn ghosts(
+        &self,
+        repo: usize,
+        column: u64,
+    ) -> Vec<(u64, u64, String, f32, Option<u64>, bool)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1181,6 +1233,7 @@ impl App {
                     g.title.clone(),
                     g.at.elapsed().as_secs_f32(),
                     g.to,
+                    g.shipped,
                 )
             })
             .collect()
@@ -1230,7 +1283,7 @@ impl App {
 
     /// Cards on their way to another column: repo, from, to, the card, how
     /// far the spark has flown and how far the card has opened (0 to 1).
-    pub fn hops(&self) -> Vec<(usize, Kind, Kind, u64, f32, f32)> {
+    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1238,7 +1291,7 @@ impl App {
             .filter_map(|g| {
                 let t = g.at.elapsed().as_secs_f32();
                 // A shipped card celebrates in its place instead of flying.
-                if g.to == Some(Kind::Shipped) {
+                if g.shipped {
                     return None;
                 }
                 Some((
@@ -1255,11 +1308,11 @@ impl App {
 
     /// Cards that were just merged: repo, the column they were in, the card
     /// and how far the celebration has come (0 to 1).
-    pub fn cheers(&self) -> Vec<(usize, Kind, u64, f32)> {
+    pub fn cheers(&self) -> Vec<(usize, u64, u64, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
-            .filter(|g| Some(g.project) == current && g.to == Some(Kind::Shipped))
+            .filter(|g| Some(g.project) == current && g.shipped)
             .map(|g| {
                 (
                     g.repo,
@@ -1273,7 +1326,7 @@ impl App {
 
     /// How brightly a column's title is lit because a card just arrived
     /// there (1 down to 0).
-    pub fn lane_flash(&self, repo: usize, column: Kind) -> f32 {
+    pub fn lane_flash(&self, repo: usize, column: u64) -> f32 {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -1282,20 +1335,28 @@ impl App {
             .fold(0.0, f32::max)
     }
 
-    /// Notices cards that are new or changed column, so they can light up.
+    /// Notices cards and columns that are new or changed place, so they can
+    /// move there and light up.
     fn watch_cards(&mut self) {
+        let still = self.state.reduce_motion;
+        let now = Instant::now();
         let mut live = std::collections::HashSet::new();
         for (pi, project) in self.state.projects.iter().enumerate() {
+            let shown = project.columns.iter().filter(|c| project.shows(c));
+            self.motion.watch(pi, shown.cloned().collect(), still, now);
             for card in &project.cards {
                 let key = (pi, card.id);
                 live.insert(key);
-                let before = self.seen.insert(key, card.kind);
-                if self.watched && before != Some(card.kind) {
-                    self.moved.insert(key, Instant::now());
+                let column = project.column_for(card).map_or(0, |c| c.id);
+                let before = self.seen.insert(key, column);
+                if self.watched && !still && before != Some(column) {
+                    self.moved.insert(key, now);
                 }
                 if self.watched
+                    && !still
                     && let Some(old) = before
-                    && old != card.kind
+                    && old != column
+                    && old != 0
                 {
                     // The card shrinks into a spark in its old place.
                     let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
@@ -1303,11 +1364,12 @@ impl App {
                         project: pi,
                         repo: card.repo,
                         column: old,
-                        to: Some(card.kind),
+                        to: Some(column),
+                        shipped: card.kind == Kind::Shipped,
                         card: card.id,
                         updated,
                         title: card.title.clone(),
-                        at: Instant::now(),
+                        at: now,
                     });
                 }
                 self.faces
@@ -1326,16 +1388,17 @@ impl App {
         for key in gone {
             let column = self.seen.remove(&key);
             let face = self.faces.remove(&key);
-            if let (Some(column), Some((repo, title, updated))) = (column, face) {
+            if !still && let (Some(column), Some((repo, title, updated))) = (column, face) {
                 self.ghosts.push(Ghost {
                     project: key.0,
                     repo,
                     column,
                     to: None,
+                    shipped: false,
                     card: key.1,
                     updated,
                     title,
-                    at: Instant::now(),
+                    at: now,
                 });
             }
         }
@@ -1627,6 +1690,7 @@ impl App {
                     told: Vec::new(),
                     metrics: Default::default(),
                     design: Default::default(),
+                    picked: None,
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -1680,6 +1744,9 @@ impl App {
                     | Message::Wheel(_)
                     | Message::BoardScrolled(_)
                     | Message::LaneScrolled(..)
+                    | Message::FoldColumn(..)
+                    | Message::JumpTo(_)
+                    | Message::ToggleMotion
                     | Message::TogglePane(_)
                     | Message::ToggleMap
                     // Updating is about the app itself, so it works in the
@@ -1728,6 +1795,9 @@ impl App {
                     self.last_frame = Instant::now();
                 }
                 if self.demo {
+                    if self.ticks == BORN_TICK && !self.born_later.is_empty() {
+                        self.state.projects[0].columns = std::mem::take(&mut self.born_later);
+                    }
                     self.demo_tick();
                     demo::sync(&mut self.state.projects[0]);
                 }
@@ -1890,6 +1960,20 @@ impl App {
             }
             Message::LaneScrolled(repo, column, at) => {
                 self.lane_at.insert((repo, column), at);
+                Task::none()
+            }
+            Message::FoldColumn(id, folded) => self.edit_project(|p| {
+                if let Some(column) = p.columns.iter_mut().find(|c| c.id == id) {
+                    column.folded = Some(folded);
+                }
+            }),
+            Message::JumpTo(x) => {
+                self.board_at.x = x;
+                iced::widget::operation::scroll_to(BOARD, self.board_at)
+            }
+            Message::ToggleMotion => {
+                self.state.reduce_motion = !self.state.reduce_motion;
+                self.save();
                 Task::none()
             }
             Message::FitBoard => {
@@ -3011,6 +3095,7 @@ impl App {
         self.pulses.clear();
         self.births.clear();
         self.ghosts.clear();
+        self.motion = Default::default();
         self.seen.clear();
         self.moved.clear();
         self.watched = false;
@@ -3376,12 +3461,14 @@ impl App {
             if let Some(issue) = issue {
                 queue::started(project, repo, issue, card);
             }
-            self.births.push(Birth {
-                project: pi,
-                lead,
-                card,
-                at: Instant::now(),
-            });
+            if !self.state.reduce_motion {
+                self.births.push(Birth {
+                    project: pi,
+                    lead,
+                    card,
+                    at: Instant::now(),
+                });
+            }
         }
         worktree
     }
@@ -4918,6 +5005,7 @@ fn spawn_worker(
         told: Vec::new(),
         metrics: metrics::Metrics::start(model::now()),
         design: Default::default(),
+        picked: None,
     });
     agent_note(
         project,

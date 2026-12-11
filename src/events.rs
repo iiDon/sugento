@@ -212,6 +212,7 @@ mod tests {
             told: Vec::new(),
             metrics: Default::default(),
             design: Default::default(),
+            picked: None,
         }];
         project
     }

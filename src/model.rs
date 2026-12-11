@@ -487,6 +487,9 @@ pub struct Card {
     /// What the agents put on the card: steps and more.
     #[serde(default)]
     pub design: crate::card_design::Design,
+    /// The column picked for the card, among those of its kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<u64>,
 }
 
 impl Card {
@@ -570,6 +573,10 @@ pub struct BoardColumn {
     #[serde(rename = "column")]
     pub kind: Kind,
     pub shown: bool,
+    /// The user collapsed it (`true`) or opened it again (`false`). `None`:
+    /// it collapses by itself when empty and the columns do not fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded: Option<bool>,
 }
 
 /// The columns every project had before they became its own data, and the
@@ -581,6 +588,7 @@ pub fn default_columns() -> Vec<BoardColumn> {
         meaning: kind.hint().to_owned(),
         kind,
         shown,
+        folded: None,
     };
     vec![
         column(1, Kind::Working, true),
@@ -688,6 +696,15 @@ impl Project {
     /// The column a card of this kind sits in: the first one of that kind.
     pub fn column_of(&self, kind: Kind) -> Option<&BoardColumn> {
         self.columns.iter().find(|column| column.kind == kind)
+    }
+
+    /// The column this card is in: the one picked for it while it is of the
+    /// card's kind, otherwise the first column of that kind.
+    pub fn column_for(&self, card: &Card) -> Option<&BoardColumn> {
+        self.columns
+            .iter()
+            .find(|column| Some(column.id) == card.picked && column.kind == card.kind)
+            .or_else(|| self.column_of(card.kind))
     }
 
     /// The name of that column.
@@ -807,6 +824,9 @@ pub struct State {
     /// Width of the chat on the right.
     #[serde(default = "default_chat")]
     pub chat: f32,
+    /// True to move things on the board at once, without animation.
+    #[serde(default)]
+    pub reduce_motion: bool,
 }
 
 fn default_sidebar() -> f32 {
@@ -830,6 +850,7 @@ impl Default for State {
             show_map: true,
             sidebar: default_sidebar(),
             chat: default_chat(),
+            reduce_motion: false,
         }
     }
 }
@@ -1049,6 +1070,25 @@ mod lane_tests {
         assert_eq!(project.columns.len(), 6);
         assert_eq!(project.column_of(Kind::Working).map(|c| c.id), Some(1));
         assert_eq!(project.column_of(Kind::Ready).map(|c| c.id), Some(4));
+    }
+
+    #[test]
+    fn a_card_keeps_the_picked_column_of_its_kind() {
+        let mut columns = default_columns();
+        columns.push(BoardColumn {
+            id: 6,
+            name: "Testing".to_owned(),
+            ..columns[0].clone()
+        });
+        let project = project(columns);
+        let mut card = crate::demo::state().projects[0].cards[0].clone();
+        card.kind = Kind::Working;
+        assert_eq!(project.column_for(&card).map(|c| c.id), Some(1));
+        card.picked = Some(6);
+        assert_eq!(project.column_for(&card).map(|c| c.id), Some(6));
+        // A new kind wins over the pick.
+        card.kind = Kind::Ready;
+        assert_eq!(project.column_for(&card).map(|c| c.id), Some(4));
     }
 
     #[test]
