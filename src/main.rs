@@ -418,6 +418,12 @@ pub enum Message {
     SaveRepoName(usize),
     SaveSettings,
     ToggleAccess,
+    /// Whether workers also get their repo's `.mcp.json`.
+    ToggleProjectTools,
+    /// The user's yes to a repo's `.mcp.json`: the repo folder and SHA-256.
+    ApproveMcp(PathBuf, String),
+    /// Show all of a long `.mcp.json` before it can be approved: its hash.
+    ShowMcp(String),
     SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once.
@@ -713,6 +719,14 @@ pub struct App {
     born_later: Vec<model::BoardColumn>,
     /// The MCP server, when it is switched on (`SUGENTO_MCP=1`).
     mcp: Option<mcp::Server>,
+    /// The last save did not reach the disk.
+    save_failed: std::cell::Cell<bool>,
+    /// Hashes of long files whose whole text is shown.
+    mcp_shown: std::collections::HashSet<String>,
+    /// Repo folders whose `.mcp.json` waits for the user's yes.
+    mcp_asks: std::collections::BTreeMap<PathBuf, mcp::project::Ask>,
+    /// Agents woken to use their tools, so that is not done twice in a row.
+    nudged: std::collections::HashSet<(usize, AgentId)>,
 }
 
 impl App {
@@ -803,6 +817,10 @@ impl App {
             demo,
             born_later: Vec::new(),
             mcp: None,
+            save_failed: Default::default(),
+            mcp_asks: Default::default(),
+            mcp_shown: Default::default(),
+            nudged: Default::default(),
         };
         // Before any turn starts, so each one gets its tools.
         let serving = app.start_mcp();
@@ -1066,8 +1084,13 @@ impl App {
 
     fn save(&self) {
         if !self.demo {
-            store::save(&self.state);
+            self.save_failed.set(!store::save(&self.state));
         }
+    }
+
+    /// Is Sugento's MCP server running?
+    pub fn has_tools(&self) -> bool {
+        self.mcp.is_some()
     }
 
     pub fn project(&self) -> Option<&Project> {
@@ -2377,7 +2400,24 @@ impl App {
                 self.save_settings();
                 Task::none()
             }
+            Message::ApproveMcp(folder, hash) => {
+                self.mcp_asks.remove(&folder);
+                let repos = self.state.projects.iter_mut().flat_map(|p| &mut p.repos);
+                for repo in repos.filter(|r| r.path == folder) {
+                    repo.mcp_approved = Some(hash.clone());
+                }
+                self.save();
+                Task::none()
+            }
+            Message::ShowMcp(hash) => {
+                self.mcp_shown.insert(hash);
+                Task::none()
+            }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
+            Message::ToggleProjectTools => {
+                self.mcp_asks.clear();
+                self.edit_project(|p| p.sugento_tools_only = !p.sugento_tools_only)
+            }
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
@@ -3618,9 +3658,12 @@ impl App {
                     continue;
                 }
             }
-            let (preamble, instructions) = instructions_for(project, agent);
+            let tools = self.mcp.is_some() && agent.spec.provider == Provider::Claude;
+            let (preamble, instructions) = instructions_for(project, agent, tools);
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
+            // Read by a turn that was stopped: said again.
+            agent.notes.append(&mut agent.reading);
             let notes: Vec<String> = agent.notes.drain(..).collect();
             let mail: Vec<String> = agent.inbox.drain(..).collect();
             // Notes too: a failed turn leaves its mail there.
@@ -3653,13 +3696,47 @@ impl App {
                 agent: id,
                 turn: number,
             };
-            let pass = match server.map(|server| server.pass(owner)).transpose() {
+            let mut pass = match server
+                .map(|server| server.pass(owner, agent.role.clone()))
+                .transpose()
+            {
                 Ok(pass) => pass,
                 Err(error) => {
                     self.notice = Some(format!("{} runs without tools: {error}", agent.name));
                     None
                 }
             };
+            // A worker also gets its repo's own servers.
+            if let (Some(pass), Role::Worker { repo, .. }) = (&mut pass, &agent.role)
+                && let Some(found) = project.repos.get(*repo)
+                && !project.sugento_tools_only
+            {
+                let approved = found.mcp_approved.as_deref();
+                let load = mcp::project::check(&found.path, approved, full_access);
+                self.mcp_asks.remove(&found.path);
+                match load {
+                    mcp::project::Load::Nothing => {}
+                    mcp::project::Load::Ready(config) => {
+                        if let Err(error) = pass.add_project(&config) {
+                            self.notice = Some(format!("Project tools not loaded: {error}"));
+                        }
+                    }
+                    mcp::project::Load::Unapproved(ask) => {
+                        self.mcp_asks.insert(found.path.clone(), ask);
+                    }
+                    mcp::project::Load::Broken(why) => {
+                        let name = &found.name;
+                        self.notice = Some(format!("{name}: `.mcp.json` was skipped: {why}"));
+                    }
+                    mcp::project::Load::NeedsFullAccess => {
+                        let agent = &mut project.agents[index];
+                        if !agent.transcript.iter().any(|e| e.text == NO_PROJECT_TOOLS) {
+                            agent.push(Who::System, NO_PROJECT_TOOLS);
+                        }
+                    }
+                }
+            }
+            let agent = &project.agents[index];
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
@@ -3684,6 +3761,9 @@ impl App {
                     tree,
                     instructions,
                     pass,
+                    connected: false,
+                    used: Vec::new(),
+                    answers: HashMap::new(),
                 },
             );
             tasks.push(task);
@@ -3738,6 +3818,18 @@ impl App {
                 }
                 Task::none()
             }
+            RunEvent::Tools(connected) => {
+                if turn.pass.is_some() {
+                    turn.connected = connected;
+                    if !connected {
+                        self.notice = Some(format!(
+                            "{}: Sugento's tools did not connect; the action block is used.",
+                            agent.name
+                        ));
+                    }
+                }
+                Task::none()
+            }
             RunEvent::Delta(piece) => {
                 agent.live.push_str(&piece);
                 Task::none()
@@ -3747,7 +3839,8 @@ impl App {
                 agent.turn_text.push_str(&text);
                 agent.turn_text.push('\n');
                 let clean = actions::strip(&text);
-                let chips = actions::chips(&text);
+                let connected = turn.connected;
+                let chips = actions::chips(&text, |a| by_block(connected, a));
                 if !clean.is_empty() || !chips.is_empty() {
                     let reply_to = agent.answering();
                     agent.push(Who::Agent, clean);
@@ -3760,13 +3853,18 @@ impl App {
                 // Steps show while the agent works. The end of the turn does
                 // them again, in order, and reports what was refused.
                 for action in actions::parse(&text).0 {
+                    if !by_block(connected, &action) {
+                        continue;
+                    }
                     let _ = card_design::apply(project, id, &action);
                 }
                 let Some(agent) = project.agent_mut(id) else {
                     return Task::none();
                 };
                 // Save its actions at once; they are carried out when the turn ends.
-                let stored = agent.outbox.store(actions::parse_calls(&agent.turn_text).0);
+                let mut calls = actions::parse_calls(&agent.turn_text).0;
+                calls.retain(|(_, action)| by_block(connected, action));
+                let stored = agent.outbox.store(calls);
                 project.refresh_cards();
                 if stored {
                     self.save();
@@ -3795,7 +3893,9 @@ impl App {
                 let mut broke = None;
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
-                self.turns.remove(&(pi, id));
+                let turn = self.turns.remove(&(pi, id));
+                let connected = turn.as_ref().is_some_and(|t| t.connected);
+                let used = turn.map(|t| t.used).unwrap_or_default();
                 if let Some(error) = error {
                     if resume::failed(project, id, &error) {
                         // The retry asks for these again.
@@ -3817,9 +3917,25 @@ impl App {
                 } else {
                     resume::succeeded(project, id);
                 }
-                let (calls, problems) = actions::parse_calls(&text);
+                let (mut calls, problems) = actions::parse_calls(&text);
+                // Left undone because the turn had tools, and not done
+                // through them either: wake the agent to use them.
+                let missed = calls.iter().any(|(_, action)| {
+                    !by_block(connected, action) && !used.iter().any(|u| did(u, action))
+                });
+                calls.retain(|(_, action)| by_block(connected, action));
+                if !missed {
+                    self.nudged.remove(&(pi, id));
+                } else {
+                    let wake = broke.is_none() && self.nudged.insert((pi, id));
+                    agent_note(project, id, NOT_BY_BLOCK);
+                    if wake && let Some(agent) = project.agent_mut(id) {
+                        agent.inbox.extend(agent.notes.pop());
+                    }
+                }
                 // Showing steps is no last word.
                 let silent = broke.is_none()
+                    && used.is_empty()
                     && calls.iter().all(|(_, a)| card_design::is_step(a))
                     && problems.is_empty();
                 for problem in problems {
@@ -3962,7 +4078,15 @@ impl App {
                 }
                 self.note_pulse(pi, from, parent);
             }
-            Action::AskUser { text, options } => ask_user(project, from, &text, options),
+            Action::AskUser { text, options } => {
+                // Cleaned first: what is left is what the user sees.
+                let shown = plain(&text);
+                question::fits(&shown, &options)?;
+                if let Some(agent) = project.agent(from) {
+                    question::allowed(agent, &shown, model::now())?;
+                }
+                ask_user(project, from, &text, options);
+            }
             Action::AddRepo {
                 name,
                 folder,
@@ -4757,6 +4881,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         }
         let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
         repos.push(Repo {
+            mcp_approved: None,
             name: repo_name,
             path,
             max_workers: 0,
@@ -4782,6 +4907,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         cards: Vec::new(),
         chief_spec: chief_spec.clone(),
         worker_specs,
+        sugento_tools_only: false,
         full_access: form.full_access,
         next_id: 0,
         last_mail: 0,
@@ -4836,6 +4962,7 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         path.clone(),
     ));
     project.repos.push(Repo {
+        mcp_approved: None,
         name,
         path,
         max_workers: 0,
@@ -5000,6 +5127,12 @@ struct Turn {
     tree: Tree,
     /// The turn's right to call the MCP server; dropped with the turn.
     pass: Option<mcp::Pass>,
+    /// The tool said Sugento's server is connected.
+    connected: bool,
+    /// What this turn did through tools.
+    used: Vec<Action>,
+    /// The answers given, by request, so a repeated request acts once.
+    answers: HashMap<String, Result<String, String>>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
 }
@@ -5031,12 +5164,18 @@ const UPDATED: &str = "Your instructions were updated. They replace the earlier 
 
 /// The instructions a turn starting now must carry, and their version: all of
 /// them on the first turn, and once more after they changed.
-fn instructions_for(project: &Project, agent: &Agent) -> (String, Option<String>) {
-    let version = prompts::version(project, agent);
+fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, Option<String>) {
+    let mut version = prompts::version(project, agent);
+    if tools {
+        version.push_str("+tools");
+    }
     if agent.primed && agent.instructions == version {
         return (String::new(), None);
     }
     let mut text = prompts::preamble(project, agent);
+    if tools {
+        text.push_str(prompts::TOOLS);
+    }
     if agent.primed {
         text = format!("{UPDATED}\n{text}");
     }
@@ -5056,6 +5195,38 @@ fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[St
     prompt
 }
 
+/// With tools connected, what a tool does is not carried out from the block.
+fn by_block(connected: bool, action: &Action) -> bool {
+    let by_tool = matches!(
+        action,
+        Action::Tell { .. } | Action::Done { .. } | Action::AskUser { .. }
+    );
+    !(connected && by_tool)
+}
+
+/// Did a tool already do this action of the block? A message has to match in
+/// target and text; a task ends once, in whatever words.
+fn did(used: &Action, wanted: &Action) -> bool {
+    match (used, wanted) {
+        (Action::Done { .. } | Action::Report { .. }, Action::Done { .. }) => true,
+        (
+            Action::Tell { to, text },
+            Action::Tell {
+                to: other,
+                text: said,
+            },
+        ) => to.trim() == other.trim() && text.trim() == said.trim(),
+        (Action::AskUser { text, .. }, Action::AskUser { text: said, .. }) => {
+            text.trim() == said.trim()
+        }
+        _ => used == wanted,
+    }
+}
+
+const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
+
+const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
+
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
 
 /// Adds a line to the agent's next turn without starting a turn for it.
@@ -5072,12 +5243,21 @@ fn answers(project: &Project, from: AgentId, to: AgentId) -> Option<MailId> {
     project.agent(from)?.heard_from(to)
 }
 
+/// Without control characters or ones that reorder or hide text.
+fn plain(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(card_design::clean).collect();
+    lines.join("\n").trim().to_owned()
+}
+
 /// An agent needs a human decision: light it up and move its card.
 fn ask_user(project: &mut Project, id: AgentId, text: &str, options: Vec<String>) {
+    let text = plain(text);
+    let options = options.iter().map(|o| card_design::clean(o));
+    let options: Vec<String> = options.filter(|o| !o.is_empty()).collect();
     let question = project.next();
     if let Some(agent) = project.agent_mut(id) {
         agent.needs_user = true;
-        question::ask(agent, question, text, options);
+        question::ask(agent, question, &text, options);
     }
     for card in project.cards.iter_mut().filter(|c| c.worker == id) {
         card.needs_user = true;
@@ -5905,7 +6085,7 @@ pub(crate) mod tests {
         *chief = serde_json::from_value(saved).unwrap();
         let sent = |app: &App| {
             let project = &app.state.projects[0];
-            instructions_for(project, project.agent(id).unwrap())
+            instructions_for(project, project.agent(id).unwrap(), false)
         };
         let end = |app: &mut App, started: bool| {
             let number = app.turns[&(0, id)].number;
@@ -5942,11 +6122,14 @@ pub(crate) mod tests {
         let mut project = demo::state().projects.remove(0);
         let mut agent = project.chief().unwrap().clone();
         agent.primed = false;
-        let (text, version) = instructions_for(&project, &agent);
+        let (text, version) = instructions_for(&project, &agent, false);
         assert_eq!(text, prompts::preamble(&project, &agent));
         agent.primed = true;
         agent.instructions = version.unwrap();
-        assert_eq!(instructions_for(&project, &agent), (String::new(), None));
+        assert_eq!(
+            instructions_for(&project, &agent, false),
+            (String::new(), None)
+        );
 
         // Another worker coming or going is not an update.
         let worker = |a: &&Agent| matches!(a.role, Role::Worker { .. });

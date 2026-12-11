@@ -4,6 +4,8 @@ use std::net::TcpStream as Client;
 use iced::futures::StreamExt;
 
 use super::*;
+use crate::model::Who;
+use crate::runner::RunEvent;
 use crate::{App, Message};
 
 fn folder(label: &str) -> PathBuf {
@@ -77,7 +79,7 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
     let (server, listener) = Server::bind(folder.clone()).unwrap();
     serving(&server, listener);
     let port = server.port;
-    let pass = server.pass(owner(1)).unwrap();
+    let pass = server.pass(owner(1), Role::Lead { repo: 0 }).unwrap();
     let token = token_in(&pass.attach().config);
     assert_eq!(token.len(), 64);
 
@@ -90,7 +92,14 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
     let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
     assert_eq!(post(port, &token, note).0, 202);
     let (_, reply) = post(port, &token, &rpc("tools/list", json!({})));
-    assert_eq!(reply["result"]["tools"][0]["name"], "whoami");
+    // A lead is not shown `report_done`.
+    let names: Vec<_> = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["whoami", "send", "check_mail", "ask"]);
 
     let (_, reply) = post(port, &token, &rpc("tools/call", json!({"name": "whoami"})));
     assert_eq!(reply["result"]["isError"], false);
@@ -151,6 +160,19 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
 }
 
 #[test]
+fn the_repo_servers_are_a_second_file_that_goes_with_the_turn() {
+    let folder = folder("project");
+    let (server, _listener) = Server::bind(folder.clone()).unwrap();
+    let mut pass = server.pass(owner(1), Role::Lead { repo: 0 }).unwrap();
+    pass.add_project("{}").unwrap();
+    let project = pass.attach().project.unwrap();
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), "{}");
+    drop(pass);
+    assert!(!project.exists());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn files_a_crash_left_are_removed_at_the_start() {
     let folder = folder("leftover");
     std::fs::create_dir_all(&folder).unwrap();
@@ -166,7 +188,7 @@ fn files_a_crash_left_are_removed_at_the_start() {
 fn a_token_is_never_printed() {
     let folder = folder("secret");
     let (server, _listener) = Server::bind(folder.clone()).unwrap();
-    let pass = server.pass(owner(1)).unwrap();
+    let pass = server.pass(owner(1), Role::Lead { repo: 0 }).unwrap();
     let attach = pass.attach();
     let token = token_in(&attach.config);
     assert!(!format!("{attach:?}").contains(&token));
@@ -183,7 +205,13 @@ fn the_who_may_call_table() {
     let lead = Role::Lead { repo: 0 };
     let worker = Role::Worker { repo: 0, card: 1 };
     // tool, orchestrator, team lead, worker
-    let rows = [(Tool::Whoami, true, true, true)];
+    let rows = [
+        (Tool::Whoami, true, true, true),
+        (Tool::Send, true, true, true),
+        (Tool::ReportDone, false, false, true),
+        (Tool::CheckMail, true, true, true),
+        (Tool::Ask, true, true, true),
+    ];
     assert_eq!(rows.len(), Tool::ALL.len());
     for (tool, by_chief, by_lead, by_worker) in rows {
         for (role, wanted) in [(&chief, by_chief), (&lead, by_lead), (&worker, by_worker)] {
@@ -217,6 +245,7 @@ fn start(app: &mut App, id: AgentId) -> Secret {
     app.state.projects[0].deliver(id, "user", "go");
     let _ = app.after_change(0);
     let number = app.turns[&(0, id)].number;
+    let _ = app.on_run(0, id, number, RunEvent::Tools(true));
     let server = app.mcp.as_ref().unwrap();
     let config = server
         .folder
@@ -225,7 +254,7 @@ fn start(app: &mut App, id: AgentId) -> Secret {
 }
 
 fn ask(app: &mut App, token: &Secret, arguments: Value) -> Result<String, String> {
-    let (call, mut answer) = Call::new(token.clone(), Tool::Whoami, arguments);
+    let (call, mut answer) = Call::new(token.clone(), "1".to_owned(), Tool::Whoami, arguments);
     let _ = app.update(Message::Mcp(call));
     answer.try_recv().unwrap().expect("an answer")
 }
@@ -279,7 +308,7 @@ fn a_call_that_waits_while_the_user_presses_stop_is_refused() {
     let name = format!("{}-{number}.json", std::process::id());
     let config = app.mcp.as_ref().unwrap().folder.join(name);
     // It passed the door and now waits for the app.
-    let (call, mut answer) = Call::new(token.clone(), Tool::Whoami, json!({}));
+    let (call, mut answer) = Call::new(token.clone(), "1".to_owned(), Tool::Whoami, json!({}));
     let _ = app.update(Message::Stop(chief));
     assert_eq!(app.mcp.as_ref().unwrap().owner(&token), None);
     assert!(!config.exists());
@@ -295,18 +324,395 @@ fn the_token_ends_with_the_turn_and_a_late_call_is_dropped() {
     let chief = app.state.projects[0].chief().unwrap().id;
     let token = start(&mut app, chief);
     // The caller gave up: nothing is carried out.
-    let (call, answer) = Call::new(token.clone(), Tool::Whoami, json!({}));
+    let (call, answer) = Call::new(token.clone(), "1".to_owned(), Tool::Whoami, json!({}));
     drop(answer);
     assert!(call.take_reply().is_none());
 
     let number = app.turns[&(0, chief)].number;
-    let _ = app.on_run(
-        0,
-        chief,
-        number,
-        crate::runner::RunEvent::Finished { error: None },
-    );
+    let _ = app.on_run(0, chief, number, RunEvent::Finished { error: None });
     assert_eq!(app.mcp.as_ref().unwrap().owner(&token), None);
     assert!(ask(&mut app, &token, json!({})).is_err());
     let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Calls a tool with a request id of its own.
+fn tool(
+    app: &mut App,
+    token: &Secret,
+    id: &str,
+    tool: Tool,
+    arguments: Value,
+) -> Result<String, String> {
+    let (call, mut answer) = Call::new(token.clone(), id.to_owned(), tool, arguments);
+    let _ = app.update(Message::Mcp(call));
+    answer.try_recv().unwrap().expect("an answer")
+}
+
+/// The lead of the first repo, a worker of it, and the worker's card.
+fn team(app: &mut App) -> (AgentId, AgentId, u64) {
+    for item in &mut app.state.projects[0].cards {
+        item.done = false;
+        item.finished = None;
+    }
+    let project = &app.state.projects[0];
+    let lead = project.lead_of(0).unwrap().id;
+    let (worker, card) = project
+        .agents
+        .iter()
+        .filter(|a| !project.archived(a))
+        .find_map(|a| match a.role {
+            Role::Worker { repo: 0, card } => Some((a.id, card)),
+            _ => None,
+        })
+        .unwrap();
+    (lead, worker, card)
+}
+
+/// How often the agent's chat has a line containing `text`.
+fn told(app: &App, id: AgentId, text: &str) -> usize {
+    let agent = app.state.projects[0].agent(id).unwrap();
+    let entries = agent.transcript.iter();
+    entries.filter(|e| e.text.contains(text)).count()
+}
+
+fn done(app: &App, card: u64) -> bool {
+    let cards = &app.state.projects[0].cards;
+    cards.iter().find(|c| c.id == card).unwrap().done
+}
+
+fn end(app: &mut App, id: AgentId, reply: &str) {
+    let number = app.turns[&(0, id)].number;
+    let _ = app.on_run(0, id, number, RunEvent::Text(reply.to_owned()));
+    let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
+}
+
+fn name(app: &App, id: AgentId) -> String {
+    app.state.projects[0].agent(id).unwrap().name.clone()
+}
+
+#[test]
+fn send_delivers_at_once_and_a_repeated_request_only_once() {
+    let (mut app, folder) = app("send");
+    let (lead, worker, _) = team(&mut app);
+    let to = name(&app, lead);
+    let token = start(&mut app, worker);
+    let message = json!({"to": to, "text": "status-4711"});
+    for _ in 0..2 {
+        let answer = tool(&mut app, &token, "1", Tool::Send, message.clone());
+        assert_eq!(answer.unwrap(), "Done.");
+    }
+    assert_eq!(told(&app, lead, "status-4711"), 1);
+    // Another request with the same words is another message.
+    assert!(tool(&mut app, &token, "2", Tool::Send, message).is_ok());
+    assert_eq!(told(&app, lead, "status-4711"), 2);
+
+    // Refused in the same turn, with the reason.
+    for (arguments, reason) in [
+        (json!({"to": to}), "`text` is missing."),
+        (json!({"to": to, "text": 5}), "`text` must be text."),
+        (
+            json!({"to": to, "text": "x", "from": "chief"}),
+            "no argument `from`",
+        ),
+        (
+            json!({"to": "worker:999", "text": "x"}),
+            "There is no agent",
+        ),
+    ] {
+        let why = tool(&mut app, &token, "3", Tool::Send, arguments).unwrap_err();
+        assert!(why.contains(reason), "{why}");
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn report_done_finishes_the_card_once() {
+    let (mut app, folder) = app("done");
+    let (lead, worker, card) = team(&mut app);
+    let token = start(&mut app, worker);
+    let report = json!({"outcome": "success", "did": "did-4711", "left": "nothing"});
+    let first = tool(&mut app, &token, "1", Tool::ReportDone, report.clone());
+    assert_eq!(first.unwrap(), "Done.");
+    let second = tool(&mut app, &token, "2", Tool::ReportDone, report);
+    assert_eq!(second.unwrap(), "Already recorded.");
+    assert!(done(&app, card));
+    assert_eq!(told(&app, lead, "did-4711\nLeft: nothing"), 1);
+
+    let token = start(&mut app, lead);
+    let report = json!({"outcome": "success", "did": "x"});
+    let why = tool(&mut app, &token, "3", Tool::ReportDone, report).unwrap_err();
+    assert_eq!(why, "Only workers use `done`.");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn with_tools_connected_the_block_does_not_tell_or_finish() {
+    let (mut app, folder) = app("block");
+    let (lead, worker, card) = team(&mut app);
+    let to = name(&app, lead);
+    let block = format!(
+        "```sugento\n[{{\"do\":\"tell\",\"to\":\"{to}\",\"text\":\"block-4711\"}},{{\"do\":\"done\"}}]\n```"
+    );
+    start(&mut app, worker);
+    end(&mut app, worker, &block);
+    assert_eq!(told(&app, lead, "block-4711"), 0);
+    assert!(!done(&app, card));
+    // It is woken to use the tools, but only once in a row.
+    assert!(app.turns.contains_key(&(0, worker)));
+    let number = app.turns[&(0, worker)].number;
+    let _ = app.on_run(0, worker, number, RunEvent::Tools(true));
+    end(&mut app, worker, &block);
+    assert!(!app.turns.contains_key(&(0, worker)));
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(
+        agent
+            .transcript
+            .iter()
+            .any(|e| e.who == Who::System && e.text == crate::NOT_BY_BLOCK)
+    );
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn without_a_connection_the_block_works_and_tools_are_refused() {
+    let (mut app, folder) = app("down");
+    let (lead, worker, _) = team(&mut app);
+    let to = name(&app, lead);
+    let token = start(&mut app, worker);
+    let number = app.turns[&(0, worker)].number;
+    let _ = app.on_run(0, worker, number, RunEvent::Tools(false));
+    assert!(app.notice.as_ref().unwrap().contains("did not connect"));
+    let message = json!({"to": to, "text": "tool-4711"});
+    let why = tool(&mut app, &token, "1", Tool::Send, message).unwrap_err();
+    assert!(why.contains("not connected"), "{why}");
+    let block =
+        format!("```sugento\n[{{\"do\":\"tell\",\"to\":\"{to}\",\"text\":\"block-4711\"}}]\n```");
+    end(&mut app, worker, &block);
+    assert_eq!(told(&app, lead, "block-4711"), 1);
+    assert_eq!(told(&app, lead, "tool-4711"), 0);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn check_mail_hands_over_waiting_messages_once() {
+    let (mut app, folder) = app("mail");
+    let (_, worker, _) = team(&mut app);
+    let token = start(&mut app, worker);
+    let none = tool(&mut app, &token, "1", Tool::CheckMail, json!({}));
+    assert_eq!(none.unwrap(), "No new messages.");
+    app.state.projects[0].deliver(worker, "user", "mail-4711");
+    // A repeat of the request gets the same answer.
+    for _ in 0..2 {
+        let read = tool(&mut app, &token, "2", Tool::CheckMail, json!({}));
+        assert_eq!(read.unwrap(), "[from user] mail-4711");
+    }
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(agent.inbox.is_empty());
+    assert!(agent.heard_from("user").is_some());
+    // A limit gives the message back for the retry.
+    let number = app.turns[&(0, worker)].number;
+    let error = Some("usage limit reached, resets in 1 hour".to_owned());
+    let _ = app.on_run(0, worker, number, RunEvent::Finished { error });
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(agent.inbox.iter().any(|m| m.contains("mail-4711")));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn ask_returns_at_once_and_cannot_flood() {
+    let (mut app, folder) = app("ask");
+    let (_, worker, _) = team(&mut app);
+    let token = start(&mut app, worker);
+    let question = json!({"question": "which\u{202E} one?", "options": ["a", "b"]});
+    let asked = tool(&mut app, &token, "1", Tool::Ask, question.clone());
+    assert!(asked.unwrap().starts_with("Asked."));
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    let (entry, kept) = crate::question::pending(agent).unwrap();
+    assert_eq!(crate::question::text(entry), "which one?");
+    assert_eq!(kept.options, ["a", "b"]);
+    assert!(agent.needs_user);
+    let why = tool(&mut app, &token, "2", Tool::Ask, question).unwrap_err();
+    assert!(why.contains("already asked"), "{why}");
+    for id in ["3", "4"] {
+        let other = json!({"question": id});
+        assert!(tool(&mut app, &token, id, Tool::Ask, other).is_ok());
+    }
+    let why = tool(&mut app, &token, "5", Tool::Ask, json!({"question": "x"})).unwrap_err();
+    assert!(why.contains("3 questions"), "{why}");
+    let bad = json!({"question": "x", "options": "a"});
+    let why = tool(&mut app, &token, "6", Tool::Ask, bad).unwrap_err();
+    assert!(why.contains("`options`"), "{why}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_reused_request_id_with_other_words_is_a_new_message() {
+    let (mut app, folder) = app("reused");
+    let (lead, worker, _) = team(&mut app);
+    let to = name(&app, lead);
+    let token = start(&mut app, worker);
+    for text in ["first-4711", "second-4711"] {
+        let message = json!({"to": to, "text": text});
+        assert!(tool(&mut app, &token, "1", Tool::Send, message).is_ok());
+        assert_eq!(told(&app, lead, text), 1);
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_block_message_no_tool_sent_is_not_dropped_silently() {
+    let (mut app, folder) = app("other");
+    let (lead, worker, _) = team(&mut app);
+    let to = name(&app, lead);
+    let block = |text: &str| {
+        format!("```sugento\n[{{\"do\":\"tell\",\"to\":\"{to}\",\"text\":\"{text}\"}}]\n```")
+    };
+    for (text, woken) in [("same-4711", false), ("other-4711", true)] {
+        let token = start(&mut app, worker);
+        let message = json!({"to": to, "text": "same-4711"});
+        assert!(tool(&mut app, &token, text, Tool::Send, message).is_ok());
+        end(&mut app, worker, &block(text));
+        assert_eq!(app.turns.contains_key(&(0, worker)), woken, "{text}");
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn send_refuses_a_closed_target_and_a_body_over_the_cap() {
+    let (mut app, folder) = app("limits");
+    let (lead, worker, card) = team(&mut app);
+    let own = name(&app, worker);
+    let to = name(&app, lead);
+    let token = start(&mut app, worker);
+    let message = json!({"to": own, "text": "self-4711"});
+    assert!(tool(&mut app, &token, "1", Tool::Send, message).is_err());
+    assert_eq!(told(&app, worker, "self-4711"), 0);
+
+    // Large, but under the cap of the door: delivered whole.
+    let long = "a".repeat(200_000);
+    let message = json!({"to": to, "text": long});
+    assert!(tool(&mut app, &token, "2", Tool::Send, message).is_ok());
+    assert_eq!(told(&app, lead, &long), 1);
+
+    // Over it, the door refuses the request before the app sees it.
+    let other = start(&mut app, lead);
+    let cards = &mut app.state.projects[0].cards;
+    cards.iter_mut().find(|c| c.id == card).unwrap().closed = true;
+    let message = json!({"to": own, "text": "closed-4711"});
+    let why = tool(&mut app, &other, "3", Tool::Send, message).unwrap_err();
+    assert!(why.contains("folder was removed"), "{why}");
+
+    let (server, listener) = Server::bind(folder.join("door")).unwrap();
+    let pass = server.pass(owner(1), Role::Lead { repo: 0 }).unwrap();
+    serving(&server, listener);
+    let body = rpc(
+        "tools/call",
+        json!({"name": "send", "arguments": {"to": to, "text": "a".repeat(MAX_BODY)}}),
+    );
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\
+         Content-Length: {}\r\n\r\n",
+        server.port,
+        token_in(&pass.attach().config),
+        body.len()
+    );
+    assert_eq!(send(server.port, &head).0, 413);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn mail_read_in_a_turn_survives_a_failure_a_restart_and_a_stop() {
+    let (mut app, folder) = app("keep");
+    let (lead, worker, _) = team(&mut app);
+    let waiting = |app: &App| {
+        let agent = app.state.projects[0].agent(worker).unwrap();
+        let lines = agent.inbox.iter().chain(&agent.notes);
+        lines.filter(|m| m.contains("kept-4711")).count()
+    };
+    let read = |app: &mut App| {
+        let token = start(app, worker);
+        app.state.projects[0].deliver(worker, "user", "kept-4711");
+        // Another agent does not see it.
+        let other = start(app, lead);
+        let theirs = tool(app, &other, "1", Tool::CheckMail, json!({}));
+        assert!(!theirs.unwrap().contains("kept-4711"));
+        let mine = tool(app, &token, "1", Tool::CheckMail, json!({}));
+        assert!(mine.unwrap().contains("kept-4711"));
+    };
+    read(&mut app);
+    let number = app.turns[&(0, worker)].number;
+    let error = Some("boom".to_owned());
+    let _ = app.on_run(0, worker, number, RunEvent::Finished { error });
+    assert_eq!(waiting(&app), 1);
+
+    // Saved with the state, and waiting again after the app restarts.
+    let (mut app, other_folder) = self::app("keep-restart");
+    team(&mut app);
+    read(&mut app);
+    let saved = serde_json::to_string(&app.state).unwrap();
+    app.state = serde_json::from_str(&saved).unwrap();
+    app.turns.clear();
+    let _ = app.restart_cut_turns();
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    let told = agent.reading.iter().chain(&agent.inbox).chain(&agent.notes);
+    let sent = agent
+        .unsent
+        .iter()
+        .flat_map(|(notes, mail)| notes.iter().chain(mail));
+    assert_eq!(
+        told.chain(sent).filter(|m| m.contains("kept-4711")).count(),
+        1
+    );
+
+    // A turn that ends well is the end of it.
+    let (mut app, third) = self::app("keep-done");
+    team(&mut app);
+    read(&mut app);
+    end(&mut app, worker, "ok");
+    assert_eq!(waiting(&app), 0);
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(agent.reading.is_empty());
+    for folder in [folder, other_folder, third] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[test]
+fn ask_refuses_an_empty_or_endless_question_and_a_stopped_agent() {
+    let (mut app, folder) = app("badask");
+    let (_, worker, _) = team(&mut app);
+    let token = start(&mut app, worker);
+    for question in [
+        json!({"question": "\u{202E}\u{200B}"}),
+        json!({"question": "x".repeat(4001)}),
+        json!({"question": "x", "options": vec!["o"; 9]}),
+    ] {
+        assert!(tool(&mut app, &token, "1", Tool::Ask, question).is_err());
+    }
+    let project = &mut app.state.projects[0];
+    project.agent_mut(worker).unwrap().stopped_by_user = true;
+    let why = tool(&mut app, &token, "2", Tool::Ask, json!({"question": "q"})).unwrap_err();
+    assert!(why.contains("stopped"), "{why}");
+    let agent = app.state.projects[0].agent(worker).unwrap();
+    assert!(crate::question::pending(agent).is_none());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_worker_gets_the_repo_servers_unless_the_project_says_sugento_only() {
+    for only in [false, true] {
+        let (mut app, folder) = app(if only { "only" } else { "repo" });
+        let (_, worker, _) = team(&mut app);
+        let repo = folder.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let file = r#"{"mcpServers": {"db": {"command": "x"}}}"#;
+        std::fs::write(repo.join(".mcp.json"), file).unwrap();
+        let project = &mut app.state.projects[0];
+        project.full_access = true;
+        project.sugento_tools_only = only;
+        project.repos[0].path = repo.clone();
+        let _ = start(&mut app, worker);
+        assert_eq!(app.mcp_asks.contains_key(&repo), !only);
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }
