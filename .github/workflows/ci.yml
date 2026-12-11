@@ -28,11 +28,12 @@ jobs:
       - run: cargo test
       # The test-only switch must not exist in a release build.
       - name: Release build has no test switch
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           cargo build --release
-          if grep -a -q -- '--check-worktree' target/release/sugento; then echo "release build contains --check-worktree"; exit 1; fi
+          exe=$(ls target/release/sugento.exe target/release/sugento 2>/dev/null | head -1)
+          test -n "$exe" || { echo "no release binary"; exit 1; }
+          if grep -a -q -- '--check-worktree' "$exe"; then echo "release build contains --check-worktree"; exit 1; fi
       # Opens a real window, so it is ignored by plain cargo test.
       - name: Second instance test
         if: runner.os == 'Windows'
