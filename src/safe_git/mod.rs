@@ -58,6 +58,16 @@
 //!   edit) it shows modified in the app's own `git status`, so keep keeps that
 //!   worktree (it never reads pointer-versus-content as "no work").
 //! - pager and editor: off.
+//! - fail closed: a config read, `rev-parse` or `ls-files` that fails in a
+//!   repo refuses the call (a folder that is no repo, such as a `git init`
+//!   target, has nothing to read).
+//! - keep always keeps a worktree whose remote is a local path: network calls
+//!   to local paths are refused, so the answer is "unknown". `.envrc` and
+//!   Claude plugins the user enabled (#246) are not covered here.
+//! - the LFS filter is off for the app's own calls, so a `git add` made by the
+//!   app would store LFS-tracked files as raw bytes. Today the app stages only
+//!   its own new `README.md` (`add_repo`); a test fails on any other app-side
+//!   `add`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -181,15 +191,45 @@ fn hooks_dir() -> PathBuf {
     .clone()
 }
 
-/// Makes `dir` empty and private, but only when it is a real folder: a link is
-/// refused before anything is changed through it.
+/// Makes `dir` empty and private, but only when it is a real folder that is
+/// ours: a link or somebody else's folder is refused before anything in it is
+/// removed or changed.
 fn use_if_ours(dir: &Path) -> bool {
+    use_if_ours_checked(dir, owned_by_me)
+}
+
+fn use_if_ours_checked(dir: &Path, mine: impl Fn(&Path) -> bool) -> bool {
     let is_link = std::fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir());
-    if is_link {
+    if is_link || !mine(dir) {
         return false;
     }
     make_empty_private(dir);
     owned_and_private(dir)
+}
+
+/// Does `dir` not exist yet, or belong to this user? Nothing is written into
+/// it: the user id comes from a file made in the temp folder.
+fn owned_by_me(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let probe = std::env::temp_dir().join(format!(".sugento-owner-{}", std::process::id()));
+        let Ok(file) = std::fs::File::create(&probe) else {
+            return false;
+        };
+        let mine = file.metadata().map(|m| m.uid()).ok();
+        let _ = std::fs::remove_file(&probe);
+        mine == Some(meta.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows: the rights are set by `make_empty_private`.
+        let _ = meta;
+        true
+    }
 }
 
 /// A new folder that did not exist before, made by this process.
@@ -472,33 +512,53 @@ fn collect(
     seen: &mut u32,
     all: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
-    let ask = |args: &[&str]| {
+    // `Err` is the stderr text of a failed read.
+    let ask = |args: &[&str]| -> Result<Vec<u8>, String> {
         let mut command = Command::new("git");
         // Old git ignores the environment form: the settings go in as `-c`
         // here too, so a repo's fsmonitor does not run during these reads.
         if !env_ok && !add_c(&mut command, setup) {
-            return None;
+            return Err("keys with an equals sign on old git".to_owned());
         }
         command.args(args).current_dir(folder);
         setup.apply(&mut command);
-        command
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| out.stdout)
+        // The message is matched below: no translation.
+        command.env("LC_ALL", "C").env("LANGUAGE", "C");
+        let out = command.output().map_err(|error| error.to_string())?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    // A folder that is no repo (a new `git init` or `clone` target) has
+    // nothing to read. Any other failed read refuses the call: fail closed.
+    let common = match ask(&["rev-parse", "--git-common-dir"]) {
+        Ok(out) => folder.join(String::from_utf8_lossy(&out).trim()),
+        Err(text) if text.contains("not a git repository") => return Ok(()),
+        Err(text) => return Err(format!("git could not read the repo: {text}")),
     };
     let mut direct: Vec<(String, String)> = Vec::new();
-    for scope in ["--local", "--worktree"] {
+    let read = |scope: &str| {
         let args = ["config", "-z", "--includes", scope, "--list"];
-        if let Some(out) = ask(&args) {
-            direct.extend(parse_entries(&out));
-        }
+        ask(&args).map_err(|text| format!("config could not be read: {text}"))
+    };
+    direct.extend(parse_entries(&read("--local")?));
+    // `--worktree` fails (git says so) unless the extension is on; without it
+    // the worktree's config is the repo's own, already read.
+    let worktree_config = direct.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("extensions.worktreeconfig")
+            && matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "yes" | "on" | "1"
+            )
+    });
+    if worktree_config {
+        direct.extend(parse_entries(&read("--worktree")?));
     }
     // The files named by `include.path` and `includeIf.*.path`, whatever
     // their condition says here (it may be true where git runs).
-    let base = ask(&["rev-parse", "--git-common-dir"])
-        .map(|out| folder.join(String::from_utf8_lossy(&out).trim()))
-        .unwrap_or_else(|| folder.join(".git"));
+    let base = common;
     let mut files: Vec<(PathBuf, u32)> = include_targets(&direct, &base)
         .into_iter()
         .map(|file| (file, 0))
@@ -516,7 +576,7 @@ fn collect(
             // Git ignores an include that is not there.
             continue;
         }
-        let Some(out) = ask(&["config", "-f", &file.to_string_lossy(), "-z", "--list"]) else {
+        let Ok(out) = ask(&["config", "-f", &file.to_string_lossy(), "-z", "--list"]) else {
             return Err(format!("config include {} cannot be read", file.display()));
         };
         let inner = parse_entries(&out);
@@ -531,8 +591,11 @@ fn collect(
     all.extend(direct);
     // A status that looks inside submodules runs git in every gitlink of the
     // index, with or without a `.gitmodules` entry.
-    let Some(listing) = ask(&["ls-files", "-z", "--stage"]) else {
-        return Ok(());
+    let listing = match ask(&["ls-files", "-z", "--stage"]) {
+        Ok(out) => out,
+        // A bare repo has no index and no work tree: nothing to list.
+        Err(text) if text.contains("must be run in a work tree") => return Ok(()),
+        Err(text) => return Err(format!("the index could not be listed: {text}")),
     };
     for entry in listing.split(|byte| *byte == 0) {
         let entry = String::from_utf8_lossy(entry);

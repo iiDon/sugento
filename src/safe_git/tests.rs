@@ -895,23 +895,28 @@ fn only_this_folder_starts_git_or_gh() {
             }
             // A program that comes from a variable could be git or gh: only
             // these files do it, and `setup.rs` sends git through the helper.
+            let rel = path
+                .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             let by_name = [
                 "setup.rs",
                 "update.rs",
                 "main.rs",
-                "leftovers.rs",
+                "runner/leftovers.rs",
+                "mcp/tests.rs",
                 "add_repo.rs",
-                "tests.rs",
             ];
             let hidden = text.lines().any(|line| {
                 line.contains("Command::new(")
                     && !line.contains("Command::new(\"")
                     && !line.contains("Command::new(\\\"")
             });
-            if hidden && !by_name.contains(&name.as_str()) {
+            if hidden && !by_name.contains(&rel.as_str()) {
                 bad("Command::new with a variable program");
             }
-            if name == "setup.rs"
+            if rel == "setup.rs"
                 && !(text.contains("safe_git::command") && text.contains("safe_git::gh"))
             {
                 bad("setup.rs must start git and gh through safe_git");
@@ -1464,8 +1469,12 @@ fn a_broken_include_fails_the_call_and_a_missing_one_is_ignored() {
     let dir = fx.dir.join("broken.cfg");
     std::fs::write(&dir, "[broken\n\tx = \n").unwrap();
     fx.append_config(&format!("[include]\n\tpath = {}\n", slashes(&dir)));
-    // Git itself fails on it, so nothing runs and nothing is read as clean.
-    let status = hardened(&fx.repo, false)
+    // Git itself fails on it, so nothing runs and nothing is read as clean:
+    // the app's call is refused too.
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    assert!(read_local(&fx.repo, &User::default(), &hooks, true).is_err());
+    let status = control(&fx.repo)
         .args(["status", "--porcelain"])
         .env("GIT_CONFIG_GLOBAL", NULL)
         .output()
@@ -1493,4 +1502,96 @@ fn include_targets_are_resolved_from_the_file_that_names_them() {
     assert_eq!(got[0], Path::new("/repo/.git").join("../x.cfg"));
     assert_eq!(got[1], Path::new("/abs/y.cfg"));
     assert_eq!(got.len(), 2);
+}
+
+/// The app's own calls run with the LFS filter off, so an app-side `git add`
+/// would store LFS-tracked files as raw bytes. Only `add_repo` stages, and
+/// only its own new `README.md`.
+#[test]
+fn only_add_repo_stages_and_only_its_readme() {
+    fn walk(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+                continue;
+            }
+            let rel = path.to_string_lossy().replace('\\', "/");
+            if path.extension().is_none_or(|e| e != "rs") || rel.contains("/safe_git/") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Only the app's own code: test modules sit after this marker.
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            let squeezed: String = code.split_whitespace().collect();
+            let adds = squeezed.matches("[\"add\"").count();
+            let readme = squeezed.matches("[\"add\",\"README.md\"]").count();
+            if adds != readme || (adds > 0 && !rel.ends_with("/add_repo.rs")) {
+                found.push(format!("{rel}: an app-side git add"));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Somebody else's folder must not be emptied before ownership is checked.
+#[test]
+fn a_hooks_folder_is_not_emptied_before_the_owner_is_checked() {
+    let dir = scratch("hookowner");
+    let theirs = dir.join("theirs");
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::write(theirs.join("precious"), "x").unwrap();
+    assert!(!use_if_ours_checked(&theirs, |_| false));
+    assert!(theirs.join("precious").exists(), "emptied before the check");
+    // Control: when it is ours, it is emptied.
+    assert!(use_if_ours_checked(&theirs, |_| true));
+    assert!(!theirs.join("precious").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read that fails inside a repo refuses the call; a folder that is no repo
+/// has nothing to read. Control: the same broken repo also fails under plain
+/// git, so no working call is lost.
+#[test]
+fn a_failed_read_in_a_repo_refuses_the_call() {
+    let user = User::default();
+    let fx = fixture("failclosed");
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    assert!(read_local(&fx.repo, &user, &hooks, true).is_ok());
+    // A broken index: `ls-files` fails.
+    std::fs::write(fx.repo.join(".git").join("index"), "garbage").unwrap();
+    assert!(read_local(&fx.repo, &user, &hooks, true).is_err());
+    let plain = control(&fx.repo)
+        .args(["ls-files", "--stage"])
+        .output()
+        .unwrap();
+    assert!(!plain.status.success());
+    // A broken config: `config --list` fails.
+    let fx2 = fixture("failclosed2");
+    fx2.append_config(
+        "[core
+	broken
+",
+    );
+    assert!(read_local(&fx2.repo, &user, &hooks, true).is_err());
+    assert!(
+        !control(&fx2.repo)
+            .args(["status"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // No repo at all: nothing to read, the call goes on.
+    let bare = fx.dir.join("not-a-repo");
+    std::fs::create_dir(&bare).unwrap();
+    assert!(read_local(&bare, &user, &hooks, true).is_ok());
+    let _ = std::fs::remove_dir_all(&fx.dir);
+    let _ = std::fs::remove_dir_all(&fx2.dir);
 }
