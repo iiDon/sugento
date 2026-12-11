@@ -34,6 +34,8 @@ pub fn view<'a>(
             .size(size)
             .color(color)
             .shaping(text::Shaping::Advanced)
+            // A word with no spaces breaks at the edge instead of running out.
+            .wrapping(text::Wrapping::WordOrGlyph)
     };
     let mut all = column![
         row![
@@ -42,7 +44,9 @@ pub fn view<'a>(
             copy_button(&entry.text),
         ]
         .align_y(Center),
-        words(short(&report.headline, HEADLINE).0, 14.0, TEXT).font(bold()),
+        words(short(&report.headline, HEADLINE).0, 14.0, TEXT)
+            .width(Fill)
+            .font(bold()),
     ]
     .spacing(7);
     let lines = Column::with_children(report.items.iter().map(|line| {
