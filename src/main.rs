@@ -1502,7 +1502,13 @@ impl App {
                     | Message::LaneScrolled(..)
                     | Message::TogglePane(_)
                     | Message::ToggleMap
+                    // Updating is about the app itself, so it works in the
+                    // demo too.
                     | Message::UpdateFound(_)
+                    | Message::CheckUpdate
+                    | Message::RefreshAll
+                    | Message::UpdateNow
+                    | Message::Updated(_)
                     | Message::Resized
                     | Message::ModelTool(..)
                     | Message::ModelSearch(_)
@@ -1574,9 +1580,7 @@ impl App {
                 }
                 // Look for a newer release soon after the start, and then
                 // every six hours.
-                if self.ticks % 650_000 == 90
-                    && (!self.demo || std::env::var_os("SUGENTO_UPDATE_TEST").is_some())
-                {
+                if self.ticks % 650_000 == 90 {
                     return Task::perform(
                         async {
                             tokio::task::spawn_blocking(update::check)
