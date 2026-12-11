@@ -1434,18 +1434,26 @@ fn queue_box<'a>(project: &'a Project) -> El<'a> {
     ] {
         for item in items {
             let after: Vec<String> = item.after.iter().map(|n| format!("#{n}")).collect();
-            let note = if item.waiting() && !after.is_empty() {
-                format!("after {}", after.join(", "))
-            } else {
-                String::new()
+            let why = item
+                .waiting()
+                .then(|| crate::queue::blocked(project, item))
+                .flatten();
+            let (name, color, note) = match why {
+                Some(why) => ("Blocked", RED, format!("Blocked: {why}")),
+                None if item.waiting() && !after.is_empty() => {
+                    (name, color, format!("after {}", after.join(", ")))
+                }
+                None => (name, color, String::new()),
             };
+            let mut about =
+                column![text(format!("#{} {}", item.issue, item.title)).size(13)].spacing(2);
+            if !note.is_empty() {
+                about = about.push(text(note).size(12).color(MUTED));
+            }
             list = list.push(
                 row![
                     container(pill(name.to_owned(), color)).width(90),
-                    text(format!("#{} {}", item.issue, item.title))
-                        .size(13)
-                        .width(Fill),
-                    text(note).size(12).color(MUTED),
+                    about.width(Fill),
                 ]
                 .spacing(8)
                 .align_y(Center),

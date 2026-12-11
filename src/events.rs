@@ -21,6 +21,11 @@ pub enum Event {
     NoPr {
         worker: String,
     },
+    /// A queued task that can never start as things are.
+    Blocked {
+        issue: u64,
+        reason: String,
+    },
     // Sent by the usage limit handling (#55), which is not on main yet.
     #[allow(dead_code)]
     Paused {
@@ -40,6 +45,9 @@ impl Event {
                 format!("PR #{number}: checks still fail after {tries} fix tries")
             }
             Event::NoPr { worker } => format!("{worker} ended its turn without a PR"),
+            Event::Blocked { issue, reason } => format!(
+                "Queued task #{issue} is blocked: {reason}. Queue it again to change what it comes after."
+            ),
             Event::Paused { worker } => format!("{worker} is paused by a usage limit"),
             Event::Resumed { worker } => format!("{worker} resumed after a usage limit"),
         }
@@ -66,6 +74,14 @@ pub fn receivers(project: &Project, repo: usize) -> Vec<AgentId> {
         .flatten()
         .map(|a| a.id)
         .collect()
+}
+
+/// Delivers an event with no card to the repo's lead only. The caller sees
+/// to it that it is told once.
+pub fn tell_lead(project: &mut Project, repo: usize, event: &Event) {
+    if let Some(id) = project.lead_of(repo).map(|a| a.id) {
+        project.deliver(id, "system", &event.message());
+    }
 }
 
 /// Delivers a card's event, unless it was already told.

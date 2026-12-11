@@ -245,6 +245,38 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             fix_attempts: 3,
         });
     }
+    // The Plan page's queue: running, waiting, blocked and done.
+    let item = |issue: u64, title: &str| crate::queue::Item {
+        issue,
+        title: title.to_owned(),
+        ..Default::default()
+    };
+    // These two do not ship by themselves while the demo plays.
+    for card in project.cards.iter().skip(1).take(2) {
+        project.queue.push(crate::queue::Item {
+            card: Some(card.id),
+            ..item(card.issue.unwrap_or_default(), &card.title)
+        });
+    }
+    let first = project.queue[0].issue;
+    project.queue.extend([
+        crate::queue::Item {
+            merged: true,
+            ..item(98, "Gift card model")
+        },
+        crate::queue::Item {
+            after: vec![first],
+            ..item(140, "Gift card receipt email")
+        },
+        crate::queue::Item {
+            after: vec![142],
+            ..item(141, "Gift card refunds")
+        },
+        crate::queue::Item {
+            cancelled: true,
+            ..item(142, "Refund rules")
+        },
+    ]);
     // Two more projects for the sidebar, each with its own repos and a
     // few tasks of the first one.
     let side = |name: &str, repos: [&str; 2], keep: usize| {

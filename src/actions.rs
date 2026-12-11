@@ -4,6 +4,7 @@
 //! list of actions. The app reads the block and carries the actions out.
 
 use serde::Deserialize;
+use serde_json::Value;
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -80,7 +81,8 @@ pub fn strip(text: &str) -> String {
     split(text).0
 }
 
-/// All actions in a reply, plus a note for each block that could not be read.
+/// All actions in a reply, plus a note for each block or action that could
+/// not be read. A bad action does not stop the others.
 pub fn parse(text: &str) -> (Vec<Action>, Vec<String>) {
     let mut actions = Vec::new();
     let mut errors = Vec::new();
@@ -88,12 +90,24 @@ pub fn parse(text: &str) -> (Vec<Action>, Vec<String>) {
         if block.is_empty() {
             continue;
         }
-        if let Ok(list) = serde_json::from_str::<Vec<Action>>(&block) {
-            actions.extend(list);
-        } else {
-            match serde_json::from_str::<Action>(&block) {
-                Ok(one) => actions.push(one),
-                Err(error) => errors.push(error.to_string()),
+        let list = match serde_json::from_str::<Value>(&block) {
+            Ok(Value::Array(list)) => list,
+            Ok(one) => vec![one],
+            Err(error) => {
+                errors.push(format!(
+                    "Your last action block was not valid JSON ({error}). Nothing in it was done."
+                ));
+                continue;
+            }
+        };
+        for (index, value) in list.into_iter().enumerate() {
+            let kind = value["do"].as_str().unwrap_or("?").to_owned();
+            match serde_json::from_value::<Action>(value) {
+                Ok(action) => actions.push(action),
+                Err(error) => errors.push(format!(
+                    "Action {} (`{kind}`) in your last block was skipped: {error}. The others were done.",
+                    index + 1
+                )),
             }
         }
     }
@@ -130,6 +144,16 @@ mod tests {
                 after: vec![5, 6],
             }]
         );
+    }
+
+    #[test]
+    fn a_bad_action_does_not_drop_the_others() {
+        let reply = "```sugento\n[{\"do\":\"queue\",\"title\":\"a\",\"task\":\"x\",\"issue\":1},{\"do\":\"queue\",\"title\":\"b\",\"task\":\"x\"},{\"do\":\"report\",\"text\":\"r\"}]\n```";
+        let (actions, errors) = parse(reply);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("Action 2 (`queue`)"));
+        assert!(errors[0].contains("issue"));
     }
 
     #[test]

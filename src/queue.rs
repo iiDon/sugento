@@ -1,8 +1,11 @@
 //! The task queue: a lead plans its tasks once, and the app starts each one
 //! when it may. Tasks are known by their GitHub issue number, per repo.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
+use crate::events::{self, Event};
 use crate::model::{Card, Project, Role};
 
 /// One planned task.
@@ -24,6 +27,8 @@ pub struct Item {
     pub merged: bool,
     /// The user cancelled it; it is never started.
     pub cancelled: bool,
+    /// Why it is blocked, as the lead was last told.
+    pub told: String,
 }
 
 impl Item {
@@ -110,7 +115,7 @@ pub fn ready(project: &Project) -> Vec<Item> {
     let running: Vec<Running> = project
         .cards
         .iter()
-        .filter(|card| !card.merged)
+        .filter(|card| live(project, card))
         .map(|card| Running {
             repo: card.repo,
             issue: card.issue,
@@ -122,7 +127,16 @@ pub fn ready(project: &Project) -> Vec<Item> {
                 .unwrap_or_default(),
         })
         .collect();
-    let merged: Vec<(usize, u64)> = project
+    next_to_start(
+        &project.queue,
+        &running,
+        &merged_issues(project),
+        &slots(project),
+    )
+}
+
+fn merged_issues(project: &Project) -> Vec<(usize, u64)> {
+    project
         .queue
         .iter()
         .filter(|item| item.merged)
@@ -134,8 +148,7 @@ pub fn ready(project: &Project) -> Vec<Item> {
                 .filter(|card| card.merged)
                 .filter_map(|card| Some((card.repo, card.issue?))),
         )
-        .collect();
-    next_to_start(&project.queue, &running, &merged, &slots(project))
+        .collect()
 }
 
 /// A worker holds a slot while it works, has mail, or its folder is being
@@ -148,8 +161,10 @@ fn slots(project: &Project) -> Slots {
             let Role::Worker { repo, card } = agent.role else {
                 return None;
             };
-            // A worker whose worktree failed never starts.
-            let failed = !agent.ready && project.cards.iter().any(|c| c.id == card && c.needs_user);
+            let failed = project
+                .cards
+                .iter()
+                .any(|c| c.id == card && setup_failed(project, c));
             let holds = agent.busy || !agent.ready || !agent.inbox.is_empty();
             (holds && !failed).then_some(repo)
         })
@@ -168,12 +183,22 @@ fn slots(project: &Project) -> Slots {
     }
 }
 
+/// The worker's worktree could not be made, so it never starts.
+fn setup_failed(project: &Project, card: &Card) -> bool {
+    card.needs_user && project.agent(card.worker).is_some_and(|a| !a.ready)
+}
+
+/// A card whose task is still going on.
+fn live(project: &Project, card: &Card) -> bool {
+    !card.merged && !setup_failed(project, card)
+}
+
 /// The card of the unmerged task for this issue, if there is one.
 pub fn live_card(project: &Project, repo: usize, issue: u64) -> Option<&Card> {
     project
         .cards
         .iter()
-        .find(|c| c.repo == repo && c.issue == Some(issue) && !c.merged)
+        .find(|c| c.repo == repo && c.issue == Some(issue) && live(project, c))
 }
 
 /// The refusal for an issue a worker already has.
@@ -250,12 +275,135 @@ pub fn merged(project: &mut Project, repo: usize, issue: u64, title: &str) {
     }
 }
 
-/// The user cancelled the task of this issue.
-pub fn cancel(project: &mut Project, repo: usize, issue: u64) {
+/// The user cancelled the task on this card. Cancelling a leftover card does
+/// not cancel an issue that another worker has now.
+pub fn cancel(project: &mut Project, card_id: u64) {
+    let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
+        return;
+    };
+    let Some(issue) = card.issue else {
+        return;
+    };
+    let (repo, title) = (card.repo, card.title.clone());
+    let replaced = project.cards.iter().any(|other| {
+        other.id != card_id
+            && other.repo == repo
+            && other.issue == Some(issue)
+            && live(project, other)
+    });
+    if replaced {
+        return;
+    }
+    let mut known = false;
     for item in &mut project.queue {
         if item.repo == repo && item.issue == issue {
             item.cancelled = true;
+            known = true;
         }
+    }
+    // Remembered also when it was never queued, to explain what waits on it.
+    if !known {
+        project.queue.push(Item {
+            repo,
+            issue,
+            title,
+            cancelled: true,
+            ..Item::default()
+        });
+    }
+}
+
+/// Why a waiting item can never start as things are, in plain words.
+pub fn blocked(project: &Project, item: &Item) -> Option<String> {
+    if item.repo >= project.repos.len() {
+        return Some("its repo is not in this project".to_owned());
+    }
+    if project.lead_of(item.repo).is_none() {
+        return Some("its repo has no team lead".to_owned());
+    }
+    let merged = merged_issues(project);
+    why(
+        project,
+        &merged,
+        item,
+        &mut vec![item.issue],
+        &mut HashSet::new(),
+    )
+}
+
+/// Follows the `after` issues. `chain` is the way here, to find cycles;
+/// `fine` holds the issues already checked.
+fn why(
+    project: &Project,
+    merged: &[(usize, u64)],
+    item: &Item,
+    chain: &mut Vec<u64>,
+    fine: &mut HashSet<u64>,
+) -> Option<String> {
+    for &issue in &item.after {
+        if fine.contains(&issue)
+            || merged.contains(&(item.repo, issue))
+            || live_card(project, item.repo, issue).is_some()
+        {
+            continue;
+        }
+        if let Some(at) = chain.iter().position(|n| *n == issue) {
+            let mut ring: Vec<String> = chain[at..].iter().map(|n| format!("#{n}")).collect();
+            ring.push(format!("#{issue}"));
+            return Some(format!(
+                "these tasks wait for each other: {}",
+                ring.join(" -> ")
+            ));
+        }
+        let Some(other) = project
+            .queue
+            .iter()
+            .find(|o| o.repo == item.repo && o.issue == issue)
+        else {
+            return Some(format!("#{issue} is not queued, running or merged"));
+        };
+        if other.cancelled {
+            return Some(format!("#{issue} was cancelled"));
+        }
+        if other.card.is_some() {
+            return Some(format!("the worker for #{issue} failed or was removed"));
+        }
+        chain.push(issue);
+        let inner = why(project, merged, other, chain, fine);
+        chain.pop();
+        if let Some(inner) = inner {
+            return Some(if inner.starts_with("these tasks") {
+                inner
+            } else {
+                format!("#{issue} is blocked, as {inner}")
+            });
+        }
+        fine.insert(issue);
+    }
+    None
+}
+
+/// Tells each lead, once, about a queued task that became blocked.
+pub fn report_blocked(project: &mut Project) {
+    for at in 0..project.queue.len() {
+        let item = &project.queue[at];
+        let reason = if item.waiting() {
+            blocked(project, item).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if reason == item.told {
+            continue;
+        }
+        let (repo, issue) = (item.repo, item.issue);
+        if !reason.is_empty() {
+            let event = Event::Blocked {
+                issue,
+                reason: reason.clone(),
+            };
+            events::tell_lead(project, repo, &event);
+        }
+        project.queue[at].told = reason;
     }
 }
 
@@ -358,6 +506,7 @@ mod tests {
     fn a_project_remembers_merged_and_cancelled_issues() {
         let mut project = crate::demo::state().projects.remove(0);
         project.cards.clear();
+        project.queue.clear();
         project.agents.retain(|a| matches!(a.role, Role::Chief));
         assert!(add(&mut project, item(2, &[], &[1])).is_ok());
         assert!(add(&mut project, item(3, &[], &[3])).is_err());
@@ -366,9 +515,82 @@ mod tests {
         merged(&mut project, 0, 1, "first");
         assert_eq!(issues(ready(&project)), [2]);
         assert!(add(&mut project, item(1, &[], &[])).is_err());
-        cancel(&mut project, 0, 2);
+        project.queue[0].cancelled = true;
         assert!(ready(&project).is_empty());
         assert!(add(&mut project, item(2, &[], &[])).is_err());
+    }
+
+    /// A project with one lead and nothing on the board.
+    fn bare() -> Project {
+        let mut project = crate::demo::state().projects.remove(0);
+        project.cards.clear();
+        project.queue.clear();
+        project
+            .agents
+            .retain(|a| matches!(a.role, Role::Chief | Role::Lead { .. }));
+        for agent in &mut project.agents {
+            agent.inbox.clear();
+        }
+        project
+    }
+
+    /// Reports twice, and returns what the lead heard.
+    fn heard(project: &mut Project) -> Vec<String> {
+        report_blocked(project);
+        report_blocked(project);
+        let lead = project.lead_of(0).unwrap();
+        lead.inbox.iter().cloned().collect()
+    }
+
+    fn reason(project: &Project, at: usize) -> Option<String> {
+        blocked(project, &project.queue[at])
+    }
+
+    #[test]
+    fn a_cancelled_dependency_blocks_and_the_lead_hears_it_once() {
+        let mut project = bare();
+        add(&mut project, item(1, &[], &[])).unwrap();
+        add(&mut project, item(2, &[], &[1])).unwrap();
+        assert!(heard(&mut project).is_empty());
+        project.queue[0].cancelled = true;
+        assert_eq!(reason(&project, 1).unwrap(), "#1 was cancelled");
+        let mail = heard(&mut project);
+        assert_eq!(mail.len(), 1);
+        assert!(mail[0].contains("#2 is blocked: #1 was cancelled"));
+    }
+
+    #[test]
+    fn an_unknown_dependency_blocks_also_through_another_task() {
+        let mut project = bare();
+        add(&mut project, item(2, &[], &[99])).unwrap();
+        add(&mut project, item(3, &[], &[2])).unwrap();
+        assert_eq!(
+            reason(&project, 0).unwrap(),
+            "#99 is not queued, running or merged"
+        );
+        assert_eq!(
+            reason(&project, 1).unwrap(),
+            "#2 is blocked, as #99 is not queued, running or merged"
+        );
+        assert_eq!(heard(&mut project).len(), 2);
+        // Merged work unblocks both.
+        merged(&mut project, 0, 99, "old");
+        assert_eq!(reason(&project, 1), None);
+        assert_eq!(heard(&mut project).len(), 2);
+        assert!(project.queue[0].told.is_empty());
+    }
+
+    #[test]
+    fn a_cycle_blocks() {
+        let mut project = bare();
+        add(&mut project, item(1, &[], &[2])).unwrap();
+        add(&mut project, item(2, &[], &[1])).unwrap();
+        assert_eq!(
+            reason(&project, 0).unwrap(),
+            "these tasks wait for each other: #1 -> #2 -> #1"
+        );
+        assert_eq!(heard(&mut project).len(), 2);
+        assert!(ready(&project).is_empty());
     }
 
     #[test]

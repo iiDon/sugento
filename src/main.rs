@@ -696,12 +696,16 @@ impl App {
             demo,
         };
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
-        // For screenshots of the demo: `--popup` opens a card, `--solo` one board.
+        // For screenshots of the demo: `--popup` opens a card, `--solo` one board,
+        // `--plan` the Plan page.
         if demo && std::env::args().any(|arg| arg == "--popup") {
             let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
             if let Some(id) = card {
                 let _ = app.update(Message::OpenCard(id));
             }
+        }
+        if demo && std::env::args().any(|arg| arg == "--plan") {
+            app.page = Page::Plan;
         }
         if demo && std::env::args().any(|arg| arg == "--solo") {
             app.focus = Some(0);
@@ -1448,6 +1452,10 @@ impl App {
                     card.column = Column::Shipped;
                     card.label = "Merged".to_owned();
                     card.updated = now;
+                    if let Some(issue) = card.issue {
+                        let (repo, title) = (card.repo, card.title.clone());
+                        queue::merged(project, repo, issue, &title);
+                    }
                     project.agents.retain(|a| a.id != worker);
                 }
             }
@@ -2476,9 +2484,7 @@ impl App {
                         ),
                     );
                 }
-                if let Some(issue) = card.issue {
-                    queue::cancel(&mut self.state.projects[pi], card.repo, issue);
-                }
+                queue::cancel(&mut self.state.projects[pi], card_id);
                 self.remove_card(pi, card_id);
                 self.after_change(pi)
             }
@@ -2923,9 +2929,10 @@ impl App {
         if self.demo {
             return Task::none();
         }
-        let Some(project) = self.state.projects.get(pi) else {
+        let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
+        queue::report_blocked(project);
         let mut tasks = Vec::new();
         for item in queue::ready(project) {
             let Some(lead) = self.state.projects[pi].lead_of(item.repo).map(|a| a.id) else {
@@ -3120,13 +3127,7 @@ impl App {
                 }
                 let (found, problems) = actions::parse(&text);
                 for problem in problems {
-                    agent_note(
-                        project,
-                        id,
-                        &format!(
-                            "Your last action block was not valid JSON ({problem}). Nothing in it was done."
-                        ),
-                    );
+                    agent_note(project, id, &problem);
                 }
                 let mut tasks = self.apply_actions(pi, id, found);
                 // A worker may just have opened a pull request: look right away.
@@ -3826,6 +3827,78 @@ mod tests {
             unsafe { std::env::set_var("SUGENTO_HOME", &home) };
         });
         App::boot().0
+    }
+
+    /// An app with the demo's chief and leads, one queued task and no cards.
+    fn queue_app(repo: usize) -> App {
+        let mut app = test_app();
+        let mut project = demo::state().projects.remove(0);
+        project.cards.clear();
+        project
+            .agents
+            .retain(|a| matches!(a.role, Role::Chief | Role::Lead { .. }));
+        project.queue = vec![queue::Item {
+            repo,
+            issue: 7,
+            title: "t".to_owned(),
+            ..Default::default()
+        }];
+        app.state.projects = vec![project];
+        app
+    }
+
+    #[test]
+    fn a_queued_task_is_started_only_once() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        assert_eq!(project.cards.len(), 1);
+        assert_eq!(project.queue[0].card, Some(project.cards[0].id));
+    }
+
+    #[test]
+    fn a_bad_repo_starts_nothing_and_shows_why() {
+        let mut app = queue_app(9);
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        assert!(project.cards.is_empty());
+        assert_eq!(
+            queue::blocked(project, &project.queue[0]).as_deref(),
+            Some("its repo is not in this project")
+        );
+    }
+
+    #[test]
+    fn a_failed_setup_frees_the_issue_for_a_new_worker() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let card = app.state.projects[0].cards[0].id;
+        assert!(queue::live_card(&app.state.projects[0], 0, 7).is_some());
+        let _ = app.on_worktree(0, card, Err("no".to_owned()));
+        let project = &app.state.projects[0];
+        assert!(queue::live_card(project, 0, 7).is_none());
+        // It is not retried by itself.
+        assert_eq!(project.cards.len(), 1);
+
+        let lead = project.lead_of(0).unwrap().id;
+        let _ = app.start_worker(
+            0,
+            lead,
+            0,
+            "again".to_owned(),
+            String::new(),
+            None,
+            None,
+            Some(7),
+        );
+        let new = app.state.projects[0].cards[1].id;
+        assert_eq!(app.state.projects[0].queue[0].card, Some(new));
+        // Cancelling the leftover card leaves the issue alone.
+        queue::cancel(&mut app.state.projects[0], card);
+        assert!(!app.state.projects[0].queue[0].cancelled);
+        queue::cancel(&mut app.state.projects[0], new);
+        assert!(app.state.projects[0].queue[0].cancelled);
     }
 
     #[test]
