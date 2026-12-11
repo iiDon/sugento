@@ -533,32 +533,37 @@ fn collect(
         ask(&args).map_err(|text| format!("config could not be read: {text}"))
     };
     direct.extend(parse_entries(&read("--local")?));
-    // `.git/config.worktree` is read by git when `extensions.worktreeConfig`
-    // is on, however it is spelled (`true`, a bare key, `2`): git is asked,
-    // the value is never parsed here. Not set is git's exit 1 with no
-    // message; every other failure refuses the call. Only then is
-    // `--worktree` read (git fails on it otherwise).
-    match ask(&[
-        "config",
-        "--type=bool",
-        "--get",
-        "extensions.worktreeConfig",
-    ]) {
-        Ok(out) => {
-            if String::from_utf8_lossy(&out).trim() == "true" {
-                direct.extend(parse_entries(&read("--worktree")?));
-            }
-        }
-        Err(text) if text.trim().is_empty() => {}
-        Err(text) => return Err(format!("config could not be read: {text}")),
+    // `config.worktree` (in this worktree's own git dir; the common dir for
+    // the main one) is always read as a file, whatever `extensions.worktreeConfig`
+    // says or however an include changes it: git honours that key only from
+    // the repo's own config, so it is not asked. Missing file: nothing.
+    let git_dir = match ask(&["rev-parse", "--git-dir"]) {
+        Ok(out) => folder.join(String::from_utf8_lossy(&out).trim()),
+        Err(text) => return Err(format!("git could not read the repo: {text}")),
+    };
+    let own = git_dir.join("config.worktree");
+    let mut own_entries = Vec::new();
+    if own.symlink_metadata().is_ok() {
+        let args = [
+            "config",
+            "--file",
+            &own.to_string_lossy(),
+            "--no-includes",
+            "-z",
+            "--list",
+        ];
+        let out = ask(&args).map_err(|text| format!("config.worktree cannot be read: {text}"))?;
+        own_entries = parse_entries(&out);
     }
     // The files named by `include.path` and `includeIf.*.path`, whatever
     // their condition says here (it may be true where git runs).
     let base = common;
     let mut files: Vec<(PathBuf, u32)> = include_targets(&direct, &base)
         .into_iter()
+        .chain(include_targets(&own_entries, &git_dir))
         .map(|file| (file, 0))
         .collect();
+    direct.extend(own_entries);
     let mut done: Vec<PathBuf> = Vec::new();
     while let Some((file, level)) = files.pop() {
         if done.contains(&file) {

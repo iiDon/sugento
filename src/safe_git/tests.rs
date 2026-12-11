@@ -1666,16 +1666,46 @@ fn vector_worktree_config_enabled_by_a_bare_key() {
     );
 }
 
-/// Not enabled (absent, or `false`): the repo is still read, with no error.
+/// An include cannot switch `extensions.worktreeConfig` off: git honours the
+/// key only from the repo's own config, so `config.worktree` is still loaded
+/// while a plain `--get` (which follows includes) would say "false".
 #[test]
-fn worktree_config_off_is_not_an_error() {
-    let fx = fixture("wtc-off");
+fn vector_worktree_config_not_switched_off_by_an_include() {
+    vector(
+        "wtc-include",
+        false,
+        |fx| {
+            let off = fx.dir.join("off.cfg");
+            std::fs::write(&off, "[extensions]\n\tworktreeConfig = false\n").unwrap();
+            worktree_config_filter(fx, "worktreeConfig = true");
+            fx.append_config(&format!("[include]\n\tpath = {}\n", slashes(&off)));
+        },
+        |run| run(&["add", "g"], ""),
+    );
+}
+
+/// The file is read whatever the extension says, and a linked worktree reads
+/// its own.
+#[test]
+fn a_linked_worktrees_own_config_worktree_is_read() {
+    let fx = fixture("wtc-linked");
     let hooks = fx.dir.join("empty-hooks");
     let _ = std::fs::create_dir_all(&hooks);
-    assert!(read_local(&fx.repo, &User::default(), &hooks, true).is_ok());
-    fx.append_config(
-        "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = false\n",
-    );
-    assert!(read_local(&fx.repo, &User::default(), &hooks, true).is_ok());
+    let tree = fx.dir.join("tree");
+    fx.git(&["worktree", "add", "-q", "-b", "other", &slashes(&tree)]);
+    let git_dir = fx.git(&["-C", &slashes(&tree), "rev-parse", "--absolute-git-dir"]);
+    std::fs::write(
+        Path::new(&git_dir).join("config.worktree"),
+        "[filter \"evil\"]\n\tclean = x\n",
+    )
+    .unwrap();
+    let local = read_local(&tree, &User::default(), &hooks, true).unwrap();
+    assert_eq!(local.filters, ["filter.evil.clean"]);
+    // The main worktree does not see the other one's file.
+    let local = read_local(&fx.repo, &User::default(), &hooks, true).unwrap();
+    assert!(local.filters.is_empty());
+    // A file that is there and cannot be read refuses the call.
+    std::fs::write(Path::new(&git_dir).join("config.worktree"), "[broken\n").unwrap();
+    assert!(read_local(&tree, &User::default(), &hooks, true).is_err());
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
