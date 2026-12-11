@@ -74,19 +74,11 @@ fn acquire_with(
         path: path.clone(),
         mine: mine.clone(),
     };
-    for _ in 0..3 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(mine.as_bytes()) {
-                    eprintln!("Lock: cannot write the lock file ({e}); starting without a lock.");
-                    return Ok(None);
-                }
-                return Ok(Some(held()));
-            }
+    let temp = folder.join(format!("{NAME}.{me}"));
+    let guard_path = folder.join(format!("{NAME}.takeover"));
+    for _ in 0..6 {
+        match create(&path, &temp, &mine) {
+            Ok(()) => return Ok(Some(held())),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 eprintln!("Lock: cannot create the lock file ({e}); starting without a lock.");
@@ -94,7 +86,8 @@ fn acquire_with(
             }
         }
         // Only a readable "pid, start time" with that process alive counts.
-        let owner = std::fs::read_to_string(&path).ok().and_then(|text| {
+        let seen = std::fs::read_to_string(&path).ok();
+        let owner = seen.as_deref().and_then(|text| {
             let mut lines = text.lines();
             let pid: u32 = lines.next()?.trim().parse().ok()?;
             let start = lines.next()?.trim().to_owned();
@@ -116,22 +109,80 @@ fn acquire_with(
                 }
             }
         }
-        eprintln!("Lock: the old lock file is stale; taking it over.");
-        // Two starters at once: write to our own name, rename over the lock,
-        // then read it back to see whether it is ours.
-        let temp = folder.join(format!("{NAME}.{me}"));
-        let written = std::fs::write(&temp, &mine).and_then(|()| std::fs::rename(&temp, &path));
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&temp);
-            eprintln!("Lock: cannot take over ({e}); starting without a lock.");
-            return Ok(None);
+        // Stale. Only one starter at a time may remove it, so nobody removes
+        // a fresh lock that another starter just made. The lock itself is
+        // then made by `create`, which only one starter can win.
+        let Some(_guard) = Guard::take(&guard_path) else {
+            eprintln!("Lock: another start is replacing the lock; trying again.");
+            continue;
+        };
+        if std::fs::read_to_string(&path).ok() != seen {
+            continue;
         }
-        if std::fs::read_to_string(&path).is_ok_and(|text| text == mine) {
-            return Ok(Some(held()));
+        eprintln!("Lock: the old lock file is stale; taking it over.");
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("Lock: cannot remove it ({e}); starting without a lock.");
+            return Ok(None);
         }
     }
     eprintln!("Lock: the lock file keeps changing; starting without a lock.");
     Ok(None)
+}
+
+/// Makes the lock file with its text already in it, or fails with
+/// `AlreadyExists`. The text goes to a temp file first, so nobody ever reads
+/// a half-written lock.
+fn create(path: &Path, temp: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(temp, text)?;
+    let made = std::fs::hard_link(temp, path);
+    let _ = std::fs::remove_file(temp);
+    match made {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            // No hard links here: make the file directly.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            file.write_all(text.as_bytes())
+        }
+        other => other,
+    }
+}
+
+/// The right to remove a stale lock, held through a file made with
+/// `create_new`. A starter that finds it waits a little; one that waits for
+/// 3 seconds assumes a crashed starter left it and removes it.
+struct Guard(PathBuf);
+
+impl Guard {
+    fn take(path: &Path) -> Option<Guard> {
+        for round in 0..31 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => return Some(Guard(path.to_owned())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if round == 30 {
+                        let _ = std::fs::remove_file(path);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// When the process started, as text. `None`: no such process, or it cannot be
@@ -318,6 +369,36 @@ mod tests {
         drop(lock);
         assert_eq!(read(&dir), "1\na\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starters_at_the_same_moment_over_a_stale_lock_give_one_owner() {
+        for round in 0..20 {
+            let dir = temp(&format!("race{round}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(NAME), "2\na\n").unwrap();
+            // Processes from 100 up are alive; 2 is gone.
+            let probe = |pid: u32| (pid >= 100).then(|| "a".to_owned());
+            let barrier = std::sync::Barrier::new(8);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8u32)
+                    .map(|n| {
+                        let (dir, barrier) = (&dir, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            acquire_with(dir, 100 + n, None, &probe, SHORT)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let owners = results.iter().filter(|r| matches!(r, Ok(Some(_)))).count();
+            let refused = results.iter().filter(|r| r.is_err()).count();
+            assert_eq!(owners, 1, "round {round}");
+            assert_eq!(refused, 7, "round {round}");
+            drop(results);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
