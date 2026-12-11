@@ -39,6 +39,7 @@ pub fn state() -> State {
         max_running: 5,
         max_fix: 3,
         lanes: crate::model::default_lanes(),
+        mode: Default::default(),
     };
 
     let id = project.next();
