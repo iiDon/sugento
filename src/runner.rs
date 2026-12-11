@@ -667,6 +667,7 @@ mod tests {
         let request = TurnRequest {
             provider: Provider::Codex,
             model: String::new(),
+            effort: String::new(),
             cwd: folder.clone(),
             session: Some("s1".to_owned()),
             prompt: String::new(),
