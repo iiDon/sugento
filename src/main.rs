@@ -18,6 +18,7 @@ mod github;
 mod heartbeat;
 mod icons;
 mod keep;
+mod lock;
 mod map;
 mod mcp;
 mod metrics;
@@ -268,6 +269,28 @@ fn main() -> iced::Result {
         }
         return Ok(());
     }
+    // One app for each data folder.
+    let folder = store::folder();
+    eprintln!(
+        "Sugento data folder: {}",
+        folder
+            .as_ref()
+            .map_or("none".into(), |f| f.display().to_string())
+    );
+    // `--demo` saves nothing, so it needs no lock.
+    let demo = std::env::args().any(|arg| arg == "--demo");
+    let _lock = match folder.filter(|_| !demo).map(|f| lock::acquire(&f)) {
+        Some(Err(message)) => {
+            eprintln!("{message}");
+            rfd::MessageDialog::new()
+                .set_title("Sugento")
+                .set_description(&message)
+                .show();
+            return Ok(());
+        }
+        Some(Ok(lock)) => lock,
+        None => None,
+    };
     iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
@@ -1007,6 +1030,8 @@ impl App {
         } else {
             // Before any session is resumed, so none ever has two writers.
             end_leftovers(&app.state.projects);
+            // Off the UI thread: a big temp folder must not delay the first frame.
+            std::thread::spawn(|| keep::remove_old_folders(&std::env::temp_dir()));
             app.restart_cut_turns()
         };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.
@@ -4176,7 +4201,7 @@ impl App {
                 }
                 // Showing steps is no last word.
                 let silent = broke.is_none()
-                    && used.is_empty()
+                    && used.iter().all(card_design::is_step)
                     && calls.iter().all(|(_, a)| card_design::is_step(a))
                     && problems.is_empty();
                 for problem in problems {
@@ -4191,6 +4216,13 @@ impl App {
                     }
                     None => Vec::new(),
                 };
+                // A card action done through a tool is not tried again.
+                let (skipped, found): (Vec<_>, Vec<_>) = found
+                    .into_iter()
+                    .partition(|action| used.iter().any(|u| did(u, action)));
+                if let Some(line) = dropped(&skipped) {
+                    agent_note(&mut self.state.projects[pi], id, &line);
+                }
                 let mut tasks = self.apply_actions(pi, id, found);
                 // A worker may just have opened a pull request: look right away.
                 if let Role::Worker { repo, card } = role {
@@ -5673,7 +5705,8 @@ fn by_block(connected: bool, action: &Action) -> bool {
 }
 
 /// Did a tool already do this action of the block? A message has to match in
-/// target and text; a task ends once, in whatever words.
+/// target and text; a task ends once, in whatever words, and so does what is
+/// done to one card.
 fn did(used: &Action, wanted: &Action) -> bool {
     match (used, wanted) {
         (Action::Done { .. } | Action::Report { .. }, Action::Done { .. }) => true,
@@ -5687,8 +5720,46 @@ fn did(used: &Action, wanted: &Action) -> bool {
         (Action::AskUser { text, .. }, Action::AskUser { text: said, .. }) => {
             text.trim() == said.trim()
         }
+        (Action::FinishCard { card, .. }, Action::FinishCard { card: other, .. })
+        | (Action::ReopenCard { card, .. }, Action::ReopenCard { card: other, .. })
+        | (Action::MoveCard { card, .. }, Action::MoveCard { card: other, .. }) => card == other,
         _ => used == wanted,
     }
+}
+
+/// One plain line for the actions of the block that were not carried out
+/// because a tool call of the turn already did them, or did them differently:
+/// the first three kinds by name with how often, then how many more.
+fn dropped(actions: &[Action]) -> Option<String> {
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for action in actions {
+        let name = serde_json::to_value(action)
+            .ok()
+            .and_then(|value| value["do"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        match kinds.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((name, 1)),
+        }
+    }
+    let more: usize = kinds.iter().skip(3).map(|(_, count)| count).sum();
+    let mut named: Vec<String> = kinds
+        .iter()
+        .take(3)
+        .map(|(name, count)| match count {
+            1 => format!("`{name}`"),
+            _ => format!("`{name}` ({count} times)"),
+        })
+        .collect();
+    if more > 0 {
+        named.push(format!("{more} more"));
+    }
+    (!actions.is_empty()).then(|| {
+        format!(
+            "Left out of your block: {}. A tool call of this turn already did that, or did it differently, and it stands.",
+            named.join(", ")
+        )
+    })
 }
 
 const NOT_BY_BLOCK: &str = "A `tell`, `done` or `ask_user` in your `sugento` block was not done: you have tools, so call `mcp__sugento__send`, `mcp__sugento__report_done` or `mcp__sugento__ask`.";
