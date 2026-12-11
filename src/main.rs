@@ -7,12 +7,15 @@
 
 mod actions;
 mod demo;
+mod events;
 mod github;
 mod icons;
 mod map;
 mod model;
 mod paste;
 mod prompts;
+mod rename;
+mod resume;
 mod runner;
 mod setup;
 mod status;
@@ -22,7 +25,7 @@ mod ui;
 mod update;
 mod usage;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -342,6 +345,8 @@ pub struct Settings {
     pub workers: String,
     pub error: Option<String>,
     pub saved: bool,
+    /// Repo names being typed, by repo, until the user saves them.
+    pub repo_names: BTreeMap<usize, String>,
     /// The delete button was pressed once; the next press deletes.
     pub confirm_delete: bool,
     /// Which page of the settings is open.
@@ -364,10 +369,13 @@ pub enum Message {
     OpenSettings,
     CloseSettings,
     SetName(String),
+    SetRepoName(usize, String),
+    SaveRepoName(usize),
     SetChief(String),
     SetWorkers(String),
     SaveSettings,
     ToggleAccess,
+    SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once.
     RepoWorkers(usize, i32),
@@ -923,6 +931,7 @@ impl App {
                 .join(", "),
             error: None,
             saved: false,
+            repo_names: BTreeMap::new(),
             confirm_delete: false,
             page: 0,
         };
@@ -1496,6 +1505,7 @@ impl App {
                     fix_attempts: 0,
                     merged: false,
                     closed: false,
+                    told: Vec::new(),
                 });
                 self.births.push(Birth {
                     project: 0,
@@ -1585,6 +1595,13 @@ impl App {
                     }
                 }
                 self.watch_cards();
+                // About once a second: retries after a limit, and the watchdog.
+                if self.ticks % 30 == 7 && !self.demo {
+                    let task = self.resume_tick();
+                    if task.units() > 0 {
+                        return task;
+                    }
+                }
                 if self.ticks == 2 {
                     // Colour the window's title bar like the app.
                     return iced::window::latest()
@@ -2066,6 +2083,7 @@ impl App {
                         .join(", "),
                     error: None,
                     saved: false,
+                    repo_names: BTreeMap::new(),
                     confirm_delete: false,
                     page: 0,
                 });
@@ -2076,6 +2094,13 @@ impl App {
                 Task::none()
             }
             Message::SetName(value) => self.edit_settings(|s| s.name = value),
+            Message::SetRepoName(repo, value) => self.edit_settings(|s| {
+                s.repo_names.insert(repo, value);
+            }),
+            Message::SaveRepoName(repo) => {
+                self.save_repo_name(repo);
+                Task::none()
+            }
             Message::SettingsPage(page) => {
                 if let Some(settings) = &mut self.settings {
                     settings.page = page;
@@ -2117,6 +2142,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleAccess => self.edit_project(|p| p.full_access = !p.full_access),
+            Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
             }),
@@ -2533,6 +2559,25 @@ impl App {
         self.save();
     }
 
+    /// Applies the name typed for one repo. Says why on the page if not.
+    fn save_repo_name(&mut self, repo: usize) {
+        let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
+            return;
+        };
+        let (Some(project), Some(name)) = (
+            self.state.projects.get_mut(pi),
+            settings.repo_names.get(&repo),
+        ) else {
+            return;
+        };
+        let result = rename::rename_repo(project, repo, name);
+        settings.error = result.clone().err();
+        if result.is_ok() {
+            settings.repo_names.remove(&repo);
+            self.save();
+        }
+    }
+
     /// Adds a repo, with its own team lead, to the current project.
     fn add_repo(&mut self, path: PathBuf) {
         let Some(project) = self
@@ -2555,17 +2600,10 @@ impl App {
             }
             return;
         }
-        let folder = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "repo".to_owned());
-        let mut name = model::slug(&folder).replace('/', "-");
-        if project.repos.iter().any(|r| r.name == name) {
-            name = format!("{name}-{}", project.repos.len() + 1);
-        }
+        let name = rename::default_name(&path, project.repos.iter().map(|r| r.name.as_str()));
         let index = project.repos.len();
         let id = project.next();
-        let lead = format!("lead:{name}");
+        let lead = format!("lead:{}", rename::slug(&name));
         project.agents.push(Agent::new(
             id,
             lead.clone(),
@@ -2826,6 +2864,7 @@ impl App {
         let project = &mut self.state.projects[pi];
         if let Some(agent) = project.agent_mut(id) {
             agent.needs_user = false;
+            agent.resume.wake();
         }
         // An answer from the user clears "Needs you" on that worker's card.
         for card in project.cards.iter_mut().filter(|c| c.worker == id) {
@@ -2894,6 +2933,8 @@ impl App {
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
+            agent.resume.stopped = true;
+            agent.resume.paused_until = 0;
             agent.push(Who::System, why);
         }
         turn
@@ -2954,7 +2995,7 @@ impl App {
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
-            if agent.busy || !agent.ready || agent.inbox.is_empty() {
+            if agent.busy || !agent.ready || agent.inbox.is_empty() || agent.resume.paused() {
                 continue;
             }
             // No turn is ever started in a missing folder.
@@ -3001,6 +3042,8 @@ impl App {
             agent.reported = false;
 
             let id = agent.id;
+            resume::started(project, id, &notes, &mail);
+            let agent = &project.agents[index];
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
@@ -3082,17 +3125,24 @@ impl App {
                 agent.busy = false;
                 agent.live.clear();
                 agent.activity.clear();
-                let text = std::mem::take(&mut agent.turn_text);
+                let mut text = std::mem::take(&mut agent.turn_text);
                 let role = agent.role.clone();
                 let unsent = self.turns.remove(&(pi, id)).and_then(|t| t.unsent);
                 if let Some(error) = error {
-                    agent.needs_user = false;
-                    agent.push(Who::System, format!("The turn failed: {error}"));
-                    agent.error = error;
-                    // The tool never got the prompt: a retry sends it again.
-                    if let Some((notes, mail)) = unsent {
-                        agent.notes.extend(notes.into_iter().chain(mail));
+                    if resume::failed(project, id, &error) {
+                        // The retry asks for these again.
+                        text.clear();
+                    } else if let Some(agent) = project.agent_mut(id) {
+                        agent.needs_user = false;
+                        agent.push(Who::System, format!("The turn failed: {error}"));
+                        agent.error = error;
+                        // The tool never got the prompt: a retry sends it again.
+                        if let Some((notes, mail)) = unsent {
+                            agent.notes.extend(notes.into_iter().chain(mail));
+                        }
                     }
+                } else {
+                    resume::succeeded(project, id);
                 }
                 let (found, problems) = actions::parse(&text);
                 for problem in problems {
@@ -3327,6 +3377,7 @@ impl App {
             );
             project.deliver(worker, "system", &text);
         }
+        events::after_poll(project, repo, prs, model::now());
         // A merged card leaves the board, and its worker's folder is removed.
         let mut tasks = Vec::new();
         for card_id in merged {
@@ -3438,14 +3489,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         if !path.join(".git").exists() {
             return Err(format!("{raw} is not a git repo (no .git inside)."));
         }
-        let folder = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "repo".to_owned());
-        let mut repo_name = model::slug(&folder).replace('/', "-");
-        if repos.iter().any(|r| r.name == repo_name) {
-            repo_name = format!("{repo_name}-{}", repos.len() + 1);
-        }
+        let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
         repos.push(Repo {
             name: repo_name,
             path,
@@ -3478,6 +3522,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_running: 5,
         max_fix: 3,
         lanes: model::default_lanes(),
+        mode: Default::default(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
@@ -3493,7 +3538,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         let repo = project.repos[index].clone();
         project.agents.push(Agent::new(
             id,
-            format!("lead:{}", repo.name),
+            format!("lead:{}", rename::slug(&repo.name)),
             Role::Lead { repo: index },
             chief_spec.clone(),
             repo.path,
@@ -3694,7 +3739,8 @@ fn spawn_worker(
         branch = format!("{branch}-{card_id}");
     }
     // Worktrees live next to the repo, in one shared folder.
-    let folder = format!("{}-{}", repo_info.name, branch.replace('/', "-"));
+    let repo_slug = rename::slug(&repo_info.name);
+    let folder = format!("{repo_slug}-{}", branch.replace('/', "-"));
     let worktree = repo_info
         .path
         .parent()
@@ -3751,6 +3797,7 @@ fn spawn_worker(
         fix_attempts: 0,
         merged: false,
         closed: false,
+        told: Vec::new(),
     });
     agent_note(
         project,
@@ -3764,11 +3811,11 @@ fn spawn_worker(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A new app that is kept away from the real data.
-    fn test_app() -> App {
+    pub(crate) fn test_app() -> App {
         static HOME: std::sync::Once = std::sync::Once::new();
         HOME.call_once(|| {
             let home = std::env::temp_dir().join(format!("sugento-test-{}", std::process::id()));

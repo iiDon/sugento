@@ -135,6 +135,8 @@ pub struct Agent {
     /// The message being written right now, shown while it streams in.
     #[serde(skip)]
     pub live: String,
+    #[serde(default)]
+    pub resume: crate::resume::Resume,
 }
 
 impl Agent {
@@ -158,6 +160,7 @@ impl Agent {
             activity: String::new(),
             turn_text: String::new(),
             live: String::new(),
+            resume: Default::default(),
         }
     }
 
@@ -287,6 +290,9 @@ pub struct Card {
     /// rests with the finished cards.
     #[serde(default)]
     pub closed: bool,
+    /// Events the lead and the orchestrator already heard about.
+    #[serde(default)]
+    pub told: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -322,6 +328,16 @@ pub struct Project {
     /// The board's columns: their order, names, and which are shown.
     #[serde(default = "default_lanes")]
     pub lanes: Vec<LaneSetup>,
+    /// Who makes the decisions: the user, or the agents themselves.
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    AskMe,
+    Autopilot,
 }
 
 /// One column of the board, as the user set it up.
@@ -459,7 +475,7 @@ impl Project {
                 // The card adds the "last activity" time itself.
                 let label = match &state {
                     status::State::Working { step, .. } => step.clone(),
-                    other => other.text(0),
+                    other => other.text(crate::resume::local_offset()),
                 };
                 (state.column(), label)
             };
@@ -598,6 +614,7 @@ mod lane_tests {
             max_running: 5,
             max_fix: 3,
             lanes,
+            mode: Mode::default(),
         };
         project.ensure_lanes();
         assert_eq!(project.lanes.len(), 5);

@@ -19,7 +19,7 @@ fn spec(model: &str) -> ModelSpec {
 pub fn sync(project: &mut Project) {
     for card in &project.cards {
         if let Some(agent) = project.agents.iter_mut().find(|a| a.id == card.worker) {
-            agent.busy = card.column == Column::Working;
+            agent.busy = card.column == Column::Working && !agent.resume.paused();
             if agent.busy {
                 agent.activity = card.label.clone();
                 agent.error.clear();
@@ -36,6 +36,7 @@ fn add_states(project: &mut Project) {
         (0, "Send the gift card by email", Column::NeedsYou),
         (0, "Search orders by name", Column::NeedsYou),
         (0, "Check the store docs", Column::Ready),
+        (0, "Cache the product images", Column::Working),
     ];
     for (index, (repo, title, column)) in cards.into_iter().enumerate() {
         let card_id = project.next();
@@ -59,6 +60,7 @@ fn add_states(project: &mut Project) {
                 );
             }
             1 => worker.error = "Could not reach the model: the network is down".to_owned(),
+            4 => worker.resume.paused_until = now() + 3600,
             _ => {}
         }
         project.agents.push(worker);
@@ -81,6 +83,7 @@ fn add_states(project: &mut Project) {
             fix_attempts: 0,
             merged: false,
             closed: false,
+            told: Vec::new(),
         });
     }
 }
@@ -110,6 +113,7 @@ pub fn state() -> State {
         max_running: 5,
         max_fix: 3,
         lanes: crate::model::default_lanes(),
+        mode: Default::default(),
     };
 
     let id = project.next();
@@ -283,6 +287,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             issue: Some(100 + card_id),
             merged: false,
             closed: false,
+            told: Vec::new(),
             pr: (pr > 0).then(|| PrInfo {
                 number: pr,
                 branch: branch.to_owned(),

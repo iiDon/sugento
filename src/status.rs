@@ -316,6 +316,8 @@ fn last_stop(agent: &Agent) -> Option<Result<&str, &str>> {
             Who::System => text
                 .strip_prefix("The turn failed: ")
                 .or_else(|| text.strip_prefix("Could not create the worktree: "))
+                // Given up after a usage limit.
+                .or_else(|| text.starts_with("Failed: limit").then_some(text))
                 .map(Err),
             _ => None,
         }
@@ -342,6 +344,8 @@ fn agent_facts(agent: &Agent) -> Facts<'_> {
         error: (!agent.error.is_empty()).then_some(agent.error.as_str()),
         question: question(agent),
         reported: agent.reported,
+        paused_until: agent.resume.paused_until,
+        stopped_by_user: agent.resume.stopped,
         now: now(),
         ..Facts::default()
     }
