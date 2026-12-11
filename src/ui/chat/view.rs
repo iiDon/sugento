@@ -511,9 +511,10 @@ fn in_thread(
     project: &Project,
     thread: crate::model::Thread,
 ) {
+    let homes = project.homes();
     items.retain(|item| match *item {
-        Item::Entry(at) => project.home(rows[at].thread) == thread,
-        Item::Sent(at) => project.home(sent[at].thread) == thread,
+        Item::Entry(at) => homes.of(rows[at].thread) == thread,
+        Item::Sent(at) => homes.of(sent[at].thread) == thread,
         Item::Fold(_) | Item::Steps { .. } => thread == crate::model::Thread::General,
     });
 }
