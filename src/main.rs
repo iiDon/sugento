@@ -709,6 +709,8 @@ pub enum Message {
     /// Open a web page in the user's browser.
     Open(String),
     SelectAgent(AgentId),
+    /// Show one thread of the orchestrator chat.
+    OpenThread(model::Thread),
     Input(String),
     Send,
     /// Up (`true`) or Down in the message box: an earlier message of the user.
@@ -752,6 +754,10 @@ pub struct App {
     /// What the chat keeps between frames: where it is scrolled to, how tall
     /// its messages came out and their selectable words.
     pub chat_rows: ui::chat::View,
+    /// The thread the orchestrator chat shows.
+    pub thread: model::Thread,
+    /// The key of the project `thread` belongs to: card ids are per project.
+    pub thread_project: u64,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
@@ -922,6 +928,8 @@ impl App {
             editor: iced::widget::text_editor::Content::new(),
             texts: Default::default(),
             chat_rows: Default::default(),
+            thread: Default::default(),
+            thread_project: 0,
             escaped: None,
             images: Vec::new(),
             steps_open: std::collections::HashSet::new(),
@@ -2063,6 +2071,36 @@ impl App {
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
+        let task = self.apply_message(message);
+        self.fix_thread();
+        task
+    }
+
+    /// The thread the orchestrator chat shows: General when it is of another
+    /// project, or its card is over or gone.
+    pub fn open_thread(&self) -> model::Thread {
+        match self.project() {
+            Some(p) if p.key == self.thread_project => p.home(self.thread),
+            _ => model::Thread::General,
+        }
+    }
+
+    /// Goes back to General when the open thread went away, and marks the
+    /// one that was open as read, in the project it belonged to.
+    fn fix_thread(&mut self) {
+        let key = self.project().map(|p| p.key);
+        if key == Some(self.thread_project) && self.open_thread() == self.thread {
+            return;
+        }
+        let old = (self.thread_project, self.thread);
+        self.thread = model::Thread::General;
+        self.thread_project = key.unwrap_or(0);
+        if let Some(project) = self.state.projects.iter_mut().find(|p| p.key == old.0) {
+            project.mark_read(old.1);
+        }
+    }
+
+    fn apply_message(&mut self, message: Message) -> Task<Message> {
         // The demo only shows the screen: picking things works, nothing else.
         if self.demo
             && !matches!(
@@ -2070,6 +2108,7 @@ impl App {
                 Message::Tick
                     | Message::Quit
                     | Message::SelectAgent(_)
+                    | Message::OpenThread(_)
                     | Message::Select(..)
                     | Message::Input(_)
                     | Message::Focus(_)
@@ -3011,6 +3050,16 @@ impl App {
                 self.state.chat_open = true;
                 Task::none()
             }
+            Message::OpenThread(thread) => {
+                let before = std::mem::replace(&mut self.thread, thread);
+                self.thread_project = self.project().map_or(0, |p| p.key);
+                let current = self.state.current;
+                if let Some(project) = current.and_then(|at| self.state.projects.get_mut(at)) {
+                    project.mark_read(before);
+                    project.mark_read(thread);
+                }
+                Task::none()
+            }
             Message::Input(value) => {
                 self.editor = iced::widget::text_editor::Content::with_text(&value);
                 self.editor.perform(iced::widget::text_editor::Action::Move(
@@ -3612,6 +3661,16 @@ impl App {
                         return Task::none();
                     }
                 };
+                // Messages go to General until they are routed to cards, so
+                // show where the message went (and mark what was open as read).
+                // Only in the orchestrator's chat: a lead's chat has no threads.
+                let in_chief = self
+                    .project()
+                    .and_then(|p| p.agent(id))
+                    .is_some_and(|a| a.role == model::Role::Chief);
+                if in_chief {
+                    let _ = self.apply_message(Message::OpenThread(model::Thread::General));
+                }
                 let text = paste::with_images(&text, &paths);
                 self.images.clear();
                 self.input.clear();

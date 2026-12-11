@@ -4688,6 +4688,7 @@ pub mod chat;
 mod columns;
 mod plan;
 pub mod strip;
+pub mod threads;
 mod update_card;
 
 /// How many of the newest entries the chat shows.
@@ -4900,11 +4901,18 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         );
     }
 
+    let threads: El<'a> = match project.chief() {
+        Some(chief) if is_chief && !app.state.old_chat => {
+            column![threads::view(app, project, chief), hline()].into()
+        }
+        _ => Space::new().into(),
+    };
     let content = column![
         bar(head),
         hline(),
         container(tabs.wrap()).padding([8, 14]),
         hline(),
+        threads,
         strip::view(app),
         hline(),
         log,

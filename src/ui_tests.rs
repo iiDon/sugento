@@ -751,3 +751,164 @@ fn saved_shows_at_the_changed_field_only_and_does_not_move_the_page() {
     let _ = app.update(Message::SetName("x".into()));
     assert!(app.settings.as_ref().unwrap().saved.is_none());
 }
+
+#[test]
+fn a_click_on_a_card_thread_shows_its_talk() {
+    let mut app = demo_app();
+    let chief = app.state.projects[0].chief().unwrap().id;
+    app.selected = Some(chief);
+    // General is open: the card's talk is not in it.
+    assert_eq!(app.thread, model::Thread::General);
+    interact_sized(&mut app, iced::Size::new(2400.0, 1600.0), |screen| {
+        screen
+            .click("Pick final card artwork\u{2026}")
+            .expect("the thread of the card");
+    });
+    assert!(matches!(app.thread, model::Thread::Card(_)));
+    // The talk is read now, and General is one click away.
+    let id = match app.thread {
+        model::Thread::Card(id) => id,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        app.state.projects[0]
+            .chief()
+            .unwrap()
+            .unread(&app.state.projects[0], model::Thread::Card(id)),
+        0
+    );
+    interact_sized(&mut app, iced::Size::new(2400.0, 1600.0), |screen| {
+        screen.click("General").expect("the General thread");
+    });
+    assert_eq!(app.thread, model::Thread::General);
+}
+
+fn chief_app() -> App {
+    let mut app = demo_app();
+    app.selected = Some(app.state.projects[0].chief().unwrap().id);
+    app
+}
+
+fn open_first_card_thread(app: &mut App) -> u64 {
+    let id = app.state.projects[0].cards[0].id;
+    let _ = app.update(Message::OpenThread(model::Thread::Card(id)));
+    assert_eq!(app.thread, model::Thread::Card(id));
+    id
+}
+
+#[test]
+fn sending_from_a_card_thread_goes_back_to_general() {
+    let mut app = chief_app();
+    open_first_card_thread(&mut app);
+    app.input = "hello".to_owned();
+    let id = open_first_card_thread(&mut app);
+    let project = &mut app.state.projects[0];
+    let chief = project
+        .agents
+        .iter_mut()
+        .find(|a| a.role == model::Role::Chief)
+        .unwrap();
+    chief.push(model::Who::Agent, "while open");
+    chief.transcript.last_mut().unwrap().thread = model::Thread::Card(id);
+    let _ = app.update(Message::Send);
+    assert_eq!(app.open_thread(), model::Thread::General);
+    // The draft was sent, and the user's message is General's.
+    assert!(app.input.is_empty());
+    let project = &app.state.projects[0];
+    let mine = project
+        .chief()
+        .unwrap()
+        .transcript
+        .iter()
+        .find(|e| e.who == model::Who::User && e.text == "hello")
+        .expect("the sent message");
+    assert_eq!(project.home(mine.thread), model::Thread::General);
+    // What was open is read; nothing is unread when the user leaves it.
+    let project = &app.state.projects[0];
+    assert_eq!(
+        project
+            .chief()
+            .unwrap()
+            .unread(project, model::Thread::Card(id)),
+        0
+    );
+}
+
+#[test]
+fn another_project_starts_in_general_and_the_old_thread_is_read() {
+    let mut app = chief_app();
+    let id = open_first_card_thread(&mut app);
+    let project = &mut app.state.projects[0];
+    let chief = project
+        .agents
+        .iter_mut()
+        .find(|a| a.role == model::Role::Chief)
+        .unwrap();
+    chief.push(model::Who::Agent, "new");
+    chief.transcript.last_mut().unwrap().thread = model::Thread::Card(id);
+    // Another project is picked: card ids are not the same there.
+    app.state.projects[1].key = app.state.projects[0].key + 1;
+    app.state.current = Some(1);
+    assert_eq!(app.open_thread(), model::Thread::General);
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.thread, model::Thread::General);
+    let first = &app.state.projects[0];
+    assert_eq!(
+        first
+            .chief()
+            .unwrap()
+            .unread(first, model::Thread::Card(id)),
+        0
+    );
+}
+
+#[test]
+fn a_deleted_or_finished_open_card_falls_back_to_general() {
+    let mut app = chief_app();
+    let id = open_first_card_thread(&mut app);
+    app.state.projects[0].cards.retain(|c| c.id != id);
+    assert_eq!(app.open_thread(), model::Thread::General);
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.thread, model::Thread::General);
+}
+
+#[test]
+fn the_old_chat_view_has_no_thread_bar() {
+    let mut app = chief_app();
+    let found = |app: &mut App| {
+        let mut found = false;
+        interact_sized(app, iced::Size::new(2400.0, 1600.0), |screen| {
+            found = screen.find("General").is_ok()
+        });
+        found
+    };
+    assert!(found(&mut app));
+    app.state.old_chat = true;
+    assert!(!found(&mut app));
+}
+
+#[test]
+fn sending_to_a_lead_keeps_the_open_card_thread() {
+    let mut app = chief_app();
+    let id = open_first_card_thread(&mut app);
+    let project = &mut app.state.projects[0];
+    let chief = project
+        .agents
+        .iter_mut()
+        .find(|a| a.role == model::Role::Chief)
+        .unwrap();
+    chief.push(model::Who::Agent, "unseen");
+    chief.transcript.last_mut().unwrap().thread = model::Thread::Card(id);
+    app.selected = Some(app.state.projects[0].agents[1].id);
+    app.input = "hi lead".to_owned();
+    let _ = app.update(Message::Send);
+    assert_eq!(app.open_thread(), model::Thread::Card(id));
+    let project = &app.state.projects[0];
+    assert_eq!(
+        project
+            .chief()
+            .unwrap()
+            .unread(project, model::Thread::Card(id)),
+        1
+    );
+}

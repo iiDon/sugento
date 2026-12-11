@@ -1,7 +1,7 @@
 //! The data of the app: projects, repos, agents and board cards.
 //! Everything here is saved to disk, except fields marked `serde(skip)`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -139,6 +139,14 @@ impl Thread {
     fn is_general(&self) -> bool {
         *self == Thread::General
     }
+
+    /// The key of the thread in `Agent::seen`: 0 is General.
+    fn key(&self) -> u64 {
+        match self {
+            Thread::General => 0,
+            Thread::Card(id) => *id,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -210,6 +218,10 @@ pub struct Agent {
     /// The id of the newest chat entry; ids are never given twice.
     #[serde(default)]
     pub last_entry: u64,
+    /// The newest entry the user has seen in each thread (key 0 is General,
+    /// else the card id). Newer ones from the agent count as unread.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen: BTreeMap<u64, u64>,
     /// Messages waiting for the agent's next turn. A non-empty inbox starts a turn.
     pub inbox: VecDeque<String>,
     /// The mail the latest turn was told, so what it sends can answer it.
@@ -271,6 +283,23 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// How many messages in the thread the user has not seen yet.
+    pub fn unread(&self, project: &Project, thread: Thread) -> usize {
+        // Each message is read by its own thread's mark, so opening General
+        // does not cover what is still filed under an open card.
+        let seen_in = |t: Thread| self.seen.get(&t.key()).copied().unwrap_or(0);
+        self.transcript
+            .iter()
+            .filter(|e| project.home(e.thread) == thread && e.id > seen_in(e.thread))
+            .filter(|e| matches!(e.who, Who::Agent | Who::From(_)))
+            .count()
+    }
+
+    /// The user has seen everything in the thread so far.
+    pub fn mark_read(&mut self, thread: Thread) {
+        self.seen.insert(thread.key(), self.last_entry);
+    }
+
     pub fn new(id: AgentId, name: String, role: Role, spec: ModelSpec, cwd: PathBuf) -> Self {
         Self {
             id,
@@ -294,6 +323,7 @@ impl Agent {
             reading: Vec::new(),
             outbox: Default::default(),
             in_flight: false,
+            seen: BTreeMap::new(),
             busy: false,
             activity: String::new(),
             turn_text: String::new(),
@@ -748,6 +778,35 @@ impl Project {
 
     pub fn agent_mut(&mut self, id: AgentId) -> Option<&mut Agent> {
         self.agents.iter_mut().find(|a| a.id == id)
+    }
+
+    /// The thread a message is shown in: its card's, while the card is open;
+    /// General when the card is over or gone. Every message has one home.
+    pub fn home(&self, thread: Thread) -> Thread {
+        match thread {
+            Thread::Card(id) if self.cards.iter().any(|c| c.id == id && !c.is_over()) => thread,
+            _ => Thread::General,
+        }
+    }
+
+    /// The user has seen the thread of the orchestrator's chat. For General
+    /// that includes the talk of cards that ended, which moved there; talk
+    /// of cards that are still open stays as it was.
+    pub fn mark_read(&mut self, thread: Thread) {
+        let Some(at) = self.agents.iter().position(|a| a.role == Role::Chief) else {
+            return;
+        };
+        let moved: Vec<Thread> = self.agents[at]
+            .transcript
+            .iter()
+            .map(|e| e.thread)
+            .filter(|t| *t != thread && self.home(*t) == thread)
+            .collect();
+        let chief = &mut self.agents[at];
+        chief.mark_read(thread);
+        for thread in moved {
+            chief.mark_read(thread);
+        }
     }
 
     pub fn chief(&self) -> Option<&Agent> {
