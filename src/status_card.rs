@@ -10,9 +10,15 @@ use crate::model::{Agent, Who};
 const MERGE_WITHIN: u64 = 60;
 /// The most lines one card holds; the newest stay.
 const MOST_ITEMS: usize = 12;
-pub const HEADLINE_WORDS: usize = 10;
-pub const TITLE_WORDS: usize = 8;
-const NOTE_WORDS: usize = 30;
+/// What the card shows: at most this many words and characters.
+pub const HEADLINE: (usize, usize) = (10, 80);
+pub const TITLE: (usize, usize) = (8, 60);
+/// What is kept of a field. A longer headline or title shows in Details.
+const MOST_CHARS: usize = 200;
+const MOST_LINK_CHARS: usize = 24;
+const NOTE: (usize, usize) = (30, 240);
+/// The notes of merged reports together; the oldest go first.
+const MOST_NOTE_CHARS: usize = 600;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -62,12 +68,16 @@ fn text_or_number<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error
     })
 }
 
-/// `text` cut to `most` words, and whether it was cut.
-pub fn short(text: &str, most: usize) -> (String, bool) {
-    let mut words = text.split_whitespace();
-    let kept: Vec<&str> = words.by_ref().take(most).collect();
-    let cut = words.next().is_some();
+/// `text` cut to a number of words and characters, and whether it was cut.
+pub fn short(text: &str, (words, chars): (usize, usize)) -> (String, bool) {
+    let mut all = text.split_whitespace();
+    let kept: Vec<&str> = all.by_ref().take(words).collect();
+    let mut cut = all.next().is_some();
     let mut line = kept.join(" ");
+    if let Some((end, _)) = line.char_indices().nth(chars) {
+        line.truncate(end);
+        cut = true;
+    }
     if cut {
         line.push('…');
     }
@@ -80,13 +90,13 @@ impl Report {
     pub fn details(&self) -> Vec<&str> {
         let long = |text: &str, most| short(text, most).1;
         let mut all = Vec::new();
-        if long(&self.headline, HEADLINE_WORDS) {
+        if long(&self.headline, HEADLINE) {
             all.push(self.headline.as_str());
         }
         all.extend(
             self.items
                 .iter()
-                .filter(|line| long(&line.title, TITLE_WORDS))
+                .filter(|line| long(&line.title, TITLE))
                 .map(|line| line.title.as_str()),
         );
         if !self.note.trim().is_empty() {
@@ -107,28 +117,53 @@ impl Report {
             all.push(format!(
                 "- {}: {}{link}",
                 line.state.word(),
-                short(&line.title, TITLE_WORDS).0
+                short(&line.title, TITLE).0
             ));
         }
         if !self.note.is_empty() {
-            all.push(short(&self.note, NOTE_WORDS).0);
+            all.push(self.note.clone());
         }
         all.join("\n")
+    }
+
+    /// Cuts every field, so no report makes the chat or the saved file big.
+    fn cap(&mut self) {
+        let chars = |text: &mut String, most| {
+            if let Some((end, _)) = text.char_indices().nth(most) {
+                text.truncate(end);
+            }
+        };
+        chars(&mut self.headline, MOST_CHARS);
+        for line in &mut self.items {
+            chars(&mut line.title, MOST_CHARS);
+            chars(&mut line.link, MOST_LINK_CHARS);
+        }
+        self.note = short(&self.note, NOTE).0;
+        let over = self.items.len().saturating_sub(MOST_ITEMS);
+        self.items.drain(..over);
     }
 
     /// Takes in a newer report. A line about the same thing is replaced.
     fn merge(&mut self, newer: Report) {
         self.headline = newer.headline;
-        for line in newer.items {
-            let same = self.items.iter_mut().find(|old| {
-                if line.link.is_empty() {
-                    old.title == line.title
-                } else {
-                    old.link == line.link
-                }
+        for mut line in newer.items {
+            // The same ref, or the same title when one of the two has no ref.
+            let by_link = self
+                .items
+                .iter()
+                .position(|old| !line.link.is_empty() && old.link == line.link);
+            let same = by_link.or_else(|| {
+                self.items.iter().position(|old| {
+                    old.title == line.title && (old.link.is_empty() || line.link.is_empty())
+                })
             });
             match same {
-                Some(old) => *old = line,
+                Some(at) => {
+                    if line.link.is_empty() {
+                        line.link = std::mem::take(&mut self.items[at].link);
+                    }
+                    self.items[at] = line;
+                }
                 None => self.items.push(line),
             }
         }
@@ -138,6 +173,11 @@ impl Report {
             }
             self.note.push_str(&newer.note);
         }
+        while self.note.chars().count() > MOST_NOTE_CHARS
+            && let Some((_, rest)) = self.note.split_once('\n')
+        {
+            self.note = rest.to_owned();
+        }
         let over = self.items.len().saturating_sub(MOST_ITEMS);
         self.items.drain(..over);
     }
@@ -145,10 +185,11 @@ impl Report {
 
 /// Puts the report in the agent's chat: as a new card, or into the card of
 /// the last minute if the user said nothing since.
-pub fn add(agent: &mut Agent, report: Report, now: u64) -> Result<(), &'static str> {
+pub fn add(agent: &mut Agent, mut report: Report, now: u64) -> Result<(), &'static str> {
     if report.headline.trim().is_empty() {
         return Err("A status report needs a headline.");
     }
+    report.cap();
     let recent = agent
         .transcript
         .iter_mut()
@@ -163,13 +204,10 @@ pub fn add(agent: &mut Agent, report: Report, now: u64) -> Result<(), &'static s
         entry.text = card.plain();
         return Ok(());
     }
-    let mut card = report;
-    let over = card.items.len().saturating_sub(MOST_ITEMS);
-    card.items.drain(..over);
-    agent.push(Who::Agent, card.plain());
+    agent.push(Who::Agent, report.plain());
     if let Some(entry) = agent.transcript.last_mut() {
         entry.at = now;
-        entry.report = Some(card);
+        entry.report = Some(report);
     }
     Ok(())
 }
@@ -221,7 +259,7 @@ mod tests {
         let long = "one two three four five six seven eight nine ten eleven";
         let mut card = report(long, "#1", Mark::Done);
         assert_eq!(
-            short(long, HEADLINE_WORDS).0,
+            short(long, HEADLINE).0,
             "one two three four five six seven eight nine ten…"
         );
         assert_eq!(card.details(), [long]);
@@ -229,6 +267,60 @@ mod tests {
         assert!(card.details().is_empty());
         card.note = "Why it waits.".into();
         assert_eq!(card.details(), ["Why it waits."]);
+    }
+
+    #[test]
+    fn a_word_without_spaces_and_a_long_ref_are_cut_by_characters() {
+        // Two bytes each: a cut between bytes would panic.
+        let long = "é".repeat(1000);
+        let (shown, cut) = short(&long, TITLE);
+        assert!(cut);
+        assert_eq!(shown.chars().count(), TITLE.1 + 1);
+        let mut agent = chief();
+        let mut sent = report(&long, &long, Mark::Done);
+        sent.items[0].title = long.clone();
+        add(&mut agent, sent, 100).unwrap();
+        let card = agent.transcript[0].report.as_ref().unwrap();
+        assert_eq!(card.headline.chars().count(), MOST_CHARS);
+        assert_eq!(card.items[0].title.chars().count(), MOST_CHARS);
+        assert_eq!(card.items[0].link.chars().count(), MOST_LINK_CHARS);
+    }
+
+    #[test]
+    fn one_note_and_merged_notes_are_capped() {
+        let mut agent = chief();
+        for at in 0..20 {
+            let mut sent = report("News", "#1", Mark::Info);
+            sent.note = format!("{at} {}", "word ".repeat(100));
+            add(&mut agent, sent, 100 + at).unwrap();
+            let note = &agent.transcript[0].report.as_ref().unwrap().note;
+            assert!(note.chars().count() <= MOST_NOTE_CHARS);
+            // The newest note stays, cut to its own cap.
+            let newest = note.lines().last().unwrap();
+            assert!(newest.starts_with(&format!("{at} word")));
+            assert_eq!(newest.split_whitespace().count(), NOTE.0);
+        }
+        assert_eq!(agent.transcript.len(), 1);
+    }
+
+    #[test]
+    fn a_ref_that_comes_or_goes_does_not_double_a_line() {
+        let mut agent = chief();
+        let sent = |link: &str, state| {
+            let mut sent = report("News", link, state);
+            sent.items[0].title = "Page".into();
+            sent
+        };
+        add(&mut agent, sent("", Mark::Started), 100).unwrap();
+        add(&mut agent, sent("#12", Mark::Blocked), 101).unwrap();
+        add(&mut agent, sent("", Mark::Done), 102).unwrap();
+        let card = agent.transcript[0].report.as_ref().unwrap();
+        assert_eq!(card.items.len(), 1);
+        assert_eq!(card.items[0].link, "#12");
+        assert_eq!(card.items[0].state, Mark::Done);
+        // Two refs are two things, even with one title.
+        add(&mut agent, sent("#13", Mark::Done), 103).unwrap();
+        assert_eq!(agent.transcript[0].report.as_ref().unwrap().items.len(), 2);
     }
 
     #[test]

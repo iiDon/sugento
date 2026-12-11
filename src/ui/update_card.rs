@@ -7,7 +7,7 @@ use super::{El, byline, copy_button};
 use crate::Message;
 use crate::icons::{Icon, icon};
 use crate::model::Entry;
-use crate::status_card::{HEADLINE_WORDS, Mark, Report, TITLE_WORDS, short};
+use crate::status_card::{HEADLINE, Mark, Report, TITLE, short};
 use crate::style::{BLUE, GREEN, LANE, MUTED, ORANGE, RED, TEXT, bold, ghost, mix, panel};
 
 fn look(mark: Mark) -> (Icon, Color) {
@@ -42,14 +42,14 @@ pub fn view<'a>(
             copy_button(&entry.text),
         ]
         .align_y(Center),
-        words(short(&report.headline, HEADLINE_WORDS).0, 14.0, TEXT).font(bold()),
+        words(short(&report.headline, HEADLINE).0, 14.0, TEXT).font(bold()),
     ]
     .spacing(7);
     let lines = Column::with_children(report.items.iter().map(|line| {
         let (which, color) = look(line.state);
         let mut one = row![
             icon(which, 13.0, color),
-            words(short(&line.title, TITLE_WORDS).0, 12.0, TEXT).width(Fill),
+            words(short(&line.title, TITLE).0, 12.0, TEXT).width(Fill),
         ]
         .spacing(8)
         .align_y(Center);
