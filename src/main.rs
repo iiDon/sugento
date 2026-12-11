@@ -2634,6 +2634,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleSteps(agent, at) => {
+                ui::chat::hold(self, at);
                 if !self.steps_open.remove(&(agent, at)) {
                     self.steps_open.insert((agent, at));
                 }

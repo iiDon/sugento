@@ -15,5 +15,5 @@ mod view;
 mod window;
 
 pub use row::live_text;
-pub use view::{Event, extras, follow, keep, log, sync, update};
+pub use view::{Event, extras, follow, hold, keep, log, sync, update};
 pub use window::{Key, View};

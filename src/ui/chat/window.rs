@@ -55,6 +55,8 @@ pub struct Reading {
     pub agent: AgentId,
     pub mark: Key,
     pub under: f32,
+    /// The newest entry then, to tell what the user wrote since.
+    pub newest: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -82,12 +84,20 @@ impl Default for View {
 
 impl View {
     pub fn scrolled(&mut self, from_end: f32, height: f32) {
+        // The user scrolled: where they read is somewhere else now.
+        if (from_end - self.from_end).abs() > 0.5 {
+            self.reading = None;
+        }
         self.from_end = from_end;
         self.height = height;
     }
 
     pub fn measured(&mut self, agent: AgentId, key: Key, height: f32) {
         self.heights.insert((agent, key), height);
+    }
+
+    pub fn forget(&mut self, agent: AgentId, key: Key) {
+        self.heights.remove(&(agent, key));
     }
 
     /// The jump in this chat that is still going on.

@@ -111,6 +111,37 @@ fn scroll_to(from_end: f32) -> Task<Message> {
     )
 }
 
+/// Opens or closes a run of steps, a turn or a long message. Scrolled up, the
+/// row that was clicked stays where it is.
+pub fn hold(app: &mut App, key: usize) {
+    let Some((view, (project, agent))) = app.chat_rows.as_ref().zip(shown(app)) else {
+        return;
+    };
+    if view.from_end <= 1.0 {
+        return;
+    }
+    let list = List::new(app, project, agent);
+    let clicked = list.items.iter().position(|item| match *item {
+        Item::Fold(first) => list.entry_key(first) | chatlog::TURN == key,
+        Item::Steps { from, .. } => list.entry_key(from) == key,
+        Item::Entry(at) => list.entry_key(at) | chatlog::MORE == key,
+        Item::Sent(_) => false,
+    });
+    let Some(at) = clicked else {
+        return;
+    };
+    let reading = Reading {
+        agent: agent.id,
+        mark: list.keys[at],
+        under: list.under(view, agent, at),
+        newest: agent.last_entry,
+    };
+    drop(list);
+    if let Some(view) = &mut app.chat_rows {
+        view.reading = Some(reading);
+    }
+}
+
 /// Keeps what the user is reading in place. The list counts its offset from the
 /// newest end, so it moves up by itself when something is added below.
 pub fn keep(app: &mut App) -> Task<Message> {
@@ -124,15 +155,21 @@ pub fn keep(app: &mut App) -> Task<Message> {
         }
         return Task::none();
     }
+    let Some((project, agent)) = shown(app) else {
+        return Task::none();
+    };
+    // The lines under the messages are gone: a turn that comes later must not
+    // start from their old height.
+    if !lines_below(agent, &crate::status::of_agent(project, agent)) {
+        let id = agent.id;
+        if let Some(view) = &mut app.chat_rows {
+            view.forget(id, Key::Below);
+        }
+    }
     let Some((view, (project, agent))) = app.chat_rows.as_ref().zip(shown(app)) else {
         return Task::none();
     };
     let list = List::new(app, project, agent);
-    let heights = list.heights(view, agent.id);
-    let below = view.height_of(agent.id, Key::Below).unwrap_or_default();
-    // The height of everything under an item.
-    let under =
-        |at: usize| -> f32 { below + heights[at + 1..].iter().map(|h| h + GAP).sum::<f32>() };
     let before = view.reading.filter(|reading| reading.agent == agent.id);
     let at = before.and_then(|r| list.keys.iter().position(|&key| key == r.mark));
     let mut own = false;
@@ -142,18 +179,24 @@ pub fn keep(app: &mut App) -> Task<Message> {
             own = list.items[at + 1..]
                 .iter()
                 .filter_map(|item| list.row(item))
-                .any(|row| row.sender == Party::User);
-            moved = under(at) - before.under;
+                .any(|row| {
+                    row.sender == Party::User
+                        && row.entry.is_some_and(|entry| entry.id > before.newest)
+                });
+            let under = list.under(view, agent, at);
+            moved = under - before.under;
             Some(Reading {
-                under: under(at),
+                under,
+                newest: agent.last_entry,
                 ..before
             })
         }
-        // Just scrolled up, or the mark is gone: start from the newest.
+        // Just scrolled, or the mark is gone: start from the newest.
         _ => list.anchor().map(|at| Reading {
             agent: agent.id,
             mark: list.keys[at],
-            under: under(at),
+            under: list.under(view, agent, at),
+            newest: agent.last_entry,
         }),
     };
     let jumping = view.jumping(agent.id).is_some();
@@ -261,11 +304,7 @@ pub fn extras<'a>(
                 .align_y(Center)
                 .into(),
         );
-    } else if matches!(agent.role, Role::Worker { .. })
-        && agent.ready
-        && !agent.inbox.is_empty()
-        && crate::resume::may_start(agent)
-    {
+    } else if waits_for_a_slot(agent) {
         below.push(
             row![
                 icon(Icon::Clock, 13.0, MUTED),
@@ -276,14 +315,7 @@ pub fn extras<'a>(
             .into(),
         );
     }
-    if matches!(
-        status,
-        Status::Failed(_)
-            | Status::StoppedEarly(_)
-            | Status::StoppedByUser
-            | Status::Paused { .. }
-            | Status::Closed
-    ) {
+    if can_retry(status) {
         below.push(
             column![
                 text(status.text(offset()))
@@ -299,6 +331,29 @@ pub fn extras<'a>(
         );
     }
     (above, below)
+}
+
+fn waits_for_a_slot(agent: &Agent) -> bool {
+    matches!(agent.role, Role::Worker { .. })
+        && agent.ready
+        && !agent.inbox.is_empty()
+        && crate::resume::may_start(agent)
+}
+
+fn can_retry(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Failed(_)
+            | Status::StoppedEarly(_)
+            | Status::StoppedByUser
+            | Status::Paused { .. }
+            | Status::Closed
+    )
+}
+
+/// Whether `extras` puts any line under the messages.
+fn lines_below(agent: &Agent, status: &Status) -> bool {
+    agent.busy || waits_for_a_slot(agent) || can_retry(status)
 }
 
 /// One thing in the list. The numbers are places in the shown entries, and in
@@ -463,6 +518,18 @@ impl<'a> List<'a> {
         }
     }
 
+    fn entry_key(&self, at: usize) -> usize {
+        self.rows[at].entry.map_or(0, |entry| entry.id as usize)
+    }
+
+    /// The height of everything under item `at`.
+    fn under(&self, view: &View, agent: &Agent, at: usize) -> f32 {
+        let below = view.height_of(agent.id, Key::Below);
+        let after = self.heights(view, agent.id);
+        below.map_or(0.0, |height| height + GAP)
+            + after[at + 1..].iter().map(|h| h + GAP).sum::<f32>()
+    }
+
     /// The height of each item: as it came out, or a guess.
     fn heights(&self, view: &View, agent: AgentId) -> Vec<f32> {
         self.items
@@ -512,7 +579,7 @@ pub fn log<'a>(
     below: Vec<El<'a>>,
 ) -> El<'a> {
     let list = List::new(app, project, agent);
-    let key_of = |at: usize| list.rows[at].entry.map_or(0, |entry| entry.id as usize);
+    let key_of = |at: usize| list.entry_key(at);
     let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
     let heights = list.heights(view, agent.id);
     // What is under the messages scrolls too.
@@ -595,9 +662,16 @@ pub fn log<'a>(
     let id = agent.id;
     let measured = |key: Key, content: El<'a>| -> El<'a> {
         let report = move |size: Size| Message::ChatMeasured(id, key, size.height);
+        // The lines under the messages grow while the agent writes, also far
+        // off screen: their height must always be told.
+        let reach = if key == Key::Below {
+            f32::INFINITY
+        } else {
+            window::OVER
+        };
         sensor(content)
             .key((id, key))
-            .anticipate(window::OVER)
+            .anticipate(reach)
             .on_show(report)
             .on_resize(report)
             .into()
@@ -769,6 +843,66 @@ mod tests {
         say(&mut app, Who::User);
         let _ = keep(&mut app);
         assert_eq!(from_end(&app), 0.0);
+    }
+
+    /// An app on the demo's chief, scrolled up 500 while a turn runs.
+    fn live_app() -> App {
+        let mut app = crate::tests::test_app();
+        app.chat_rows = Some(View::default());
+        app.state.projects = vec![crate::demo::state().projects.remove(0)];
+        app.state.current = Some(0);
+        let chief = &mut app.state.projects[0].agents[0];
+        chief.push(Who::User, "go");
+        chief.busy = true;
+        chief.turn_started = chief.transcript.last().unwrap().at;
+        app.selected = Some(chief.id);
+        app.chat_rows.as_mut().unwrap().from_end = 500.0;
+        app
+    }
+
+    #[test]
+    fn a_live_turn_does_not_move_what_is_read() {
+        let mut app = live_app();
+        let id = app.selected.unwrap();
+        let from_end = |app: &App| app.chat_rows.as_ref().unwrap().from_end;
+        let grow = |app: &mut App, height| {
+            let view = app.chat_rows.as_mut().unwrap();
+            view.measured(id, Key::Below, height);
+            let _ = keep(app);
+        };
+        grow(&mut app, 100.0);
+        let start = from_end(&app);
+        app.state.projects[0].agents[0].live = "words".into();
+        grow(&mut app, 300.0);
+        assert_eq!(from_end(&app), start + 200.0);
+        // The turn ends: the lines go, and the reply takes their place.
+        let chief = &mut app.state.projects[0].agents[0];
+        chief.busy = false;
+        chief.live.clear();
+        chief.push(Who::Agent, "words");
+        let reply = guess(rows_of(chief, 0).last().unwrap());
+        let _ = keep(&mut app);
+        assert_eq!(from_end(&app), start + 200.0 - 300.0 + reply);
+    }
+
+    #[test]
+    fn a_fold_opened_while_scrolled_up_stays_where_it_is() {
+        let mut app = live_app();
+        let chief = &mut app.state.projects[0].agents[0];
+        let id = chief.id;
+        chief.push(Who::Tool, "Reading a");
+        chief.push(Who::Agent, "Done.");
+        let first = chief.transcript[chief.transcript.len() - 2].id as usize;
+        chief.busy = false;
+        chief.push(Who::User, "thanks");
+        let _ = keep(&mut app);
+        let fold = first | chatlog::TURN;
+        hold(&mut app, fold);
+        app.steps_open.insert((id, fold));
+        let _ = keep(&mut app);
+        // The steps showed under the row, so the view moved down with them, and
+        // the older message of the user does not send it to the end.
+        assert_eq!(app.chat_rows.as_ref().unwrap().from_end, 500.0 + 34.0 + GAP);
     }
 
     #[test]
