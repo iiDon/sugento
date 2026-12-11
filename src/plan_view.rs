@@ -580,6 +580,19 @@ mod tests {
     }
 
     #[test]
+    fn show_and_hide_open_and_close_the_panel() {
+        let mut app = crate::tests::test_app();
+        app.demo = true;
+        let key = (PathBuf::from("repo"), 4);
+        let _ = app.plan_input(Msg::Show(key.0.clone(), key.1));
+        assert_eq!(app.plan_view.selected, Some(key.clone()));
+        // The demo asks nobody, so the panel is not left loading.
+        assert!(app.plan_view.talks[&key].detail.is_some());
+        let _ = app.plan_input(Msg::Hide);
+        assert_eq!(app.plan_view.selected, None);
+    }
+
+    #[test]
     fn labels_give_priority_and_area() {
         let one = issue(1, None, &["Performance", "P2 next", "area:board"]);
         assert_eq!(priority(&one), Some("P2 next"));
