@@ -1282,6 +1282,85 @@ fn sending_to_a_lead_keeps_the_open_card_thread() {
     );
 }
 
+fn chief_id(app: &App) -> model::AgentId {
+    app.state.projects[0].chief().unwrap().id
+}
+
+fn held_texts(app: &App) -> Vec<String> {
+    let id = chief_id(app);
+    let agent = app.state.projects[0].agent(id).unwrap();
+    agent.held.iter().map(|h| h.text.clone()).collect()
+}
+
+#[test]
+fn a_held_message_becomes_a_card_and_is_not_mail() {
+    let mut app = chief_app();
+    let id = chief_id(&app);
+    app.selected = Some(id);
+    app.state.projects[0].agent_mut(id).unwrap().inbox.clear();
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
+    app.input = "later".to_owned();
+    let _ = app.update(Message::Hold);
+    assert_eq!(held_texts(&app), ["later"]);
+    assert!(app.input.is_empty());
+    assert!(app.state.projects[0].agent(id).unwrap().inbox.is_empty());
+}
+
+#[test]
+fn held_messages_can_be_edited_and_deleted() {
+    let mut app = chief_app();
+    let id = chief_id(&app);
+    app.selected = Some(id);
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
+    for words in ["one", "two"] {
+        app.input = words.to_owned();
+        let _ = app.update(Message::Hold);
+    }
+    let first = app.state.projects[0].agent(id).unwrap().held[0].id;
+    let second = app.state.projects[0].agent(id).unwrap().held[1].id;
+    let _ = app.update(Message::Held(id, first, crate::HeldAct::Edit));
+    assert_eq!(
+        (app.input.as_str(), held_texts(&app)),
+        ("one", vec!["two".to_owned()])
+    );
+    // The box is in use, so a second edit waits.
+    let _ = app.update(Message::Held(id, second, crate::HeldAct::Edit));
+    assert_eq!(held_texts(&app), ["two"]);
+    let _ = app.update(Message::Held(id, second, crate::HeldAct::Delete));
+    assert!(held_texts(&app).is_empty());
+}
+
+#[test]
+fn steering_a_held_message_sends_it_now() {
+    let mut app = chief_app();
+    let id = chief_id(&app);
+    app.selected = Some(id);
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
+    app.input = "now".to_owned();
+    let _ = app.update(Message::Hold);
+    let held = app.state.projects[0].agent(id).unwrap().held[0].id;
+    let _ = app.update(Message::Held(id, held, crate::HeldAct::Steer));
+    assert!(held_texts(&app).is_empty());
+    let agent = app.state.projects[0].agent(id).unwrap();
+    assert!(agent.transcript.iter().any(|e| e.text == "now"));
+}
+
+#[test]
+fn a_user_stop_keeps_held_messages_unsent() {
+    let mut app = chief_app();
+    let id = chief_id(&app);
+    app.selected = Some(id);
+    app.state.projects[0].agent_mut(id).unwrap().inbox.clear();
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
+    app.input = "wait".to_owned();
+    let _ = app.update(Message::Hold);
+    let _ = app.update(Message::Stop(id));
+    let agent = app.state.projects[0].agent(id).unwrap();
+    assert!(agent.stopped_by_user);
+    assert_eq!(agent.held.len(), 1);
+    assert!(agent.inbox.is_empty());
+}
+
 /// A sent message shows its images as thumbnails, not as "Attached image"
 /// lines. Saves snapshots when SUGENTO_EVIDENCE names a folder.
 #[test]
