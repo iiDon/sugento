@@ -1156,6 +1156,10 @@ mod tests {
         let done = load(false);
         assert_eq!(of_card(&done, &done.cards[0]), State::Done { ready: false });
         assert_eq!(done.cards[0].column, Column::Ready);
+        // It stays done: moving there does not start the wait again.
+        let mut again = done.clone();
+        again.refresh_cards();
+        assert_eq!(again.cards[0].column, Column::Ready);
         // Judged once only, and a failure after the report does not count.
         let failed = load(true);
         assert_eq!(failed.cards[0].finished, Some(false));

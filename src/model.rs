@@ -523,9 +523,11 @@ impl Project {
                 (state.column(), label)
             };
             let card = &mut self.cards[index];
-            // Waiting for the pull request must not restart its own clock.
-            let waiting = column == Column::InReview && card.pr.is_none();
-            if column != card.column && !(waiting && card.column == Column::InReview) {
+            // Waiting for the pull request must not restart its own clock:
+            // not when it ends in Done, and not on the way back.
+            let waiting =
+                |column| matches!(column, Column::InReview | Column::Ready) && card.pr.is_none();
+            if column != card.column && !(waiting(column) && waiting(card.column)) {
                 card.updated = now();
             }
             card.column = column;
