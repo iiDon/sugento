@@ -271,7 +271,9 @@ fn main() -> iced::Result {
             .as_ref()
             .map_or("none".into(), |f| f.display().to_string())
     );
-    let _lock = match folder.map(|f| lock::acquire(&f)) {
+    // `--demo` saves nothing, so it needs no lock.
+    let demo = std::env::args().any(|arg| arg == "--demo");
+    let _lock = match folder.filter(|_| !demo).map(|f| lock::acquire(&f)) {
         Some(Err(message)) => {
             eprintln!("{message}");
             rfd::MessageDialog::new()
@@ -280,7 +282,7 @@ fn main() -> iced::Result {
                 .show();
             return Ok(());
         }
-        Some(Ok(lock)) => Some(lock),
+        Some(Ok(lock)) => lock,
         None => None,
     };
     iced::application(App::boot, App::update, App::view)

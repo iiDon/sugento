@@ -17,7 +17,7 @@ pub fn folder() -> Option<PathBuf> {
     }
 }
 
-fn folder_name() -> &'static str {
+pub(crate) fn folder_name() -> &'static str {
     if cfg!(debug_assertions) || cfg!(test) {
         "Sugento-dev"
     } else {
