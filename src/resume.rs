@@ -30,6 +30,8 @@ pub struct Resume {
     pub failed: bool,
     /// Reminders sent since the user last wrote to this agent.
     pub nudges: u32,
+    /// The user stopped its turn: the watchdog leaves it alone.
+    pub stopped: bool,
     /// Since when the watchdog has seen it idle; 0 when it is not.
     #[serde(skip)]
     idle_since: u64,
@@ -47,6 +49,7 @@ impl Resume {
     pub fn wake(&mut self) {
         self.paused_until = 0;
         self.nudges = 0;
+        self.stopped = false;
     }
 }
 
@@ -233,6 +236,7 @@ pub fn started(project: &mut Project, id: AgentId, notes: &[String], mail: &[Str
     };
     agent.resume.sent = (notes.to_vec(), mail.to_vec());
     agent.resume.paused_until = 0;
+    agent.resume.stopped = false;
     if std::mem::take(&mut agent.resume.failed) {
         agent.needs_user = false;
         for card in project.cards.iter_mut().filter(|c| c.worker == id) {
@@ -299,7 +303,8 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
                     // Never push on a worker that asked the user something.
                     && (!card.needs_user || agent.resume.failed)
             });
-        let has_work = agent.ready && (!agent.inbox.is_empty() || unfinished);
+        let has_work =
+            agent.ready && !agent.resume.stopped && (!agent.inbox.is_empty() || unfinished);
         if should_start(has_work, agent.busy, &mut agent.resume.idle_since, now) {
             start = true;
             if agent.inbox.is_empty() {
@@ -521,6 +526,10 @@ mod tests {
         assert_eq!(agent.inbox, ["[from user] go"]);
         assert!(agent.activity.starts_with("Paused: limit, resumes at "));
 
+        // The pause holds, even when the app looks for agents with mail.
+        let _ = app.after_change(0);
+        assert!(!app.state.projects[0].agent(id).unwrap().busy);
+
         // Writing to the agent tries again right away.
         let _ = app.answer(id, "now");
         assert!(app.state.projects[0].agent(id).unwrap().busy);
@@ -545,6 +554,26 @@ mod tests {
         project.agent_mut(id).unwrap().needs_user = true;
         started(&mut project, id, &[], &[]);
         assert!(project.agent(id).unwrap().needs_user);
+    }
+
+    #[test]
+    fn a_worker_the_user_stopped_is_left_alone() {
+        let mut app = crate::tests::test_app();
+        // Demo mode: nothing is saved.
+        app.demo = true;
+        let (project, id, _) = working();
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+
+        app.stop_turn(0, id, "Stopped by you.");
+        let project = &mut app.state.projects[0];
+        tick(project, NOW, 0);
+        tick(project, NOW + 2 * IDLE_LIMIT, 0);
+        assert!(project.agent(id).unwrap().inbox.is_empty());
+
+        // Writing to it puts it back under watch.
+        let _ = app.answer(id, "carry on");
+        assert!(!app.state.projects[0].agent(id).unwrap().resume.stopped);
     }
 
     #[test]

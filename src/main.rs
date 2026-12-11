@@ -2849,6 +2849,7 @@ impl App {
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
+            agent.resume.stopped = true;
             agent.push(Who::System, why);
         }
         turn
