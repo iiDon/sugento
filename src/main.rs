@@ -32,6 +32,7 @@ mod style;
 mod ui;
 mod update;
 mod usage;
+mod words;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

@@ -25,6 +25,7 @@ use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
+use crate::words;
 use crate::{App, BOARD, Form, Message, Page, SHRINK, Settings, Side};
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
@@ -200,21 +201,21 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 ))
                 .push(setting(
                     "Workers at the same time",
-                    "The top limit for the whole project. The orchestrator and leads are not counted.",
+                    "The top limit for the whole project. The orchestrator and team leads are not counted.",
                     stepper(project.max_running.to_string(), Message::Parallel),
                 ));
         }
         Role::Lead { repo } => {
             let index = *repo;
             let limit = match project.repos.get(index).map_or(0, |r| r.max_workers) {
-                0 => "Lead decides".to_owned(),
+                0 => "Team lead decides".to_owned(),
                 1 => "1 worker".to_owned(),
                 n => format!("{n} workers"),
             };
             controls = controls
                 .push(setting(
                     "Workers at the same time",
-                    "How many workers this lead may run at once. Below 1: the lead decides.",
+                    "How many workers this team lead may run at once. Press − at 1 to let the team lead decide.",
                     row![
                         icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
                         container(text(limit).size(14).font(bold())).center_x(110),
@@ -226,8 +227,8 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 ))
                 .push(setting(
                     "Model",
-                    "Leads use the orchestrator's model. Change it in the orchestrator's popup.",
-                    pill(agent.spec.label(), tool_color(Some(agent))),
+                    "Team leads use the orchestrator's model. Change it in the orchestrator's popup.",
+                    pill(words::model(&agent.spec), tool_color(Some(agent))),
                 ));
         }
         Role::Worker { .. } => {}
@@ -286,9 +287,9 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
             container(
                 column![
                     row![
-                        text(from).size(12).font(bold()).color(ink),
+                        text(words::agent(&from)).size(12).font(bold()).color(ink),
                         icon(Icon::ChevronRight, 12.0, MUTED),
-                        text(to).size(12).color(MUTED),
+                        text(words::agent(&to)).size(12).color(MUTED),
                     ]
                     .spacing(6)
                     .align_y(Center),
@@ -1988,7 +1989,7 @@ fn map_canvas<'a>(
         x: width / 2.0,
         title: "Orchestrator".to_owned(),
         state: state_word(agent).to_owned(),
-        info: agent.spec.label(),
+        info: words::model(&agent.spec),
         mood: mood(agent),
         selected: app.selected == Some(agent.id),
         dim: false,
@@ -2503,7 +2504,7 @@ fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
         return Space::new().width(z(0.0)).height(z(0.0)).into();
     };
     let tint = tool_color(Some(agent));
-    container(text(agent.spec.label()).size(z(11.0)).color(tint))
+    container(text(words::model(&agent.spec)).size(z(11.0)).color(tint))
         .padding([z(2.0), z(7.0)])
         .style(panel(tint.scale_alpha(0.10), tint.scale_alpha(0.28), 6.0))
         .into()
@@ -2559,7 +2560,7 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
             cell(metrics::span(m.message), 60.0),
             cell(metrics::span(m.review), 60.0),
             cell(metrics::span(m.checks), 60.0),
-            cell(m.turns.to_string(), 40.0),
+            cell(m.turns.to_string(), 52.0),
             cell(m.token_text(), 64.0),
         ]
         .spacing(8)
@@ -2586,7 +2587,7 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
             head("Message", 60.0),
             head("Review", 60.0),
             head("Checks", 60.0),
-            head("Turns", 40.0),
+            head("Replies", 52.0),
             head("Tokens", 64.0),
         ]
         .spacing(8),
@@ -2675,7 +2676,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let ready = item.column == Lane::Ready;
     let reviewing = ready && (lead_busy || worker_busy);
     let label: String = if reviewing {
-        "Lead is reviewing".to_owned()
+        "Team lead is reviewing".to_owned()
     } else if ready && item.pr.is_some() {
         // The Merge button says it all; the room goes to the numbers.
         String::new()
@@ -3056,7 +3057,11 @@ fn card_popup<'a>(
         facts = facts.push(link_row(
             Icon::Cpu,
             "Worker",
-            format!("{}  ·  {}", agent.name, agent.spec.label()),
+            format!(
+                "{}  ·  {}",
+                words::agent(&agent.name),
+                words::model(&agent.spec)
+            ),
             tool_color(Some(agent)),
             Some((Icon::Chat, Message::ChatWith(agent.id))),
             false,
@@ -3118,7 +3123,7 @@ fn card_popup<'a>(
                     column![
                         row![
                             icon(Icon::Chat, 12.0, BLUE),
-                            text(who).size(12).font(bold()).color(BLUE)
+                            text(words::agent(who)).size(12).font(bold()).color(BLUE)
                         ]
                         .spacing(6)
                         .align_y(Center),
@@ -3924,7 +3929,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         column![
             text(title).size(15).font(bold()),
             row![
-                text(agent.spec.label()).size(12).color(MUTED),
+                text(words::model(&agent.spec)).size(12).color(MUTED),
                 text("·").size(12).color(MUTED),
                 state
             ]
@@ -4199,7 +4204,7 @@ fn entry_view(entry: &Entry, limit: usize) -> El<'_> {
     let (name, color, fill) = match &entry.who {
         Who::User => ("You".to_owned(), VIOLET, mix(CARD, VIOLET, 0.16)),
         Who::Agent => ("Agent".to_owned(), GREEN, CARD),
-        Who::From(from) => (format!("from {from}"), BLUE, LANE),
+        Who::From(from) => (format!("From {}", words::agent(from)), BLUE, LANE),
         Who::System => ("App".to_owned(), ORANGE, LANE),
         Who::Tool => return fact(step_icon(&entry.text), entry.text.clone(), MUTED),
     };
@@ -4336,7 +4341,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     let mut repos = Column::new().spacing(8);
     for (index, repo) in project.repos.iter().enumerate() {
         let limit = match repo.max_workers {
-            0 => "Lead decides".to_owned(),
+            0 => "Team lead decides".to_owned(),
             1 => "1 worker".to_owned(),
             n => format!("{n} workers"),
         };
@@ -4506,21 +4511,21 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             ),
             field(
                 "Repos",
-                "Each repo has its own team lead and board. On the right: how many workers that lead may run at the same time. Go below 1 to let the lead decide.",
+                "Each repo has its own team lead and board. On the right: how many workers that team lead may run at the same time. Press − at 1 to let the team lead decide.",
                 repos.into()
             ),
             setting(
                 "Workers at the same time, whole project",
-                "The top limit for all repos together. The orchestrator and leads are not counted and never wait. A lower number is gentler on your usage limits.",
+                "The top limit for all repos together. The orchestrator and team leads are not counted and never wait. A lower number is gentler on your usage limits.",
                 stepper(project.max_running.to_string(), Message::Parallel),
             ),
             setting(
-                "Orchestrator checks the leads",
-                "Every this many minutes. The app looks for free and wakes the orchestrator only if something needs action. 0 turns it off.",
+                "Orchestrator checks the team leads",
+                "Every this many minutes. Sugento looks first, which costs nothing, and asks the orchestrator only when something needs doing. 0 turns it off.",
                 stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck),
             ),
             setting(
-                "Leads check their workers",
+                "Team leads check their workers",
                 "Every this many minutes, in the same way. 0 turns it off.",
                 stepper(project.lead_check_minutes.to_string(), Message::LeadCheck),
             ),
@@ -4547,7 +4552,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             ),
             field(
                 "Workers",
-                "Models for the tasks. Click to add or drop one; leads pick one per task. They can come from other tools than the orchestrator.",
+                "Models for the tasks. Click to add or drop one; team leads pick one per task. They can come from other tools than the orchestrator.",
                 worker_chips.into(),
             ),
             field(
@@ -4578,12 +4583,12 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         )],
         3 => column![setting(
             "Full access",
-            "Off: agents may read and edit files and run git and gh. On: they may run any command, which they need to run your tests.",
+            "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
             switch(project.full_access, Message::ToggleAccess),
         )],
         5 => column![
             metrics_table(project),
-            text("Message: waiting to start, for a message or for you. Review: waiting for review or merge. A + after tokens means some turns gave no count, so the real number is higher. Leads and the orchestrator are not counted.")
+            text("Message: waiting to start, for a message or for you. Review: waiting for review or merge. A + after tokens means some replies gave no count, so the real number is higher. Team leads and the orchestrator are not counted.")
                 .size(12)
                 .color(MUTED),
         ],
@@ -5104,7 +5109,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 ))
                 .push(setting(
                     "Full access",
-                    "Off: agents may read and edit files and run git and gh. On: they may run any command, which they need to run your tests.",
+                    "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
                     switch(form.full_access, Message::FormToggleAccess),
                 ));
             let advanced_label = if form.advanced {
