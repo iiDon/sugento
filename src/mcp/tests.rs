@@ -531,3 +531,78 @@ fn ask_returns_at_once_and_cannot_flood() {
     assert!(why.contains("`options`"), "{why}");
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_reused_request_id_with_other_words_is_a_new_message() {
+    let (mut app, folder) = app("reused");
+    let (lead, worker, _) = team(&mut app);
+    let to = name(&app, lead);
+    let token = start(&mut app, worker);
+    for text in ["first-4711", "second-4711"] {
+        let message = json!({"to": to, "text": text});
+        assert!(tool(&mut app, &token, "1", Tool::Send, message).is_ok());
+        assert_eq!(told(&app, lead, text), 1);
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_block_message_no_tool_sent_is_not_dropped_silently() {
+    let (mut app, folder) = app("other");
+    let (lead, worker, _) = team(&mut app);
+    let to = name(&app, lead);
+    let block = |text: &str| {
+        format!("```sugento\n[{{\"do\":\"tell\",\"to\":\"{to}\",\"text\":\"{text}\"}}]\n```")
+    };
+    for (text, woken) in [("same-4711", false), ("other-4711", true)] {
+        let token = start(&mut app, worker);
+        let message = json!({"to": to, "text": "same-4711"});
+        assert!(tool(&mut app, &token, text, Tool::Send, message).is_ok());
+        end(&mut app, worker, &block(text));
+        assert_eq!(app.turns.contains_key(&(0, worker)), woken, "{text}");
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn send_refuses_a_closed_target_and_a_body_over_the_cap() {
+    let (mut app, folder) = app("limits");
+    let (lead, worker, card) = team(&mut app);
+    let own = name(&app, worker);
+    let to = name(&app, lead);
+    let token = start(&mut app, worker);
+    let message = json!({"to": own, "text": "self-4711"});
+    assert!(tool(&mut app, &token, "1", Tool::Send, message).is_err());
+    assert_eq!(told(&app, worker, "self-4711"), 0);
+
+    // Large, but under the cap of the door: delivered whole.
+    let long = "a".repeat(200_000);
+    let message = json!({"to": to, "text": long});
+    assert!(tool(&mut app, &token, "2", Tool::Send, message).is_ok());
+    assert_eq!(told(&app, lead, &long), 1);
+
+    // Over it, the door refuses the request before the app sees it.
+    let other = start(&mut app, lead);
+    let cards = &mut app.state.projects[0].cards;
+    cards.iter_mut().find(|c| c.id == card).unwrap().closed = true;
+    let message = json!({"to": own, "text": "closed-4711"});
+    let why = tool(&mut app, &other, "3", Tool::Send, message).unwrap_err();
+    assert!(why.contains("folder was removed"), "{why}");
+
+    let (server, listener) = Server::bind(folder.join("door")).unwrap();
+    let pass = server.pass(owner(1), Role::Lead { repo: 0 }).unwrap();
+    serving(&server, listener);
+    let body = rpc(
+        "tools/call",
+        json!({"name": "send", "arguments": {"to": to, "text": "a".repeat(MAX_BODY)}}),
+    );
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\
+         Content-Length: {}\r\n\r\n",
+        server.port,
+        token_in(&pass.attach().config),
+        body.len()
+    );
+    assert_eq!(send(server.port, &head).0, 413);
+    let _ = std::fs::remove_dir_all(folder);
+}

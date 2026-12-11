@@ -710,7 +710,9 @@ impl crate::App {
             let why = "Sugento's tools are not connected in this turn; use the `sugento` block.";
             return refuse(&who, why);
         }
-        if let Some(first) = turn.answers.get(&call.id) {
+        // The id alone is not enough: a client that reconnects counts again.
+        let request = format!("{} {} {}", call.id, call.tool.name(), call.arguments);
+        if let Some(first) = turn.answers.get(&request) {
             return (who, first.clone(), Task::none());
         }
         if let Err(why) = call.tool.may(&caller.role) {
@@ -723,7 +725,7 @@ impl crate::App {
         if call.tool == Tool::CheckMail {
             let (result, task) = self.read_mail(key);
             if let Some(turn) = self.turns.get_mut(&key) {
-                turn.answers.insert(call.id.clone(), result.clone());
+                turn.answers.insert(request, result.clone());
             }
             return (who, result, task);
         }
@@ -736,6 +738,7 @@ impl crate::App {
         {
             return (who, Ok("Already recorded.".to_owned()), Task::none());
         }
+        let wanted = action.clone();
         let (result, task) = match self.apply_action(&caller, action) {
             Ok(crate::Applied(started)) => {
                 let changed = self.after_change(owner.project);
@@ -748,8 +751,8 @@ impl crate::App {
                     Ok("Done.".to_owned())
                 };
                 if let Some(turn) = self.turns.get_mut(&key) {
-                    turn.used.extend(call.tool.replaces());
-                    turn.answers.insert(call.id.clone(), result.clone());
+                    turn.used.push(wanted);
+                    turn.answers.insert(request, result.clone());
                 }
                 (result, task)
             }
