@@ -40,8 +40,10 @@ pub struct Facts<'a> {
     pub done: bool,
     /// Since when the card waits; used while looking for the pull request.
     pub done_at: u64,
-    /// The last turn ended with a report to the lead.
+    /// The last turn ended with a message to the one it reports to.
     pub reported: bool,
+    /// Who that is; empty for the orchestrator.
+    pub boss: &'a str,
     /// The user stopped the last turn.
     pub stopped_by_user: bool,
     pub now: u64,
@@ -74,8 +76,14 @@ pub enum State {
     },
     /// The turn ended without `done` or a report. Says why.
     StoppedEarly(String),
-    /// Told the lead something and waits for it.
-    WaitingForLead,
+    /// The user pressed Stop before the task was finished.
+    StoppedByUser,
+    /// Told another agent something and waits for it.
+    WaitingFor {
+        name: String,
+        /// Unix seconds; 0 if unknown.
+        since: u64,
+    },
     /// Finished. `ready` means its pull request can be merged.
     Done {
         ready: bool,
@@ -88,9 +96,12 @@ pub fn derive(facts: &Facts) -> State {
     if facts.folder_gone {
         return State::Closed;
     }
+    // The user's Stop wins: no question, failure or pause after it.
+    let stopped = facts.stopped_by_user;
     // A failed or paused turn never asks for an answer.
-    let paused = facts.paused_until > facts.now;
-    if facts.error.is_none()
+    let paused = !stopped && facts.paused_until > facts.now;
+    if !stopped
+        && facts.error.is_none()
         && !paused
         && let Some(question) = facts.question
     {
@@ -123,7 +134,7 @@ pub fn derive(facts: &Facts) -> State {
         quiet: None,
     };
     // A failure stays on screen until a new turn starts.
-    if let Some(error) = facts.error {
+    if !stopped && let Some(error) = facts.error {
         return State::Failed(plain(error));
     }
     if facts.setting_up {
@@ -141,20 +152,21 @@ pub fn derive(facts: &Facts) -> State {
         }
         return State::Done { ready: false };
     }
+    let waits_for = || State::WaitingFor {
+        name: facts.boss.to_owned(),
+        since: facts.last_activity,
+    };
+    let reported = !stopped && facts.reported && !facts.boss.is_empty();
     if !facts.task {
-        return State::Idle;
+        return if reported { waits_for() } else { State::Idle };
     }
-    if facts.reported {
-        return State::WaitingForLead;
+    if stopped {
+        return State::StoppedByUser;
     }
-    State::StoppedEarly(
-        if facts.stopped_by_user {
-            "You stopped it before it finished."
-        } else {
-            "It ended without saying it finished."
-        }
-        .to_owned(),
-    )
+    if reported {
+        return waits_for();
+    }
+    State::StoppedEarly("It ended without saying it finished.".to_owned())
 }
 
 fn pull_request(pr: &PrInfo) -> State {
@@ -208,20 +220,43 @@ fn is_yes_no(question: &str) -> bool {
     first.is_some_and(|word| STARTS.contains(&word)) && !last.contains(" or ")
 }
 
+/// Who is needed, in the three ways the app says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attention {
+    /// The user was asked a question. Nothing else is called "Needs you".
+    NeedsYou,
+    /// It waits for another agent. The user has nothing to do.
+    Waiting,
+    /// Something failed or stopped.
+    Problem,
+}
+
 impl State {
-    /// Does the user have to act?
+    /// The one place that says who is needed, and why.
+    pub fn attention(&self) -> Option<Attention> {
+        match self {
+            State::NeedsAnswer { .. } => Some(Attention::NeedsYou),
+            State::WaitingFor { .. } => Some(Attention::Waiting),
+            State::Failed(_) | State::StoppedEarly(_) | State::Paused { .. } => {
+                Some(Attention::Problem)
+            }
+            _ => None,
+        }
+    }
+
+    /// Does the user have to answer?
     pub fn needs_you(&self) -> bool {
-        matches!(
-            self,
-            State::NeedsAnswer { .. } | State::Failed(_) | State::StoppedEarly(_)
-        )
+        self.attention() == Some(Attention::NeedsYou)
     }
 
     /// The column of a card in this state.
     pub fn kind(&self) -> Kind {
         match self {
             State::Closed => Kind::Shipped,
-            State::NeedsAnswer { .. } | State::Failed(_) | State::StoppedEarly(_) => Kind::NeedsYou,
+            State::NeedsAnswer { .. }
+            | State::Failed(_)
+            | State::StoppedEarly(_)
+            | State::StoppedByUser => Kind::NeedsYou,
             State::WaitingForReview | State::ChecksRunning { .. } => Kind::InReview,
             State::Working { step, .. } if step == "Looking for the pull request" => Kind::InReview,
             State::Done { .. } => Kind::Ready,
@@ -236,7 +271,6 @@ impl State {
                 step,
                 quiet: Some(secs),
             } => format!("{} ago · {step}", span(*secs)),
-            State::Paused { until } => format!("Resumes at {}", clock(*until, offset)),
             other => other.text(offset),
         }
     }
@@ -255,13 +289,17 @@ impl State {
             State::ChecksRunning { passed, total } => {
                 format!("Checks running: {passed} of {total} passed")
             }
-            State::Paused { until } => {
-                format!("Paused: continues by itself at {}", clock(*until, offset))
+            State::Paused { until } => format!(
+                "Problem: usage limit, retrying at {}",
+                clock(*until, offset)
+            ),
+            State::Failed(why) | State::StoppedEarly(why) => format!("Problem: {why}"),
+            State::NeedsAnswer { .. } => "Needs you".to_owned(),
+            State::StoppedByUser => "Stopped by you".to_owned(),
+            State::WaitingFor { name, since: 0 } => format!("Waiting for {name}"),
+            State::WaitingFor { name, since } => {
+                format!("Waiting for {name} since {}", clock(*since, offset))
             }
-            State::Failed(why) => format!("Failed: {why}"),
-            State::NeedsAnswer { .. } => "Needs your answer".to_owned(),
-            State::StoppedEarly(why) => format!("Stopped early: {why}"),
-            State::WaitingForLead => "Waiting for the team lead".to_owned(),
             State::Done { ready: true } => "Done: ready to merge".to_owned(),
             State::Done { ready: false } => "Done".to_owned(),
             State::Idle => "Ready".to_owned(),
@@ -292,17 +330,25 @@ pub fn summary(states: &[State]) -> String {
             count(|s| matches!(s, State::WaitingForReview | State::ChecksRunning { .. })),
             "waiting for review",
         ),
-        (count(|s| matches!(s, State::Paused { .. })), "paused"),
-        (count(State::needs_you), "need you"),
+        (
+            count(|s| s.attention() == Some(Attention::Waiting)),
+            "waiting for an agent",
+        ),
+        (
+            count(|s| s.attention() == Some(Attention::Problem)),
+            "with a problem",
+        ),
     ];
     let mut line: Vec<String> = parts
         .iter()
         .filter(|(many, _)| *many > 0)
         .map(|(many, what)| format!("{many} {what}"))
         .collect();
-    if parts[3].0 == 0 {
-        line.push("nothing needs you".to_owned());
-    }
+    line.push(match count(State::needs_you) {
+        0 => "nothing needs you".to_owned(),
+        1 => "1 needs you".to_owned(),
+        many => format!("{many} need you"),
+    });
     line.join(" · ")
 }
 
@@ -334,8 +380,16 @@ pub fn question(agent: &Agent) -> Option<&str> {
     }
 }
 
-fn agent_facts(agent: &Agent) -> Facts<'_> {
+fn agent_facts<'a>(project: &'a Project, agent: &'a Agent) -> Facts<'a> {
+    let boss = project
+        .parent_of(agent.id)
+        .and_then(|id| project.agent(id))
+        .map_or("", |boss| match boss.role {
+            Role::Chief => "the orchestrator",
+            _ => boss.name.as_str(),
+        });
     Facts {
+        boss,
         running: agent.busy,
         // Mail waiting for a stopped agent is not work: nothing runs it.
         queued: !agent.inbox.is_empty() && !agent.stopped_by_user,
@@ -351,11 +405,14 @@ fn agent_facts(agent: &Agent) -> Facts<'_> {
     }
 }
 
-fn card_facts<'a>(card: &'a Card, worker: Option<&'a Agent>) -> Facts<'a> {
-    let mut facts = worker.map(agent_facts).unwrap_or_else(|| Facts {
-        now: now(),
-        ..Facts::default()
-    });
+fn card_facts<'a>(project: &'a Project, card: &'a Card) -> Facts<'a> {
+    let worker = project.agent(card.worker);
+    let mut facts = worker
+        .map(|worker| agent_facts(project, worker))
+        .unwrap_or_else(|| Facts {
+            now: now(),
+            ..Facts::default()
+        });
     facts.folder_gone = card.closed;
     facts.setting_up = worker.is_some_and(|a| !a.ready);
     facts.task = true;
@@ -366,7 +423,7 @@ fn card_facts<'a>(card: &'a Card, worker: Option<&'a Agent>) -> Facts<'a> {
 }
 
 pub fn of_card(project: &Project, card: &Card) -> State {
-    derive(&card_facts(card, project.agent(card.worker)))
+    derive(&card_facts(project, card))
 }
 
 /// A worker's state is its card's state.
@@ -376,22 +433,40 @@ pub fn of_agent(project: &Project, agent: &Agent) -> State {
     {
         return of_card(project, card);
     }
-    derive(&agent_facts(agent))
+    derive(&agent_facts(project, agent))
 }
 
 /// The states shown in the status line: every open card, and the
 /// orchestrator and leads that are doing or asking something.
 pub fn of_project(project: &Project) -> Vec<State> {
+    of_part(project, None)
+}
+
+/// How many wait for the user's answer, in the project or in one repo. Every
+/// number that says "needs you" comes from here.
+pub fn needs_you_count(project: &Project, repo: Option<usize>) -> usize {
+    of_part(project, repo)
+        .iter()
+        .filter(|state| state.needs_you())
+        .count()
+}
+
+/// `of_project`, or one repo's part of it, without the orchestrator.
+fn of_part(project: &Project, repo: Option<usize>) -> Vec<State> {
     let cards = project
         .cards
         .iter()
-        .filter(|c| !c.merged)
+        .filter(|c| !c.merged && repo.is_none_or(|repo| c.repo == repo))
         .map(|c| of_card(project, c));
     let bosses = project
         .agents
         .iter()
-        .filter(|a| !matches!(a.role, Role::Worker { .. }))
-        .map(|a| derive(&agent_facts(a)));
+        .filter(|a| match a.role {
+            Role::Worker { .. } => false,
+            Role::Lead { repo: theirs } => repo.is_none_or(|repo| theirs == repo),
+            Role::Chief => repo.is_none(),
+        })
+        .map(|a| derive(&agent_facts(project, a)));
     cards.chain(bosses).collect()
 }
 
@@ -855,9 +930,14 @@ mod tests {
                 "reported",
                 Facts {
                     reported: true,
+                    boss: "lead:web",
+                    last_activity: NOW - 9,
                     ..task()
                 },
-                State::WaitingForLead,
+                State::WaitingFor {
+                    name: "lead:web".into(),
+                    since: NOW - 9,
+                },
             ),
             ("no done, no report", task(), stopped()),
             (
@@ -866,7 +946,31 @@ mod tests {
                     stopped_by_user: true,
                     ..task()
                 },
-                State::StoppedEarly("You stopped it before it finished.".into()),
+                State::StoppedByUser,
+            ),
+            (
+                "Stop wins over a question, a failure and a pause",
+                Facts {
+                    stopped_by_user: true,
+                    question: Some(ask),
+                    error: Some("Boom"),
+                    paused_until: NOW + 60,
+                    ..task()
+                },
+                State::StoppedByUser,
+            ),
+            (
+                "lead that reported",
+                Facts {
+                    reported: true,
+                    boss: "the orchestrator",
+                    now: NOW,
+                    ..Facts::default()
+                },
+                State::WaitingFor {
+                    name: "the orchestrator".into(),
+                    since: 0,
+                },
             ),
             (
                 "lead with nothing to do",
@@ -929,11 +1033,11 @@ mod tests {
         ];
         assert_eq!(
             summary(&states),
-            "1 working · 2 waiting for review · 1 paused · 1 need you"
+            "1 working · 2 waiting for review · 2 with a problem · nothing needs you"
         );
         assert_eq!(
             State::Paused { until: 3600 + 300 }.text(3600),
-            "Paused: continues by itself at 02:05"
+            "Problem: usage limit, retrying at 02:05"
         );
     }
 
@@ -1166,10 +1270,7 @@ mod tests {
         // The user stopped it after it had messaged the lead: not finished.
         let stopped = load(false, true);
         assert_eq!(stopped.cards[0].finished, Some(false));
-        assert_eq!(
-            of_card(&stopped, &stopped.cards[0]),
-            State::StoppedEarly("You stopped it before it finished.".into())
-        );
+        assert_eq!(of_card(&stopped, &stopped.cards[0]), State::StoppedByUser);
     }
 
     // Rule 1: older versions flagged a failed turn as "needs your answer".
@@ -1186,6 +1287,107 @@ mod tests {
         project.refresh_cards();
         assert!(!project.agent(worker).unwrap().needs_user);
         assert!(!project.cards[2].needs_user);
-        assert_eq!(project.cards[2].label, "Failed: directory name is invalid");
+        assert_eq!(project.cards[2].label, "Problem: directory name is invalid");
+    }
+
+    #[test]
+    fn the_three_cases_read_differently_and_only_a_question_is_needs_you() {
+        let cases = [
+            (
+                State::NeedsAnswer {
+                    question: "Which one?".into(),
+                    yes_no: false,
+                },
+                Attention::NeedsYou,
+                "Needs you",
+            ),
+            (
+                State::WaitingFor {
+                    name: "lead:web".into(),
+                    since: 3600 + 300,
+                },
+                Attention::Waiting,
+                "Waiting for lead:web since 01:05",
+            ),
+            (
+                failed("No network."),
+                Attention::Problem,
+                "Problem: No network.",
+            ),
+        ];
+        for (state, attention, text) in cases {
+            assert_eq!(state.attention(), Some(attention));
+            assert_eq!(state.text(0), text);
+            assert_eq!(state.needs_you(), attention == Attention::NeedsYou);
+        }
+    }
+
+    #[test]
+    fn needs_you_is_one_number() {
+        let mut project = crate::demo::state().projects.remove(0);
+        for agent in &mut project.agents {
+            agent.needs_user = false;
+            agent.error.clear();
+        }
+        let asking: Vec<_> = [
+            project.chief().unwrap().id,
+            project.lead_of(0).unwrap().id,
+            project
+                .cards
+                .iter()
+                .find(|c| c.repo == 0 && !c.merged)
+                .unwrap()
+                .worker,
+        ]
+        .into();
+        for id in asking {
+            let agent = project.agent_mut(id).unwrap();
+            agent.needs_user = true;
+            agent.stopped_by_user = false;
+            agent.resume = Default::default();
+            crate::question::ask(agent, id, "Which one?", Vec::new());
+        }
+        project.refresh_cards();
+        let all = needs_you_count(&project, None);
+        let repos: usize = (0..project.repos.len())
+            .map(|repo| needs_you_count(&project, Some(repo)))
+            .sum();
+        assert_eq!((all, repos), (3, 2));
+        assert!(summary(&of_project(&project)).ends_with("3 need you"));
+    }
+
+    // An old card flagged `needs_user` is one of the three, by what is known.
+    #[test]
+    fn an_old_needs_user_card_is_sorted_by_what_is_known() {
+        let load = |change: &dyn Fn(&mut Agent)| {
+            let mut project = crate::demo::state().projects.remove(0);
+            let card = &mut project.cards[2];
+            card.pr = None;
+            card.done = false;
+            card.finished = Some(false);
+            card.needs_user = true;
+            let worker = card.worker;
+            let agent = project.agent_mut(worker).unwrap();
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.transcript.clear();
+            agent.error.clear();
+            agent.reported = false;
+            agent.stopped_by_user = false;
+            agent.resume = Default::default();
+            agent.needs_user = true;
+            change(agent);
+            project.refresh_cards();
+            of_card(&project, &project.cards[2]).attention()
+        };
+        let asked = load(&|a| a.push(Who::Agent, "Needs you: May I?"));
+        assert_eq!(asked, Some(Attention::NeedsYou));
+        let failed = load(&|a| a.push(Who::System, "The turn failed: no folder"));
+        assert_eq!(failed, Some(Attention::Problem));
+        let limit = load(&|a| a.resume.paused_until = u64::MAX);
+        assert_eq!(limit, Some(Attention::Problem));
+        let reported = load(&|a| a.reported = true);
+        assert_eq!(reported, Some(Attention::Waiting));
+        assert_eq!(load(&|_| {}), Some(Attention::Problem));
     }
 }

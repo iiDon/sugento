@@ -20,7 +20,7 @@ use crate::paste::{self, PastedImage};
 use crate::question::{self, Answer, Question};
 use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
-use crate::status::{self, State as Status};
+use crate::status::{self, Attention, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
 use crate::style::CLAUDE;
 use crate::style::{
@@ -37,10 +37,11 @@ use iced::widget::{rich_text, span};
 /// The colour that goes with a state.
 fn status_color(state: &Status) -> Color {
     match state {
-        Status::NeedsAnswer { .. } | Status::Failed(_) | Status::StoppedEarly(_) => ORANGE,
+        Status::NeedsAnswer { .. } => RED,
+        Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
-        Status::Paused { .. } | Status::Closed => MUTED,
-        Status::Done { .. } | Status::WaitingForLead | Status::Idle => GREEN,
+        Status::WaitingFor { .. } | Status::StoppedByUser | Status::Closed => MUTED,
+        Status::Done { .. } | Status::Idle => GREEN,
     }
 }
 
@@ -640,11 +641,7 @@ fn project_list(app: &App) -> El<'_> {
     .spacing(6);
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
-        let waiting = project
-            .cards
-            .iter()
-            .filter(|c| c.kind == Lane::NeedsYou)
-            .count();
+        let waiting = status::needs_you_count(project, None);
         let tasks = project.cards.iter().filter(|c| !c.merged).count();
         // A project with several repos opens up to show them. Clicking the
         // project shows all boards; clicking a repo shows only that one.
@@ -686,7 +683,7 @@ fn project_list(app: &App) -> El<'_> {
         .spacing(10)
         .align_y(Center);
         if waiting > 0 {
-            item = item.push(pill(waiting.to_string(), ORANGE));
+            item = item.push(pill(waiting.to_string(), RED));
         }
         if many {
             let arrow = if active && app.tree_open {
@@ -721,11 +718,7 @@ fn project_list(app: &App) -> El<'_> {
         let mut branches = Column::new().spacing(2);
         for (place, repo) in project.repos.iter().enumerate() {
             let picked = app.focus == Some(place);
-            let asks = project
-                .cards
-                .iter()
-                .filter(|c| c.repo == place && c.kind == Lane::NeedsYou)
-                .count();
+            let asks = status::needs_you_count(project, Some(place));
             let open = project
                 .cards
                 .iter()
@@ -1019,6 +1012,78 @@ fn lane_title<'a>(title: &'a str, wide: f32, color: Color) -> El<'a> {
         .color(color)
         .wrapping(text::Wrapping::None);
     if cut { tip(label, title) } else { label.into() }
+}
+
+/// What the header of the column for questions counts, on the boards of
+/// `repos`: questions for the user, problems, and cards the user stopped.
+/// The first is the same number as in the sidebar.
+fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
+    // The orchestrator is in no repo: it counts when every board is shown.
+    let needs = if repos.len() == project.repos.len() {
+        status::needs_you_count(project, None)
+    } else {
+        repos
+            .iter()
+            .map(|&repo| status::needs_you_count(project, Some(repo)))
+            .sum()
+    };
+    let (mut problems, mut stopped) = (0, 0);
+    for card in &project.cards {
+        if card.merged || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
+            continue;
+        }
+        let state = status::of_card(project, card);
+        problems += usize::from(state.attention() == Some(Attention::Problem));
+        stopped += usize::from(state == Status::StoppedByUser);
+    }
+    [needs, problems, stopped]
+}
+
+/// The number in a column's header. The column for questions also holds
+/// problems, so it says which is which: "1 needs you · 1 problem".
+fn lane_count<'a>(
+    project: &Project,
+    repos: &[usize],
+    lane: Lane,
+    cards: usize,
+    plain: Color,
+) -> El<'a> {
+    let part = |words: String, color: Color| -> El<'a> {
+        text(words)
+            .size(z(12.0))
+            .font(bold())
+            .color(color)
+            .wrapping(text::Wrapping::None)
+            .into()
+    };
+    let [needs, problems, stopped] = if lane == Lane::NeedsYou {
+        call_counts(project, repos)
+    } else {
+        [0; 3]
+    };
+    let mut parts = Vec::new();
+    if needs > 0 {
+        let verb = if needs == 1 { "needs" } else { "need" };
+        parts.push((format!("{needs} {verb} you"), RED));
+    }
+    if problems > 0 {
+        let noun = if problems == 1 { "problem" } else { "problems" };
+        parts.push((format!("{problems} {noun}"), ORANGE));
+    }
+    if stopped > 0 {
+        parts.push((format!("{stopped} stopped"), MUTED));
+    }
+    if parts.is_empty() {
+        return part(cards.to_string(), plain);
+    }
+    let mut line = Row::new().spacing(z(5.0));
+    for (at, (words, color)) in parts.into_iter().enumerate() {
+        if at > 0 {
+            line = line.push(part("·".to_owned(), MUTED));
+        }
+        line = line.push(part(words, color));
+    }
+    line.into()
 }
 
 /// How far to move a fade strip so it sits on the edge of the view. A strip
@@ -1495,6 +1560,11 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
 fn status_line<'a>(project: &Project) -> El<'a> {
     let states = status::of_project(project);
     let tint = if states.iter().any(Status::needs_you) {
+        RED
+    } else if states
+        .iter()
+        .any(|s| s.attention() == Some(Attention::Problem))
+    {
         ORANGE
     } else {
         MUTED
@@ -2053,11 +2123,14 @@ fn map_canvas<'a>(
             Mood::Idle
         }
     };
-    let state_word = |agent: &Agent| match mood(agent) {
-        Mood::NeedsUser => "needs you",
-        Mood::Busy => "working",
-        Mood::Idle => "idle",
-    };
+    let state_word =
+        |agent: &Agent| match (status::of_agent(project, agent).attention(), mood(agent)) {
+            (Some(Attention::NeedsYou), _) => "needs you",
+            (_, Mood::Busy) => "working",
+            (Some(Attention::Problem), _) => "problem",
+            (Some(Attention::Waiting), _) => "waiting",
+            _ => "idle",
+        };
     let mut leads = Vec::new();
     let mut flows = Vec::new();
     for (index, repo) in project.repos.iter().enumerate() {
@@ -2207,13 +2280,13 @@ fn board<'a>(
                 )),
                 lane_title(&setup.name, lane_width, mix(TEXT, tint, flash)),
                 space::horizontal(),
-                container(
-                    text(count.to_string())
-                        .size(z(12.0))
-                        .font(bold())
-                        .wrapping(text::Wrapping::None)
-                        .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
-                )
+                container(lane_count(
+                    project,
+                    &[repo],
+                    lane,
+                    count,
+                    mix(TEXT, tint, 0.5 + 0.5 * flash)
+                ))
                 .padding([z(1.0), z(7.0)])
                 .style(panel(
                     tint.scale_alpha(0.10 + 0.22 * flash),
@@ -2447,13 +2520,13 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     )),
                     lane_title(&setup.name, lane_width, mix(TEXT, tint, flash)),
                     space::horizontal(),
-                    container(
-                        text(cards_here.to_string())
-                            .size(z(12.0))
-                            .font(bold())
-                            .wrapping(text::Wrapping::None)
-                            .color(mix(TEXT, tint, 0.5 + 0.5 * flash))
-                    )
+                    container(lane_count(
+                        project,
+                        &repos,
+                        lane,
+                        cards_here,
+                        mix(TEXT, tint, 0.5 + 0.5 * flash)
+                    ))
                     .padding([z(1.0), z(7.0)])
                     .style(panel(
                         tint.scale_alpha(0.10 + 0.22 * flash),
@@ -2781,7 +2854,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let label: String = if reviewing || ready && item.pr.is_some() {
         // The app's review of the pull request, in a word.
         item.review.word().to_owned()
-    } else if matches!(state, Status::Working { .. } | Status::Paused { .. }) {
+    } else if matches!(state, Status::Working { .. }) {
         // Short enough for a card, with the time that matters.
         state.card_text(offset())
     } else {
@@ -2798,11 +2871,16 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             .height(z(14.0)),
         );
     }
+    // Grey for waiting on an agent; otherwise the column's color.
+    let label_color = match state.attention() {
+        Some(_) => status_color(&state),
+        None => accent,
+    };
     foot = foot.push(
         container(
             text(label)
                 .size(z(12.0))
-                .color(accent)
+                .color(label_color)
                 .wrapping(text::Wrapping::None),
         )
         .width(Fill)
@@ -2847,17 +2925,24 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         crate::style::TASK_LINE
     };
-    // A card that needs the user says why, with buttons to act on the spot.
-    let waiting_on_you = project
-        .agent(item.worker)
-        .filter(|_| state.needs_you() && !item.merged);
+    // A question, a problem or a stop says why, with buttons to act on the spot.
+    let waiting_on_you = project.agent(item.worker).filter(|_| {
+        let stuck = matches!(
+            state.attention(),
+            Some(Attention::NeedsYou | Attention::Problem)
+        ) || state == Status::StoppedByUser;
+        stuck && !item.merged
+    });
     let (top, foot) = match waiting_on_you {
         None => (top, foot),
         Some(agent) => {
             let sentence = match &state {
-                Status::NeedsAnswer { question, .. } => question.clone(),
+                Status::NeedsAnswer { question, .. } => {
+                    format!("Needs you: {}", question.lines().next().unwrap_or_default())
+                }
                 other => other.text(offset()),
             };
+            let tint = status_color(&state);
             // Icon buttons in the same look as Allow and Deny.
             let tool = |which: Icon, message: Message| {
                 button(icon(which, z(13.0), BLUE))
@@ -2912,14 +2997,14 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             let top = column![
                 container(
                     row![
-                        icon(Icon::Alert, z(15.0), ORANGE),
+                        icon(Icon::Alert, z(15.0), tint),
                         text(&item.title).size(z(13.0)).font(bold()).width(Fill)
                     ]
                     .spacing(z(8.0))
                 )
                 .height(z(18.0))
                 .clip(true),
-                container(text(sentence).size(z(12.0)).color(ORANGE))
+                container(text(sentence).size(z(12.0)).color(tint))
                     .height(z(34.0))
                     .clip(true),
                 metrics_line(item),
@@ -2940,6 +3025,9 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                         .push(reply("Deny", RED, Message::Choose(agent.id, id, 1))),
                     None => foot.push(reply("Reply", BLUE, Message::ChatWith(agent.id))),
                 },
+                Status::Paused { .. } => {
+                    foot.push(reply("Retry now", BLUE, Message::Retry(agent.id)))
+                }
                 _ => foot.push(reply("Retry", BLUE, Message::Retry(agent.id))),
             };
             // Icons only, so all four fit on a narrow card.
@@ -3116,9 +3204,13 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
             "Waiting for a review. Nothing for you to do yet.",
             Next::Chat,
         ),
-        Status::WaitingForLead => say(
-            "Waiting for the team lead. Nothing for you to do.",
+        Status::WaitingFor { name, .. } => (
+            format!("Waiting for {name}. Nothing for you to do."),
             Next::Chat,
+        ),
+        Status::StoppedByUser => say(
+            "You stopped it before it finished. Press Retry to try again.",
+            if has_worker { Next::Retry } else { Next::Chat },
         ),
         Status::Done { ready: true } if item.kind == Lane::Ready => {
             say("All checks passed. You can merge it.", Next::Merge)
@@ -4497,11 +4589,17 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     }
     if matches!(
         status,
-        Status::Failed(_) | Status::StoppedEarly(_) | Status::Closed
+        Status::Failed(_)
+            | Status::StoppedEarly(_)
+            | Status::StoppedByUser
+            | Status::Paused { .. }
+            | Status::Closed
     ) {
         log = log.push(
             column![
-                text(status.text(offset())).size(12).color(ORANGE),
+                text(status.text(offset()))
+                    .size(12)
+                    .color(status_color(&status)),
                 button(labeled(Icon::Refresh, "Retry", BLUE))
                     .padding([6, 10])
                     .style(ghost(true))
@@ -5678,6 +5776,36 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_column_header_says_the_same_needs_you_number_as_the_sidebar() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let all: Vec<usize> = (0..project.repos.len()).collect();
+        for agent in &mut project.agents {
+            agent.needs_user = false;
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.error.clear();
+            agent.resume = Default::default();
+        }
+        let mut cards = project.cards.iter().filter(|c| c.repo == 0 && !c.merged);
+        let (asking, broken) = (cards.next().unwrap().worker, cards.next().unwrap().worker);
+        project.agent_mut(broken).unwrap().error = "No network.".to_owned();
+        // A lead has no card, and its question still counts.
+        for id in [asking, project.lead_of(0).unwrap().id] {
+            let agent = project.agent_mut(id).unwrap();
+            agent.needs_user = true;
+            crate::question::ask(agent, id, "Which one?", Vec::new());
+        }
+        project.refresh_cards();
+        let [needs, problems, _] = call_counts(&project, &all);
+        assert_eq!(needs, status::needs_you_count(&project, None));
+        assert_eq!((needs, problems > 0), (2, true));
+        for &repo in &all {
+            let [needs, ..] = call_counts(&project, &[repo]);
+            assert_eq!(needs, status::needs_you_count(&project, Some(repo)));
+        }
+    }
 
     #[test]
     fn a_failed_check_is_said_even_while_the_worker_works() {
