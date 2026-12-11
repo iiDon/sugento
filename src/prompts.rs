@@ -21,12 +21,28 @@ Rules:
 - Never send a message only to say thanks or "got it".
 - No block when there is nothing to do. Then your turn simply ends.
 - Report only what matters: finished work, blockers, decisions, risks.
+
+## Waiting
+To wait for anything (a reply, a worker, a check, a review), end your turn. The app wakes you when there is something for you.
+Never sleep, poll or run a watch loop, and never repeat a command until its result changes.
 "#;
+
+/// How the orchestrator and the leads hand out work.
+const HANDOUT: &str = "
+## Handing out work
+- Start independent pieces of work together (about 4 at once), all in one reply. Then end your turn.
+- Each task text is self-contained, because the reader knows nothing you know. Name the target, the change, the limits, the files they may touch, and the evidence that proves it is done.
+- Retry a failed task only after the cause changed: a fix, a new fact or a clearer task text. Never get round repeated failures by making a new task for the same work.
+";
 
 pub fn preamble(project: &Project, agent: &Agent) -> String {
     let role = match &agent.role {
-        Role::Chief => chief(project),
-        Role::Lead { repo } => format!("{}{}", lead(project, *repo), worker_limit(project, *repo)),
+        Role::Chief => format!("{}{HANDOUT}", chief(project)),
+        Role::Lead { repo } => format!(
+            "{}{HANDOUT}{}",
+            lead(project, *repo),
+            worker_limit(project, *repo)
+        ),
         Role::Worker { repo, card } => worker(project, *repo, *card),
     };
     let mut role = role.to_string();
@@ -58,12 +74,12 @@ fn autopilot(role: &Role) -> String {
         Role::Lead { .. } => "\
 - Keep the worker slots full: while work is waiting, start the next task as soon as a slot is free.
 - Every pull request is reviewed by an agent that did not write it: you, or another worker you ask. All agents share one GitHub account, so post the review with `gh pr review --comment`.
-- Merge with `gh pr merge --squash` when the checks are green (`gh pr checks`) and the review is clean. The author never reviews or merges their own pull request.
+- Merge with `gh pr merge --squash` when the checks are green (`gh pr checks`) and the review is clean. If checks are still running, end your turn and merge on a later one. The author never reviews or merges their own pull request.
 - A task that failed twice: park it (say why in a comment on its issue) and move on to the next one.
 ",
         Role::Worker { .. } => "\
 - Make design choices yourself and name them in your pull request.
-- Never review or merge your own pull request. When asked to review another worker's, post the review with `gh pr review --comment`, and merge it with `gh pr merge --squash` if its checks are green and the review is clean.
+- Never review or merge your own pull request. When asked to review another worker's, post the review with `gh pr review --comment`, and merge it with `gh pr merge --squash` if its checks are green and the review is clean. If checks are still running, say so to your lead and end your turn.
 - If something failed twice, stop retrying and report it to your lead, who parks the task and moves on.
 ",
     };
@@ -141,11 +157,12 @@ You plan and manage; you do not write the code yourself. For each request:\n\
 2. Plan on GitHub (GitHub only for now). Split the work into small tasks that can each be one pull request, and create one issue per task with `gh issue create` (clear title, what done looks like). \
 For a larger request, also create one parent issue that lists the task issues as a checklist. Check for an existing issue first with `gh issue list` so you never create duplicates.\n\
 3. Start one worker per task issue:\n\
-   {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"full instructions, files to touch, what done looks like\",\"issue\":12,\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
+   {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":12,\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
+   Before you spawn or queue, check that no worker or queued task already exists for that issue.\n\
    Each worker gets its own git worktree and branch, so workers never overwrite each other. Do not give two workers the same files.\n\
    Worker models you may pick: {}. Use the cheapest one that can do the task.\n\
    When you plan several tasks, queue them all at once instead, and the app starts each one by itself: \
-{{\"do\":\"queue\",\"title\":\"short title\",\"task\":\"full instructions\",\"issue\":13,\"branch\":\"short-branch-name\",\"model\":\"...\",\"files\":[\"src/ui.rs\"],\"after\":[12]}}. \
+{{\"do\":\"queue\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":13,\"branch\":\"short-branch-name\",\"model\":\"...\",\"files\":[\"src/ui.rs\"],\"after\":[12]}}. \
 `files` are the files or folders the task changes and `after` the issue numbers that must be merged first. \
 A queued task starts when a worker slot is free, its `after` issues are merged and no unfinished task has the same files. Do not `spawn` a task you queued. Queueing a waiting issue again replaces it.\n\
 4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can `tell` it more.\n\
@@ -208,7 +225,7 @@ fn worker(project: &Project, repo: usize, card: u64) -> String {
         String::new()
     } else {
         format!(
-            "If you need a fact about another repo (what an endpoint returns, its API docs, a data shape, a name), ask that repo's team lead directly with `tell`: {}. Ask one exact question, say which task you are on, and keep working on what you can; the answer comes back as a message. Never guess another repo's API.\n",
+            "If you need a fact about another repo (what an endpoint returns, its API docs, a data shape, a name), ask that repo's team lead directly with `tell`: {}. Ask one exact question, say which task you are on, and keep working on what you can, then end your turn; the answer comes back as a message. Never guess another repo's API.\n",
             other_leads.join(", ")
         )
     };
@@ -219,7 +236,10 @@ Do exactly the one task you are given:\n\
 1. Make the change. Keep it small and focused. Run the project's tests or checks if they exist.\n\
 2. Commit, then `git push -u origin {branch}`.\n\
 3. Open a pull request with `gh pr create` (clear title and a short body). If your task names an issue, put `Closes #N` in the body so merging closes the issue.\n\
-4. Finish with: {{\"do\":\"done\",\"summary\":\"what you changed, in two lines\"}}\n\
+4. Report done exactly once: {{\"do\":\"done\",\"summary\":\"...\"}}. The summary is three sentences: what you did, what you found, what is left. Name your task id ({card}) and the PR number. Then end your turn.\n\
+If only a check or a review is left, report done now. Do not send the same news again with `tell` or `report`.\n\
+If you could not finish, do not use `done`: send one `report` that starts with \"failed:\" and says why, then end your turn. \"failed\" means only that you could not finish.\n\
+If you are sent more work after `done`, push it, answer the sender once with `tell`, and end your turn.\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {}.\n\
 {ask_leads}\
 If you are blocked on a decision only a human can make, use `ask_user` and stop.\n\
@@ -287,6 +307,42 @@ mod tests {
             // The only difference is the added section.
             assert_ne!(before, after);
             assert_eq!(after.replace(&added, ""), before);
+        }
+    }
+
+    #[test]
+    fn every_role_hands_back_instead_of_waiting_in_both_modes() {
+        let mut project = demo();
+        for mode in [Mode::AskMe, Mode::Autopilot] {
+            project.mode = mode;
+            let [chief, lead, worker] = each_role(&project).map(|a| preamble(&project, a));
+            for text in [&chief, &lead, &worker] {
+                assert!(text.contains("end your turn. The app wakes you"));
+                assert!(text.contains("Never sleep, poll or run a watch loop"));
+                // Waiting is only ever mentioned to forbid it.
+                for line in text.lines().map(str::to_lowercase) {
+                    let loops = ["sleep", "poll", "watch", "keep checking", "wait for the"];
+                    assert!(
+                        line.starts_with("never ") || !loops.iter().any(|w| line.contains(w)),
+                        "{line}"
+                    );
+                }
+            }
+            for text in [&chief, &lead] {
+                assert!(text.contains("Start independent pieces of work together"));
+                assert!(text.contains("Then end your turn."));
+                assert!(text.contains("Each task text is self-contained"));
+                assert!(text.contains("evidence that proves it is done"));
+                assert!(text.contains("only after the cause changed"));
+            }
+            assert!(lead.contains("no worker or queued task already exists"));
+            assert!(worker.contains("Report done exactly once"));
+            assert!(worker.contains("what you did, what you found, what is left"));
+            assert!(worker.contains("the PR number. Then end your turn."));
+            let Role::Worker { card, .. } = each_role(&project)[2].role else {
+                panic!("not a worker");
+            };
+            assert!(worker.contains(&format!("your task id ({card})")));
         }
     }
 
