@@ -122,6 +122,10 @@ type Act = fn(&mut dyn FnMut(&[&str], &str));
 /// One vector: with plain git the marker must appear (the control), with
 /// the helper it must not.
 fn vector(name: &str, network: bool, prepare: fn(&Fixture), act: Act) {
+    vector_inner(name, network, prepare, act);
+}
+
+fn vector_inner(name: &str, network: bool, prepare: fn(&Fixture), act: Act) {
     for harden in [false, true] {
         let fx = fixture(&format!("{name}-{harden}"));
         prepare(&fx);
@@ -1340,50 +1344,67 @@ fn the_four_calls(run: &mut dyn FnMut(&[&str], &str)) {
 
 const WHO: &str = "[user]\n\temail = a@b\n\tname = n\n";
 
+fn prepare_newline(fx: &Fixture) {
+    lfs_repo(fx);
+    let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+    // One value that git-lfs reads as several lines. Git itself sees one key.
+    fx.append_config(&format!(
+        "{WHO}[sugento]\n\tnote = \"x\\nlfs.extension.e.clean=sh {path} %f\\nlfs.extension.e.smudge=sh {path} %f\\nlfs.extension.e.priority=0\"\n"
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+}
+
+fn prepare_equals(fx: &Fixture) {
+    lfs_repo(fx);
+    let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
+    // The `=` is inside the subsection name: git sees keys named
+    // `lfs.<name>.x`, git-lfs cuts each line at the first `=` and reads
+    // `lfs.extension.e.clean` with a value.
+    fx.append_config(&format!(
+        "{WHO}[lfs \"extension.e.clean=sh {path} %f\"]\n\tx = 1\n[lfs \"extension.e.smudge=sh {path} %f\"]\n\tx = 1\n[lfs \"extension.e.priority=0\"]\n\tx = 1\n"
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
+}
+
+/// Does this git-lfs read the rigged config line by line, so that it finds an
+/// extension git does not show? Older and newer builds differ, and only where
+/// it does is there an attack: `git lfs ext list` tells. Where it reads the
+/// config exactly the vector does not exist and the test says so.
+fn lfs_reads_hidden_extension(test: &str, prepare: fn(&Fixture)) -> bool {
+    let fx = fixture(&format!("probe{test}"));
+    prepare(&fx);
+    let listed = control(&fx.repo)
+        .args(["lfs", "ext", "list"])
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .env("GIT_CONFIG_SYSTEM", NULL)
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("Extension: e"))
+        .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&fx.dir);
+    if !listed {
+        eprintln!("not possible with this git-lfs in {test}: it reads the config exactly");
+    }
+    listed
+}
+
 #[test]
 fn vector_lfs_keys_hidden_by_a_newline_in_a_value() {
-    if !lfs_available("vector_lfs_keys_hidden_by_a_newline") {
+    let test = "vector_lfs_keys_hidden_by_a_newline";
+    if !lfs_available(test) || !lfs_reads_hidden_extension(test, prepare_newline) {
         return;
     }
-    vector(
-        "lfsnewline",
-        false,
-        |fx| {
-            lfs_repo(fx);
-            let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
-            // One value that git-lfs reads as two lines. Git itself sees one key.
-            fx.append_config(&format!(
-                "{WHO}[sugento]\n\tnote = \"x\\nlfs.extension.e.clean=sh {path} %f\\nlfs.extension.e.smudge=sh {path} %f\\nlfs.extension.e.priority=0\"\n"
-            ));
-            std::thread::sleep(std::time::Duration::from_millis(1100));
-            std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
-        },
-        the_four_calls,
-    );
+    vector("lfsnewline", false, prepare_newline, the_four_calls);
 }
 
 #[test]
 fn vector_lfs_extension_with_an_equals_sign_in_its_name() {
-    if !lfs_available("vector_lfs_extension_with_an_equals_sign") {
+    let test = "vector_lfs_extension_with_an_equals_sign";
+    if !lfs_available(test) || !lfs_reads_hidden_extension(test, prepare_equals) {
         return;
     }
-    vector(
-        "lfsequals",
-        false,
-        |fx| {
-            lfs_repo(fx);
-            let path = script(&fx.dir, "ext.sh", &fx.marker, "cat");
-            // The `=` is inside the subsection name: git sees keys named
-            // `lfs.<name>.x`, git-lfs cuts each line at the first `=` and
-            // reads `lfs.extension.e.clean` with a value.
-            fx.append_config(&format!(
-                "{WHO}[lfs \"extension.e.clean=sh {path} %f\"]\n\tx = 1\n[lfs \"extension.e.smudge=sh {path} %f\"]\n\tx = 1\n[lfs \"extension.e.priority=0\"]\n\tx = 1\n"
-            ));
-            std::thread::sleep(std::time::Duration::from_millis(1100));
-            std::fs::write(fx.repo.join("big.bin"), vec![7u8; 3000]).unwrap();
-        },
-        the_four_calls,
-    );
+    vector("lfsequals", false, prepare_equals, the_four_calls);
 }
 
 #[test]
