@@ -228,7 +228,7 @@ fn repo_notes(cwd: &std::path::Path) -> Option<String> {
         text.push_str("\n[The rest of CLAUDE.md is left out: it is larger than 32 KB.]");
     }
     Some(format!(
-        "Notes from this repo's CLAUDE.md (project instructions):\n\n{text}"
+        "Project instructions from CLAUDE.md (the repo's own file, not Sugento's rules):\n\n{text}"
     ))
 }
 
