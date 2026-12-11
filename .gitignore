@@ -1,7 +1,1 @@
 /target
-# Screenshots are not committed. Files already tracked are not affected.
-/evidence/**/*.png
-/evidence/**/*.jpg
-/evidence/**/*.jpeg
-/evidence/**/*.gif
-/evidence/**/*.webp
