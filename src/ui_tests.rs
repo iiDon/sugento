@@ -702,8 +702,26 @@ fn sending_from_a_card_thread_goes_back_to_general() {
     let mut app = chief_app();
     open_first_card_thread(&mut app);
     app.input = "hello".to_owned();
+    let id = open_first_card_thread(&mut app);
+    let project = &mut app.state.projects[0];
+    let chief = project
+        .agents
+        .iter_mut()
+        .find(|a| a.role == model::Role::Chief)
+        .unwrap();
+    chief.push(model::Who::Agent, "while open");
+    chief.transcript.last_mut().unwrap().thread = model::Thread::Card(id);
     let _ = app.update(Message::Send);
     assert_eq!(app.open_thread(), model::Thread::General);
+    // What was open is read; nothing is unread when the user leaves it.
+    let project = &app.state.projects[0];
+    assert_eq!(
+        project
+            .chief()
+            .unwrap()
+            .unread(project, model::Thread::Card(id)),
+        0
+    );
 }
 
 #[test]

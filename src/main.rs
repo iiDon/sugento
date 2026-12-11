@@ -3657,9 +3657,6 @@ impl App {
         let text = self.input.trim().to_owned();
         match self.selected {
             Some(id) if !text.is_empty() || !self.images.is_empty() => {
-                // Messages go to General until they are routed to cards, so
-                // show where the message went.
-                self.thread = model::Thread::General;
                 // Save first: the box is only cleared if every image is saved.
                 let paths = match self.save_images() {
                     Ok(paths) => paths,
@@ -3668,6 +3665,9 @@ impl App {
                         return Task::none();
                     }
                 };
+                // Messages go to General until they are routed to cards, so
+                // show where the message went (and mark what was open as read).
+                let _ = self.apply_message(Message::OpenThread(model::Thread::General));
                 let text = paste::with_images(&text, &paths);
                 self.images.clear();
                 self.input.clear();

@@ -4902,7 +4902,9 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     }
 
     let threads: El<'a> = match project.chief() {
-        Some(chief) if is_chief => column![threads::view(app, project, chief), hline()].into(),
+        Some(chief) if is_chief && !app.state.old_chat => {
+            column![threads::view(app, project, chief), hline()].into()
+        }
         _ => Space::new().into(),
     };
     let content = column![
