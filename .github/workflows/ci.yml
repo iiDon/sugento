@@ -31,7 +31,7 @@ jobs:
         shell: bash
         run: |
           cargo build --release
-          exe=$(ls target/release/sugento.exe target/release/sugento 2>/dev/null | head -1)
+          exe=""; for f in target/release/sugento.exe target/release/sugento; do if [ -f "$f" ]; then exe="$f"; fi; done
           test -n "$exe" || { echo "no release binary"; exit 1; }
           if grep -a -q -- '--check-worktree' "$exe"; then echo "release build contains --check-worktree"; exit 1; fi
       # Opens a real window, so it is ignored by plain cargo test.
