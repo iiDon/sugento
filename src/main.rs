@@ -2091,14 +2091,8 @@ impl App {
         let old = (self.thread_project, self.thread);
         self.thread = model::Thread::General;
         self.thread_project = key.unwrap_or(0);
-        if let Some(chief) = self
-            .state
-            .projects
-            .iter_mut()
-            .find(|p| p.key == old.0)
-            .and_then(|p| p.agents.iter_mut().find(|a| a.role == model::Role::Chief))
-        {
-            chief.mark_read(old.1);
+        if let Some(project) = self.state.projects.iter_mut().find(|p| p.key == old.0) {
+            project.mark_read(old.1);
         }
     }
 
@@ -3055,12 +3049,9 @@ impl App {
                 let before = std::mem::replace(&mut self.thread, thread);
                 self.thread_project = self.project().map_or(0, |p| p.key);
                 let current = self.state.current;
-                if let Some(chief) = current
-                    .and_then(|at| self.state.projects.get_mut(at))
-                    .and_then(|p| p.agents.iter_mut().find(|a| a.role == model::Role::Chief))
-                {
-                    chief.mark_read(before);
-                    chief.mark_read(thread);
+                if let Some(project) = current.and_then(|at| self.state.projects.get_mut(at)) {
+                    project.mark_read(before);
+                    project.mark_read(thread);
                 }
                 Task::none()
             }

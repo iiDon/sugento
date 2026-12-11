@@ -285,14 +285,12 @@ pub struct Agent {
 impl Agent {
     /// How many messages in the thread the user has not seen yet.
     pub fn unread(&self, project: &Project, thread: Thread) -> usize {
+        // Each message is read by its own thread's mark, so opening General
+        // does not cover what is still filed under an open card.
         let seen_in = |t: Thread| self.seen.get(&t.key()).copied().unwrap_or(0);
-        let seen = seen_in(thread);
         self.transcript
             .iter()
-            .filter(|e| project.home(e.thread) == thread)
-            // Read in its own card thread stays read when the card ends and
-            // the message moves to General.
-            .filter(|e| e.id > seen && e.id > seen_in(e.thread))
+            .filter(|e| project.home(e.thread) == thread && e.id > seen_in(e.thread))
             .filter(|e| matches!(e.who, Who::Agent | Who::From(_)))
             .count()
     }
@@ -788,6 +786,26 @@ impl Project {
         match thread {
             Thread::Card(id) if self.cards.iter().any(|c| c.id == id && !c.is_over()) => thread,
             _ => Thread::General,
+        }
+    }
+
+    /// The user has seen the thread of the orchestrator's chat. For General
+    /// that includes the talk of cards that ended, which moved there; talk
+    /// of cards that are still open stays as it was.
+    pub fn mark_read(&mut self, thread: Thread) {
+        let Some(at) = self.agents.iter().position(|a| a.role == Role::Chief) else {
+            return;
+        };
+        let moved: Vec<Thread> = self.agents[at]
+            .transcript
+            .iter()
+            .map(|e| e.thread)
+            .filter(|t| *t != thread && self.home(*t) == thread)
+            .collect();
+        let chief = &mut self.agents[at];
+        chief.mark_read(thread);
+        for thread in moved {
+            chief.mark_read(thread);
         }
     }
 

@@ -152,8 +152,7 @@ mod tests {
         let mut project = demo();
         let title = "Gift card purchase page";
         let thread = talk(&mut project, title, Who::Agent);
-        let chief = project.agents.iter_mut().find(|a| a.role == Role::Chief);
-        chief.unwrap().mark_read(thread);
+        project.mark_read(thread);
         for who in [Who::Agent, Who::User, Who::Agent] {
             talk(&mut project, title, who);
         }
@@ -169,9 +168,7 @@ mod tests {
         assert_eq!(line(Thread::General).unread, 2);
         // On screen: shown as read.
         assert_eq!(line(thread).unread, 0);
-        let chief = project.agents.iter_mut().find(|a| a.role == Role::Chief);
-        let chief = chief.unwrap();
-        chief.mark_read(thread);
+        project.mark_read(thread);
         assert_eq!(project.chief().unwrap().unread(&project, thread), 0);
     }
 
@@ -182,12 +179,11 @@ mod tests {
         let thread = talk(&mut project, title, Who::Agent);
         let Thread::Card(id) = thread else { panic!() };
         assert_eq!(project.home(thread), thread);
-        // Read while the card was open, and the rest of the chat too.
-        let chief = project.agents.iter_mut().find(|a| a.role == Role::Chief);
-        let chief = chief.unwrap();
-        chief.mark_read(thread);
-        chief.seen.insert(0, chief.last_entry);
+        // One message read in the card thread, one not yet seen. Opening
+        // General meanwhile does not cover the unseen one.
+        project.mark_read(thread);
         talk(&mut project, title, Who::Agent);
+        project.mark_read(Thread::General);
         project
             .cards
             .iter_mut()
@@ -202,8 +198,14 @@ mod tests {
                 .iter()
                 .all(|l| l.thread != thread)
         );
-        // The read one stays read in General; only the newer one is unread.
+        // The read one stays read in General; the unseen one is still unread.
         assert_eq!(chief.unread(&project, Thread::General), 1);
+        // Opening General now reads it.
+        project.mark_read(Thread::General);
+        assert_eq!(
+            project.chief().unwrap().unread(&project, Thread::General),
+            0
+        );
         project.cards.retain(|c| c.id != id);
         assert_eq!(project.home(thread), Thread::General);
     }
