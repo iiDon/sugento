@@ -85,6 +85,10 @@ const TICK: Duration = Duration::from_millis(33);
 /// steps, so every timer that counts ticks keeps its length in seconds.
 const SLOW_STEPS: u64 = 30;
 const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
+/// While only ambient motion runs (a working card's pulse, a spinner), about
+/// 10 redraws a second look the same and cost a third of the work.
+const AMBIENT_STEPS: u64 = 3;
+const AMBIENT_TICK: Duration = Duration::from_millis(33 * AMBIENT_STEPS);
 
 /// Did the count pass a number that is `offset` more than a multiple of
 /// `period` when it went from `before` to `after`? A slow tick jumps over
@@ -1600,8 +1604,7 @@ impl App {
             Subscription::none()
         };
         Subscription::batch([
-            iced::time::every(if self.animating() { TICK } else { SLOW_TICK })
-                .map(|_| Message::Tick),
+            iced::time::every(self.tick_interval()).map(|_| Message::Tick),
             iced::window::close_requests().map(|_| Message::Quit),
             escape,
             frames,
@@ -1745,6 +1748,28 @@ impl App {
     /// working card, a flying card or spark, a sliding pane, or the demo.
     /// Only then the tick is fast; otherwise it is slow.
     fn animating(&self) -> bool {
+        self.fast_motion() || self.ambient_motion()
+    }
+
+    /// How many ticks one timer beat counts, and so how fast the timer runs.
+    fn beat_steps(&self) -> u64 {
+        if self.fast_motion() {
+            1
+        } else if self.ambient_motion() {
+            AMBIENT_STEPS
+        } else {
+            SLOW_STEPS
+        }
+    }
+
+    /// The time between two ticks now.
+    pub fn tick_interval(&self) -> Duration {
+        TICK * self.beat_steps() as u32
+    }
+
+    /// True while something moves that needs full frame rate: flying cards
+    /// and sparks, sliding panes, bars, step ticks, or the demo.
+    fn fast_motion(&self) -> bool {
         self.demo
             || self.ticks < 3
             || self.sliding()
@@ -1753,13 +1778,18 @@ impl App {
             || !self.ghosts.is_empty()
             || !self.moved.is_empty()
             || self.motion.moving()
-            || self.checking
+            || self.card_motion()
+    }
+
+    /// True while only slow, never-ending motion runs: a spinner or a
+    /// working card's pulse. Ten frames a second are enough for it.
+    fn ambient_motion(&self) -> bool {
+        self.checking
             || self.check_result_at.is_some()
             || self
                 .tools
                 .iter()
                 .any(|t| t.state == setup::ToolState::Checking)
-            || self.card_motion()
             || self.state.projects.iter().any(|project| {
                 project.agents.iter().any(|agent| agent.busy)
                     || project.cards.iter().any(|card| {
@@ -2732,7 +2762,7 @@ impl App {
         }
         match message {
             Message::Tick => {
-                let step = if self.animating() { 1 } else { SLOW_STEPS };
+                let step = self.beat_steps();
                 let before = self.ticks;
                 if !self.lives.is_empty() && (before..before + step).any(|n| n.is_multiple_of(30)) {
                     close_idle_lives(

@@ -4,7 +4,7 @@
 //! there is no network.
 
 use crate::tests::test_app;
-use crate::{App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
+use crate::{AMBIENT_STEPS, App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
 use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
@@ -3732,7 +3732,23 @@ fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
     busy.ticks = 100;
     assert!(busy.animating());
     let _ = busy.update(Message::Tick);
-    assert_eq!(busy.ticks, 101);
+    assert_eq!(busy.ticks, 100 + AMBIENT_STEPS);
+}
+
+/// Guard for #358: the cost of an animation is the number of redraws a
+/// second (each tick rebuilds and lays out the whole board). A working card
+/// alone must stay at 10 a second; flying cards keep 30.
+#[test]
+fn working_card_redraws_at_most_ten_times_a_second() {
+    let mut app = demo_app();
+    app.demo = false;
+    app.ticks = 100;
+    assert!(app.animating() && !app.fast_motion());
+    let per_second = |app: &App| 1000 / app.tick_interval().as_millis();
+    assert!(per_second(&app) <= 10, "{}", per_second(&app));
+    // Real motion still runs at the full rate.
+    app.tree_open = !app.tree_open;
+    assert!(app.sliding() && per_second(&app) >= 30);
 }
 
 #[test]
