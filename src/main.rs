@@ -820,6 +820,8 @@ pub enum Message {
     DismissCard(u64),
     /// The folder of a card to remove was looked at: has it unpushed work?
     RemoveChecked(usize, u64, bool),
+    /// A cancelled card's folder was dealt with: `Some(reason)` when it was kept.
+    FolderTidied(usize, u64, Option<String>),
     /// The folder of a card whose pull request merged was looked at.
     MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
@@ -2416,8 +2418,14 @@ impl App {
                 }
                 // Some card states depend on time passing, so look again now and then.
                 if self.ticks.is_multiple_of(60) && !self.demo {
+                    let mut retired = false;
                     for project in &mut self.state.projects {
+                        // A task done without a pull request leaves the board.
+                        retired |= card_tools::retire_done(project, model::now()) > 0;
                         project.refresh_cards();
+                    }
+                    if retired {
+                        self.save();
                     }
                 }
                 self.watch_cards();
@@ -3573,6 +3581,20 @@ impl App {
                     });
                 }
                 self.dismiss(pi, card_id)
+            }
+            Message::FolderTidied(pi, card_id, why) => {
+                let Some(why) = why else {
+                    return Task::none();
+                };
+                if let Some(card) = self
+                    .state
+                    .projects
+                    .get_mut(pi)
+                    .and_then(|p| p.cards.iter_mut().find(|c| c.id == card_id))
+                {
+                    card.marks.folder = why;
+                }
+                self.after_change(pi)
             }
             Message::RemoveChecked(pi, card_id, has_work) => {
                 if !has_work {
@@ -5580,8 +5602,31 @@ impl App {
                 let column = column.as_deref();
                 let worker = card_tools::finish(project, from, card, outcome, column, &summary)?;
                 thread_brief::decide(project, card, &format!("ended: {summary}"));
+                // A cancelled card's folder goes at once, but only a clean,
+                // fully pushed one; the check is made when it goes.
+                let folder = (outcome == card_tools::Outcome::Cancelled && !self.demo)
+                    .then(|| {
+                        let found = project.cards.iter().find(|c| c.id == card)?;
+                        let repo = project.repos.get(found.repo)?.path.clone();
+                        Some((repo, found.worktree.clone(), found.branch.clone()))
+                    })
+                    .flatten();
                 self.halt(pi, worker, Halt::App);
                 self.reviews.abort(pi, card);
+                if let Some((repo, worktree, branch)) = folder {
+                    let mut earlier = self.ending_of(pi, worker);
+                    earlier.extend(self.reviews.ending_of(pi, card));
+                    let tidy = async move {
+                        runner::tree::ended(earlier).await;
+                        tokio::task::spawn_blocking(move || {
+                            keep::remove_if_clean(&repo, &worktree, &branch).err()
+                        })
+                        .await
+                        .unwrap_or_else(|_| Some("kept: could not be checked".to_owned()))
+                    };
+                    let task = Task::perform(tidy, move |why| Message::FolderTidied(pi, card, why));
+                    return Ok(Applied(Some(task)));
+                }
             }
             Action::ReopenCard {
                 card,

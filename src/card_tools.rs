@@ -73,6 +73,9 @@ pub struct Marks {
     pub history: Vec<Entry>,
     /// The user put it away: off the board, still found in the archive.
     pub archived: bool,
+    /// Why the worker's folder was kept after the task ended ("kept: 2
+    /// unpushed commits"); empty when it was removed or not looked at.
+    pub folder: String,
 }
 
 /// Data saved by an earlier version marked the cancel of an ended card on the
@@ -84,6 +87,48 @@ pub fn upgrade(project: &mut Project) {
             ended.cancelled_issue |= std::mem::take(&mut card.reopen_issue);
         }
     }
+}
+
+/// A task that said `done` and has no pull request is finished: it ends as a
+/// success and leaves the board for the archive. Returns how many.
+pub fn retire_done(project: &mut Project, now_secs: u64) -> usize {
+    let Some(column) = done_column(project, None).ok().map(|c| c.id) else {
+        return 0;
+    };
+    let ids: Vec<u64> = project
+        .cards
+        .iter()
+        .filter(|c| {
+            c.pr.is_none()
+                && !c.merged
+                && !c.closed
+                && c.marks.ended.is_none()
+                && matches!(
+                    crate::status::of_card(project, c),
+                    crate::status::State::Done { ready: false }
+                )
+        })
+        .map(|c| c.id)
+        .collect();
+    for id in &ids {
+        if let Some(card) = project.cards.iter_mut().find(|c| c.id == *id) {
+            card.needs_user = false;
+            card.updated = now_secs;
+            card.marks.placed = None;
+            card.marks.archived = true;
+            card.marks.ended = Some(Ended {
+                outcome: Outcome::Success,
+                summary: "Done, no pull request".to_owned(),
+                column,
+                cancelled_issue: false,
+            });
+            record(
+                card,
+                "done without a pull request: left the board".to_owned(),
+            );
+        }
+    }
+    ids.len()
 }
 
 /// The card the sender may change.
@@ -567,6 +612,53 @@ mod tests {
         p.refresh_cards();
         assert_eq!(card(&p, id).marks.placed, None);
         assert_eq!(p.column_for(card(&p, id)).unwrap().kind, Kind::Working);
+    }
+
+    #[test]
+    fn a_done_card_without_a_pull_request_leaves_the_board() {
+        let (mut p, id, worker, _) = team();
+        let agent = p.agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        agent.error.clear();
+        agent.kept.clear();
+        agent.ready = true;
+        let c = p.cards.iter_mut().find(|c| c.id == id).unwrap();
+        (c.pr, c.done, c.updated) = (None, true, now() - 3600);
+        assert!(retire_done(&mut p, now()) >= 1);
+        p.refresh_cards();
+        let c = card(&p, id);
+        assert!(c.is_archived(), "it is put away");
+        assert_eq!(c.marks.ended.as_ref().unwrap().outcome, Outcome::Success);
+        // Not done yet, or with a pull request: it stays.
+        let (mut p, id, ..) = team();
+        let c = p.cards.iter_mut().find(|c| c.id == id).unwrap();
+        (c.pr, c.done) = (None, false);
+        retire_done(&mut p, now());
+        p.refresh_cards();
+        assert!(!card(&p, id).is_archived());
+    }
+
+    #[test]
+    fn a_merged_card_is_never_your_call() {
+        let (mut p, id, worker, _) = team();
+        let c = p.cards.iter_mut().find(|c| c.id == id).unwrap();
+        let mut pr = c.pr.clone().unwrap_or(crate::model::PrInfo {
+            number: 1,
+            branch: "b".into(),
+            state: String::new(),
+            review: String::new(),
+            mergeable: String::new(),
+            checks_total: 0,
+            checks_passed: 0,
+            checks_failed: 0,
+        });
+        pr.state = "MERGED".into();
+        c.pr = Some(pr);
+        // A failed turn would ask for the user.
+        p.agent_mut(worker).unwrap().error = "boom".into();
+        p.refresh_cards();
+        assert_ne!(card(&p, id).kind, Kind::NeedsYou);
     }
 
     #[test]

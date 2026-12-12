@@ -1531,11 +1531,11 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
         ("add_repo.rs", "[\"add\",\"README.md\"]", 1),
         ("github.rs", "\"worktree\",\"add\"", 2),
         ("keep.rs", "\"remote\",\"add\"", 1),
-        ("keep.rs", "\"worktree\",\"add\"", 1),
-        ("keep.rs", "[\"add\",\"-A\"]", 1), // a test fixture on plain git
+        ("keep.rs", "\"worktree\",\"add\"", 2), // one is a test fixture
+        ("keep.rs", "[\"add\",\"-A\"]", 1),     // a test fixture on plain git
         ("keep.rs", "[\"add\",\"big.bin\"]", 1), // a test fixture
         ("keep.rs", "[\"add\",\"real.bin\"]", 1), // a test fixture
-        ("prompts.rs", "[\"add\",\"-A\"]", 1), // a test fixture
+        ("prompts.rs", "[\"add\",\"-A\"]", 1),  // a test fixture
     ];
     fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
