@@ -145,13 +145,18 @@ pub fn view(app: &App) -> El<'_> {
     });
     // Always the same outer shape, with or without a popup on top, so the
     // board keeps its place when a popup opens or closes.
-    let top = popup.or(manage);
+    let top = if app.help {
+        Some(crate::shortcuts::view())
+    } else {
+        popup.or(manage)
+    };
+    let covered = top.is_some();
     // Under a popup the keyboard stays in the popup: Tab skips the board.
-    let mut layers = iced::widget::Stack::new().push(crate::focus::inert(base, top.is_some()));
+    let mut layers = iced::widget::Stack::new().push(crate::focus::inert(base, covered));
     if let Some(top) = top {
         layers = layers.push(top);
     }
-    layers.into()
+    crate::shortcuts::listen(layers.into(), covered)
 }
 
 /// The popup of the orchestrator or a team lead: its settings, and what it

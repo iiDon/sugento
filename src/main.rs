@@ -43,6 +43,7 @@ mod safe_git;
 mod select;
 mod session;
 mod setup;
+mod shortcuts;
 #[cfg(debug_assertions)]
 mod smoke;
 mod status;
@@ -536,6 +537,20 @@ pub struct Form {
     pub show_models: bool,
 }
 
+impl Form {
+    /// Did the user type or pick anything yet?
+    pub fn has_input(&self) -> bool {
+        let fresh = Form::default();
+        self.step > 0
+            || self.touched
+            || !self.name.is_empty()
+            || !self.first.is_empty()
+            || self.repos.iter().any(|r| !r.is_empty())
+            || self.repos.len() != fresh.repos.len()
+            || self.full_access
+    }
+}
+
 impl Default for Form {
     fn default() -> Self {
         Self {
@@ -755,6 +770,10 @@ pub enum Message {
     DismissLockNotice,
     /// The Esc key: closes whatever is open on top.
     Escape,
+    /// A keyboard shortcut (Ctrl, or Cmd on a Mac, and a key).
+    Shortcut(shortcuts::Shortcut),
+    /// Show or hide the list of shortcuts.
+    Help,
     /// Tab (or Shift+Tab, `true`) moves the keyboard focus on.
     Tab(bool),
     /// Mouse moves and buttons anywhere in the window: for dragging the
@@ -955,6 +974,8 @@ pub struct App {
     active_saved: u64,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
+    /// The list of keyboard shortcuts is open.
+    help: bool,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Words quoted for the next message, sent as `> ` lines before it.
@@ -1156,6 +1177,7 @@ impl App {
             report_at: Vec::new(),
             active_saved: model::now(),
             escaped: None,
+            help: false,
             images: Vec::new(),
             quote: None,
             sent_thumbs: Default::default(),
@@ -1582,6 +1604,31 @@ impl App {
         let (agent, opened) = self.agent_popup?;
         let t = (opened.elapsed().as_secs_f32() / POPUP.as_secs_f32()).min(1.0);
         Some((agent, 1.0 - (1.0 - t).powi(3)))
+    }
+
+    /// Is there typed work a shortcut would throw away: a started
+    /// new-project form, or settings text not saved yet?
+    fn unsaved(&self) -> bool {
+        if self.form.as_ref().is_some_and(Form::has_input) {
+            return true;
+        }
+        let (Some(settings), Some(project)) = (&self.settings, self.project()) else {
+            return false;
+        };
+        settings.name != project.name
+            || settings.chief != project.chief_spec.label()
+            || settings.repo_names.iter().any(|(path, typed)| {
+                project
+                    .repos
+                    .iter()
+                    .any(|r| &r.path == path && &r.name != typed)
+            })
+            || settings.column_names.iter().any(|(id, typed)| {
+                project
+                    .columns
+                    .iter()
+                    .any(|c| c.id == *id && &c.name != typed)
+            })
     }
 
     /// Changes the project's models without opening the settings page.
@@ -2540,6 +2587,8 @@ impl App {
                     | Message::SelectProject(_)
                     | Message::SelectRepo(_, _)
                     | Message::Escape
+                    | Message::Shortcut(_)
+                    | Message::Help
                     | Message::Tab(_)
             )
         {
@@ -3060,8 +3109,45 @@ impl App {
                     iced::widget::operation::focus_next()
                 }
             }
+            Message::Help => {
+                self.help = !self.help;
+                Task::none()
+            }
+            Message::Shortcut(shortcut) => {
+                use shortcuts::Shortcut;
+                if shortcut == Shortcut::Help {
+                    return self.update(Message::Help);
+                }
+                // Under a popup nothing else answers, and typed work is never
+                // thrown away by a key.
+                if self.help || self.popup.is_some() || self.agent_popup.is_some() || self.unsaved()
+                {
+                    return Task::none();
+                }
+                match shortcut {
+                    Shortcut::NewProject => self.update(Message::NewProject),
+                    Shortcut::Settings if self.settings.is_some() => {
+                        self.update(Message::CloseSettings)
+                    }
+                    Shortcut::Settings => self.update(Message::OpenSettings),
+                    Shortcut::Boards | Shortcut::Plan if self.project().is_none() => Task::none(),
+                    Shortcut::Boards | Shortcut::Plan => {
+                        self.settings = None;
+                        self.form = None;
+                        let page = if shortcut == Shortcut::Boards {
+                            Page::Board
+                        } else {
+                            Page::Plan
+                        };
+                        self.update(Message::ShowPage(page))
+                    }
+                    Shortcut::Help => Task::none(),
+                }
+            }
             Message::Escape => {
-                if self.agent_popup.is_some() {
+                if self.help {
+                    self.help = false;
+                } else if self.agent_popup.is_some() {
                     self.agent_popup = None;
                 } else if self.popup.is_some() {
                     self.popup = None;
