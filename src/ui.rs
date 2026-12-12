@@ -48,7 +48,7 @@ fn outcome_color(outcome: Outcome) -> Color {
 
 fn status_color(state: &Status) -> Color {
     match state {
-        Status::NeedsAnswer { .. } => RED,
+        Status::NeedsAnswer { .. } | Status::LostToUser => RED,
         Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
         Status::Ended(outcome) => outcome_color(*outcome),
@@ -3817,6 +3817,10 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
             },
             Next::Chat,
         ),
+        Status::LostToUser => say(
+            "It did not answer its reminders, and nobody else acted. Write to it to wake it, or take the task over.",
+            Next::Chat,
+        ),
         Status::StoppedByUser => say(
             "You stopped it before it finished. Press Retry to try again.",
             if has_worker { Next::Retry } else { Next::Chat },
@@ -5739,6 +5743,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Team leads check their workers",
                 "Every this many minutes, in the same way. 0 turns it off.",
                 saved_row(settings, Setting::LeadCheck, stepper(project.lead_check_minutes.to_string(), Message::LeadCheck)),
+            ),
+            setting(
+                "Quiet minutes before a worker is nudged",
+                "A worker with an unfinished task that sits idle this long is reminded. A worker that stays lost is passed up, one step per this many minutes: team lead, orchestrator, you. A worker you stopped is never nudged.",
+                saved_row(settings, Setting::QuietMinutes, stepper(project.quiet_minutes.to_string(), Message::QuietMinutes)),
             ),
             setting(
                 "Decisions",
