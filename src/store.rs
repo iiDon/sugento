@@ -56,9 +56,17 @@ pub(crate) fn folder_name() -> &'static str {
 /// pid and why the app ended. Only the last 50 lines are kept. Never fails
 /// loudly: a log must not stop an exit.
 pub fn log_exit(reason: &str) {
-    let Some(path) = folder().map(|f| f.join("exit.log")) else {
+    log_line("exit.log", reason);
+}
+
+/// Adds one line (a few hundred characters at most) to the named log in the
+/// data folder, like `log_exit`. Never fails loudly.
+pub fn log_line(name: &str, reason: &str) {
+    let Some(path) = folder().map(|f| f.join(name)) else {
         return;
     };
+    let reason: String = reason.chars().take(300).collect();
+    let reason = reason.as_str();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -110,6 +118,7 @@ fn load_from(path: &Path, blocked: &AtomicBool, keep: impl Fn(&Path) -> bool) ->
                 .quiet_minutes
                 .clamp(crate::resume::MIN_QUIET, crate::resume::MAX_QUIET);
         }
+        state.apply_live_default();
         state
     });
     state.unwrap_or_else(|| {
@@ -292,6 +301,47 @@ mod tests {
             &AtomicBool::new(false),
             &AtomicBool::new(false),
         );
+    }
+
+    #[test]
+    fn live_sessions_flip_on_once_for_a_v0_11_10_file_and_an_explicit_off_sticks() {
+        let folder = temp_folder("liveflip");
+        let path = folder.join("state.json");
+        std::fs::write(&path, include_str!("testdata/state-0.11.10.json")).unwrap();
+        // The file really has the field, and it is false.
+        assert!(include_str!("testdata/state-0.11.10.json").contains("\"live_session\": false"));
+        let mut state = load(&path);
+        assert!(state.projects.iter().all(|p| p.live_session));
+        assert!(state.live_default_applied && state.live_flip_said);
+        // The user turns it off; it is saved with the marker.
+        state.projects[0].live_session = false;
+        save_once(&path, &state);
+        let again = load(&path);
+        assert!(!again.projects[0].live_session, "an explicit off sticks");
+        assert!(!again.live_flip_said, "said once");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_file_from_before_the_live_field_is_flipped_with_the_notice_once() {
+        let folder = temp_folder("liveold");
+        let path = folder.join("state.json");
+        std::fs::write(&path, include_str!("testdata/state-0.11.1.json")).unwrap();
+        assert!(!include_str!("testdata/state-0.11.1.json").contains("live_session"));
+        let state = load(&path);
+        assert!(state.projects.iter().all(|p| p.live_session));
+        assert!(state.live_default_applied && state.live_flip_said);
+        save_once(&path, &state);
+        assert!(!load(&path).live_flip_said, "said once");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_fresh_install_has_live_on_and_says_nothing() {
+        let folder = temp_folder("livefresh");
+        let state = load(&folder.join("state.json"));
+        assert!(state.live_default_applied && !state.live_flip_said);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

@@ -43,6 +43,7 @@ mod safe_git;
 mod select;
 mod session;
 mod setup;
+mod shortcuts;
 #[cfg(debug_assertions)]
 mod smoke;
 mod status;
@@ -536,6 +537,20 @@ pub struct Form {
     pub show_models: bool,
 }
 
+impl Form {
+    /// Did the user type or pick anything yet?
+    pub fn has_input(&self) -> bool {
+        let fresh = Form::default();
+        self.step > 0
+            || self.touched
+            || !self.name.is_empty()
+            || !self.first.is_empty()
+            || self.repos.iter().any(|r| !r.is_empty())
+            || self.repos.len() != fresh.repos.len()
+            || self.full_access
+    }
+}
+
 impl Default for Form {
     fn default() -> Self {
         Self {
@@ -759,6 +774,10 @@ pub enum Message {
     DismissLockNotice,
     /// The Esc key: closes whatever is open on top.
     Escape,
+    /// A keyboard shortcut (Ctrl, or Cmd on a Mac, and a key).
+    Shortcut(shortcuts::Shortcut),
+    /// Show or hide the list of shortcuts.
+    Help,
     /// Tab (or Shift+Tab, `true`) moves the keyboard focus on.
     Tab(bool),
     /// Mouse moves and buttons anywhere in the window: for dragging the
@@ -959,6 +978,8 @@ pub struct App {
     active_saved: u64,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
+    /// The list of keyboard shortcuts is open.
+    help: bool,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Words quoted for the next message, sent as `> ` lines before it.
@@ -1085,9 +1106,10 @@ pub struct App {
     lives: HashMap<(usize, AgentId), session::Live>,
     /// Turns in a row, by agent, whose live session started without Sugento's
     /// tools.
-    live_failures: HashMap<(usize, AgentId), u8>,
     /// Agents that use one process per message after two such turns.
     live_off: std::collections::HashSet<(usize, AgentId)>,
+    /// The log lines said when live sessions went off, one per agent.
+    live_lines: Vec<String>,
     /// Processes of stopped turns that may not have ended yet.
     ending: Vec<((usize, AgentId), Tree)>,
     /// The app is closing: nothing new is started.
@@ -1160,6 +1182,7 @@ impl App {
             report_at: Vec::new(),
             active_saved: model::now(),
             escaped: None,
+            help: false,
             images: Vec::new(),
             quote: None,
             sent_thumbs: Default::default(),
@@ -1226,8 +1249,8 @@ impl App {
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
             lives: HashMap::new(),
-            live_failures: HashMap::new(),
             live_off: Default::default(),
+            live_lines: Vec::new(),
             ending: Vec::new(),
             closing: false,
             reviews: Default::default(),
@@ -1433,6 +1456,12 @@ impl App {
         } else {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
+        if !demo && app.state.live_flip_said {
+            app.state.live_flip_said = false;
+            app.notice = Some(LIVE_FLIP_NOTICE.to_owned());
+            // The marker reaches the disk now, so this is said only once.
+            app.save();
+        }
         app.sync_texts();
         (app, Task::batch([serving, recovered, start, check]))
     }
@@ -1586,6 +1615,31 @@ impl App {
         let (agent, opened) = self.agent_popup?;
         let t = (opened.elapsed().as_secs_f32() / POPUP.as_secs_f32()).min(1.0);
         Some((agent, 1.0 - (1.0 - t).powi(3)))
+    }
+
+    /// Is there typed work a shortcut would throw away: a started
+    /// new-project form, or settings text not saved yet?
+    fn unsaved(&self) -> bool {
+        if self.form.as_ref().is_some_and(Form::has_input) {
+            return true;
+        }
+        let (Some(settings), Some(project)) = (&self.settings, self.project()) else {
+            return false;
+        };
+        settings.name != project.name
+            || settings.chief != project.chief_spec.label()
+            || settings.repo_names.iter().any(|(path, typed)| {
+                project
+                    .repos
+                    .iter()
+                    .any(|r| &r.path == path && &r.name != typed)
+            })
+            || settings.column_names.iter().any(|(id, typed)| {
+                project
+                    .columns
+                    .iter()
+                    .any(|c| c.id == *id && &c.name != typed)
+            })
     }
 
     /// Changes the project's models without opening the settings page.
@@ -2544,6 +2598,8 @@ impl App {
                     | Message::SelectProject(_)
                     | Message::SelectRepo(_, _)
                     | Message::Escape
+                    | Message::Shortcut(_)
+                    | Message::Help
                     | Message::Tab(_)
             )
         {
@@ -3064,8 +3120,45 @@ impl App {
                     iced::widget::operation::focus_next()
                 }
             }
+            Message::Help => {
+                self.help = !self.help;
+                Task::none()
+            }
+            Message::Shortcut(shortcut) => {
+                use shortcuts::Shortcut;
+                if shortcut == Shortcut::Help {
+                    return self.update(Message::Help);
+                }
+                // Under a popup nothing else answers, and typed work is never
+                // thrown away by a key.
+                if self.help || self.popup.is_some() || self.agent_popup.is_some() || self.unsaved()
+                {
+                    return Task::none();
+                }
+                match shortcut {
+                    Shortcut::NewProject => self.update(Message::NewProject),
+                    Shortcut::Settings if self.settings.is_some() => {
+                        self.update(Message::CloseSettings)
+                    }
+                    Shortcut::Settings => self.update(Message::OpenSettings),
+                    Shortcut::Boards | Shortcut::Plan if self.project().is_none() => Task::none(),
+                    Shortcut::Boards | Shortcut::Plan => {
+                        self.settings = None;
+                        self.form = None;
+                        let page = if shortcut == Shortcut::Boards {
+                            Page::Board
+                        } else {
+                            Page::Plan
+                        };
+                        self.update(Message::ShowPage(page))
+                    }
+                    Shortcut::Help => Task::none(),
+                }
+            }
             Message::Escape => {
-                if self.agent_popup.is_some() {
+                if self.help {
+                    self.help = false;
+                } else if self.agent_popup.is_some() {
                     self.agent_popup = None;
                 } else if self.popup.is_some() {
                     self.popup = None;
@@ -3229,7 +3322,6 @@ impl App {
                 for live in std::mem::take(&mut self.lives).into_values() {
                     live.close();
                 }
-                self.live_failures.clear();
                 self.live_off.clear();
                 self.edit_project(|p| p.live_session = !p.live_session)
             }
@@ -5214,6 +5306,16 @@ impl App {
             // turn can use the open process; otherwise the usual per-turn
             // runner, which is also the fallback for any error. Nothing is
             // opened for an agent that may not start now.
+            // An Interrupt that got no answer closed the process: this agent
+            // uses one process per message from now on.
+            if self.lives.get(&(pi, id)).is_some_and(|l| l.timed_out()) {
+                live_fallback(
+                    &mut self.live_off,
+                    &mut self.live_lines,
+                    (pi, id),
+                    "the interrupt got no answer in time",
+                );
+            }
             let wants_live = project.live_session
                 && request.provider == Provider::Claude
                 && allowed
@@ -5267,6 +5369,7 @@ impl App {
                 .mcp
                 .as_ref()
                 .map(|_| (owner, project.agents[index].role.clone()));
+            let used_live = live.is_some();
             // If this turn has to run on the per-turn runner after all (the
             // process was closed), it gets a token of its own, with the
             // same repo servers.
@@ -5306,6 +5409,7 @@ impl App {
                     pass,
                     tools,
                     retire_live: false,
+                    live: used_live,
                     connected: live_connected,
                     used: Vec::new(),
                     answers: HashMap::new(),
@@ -5437,23 +5541,17 @@ impl App {
             RunEvent::Tools(connected) => {
                 if turn.tools {
                     turn.connected = connected;
-                    if connected {
-                        self.live_failures.remove(&(pi, id));
-                    }
                     if !connected {
                         // A live process whose server is down would stay so
                         // for every turn: it closes after this one.
                         turn.retire_live = true;
-                        if self.lives.contains_key(&(pi, id)) {
-                            let failed = self.live_failures.entry((pi, id)).or_insert(0);
-                            *failed += 1;
-                            if *failed >= 2 && self.live_off.insert((pi, id)) {
-                                self.notice = Some(format!(
-                                    "{}: Sugento's tools did not connect twice in a live session; this agent now uses one process per message.",
-                                    agent.name
-                                ));
-                                return Task::none();
-                            }
+                        if turn.live {
+                            live_fallback(
+                                &mut self.live_off,
+                                &mut self.live_lines,
+                                (pi, id),
+                                "tools did not connect",
+                            );
                         }
                         self.notice = Some(format!(
                             "{}: Sugento's tools did not connect; the action block is used.",
@@ -5536,8 +5634,19 @@ impl App {
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message
                 // resumes the session. Not a Stop: no mark is set.
-                if failed || self.lives.get(&(pi, id)).is_some_and(|l| l.is_over()) {
+                // The process is gone or cannot be used: it did not start,
+                // died, or was closed. Read before it is closed here.
+                let gone = self.lives.get(&(pi, id)).is_some_and(|l| l.is_over());
+                if failed || gone {
                     end_live(&mut self.lives, &mut self.ending, (pi, id), false);
+                }
+                // Only a process that is gone sends this agent to one process
+                // per message. A failed turn of a healthy process (a usage
+                // limit, an overloaded API) does not. A Stop never gets here:
+                // its turn is gone.
+                if gone && turn.live {
+                    let why = error.as_deref().unwrap_or("the process ended");
+                    live_fallback(&mut self.live_off, &mut self.live_lines, (pi, id), why);
                 }
                 let mut broke = None;
                 let role = agent.role.clone();
@@ -6908,7 +7017,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         worker_specs,
         reviewer_spec: None,
         sugento_tools_only: false,
-        live_session: false,
+        live_session: true,
         full_access: form.full_access,
         next_id: 0,
         last_mail: 0,
@@ -7192,6 +7301,8 @@ struct Turn {
     tools: bool,
     /// The live process closes when this turn ends (its tools did not connect).
     retire_live: bool,
+    /// This turn ran in a live session.
+    live: bool,
     /// The tool said Sugento's server is connected.
     connected: bool,
     /// What this turn did through tools.
@@ -7430,6 +7541,33 @@ fn has_mcp(provider: Provider) -> bool {
 const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
+
+/// Said once, when live sessions were switched on for existing projects.
+const LIVE_FLIP_NOTICE: &str =
+    "Live sessions are now on: agents answer faster. Turn off in Settings.";
+
+/// Turns live sessions off for one agent after an error, with one log line.
+/// No dialog, no retry; the setting stays on for the other agents.
+fn live_fallback(
+    off: &mut std::collections::HashSet<(usize, AgentId)>,
+    lines: &mut Vec<String>,
+    key: (usize, AgentId),
+    why: &str,
+) {
+    if off.insert(key) {
+        // One short line: the first line of the reason only.
+        let why: String = why.lines().next().unwrap_or("").chars().take(100).collect();
+        let line = format!(
+            "sugento: live session off for agent {}: {why}; one process per message",
+            key.1
+        );
+        eprintln!("{line}");
+        // The release build has no console: the data folder's `live.log`.
+        #[cfg(not(test))]
+        store::log_line("live.log", &line);
+        lines.push(line);
+    }
+}
 
 /// Said when a resumed chat gave an empty answer to the prompt twice.
 const EMPTY_TWICE: &str =
@@ -7697,6 +7835,25 @@ pub(crate) mod tests {
             .output()
             .unwrap();
         assert!(done.status.success(), "{args:?}: {done:?}");
+    }
+
+    /// The one-time flip is said once: on the first start with a v0.11.10 file,
+    /// not on the second, and not on a fresh install.
+    #[test]
+    fn the_live_flip_is_said_on_the_first_start_only() {
+        let _ = test_app();
+        let path = store::folder().unwrap().join("state.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, include_str!("testdata/state-0.11.10.json")).unwrap();
+        let first = App::boot().0;
+        assert_eq!(first.notice.as_deref(), Some(LIVE_FLIP_NOTICE));
+        assert!(first.state.projects.iter().all(|p| p.live_session));
+        let second = App::boot().0;
+        assert_ne!(second.notice.as_deref(), Some(LIVE_FLIP_NOTICE));
+        // A fresh install: no file, nothing said.
+        std::fs::remove_file(&path).unwrap();
+        let fresh = App::boot().0;
+        assert_ne!(fresh.notice.as_deref(), Some(LIVE_FLIP_NOTICE));
     }
 
     /// Starting the app records and pins each repo's GitHub repo, saves the
@@ -9740,11 +9897,16 @@ pub(crate) mod tests {
         assert_eq!(who(&f), None);
         // The next turn is bound again, and ends with its own result.
         rt.block_on(f.live.settled());
-        f.live.send("next", true, Some((owner(2), role()))).unwrap();
+        // "slow": the fake holds this turn until released, so its end (which
+        // unbinds the token) cannot come before the check below.
+        f.live.send("slow", true, Some((owner(2), role()))).unwrap();
         assert_eq!(who(&f), Some(2));
+        std::fs::write(&f.release, "").unwrap();
         rt.block_on(async {
             use iced::futures::StreamExt;
-            f.live.events().collect::<Vec<_>>().await
+            tokio::time::timeout(Duration::from_secs(20), f.live.events().collect::<Vec<_>>())
+                .await
+                .expect("the turn was not released")
         });
         assert_eq!(who(&f), None);
         app.halt_all();
@@ -10345,6 +10507,139 @@ pub(crate) mod tests {
         // A closed one is not watched: the turn's own tree is.
         live.close();
         assert!(app.watched_tree(key, &app.turns[&key]).same(&own));
+    }
+
+    fn live_turn(app: &mut App, id: AgentId) -> session::Live {
+        let live = live_for(app, id);
+        app.lives.insert((0, id), live.clone());
+        app.turns.get_mut(&(0, id)).unwrap().live = true;
+        live
+    }
+
+    #[test]
+    fn every_live_error_falls_back_with_one_log_line() {
+        // Start fails, the process dies, an interrupt times out: each ends the
+        // turn with an error.
+        for error in [
+            "could not start",
+            "The agent's tool stopped.",
+            "interrupt timed out",
+        ] {
+            let (mut app, id) = resumed_worker();
+            let live = live_turn(&mut app, id);
+            // The process is gone: closed, or dead.
+            live.close();
+            let number = app.turns[&(0, id)].number;
+            let _ = app.on_run(
+                0,
+                id,
+                number,
+                RunEvent::Finished {
+                    error: Some(error.to_owned()),
+                },
+            );
+            assert!(app.live_off.contains(&(0, id)), "{error}");
+            assert_eq!(app.live_lines.len(), 1, "{error}");
+            assert!(app.live_lines[0].contains(error));
+            assert!(app.live_lines[0].len() <= 200, "{}", app.live_lines[0]);
+            assert!(live.is_over() && !app.lives.contains_key(&(0, id)));
+            assert!(
+                !app.notice.as_deref().is_some_and(|n| n.contains("live")),
+                "no live dialog: {error}"
+            );
+        }
+        // Tools that do not connect.
+        let (mut app, id) = resumed_worker();
+        live_turn(&mut app, id);
+        app.turns.get_mut(&(0, id)).unwrap().tools = true;
+        let number = app.turns[&(0, id)].number;
+        let _ = app.on_run(0, id, number, RunEvent::Tools(false));
+        let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
+        assert!(app.live_off.contains(&(0, id)));
+        assert_eq!(app.live_lines.len(), 1);
+    }
+
+    #[test]
+    fn an_interrupt_timeout_turns_live_off_for_that_agent_with_one_log_line() {
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[]);
+        let live = live_for(&app, id);
+        app.lives.insert((0, id), live.clone());
+        live.mark_timed_out_for_test();
+        app.state.projects[0].deliver(id, "user", "next");
+        let _ = app.after_change(0);
+        assert!(app.live_off.contains(&(0, id)));
+        assert_eq!(app.live_lines.len(), 1);
+        assert!(app.live_lines[0].contains("interrupt"));
+        assert!(
+            !app.lives.contains_key(&(0, id)),
+            "the next turn runs per message"
+        );
+        assert!(app.turns.contains_key(&(0, id)));
+    }
+
+    #[test]
+    fn a_usage_limit_or_overload_keeps_the_agent_live() {
+        for error in [
+            "Claude usage limit reached. Resets at 5pm.",
+            "API Error: 529 overloaded",
+        ] {
+            let (mut app, id) = resumed_worker();
+            let live = live_turn(&mut app, id);
+            let number = app.turns[&(0, id)].number;
+            // The process is alive and answered with an error result.
+            let _ = app.on_run(
+                0,
+                id,
+                number,
+                RunEvent::Finished {
+                    error: Some(error.to_owned()),
+                },
+            );
+            assert!(
+                app.live_off.is_empty() && app.live_lines.is_empty(),
+                "{error}"
+            );
+            // The healthy process was not marked as gone by the fallback.
+            assert!(!live.timed_out());
+        }
+    }
+
+    #[test]
+    fn codex_and_gemini_agents_never_get_a_live_session() {
+        for spec in ["codex:gpt-5", "gemini:gemini-2.5-pro"] {
+            let (mut app, id) = resumed_worker();
+            finish_with(&mut app, id, &[]);
+            app.state.projects[0].live_session = true;
+            app.state.projects[0].agent_mut(id).unwrap().spec = ModelSpec::parse(spec).unwrap();
+            app.state.projects[0].deliver(id, "user", "next");
+            let _ = app.after_change(0);
+            assert!(app.turns.contains_key(&(0, id)), "{spec}");
+            assert!(!app.turns[&(0, id)].live, "{spec}");
+            assert!(app.lives.is_empty(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_clean_live_turn_stays_live_and_a_stop_is_not_an_error() {
+        let (mut app, id) = resumed_worker();
+        live_turn(&mut app, id);
+        finish_with(&mut app, id, &[]);
+        assert!(app.live_off.is_empty() && app.live_lines.is_empty());
+        // A stopped turn's late error is dropped: no fallback line.
+        let (mut app, id) = resumed_worker();
+        live_turn(&mut app, id);
+        let number = app.turns[&(0, id)].number;
+        app.turns.remove(&(0, id));
+        let _ = app.on_run(
+            0,
+            id,
+            number,
+            RunEvent::Finished {
+                error: Some("Stopped.".to_owned()),
+            },
+        );
+        assert!(app.live_off.is_empty() && app.live_lines.is_empty());
     }
 
     #[test]
