@@ -5644,6 +5644,7 @@ impl App {
                         continue;
                     }
                     let _ = card_design::apply(project, id, &action);
+                    self.steps_dirty = true;
                 }
                 let Some(agent) = project.agent_mut(id) else {
                     return Task::none();
