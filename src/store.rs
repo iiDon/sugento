@@ -345,9 +345,8 @@ mod tests {
         let _ = crate::tests::test_app();
         let resolved = folder().expect("a test data folder");
         assert_eq!(real_folder_problem(&resolved, &config), None);
-        assert_eq!(
-            real_folder_problem(&folder_in(None, Some(config.clone())).unwrap(), &config).is_some(),
-            true
+        assert!(
+            real_folder_problem(&folder_in(None, Some(config.clone())).unwrap(), &config).is_some()
         );
     }
 
