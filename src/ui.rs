@@ -608,6 +608,32 @@ fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
         .into()
 }
 
+/// How a header button looks: bare at rest, lit under the mouse, darker while
+/// pressed, and tinted violet while its thing is on.
+pub(crate) fn toolbar_style(on: bool, status: button::Status) -> button::Style {
+    let fill = match (status, on) {
+        (button::Status::Pressed, _) => VIOLET.scale_alpha(0.3),
+        (button::Status::Hovered, true) => VIOLET.scale_alpha(0.24),
+        (button::Status::Hovered, false) => CARD_HOVER,
+        (_, true) => VIOLET.scale_alpha(0.15),
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(iced::Background::Color(fill)),
+        text_color: TEXT,
+        border: iced::Border {
+            color: if on {
+                VIOLET.scale_alpha(0.4)
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 /// A header button. It lights up under the mouse, darkens while pressed and
 /// shows a violet tint while its thing is on (a pane open, the map shown).
 fn toolbar_button<'a>(glyph: El<'a>, on: bool, message: Message) -> crate::focus::Button<'a> {
@@ -615,29 +641,7 @@ fn toolbar_button<'a>(glyph: El<'a>, on: bool, message: Message) -> crate::focus
         .width(32)
         .height(32)
         .padding(0)
-        .style(move |_, status| {
-            let fill = match (status, on) {
-                (button::Status::Pressed, _) => VIOLET.scale_alpha(0.3),
-                (button::Status::Hovered, true) => VIOLET.scale_alpha(0.24),
-                (button::Status::Hovered, false) => CARD_HOVER,
-                (_, true) => VIOLET.scale_alpha(0.15),
-                _ => Color::TRANSPARENT,
-            };
-            button::Style {
-                background: Some(iced::Background::Color(fill)),
-                text_color: TEXT,
-                border: iced::Border {
-                    color: if on {
-                        VIOLET.scale_alpha(0.4)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..button::Style::default()
-            }
-        })
+        .style(move |_, status| toolbar_style(on, status))
         .on_press(message)
 }
 
@@ -649,7 +653,7 @@ fn pane_tint(on: bool) -> Color {
 pub(crate) fn refresh_words(app: &App) -> String {
     if app.checking {
         "Checking for updates…".to_owned()
-    } else if app.update_error.is_some() {
+    } else if app.check_failed {
         "Could not reach GitHub".to_owned()
     } else if let Some(release) = &app.update {
         format!("Update {} is ready", release.version)
@@ -2171,6 +2175,18 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         ),
         _ => Space::new().width(0).height(0).into(),
     };
+    // The result of a look by hand shows by the button for a few seconds,
+    // only when there is room for it; the tooltip always has it.
+    let refresh_note: El<'a> =
+        if app.check_result_at.is_some() && width >= fixed + repos_width + 220.0 {
+            text(refresh_words(app))
+                .size(12)
+                .color(if app.check_failed { ORANGE } else { GREEN })
+                .wrapping(text::Wrapping::None)
+                .into()
+        } else {
+            Space::new().width(0).height(0).into()
+        };
     bar(row![
         tip(
             toolbar_button(
@@ -2223,6 +2239,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             toolbar_button(icon(Icon::Fit, 16.0, MUTED), false, Message::FitBoard),
             "Fit the boards in the window"
         ),
+        refresh_note,
         tip(
             toolbar_button(
                 if app.checking {
