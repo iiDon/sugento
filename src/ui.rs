@@ -872,7 +872,7 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
         let name = folder_name(folder);
         let title = if ask.commands {
             format!(
-                "{name}: approve shell commands that run on this computer, env variables and `.claude` files?"
+                "{name}: approve shell commands, env variables, permission rules and `.claude` files?"
             )
         } else {
             format!("{name}: approve `.claude` skills, commands and agents?")
@@ -1468,11 +1468,21 @@ const CARD_H: f32 = 151.0;
 const STEPS_H: f32 = 34.0;
 /// The line that shows a card is alive: activity and time in its column.
 const LIFE_H: f32 = 20.0;
+/// The plain line an agent sets under the title.
+const LINE_H: f32 = 18.0;
 
 /// A card with steps is taller by its progress part; a card still on its
 /// way, by its sign of life.
 fn card_h(item: &Card) -> f32 {
-    CARD_H + steps_h(item) + life_h(item)
+    CARD_H + steps_h(item) + parts_h(item) + life_h(item) + line_h(item)
+}
+
+fn line_h(item: &Card) -> f32 {
+    if item.design.status_line.is_empty() {
+        0.0
+    } else {
+        LINE_H
+    }
 }
 
 fn life_h(item: &Card) -> f32 {
@@ -1531,6 +1541,76 @@ fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
     .height(z(LIFE_H))
     .clip(true)
     .into()
+}
+
+/// Height of one row of fields or links on a card, and of the badges row.
+const PART_ROW_H: f32 = 17.0;
+const BADGES_H: f32 = 26.0;
+
+/// The part of a card that shows what its agent put there: badges, fields
+/// and links.
+fn parts_h(item: &Card) -> f32 {
+    let d = &item.design;
+    let badges = if d.badges.is_empty() { 0.0 } else { BADGES_H };
+    badges + PART_ROW_H * (d.fields.len() + d.links.len()) as f32
+}
+
+/// Badges as small tags, a label and its value for each field, and each link
+/// with its host. A link opens only when the user clicks it.
+fn parts_view<'a>(item: &'a Card) -> El<'a> {
+    let d = &item.design;
+    let mut part = Column::new();
+    if !d.badges.is_empty() {
+        let mut tags = Row::new().spacing(z(4.0)).align_y(Center);
+        for badge in &d.badges {
+            let color = match badge.tone {
+                card_design::Tone::Info => BLUE,
+                card_design::Tone::Good => GREEN,
+                card_design::Tone::Warn => ORANGE,
+                card_design::Tone::Bad => RED,
+            };
+            tags = tags.push(pill(badge.text.clone(), color));
+        }
+        part = part.push(container(tags).height(z(BADGES_H)).clip(true));
+    }
+    for field in &d.fields {
+        let line = row![
+            text(format!("{}:", field.label))
+                .size(z(SMALL))
+                .color(MUTED)
+                .wrapping(text::Wrapping::None),
+            container(one_line(field.value.clone(), SMALL, TEXT)).width(Fill),
+        ]
+        .spacing(z(5.0));
+        part = part.push(container(line).height(z(PART_ROW_H)).clip(true));
+    }
+    for link in &d.links {
+        // The host comes first and is never cut (it is at most `MAX_HOST`
+        // characters); only the label gives way.
+        let host = card_design::link_host(&link.url).unwrap_or_default();
+        let words = row![
+            text(host)
+                .size(z(SMALL))
+                .color(BLUE)
+                .font(bold())
+                .wrapping(text::Wrapping::None),
+            container(one_line(link.label.clone(), SMALL, BLUE)).width(Fill),
+        ]
+        .spacing(z(6.0));
+        part = part.push(
+            button(words)
+                .padding(z(0.0))
+                .height(z(PART_ROW_H))
+                .width(Fill)
+                .style(button::text)
+                .on_press(Message::OpenLink(item.id, link.url.clone())),
+        );
+    }
+    container(part)
+        .padding([0.0, z(12.0)])
+        .height(z(parts_h(item)))
+        .clip(true)
+        .into()
 }
 
 fn steps_h(item: &Card) -> f32 {
@@ -3321,8 +3401,15 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         }
     };
     let mut body = column![container(top).padding(z(12.0)).height(Fill).clip(true)];
+    if !item.design.status_line.is_empty() {
+        let line = one_line(item.design.status_line.clone(), 12.0, MUTED);
+        body = body.push(container(line).padding([0.0, z(12.0)]).height(z(LINE_H)));
+    }
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(item, accent));
+    }
+    if parts_h(item) > 0.0 {
+        body = body.push(parts_view(item));
     }
     if !item.is_over() {
         body = body.push(life_line(project, item));
@@ -4720,6 +4807,7 @@ fn message_view<'a>(
 
 pub mod chat;
 mod columns;
+mod digest_card;
 mod plan;
 pub mod strip;
 pub mod threads;
@@ -4947,6 +5035,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         container(tabs.wrap()).padding([8, 14]),
         hline(),
         threads,
+        digest_card::view(app, project, is_chief),
         strip::view(app),
         hline(),
         log,
@@ -5463,6 +5552,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
             saved_row(settings, Setting::Access, switch(project.full_access, Message::ToggleAccess)),
         )]
+        .push(setting(
+            "Live Claude session (experimental)",
+            "On: Claude agents keep one process open and answer faster. Off: a new process for each message. Any problem falls back to the usual way. Turns that use Sugento's tools still start a new process.",
+            saved_row(settings, Setting::Live, switch(project.live_session, Message::ToggleLiveSession)),
+        ))
         .extend(app.has_tools().then(|| {
             setting(
                 "Project tools for workers",

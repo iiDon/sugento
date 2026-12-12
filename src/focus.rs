@@ -242,5 +242,5 @@ impl<'a> From<Button<'a>> for Element<'a, Message> {
 
 /// `button::Status` and `button::Style` keep working beside the function.
 pub mod button {
-    pub use iced::widget::button::{Status, Style};
+    pub use iced::widget::button::{Status, Style, text};
 }
