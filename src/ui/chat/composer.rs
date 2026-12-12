@@ -120,6 +120,38 @@ fn chips<'a>(images: &'a [PastedImage]) -> El<'a> {
     chips.wrap().into()
 }
 
+/// The quoted words above the message box: a bar, the start of the words, and
+/// a button to remove them.
+fn quote_chip<'a>(words: &str) -> El<'a> {
+    let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
+        .width(20)
+        .height(20)
+        .padding(0)
+        .style(ghost(true))
+        .on_press(Message::RemoveQuote);
+    let cut = crate::quote::is_cut(words);
+    container(
+        row![
+            super::message::bar(),
+            text(super::message::excerpt(words))
+                .size(12)
+                .color(MUTED)
+                .width(Fill)
+                .shaping(text::Shaping::Advanced),
+            text(if cut { "cut when sent" } else { "" })
+                .size(11)
+                .color(ORANGE),
+            remove,
+        ]
+        .spacing(8)
+        .height(iced::Shrink)
+        .align_y(Center),
+    )
+    .padding([3, 6])
+    .style(panel(CARD, LINE, 8.0))
+    .into()
+}
+
 /// The held messages, one small card each: Steer sends it now, interrupting;
 /// after a failed turn they wait and one Resume sends them all.
 fn held<'a>(agent: &'a Agent) -> El<'a> {
@@ -132,7 +164,13 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
                 .style(ghost(true))
                 .on_press(Message::Held(agent.id, held.id, what))
         };
-        let preview = held.text.lines().next().unwrap_or("");
+        // A quote on top is not shown as raw `> ` lines.
+        let (quote, rest) = crate::quote::split_quote(&held.text);
+        let preview = match (rest.lines().next(), &quote) {
+            (Some(line), _) => line.to_owned(),
+            (None, Some(words)) => words.lines().next().unwrap_or("").to_owned(),
+            (None, None) => String::new(),
+        };
         let count = held.images.len();
         let mut line = row![text(preview).size(13).color(TEXT).width(Fill)].spacing(6);
         if count > 0 {
@@ -304,6 +342,9 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         );
     }
     let mut writing = column![].spacing(8);
+    if let Some(words) = app.quote_here() {
+        writing = writing.push(quote_chip(words));
+    }
     if !app.images.is_empty() {
         writing = writing.push(chips(&app.images));
     }
