@@ -3840,7 +3840,28 @@ impl App {
                 self.reviews.abort(pi, card_id);
                 queue::cancel(&mut self.state.projects[pi], card_id);
                 self.remove_card(pi, card_id);
-                self.after_change(pi)
+                // Like a lead's cancel: the folder goes at once, but only a
+                // clean, fully pushed one. The card is gone, so a kept folder
+                // has no card to say why on.
+                let repo = self.state.projects[pi]
+                    .repos
+                    .get(card.repo)
+                    .map(|repo| repo.path.clone());
+                let mut tasks = vec![self.after_change(pi)];
+                if let Some(repo) = repo.filter(|_| !self.demo) {
+                    let mut earlier = self.ending_of(pi, card.worker);
+                    earlier.extend(self.reviews.ending_of(pi, card_id));
+                    let (worktree, branch) = (card.worktree.clone(), card.branch.clone());
+                    let tidy = async move {
+                        runner::tree::ended(earlier).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            keep::remove_if_clean(&repo, &worktree, &branch)
+                        })
+                        .await;
+                    };
+                    tasks.push(Task::future(tidy).discard());
+                }
+                Task::batch(tasks)
             }
             Message::DismissCard(card_id) => {
                 let Some(pi) = self.state.current else {

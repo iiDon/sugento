@@ -707,7 +707,7 @@ mod tests {
         // A failed turn would ask for the user.
         p.agent_mut(worker).unwrap().error = "boom".into();
         p.refresh_cards();
-        assert_ne!(card(&p, id).kind, Kind::NeedsYou);
+        assert_eq!(card(&p, id).kind, Kind::Shipped);
     }
 
     #[test]

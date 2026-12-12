@@ -1324,12 +1324,11 @@ impl Project {
                     status::State::Working { step, .. } => step.clone(),
                     other => other.text(crate::resume::local_offset()),
                 };
-                // A merged pull request is never a decision for the user. A
-                // card that is not `merged` yet is one whose worker was kept
-                // (unpushed work), so it stays in progress, not in Shipped.
+                // A merged pull request is never a decision for the user, and
+                // its card never goes back to work: it is Shipped.
                 let merged = card.pr.as_ref().is_some_and(|pr| pr.state == "MERGED");
                 match state.kind() {
-                    Kind::NeedsYou if merged => (Kind::Working, label),
+                    Kind::NeedsYou if merged => (Kind::Shipped, "Merged".to_owned()),
                     kind => (kind, label),
                 }
             };
