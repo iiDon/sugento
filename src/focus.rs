@@ -65,6 +65,10 @@ impl<'a> Button<'a> {
 #[derive(Default)]
 struct State {
     focused: bool,
+    /// Which button the ring belongs to (its message), taken when Tab walks
+    /// the screen. The tree keeps this state by position, so when the screen
+    /// changes and another button takes the place, the ring must not follow.
+    key: Option<String>,
 }
 
 impl operation::Focusable for State {
@@ -84,6 +88,12 @@ struct Focus<'a> {
     press: Option<Message>,
 }
 
+impl Focus<'_> {
+    fn key(&self) -> Option<String> {
+        self.press.as_ref().map(|message| format!("{message:?}"))
+    }
+}
+
 impl iced::advanced::Widget<Message, Theme, Renderer> for Focus<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -95,6 +105,11 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Focus<'_> {
         vec![Tree::new(&self.child)]
     }
     fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<State>();
+        // The ring stays only on the very button it was given to.
+        if state.focused && state.key != self.key() {
+            state.focused = false;
+        }
         tree.diff_children(std::slice::from_ref(&self.child));
     }
     fn size(&self) -> Size<Length> {
@@ -149,7 +164,9 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Focus<'_> {
     ) {
         // Only a button that can be pressed is worth stopping on.
         if self.press.is_some() {
-            operation.focusable(None, layout.bounds(), tree.state.downcast_mut::<State>());
+            let state = tree.state.downcast_mut::<State>();
+            state.key = self.key();
+            operation.focusable(None, layout.bounds(), state);
         }
         self.child
             .as_widget_mut()
@@ -173,8 +190,11 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Focus<'_> {
                     key:
                         keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),
                     repeat: false,
+                    modifiers,
                     ..
-                }) => {
+                    // Only a plain Enter or Space that no input took: Ctrl+Enter
+                    // and the like belong to their own shortcuts.
+                }) if modifiers.is_empty() && !shell.is_event_captured() => {
                     if let Some(message) = self.press.clone() {
                         shell.publish(message);
                         shell.capture_event();
@@ -241,6 +261,124 @@ impl<'a> From<Button<'a>> for Element<'a, Message> {
 }
 
 /// `button::Status` and `button::Style` keep working beside the function.
+/// Wraps a layer that sits under a popup. While `blocked`, Tab cannot reach
+/// anything inside it, so the keyboard stays in the popup.
+pub fn inert<'a>(content: Element<'a, Message>, blocked: bool) -> Element<'a, Message> {
+    Element::new(Inert {
+        child: content,
+        blocked,
+    })
+}
+
+struct Inert<'a> {
+    child: Element<'a, Message>,
+    blocked: bool,
+}
+
+impl iced::advanced::Widget<Message, Theme, Renderer> for Inert<'_> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.child)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+    fn size(&self) -> Size<Length> {
+        self.child.as_widget().size()
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &Limits) -> Node {
+        self.child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.child.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if !self.blocked {
+            self.child
+                .as_widget_mut()
+                .operate(&mut tree.children[0], layout, renderer, operation);
+        }
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.child.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.child.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
 pub mod button {
     pub use iced::widget::button::{Status, Style, text};
 }
