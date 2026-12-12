@@ -1797,6 +1797,303 @@ fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
     assert_eq!(agent.turn_user_entry, None);
 }
 
+// ---- the away digest (#62) ----
+
+/// The demo's first three cards, changed after `since`: the first merged, the
+/// second asks the user, the third has a failing check. The rest are old.
+fn digest_app(since: u64) -> App {
+    let mut app = chief_app();
+    app.state.projects.truncate(1);
+    let project = &mut app.state.projects[0];
+    project.cards.retain(|c| !c.is_over());
+    for card in &mut project.cards {
+        card.updated = since - 1;
+    }
+    let now = since + 100;
+    project.cards[0].merged = true;
+    project.cards[0].updated = now;
+    let worker = project.cards[1].worker;
+    project.cards[1].updated = now;
+    let agent = project.agent_mut(worker).unwrap();
+    crate::question::ask(agent, 1, "Which amount?", vec![]);
+    let pr = |checks_failed| model::PrInfo {
+        number: 77,
+        branch: "b".to_owned(),
+        state: "OPEN".to_owned(),
+        review: String::new(),
+        mergeable: "MERGEABLE".to_owned(),
+        checks_total: 2,
+        checks_passed: 1,
+        checks_failed,
+    };
+    project.cards[0].pr = Some(pr(0));
+    project.cards[2].pr = Some(pr(1));
+    project.cards[2].done = true;
+    let idle = project.cards[2].worker;
+    let agent = project.agent_mut(idle).unwrap();
+    agent.busy = false;
+    agent.ready = true;
+    agent.kept.clear();
+    agent.inbox.clear();
+    agent.error.clear();
+    project.cards[2].updated = now;
+    app
+}
+
+fn digest_texts(app: &App) -> Vec<String> {
+    let key = app.state.projects[0].key;
+    app.digests
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, d)| d.shown().iter().map(|l| l.text.clone()).collect())
+        .unwrap_or_default()
+}
+
+const LONG_AGO: u64 = 1_000_000;
+
+#[test]
+fn digest_nothing_changed_shows_no_card() {
+    let mut app = chief_app();
+    app.state.projects.truncate(1);
+    for card in &mut app.state.projects[0].cards {
+        card.updated = LONG_AGO - 1;
+    }
+    app.state.last_active = LONG_AGO;
+    app.note_presence();
+    assert!(app.digests.is_empty(), "{:?}", app.digests);
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1600.0, 1000.0),
+        app.view(),
+    );
+    assert!(screen.find("While you were away").is_err());
+}
+
+#[test]
+fn digest_names_merged_waiting_and_failed_cards() {
+    let mut app = digest_app(LONG_AGO);
+    // A stopped worker and a held message: the digest must leave both alone.
+    let chief = chief_id(&app);
+    let stopped = app.state.projects[0].cards[2].worker;
+    let project = &mut app.state.projects[0];
+    project.agent_mut(stopped).unwrap().stopped_by_user = true;
+    project
+        .agent_mut(chief)
+        .unwrap()
+        .hold("later".to_owned(), model::Thread::General, Vec::new());
+    let talk = project.chief().unwrap().transcript.len();
+    app.state.last_active = LONG_AGO;
+    app.note_presence();
+    let project = &app.state.projects[0];
+    assert!(project.agent(stopped).unwrap().stopped_by_user);
+    assert_eq!(project.chief().unwrap().held.len(), 1);
+    assert_eq!(project.chief().unwrap().transcript.len(), talk);
+    let lines = digest_texts(&app);
+    assert!(lines.len() <= 8, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("Merged: ") && l.contains("#77"))
+    );
+    assert!(lines.iter().any(|l| l.starts_with("Waiting for you: ")));
+    assert!(
+        lines.iter().any(|l| l.contains("check failed")),
+        "{lines:?}"
+    );
+    // Waiting for the user comes first.
+    assert!(lines[0].starts_with("Waiting for you"));
+    // No agent got anything: it is not a message.
+    let project = &app.state.projects[0];
+    assert!(project.agents.iter().all(|a| a.inbox.is_empty()));
+    assert_eq!(
+        project.agents.iter().filter(|a| a.stopped_by_user).count(),
+        1
+    );
+    // Each line opens its card.
+    let first = project.cards[1].id;
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1600.0, 1000.0),
+        app.view(),
+    );
+    assert!(screen.find("While you were away").is_ok());
+    let row = lines[0].clone();
+    screen.click(row.as_str()).expect("click the line");
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::OpenCard(id) if *id == first))
+    );
+}
+
+#[test]
+fn digest_short_absence_shows_nothing() {
+    let mut app = digest_app(LONG_AGO);
+    app.state.last_active = model::now() - 60;
+    app.note_presence();
+    assert!(app.digests.is_empty());
+}
+
+#[test]
+fn digest_dismiss_removes_it() {
+    let mut app = digest_app(LONG_AGO);
+    app.state.last_active = LONG_AGO;
+    app.note_presence();
+    assert!(!app.digests.is_empty());
+    interact(&mut app, |screen| {
+        screen.click("Dismiss").expect("the button");
+    });
+    assert!(app.digests.is_empty());
+    // A second, shorter absence with nothing new: it stays dismissed.
+    app.state.last_active = model::now() - 60;
+    app.note_presence();
+    assert!(app.digests.is_empty());
+    app.state.last_active = model::now() - crate::digest::AWAY - 5;
+    app.note_presence();
+    assert!(app.digests.is_empty());
+}
+
+#[test]
+fn digest_old_state_and_first_run_show_nothing() {
+    let mut value = serde_json::to_value(model::State::default()).unwrap();
+    value.as_object_mut().unwrap().remove("last_active");
+    let state: model::State = serde_json::from_value(value).unwrap();
+    assert_eq!(state.last_active, 0);
+    // A first launch with changed cards: no digest, and the time is set.
+    let mut app = digest_app(LONG_AGO);
+    app.state.last_active = state.last_active;
+    app.note_presence();
+    assert!(app.digests.is_empty());
+    assert!(app.state.last_active > 0);
+}
+
+#[test]
+fn digest_with_many_changes_keeps_eight_lines() {
+    let mut app = digest_app(LONG_AGO);
+    let project = &mut app.state.projects[0];
+    for card in &mut project.cards {
+        card.merged = true;
+        card.updated = LONG_AGO + 5;
+    }
+    let digest = crate::digest::build(&app.state.projects[0], LONG_AGO).unwrap();
+    let total = digest.lines.len();
+    assert!(total > 8, "the demo has enough cards");
+    let shown = digest.shown();
+    assert_eq!(shown.len(), 8);
+    let last = shown.last().unwrap();
+    assert_eq!(last.text, format!("and {} more", total - 7));
+    assert_eq!(last.mark, crate::digest::Mark::More);
+    assert_eq!(last.card, None);
+}
+
+#[test]
+fn digest_keeps_an_undismissed_one_and_adds_to_it() {
+    let mut app = digest_app(LONG_AGO);
+    app.state.last_active = LONG_AGO;
+    app.note_presence();
+    let before = digest_texts(&app);
+    // A second absence with nothing new keeps what was not dismissed.
+    app.state.last_active = model::now() - crate::digest::AWAY - 5;
+    app.note_presence();
+    assert_eq!(digest_texts(&app), before);
+    // A card merged meanwhile is added to it.
+    let now = model::now();
+    let project = &mut app.state.projects[0];
+    let card = project.cards.iter_mut().find(|c| !c.merged).unwrap();
+    let title = card.title.clone();
+    (card.merged, card.merged_at, card.updated) = (true, now, now);
+    app.state.last_active = now - crate::digest::AWAY - 5;
+    app.note_presence();
+    let after = digest_texts(&app);
+    assert!(after.iter().any(|l| l.contains(&title)), "{after:?}");
+    assert!(
+        before
+            .iter()
+            .all(|l| after.contains(l) || l.starts_with("Waiting") || l.contains("check failed"))
+    );
+}
+
+#[test]
+fn digest_drops_an_old_waiting_line_once_it_is_answered() {
+    let mut app = digest_app(LONG_AGO);
+    app.state.last_active = LONG_AGO;
+    app.note_presence();
+    let title = app.state.projects[0].cards[1].title.clone();
+    let has = |app: &App| digest_texts(app).iter().any(|l| l.contains(&title));
+    assert!(has(&app));
+    let worker = app.state.projects[0].cards[1].worker;
+    crate::question::cancel(app.state.projects[0].agent_mut(worker).unwrap());
+    app.state.last_active = model::now() - crate::digest::AWAY - 5;
+    app.note_presence();
+    assert!(!has(&app), "{:?}", digest_texts(&app));
+}
+
+#[test]
+fn digest_counts_a_merge_from_its_merge_time_not_a_later_edit() {
+    let mut app = digest_app(LONG_AGO);
+    let project = &mut app.state.projects[0];
+    // Merged long ago, touched again after the user left.
+    project.cards[0].merged_at = LONG_AGO - 50;
+    project.cards[0].updated = LONG_AGO + 50;
+    let digest = crate::digest::build(&app.state.projects[0], LONG_AGO).unwrap();
+    assert!(digest.lines.iter().all(|l| !l.text.starts_with("Merged")));
+}
+
+#[test]
+fn digest_titles_lose_control_characters() {
+    let mut app = digest_app(LONG_AGO);
+    app.state.projects[0].cards[0].title = "Page\u{1b}[31m red\ntitle".to_owned();
+    let digest = crate::digest::build(&app.state.projects[0], LONG_AGO).unwrap();
+    assert!(
+        digest
+            .lines
+            .iter()
+            .all(|l| !l.text.chars().any(char::is_control))
+    );
+}
+
+#[test]
+fn last_active_reaches_the_saved_file_on_a_throttle_and_on_quit() {
+    let mut app = digest_app(LONG_AGO);
+    let saved = || crate::store::load().last_active;
+    // First input after a minute: written.
+    app.active_saved = 0;
+    app.state.last_active = model::now() - 5;
+    app.note_presence();
+    assert!(saved() >= model::now() - 2, "saved at the first input");
+    // Input right after: no write, so the file keeps the old time.
+    let kept = saved();
+    app.state.last_active = 12_345;
+    app.note_presence();
+    assert_eq!(saved(), kept);
+    // Quit writes the latest time.
+    app.state.last_active = 777_777;
+    let _ = app.update(Message::Quit);
+    assert_eq!(saved(), 777_777);
+}
+
+/// Saves three images when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn digest_snapshots() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = digest_app(LONG_AGO);
+    app.state.last_active = LONG_AGO;
+    app.note_presence();
+    let shoot = |app: &App, name: &str, size: iced::Size| {
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    shoot(&app, "digest-shown", iced::Size::new(1600.0, 1000.0));
+    shoot(&app, "digest-narrow", iced::Size::new(1000.0, 900.0));
+    let _ = app.update(Message::DismissDigest);
+    shoot(&app, "digest-dismissed", iced::Size::new(1600.0, 1000.0));
+}
+
 fn say(app: &mut App, chief: u64, thread: model::Thread, text: &str) {
     let _ = app.answer_in(chief, text, Some(thread));
 }

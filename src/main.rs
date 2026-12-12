@@ -14,6 +14,7 @@ mod chatlog;
 mod claude_files;
 mod column_actions;
 mod demo;
+mod digest;
 mod events;
 mod github;
 mod heartbeat;
@@ -568,6 +569,8 @@ pub enum HeldAct {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// The Dismiss button of the away digest.
+    DismissDigest,
     /// The window's close button.
     Quit,
     /// Show one repo's board big (`Some`) or all boards (`None`).
@@ -828,6 +831,10 @@ pub struct App {
     pub thread: model::Thread,
     /// The key of the project `thread` belongs to: card ids are per project.
     pub thread_project: u64,
+    /// The away digest of each project, by project key, until dismissed.
+    pub digests: Vec<(u64, digest::Digest)>,
+    /// When `last_active` was last written to the saved state.
+    active_saved: u64,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
@@ -1004,6 +1011,8 @@ impl App {
             moving: None,
             thread: Default::default(),
             thread_project: 0,
+            digests: Vec::new(),
+            active_saved: model::now(),
             escaped: None,
             images: Vec::new(),
             sent_thumbs: Default::default(),
@@ -1080,6 +1089,10 @@ impl App {
             mcp_shown: Default::default(),
             nudged: Default::default(),
         };
+        // Back after the app was closed for a while: say what changed.
+        if !demo {
+            app.note_presence();
+        }
         // Before any turn starts: the private place for the repo's CLAUDE.md
         // text, cleared of what a crash left.
         if let Some(folder) = store::folder().filter(|_| !demo) {
@@ -1996,6 +2009,7 @@ impl App {
                     let card = &mut project.cards[index];
                     let worker = card.worker;
                     card.merged = true;
+                    card.merged_at = now;
                     card.kind = Kind::Shipped;
                     card.label = "Merged".to_owned();
                     card.updated = now;
@@ -2057,6 +2071,7 @@ impl App {
                     last_alert: String::new(),
                     fix_attempts: 0,
                     merged: false,
+                    merged_at: 0,
                     closed: false,
                     reopen_issue: false,
                     review: Default::default(),
@@ -2076,6 +2091,19 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            message,
+            Message::Mouse(_)
+                | Message::Wheel(_)
+                | Message::Escape
+                | Message::Input(_)
+                | Message::Send
+                | Message::OpenCard(_)
+                | Message::OpenThread(_)
+        ) && !self.demo
+        {
+            self.note_presence();
+        }
         // "Saved" shows beside the control that saved, and only after it did.
         let mark = match &message {
             Message::RepoWorkers(index, _) => self.repo_path(*index).map(Saved::Repo),
@@ -2107,6 +2135,25 @@ impl App {
             }
         }
         task
+    }
+
+    /// The user did something. After a long quiet time, build the away
+    /// digest first. Nothing here starts an agent turn.
+    pub(crate) fn note_presence(&mut self) {
+        let (last, now) = (self.state.last_active, model::now());
+        if last == now {
+            return;
+        }
+        if digest::away(last, now) {
+            let old = std::mem::take(&mut self.digests);
+            self.digests = digest::update_all(&self.state.projects, last, old);
+        }
+        self.state.last_active = now;
+        // Saved at most once a minute, so a restart sees a recent time.
+        if now.saturating_sub(self.active_saved) >= 60 {
+            self.active_saved = now;
+            self.save();
+        }
     }
 
     /// Drops typed names and the marker of repos that are no longer open.
@@ -2377,6 +2424,12 @@ impl App {
             }
             Message::Focus(repo) => {
                 self.focus = repo;
+                Task::none()
+            }
+            Message::DismissDigest => {
+                if let Some(key) = self.project().map(|p| p.key) {
+                    self.digests.retain(|(k, _)| *k != key);
+                }
                 Task::none()
             }
             Message::OpenCard(card) => {
@@ -3338,6 +3391,7 @@ impl App {
             Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
                 store::log_exit("clean quit");
+                self.save();
                 self.halt_all();
                 exit_when_ended()
             }
@@ -6055,6 +6109,7 @@ impl App {
         card.merged = true;
         card.needs_user = false;
         card.updated = model::now();
+        card.merged_at = card.updated;
         let (worker, repo, closed) = (card.worker, card.repo, card.closed);
         // Its turn ends below, so closing the app cuts nothing.
         if let Some(agent) = project.agents.iter_mut().find(|a| a.id == worker) {
@@ -6849,6 +6904,7 @@ fn spawn_worker(
         last_alert: String::new(),
         fix_attempts: 0,
         merged: false,
+        merged_at: 0,
         closed: false,
         reopen_issue: false,
         review: Default::default(),
