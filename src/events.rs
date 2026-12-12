@@ -210,6 +210,7 @@ mod tests {
             last_alert: String::new(),
             fix_attempts: 0,
             merged: false,
+            merged_at: 0,
             closed: false,
             reopen_issue: false,
             review: Default::default(),

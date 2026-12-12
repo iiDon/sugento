@@ -147,6 +147,12 @@ pub enum Action {
         index: usize,
         state: StepState,
     },
+    /// The one plain line under a card's title. Empty clears it.
+    SetStatusLine {
+        #[serde(default)]
+        card: Option<u64>,
+        text: String,
+    },
 }
 
 /// What an action did, as a short chip under the reply.
@@ -176,6 +182,7 @@ fn label(action: &Action) -> String {
         Action::RequestReview { card } => format!("asked for a review of card {card}"),
         Action::SetSteps { .. } => "set steps".into(),
         Action::UpdateStep { index, .. } => format!("updated step {index}"),
+        Action::SetStatusLine { .. } => "set status".into(),
     }
 }
 

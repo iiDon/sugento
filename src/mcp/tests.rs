@@ -114,7 +114,8 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "request_review",
             "suggest_column",
             "set_steps",
-            "update_step"
+            "update_step",
+            "set_status_line"
         ]
     );
 
@@ -243,6 +244,8 @@ fn the_who_may_call_table() {
         (Tool::SuggestColumn, false, true, false),
         (Tool::SetSteps, true, true, true),
         (Tool::UpdateStep, true, true, true),
+        (Tool::SetStatusLine, true, true, true),
+        (Tool::SetStatus, true, false, false),
         (Tool::AddRepo, true, false, false),
     ];
     assert_eq!(rows.len(), Tool::ALL.len());
@@ -588,6 +591,18 @@ fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
     assert!(why.contains("add_column"), "{why}");
     let rename = json!({"column": "Testing", "name": "QA"});
     tool(&mut app, &token, "3", Tool::RenameColumn, rename).unwrap();
+    let report = json!({"headline": "Two done", "items": [{"state": "done", "title": "Page", "ref": "#12"}]});
+    tool(&mut app, &token, "3a", Tool::SetStatus, report).unwrap();
+    let chat = &app.state.projects[0].agent(chief).unwrap().transcript;
+    let sent = chat
+        .iter()
+        .rev()
+        .find_map(|entry| entry.report.as_ref())
+        .unwrap();
+    assert_eq!(sent.headline, "Two done");
+    assert_eq!(sent.items.len(), 1);
+    let bare = json!({"headline": " "});
+    assert!(tool(&mut app, &token, "3b", Tool::SetStatus, bare).is_err());
     tool(
         &mut app,
         &token,
@@ -627,6 +642,17 @@ fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
         mine.design.steps[0].state,
         crate::card_design::StepState::Done
     );
+    let report = json!({"headline": "All fine"});
+    assert!(tool(&mut app, &token, "3c", Tool::SetStatus, report).is_err());
+    let status = json!({"text": "  Writing\ntests "});
+    tool(&mut app, &token, "4", Tool::SetStatusLine, status).unwrap();
+    let long = json!({"text": "x".repeat(500)});
+    assert!(tool(&mut app, &token, "5", Tool::SetStatusLine, long).is_err());
+    let theirs = json!({"card": other, "text": "mine now"});
+    assert!(tool(&mut app, &token, "6", Tool::SetStatusLine, theirs).is_err());
+    let cards = &app.state.projects[0].cards;
+    let mine = cards.iter().find(|c| c.id == card).unwrap();
+    assert_eq!(mine.design.status_line, "Writing tests");
     // Showing steps is no last word.
     end(&mut app, worker, "");
     assert!(app.state.projects[0].agent(worker).unwrap().silent);
