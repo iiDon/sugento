@@ -465,7 +465,14 @@ pub fn blocker(worktree: &Path, branch: &str, merged_pr: Option<u64>) -> Option<
     };
     let hiding = ignored
         .lines()
-        .filter(|line| !line.ends_with('/') && line.rsplit('/').next() == Some(".gitignore"))
+        .filter(|line| {
+            // Git on Windows and macOS obeys `.GITIGNORE` too.
+            !line.ends_with('/')
+                && line
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"))
+        })
         .count() as u64;
     if hiding > 0 {
         return Some(format!(
@@ -951,6 +958,18 @@ mod tests {
         // Git's own view says the tree is clean.
         assert!(git(&tree, &["status", "--porcelain"]).unwrap().is_empty());
         assert!(kept(&work, &tree).starts_with("kept: 1 file"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_differently_cased_gitignore_cannot_hide_work() {
+        let (root, work, tree) = worktree("rm-case");
+        std::fs::create_dir(tree.join("n")).unwrap();
+        std::fs::write(tree.join("n").join(".GITIGNORE"), "*\n").unwrap();
+        std::fs::write(tree.join("n").join("secret"), "x").unwrap();
+        let why = remove_if_clean(&work, &tree, "wt", None).unwrap_err();
+        assert!(why.starts_with("kept: "), "{why}");
+        assert!(tree.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -5060,6 +5060,14 @@ impl App {
         let Some(agent) = project.agent(id) else {
             return Task::none();
         };
+        let folder = project.cards.iter().find(|c| c.worker == id);
+        if self.tidying.contains(&agent.cwd)
+            || folder.is_some_and(|c| self.tidying.contains(&c.worktree))
+        {
+            self.notice =
+                Some("Its folder is being removed right now; try again in a moment.".to_owned());
+            return Task::none();
+        }
         if project.archived(agent) {
             let card = project.cards.iter().find(|c| c.worker == id).map(|c| c.id);
             if !card.is_some_and(|card| status::reopen(project, card)) {
@@ -5341,6 +5349,11 @@ impl App {
                 continue;
             }
             if project.archived(agent) {
+                continue;
+            }
+            // Its folder is being checked for removal: no turn starts in it
+            // until that is over (the message waits in the inbox).
+            if self.tidying.contains(&agent.cwd) {
                 continue;
             }
             // An ended task runs again only when the user writes to it.
@@ -9107,6 +9120,34 @@ pub(crate) mod tests {
         );
         assert!(tree.exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn no_turn_starts_and_no_retry_runs_in_a_folder_being_removed() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        app.state.current = Some(0);
+        let id = app.state.projects[0].cards[0].worker;
+        app.state.projects[0].agent_mut(id).unwrap().ready = true;
+        let cwd = app.state.projects[0].agent(id).unwrap().cwd.clone();
+        app.tidying.insert(cwd.clone());
+        // A message waits in the inbox; no turn starts.
+        app.state.projects[0].deliver(id, "lead:web", "hello");
+        let _ = app.after_change(0);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.busy && !agent.inbox.is_empty());
+        // Retry on a closed (archived) worker does not reopen it.
+        app.state.projects[0].cards[0].closed = true;
+        app.state.projects[0].cards[0].merged = true;
+        let _ = app.update(Message::Retry(id));
+        let card = &app.state.projects[0].cards[0];
+        assert!(card.closed && card.merged, "refused while tidying");
+        assert!(app.notice.is_some());
+        // Retry on a plain worker starts nothing either.
+        app.state.projects[0].cards[0].closed = false;
+        app.state.projects[0].cards[0].merged = false;
+        let _ = app.update(Message::Retry(id));
+        assert!(!app.state.projects[0].agent(id).unwrap().busy);
     }
 
     #[test]
