@@ -634,17 +634,6 @@ pub(crate) fn toolbar_style(on: bool, status: button::Status) -> button::Style {
     }
 }
 
-/// A header button. It lights up under the mouse, darkens while pressed and
-/// shows a violet tint while its thing is on (a pane open, the map shown).
-fn toolbar_button<'a>(glyph: El<'a>, on: bool, message: Message) -> crate::focus::Button<'a> {
-    button(center(glyph))
-        .width(32)
-        .height(32)
-        .padding(0)
-        .style(move |_, status| toolbar_style(on, status))
-        .on_press(message)
-}
-
 /// What the refresh button says: busy, or how the last look went.
 pub(crate) fn refresh_words(app: &App) -> String {
     if app.checking {
@@ -668,12 +657,13 @@ fn header_button<'a>(
     app: &App,
     which: Icon,
     label: &'static str,
-    on: bool,
-    busy: bool,
+    state: (bool, bool),
     compact: bool,
     message: Message,
     hint: impl text::IntoFragment<'a>,
 ) -> El<'a> {
+    // Whether its thing is on, and whether it is busy (a spinner shows).
+    let (on, busy) = state;
     let tint = if on { VIOLET } else { MUTED };
     let glyph = |size: f32| -> El<'a> {
         if busy {
@@ -2238,8 +2228,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             app,
             Icon::PanelLeft,
             "Projects",
-            app.state.sidebar_open,
-            false,
+            (app.state.sidebar_open, false),
             compact,
             Message::TogglePane(Side::Left),
             if app.state.sidebar_open {
@@ -2275,8 +2264,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             app,
             Icon::Map,
             "Map",
-            app.state.show_map,
-            false,
+            (app.state.show_map, false),
             compact,
             Message::ToggleMap,
             if app.state.show_map {
@@ -2289,8 +2277,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             app,
             Icon::Fit,
             "Fit",
-            false,
-            false,
+            (false, false),
             compact,
             Message::FitBoard,
             "Fit the boards in the window"
@@ -2300,8 +2287,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             app,
             Icon::Refresh,
             "Refresh",
-            app.checking,
-            app.checking,
+            (app.checking, app.checking),
             compact,
             Message::RefreshAll,
             refresh_words(app)
@@ -2310,8 +2296,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             app,
             Icon::Settings,
             "Settings",
-            app.settings.is_some(),
-            false,
+            (app.settings.is_some(), false),
             compact,
             Message::OpenSettings,
             "Project settings"
@@ -2320,8 +2305,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             app,
             Icon::PanelRight,
             "Chat",
-            app.state.chat_open,
-            false,
+            (app.state.chat_open, false),
             compact,
             Message::TogglePane(Side::Right),
             if app.state.chat_open {
