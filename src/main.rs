@@ -2735,7 +2735,7 @@ impl App {
                 // `--demo --fit` presses the Fit button by itself once the
                 // window has settled (used for recordings).
                 if self.demo
-                    && (self.ticks == 60 || self.ticks == 270)
+                    && (before + 1..=ticks).any(|n| n == 60 || n == 270)
                     && std::env::args().any(|arg| arg == "--fit")
                 {
                     tasks.push(self.update(Message::FitBoard));
