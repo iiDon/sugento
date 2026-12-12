@@ -1,7 +1,8 @@
 //! The chips on top of a chat with agent mail, to read one conversation at a
 //! time: All, With me, With <agent>.
 
-use iced::widget::{Row as Line, button, container, text};
+use crate::focus::button;
+use iced::widget::{Row as Line, container, text};
 use iced::{Fill, Padding};
 
 use super::Event;

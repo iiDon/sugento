@@ -1,7 +1,8 @@
 //! The steps agents take: which of a finished turn's rows fold away, a run of
 //! steps as one block, and the row that stands for a folded turn.
 
-use iced::widget::{Column, button, column, container, row, rule, text};
+use crate::focus::button;
+use iced::widget::{Column, column, container, row, rule, text};
 use iced::{Center, Fill, Font, Padding};
 
 use super::row::{Block, Kind, Party, Row};

@@ -285,8 +285,10 @@ pub fn github_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The arguments that make the private GitHub repo. `--private` is always
-/// there, and the name comes after `--`.
+/// The arguments that make the private GitHub repo, without `--push`: the
+/// git that `gh` starts has no network, and the app pushes the first commit
+/// itself (`safe_git::push_first_commit`). `--private` is always there, and the
+/// name comes after `--`.
 pub fn publish_args(name: &str) -> Vec<String> {
     [
         "repo",
@@ -296,7 +298,6 @@ pub fn publish_args(name: &str) -> Vec<String> {
         ".",
         "--remote",
         "origin",
-        "--push",
         "--",
         name,
     ]
@@ -306,13 +307,24 @@ pub fn publish_args(name: &str) -> Vec<String> {
 
 /// Makes a private GitHub repo from the folder's repo and pushes the first
 /// commit. Never public. The local repo is left as is if this fails.
-pub fn publish(gh: &Gh, path: &Path) -> Result<(), String> {
+pub fn publish(gh: &Gh, push: &Push, path: &Path, owner: &str) -> Result<(), String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("The folder has no name.")?;
     github_name(name)?;
-    gh(path, &publish_args(name)).map(|_| ())
+    github_name(owner)?;
+    gh(path, &publish_args(name))?;
+    // The repo exists now; the first commit goes to its fixed address.
+    push(path, owner, name)
+}
+
+/// Pushes the first commit of `<owner>/<name>` from a folder. The app uses the
+/// real one; tests give their own, so nothing is sent from them.
+pub type Push = std::sync::Arc<dyn Fn(&Path, &str, &str) -> Result<(), String> + Send + Sync>;
+
+pub fn real_push() -> Push {
+    std::sync::Arc::new(crate::safe_git::push_first_commit)
 }
 
 /// The GitHub account new repos would go to, from `gh`: the login only.
@@ -574,7 +586,8 @@ pub(crate) mod tests {
         assert!(!args.iter().any(|a| a == "--public"));
         assert_eq!(args[args.len() - 2..], ["--", "admin"]);
         let gh: Gh = std::sync::Arc::new(|_, _| panic!("gh must not run for a bad name"));
-        assert!(publish(&gh, Path::new("-bad")).is_err());
+        let push: Push = std::sync::Arc::new(|_, _, _| panic!("no push for a bad name"));
+        assert!(publish(&gh, &push, Path::new("-bad"), "octo").is_err());
     }
 
     fn made(label: &str) -> (PathBuf, Added) {
