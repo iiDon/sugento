@@ -640,10 +640,10 @@ fn end_turn(shared: &Shared, out: &mpsc::UnboundedSender<Out>, error: &mut Optio
     let _ = out.send(Out::TurnEnd(error.take()));
 }
 
-/// Reads the output for the life of the process.
 /// The longest the reader waits for the pipes to close after the process ended.
 const DRAIN: Duration = Duration::from_secs(5);
 
+/// Reads the output for the life of the process.
 async fn read(
     shared: Arc<Shared>,
     mut child: Child,
@@ -662,7 +662,12 @@ async fn read(
             // hold the session busy for ever.
             match tokio::time::timeout(DRAIN, lines.next_line()).await {
                 Ok(line) => line,
-                Err(_) => break,
+                Err(_) => {
+                    eprintln!(
+                        "live session: output still open {DRAIN:?} after the process ended; dropped"
+                    );
+                    break;
+                }
             }
         } else {
             use iced::futures::future::{Either, select};
@@ -722,9 +727,15 @@ async fn read(
         None => child.wait().await,
     };
     let stderr = match stderr {
-        Some(handle) => tokio::time::timeout(DRAIN, handle)
-            .await
-            .map_or_else(|_| String::new(), Result::unwrap_or_default),
+        Some(handle) => tokio::time::timeout(DRAIN, handle).await.map_or_else(
+            |_| {
+                eprintln!(
+                    "live session: stderr still open {DRAIN:?} after the process ended; dropped"
+                );
+                String::new()
+            },
+            Result::unwrap_or_default,
+        ),
         None => String::new(),
     };
     let stderr = match lock(&shared.secret).as_ref() {
