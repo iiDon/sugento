@@ -1331,16 +1331,30 @@ fn is_unc(repo: &Path) -> bool {
     text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\"))
 }
 
-/// Whether `pattern` (with `*` for any text) matches `text`.
+/// Whether `pattern` (with `*` for any text) matches `text`. Linear in
+/// practice: one point to go back to, and runs of `*` count once.
 fn glob(pattern: &str, text: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == text,
-        Some((head, tail)) => text.strip_prefix(head).is_some_and(|rest| {
-            (0..=rest.len())
-                .filter(|&i| rest.is_char_boundary(i))
-                .any(|i| glob(tail, &rest[i..]))
-        }),
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0, 0);
+    // Where the last `*` was, and how much text it has taken so far.
+    let mut back: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if p.get(pi) == Some(&'*') {
+            while p.get(pi) == Some(&'*') {
+                pi += 1;
+            }
+            back = Some((pi, ti));
+        } else if p.get(pi) == Some(&t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((star, taken)) = back {
+            back = Some((star, taken + 1));
+            (pi, ti) = (star, taken + 1);
+        } else {
+            return false;
+        }
     }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 /// Whether a tool name (lower case) of a deny or ask rule could match
@@ -3084,6 +3098,34 @@ mod tests {
         // Rules alone are fine there.
         let rules: serde_json::Value = serde_json::from_str(r#"{"deny": ["Edit"]}"#).unwrap();
         assert!(parse_permissions(&rules, Path::new(r"\\server\share\r")).is_ok());
+    }
+
+    #[test]
+    fn a_rule_with_many_stars_is_matched_fast_and_right() {
+        let start = std::time::Instant::now();
+        let rule = format!("{}x", "*".repeat(400));
+        assert!(!glob(&rule, "mcp__sugento"));
+        assert!(glob(&rule, "mcp__sugentox"));
+        let (dir, ask) = permissions_ask("perm-stars", &format!(r#"{{"deny": ["{rule}"]}}"#));
+        assert!(ask.approvals.contains_key("settings.json"));
+        let _ = std::fs::remove_dir_all(dir);
+        let spread = format!("{}x", "*a".repeat(200));
+        assert!(!glob(&spread, &"a".repeat(300)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        for (pattern, text, wanted) in [
+            ("mcp__*", "mcp__sugento", true),
+            ("mcp__*__report", "mcp__sugento__report", true),
+            ("*gento", "mcp__sugento", true),
+            ("mcp__s*o", "mcp__sugento", true),
+            ("mcp*x", "mcp__sugento", false),
+            ("a*b*c", "aXbYc", true),
+            ("a*b*c", "aXbY", false),
+            ("", "", true),
+            ("*", "", true),
+            ("é*", "éa", true),
+        ] {
+            assert_eq!(glob(pattern, text), wanted, "{pattern} {text}");
+        }
     }
     #[test]
     fn a_folder_inside_the_repo_by_full_path_is_allowed() {
