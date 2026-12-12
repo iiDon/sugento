@@ -539,6 +539,13 @@ pub struct Settings {
     pub page: usize,
 }
 
+/// Deletes the file of each image taken out of the box without being sent.
+/// Images that were never saved have no file yet, so nothing happens.
+fn discard_unsent(images: &[paste::PastedImage]) {
+    let paths: Vec<PathBuf> = images.iter().filter_map(|i| i.saved.clone()).collect();
+    discard_images(&paths);
+}
+
 /// Deletes the saved image files of a held message that is gone for good.
 fn discard_images(paths: &[PathBuf]) {
     if let Some(folder) = store::folder().map(|folder| folder.join("images")) {
@@ -3267,7 +3274,8 @@ impl App {
             }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {
-                    self.images.remove(index);
+                    let image = self.images.remove(index);
+                    discard_unsent(std::slice::from_ref(&image));
                 }
                 Task::none()
             }
@@ -3752,7 +3760,7 @@ impl App {
         self.popup = None;
         self.input.clear();
         self.editor = iced::widget::text_editor::Content::new();
-        self.images.clear();
+        discard_unsent(&std::mem::take(&mut self.images));
         self.pulses.clear();
         self.births.clear();
         self.ghosts.clear();
@@ -7851,8 +7859,23 @@ pub(crate) mod tests {
             app.images[0].saved.as_deref(),
             Some(card.images[0].as_path())
         );
+        assert_eq!((app.images[0].width, app.images[0].height), (640, 480));
         let saved = app.save_images().unwrap();
         assert_eq!(saved, card.images, "no second copy is made");
+    }
+
+    #[test]
+    fn removing_an_edited_image_deletes_its_file() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        hold_with_image(&mut app);
+        let card = app.state.projects[0].agent(id).unwrap().held[2].clone();
+        let _ = app.held(id, card.id, HeldAct::Edit);
+        let path = card.images[0].clone();
+        assert!(path.is_file());
+        let _ = app.update(Message::RemoveImage(0));
+        assert!(app.images.is_empty());
+        assert!(!path.exists(), "the file of an image taken out is removed");
     }
 
     #[test]
