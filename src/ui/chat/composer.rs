@@ -282,7 +282,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         .style(solid(VIOLET))
         .on_press_maybe(can_send.then_some(Message::Send)),
     );
-    if agent.busy && !app.input.trim().is_empty() {
+    if agent.busy && can_send {
         let queue = button(text("Queue").size(12))
             .padding([6, 10])
             .style(ghost(true))
