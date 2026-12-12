@@ -4168,7 +4168,6 @@ impl App {
         })
     }
 
-    /// Changes a setting of the current project and saves at once.
     /// Looks at the app seed of every repo that allowed one. Each look is a
     /// background thread that mostly ends at once (see `managed_seed::due`).
     fn kick_managed_seeds(&self) {
@@ -4180,6 +4179,7 @@ impl App {
         }
     }
 
+    /// Changes a setting of the current project and saves at once.
     fn edit_project(&mut self, change: impl FnOnce(&mut Project)) -> Task<Message> {
         if let Some(project) = self
             .state

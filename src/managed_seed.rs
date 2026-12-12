@@ -755,20 +755,49 @@ pub fn run_build(cwd: &Path, commands: &[Vec<String>], cancel: &AtomicBool) -> R
             .env("GIT_TERMINAL_PROMPT", "0")
             .envs(crate::runner::build_cache::vars(cwd));
         low_priority(&mut command);
-        run_one(command, &words.join(" "), cancel)?;
+        run_one(command, &words.join(" "), cancel, crate::seed::MARGIN, cwd)?;
     }
     Ok(())
 }
 
-/// Runs one prepared command to its end, or stops it when `cancel` is set or
-/// the build limit passes.
+/// Ends a child and everything it started (rustc, build scripts), not only
+/// the child: they would go on writing into the folder.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        // The child leads its own process group (see `low_priority`).
+        // SAFETY: only signals the group of a child we started.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs one prepared command to its end, or stops it (with all it started)
+/// when `cancel` is set, the build limit passes, or the free disk space falls
+/// under `margin` (looked at every few seconds; `0` looks at nothing).
 fn run_one(
     mut command: std::process::Command,
     label: &str,
     cancel: &AtomicBool,
+    margin: u64,
+    place: &Path,
 ) -> Result<(), String> {
     let mut child = command.spawn().map_err(|e| format!("{label}: {e}"))?;
     let began = std::time::Instant::now();
+    let mut looked = began;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -776,11 +805,17 @@ fn run_one(
             Err(e) => return Err(e.to_string()),
         }
         if cancel.load(Ordering::Relaxed) || began.elapsed() > BUILD_LIMIT {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             return Err(format!("`{label}` was stopped"));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        if margin > 0 && looked.elapsed() >= Duration::from_secs(3) {
+            looked = std::time::Instant::now();
+            if crate::seed::free_bytes(place).is_some_and(|free| free < margin) {
+                kill_tree(&mut child);
+                return Err(format!("`{label}` was stopped: the disk is nearly full"));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
     };
     if status.success() {
         Ok(())
@@ -803,6 +838,8 @@ fn low_priority(command: &mut std::process::Command) {
         unsafe {
             command.pre_exec(|| {
                 libc::nice(10);
+                // Its own process group, so the whole tree can be stopped.
+                libc::setpgid(0, 0);
                 Ok(())
             });
         }

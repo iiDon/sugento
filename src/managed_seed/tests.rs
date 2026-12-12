@@ -594,7 +594,10 @@ fn a_child_that_writes_a_lot_to_stderr_does_not_hang() {
         watchdog.store(true, Ordering::Relaxed);
     });
     let began = std::time::Instant::now();
-    assert_eq!(run_one(command, "noisy", &cancel), Ok(()));
+    assert_eq!(
+        run_one(command, "noisy", &cancel, 0, Path::new(".")),
+        Ok(())
+    );
     assert!(
         !cancel.load(Ordering::Relaxed),
         "it hung until the watchdog"
@@ -704,4 +707,86 @@ fn a_swap_that_fails_keeps_the_old_seed() {
     assert_eq!(marker, old);
     assert!(current.join("target/built.txt").is_file());
     assert!(!seed_folder(&seeds, &repo).join("old").exists());
+}
+
+/// A long-running child, as a command.
+fn sleeper() -> std::process::Command {
+    #[cfg(windows)]
+    let mut c = {
+        let mut c = std::process::Command::new("ping");
+        c.args(["-n", "60", "127.0.0.1"]);
+        c
+    };
+    #[cfg(unix)]
+    let mut c = {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("60");
+        c
+    };
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    c
+}
+
+#[test]
+fn the_build_is_stopped_when_the_disk_falls_under_the_margin() {
+    let began = std::time::Instant::now();
+    let cancel = AtomicBool::new(false);
+    // A margin no disk has: the first look (after a few seconds) stops it.
+    let result = run_one(sleeper(), "sleeper", &cancel, u64::MAX / 2, Path::new("."));
+    assert!(
+        result.unwrap_err().contains("disk"),
+        "not stopped for the disk"
+    );
+    assert!(began.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn stopping_a_build_ends_what_it_started_too() {
+    let t = Temp::new("tree");
+    let file = t.0.join("ticks.txt");
+    // A child that starts a grandchild which keeps writing to a file.
+    #[cfg(windows)]
+    let command = {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").raw_arg(format!(
+            "cmd /C \"for /L %i in (1,1,300) do @(echo x>>{} & ping -n 2 127.0.0.1 >nul)\"",
+            file.display()
+        ));
+        c
+    };
+    #[cfg(unix)]
+    let command = {
+        let mut c = std::process::Command::new("sh");
+        c.args([
+            "-c",
+            &format!(
+                "sh -c 'while true; do echo x >> {}; sleep 0.3; done' & wait",
+                file.display()
+            ),
+        ]);
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        c
+    };
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert!(run_one(command, "tree", &cancel, 0, Path::new(".")).is_err());
+    std::thread::sleep(Duration::from_millis(500));
+    let first = fs::metadata(&file).map_or(0, |m| m.len());
+    assert!(first > 0, "the grandchild never wrote");
+    std::thread::sleep(Duration::from_secs(3));
+    let later = fs::metadata(&file).map_or(0, |m| m.len());
+    assert_eq!(first, later, "the grandchild kept writing after the stop");
 }
