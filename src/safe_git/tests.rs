@@ -2107,6 +2107,32 @@ const TABLE: &[Vector] = &[
     },
 ];
 
+/// An SSL backend this git supports (the list differs per build): git names
+/// them when it is given one it does not know.
+fn ssl_backend() -> &'static str {
+    static CHOSEN: OnceLock<String> = OnceLock::new();
+    CHOSEN.get_or_init(|| {
+        let dir = scratch("backend");
+        setup_git(&dir, &["init", "-q"]);
+        setup_git(&dir, &["config", "http.sslBackend", "no-such-backend"]);
+        let out = control(&dir)
+            .args(["ls-remote", "https://example.invalid:9/x.git"])
+            .env("GIT_CONFIG_GLOBAL", NULL)
+            .env("GIT_CONFIG_SYSTEM", NULL)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // "Supported SSL backends:\n\t<name>\n..."
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        text.split("Supported SSL backends:")
+            .nth(1)
+            .and_then(|list| list.lines().find(|l| l.starts_with('\t')))
+            .map_or("openssl".to_owned(), |l| {
+                l.trim().trim_start_matches("* ").to_owned()
+            })
+    })
+}
+
 /// Runs one vector with `how`: 0 control, 1 the `gh` path, 2 the app's own
 /// `ls-remote` path. `true` means the repo steered the call.
 fn leaks(v: &Vector, how: u8) -> Option<bool> {
@@ -2129,10 +2155,7 @@ fn leaks(v: &Vector, how: u8) -> Option<bool> {
         text.replace("{port}", &port)
             .replace("{proxy}", &format!("http://127.0.0.1:{port}"))
             .replace("{script}", &script_path)
-            .replace(
-                "{backend}",
-                if cfg!(windows) { "schannel" } else { "openssl" },
-            )
+            .replace("{backend}", ssl_backend())
             .replace("{inc}", &slashes(&inc))
     };
     let (remote, args): (&str, &[&str]) = match &v.probe {
