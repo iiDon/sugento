@@ -12,7 +12,6 @@
 //! Automatic closes (`Live::close`) use the same kill but are not a Stop: the
 //! caller never sets `stopped_by_user` for them.
 //!
-//! Steer: a message for a busy agent goes into the open process (`steer`).
 //! Interrupt: `interrupt` ends the running turn and keeps the process; the
 //! `result` the tool answers with is dropped, not shown as a turn end.
 //! Idle close and the cap of live processes are decided by the app, from
@@ -20,7 +19,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,10 +34,6 @@ use crate::runner::{self, LiveFiles, RunEvent, Tree, TurnRequest};
 /// How long an Interrupt waits for the `result` of the cut turn. The real tool
 /// answers within a second; after this the process is closed.
 const CUT_WAIT: Duration = Duration::from_secs(10);
-
-/// How long a `result` held back for a steered message waits for more output
-/// before the turn ends anyway.
-const STEER_WAIT: Duration = Duration::from_secs(5);
 
 /// What the reader hands to the turn that waits.
 enum Out {
@@ -58,8 +53,6 @@ pub enum Refused {
     NotAllowed,
     /// An earlier turn is still running.
     Busy,
-    /// Nothing is running, so there is nothing to steer.
-    Idle,
     /// No process, or it ended.
     Closed,
 }
@@ -89,17 +82,6 @@ struct Shared {
     /// How long an Interrupt may wait for its `result` before the process is
     /// closed.
     cut_wait: Mutex<Duration>,
-    /// Steered messages the process has not taken yet (its echo has not come).
-    /// While there is one, a `result` is not the end of the turn.
-    steers: Mutex<Vec<String>>,
-    /// Steers whose turn ended without their echo, for `take_steers`.
-    returned: Mutex<Vec<String>>,
-    /// The same, until their late echo comes (or the process ends).
-    late: Mutex<Vec<String>>,
-    /// Turns that run for a late steer: nobody waits for them.
-    strays: AtomicUsize,
-    /// How long a held `result` waits for the echo of a steer.
-    steer_wait: Mutex<Duration>,
     /// When the process last did something for a turn.
     last: Mutex<Instant>,
     files: Mutex<Option<LiveFiles>>,
@@ -145,11 +127,6 @@ impl Live {
             cut: AtomicBool::new(false),
             interrupts: AtomicU64::new(0),
             cut_wait: Mutex::new(CUT_WAIT),
-            steers: Mutex::new(Vec::new()),
-            returned: Mutex::new(Vec::new()),
-            late: Mutex::new(Vec::new()),
-            strays: AtomicUsize::new(0),
-            steer_wait: Mutex::new(STEER_WAIT),
             last: Mutex::new(Instant::now()),
             files: Mutex::new(None),
             notice: Mutex::new(None),
@@ -211,9 +188,7 @@ impl Live {
         // A process that ended or was closed has nothing running, whatever
         // state the turn was left in.
         if !self.is_over()
-            && (self.0.busy.load(Ordering::SeqCst)
-                || self.0.cut.load(Ordering::SeqCst)
-                || self.0.strays.load(Ordering::SeqCst) > 0)
+            && (self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst))
         {
             return None;
         }
@@ -232,58 +207,12 @@ impl Live {
         *lock(&self.0.cut_wait) = wait;
     }
 
-    /// Steered messages the process never took (it ended first). The caller
-    /// sends them as a normal message; they are handed out once.
-    pub fn take_steers(&self) -> Vec<String> {
-        let mut all = std::mem::take(&mut *lock(&self.0.returned));
-        all.append(&mut lock(&self.0.steers));
-        all
-    }
-
-    /// For tests: a shorter wait for the echo of a steer.
-    #[cfg(test)]
-    pub(crate) fn set_steer_wait(&self, wait: Duration) {
-        *lock(&self.0.steer_wait) = wait;
-    }
-
     fn touch(&self) {
         *lock(&self.0.last) = Instant::now();
     }
 
-    /// Puts a message into the turn that is running. Same checks as `send`,
-    /// under the same lock. The turn's one `result` still ends it.
-    pub fn steer(&self, prompt: &str, allowed: bool) -> Result<(), Refused> {
-        let gate = lock(&self.0.gate);
-        if gate.halted {
-            return Err(Refused::Stopped);
-        }
-        if !allowed {
-            return Err(Refused::NotAllowed);
-        }
-        let Some(writer) = gate.writer.as_ref() else {
-            return Err(Refused::Closed);
-        };
-        if self.0.dead.load(Ordering::SeqCst) {
-            return Err(Refused::Closed);
-        }
-        if !self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst) {
-            return Err(Refused::Idle);
-        }
-        // Kept until the process echoes it: if it ends first, the caller
-        // gets it back from `take_steers`.
-        lock(&self.0.steers).push(prompt.to_owned());
-        if writer.send(user_line(prompt)).is_err() {
-            lock(&self.0.steers).pop();
-            return Err(Refused::Closed);
-        }
-        self.touch();
-        Ok(())
-    }
-
     /// Ends the running turn and keeps the process. False when there is no
-    /// turn to end, or a steered message is still waiting in the process (it
-    /// would run as a turn of its own after the cut): the caller then stops
-    /// the process the usual way. If the `result` of the cut turn does not
+    /// turn to end (the caller then stops the process the usual way). If the `result` of the cut turn does not
     /// come in time, the process is closed.
     pub fn interrupt(&self) -> bool {
         let gate = lock(&self.0.gate);
@@ -294,7 +223,6 @@ impl Live {
             || self.0.dead.load(Ordering::SeqCst)
             || !self.0.busy.load(Ordering::SeqCst)
             || self.0.cut.load(Ordering::SeqCst)
-            || !lock(&self.0.steers).is_empty()
         {
             return false;
         }
@@ -633,18 +561,8 @@ async fn write(
 
 /// The `result` of a turn: no call with the token until the next turn, and
 /// the turn's waiter is told.
-/// Decided under the gate, so a steer cannot slip in between. False (and
-/// nothing done) when a steer is not echoed yet and `force` is not set.
-fn end_turn(
-    shared: &Shared,
-    out: &mpsc::UnboundedSender<Out>,
-    error: &mut Option<String>,
-    force: bool,
-) -> bool {
+fn end_turn(shared: &Shared, out: &mpsc::UnboundedSender<Out>, error: &mut Option<String>) {
     let gate = lock(&shared.gate);
-    if !force && !lock(&shared.steers).is_empty() {
-        return false;
-    }
     if let Some(pass) = lock(&shared.pass).as_ref() {
         pass.unbind();
     }
@@ -652,7 +570,6 @@ fn end_turn(
     *lock(&shared.last) = Instant::now();
     drop(gate);
     let _ = out.send(Out::TurnEnd(error.take()));
-    true
 }
 
 /// Reads the output for the life of the process.
@@ -666,30 +583,7 @@ async fn read(
     let mut lines = BufReader::new(stdout).lines();
     let mut pending = VecDeque::new();
     let mut error = None;
-    // A `result` was held back for a steered message that is not echoed yet.
-    let mut held = false;
-    loop {
-        let next = if held {
-            let wait = *lock(&shared.steer_wait);
-            tokio::time::timeout(wait, lines.next_line()).await
-        } else {
-            Ok(lines.next_line().await)
-        };
-        let mut line = match next {
-            Ok(Ok(Some(line))) => line,
-            Ok(_) => break,
-            Err(_) => {
-                // Nothing more came: the echo is not coming. The turn ends,
-                // and the untaken steers go back as normal messages.
-                held = false;
-                let mut steers = lock(&shared.steers);
-                lock(&shared.late).extend(steers.iter().cloned());
-                lock(&shared.returned).append(&mut steers);
-                drop(steers);
-                end_turn(&shared, &out, &mut error, true);
-                continue;
-            }
-        };
+    while let Ok(Some(mut line)) = lines.next_line().await {
         if let Some(secret) = lock(&shared.secret).as_ref() {
             line = secret.hide(&line);
         }
@@ -697,43 +591,12 @@ async fn read(
             continue;
         };
         runner::read_claude(&line, &value, &mut pending, &mut error);
-        // The process took a steered message: its echo.
-        if value["type"] == "user"
-            && value["isReplay"] == true
-            && let Some(text) = value["message"]["content"].as_str()
-        {
-            let mut steers = lock(&shared.steers);
-            if let Some(at) = steers.iter().position(|s| s == text) {
-                steers.remove(at);
-                // Taken: the turn goes on, and no limit runs while it answers.
-                if steers.is_empty() {
-                    held = false;
-                }
-            } else {
-                // Too late: its turn was ended without it. What it now does
-                // is a turn nobody waits for, dropped up to its `result`.
-                let mut late = lock(&shared.late);
-                if let Some(at) = late.iter().position(|s| s == text) {
-                    late.remove(at);
-                    shared.strays.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }
         // A cut turn: what it still says is dropped, up to its `result`.
         if shared.cut.load(Ordering::SeqCst) {
             pending.clear();
             if value["type"] == "result" {
                 error = None;
                 shared.cut.store(false, Ordering::SeqCst);
-            }
-            continue;
-        }
-        // A turn that nobody waits for (a late steer): dropped up to its `result`.
-        if shared.strays.load(Ordering::SeqCst) > 0 {
-            pending.clear();
-            if value["type"] == "result" {
-                error = None;
-                shared.strays.fetch_sub(1, Ordering::SeqCst);
             }
             continue;
         }
@@ -747,10 +610,7 @@ async fn read(
             let _ = out.send(Out::Event(event));
         }
         if value["type"] == "result" {
-            // Decided under the gate, so a steer cannot slip in between: while
-            // a steered message is not taken yet, its answer is another
-            // `result`, and this one is not the end of the turn.
-            held = !end_turn(&shared, &out, &mut error, false);
+            end_turn(&shared, &out, &mut error);
         }
     }
     shared.dead.store(true, Ordering::SeqCst);

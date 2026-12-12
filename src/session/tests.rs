@@ -104,40 +104,8 @@ fn fake_claude() {
             out.flush().unwrap();
             continue;
         }
-        let steer = next["message"]["content"].as_str().unwrap().to_owned();
-        if prompt.contains("vanish") {
-            // Gone before it took the steered message.
-            std::process::exit(3);
-        }
-        if prompt.contains("late") {
-            // The steer came too late for the turn: two turns, two results.
-            answer(&mut out, &prompt, false);
-            answer(&mut out, &steer, true);
-            continue;
-        }
-        if prompt.contains("pause") {
-            // Takes the steer, then says nothing for longer than the limit.
-            echo_line(&mut out, &steer);
-            std::thread::sleep(Duration::from_millis(6500));
-            answer(&mut out, &format!("{prompt} + {steer}"), false);
-            continue;
-        }
-        if prompt.contains("stray") {
-            // Answers without the steer; the steer is echoed and run later.
-            answer(&mut out, &prompt, false);
-            std::thread::sleep(Duration::from_millis(800));
-            echo_line(&mut out, &steer);
-            answer(&mut out, &steer, false);
-            continue;
-        }
-        if prompt.contains("noecho") {
-            // The steer is taken but never echoed back (as when two are merged).
-            answer(&mut out, &format!("{prompt} + {steer}"), false);
-            continue;
-        }
-        // Merged into the running turn: echoed, one answer, one `result`.
-        echo_line(&mut out, &steer);
-        answer(&mut out, &format!("{prompt} + {steer}"), false);
+        // Anything else while the turn runs: the turn just goes on.
+        answer(&mut out, &prompt, false);
     }
 }
 
@@ -499,35 +467,6 @@ async fn until_busy(live: &Live) {
 }
 
 #[test]
-fn a_steer_goes_into_the_running_turn_and_the_step_is_not_lost() {
-    runtime().block_on(async {
-        let live = started(0);
-        // Nothing runs: nothing to steer.
-        assert_eq!(live.steer("early", true), Err(Refused::Idle));
-        live.send("slow job", true, None).unwrap();
-        until_busy(&live).await;
-        assert_eq!(live.steer("also this", false), Err(Refused::NotAllowed));
-        live.steer("also this", true).unwrap();
-        let events =
-            tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
-                .await
-                .unwrap();
-        // One turn, answered once, with both messages in it.
-        let said = texts(&events);
-        assert_eq!(said.len(), 1);
-        assert!(said[0].contains("slow job + also this"), "{said:?}");
-        assert!(matches!(
-            events.last(),
-            Some(RunEvent::Finished { error: None })
-        ));
-        // The process took it: nothing is left to hand back.
-        assert!(live.take_steers().is_empty());
-        live.halt();
-        assert_eq!(live.steer("again", true), Err(Refused::Stopped));
-    });
-}
-
-#[test]
 fn an_interrupt_ends_the_turn_and_the_process_answers_the_next_message() {
     runtime().block_on(async {
         let live = started(0);
@@ -576,8 +515,9 @@ fn idle_time_is_counted_from_the_last_turn_and_not_while_one_runs() {
         live.send("slow job", true, None).unwrap();
         until_busy(&live).await;
         assert!(live.idle_for().is_none());
-        live.steer("go on", true).unwrap();
-        live.events().collect::<Vec<_>>().await;
+        assert!(live.interrupt());
+        assert!(live.idle_for().is_none());
+        one(&live, "again").await;
         assert!(live.idle_for().unwrap() < Duration::from_millis(100));
         live.halt();
     });
@@ -607,56 +547,6 @@ fn a_turn_waits_for_the_killed_process_before_it_starts() {
             Ok(Some(RunEvent::Finished { error: Some(_) }))
         ));
         assert!(started.elapsed() >= Duration::from_millis(200));
-    });
-}
-
-#[test]
-fn a_steer_the_process_never_took_is_handed_back_once() {
-    runtime().block_on(async {
-        let live = started(0);
-        live.send("slow vanish", true, None).unwrap();
-        until_busy(&live).await;
-        live.steer("do this too", true).unwrap();
-        let events =
-            tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
-                .await
-                .unwrap();
-        assert!(matches!(
-            events.last(),
-            Some(RunEvent::Finished { error: Some(_) })
-        ));
-        assert_eq!(live.take_steers(), vec!["do this too".to_owned()]);
-        assert!(live.take_steers().is_empty(), "never twice");
-    });
-}
-
-#[test]
-fn two_results_after_a_steer_are_one_turn_and_the_next_message_gets_its_own_answer() {
-    runtime().block_on(async {
-        let live = started(0);
-        live.send("slow late", true, None).unwrap();
-        until_busy(&live).await;
-        live.steer("and this", true).unwrap();
-        let events =
-            tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
-                .await
-                .unwrap();
-        // Both answers are shown, and the turn ends once, at the last result.
-        let said = texts(&events);
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert!(said[1].ends_with("and this"), "{said:?}");
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, RunEvent::Finished { .. }))
-                .count(),
-            1
-        );
-        // The next message is not answered by an old result.
-        let next = texts(&one(&live, "next").await);
-        assert_eq!(next.len(), 1);
-        assert!(next[0].ends_with("next"), "{next:?}");
-        live.halt();
     });
 }
 
@@ -705,19 +595,6 @@ fn an_interrupt_that_is_answered_does_not_close_the_process() {
 }
 
 #[test]
-fn an_interrupt_after_a_steer_is_refused_so_the_caller_stops_the_process() {
-    runtime().block_on(async {
-        let live = started(0);
-        live.send("slow job", true, None).unwrap();
-        until_busy(&live).await;
-        live.steer("more", true).unwrap();
-        // Until the process takes it, it would run as a turn after the cut.
-        assert!(!live.interrupt());
-        live.halt();
-    });
-}
-
-#[test]
 fn the_fallback_starts_only_after_the_killed_process_is_gone() {
     runtime().block_on(async {
         let live = started(0);
@@ -746,98 +623,6 @@ fn the_fallback_starts_only_after_the_killed_process_is_gone() {
             seen.load(Ordering::SeqCst),
             "it started before the tree was gone"
         );
-    });
-}
-
-#[test]
-fn a_steer_that_is_never_echoed_ends_the_turn_and_comes_back_once() {
-    runtime().block_on(async {
-        let live = started(0);
-        live.set_steer_wait(Duration::from_millis(400));
-        live.send("slow noecho", true, None).unwrap();
-        until_busy(&live).await;
-        live.steer("merged away", true).unwrap();
-        let events =
-            tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
-                .await
-                .expect("the turn never ended");
-        assert!(matches!(
-            events.last(),
-            Some(RunEvent::Finished { error: None })
-        ));
-        // Free again, not stuck busy, and the process is idle for the reaper.
-        assert!(live.idle_for().is_some());
-        assert_eq!(live.take_steers(), vec!["merged away".to_owned()]);
-        assert!(live.take_steers().is_empty(), "never twice");
-        let next = texts(&one(&live, "next").await);
-        assert!(next[0].ends_with("next"), "{next:?}");
-        live.halt();
-    });
-}
-
-#[test]
-fn a_taken_steer_leaves_no_limit_running_while_the_agent_answers_it() {
-    use token::{fixture, owner, role, who};
-    runtime().block_on(async {
-        let f = fixture("pause", 0);
-        f.live
-            .send("slow pause", true, Some((owner(1), role())))
-            .unwrap();
-        until_busy(&f.live).await;
-        f.live.steer("and this", true).unwrap();
-        let events = tokio::spawn({
-            let live = f.live.clone();
-            async move { live.events().collect::<Vec<_>>().await }
-        });
-        // Well past the 5 s limit: still the same turn, the token still bound.
-        tokio::time::sleep(Duration::from_millis(6000)).await;
-        assert!(!events.is_finished(), "the turn ended during the silence");
-        assert_eq!(who(&f), Some(1));
-        let events = tokio::time::timeout(Duration::from_secs(20), events)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, RunEvent::Finished { .. }))
-                .count(),
-            1
-        );
-        assert!(texts(&events)[0].ends_with("slow pause + and this"));
-        assert_eq!(who(&f), None);
-        assert!(f.live.take_steers().is_empty());
-        f.live.halt();
-    });
-}
-
-#[test]
-fn a_late_result_for_a_returned_steer_is_not_the_next_messages_result() {
-    runtime().block_on(async {
-        let live = started(0);
-        live.set_steer_wait(Duration::from_millis(300));
-        live.send("slow stray", true, None).unwrap();
-        until_busy(&live).await;
-        live.steer("late one", true).unwrap();
-        let first = live.events().collect::<Vec<_>>().await;
-        assert!(matches!(
-            first.last(),
-            Some(RunEvent::Finished { error: None })
-        ));
-        assert_eq!(live.take_steers(), vec!["late one".to_owned()]);
-        // The next message goes in while the steer's own turn is still to come.
-        let next = one(&live, "next").await;
-        let said = texts(&next);
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].ends_with("next"), "{said:?}");
-        assert_eq!(
-            next.iter()
-                .filter(|e| matches!(e, RunEvent::Finished { .. }))
-                .count(),
-            1
-        );
-        assert_eq!(live.0.strays.load(Ordering::SeqCst), 0);
-        live.halt();
     });
 }
 

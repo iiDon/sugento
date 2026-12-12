@@ -4427,19 +4427,6 @@ impl App {
         // A busy agent does not make the user wait: its turn is stopped and a
         // new one starts right away with the message.
         let steered = self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
-        // A live turn takes the message into the open process: nothing is
-        // stopped and the step is not lost.
-        if steered && self.steer_live(pi, id, text) {
-            self.deliver_user(pi, id, text);
-            if let Some(agent) = self.state.projects[pi].agent_mut(id) {
-                // It went in already: it is not mail for a later turn.
-                agent.inbox.pop_back();
-            }
-            if let Some(thread) = thread {
-                self.file_message(id, thread);
-            }
-            return self.after_change(pi);
-        }
         if steered {
             self.interrupt(pi, id);
         }
@@ -4515,22 +4502,6 @@ impl App {
             self.ending.retain(|(_, tree)| !tree.gone());
             self.ending.push(((pi, id), turn.tree));
         }
-    }
-
-    /// Puts a message of the user into the live turn of an agent. False when
-    /// there is none to take it (then the message goes the usual way).
-    fn steer_live(&mut self, pi: usize, id: AgentId, text: &str) -> bool {
-        let key = (pi, id);
-        let Some(live) = self.lives.get(&key) else {
-            return false;
-        };
-        let Some(agent) = self.state.projects[pi].agent(id) else {
-            return false;
-        };
-        self.turns.contains_key(&key)
-            && live
-                .steer(&format!("[from user] {text}"), resume::may_start(agent))
-                .is_ok()
     }
 
     /// A turn of this agent runs in an open live process.
@@ -5359,11 +5330,6 @@ impl App {
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message
                 // resumes the session. Not a Stop: no mark is set.
-                // A steered message the process never took is not lost: it goes
-                // out with the next turn, once.
-                if let Some(live) = self.lives.get(&(pi, id)) {
-                    agent.notes.extend(live.take_steers());
-                }
                 if failed || self.lives.get(&(pi, id)).is_some_and(|l| l.is_over()) {
                     end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                 }
@@ -9229,60 +9195,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_message_to_a_busy_live_agent_is_steered_in_and_stops_nothing() {
-        let rt = session::tests::runtime();
-        let _guard = rt.enter();
-        let (mut app, id) = resumed_worker();
-        let key = (0, id);
-        let live = session::tests::started(0);
-        live.send("slow job", true, None).unwrap();
-        app.lives.insert(key, live.clone());
-        app.state.projects[0].agent_mut(id).unwrap().busy = true;
-        let number = app.turns[&key].number;
-        let _ = app.answer(id, "change course");
-        // The same turn goes on; nothing was cut or queued for later.
-        assert_eq!(app.turns[&key].number, number);
-        let agent = app.state.projects[0].agent(id).unwrap();
-        assert!(agent.busy && agent.inbox.is_empty());
-        assert!(
-            !agent
-                .transcript
-                .iter()
-                .any(|e| e.text.contains("Interrupted"))
-        );
-        assert!(agent.transcript.iter().any(|e| e.text == "change course"));
-        let events = rt.block_on(async {
-            use iced::futures::StreamExt;
-            live.events().collect::<Vec<_>>().await
-        });
-        let said: Vec<String> = events
-            .iter()
-            .filter_map(|e| match e {
-                RunEvent::Text(t) => Some(t.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            said[0].contains("slow job + [from user] change course"),
-            "{said:?}"
-        );
-        live.halt();
-    }
-
-    #[test]
-    fn a_stopped_agent_is_not_steered() {
-        let rt = session::tests::runtime();
-        let _guard = rt.enter();
-        let (mut app, id) = resumed_worker();
-        let live = session::tests::started(0);
-        live.send("slow job", true, None).unwrap();
-        app.lives.insert((0, id), live.clone());
-        resume::user_stopped(app.state.projects[0].agent_mut(id).unwrap());
-        assert!(!app.steer_live(0, id, "hello"));
-        live.halt();
-    }
-
-    #[test]
     fn interrupt_ends_the_turn_keeps_the_process_and_nothing_restarts_it() {
         let rt = session::tests::runtime();
         let _guard = rt.enter();
@@ -9500,53 +9412,6 @@ pub(crate) mod tests {
         assert_eq!(who(&f), None);
         app.halt_all();
         assert!(!token_known(&f) && !f.attach.config.exists());
-    }
-
-    #[test]
-    fn an_interrupt_after_a_steer_is_a_full_stop() {
-        let rt = session::tests::runtime();
-        let _guard = rt.enter();
-        let (mut app, id) = resumed_worker();
-        let live = session::tests::started(0);
-        live.send("slow job", true, None).unwrap();
-        app.lives.insert((0, id), live.clone());
-        app.state.projects[0].agent_mut(id).unwrap().busy = true;
-        assert!(app.steer_live(0, id, "and more"));
-        app.interrupt_by_user(0, id);
-        // Nothing may go on running: the process is killed, not just cut.
-        assert!(live.is_over() && app.lives.is_empty());
-        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
-    }
-
-    #[test]
-    fn a_steer_the_process_never_took_goes_out_with_the_next_turn() {
-        let rt = session::tests::runtime();
-        let _guard = rt.enter();
-        let (mut app, id) = resumed_worker();
-        let live = session::tests::started(0);
-        live.send("slow vanish", true, None).unwrap();
-        app.lives.insert((0, id), live.clone());
-        app.state.projects[0].agent_mut(id).unwrap().busy = true;
-        assert!(app.steer_live(0, id, "keep me"));
-        // The process dies before it takes the message.
-        rt.block_on(async {
-            use iced::futures::StreamExt;
-            live.events().collect::<Vec<_>>().await
-        });
-        let number = app.turns[&(0, id)].number;
-        let _ = app.on_run(
-            0,
-            id,
-            number,
-            RunEvent::Finished {
-                error: Some("The agent's tool stopped.".to_owned()),
-            },
-        );
-        let agent = app.state.projects[0].agent(id).unwrap();
-        assert_eq!(
-            agent.notes.iter().filter(|n| n.contains("keep me")).count(),
-            1
-        );
     }
 
     /// An app with live sessions on and a worker that can start; `others`
