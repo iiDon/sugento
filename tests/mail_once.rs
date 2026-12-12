@@ -59,7 +59,11 @@ fn once_after_a_hard_kill(kind: &str, phase: &str) {
     ));
     let _ = std::fs::remove_dir_all(&home);
     let mut writer = run(phase, kind, &home);
-    assert_eq!(read_line(&mut writer), "stored");
+    let expected = match phase {
+        "write-stored" => "stored pending=1 delivered=0",
+        _ => "stored pending=0 delivered=1",
+    };
+    assert_eq!(read_line(&mut writer), expected);
     // The process dies here, with no clean close.
     writer.0.kill().unwrap();
     writer.0.wait().unwrap();
@@ -142,4 +146,45 @@ fn the_switch_refuses_real_data_folders_and_other_names() {
         // Nothing was made or written there.
         assert_eq!(folder.exists(), existed, "{}", folder.display());
     }
+}
+
+/// A link (a junction on Windows, which needs no rights) named like a test
+/// folder, pointing at another temp folder that stands in for a real one.
+#[test]
+fn the_switch_refuses_a_link_to_another_folder() {
+    let temp = std::env::temp_dir();
+    let id = std::process::id();
+    let stand_in = temp.join(format!("sugento-stand-in-{id}"));
+    let link = temp.join(format!("sugento-mail-once-link-{id}"));
+    let _ = std::fs::remove_dir_all(&stand_in);
+    let _ = std::fs::remove_dir_all(&link);
+    std::fs::create_dir_all(&stand_in).unwrap();
+    #[cfg(windows)]
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&stand_in)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&stand_in, &link).is_ok();
+    assert!(made, "could not make the link");
+    let out = Command::new(env!("CARGO_BIN_EXE_sugento"))
+        .args(["--mail-once", "write-stored", "tell"])
+        .arg(&link)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    // Removes only the link itself, never what it points at.
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&link);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&link);
+    let left = std::fs::read_dir(&stand_in).unwrap().count();
+    let _ = std::fs::remove_dir_all(&stand_in);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("is a link"));
+    assert_eq!(left, 0, "something was written through the link");
 }

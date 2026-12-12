@@ -106,6 +106,7 @@ pub fn run(args: &[String]) -> Option<i32> {
 /// and prints how often the message is there. The folder must be one made for
 /// the test; the real data folder is refused. No agent program is started: the
 /// turns the app plans are dropped, and the search path is emptied.
+#[cfg(debug_assertions)]
 pub fn mail_once(args: &[String]) -> Option<i32> {
     use crate::runner::RunEvent;
     use crate::{App, Message};
@@ -118,21 +119,18 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
         println!("mail-once: error: give write-stored|write-applied|read, tell|mail and a folder");
         return Some(2);
     };
-    // A direct child of the temp folder whose name starts with the test prefix.
-    let named = home
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().starts_with("sugento-mail-once"));
-    if !named || home.parent() != Some(std::env::temp_dir().as_path()) {
-        println!("mail-once: error: the folder must be a temp folder named sugento-mail-once*");
-        return Some(2);
-    }
-    let _ = std::fs::create_dir_all(&home);
+    let home = match checked_folder(&home) {
+        Ok(home) => home,
+        Err(why) => {
+            println!("mail-once: error: {why}");
+            return Some(2);
+        }
+    };
     // SAFETY: single-threaded start-up, before anything reads them.
     unsafe {
         std::env::set_var("SUGENTO_HOME", &home);
         std::env::set_var("PATH", home.join("no-programs"));
     }
-    // Never the real data folder, whatever happens above.
     if crate::store::folder().as_deref() != Some(home.as_path()) {
         println!("mail-once: error: the data folder is not the test folder");
         return Some(2);
@@ -172,9 +170,25 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
                 RunEvent::Finished { error: None },
             ));
         }
-        let on_disk =
-            std::fs::read_to_string(home.join("state.json")).is_ok_and(|t| t.contains(marker));
-        println!("{}", if on_disk { "stored" } else { "NOT ON DISK" });
+        // What the file holds now: actions still waiting, and chats that have
+        // the message. The two kill points must show different states.
+        let saved = std::fs::read_to_string(home.join("state.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let agents = saved
+            .as_ref()
+            .and_then(|v| v["projects"][0]["agents"].as_array().cloned())
+            .unwrap_or_default();
+        let pending: usize = agents
+            .iter()
+            .map(|a| a["outbox"]["pending"].as_array().map_or(0, Vec::len))
+            .sum();
+        let delivered: usize = agents
+            .iter()
+            .flat_map(|a| a["transcript"].as_array().into_iter().flatten())
+            .filter(|e| e["text"] == marker)
+            .count();
+        println!("stored pending={pending} delivered={delivered}");
         use std::io::Write;
         let _ = std::io::stdout().flush();
         // Waits for the hard kill.
@@ -229,4 +243,45 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
     let (entries, queued) = count(&app);
     println!("seen entries={entries} in_prompt={in_prompt} handed={handed} queued={queued}");
     Some(0)
+}
+
+/// The folder to use, as its real path: a direct child of the real temp folder,
+/// named with the test prefix, not a link, and not one of the app's own data
+/// folders. Checked before anything is made or written there.
+#[cfg(debug_assertions)]
+fn checked_folder(home: &std::path::Path) -> Result<PathBuf, String> {
+    let name = home
+        .file_name()
+        .filter(|n| n.to_string_lossy().starts_with("sugento-mail-once"))
+        .ok_or("the folder name must start with sugento-mail-once")?;
+    let parent = home.parent().ok_or("the folder has no parent")?;
+    let parent = std::fs::canonicalize(parent).map_err(|e| format!("parent: {e}"))?;
+    let temp = std::fs::canonicalize(std::env::temp_dir()).map_err(|e| format!("temp: {e}"))?;
+    if parent != temp {
+        return Err("the folder must be directly in the temp folder".into());
+    }
+    let wanted = parent.join(name);
+    // A link or junction: it may point at a real folder.
+    if let Ok(meta) = std::fs::symlink_metadata(&wanted) {
+        let linked = meta.file_type().is_symlink()
+            || std::fs::canonicalize(&wanted).ok().as_deref() != Some(wanted.as_path());
+        if linked {
+            return Err("the folder is a link".into());
+        }
+    }
+    // The app's own data folders, found without SUGENTO_HOME.
+    let own = dirs::config_dir()
+        .into_iter()
+        .flat_map(|config| ["Sugento", "Sugento-dev"].map(|name| config.join(name)));
+    for real in own {
+        if std::fs::canonicalize(&real).is_ok_and(|real| real == wanted) || real == wanted {
+            return Err("that is the app's real data folder".into());
+        }
+    }
+    std::fs::create_dir_all(&wanted).map_err(|e| format!("create: {e}"))?;
+    // Again after it exists: it must still be itself.
+    match std::fs::canonicalize(&wanted) {
+        Ok(now) if now == wanted => Ok(wanted),
+        _ => Err("the folder resolves somewhere else".into()),
+    }
 }
