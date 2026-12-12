@@ -365,10 +365,6 @@ fn main() -> iced::Result {
     if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
-    #[cfg(debug_assertions)]
-    if let Some(code) = smoke::mail_once(&std::env::args().collect::<Vec<_>>()) {
-        std::process::exit(code);
-    }
     update::tidy();
     // `sugento --path` prints where the app looks for git, gh and the
     // coding tools: for finding out why a tool shows as missing.
