@@ -3524,6 +3524,7 @@ impl App {
                 });
                 if let (Some(path), Some(root)) = (path, managed_seed::root()) {
                     // Stops a running build first; it can never put the seed back.
+                    managed_seed::set_allowed(&path, false);
                     let stopped = managed_seed::switch_off(&path);
                     std::thread::spawn(move || managed_seed::delete_after(&path, &root, stopped));
                 }
@@ -3549,6 +3550,7 @@ impl App {
                     }
                 });
                 if let Some((path, workers)) = found {
+                    managed_seed::set_allowed(&path, true);
                     managed_seed::kick(path, workers);
                 }
                 task
@@ -4171,6 +4173,14 @@ impl App {
     /// Looks at the app seed of every repo that allowed one. Each look is a
     /// background thread that mostly ends at once (see `managed_seed::due`).
     fn kick_managed_seeds(&self) {
+        managed_seed::sync_allowed(
+            self.state
+                .projects
+                .iter()
+                .flat_map(|p| &p.repos)
+                .filter(|r| r.managed_seed)
+                .map(|r| r.path.as_path()),
+        );
         for project in &self.state.projects {
             let workers: Vec<PathBuf> = project.cards.iter().map(|c| c.worktree.clone()).collect();
             for repo in project.repos.iter().filter(|r| r.managed_seed) {

@@ -130,11 +130,14 @@ pub fn consent(repo: &Path, root: &Path) -> Option<Consent> {
     if commands.is_empty() {
         return None;
     }
-    let known = folder_bytes(&repo.join("target"), 200_000);
+    let (known, whole) =
+        folder_bytes_until(&repo.join("target"), Some(std::time::Instant::now() + LOOK));
     let disk = if known > 0 {
         format!(
-            "about {} (the size of this repo's target folder now)",
-            gb(known)
+            "{} {} (the size of this repo's target folder now{})",
+            if whole { "about" } else { "at least" },
+            gb(known),
+            if whole { "" } else { ", a quick look" }
         )
     } else {
         "unknown until the first build; a Rust build is often 1 to 10 GB".to_owned()
@@ -154,20 +157,18 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// Total size of the files below `dir`, links not followed, looking at no
-/// more than `limit` entries.
-fn folder_bytes(dir: &Path, limit: usize) -> u64 {
+/// Total size of the files below `dir`, links not followed. With a
+/// `deadline` it stops there; the flag says the walk was whole.
+fn folder_bytes_until(dir: &Path, deadline: Option<std::time::Instant>) -> (u64, bool) {
     let mut total = 0;
-    let mut seen = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&next) else {
             continue;
         };
         for entry in entries.flatten() {
-            seen += 1;
-            if seen > limit {
-                return total;
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return (total, false);
             }
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
                 continue;
@@ -179,8 +180,12 @@ fn folder_bytes(dir: &Path, limit: usize) -> u64 {
             }
         }
     }
-    total
+    (total, true)
 }
+
+/// The most time the consent box spends looking at the disk (it runs when
+/// the user clicks, on the UI thread).
+const LOOK: Duration = Duration::from_millis(50);
 
 fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
@@ -355,6 +360,9 @@ pub struct Machine {
     pub margin: u64,
     pub on_battery: fn() -> bool,
     pub now: fn() -> u64,
+    /// Is the repo's app seed allowed right now? Asked again right before the
+    /// swap, never taken from a copy made at the start.
+    pub allowed: fn(&Path) -> bool,
 }
 
 impl Machine {
@@ -364,8 +372,37 @@ impl Machine {
             margin: crate::seed::MARGIN,
             on_battery,
             now: now_secs,
+            allowed,
         }
     }
+}
+
+/// The repos whose app seed is allowed now, by id. The app keeps it equal to
+/// its saved settings (`sync_allowed`, and on every switch); background
+/// threads read it, so they never act on a stale copy.
+static ALLOWED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn allowed_list() -> std::sync::MutexGuard<'static, Vec<String>> {
+    ALLOWED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_allowed(repo: &Path, on: bool) {
+    let id = repo_id(repo);
+    let mut list = allowed_list();
+    list.retain(|i| *i != id);
+    if on {
+        list.push(id);
+    }
+}
+
+/// Makes the list exactly these repos.
+pub fn sync_allowed<'a>(repos: impl Iterator<Item = &'a Path>) {
+    *allowed_list() = repos.map(repo_id).collect();
+}
+
+pub fn allowed(repo: &Path) -> bool {
+    let id = repo_id(repo);
+    allowed_list().contains(&id)
 }
 
 /// True when the computer runs on its battery. Unknown counts as plugged in.
@@ -524,6 +561,9 @@ pub fn refresh(
     if commands.is_empty() {
         return Report::NotDue;
     }
+    if !(machine.allowed)(repo) {
+        return Report::Skipped("managed seed: skipped, it is switched off".into());
+    }
     let folder = seed_folder(root, repo);
     if let Err(why) = check_folder(repo, &folder, workers) {
         return Report::Skipped(format!("managed seed: skipped, {why}"));
@@ -605,11 +645,11 @@ pub fn refresh(
     if let Err(e) = build(&next, &commands, cancel) {
         return fail(e);
     }
-    let bytes = folder_bytes(&next.join("target"), usize::MAX);
+    let bytes = folder_bytes_until(&next.join("target"), None).0;
     if bytes > CAP {
         return fail(format!("it is {} and the cap is {}", gb(bytes), gb(CAP)));
     }
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) || !(machine.allowed)(repo) {
         return fail("the app seed was switched off".to_owned());
     }
     // Swap. The old seed is set aside, not deleted, and is put back if the
@@ -806,8 +846,10 @@ pub fn run_build(cwd: &Path, commands: &[Vec<String>], cancel: &AtomicBool) -> R
             .env_remove("SUGENTO_TOKEN")
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("CARGO_BUILD_TARGET_DIR")
+            // The seed's own target folder, whatever the repo's cargo config
+            // says: an environment variable beats `build.target-dir`.
+            .env("CARGO_TARGET_DIR", cwd.join("target"))
+            .env("CARGO_BUILD_TARGET_DIR", cwd.join("target"))
             .env("GIT_TERMINAL_PROMPT", "0")
             .envs(crate::runner::build_cache::vars(cwd));
         low_priority(&mut command);
@@ -905,6 +947,10 @@ fn low_priority(command: &mut std::process::Command) {
 
 /// Starts one try in the background and returns at once. Logs one line.
 pub fn kick(repo: PathBuf, workers: Vec<PathBuf>) {
+    // The repo's setting as it is now, not as a caller saw it earlier.
+    if !allowed(&repo) {
+        return;
+    }
     let Some(root) = root() else { return };
     let Some(cancel) = claim(&repo_id(&repo)) else {
         return;

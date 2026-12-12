@@ -92,6 +92,9 @@ fn plenty(_: &Path) -> Option<u64> {
 fn little(_: &Path) -> Option<u64> {
     Some(100)
 }
+fn yes(_: &Path) -> bool {
+    true
+}
 fn plugged() -> bool {
     false
 }
@@ -108,6 +111,7 @@ fn machine() -> Machine {
         margin: 0,
         on_battery: plugged,
         now: clock,
+        allowed: yes,
     }
 }
 
@@ -895,4 +899,150 @@ fn a_slow_delete_never_holds_up_a_build_start_of_another_repo() {
     // After the delete the repo can build again.
     let again = claim(&mine).unwrap();
     running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &again));
+}
+
+static FLIP: AtomicBool = AtomicBool::new(true);
+
+fn flipped(_: &Path) -> bool {
+    FLIP.load(Ordering::Relaxed)
+}
+
+#[test]
+fn the_build_never_sends_its_output_to_a_folder_the_repo_config_names() {
+    let _turn = turn();
+    let t = Temp::new("target-dir");
+    let project = t.0.join("proj");
+    fs::create_dir_all(project.join(".cargo")).unwrap();
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let elsewhere = t.0.join("elsewhere");
+    fs::write(
+        project.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = {:?}\n", elsewhere.to_string_lossy()),
+    )
+    .unwrap();
+    // The caller's own environment must not matter either.
+    let cancel = AtomicBool::new(false);
+    let commands = vec![vec![
+        "cargo".to_owned(),
+        "build".to_owned(),
+        "--offline".to_owned(),
+    ]];
+    run_build(&project, &commands, &cancel).unwrap();
+    assert!(
+        project.join("target").is_dir(),
+        "no target in the seed folder"
+    );
+    assert!(
+        !elsewhere.exists(),
+        "the repo config sent the output elsewhere"
+    );
+}
+
+#[test]
+fn the_current_setting_is_asked_before_the_start_and_before_the_swap() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("allowed");
+    // Off just before the start: nothing is made.
+    FLIP.store(false, Ordering::Relaxed);
+    let m = Machine {
+        allowed: flipped,
+        ..machine()
+    };
+    match go(&repo, &seeds, &m, &fake) {
+        Report::Skipped(line) => assert!(line.contains("switched off"), "{line}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!seed_folder(&seeds, &repo).exists());
+    // Off while the build runs: no swap, no marker, nothing left.
+    FLIP.store(true, Ordering::Relaxed);
+    let build = |cwd: &Path, c: &[Vec<String>], cancel: &AtomicBool| {
+        fake(cwd, c, cancel).unwrap();
+        FLIP.store(false, Ordering::Relaxed);
+        Ok(())
+    };
+    let report = go(&repo, &seeds, &m, &build);
+    assert!(matches!(report, Report::Failed(_)), "{report:?}");
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+    assert!(!seed_folder(&seeds, &repo).join("current").exists());
+    assert!(!seed_folder(&seeds, &repo).join("next").exists());
+    FLIP.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn a_kick_for_a_repo_that_is_off_now_starts_nothing() {
+    let (_t, repo, _seeds) = layout("kick-off");
+    set_allowed(&repo, true);
+    set_allowed(&repo, false);
+    kick(repo.clone(), Vec::new());
+    assert!(!running().iter().any(|(i, _)| *i == repo_id(&repo)));
+}
+
+#[test]
+fn the_app_seed_wins_over_the_main_checkout_and_no_seed_means_no_copy() {
+    let _turn = turn();
+    let (t, repo, seeds) = layout("order");
+    let worker = t.0.join(".sugento-worktrees/w-new");
+    fs::create_dir_all(&worker).unwrap();
+    // The main checkout has its own, newer-looking target.
+    fs::create_dir_all(repo.join("target")).unwrap();
+    fs::write(repo.join("target/who.txt"), "main checkout").unwrap();
+    let env = crate::seed::Env {
+        free_bytes: plenty,
+        margin: 0,
+        deadline: std::time::Instant::now() + Duration::from_secs(60),
+        quiet: Duration::from_secs(0),
+        cancel: std::sync::Arc::new(AtomicBool::new(false)),
+    };
+    let want = [("target".to_owned(), true)];
+    // Not finished: one line, and the main checkout is NOT used instead.
+    let lines = crate::seed::run_with(&repo, &worker, &want, false, Some(&seeds), &env);
+    assert!(
+        lines.iter().any(|l| l.contains("not finished")),
+        "{lines:?}"
+    );
+    assert!(!worker.join("target").exists());
+    // Finished: the app seed is the source.
+    let build = |cwd: &Path, _: &[Vec<String>], _: &AtomicBool| {
+        fs::create_dir_all(cwd.join("target")).unwrap();
+        fs::write(cwd.join("target/who.txt"), "app seed").unwrap();
+        Ok(())
+    };
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &build),
+        Report::Built(_)
+    ));
+    let lines = crate::seed::run_with(&repo, &worker, &want, false, Some(&seeds), &env);
+    assert!(lines.iter().any(|l| l.contains("done")), "{lines:?}");
+    assert_eq!(
+        fs::read_to_string(worker.join("target/who.txt")).unwrap(),
+        "app seed"
+    );
+}
+
+#[test]
+fn the_consent_box_looks_at_the_disk_for_a_moment_only() {
+    let t = Temp::new("look");
+    for i in 0..50 {
+        fs::write(t.0.join(format!("f{i}")), "x").unwrap();
+    }
+    // A deadline already passed: it gives up at once and says it is partial.
+    let (bytes, whole) = folder_bytes_until(&t.0, Some(std::time::Instant::now()));
+    assert!(!whole && bytes < 50);
+    let (bytes, whole) = folder_bytes_until(&t.0, None);
+    assert!(whole && bytes == 50);
+    // And the real consent call is quick on a large folder.
+    let (_t, repo, seeds) = layout("look-consent");
+    fs::create_dir_all(repo.join("target")).unwrap();
+    for i in 0..3000 {
+        fs::write(repo.join(format!("target/f{i}")), "x").unwrap();
+    }
+    let began = std::time::Instant::now();
+    assert!(consent(&repo, &seeds).is_some());
+    assert!(began.elapsed() < Duration::from_millis(500));
 }

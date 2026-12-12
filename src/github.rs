@@ -80,7 +80,7 @@ pub async fn add_worktree(
         });
     }
     // The worker starts now; the copy runs on its own, in the background.
-    if seed.managed {
+    if seed.managed && crate::managed_seed::allowed(&repo) {
         // Maybe time for a new build of main; it never makes the worker wait.
         crate::managed_seed::kick(repo.clone(), Vec::new());
     }
@@ -112,7 +112,9 @@ async fn seed_new_folder(
         checked.push((rel, ignored));
     }
     let env = crate::seed::Env::real();
-    let managed = seed.managed.then(crate::managed_seed::root).flatten();
+    let managed = (seed.managed && crate::managed_seed::allowed(&repo))
+        .then(crate::managed_seed::root)
+        .flatten();
     crate::seed::start_with(
         repo,
         worktree,

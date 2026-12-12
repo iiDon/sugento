@@ -696,9 +696,16 @@ pub fn run_with(
         {
             return vec!["seed: skipped, the worker folder is the app seed's folder".to_owned()];
         }
+        // With the app seed on, the main checkout is never a source (it holds
+        // the user's own edits and builds); the finished app seed is, and other
+        // worker folders only when the user opted in to them.
+        places.retain(|p| !same_folder(p, repo));
         match crate::managed_seed::finished_source(repo, root, &[worktree.to_path_buf()]) {
             Some((current, _)) => places.push(current),
             None => lines.push("seed: the app seed is not finished, skipped it".to_owned()),
+        }
+        if places.is_empty() {
+            return lines;
         }
     }
     for (rel, is_ignored) in ignored {
