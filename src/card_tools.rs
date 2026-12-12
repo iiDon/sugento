@@ -73,6 +73,8 @@ pub struct Marks {
     pub history: Vec<Entry>,
     /// The user put it away: off the board, still found in the archive.
     pub archived: bool,
+    /// Which `spawn` call started the card, so a replay after a restart finds it.
+    pub spawn: Option<u64>,
 }
 
 /// Data saved by an earlier version marked the cancel of an ended card on the
@@ -510,6 +512,53 @@ mod tests {
         assert!(!card(&p, id).closed);
         reopen(&mut p, lead, id, None, "needed after all").unwrap();
         assert!(!p.queue.iter().any(|i| i.issue == issue && i.cancelled));
+    }
+
+    #[test]
+    fn a_missing_folder_never_sets_needs_user() {
+        let (mut p, id, worker, _) = team();
+        let folder = std::path::PathBuf::from("gone");
+        let opened = p.cards.iter_mut().find(|c| c.id == id).unwrap();
+        (opened.worktree, opened.finished, opened.pr) = (folder.clone(), Some(false), None);
+        opened.needs_user = true;
+        p.agent_mut(worker).unwrap().ready = true;
+        let seen = [(folder, crate::status::Seen::Missing)].into();
+        let mut missing = Default::default();
+        crate::status::check_folders(&mut p, &seen, &mut missing, 1000);
+        crate::status::check_folders(&mut p, &seen, &mut missing, 5000);
+        p.refresh_cards();
+        let card = card(&p, id);
+        assert!(card.closed && !card.needs_user);
+        assert_ne!(card.kind, Kind::NeedsYou);
+    }
+
+    #[test]
+    fn a_lead_cancels_only_its_own_workers_and_the_chief_any() {
+        let (mut p, id, worker, lead) = team();
+        let other = p
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Lead { repo } if repo != card(&p, id).repo))
+            .unwrap()
+            .id;
+        let why = finish(&mut p, other, id, Outcome::Cancelled, None, "x").unwrap_err();
+        assert!(why.contains("another repo"), "{why}");
+        assert!(card(&p, id).marks.ended.is_none());
+        // The own lead cancels; the worker's turn is cleared and stays idle.
+        p.agent_mut(worker).unwrap().busy = true;
+        assert_eq!(
+            finish(&mut p, lead, id, Outcome::Cancelled, None, "x"),
+            Ok(worker)
+        );
+        let agent = p.agent(worker).unwrap();
+        assert!(!agent.busy && agent.inbox.is_empty());
+        // A user stop wins: the cancelled worker cannot be reopened.
+        p.agent_mut(worker).unwrap().stopped_by_user = true;
+        let why = reopen(&mut p, lead, id, None, "again").unwrap_err();
+        assert!(why.contains("only the user"), "{why}");
+        let chief = p.chief().unwrap().id;
+        let (mut q, id, _, _) = team();
+        assert!(finish(&mut q, chief, id, Outcome::Cancelled, None, "x").is_ok());
     }
 
     #[test]

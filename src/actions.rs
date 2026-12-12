@@ -165,6 +165,9 @@ pub enum Action {
         card: Option<u64>,
         links: Vec<Link>,
     },
+    /// One short message the user may send next; shown as ghost text in the
+    /// empty message box, and Tab accepts it. Empty clears it.
+    Suggest { text: String },
     /// The one plain line under a card's title. Empty clears it.
     SetStatusLine {
         #[serde(default)]
@@ -265,6 +268,7 @@ fn label(action: &Action) -> String {
         Action::SetNote(..) => "set note".into(),
         Action::SetEmoji(..) => "set emoji".into(),
         Action::SetAccent(..) => "set accent".into(),
+        Action::Suggest { .. } => "suggested a reply".into(),
     }
 }
 

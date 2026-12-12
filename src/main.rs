@@ -4142,6 +4142,14 @@ impl App {
                 }
                 self.images.clear();
                 self.input.clear();
+                if let Some(agent) = self
+                    .state
+                    .current
+                    .and_then(|i| self.state.projects.get_mut(i))
+                    .and_then(|p| p.agent_mut(id))
+                {
+                    agent.suggestion = None;
+                }
                 if let Some(id) = self.selected {
                     self.chat_rows.show_mine(id);
                 }
@@ -4199,6 +4207,7 @@ impl App {
             return Task::none();
         };
         agent.hold(text, thread, paths);
+        agent.suggestion = None;
         self.images.clear();
         self.input.clear();
         self.editor = iced::widget::text_editor::Content::new();
@@ -4788,12 +4797,15 @@ impl App {
         model: Option<String>,
         issue: Option<u64>,
     ) -> Task<Message> {
+        let print = outbox::spawn_print(&title, &task, branch.as_deref(), issue);
         let project = &mut self.state.projects[pi];
         let before = project.cards.len();
         let worktree = spawn_worker(project, pi, lead, repo, title, task, branch, model, issue);
         if project.cards.len() > before
-            && let Some(card) = project.cards.last().map(|c| c.id)
+            && let Some(card) = project.cards.last_mut()
         {
+            card.marks.spawn = Some(print);
+            let card = card.id;
             if let Some(issue) = issue {
                 queue::started(project, repo, issue, card);
             }
@@ -4974,6 +4986,8 @@ impl App {
             agent.in_flight = true;
             agent.turn_thread = agent.reply_thread;
             agent.cut_thread = agent.turn_thread;
+            // A new turn proposes again, or the box has no suggestion.
+            agent.suggestion = None;
             // Started by a message of the user, or only by mail?
             let mark = agent.turn_mark;
             // A resend is the same turn again: it keeps its starter.
@@ -5646,6 +5660,11 @@ impl App {
                 ask_user(project, from, &text, options);
                 route_to_card(project, from, &shown);
             }
+            Action::Suggest { text } => {
+                let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
+                let one_line: String = card_design::clean(&text).chars().take(200).collect();
+                agent.suggestion = (!one_line.is_empty()).then_some((agent.turn_thread, one_line));
+            }
             Action::StatusReport(report) => {
                 let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
                 status_card::add(agent, report, model::now())?;
@@ -5711,8 +5730,8 @@ impl App {
                 if let Some(note) = issue.and_then(|n| queue::broken_note(project, repo, n)) {
                     return Err(note.into());
                 }
-                if let Some(card) = issue.and_then(|n| queue::live_card(project, repo, n)) {
-                    return Err(queue::taken_note(project, card).into());
+                if let Some(note) = issue.and_then(|n| queue::spawn_refusal(project, repo, n)) {
+                    return Err(note.into());
                 }
                 let task = self.start_worker(pi, from, repo, title, task, branch, model, issue);
                 return Ok(Applied(Some(task)));
@@ -7904,6 +7923,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_suggest_action_makes_one_short_line_for_the_turns_thread() {
+        let (mut app, _, worker) = merged_app();
+        let long = format!("Line one\n\u{202e}line two {}", "x".repeat(300));
+        let suggest = |text: &str| Action::Suggest { text: text.into() };
+        let _ = app.apply_actions(0, worker, vec![suggest(&long)]);
+        let agent = app.state.projects[0].agent(worker).unwrap();
+        let (thread, words) = agent.suggestion.clone().expect("a suggestion");
+        assert_eq!(thread, agent.turn_thread);
+        assert!(!words.contains('\n') && !words.contains('\u{202e}'));
+        assert!(words.starts_with("Line one line two"));
+        assert_eq!(words.chars().count(), 200);
+        // Empty text clears it.
+        let _ = app.apply_actions(0, worker, vec![suggest("  ")]);
+        assert!(
+            app.state.projects[0]
+                .agent(worker)
+                .unwrap()
+                .suggestion
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_suggested_column_is_only_mail_from_a_lead() {
         let (mut app, _, worker) = merged_app();
         let project = &mut app.state.projects[0];
@@ -8321,6 +8363,64 @@ pub(crate) mod tests {
         );
         // The old attempt can no longer finish the task.
         assert!(queue::stale(project, card));
+    }
+
+    #[test]
+    fn spawn_is_refused_for_a_queued_or_held_issue_and_names_the_holder() {
+        let mut app = queue_app(0);
+        // Waiting in the queue: the lead is named.
+        let why = queue::spawn_refusal(&app.state.projects[0], 0, 7).unwrap();
+        assert!(why.contains("already queued by"), "{why}");
+        assert!(queue::spawn_refusal(&app.state.projects[0], 0, 8).is_none());
+        // Held by a worker: the worker is named.
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        let worker = project.agent(project.cards[0].worker).unwrap().name.clone();
+        let why = queue::spawn_refusal(project, 0, 7).unwrap();
+        assert!(why.contains(&worker), "{why}");
+        // A cancelled task frees the issue again.
+        let project = &mut app.state.projects[0];
+        project.cards[0].marks.ended = Some(card_tools::Ended {
+            outcome: card_tools::Outcome::Cancelled,
+            summary: "x".to_owned(),
+            column: 0,
+            cancelled_issue: false,
+        });
+        assert!(queue::spawn_refusal(project, 0, 7).is_none());
+    }
+
+    #[test]
+    fn spawn_refusal_covers_an_idle_holder_but_not_another_repo_or_a_merged_card() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let worker = project.cards[0].worker;
+        // Idle: not busy, nothing to do, still holds the issue.
+        project.agent_mut(worker).unwrap().busy = false;
+        assert!(queue::spawn_refusal(project, 0, 7).is_some());
+        // The same number in another repo is a different issue.
+        assert!(queue::spawn_refusal(project, 1, 7).is_none());
+        // A merged card no longer holds it.
+        project.cards[0].merged = true;
+        assert!(queue::spawn_refusal(project, 0, 7).is_none());
+    }
+
+    #[test]
+    fn cancelling_halts_the_running_turn_of_the_worker() {
+        let (mut app, card, worker) = merged_app();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        app.state.projects[0].deliver(worker, "user", "go");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, worker)));
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Cancelled,
+            column: None,
+            summary: "not needed".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        assert!(!app.turns.contains_key(&(0, worker)));
+        assert!(!app.state.projects[0].agent(worker).unwrap().busy);
     }
 
     #[test]

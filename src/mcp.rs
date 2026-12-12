@@ -547,7 +547,7 @@ impl Tool {
                 json!(["card", "reason"]),
             ),
             Tool::Spawn => (
-                "Start a worker on one task now. Refused when the issue already has a running or queued worker.",
+                "Start a worker on one task now. Refused when the issue already has a running or idle worker or a queued task; the refusal names who holds it.",
                 json!({
                     "title": {"type": "string"},
                     "task": {"type": "string", "description": "What the worker must do."},
