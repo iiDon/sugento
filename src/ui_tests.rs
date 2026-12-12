@@ -2971,3 +2971,99 @@ fn a_cards_status_line_shows_on_the_board() {
     });
     assert!(shown, "the status line is not on the board");
 }
+
+// ---- Ended cards: the outcome word and summary, the fold (issue #160) ----
+
+/// Ends `n` cards of the first repo, newest last, each with its own summary.
+fn ended_board(n: u64) -> App {
+    use crate::card_tools::{Ended, Outcome};
+    let mut app = demo_app();
+    let project = &mut app.state.projects[0];
+    let done = project.column_of(model::Kind::Shipped).unwrap().id;
+    let mut card = project.cards[0].clone();
+    project.cards.clear();
+    let outcomes = [Outcome::Success, Outcome::Cancelled, Outcome::Failed];
+    for i in 0..n {
+        let outcome = outcomes[i as usize % 3];
+        card.id = i + 1;
+        card.updated = i + 1;
+        card.title = format!("Task {}", i + 1);
+        card.kind = model::Kind::Shipped;
+        card.label = format!("summary {}", i + 1);
+        card.marks.ended = Some(Ended {
+            outcome,
+            summary: card.label.clone(),
+            column: done,
+            cancelled_issue: false,
+        });
+        project.cards.push(card.clone());
+    }
+    app
+}
+
+#[test]
+fn an_ended_card_shows_its_outcome_word_and_summary() {
+    let mut app = ended_board(3);
+    let mut seen = Vec::new();
+    interact(&mut app, |screen| {
+        for words in [
+            "Success",
+            "Cancelled",
+            "Failed",
+            "summary 1",
+            "summary 2",
+            "summary 3",
+        ] {
+            seen.push((words, screen.find(words).is_ok()));
+        }
+    });
+    for (words, found) in seen {
+        assert!(found, "{words} is not on the board");
+    }
+}
+
+#[test]
+fn the_done_column_folds_older_ended_cards_and_a_click_opens_them() {
+    let mut app = ended_board(7);
+    let mut state = Vec::new();
+    interact_sized(&mut app, iced::Size::new(1400.0, 3000.0), |screen| {
+        state.push(screen.find("Show 2 older").is_ok());
+        state.push(screen.find("summary 7").is_ok());
+        state.push(screen.find("summary 1").is_ok());
+        screen.click("Show 2 older").expect("the fold button");
+    });
+    assert_eq!(state, [true, true, false]);
+    let mut open = Vec::new();
+    interact_sized(&mut app, iced::Size::new(1400.0, 3000.0), |screen| {
+        open.push(screen.find("Hide older").is_ok());
+        open.push(screen.find("summary 1").is_ok());
+    });
+    assert_eq!(open, [true, true]);
+}
+
+/// Saves the done column as images when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn ended_cards_images() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let size = iced::Size::new(1900.0, 1700.0);
+    for (name, cards, open) in [
+        ("outcomes", 3, false),
+        ("folded", 7, false),
+        ("opened", 7, true),
+    ] {
+        let mut app = ended_board(cards);
+        if open {
+            let done = app.state.projects[0]
+                .column_of(model::Kind::Shipped)
+                .unwrap()
+                .id;
+            let _ = app.update(Message::ToggleOlder(done));
+        }
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    }
+}
