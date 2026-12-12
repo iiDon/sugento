@@ -24,6 +24,7 @@ pub const LINK_CHARS: usize = 30;
 pub const URL_CHARS: usize = 300;
 /// A card shows a link's host whole, so it must fit one line.
 pub const MAX_HOST: usize = 36;
+pub const MAX_LINE_WORDS: usize = 10;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -100,12 +101,14 @@ pub enum Accent {
     Pink,
 }
 
-/// Whether an action only changes the steps on a card.
+/// Whether an action only changes the design of a card: its steps or its
+/// status line.
 pub fn is_step(action: &Action) -> bool {
     matches!(
         action,
         Action::SetSteps { .. }
             | Action::UpdateStep { .. }
+            | Action::SetStatusLine { .. }
             | Action::SetBadges { .. }
             | Action::SetFields { .. }
             | Action::SetLinks { .. }
@@ -122,6 +125,7 @@ pub fn apply(project: &mut Project, from: AgentId, action: &Action) -> Result<()
         Action::SetBadges { card, badges } => set_badges(project, from, *card, badges),
         Action::SetFields { card, fields } => set_fields(project, from, *card, fields),
         Action::SetLinks { card, links } => set_links(project, from, *card, links),
+        Action::SetStatusLine { card, text } => set_status_line(project, from, *card, text),
         _ => Ok(()),
     }
 }
@@ -263,6 +267,24 @@ pub fn link_host(url: &str) -> Option<String> {
     // A port is allowed; show the name without it.
     let name = rest[..end].split(':').next().unwrap_or_default();
     (!name.is_empty()).then(|| name.to_ascii_lowercase())
+}
+
+/// Sets the plain line under a card's title. Empty text clears it.
+pub fn set_status_line(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    text: &str,
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    let text = clean(text);
+    if text.chars().count() > MAX_CHARS || text.split_whitespace().count() > MAX_LINE_WORDS {
+        return Err(format!(
+            "The status line is too long: at most {MAX_LINE_WORDS} words and {MAX_CHARS} characters. Nothing changed."
+        ));
+    }
+    card.design.status_line = text;
+    Ok(())
 }
 
 /// Replaces the steps of a card. An empty list removes them.
@@ -575,6 +597,30 @@ mod tests {
     }
 
     #[test]
+    fn the_status_line_is_cleaned_limited_and_owned() {
+        let mut t = team();
+        let p = &mut t.project;
+        set_status_line(p, t.worker, None, " Tests \u{202E}\n  running ").unwrap();
+        let line = |p: &Project, id| {
+            p.cards
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .design
+                .status_line
+                .clone()
+        };
+        assert_eq!(line(p, t.card), "Tests running");
+        let long = "x".repeat(MAX_CHARS + 1);
+        assert!(set_status_line(p, t.worker, None, &long).is_err());
+        assert_eq!(line(p, t.card), "Tests running");
+        assert!(set_status_line(p, t.other_lead, Some(t.card), "no").is_err());
+        assert!(set_status_line(p, t.worker, None, "a b c d e f g h i j k").is_err());
+        assert!(set_status_line(p, t.lead, Some(t.card), "").is_ok());
+        assert_eq!(line(p, t.card), "");
+    }
+
+    #[test]
     fn limits_are_refused_and_change_nothing() {
         let mut t = team();
         let p = &mut t.project;
@@ -762,6 +808,7 @@ mod tests {
         let card: Card = serde_json::from_value(saved).unwrap();
         assert_eq!(card.design.steps, [step("a")]);
         assert!(card.design.badges.is_empty() && card.design.links.is_empty());
+        assert_eq!(card.design.status_line, "");
     }
 
     fn badge(text: &str) -> Badge {
@@ -893,5 +940,28 @@ mod tests {
         let why = set_badges(p, t.chief, Some(9999), &one).unwrap_err();
         assert!(why.contains("no card"), "{why}");
         assert!(set_badges(p, 9999, Some(t.card), &one).is_err());
+    }
+
+    #[test]
+    fn a_working_card_never_looks_stuck() {
+        let t = team();
+        let mut card = t.project.cards[0].clone();
+        let mut agent = t.project.agent(t.worker).unwrap().clone();
+        card.design.steps.clear();
+        card.merged = false;
+        card.closed = false;
+        agent.busy = true;
+        agent.stopped_by_user = false;
+        agent.heard = 1000;
+        // With steps: the card says which step it is on.
+        card.design.steps = vec![step("Reading the code"), step("Building")];
+        card.design.steps[0].state = StepState::Doing;
+        assert_eq!(current(&card.design.steps), "Step 1 of 2: Reading the code");
+        // Without steps: the latest activity is shown.
+        agent.activity = "Edited ui.rs".to_owned();
+        assert_eq!(activity(&agent).as_deref(), Some("Edited ui.rs"));
+        // Before 10 quiet minutes nothing is said; after, it says so.
+        assert_eq!(quiet_for(&card, &agent, 1000 + QUIET_AFTER - 1), None);
+        assert!(quiet_for(&card, &agent, 1000 + QUIET_AFTER).is_some());
     }
 }

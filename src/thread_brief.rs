@@ -191,7 +191,13 @@ pub fn take(project: &mut Project, index: usize) -> (Vec<String>, Vec<String>) {
     let of = |text: &String| thread_of(project_ref, agent, text);
     // The thread whose mail is oldest goes first, so a busy card thread cannot
     // keep General waiting (nor the other way round).
-    let target = agent.inbox.front().map_or(Thread::General, of);
+    // An automatic resend is the same turn again: the thread of the turn that
+    // just ended, even when only notes are left to send.
+    let target = if agent.resume.resent {
+        agent.turn_thread
+    } else {
+        agent.inbox.front().map_or(Thread::General, of)
+    };
     let (mine, rest): (Vec<String>, Vec<String>) =
         agent.notes.iter().cloned().partition(|n| of(n) == target);
     let (mail, rest_mail): (Vec<String>, Vec<String>) =

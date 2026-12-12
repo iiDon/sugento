@@ -65,6 +65,9 @@ pub enum RunEvent {
     /// The token count the tool reported. `running_total` says it covers the
     /// whole chat, not only this turn.
     Usage { tokens: Tokens, running_total: bool },
+    /// Claude's `result` line said `num_turns: 0` with no text: after a
+    /// `--resume` the prompt was dropped. The app decides whether to resend.
+    Empty,
     /// The turn ended. `error` is set when it failed.
     Finished { error: Option<String> },
 }
@@ -663,6 +666,14 @@ fn read_line(line: &str, running: &mut Running) {
     }
 }
 
+/// A successful `result` that ran no turn and said nothing.
+fn is_empty_result(value: &Value) -> bool {
+    value["type"] == "result"
+        && value["is_error"] != true
+        && value["num_turns"].as_u64() == Some(0)
+        && value["result"].as_str().is_none_or(|t| t.trim().is_empty())
+}
+
 fn read_claude(
     line: &str,
     value: &Value,
@@ -681,6 +692,9 @@ fn read_claude(
                 .any(|s| s["name"] == mcp::NAME && s["status"] == "connected")
         });
         pending.push_back(RunEvent::Tools(connected));
+    }
+    if is_empty_result(value) {
+        pending.push_back(RunEvent::Empty);
     }
     if let Some(tokens) = metrics::claude_usage(value) {
         pending.push_back(RunEvent::Usage {
@@ -1413,6 +1427,38 @@ mod tests {
             }
         }
         (pending.into(), error)
+    }
+
+    #[test]
+    fn only_a_result_with_no_turns_and_no_text_is_empty() {
+        let empty = |line: &str| {
+            claude_events(&[line])
+                .0
+                .iter()
+                .any(|e| matches!(e, RunEvent::Empty))
+        };
+        assert!(empty(
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","session_id":"s1"}"#
+        ));
+        assert!(empty(
+            r#"{"type":"result","is_error":false,"num_turns":0,"session_id":"s1"}"#
+        ));
+        // A normal turn, a turn with text, an error and an older tool are not.
+        assert!(!empty(
+            r#"{"type":"result","is_error":false,"num_turns":1,"result":"","session_id":"s1"}"#
+        ));
+        assert!(!empty(
+            r#"{"type":"result","is_error":false,"num_turns":0,"result":"hi","session_id":"s1"}"#
+        ));
+        assert!(!empty(
+            r#"{"type":"result","is_error":true,"num_turns":0,"result":"","session_id":"s1"}"#
+        ));
+        assert!(!empty(
+            r#"{"type":"result","is_error":false,"result":"","session_id":"s1"}"#
+        ));
+        assert!(!empty(
+            r#"{"type":"system","subtype":"init","num_turns":0}"#
+        ));
     }
 
     #[test]

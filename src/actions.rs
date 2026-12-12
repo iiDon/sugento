@@ -165,6 +165,12 @@ pub enum Action {
         card: Option<u64>,
         links: Vec<Link>,
     },
+    /// The one plain line under a card's title. Empty clears it.
+    SetStatusLine {
+        #[serde(default)]
+        card: Option<u64>,
+        text: String,
+    },
 }
 
 /// What an action did, as a short chip under the reply.
@@ -197,6 +203,7 @@ fn label(action: &Action) -> String {
         Action::SetBadges { .. } => "set badges".into(),
         Action::SetFields { .. } => "set fields".into(),
         Action::SetLinks { .. } => "set links".into(),
+        Action::SetStatusLine { .. } => "set status".into(),
     }
 }
 
