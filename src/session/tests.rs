@@ -115,6 +115,21 @@ fn fake_claude() {
             answer(&mut out, &steer, true);
             continue;
         }
+        if prompt.contains("pause") {
+            // Takes the steer, then says nothing for longer than the limit.
+            echo_line(&mut out, &steer);
+            std::thread::sleep(Duration::from_millis(6500));
+            answer(&mut out, &format!("{prompt} + {steer}"), false);
+            continue;
+        }
+        if prompt.contains("stray") {
+            // Answers without the steer; the steer is echoed and run later.
+            answer(&mut out, &prompt, false);
+            std::thread::sleep(Duration::from_millis(800));
+            echo_line(&mut out, &steer);
+            answer(&mut out, &steer, false);
+            continue;
+        }
         if prompt.contains("noecho") {
             // The steer is taken but never echoed back (as when two are merged).
             answer(&mut out, &format!("{prompt} + {steer}"), false);
@@ -756,6 +771,72 @@ fn a_steer_that_is_never_echoed_ends_the_turn_and_comes_back_once() {
         assert!(live.take_steers().is_empty(), "never twice");
         let next = texts(&one(&live, "next").await);
         assert!(next[0].ends_with("next"), "{next:?}");
+        live.halt();
+    });
+}
+
+#[test]
+fn a_taken_steer_leaves_no_limit_running_while_the_agent_answers_it() {
+    use token::{fixture, owner, role, who};
+    runtime().block_on(async {
+        let f = fixture("pause", 0);
+        f.live
+            .send("slow pause", true, Some((owner(1), role())))
+            .unwrap();
+        until_busy(&f.live).await;
+        f.live.steer("and this", true).unwrap();
+        let events = tokio::spawn({
+            let live = f.live.clone();
+            async move { live.events().collect::<Vec<_>>().await }
+        });
+        // Well past the 5 s limit: still the same turn, the token still bound.
+        tokio::time::sleep(Duration::from_millis(6000)).await;
+        assert!(!events.is_finished(), "the turn ended during the silence");
+        assert_eq!(who(&f), Some(1));
+        let events = tokio::time::timeout(Duration::from_secs(20), events)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RunEvent::Finished { .. }))
+                .count(),
+            1
+        );
+        assert!(texts(&events)[0].ends_with("slow pause + and this"));
+        assert_eq!(who(&f), None);
+        assert!(f.live.take_steers().is_empty());
+        f.live.halt();
+    });
+}
+
+#[test]
+fn a_late_result_for_a_returned_steer_is_not_the_next_messages_result() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_steer_wait(Duration::from_millis(300));
+        live.send("slow stray", true, None).unwrap();
+        until_busy(&live).await;
+        live.steer("late one", true).unwrap();
+        let first = live.events().collect::<Vec<_>>().await;
+        assert!(matches!(
+            first.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        assert_eq!(live.take_steers(), vec!["late one".to_owned()]);
+        // The next message goes in while the steer's own turn is still to come.
+        let next = one(&live, "next").await;
+        let said = texts(&next);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].ends_with("next"), "{said:?}");
+        assert_eq!(
+            next.iter()
+                .filter(|e| matches!(e, RunEvent::Finished { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(live.0.strays.load(Ordering::SeqCst), 0);
         live.halt();
     });
 }

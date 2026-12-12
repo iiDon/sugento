@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,10 @@ struct Shared {
     steers: Mutex<Vec<String>>,
     /// Steers whose turn ended without their echo, for `take_steers`.
     returned: Mutex<Vec<String>>,
+    /// The same, until their late echo comes (or the process ends).
+    late: Mutex<Vec<String>>,
+    /// Turns that run for a late steer: nobody waits for them.
+    strays: AtomicUsize,
     /// How long a held `result` waits for the echo of a steer.
     steer_wait: Mutex<Duration>,
     /// When the process last did something for a turn.
@@ -143,6 +147,8 @@ impl Live {
             cut_wait: Mutex::new(CUT_WAIT),
             steers: Mutex::new(Vec::new()),
             returned: Mutex::new(Vec::new()),
+            late: Mutex::new(Vec::new()),
+            strays: AtomicUsize::new(0),
             steer_wait: Mutex::new(STEER_WAIT),
             last: Mutex::new(Instant::now()),
             files: Mutex::new(None),
@@ -205,7 +211,9 @@ impl Live {
         // A process that ended or was closed has nothing running, whatever
         // state the turn was left in.
         if !self.is_over()
-            && (self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst))
+            && (self.0.busy.load(Ordering::SeqCst)
+                || self.0.cut.load(Ordering::SeqCst)
+                || self.0.strays.load(Ordering::SeqCst) > 0)
         {
             return None;
         }
@@ -675,6 +683,7 @@ async fn read(
                 // and the untaken steers go back as normal messages.
                 held = false;
                 let mut steers = lock(&shared.steers);
+                lock(&shared.late).extend(steers.iter().cloned());
                 lock(&shared.returned).append(&mut steers);
                 drop(steers);
                 end_turn(&shared, &out, &mut error, true);
@@ -696,6 +705,18 @@ async fn read(
             let mut steers = lock(&shared.steers);
             if let Some(at) = steers.iter().position(|s| s == text) {
                 steers.remove(at);
+                // Taken: the turn goes on, and no limit runs while it answers.
+                if steers.is_empty() {
+                    held = false;
+                }
+            } else {
+                // Too late: its turn was ended without it. What it now does
+                // is a turn nobody waits for, dropped up to its `result`.
+                let mut late = lock(&shared.late);
+                if let Some(at) = late.iter().position(|s| s == text) {
+                    late.remove(at);
+                    shared.strays.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }
         // A cut turn: what it still says is dropped, up to its `result`.
@@ -704,6 +725,15 @@ async fn read(
             if value["type"] == "result" {
                 error = None;
                 shared.cut.store(false, Ordering::SeqCst);
+            }
+            continue;
+        }
+        // A turn that nobody waits for (a late steer): dropped up to its `result`.
+        if shared.strays.load(Ordering::SeqCst) > 0 {
+            pending.clear();
+            if value["type"] == "result" {
+                error = None;
+                shared.strays.fetch_sub(1, Ordering::SeqCst);
             }
             continue;
         }
