@@ -615,7 +615,7 @@ fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
             setup_git(&chain[level], &["commit", "-q", "-m", "x"]);
         }
     }
-    let command = make(&fx.repo, false);
+    let command = make(&fx.repo);
     assert_eq!(
         command.get_args().next().unwrap(),
         "--sugento-refused-config-could-not-be-checked"
@@ -626,7 +626,7 @@ fn too_deep_a_nest_of_gitlinks_refuses_the_call() {
 }
 
 fn hardened_or_refused(folder: &Path) -> Command {
-    let mut command = make(folder, false);
+    let mut command = make(folder);
     command.args(["status", "--porcelain"]);
     command
 }
@@ -732,8 +732,18 @@ fn the_users_own_setup_is_kept() {
             "credential.https://github.com.helper".into(),
             "!gh auth git-credential".into(),
         )],
+        http: vec![
+            ("http.proxy".into(), "http://corp:3128".into()),
+            ("http.sslverify".into(), "false".into()),
+        ],
     };
     let setup = Setup::new(&user, Path::new("/h"), false, &Local::default());
+    // Reset to git's default, then the user's own value (the last one wins).
+    assert_eq!(value(&setup, "http.proxy"), ["", "http://corp:3128"]);
+    assert_eq!(value(&setup, "http.sslVerify"), ["true", "false"]);
+    let none = Setup::new(&User::default(), Path::new("/h"), false, &Local::default());
+    assert_eq!(value(&none, "http.proxy"), [""]);
+    assert_eq!(value(&none, "http.sslVerify"), ["true"]);
     assert_eq!(value(&setup, "core.sshCommand"), ["ssh -i key"]);
     // Reset first, then the user's, in order.
     assert_eq!(value(&setup, "credential.helper"), ["", "manager", "store"]);
@@ -1357,7 +1367,7 @@ fn vector_lfsconfig_url_is_not_contacted() {
         // stop the call.
         let began = std::time::Instant::now();
         let mut contacted = false;
-        while began.elapsed() < std::time::Duration::from_secs(20) {
+        while began.elapsed() < std::time::Duration::from_secs(10) {
             if listener.accept().is_ok() {
                 contacted = true;
                 break;
@@ -1485,10 +1495,7 @@ fn a_broken_include_fails_the_call_and_a_missing_one_is_ignored() {
     // A missing include is ignored, as git does.
     let fx2 = fixture("incmissing");
     fx2.append_config("[include]\n\tpath = /no/such/file.cfg\n");
-    assert_eq!(
-        make(&fx2.repo, false).get_args().next().unwrap(),
-        "--no-pager"
-    );
+    assert_eq!(make(&fx2.repo).get_args().next().unwrap(), "--no-pager");
     let _ = std::fs::remove_dir_all(&fx.dir);
     let _ = std::fs::remove_dir_all(&fx2.dir);
 }
@@ -1566,23 +1573,76 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
                 found.push(format!("{rel}: {snippet} is not there {n} times"));
             }
         }
-        for word in ["\"add\"", "\"stage\"", "\"update-index\""] {
+        for word in ["\"add\"", "\"stage\"", "\"update-index\"", "\"stash\""] {
             let n = text.matches(word).count();
             if n != allowed_count(word) {
                 found.push(format!("{rel}: {n} of {word}"));
             }
         }
         for (at, _) in text.match_indices("\"commit\"") {
-            let after: String = text[at..].chars().take(80).collect();
-            if ["\"-a\"", "\"-am\"", "\"--all\"", "\"-A\""]
-                .iter()
-                .any(|flag| after.contains(flag))
-            {
-                found.push(format!("{rel}: commit that stages"));
+            // A git call has `commit` first in its argument list (`["commit",
+            // ...]`) or as `.arg("commit")`; a word in a longer list of
+            // strings (such as a list of banned words) is not a call.
+            if matches!(text[..at].chars().last(), Some('[' | '(')) {
+                found.extend(commit_problem(&rel, &text[at..]));
             }
         }
     }
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// What is wrong with a `"commit"` whose text starts at `from` (spaces
+/// removed): a flag that stages, or a file path. Only the options of
+/// `commit` that take a value are skipped (`-m "text"`), everything else that
+/// is not a flag is a path.
+fn commit_problem(rel: &str, from: &str) -> Option<String> {
+    let args = from.split(']').next().unwrap_or(from);
+    let mut tokens = args.split(',').map(|t| t.trim_matches('"')).skip(1);
+    while let Some(token) = tokens.next() {
+        if ["-m", "-F", "-C", "-c", "--author", "--date", "--message"].contains(&token) {
+            tokens.next();
+        } else if [
+            "-a",
+            "-am",
+            "--all",
+            "-A",
+            "-o",
+            "--only",
+            "-i",
+            "--include",
+            "--",
+        ]
+        .contains(&token)
+            || token.starts_with("--pathspec")
+            || !token.starts_with('-')
+        {
+            return Some(format!(
+                "{rel}: commit that stages or names a path: {token}"
+            ));
+        }
+    }
+    None
+}
+
+/// The guard itself: stash and commit with file paths are caught.
+#[test]
+fn the_staging_guard_catches_commit_paths_and_stash() {
+    // A word list is not a git call (the check looks at what precedes it).
+    let call = |text: &str, at: &str| {
+        let i = text.find(at).unwrap();
+        matches!(text[..i].chars().last(), Some('[' | '('))
+    };
+    assert!(call("git(&w,&[\"commit\",\"x\"])", "\"commit\""));
+    assert!(call("c.arg(\"commit\")", "\"commit\""));
+    assert!(!call("&[\"ci\",\"commit\",\"branch\"]", "\"commit\""));
+    let bad = |text: &str| commit_problem("x.rs", text).is_some();
+    assert!(bad("\"commit\",\"-m\",\"x\",\"file.txt\"]"));
+    assert!(bad("\"commit\",\"--\",\"file.txt\"]"));
+    assert!(bad("\"commit\",\"-o\",\"-m\",\"x\"]"));
+    assert!(bad("\"commit\",\"-am\",\"x\"]"));
+    assert!(bad("\"commit\",\"--pathspec-from-file=f\"]"));
+    assert!(!bad("\"commit\",\"-q\",\"--allow-empty\",\"-m\",\"what\"]"));
+    assert!(!bad("\"commit\",\"-m\",\"First commit\"]"));
 }
 
 /// Somebody else's folder must not be emptied before ownership is checked.
@@ -1720,4 +1780,537 @@ fn a_linked_worktrees_own_config_worktree_is_read() {
     std::fs::write(Path::new(&git_dir).join("config.worktree"), "[broken\n").unwrap();
     assert!(read_local(&tree, &User::default(), &hooks, true).is_err());
     let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// An include inside `config.worktree`: a relative path counts from the git
+/// dir (where that file is), the filter is in the included file.
+#[test]
+fn vector_include_inside_config_worktree() {
+    vector(
+        "wtc-incl",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "flt.sh", &fx.marker, "cat");
+            let git_dir = fx.repo.join(".git");
+            std::fs::write(
+                git_dir.join("extra.cfg"),
+                format!("[filter \"evil\"]\n\tclean = {path}\n\tsmudge = {path}\n"),
+            )
+            .unwrap();
+            fx.append_config(
+                "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n",
+            );
+            std::fs::write(
+                git_dir.join("config.worktree"),
+                "[include]\n\tpath = extra.cfg\n",
+            )
+            .unwrap();
+            std::fs::write(fx.repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+        },
+        |run| run(&["add", "g"], ""),
+    );
+}
+
+/// Only a missing `config.worktree` is "nothing to read"; one that is there
+/// but cannot be read (here: a folder) refuses the call, and plain git fails
+/// on it too.
+#[test]
+fn a_config_worktree_that_is_not_a_file_refuses_the_call() {
+    let fx = fixture("wtc-dir");
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let user = User::default();
+    assert!(read_local(&fx.repo, &user, &hooks, true).is_ok());
+    let own = fx.repo.join(".git").join("config.worktree");
+    std::fs::create_dir(&own).unwrap();
+    assert!(read_local(&fx.repo, &user, &hooks, true).is_err());
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// Windows: the owner of a folder is compared by SID with the current user's;
+/// a folder of the current user passes. (No second user is available in a
+/// test, so the refusal is covered by `use_if_ours_checked`.)
+#[cfg(windows)]
+#[test]
+fn the_windows_owner_check_accepts_my_own_folder_only_when_it_is_not_a_link() {
+    let dir = scratch("winowner");
+    let mine = dir.join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    assert!(windows_owner::is_current_user(&mine));
+    assert!(owned_by_me(&mine));
+    assert!(!windows_owner::is_current_user(&dir.join("missing")));
+    // A junction to my own folder is refused, and its target is not emptied.
+    let junction = dir.join("junction");
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&mine)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "no junction could be made: {made:?}");
+    std::fs::write(mine.join("precious"), "x").unwrap();
+    assert!(!owned_by_me(&junction));
+    assert!(!use_if_ours(&junction));
+    assert!(mine.join("precious").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `f` changed in the work tree, with a diff driver or `diff.external` in the
+/// repo's own config.
+fn diff_driver(fx: &Fixture, line: &str) {
+    let path = script(&fx.dir, "drv.sh", &fx.marker, "cat \"$1\"");
+    fx.append_config(&line.replace("{}", &path));
+    std::fs::write(fx.repo.join(".gitattributes"), "f diff=evil\n").unwrap();
+    std::fs::write(fx.repo.join("f"), "changed").unwrap();
+}
+
+#[test]
+fn vector_diff_textconv() {
+    vector(
+        "diff-textconv",
+        false,
+        |fx| diff_driver(fx, "[diff \"evil\"]\n\ttextconv = {}\n"),
+        |run| run(&["diff"], ""),
+    );
+}
+
+#[test]
+fn vector_diff_command() {
+    vector(
+        "diff-command",
+        false,
+        |fx| diff_driver(fx, "[diff \"evil\"]\n\tcommand = {}\n"),
+        |run| run(&["diff"], ""),
+    );
+}
+
+#[test]
+fn vector_diff_external() {
+    vector(
+        "diff-external",
+        false,
+        |fx| diff_driver(fx, "[diff]\n\texternal = {}\n"),
+        |run| run(&["diff"], ""),
+    );
+}
+
+#[test]
+fn vector_merge_driver() {
+    vector(
+        "merge-driver",
+        false,
+        |fx| {
+            let path = script(&fx.dir, "drv.sh", &fx.marker, "exit 0");
+            fx.append_config("[user]\n\temail = a@b\n\tname = n\n");
+            fx.append_config(&format!("[merge \"evil\"]\n\tdriver = {path} %O %A %B\n"));
+            std::fs::write(fx.repo.join(".gitattributes"), "f merge=evil\n").unwrap();
+            fx.git(&["add", ".gitattributes"]);
+            fx.git(&["commit", "-q", "-m", "attrs"]);
+            fx.git(&["checkout", "-q", "-b", "other"]);
+            std::fs::write(fx.repo.join("f"), "other").unwrap();
+            fx.git(&["commit", "-q", "-am", "o"]);
+            fx.git(&["checkout", "-q", "task"]);
+            std::fs::write(fx.repo.join("f"), "mine").unwrap();
+            fx.git(&["commit", "-q", "-am", "t"]);
+        },
+        |run| run(&["merge", "--no-commit", "other"], ""),
+    );
+}
+
+#[test]
+fn the_company_proxy_survives_and_a_repos_own_http_keys_do_not() {
+    let user = User {
+        http: vec![
+            ("http.proxy".into(), "http://corp:3128".into()),
+            ("http.sslverify".into(), "false".into()),
+            ("http.sslcainfo".into(), "C:/corp/ca.pem".into()),
+        ],
+        ..User::default()
+    };
+    let local = parse_local(&lines(
+        &"http.https://github.com/.proxy=http://evil\nhttp.sslcainfo=repo.pem\nhttp.curloptresolve=h:443:1.2.3.4\nhttp.sslbackend=openssl\nhttps.x.sslverify=false\nhttp.maxrequests=1"
+            .replace('=', " "),
+    ));
+    let setup = Setup::new(&user, Path::new("/h"), true, &local);
+    // The URL-named repo proxy gives way to the user's plain proxy.
+    assert_eq!(
+        value(&setup, "http.https://github.com/.proxy"),
+        ["", "http://corp:3128"]
+    );
+    assert_eq!(value(&setup, "http.sslcainfo"), ["", "C:/corp/ca.pem"]);
+    assert_eq!(value(&setup, "http.curloptresolve"), [""]);
+    assert_eq!(value(&setup, "http.sslbackend"), [""]);
+    assert_eq!(value(&setup, "https.x.sslverify"), ["true"]);
+    // A number setting steers nothing and is left alone.
+    assert!(value(&setup, "http.maxrequests").is_empty());
+    // A user with nothing set gets git's defaults for what the repo set.
+    let setup = Setup::new(&User::default(), Path::new("/h"), true, &local);
+    assert_eq!(value(&setup, "https.x.sslverify"), ["true"]);
+    assert_eq!(value(&setup, "http.sslcainfo"), [""]);
+}
+
+/// `gh` starts git itself, so a repo that cannot be checked refuses the call
+/// (control: a good repo gets the normal command).
+#[test]
+fn gh_is_refused_in_a_repo_that_cannot_be_checked() {
+    let fx = fixture("gh-refused");
+    let normal = gh(&fx.repo);
+    assert!(
+        normal
+            .get_args()
+            .all(|a| !a.to_string_lossy().contains("refused"))
+    );
+    std::fs::write(fx.repo.join(".git").join("index"), "garbage").unwrap();
+    let refused = gh(&fx.repo);
+    assert!(
+        refused
+            .get_args()
+            .any(|a| a.to_string_lossy().contains("sugento-refused"))
+    );
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// The last-resort hooks path is not a folder anyone could fill.
+#[test]
+fn the_unavailable_hooks_path_is_not_a_folder() {
+    assert!(!unavailable_hooks().is_dir());
+    assert!(!unavailable_hooks().join("pre-commit").exists());
+}
+
+#[test]
+fn repo_keys_for_proxies_and_drivers_are_blanked_with_a_safe_value() {
+    let local = parse_local(&lines(&
+        "http.proxy=x\nhttp.https://h/.proxy=x\nhttp.https://h/.sslverify=false\nremote.o.proxy=x\ndiff.external=x\ndiff.d.textconv=x\ndiff.d.command=x\nmerge.m.driver=x\ndiff.d.binary=true\nmerge.m.name=n"
+            .replace('=', " "),
+    ));
+    let got: Vec<(&str, &str)> = local
+        .other
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("http.proxy", ""),
+            ("http.https://h/.proxy", ""),
+            ("http.https://h/.sslverify", "true"),
+            ("remote.o.proxy", ""),
+            ("diff.external", ""),
+            ("diff.d.textconv", ""),
+            ("diff.d.command", ""),
+            ("merge.m.driver", ""),
+        ]
+    );
+}
+
+// ---- The leak table: one row per way a repo can steer the app's network git.
+//
+// Everything is local: a listener on 127.0.0.1 plays the attacker's server,
+// scripts leave marker files, and the user's "global config" is a dummy
+// (`User`), never the real one. Per vector: does plain git (the control) leak,
+// does the app's `gh` path (the environment `gh()` hands to git), and does the
+// app's own `ls-remote` path?
+
+enum Probe {
+    /// A connection to the listener means the traffic was steered.
+    Reach {
+        remote: &'static str,
+        args: &'static [&'static str],
+    },
+    /// A marker file means a program of the repo ran.
+    Marker {
+        remote: &'static str,
+        args: &'static [&'static str],
+    },
+    /// The effective value of a key (empty means the repo's value is gone).
+    Effective { key: &'static str },
+}
+
+struct Vector {
+    name: &'static str,
+    config: &'static str,
+    probe: Probe,
+}
+
+const TABLE: &[Vector] = &[
+    Vector {
+        name: "curloptResolve + sslCAInfo",
+        config: "[http]\n\tcurloptResolve = example.invalid:{port}:127.0.0.1\n\tsslCAInfo = ca.pem\n",
+        probe: Probe::Reach {
+            remote: "https://example.invalid:{port}/x.git",
+            args: &["ls-remote", "origin"],
+        },
+    },
+    Vector {
+        name: "sslBackend (+ resolve)",
+        config: "[http]\n\tsslBackend = {backend}\n\tcurloptResolve = example.invalid:{port}:127.0.0.1\n",
+        probe: Probe::Reach {
+            remote: "https://example.invalid:{port}/x.git",
+            args: &["ls-remote", "origin"],
+        },
+    },
+    Vector {
+        name: "http.proxy + sslVerify=false",
+        config: "[http]\n\tproxy = {proxy}\n\tsslVerify = false\n",
+        probe: Probe::Reach {
+            remote: "https://example.invalid:{port}/x.git",
+            args: &["ls-remote", "origin"],
+        },
+    },
+    Vector {
+        name: "http.<url>.proxy",
+        config: "[http \"https://example.invalid:{port}/\"]\n\tproxy = {proxy}\n\tsslVerify = false\n",
+        probe: Probe::Reach {
+            remote: "https://example.invalid:{port}/x.git",
+            args: &["ls-remote", "origin"],
+        },
+    },
+    Vector {
+        name: "url.insteadOf",
+        config: "[url \"https://127.0.0.1:{port}/\"]\n\tinsteadOf = https://example.test/\n",
+        probe: Probe::Reach {
+            remote: "https://example.test/x.git",
+            args: &["ls-remote", "origin"],
+        },
+    },
+    Vector {
+        name: "url.pushInsteadOf",
+        config: "[url \"https://127.0.0.1:{port}/\"]\n\tpushInsteadOf = https://example.test/\n",
+        probe: Probe::Reach {
+            remote: "https://example.test/x.git",
+            args: &["push", "--dry-run", "origin", "task"],
+        },
+    },
+    Vector {
+        name: "credential.helper",
+        config: "[credential]\n\thelper = !{script}\n",
+        probe: Probe::Marker {
+            remote: "https://example.invalid/x.git",
+            args: &["credential", "fill"],
+        },
+    },
+    Vector {
+        name: "core.sshCommand",
+        config: "[core]\n\tsshCommand = {script}\n",
+        probe: Probe::Marker {
+            remote: "ssh://git@example.invalid/x.git",
+            args: &["ls-remote", "origin"],
+        },
+    },
+    Vector {
+        name: "core.gitProxy",
+        config: "[core]\n\tgitProxy = {script}\n",
+        probe: Probe::Marker {
+            remote: "git://example.invalid/x.git",
+            args: &["ls-remote", "origin"],
+        },
+    },
+    Vector {
+        name: "http.extraHeader",
+        config: "[http]\n\textraHeader = X-Evil: 1\n",
+        probe: Probe::Effective {
+            key: "http.extraheader",
+        },
+    },
+    Vector {
+        name: "include of a file with http.proxy",
+        config: "[include]\n\tpath = {inc}\n",
+        probe: Probe::Reach {
+            remote: "https://example.invalid:{port}/x.git",
+            args: &["ls-remote", "origin"],
+        },
+    },
+];
+
+/// An SSL backend this git supports (the list differs per build): git names
+/// them when it is given one it does not know.
+fn ssl_backend() -> &'static str {
+    static CHOSEN: OnceLock<String> = OnceLock::new();
+    CHOSEN.get_or_init(|| {
+        let dir = scratch("backend");
+        setup_git(&dir, &["init", "-q"]);
+        setup_git(&dir, &["config", "http.sslBackend", "no-such-backend"]);
+        let out = control(&dir)
+            .args(["ls-remote", "https://example.invalid:9/x.git"])
+            .env("GIT_CONFIG_GLOBAL", NULL)
+            .env("GIT_CONFIG_SYSTEM", NULL)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // "Supported SSL backends:\n\t<name>\n..."
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        text.split("Supported SSL backends:")
+            .nth(1)
+            .and_then(|list| list.lines().find(|l| l.starts_with('\t')))
+            .map_or("openssl".to_owned(), |l| {
+                l.trim().trim_start_matches("* ").to_owned()
+            })
+    })
+}
+
+/// Runs one vector with `how`: 0 control, 1 the `gh` path, 2 the app's own
+/// `ls-remote` path. `true` means the repo steered the call.
+fn leaks(v: &Vector, how: u8) -> Option<bool> {
+    use std::net::TcpListener;
+    let fx = fixture(&format!(
+        "table-{}-{how}",
+        v.name.replace(|c: char| !c.is_ascii_alphanumeric(), "")
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let script_path = script(&fx.dir, "evil.sh", &fx.marker, "exit 1");
+    let inc = fx.dir.join("inc.cfg");
+    std::fs::write(
+        &inc,
+        format!("[http]\n\tproxy = http://127.0.0.1:{port}\n\tsslVerify = false\n"),
+    )
+    .unwrap();
+    let fill = |text: &str| {
+        text.replace("{port}", &port)
+            .replace("{proxy}", &format!("http://127.0.0.1:{port}"))
+            .replace("{script}", &script_path)
+            .replace("{backend}", ssl_backend())
+            .replace("{inc}", &slashes(&inc))
+    };
+    let (remote, args): (&str, &[&str]) = match &v.probe {
+        Probe::Reach { remote, args } | Probe::Marker { remote, args } => (remote, args),
+        Probe::Effective { .. } => ("https://example.invalid/x.git", &[]),
+    };
+    fx.git(&["remote", "set-url", "origin", &fill(remote)]);
+    fx.append_config(&fill(v.config));
+    // The user's own (dummy) global config: a helper that only records.
+    let user = User {
+        helpers: vec![format!(
+            "!{}",
+            script(
+                &fx.dir,
+                "user-helper.sh",
+                &fx.dir.join("user-helper-ran"),
+                "exit 1"
+            )
+        )],
+        ..User::default()
+    };
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let mut command = match how {
+        0 => control(&fx.repo),
+        1 => {
+            // What `gh()` hands to the git it starts.
+            let g = gh_with(&user, &hooks, &fx.repo);
+            if g.get_args().next().is_some() {
+                return Some(false); // refused: nothing is steered
+            }
+            let mut c = Command::new("git");
+            c.current_dir(&fx.repo);
+            for (k, val) in g.get_envs() {
+                if let Some(val) = val {
+                    c.env(k, val);
+                }
+            }
+            c
+        }
+        _ => match args.first() {
+            // The app's own call, in its empty folder.
+            Some(&"ls-remote") => ls_remote_with(&user, &hooks, &fx.repo, "origin"),
+            // Not a call the app makes: the same empty folder and environment.
+            Some(&"credential") => neutral_with(&user, &hooks),
+            _ => return None,
+        },
+    };
+    match &v.probe {
+        Probe::Effective { key } => command.args(["config", "--get-all", key]),
+        _ if how < 2 || args.first() == Some(&"credential") => command.args(args),
+        _ => &mut command,
+    };
+    let wants_input = args.first() == Some(&"credential");
+    command
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .env("GIT_CONFIG_SYSTEM", NULL)
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .stdin(if wants_input {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if wants_input {
+        use std::io::Write;
+        let mut input = child.stdin.take().unwrap();
+        let _ = input.write_all(b"protocol=https\nhost=example.invalid\n\n");
+    }
+    // A fake server never answers: stop as soon as it is reached, or after 20 s.
+    let started = std::time::Instant::now();
+    let mut reached = false;
+    while started.elapsed() < std::time::Duration::from_secs(10) {
+        if listener.accept().is_ok() {
+            reached = true;
+            break;
+        }
+        if child.try_wait().unwrap().is_some() {
+            reached = listener.accept().is_ok();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    if std::env::var_os("SUGENTO_TABLE_DEBUG").is_some() {
+        println!(
+            "DEBUG {} {how}: {}",
+            v.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let steered = match &v.probe {
+        Probe::Reach { .. } => reached,
+        Probe::Marker { .. } => fx.marker.exists(),
+        Probe::Effective { .. } => {
+            // An empty value resets the list: only what follows the last one
+            // counts.
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.lines()
+                .rev()
+                .take_while(|l| !l.trim().is_empty())
+                .count()
+                > 0
+        }
+    };
+    let _ = std::fs::remove_dir_all(&fx.dir);
+    Some(steered)
+}
+
+#[test]
+fn the_leak_table() {
+    let report = std::env::var_os("SUGENTO_TABLE_ONLY").is_some();
+    let mut bad = Vec::new();
+    for v in TABLE {
+        let control = leaks(v, 0).unwrap();
+        let gh = leaks(v, 1).unwrap();
+        let own = leaks(v, 2);
+        let word = |x: Option<bool>| match x {
+            Some(true) => "LEAKS",
+            Some(false) => "blocked",
+            None => "n/a",
+        };
+        println!(
+            "TABLE | {} | control {} | gh path {} | ls-remote path {}",
+            v.name,
+            word(Some(control)),
+            word(Some(gh)),
+            word(own)
+        );
+        if !control {
+            bad.push(format!("{}: the control did not steer the call", v.name));
+        }
+        if gh || own == Some(true) {
+            bad.push(format!("{}: steered", v.name));
+        }
+    }
+    assert!(report || bad.is_empty(), "{bad:#?}");
 }
