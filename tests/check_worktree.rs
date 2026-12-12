@@ -110,6 +110,8 @@ fn hostile_repo_leaves_no_marker() {
     git(&repo, &["worktree", "remove", "--force", &slash(&control)]);
     git(&repo, &["branch", "-D", "control"]);
 
+    // HOME and USERPROFILE stay as they are: faking them leaves the app with no
+    // config folder at all, and the data-folder guard then refuses to run.
     // Config and home folders point at an empty folder: the run must leave it
     // empty, which shows the real data folder is never used.
     let fake_home = root.join("fake-home");
@@ -117,8 +119,6 @@ fn hostile_repo_leaves_no_marker() {
     let out = Command::new(env!("CARGO_BIN_EXE_sugento"))
         .env("APPDATA", &fake_home)
         .env("XDG_CONFIG_HOME", &fake_home)
-        .env("HOME", &fake_home)
-        .env("USERPROFILE", &fake_home)
         .env_remove("SUGENTO_HOME")
         .args(["--check-worktree", &repo.to_string_lossy()])
         .output()
