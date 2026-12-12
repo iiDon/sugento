@@ -2945,7 +2945,7 @@ fn icon_names_images() {
             .expect("save the image");
     };
     let app = demo_app();
-    save(&app, iced::Size::new(1600.0, 500.0), "header-wide");
+    save(&app, iced::Size::new(2200.0, 500.0), "header-wide");
     save(&app, iced::Size::new(760.0, 500.0), "header-compact");
     let mut empty = test_app();
     empty.state.projects.clear();
