@@ -2279,7 +2279,9 @@ impl App {
     }
 
     /// Makes the periodic progress report of each project that is due. It
-    /// is built from the board; no agent is asked or started.
+    /// is built from the board; no agent is asked or started. The time of
+    /// the last report is not saved: after a restart the clock starts over,
+    /// and the away digest covers the time the app was closed.
     pub(crate) fn progress_reports(&mut self) {
         let now = model::now();
         for project in &self.state.projects {
@@ -2288,7 +2290,9 @@ impl App {
                 self.report_at.push((key, now));
                 continue;
             };
-            if let Some(digest) = digest::report(project, project.report_minutes, entry.1, now) {
+            let old = self.reports.iter().find(|(k, _)| *k == key).map(|(_, d)| d);
+            if let Some(digest) = digest::report(project, project.report_minutes, entry.1, now, old)
+            {
                 entry.1 = now;
                 self.reports.retain(|(k, _)| *k != key);
                 self.reports.push((key, digest));
@@ -3179,7 +3183,8 @@ impl App {
                 p.max_fix = (p.max_fix as i32 + step).clamp(0, 10) as u32;
             }),
             Message::ReportEvery(step) => self.edit_project(|p| {
-                p.report_minutes = (p.report_minutes as i32 + step * 5).clamp(0, 240) as u32;
+                p.report_minutes = (i64::from(p.report_minutes.min(240)) + i64::from(step) * 5)
+                    .clamp(0, 240) as u32;
             }),
             Message::ChiefCheck(step) => self.edit_project(|p| {
                 p.chief_check_minutes = (p.chief_check_minutes as i32 + step).clamp(0, 120) as u32;
@@ -4795,12 +4800,15 @@ impl App {
         model: Option<String>,
         issue: Option<u64>,
     ) -> Task<Message> {
+        let print = outbox::spawn_print(&title, &task, branch.as_deref(), issue);
         let project = &mut self.state.projects[pi];
         let before = project.cards.len();
         let worktree = spawn_worker(project, pi, lead, repo, title, task, branch, model, issue);
         if project.cards.len() > before
-            && let Some(card) = project.cards.last().map(|c| c.id)
+            && let Some(card) = project.cards.last_mut()
         {
+            card.marks.spawn = Some(print);
+            let card = card.id;
             if let Some(issue) = issue {
                 queue::started(project, repo, issue, card);
             }
@@ -5718,8 +5726,8 @@ impl App {
                 if let Some(note) = issue.and_then(|n| queue::broken_note(project, repo, n)) {
                     return Err(note.into());
                 }
-                if let Some(card) = issue.and_then(|n| queue::live_card(project, repo, n)) {
-                    return Err(queue::taken_note(project, card).into());
+                if let Some(note) = issue.and_then(|n| queue::spawn_refusal(project, repo, n)) {
+                    return Err(note.into());
                 }
                 let task = self.start_worker(pi, from, repo, title, task, branch, model, issue);
                 return Ok(Applied(Some(task)));
@@ -8325,6 +8333,64 @@ pub(crate) mod tests {
         );
         // The old attempt can no longer finish the task.
         assert!(queue::stale(project, card));
+    }
+
+    #[test]
+    fn spawn_is_refused_for_a_queued_or_held_issue_and_names_the_holder() {
+        let mut app = queue_app(0);
+        // Waiting in the queue: the lead is named.
+        let why = queue::spawn_refusal(&app.state.projects[0], 0, 7).unwrap();
+        assert!(why.contains("already queued by"), "{why}");
+        assert!(queue::spawn_refusal(&app.state.projects[0], 0, 8).is_none());
+        // Held by a worker: the worker is named.
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        let worker = project.agent(project.cards[0].worker).unwrap().name.clone();
+        let why = queue::spawn_refusal(project, 0, 7).unwrap();
+        assert!(why.contains(&worker), "{why}");
+        // A cancelled task frees the issue again.
+        let project = &mut app.state.projects[0];
+        project.cards[0].marks.ended = Some(card_tools::Ended {
+            outcome: card_tools::Outcome::Cancelled,
+            summary: "x".to_owned(),
+            column: 0,
+            cancelled_issue: false,
+        });
+        assert!(queue::spawn_refusal(project, 0, 7).is_none());
+    }
+
+    #[test]
+    fn spawn_refusal_covers_an_idle_holder_but_not_another_repo_or_a_merged_card() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let worker = project.cards[0].worker;
+        // Idle: not busy, nothing to do, still holds the issue.
+        project.agent_mut(worker).unwrap().busy = false;
+        assert!(queue::spawn_refusal(project, 0, 7).is_some());
+        // The same number in another repo is a different issue.
+        assert!(queue::spawn_refusal(project, 1, 7).is_none());
+        // A merged card no longer holds it.
+        project.cards[0].merged = true;
+        assert!(queue::spawn_refusal(project, 0, 7).is_none());
+    }
+
+    #[test]
+    fn cancelling_halts_the_running_turn_of_the_worker() {
+        let (mut app, card, worker) = merged_app();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        app.state.projects[0].deliver(worker, "user", "go");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, worker)));
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Cancelled,
+            column: None,
+            summary: "not needed".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        assert!(!app.turns.contains_key(&(0, worker)));
+        assert!(!app.state.projects[0].agent(worker).unwrap().busy);
     }
 
     #[test]

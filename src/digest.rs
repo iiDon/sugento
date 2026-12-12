@@ -218,24 +218,59 @@ pub fn running(project: &Project) -> bool {
     project.agents.iter().any(|a| a.busy)
 }
 
-/// The report of `project` since `since`, if one is due.
-pub fn report(project: &Project, minutes: u32, since: u64, now: u64) -> Option<Digest> {
-    let digest = build(project, since);
-    let facts = Facts {
+/// The report of `project` since `since`, if one is due. `old` is the report
+/// the user has not dismissed yet: its "Merged" lines are kept. The cheap
+/// gates run first, so the board is walked only when a report is possible.
+pub fn report(
+    project: &Project,
+    minutes: u32,
+    since: u64,
+    now: u64,
+    old: Option<&Digest>,
+) -> Option<Digest> {
+    let base = Facts {
         autopilot: project.mode == crate::model::Mode::Autopilot,
         minutes,
         last: since,
         running: running(project),
-        changed: digest.is_some(),
-        milestone: digest
-            .as_ref()
-            .is_some_and(|d| d.lines.iter().any(|l| l.mark == Mark::Done)),
+        changed: true,
+        milestone: true,
     };
-    if should_report(facts, now) {
-        digest
-    } else {
-        None
+    // Not even the earliest case (a milestone) is due: do not look at cards.
+    if !should_report(base, now) {
+        return None;
     }
+    let fresh = build(project, since)?;
+    let milestone = fresh.lines.iter().any(|l| l.mark == Mark::Done);
+    if !should_report(Facts { milestone, ..base }, now) {
+        return None;
+    }
+    let mut lines = fresh.lines;
+    // A card that still waits for the user is always listed, with how long.
+    for line in build(project, 0).into_iter().flat_map(|d| d.lines) {
+        if line.mark == Mark::Waiting && !lines.iter().any(|l| l.card == line.card) {
+            lines.push(line);
+        }
+    }
+    for line in &mut lines {
+        if line.mark != Mark::Waiting {
+            continue;
+        }
+        if let Some(card) = line
+            .card
+            .and_then(|id| project.cards.iter().find(|c| c.id == id))
+            && card.updated > 0
+        {
+            line.text = format!("{} (since {})", line.text, crate::model::ago(card.updated));
+        }
+    }
+    // What was merged and not yet seen stays, within the cap `shown` applies.
+    for line in old.into_iter().flat_map(|d| d.lines.iter()) {
+        if line.mark == Mark::Done && !lines.iter().any(|l| l.card == line.card) {
+            lines.push(line.clone());
+        }
+    }
+    Some(Digest { lines })
 }
 
 #[cfg(test)]
@@ -315,5 +350,70 @@ mod report_tests {
             ..facts()
         };
         assert!(should_report(f, 1000 + 60));
+    }
+
+    fn project(autopilot: bool) -> Project {
+        let mut app = crate::demo::state().projects.remove(0);
+        if autopilot {
+            app.mode = crate::model::Mode::Autopilot;
+        }
+        app
+    }
+
+    #[test]
+    fn the_clock_going_backwards_is_quiet() {
+        assert!(!should_report(facts(), 500));
+        assert!(!should_report(facts(), 0));
+    }
+
+    #[test]
+    fn a_long_sleep_is_one_report() {
+        // A gap of many intervals is still one yes; the caller then sets
+        // `last` to now, so the next check is quiet.
+        let f = facts();
+        assert!(should_report(f, 1000 + 50 * 3600));
+        let after = Facts {
+            last: 1000 + 50 * 3600,
+            ..f
+        };
+        assert!(!should_report(after, 1000 + 50 * 3600 + 60));
+    }
+
+    #[test]
+    fn a_merge_makes_a_report_through_report() {
+        let mut p = project(true);
+        p.agents.iter_mut().for_each(|a| a.busy = true);
+        p.cards.retain(|c| !c.is_over());
+        for c in &mut p.cards {
+            c.updated = 10;
+        }
+        p.cards[0].merged = true;
+        p.cards[0].merged_at = 2000;
+        p.cards[0].updated = 2000;
+        // Before the milestone gap: nothing. After it: a report with the merge.
+        assert!(report(&p, 60, 1000, 1000 + MILESTONE_GAP - 1, None).is_none());
+        let d = report(&p, 60, 1000, 1000 + MILESTONE_GAP, None).unwrap();
+        assert!(d.lines.iter().any(|l| l.mark == Mark::Done));
+        // Ask me: quiet.
+        p.mode = crate::model::Mode::AskMe;
+        assert!(report(&p, 60, 1000, 1000 + 99_999, None).is_none());
+    }
+
+    #[test]
+    fn an_undismissed_report_keeps_its_merged_lines() {
+        let mut p = project(true);
+        p.agents.iter_mut().for_each(|a| a.busy = true);
+        p.cards.retain(|c| !c.is_over());
+        for c in &mut p.cards {
+            c.updated = 10;
+        }
+        p.cards[0].merged = true;
+        p.cards[0].merged_at = 2000;
+        let first = report(&p, 60, 1000, 1000 + 3600, None).unwrap();
+        p.cards[1].merged = true;
+        p.cards[1].merged_at = 9000;
+        let second = report(&p, 60, 5000, 5000 + 3600, Some(&first)).unwrap();
+        let done = |d: &Digest| d.lines.iter().filter(|l| l.mark == Mark::Done).count();
+        assert_eq!(done(&second), 2);
     }
 }

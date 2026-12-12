@@ -52,7 +52,10 @@ fn status_color(state: &Status) -> Color {
         Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
         Status::Ended(outcome) => outcome_color(*outcome),
-        Status::WaitingFor { .. } | Status::StoppedByUser | Status::Closed => MUTED,
+        Status::WaitingFor { .. }
+        | Status::Lost { .. }
+        | Status::StoppedByUser
+        | Status::Closed => MUTED,
         Status::Done { .. } | Status::Idle => GREEN,
     }
 }
@@ -3738,6 +3741,14 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
         ),
         Status::WaitingFor { name, .. } => (
             format!("Waiting for {name}. Nothing for you to do."),
+            Next::Chat,
+        ),
+        Status::Lost { boss } => (
+            if boss.is_empty() {
+                "It did not answer its reminders. Write to it to wake it.".to_owned()
+            } else {
+                format!("It did not answer its reminders. {boss} acts next; nothing for you to do.")
+            },
             Next::Chat,
         ),
         Status::StoppedByUser => say(
