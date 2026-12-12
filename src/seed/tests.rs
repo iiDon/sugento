@@ -1056,3 +1056,34 @@ fn only_a_real_temporary_folder_is_ever_deleted() {
     assert!(remove_tmp(&folder, &folder.join(".seed-tmp-4-4")));
     assert!(!folder.join(".seed-tmp-4-4").exists());
 }
+
+#[test]
+fn a_source_must_share_the_git_common_dir_not_just_the_folder() {
+    let root = Temp::new("commondir");
+    let (a, a_worker) = repo_with_worker(&root.0, "a");
+    let (_b, b_worker) = repo_with_worker(&root.0, "b");
+    // A plain folder in the shared worktrees folder, and a copy of a
+    // worktree's `.git` pointer, are not proof.
+    let stray = root.0.join(".sugento-worktrees/stray");
+    put(&stray, "target/who.txt", "stray", 600);
+    let all = places(&a, true);
+    let has = |p: &Path| all.iter().any(|x| same_folder(x, p));
+    assert!(has(&a_worker));
+    assert!(!has(&stray) && !has(&b_worker), "{all:?}");
+    // Both repos have the same kind of common dir, but not the same one.
+    assert_ne!(common_dir(&a), common_dir(&b_worker));
+    assert_eq!(common_dir(&a), common_dir(&a_worker));
+}
+
+#[test]
+fn a_sweep_never_deletes_a_folder_whose_real_path_is_outside() {
+    let (root, _repo, _o, _n) = layout("sweep-real");
+    let folder = root.0.join(".sugento-worktrees");
+    let outside = Temp::new("sweep-real-outside");
+    put(&outside.0, "keep.txt", "k", 100);
+    // A link named like a temp folder that points outside: not followed.
+    if make_link(&folder.join(".seed-tmp-5-5"), &outside.0) {
+        sweep_old_tmps(&folder);
+        assert!(outside.0.join("keep.txt").exists());
+    }
+}

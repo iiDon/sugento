@@ -423,7 +423,16 @@ fn remove_tmp(folder: &Path, tmp: &Path) -> bool {
     if !(named && inside && plain && !worker) {
         return false;
     }
-    std::fs::remove_dir_all(tmp).is_ok()
+    // The real path, resolved: it must still be directly inside the folder.
+    let (Ok(real), Ok(root)) = (tmp.canonicalize(), folder.canonicalize()) else {
+        return false;
+    };
+    if real.parent() != Some(root.as_path()) {
+        return false;
+    }
+    // Said before the delete, so a wrong path is seen in the log.
+    eprintln!("sugento: seed: deleting {}", real.display());
+    std::fs::remove_dir_all(real).is_ok()
 }
 
 /// Deletes temporary folders that another run of the app left behind (it was
@@ -527,6 +536,23 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The canonical git common dir of the repo or worktree at `folder`, asked of
+/// git through `safe_git`. Every worktree of one repo shares it.
+fn common_dir(folder: &Path) -> Option<PathBuf> {
+    let out = crate::safe_git::command(folder)
+        .args(["rev-parse", "--git-common-dir"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    // Relative to the folder it was asked in.
+    folder.join(text).canonicalize().ok()
+}
+
 /// The worker folders git lists for `repo` (`git worktree list`, through
 /// `safe_git`), so only this repo's own folders are ever a source.
 fn listed_worktrees(repo: &Path) -> Vec<PathBuf> {
@@ -545,29 +571,24 @@ fn listed_worktrees(repo: &Path) -> Vec<PathBuf> {
 }
 
 /// The places to take a folder from: the main checkout, and, only when
-/// `from_workers`, the worker folders of THIS repo (the worktrees git lists
-/// for it that sit in the shared worktrees folder; several repos share that
-/// folder, and another repo's build folder is never a source).
+/// `from_workers`, the worker folders of THIS repo. A worker folder counts
+/// only when it is proven to belong to the repo: its canonical git common dir
+/// equals the repo's. Where it sits on disk proves nothing (several repos
+/// share the worktrees folder), and another repo's build folder is never a
+/// source.
 pub fn places(repo: &Path, from_workers: bool) -> Vec<PathBuf> {
     let mut found = vec![repo.to_path_buf()];
     if !from_workers {
         return found;
     }
-    let Some(root) = repo
-        .parent()
-        .map(|d| d.join(".sugento-worktrees"))
-        .and_then(|d| d.canonicalize().ok())
-    else {
+    let Some(mine) = common_dir(repo) else {
         return found;
     };
     for listed in listed_worktrees(repo) {
-        let inside = listed
-            .parent()
-            .and_then(|p| p.canonicalize().ok())
-            .is_some_and(|p| p == root);
+        let same_repo = common_dir(&listed).is_some_and(|dir| dir == mine);
         let plain = std::fs::symlink_metadata(&listed).is_ok_and(|m| m.is_dir() && !is_link(&m));
         let tmp = listed.file_name().is_some_and(is_tmp);
-        if inside && plain && !tmp && !same_folder(&listed, repo) {
+        if same_repo && plain && !tmp && !same_folder(&listed, repo) {
             found.push(listed);
         }
     }
