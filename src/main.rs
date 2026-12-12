@@ -14,6 +14,7 @@ mod chatlog;
 mod claude_files;
 mod column_actions;
 mod demo;
+mod digest;
 mod events;
 mod github;
 mod heartbeat;
@@ -47,6 +48,7 @@ mod store;
 mod stream;
 mod style;
 mod table;
+mod thread_brief;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
@@ -539,6 +541,22 @@ pub struct Settings {
     pub page: usize,
 }
 
+/// Deletes the file of each image taken out of the box without being sent.
+/// Images that were never saved have no file yet, so nothing happens.
+fn discard_unsent(images: &[paste::PastedImage]) {
+    let paths: Vec<PathBuf> = images.iter().filter_map(|i| i.saved.clone()).collect();
+    discard_images(&paths);
+}
+
+/// Deletes the saved image files of a held message that is gone for good.
+fn discard_images(paths: &[PathBuf]) {
+    if let Some(folder) = store::folder().map(|folder| folder.join("images")) {
+        for path in paths {
+            paste::discard(path, &folder);
+        }
+    }
+}
+
 /// What a button on a held message does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HeldAct {
@@ -551,6 +569,8 @@ pub enum HeldAct {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// The Dismiss button of the away digest.
+    DismissDigest,
     /// The window's close button.
     Quit,
     /// Show one repo's board big (`Some`) or all boards (`None`).
@@ -811,6 +831,10 @@ pub struct App {
     pub thread: model::Thread,
     /// The key of the project `thread` belongs to: card ids are per project.
     pub thread_project: u64,
+    /// The away digest of each project, by project key, until dismissed.
+    pub digests: Vec<(u64, digest::Digest)>,
+    /// When `last_active` was last written to the saved state.
+    active_saved: u64,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
@@ -987,6 +1011,8 @@ impl App {
             moving: None,
             thread: Default::default(),
             thread_project: 0,
+            digests: Vec::new(),
+            active_saved: model::now(),
             escaped: None,
             images: Vec::new(),
             sent_thumbs: Default::default(),
@@ -1063,6 +1089,10 @@ impl App {
             mcp_shown: Default::default(),
             nudged: Default::default(),
         };
+        // Back after the app was closed for a while: say what changed.
+        if !demo {
+            app.note_presence();
+        }
         // Before any turn starts: the private place for the repo's CLAUDE.md
         // text, cleared of what a crash left.
         if let Some(folder) = store::folder().filter(|_| !demo) {
@@ -1979,6 +2009,7 @@ impl App {
                     let card = &mut project.cards[index];
                     let worker = card.worker;
                     card.merged = true;
+                    card.merged_at = now;
                     card.kind = Kind::Shipped;
                     card.label = "Merged".to_owned();
                     card.updated = now;
@@ -2040,6 +2071,7 @@ impl App {
                     last_alert: String::new(),
                     fix_attempts: 0,
                     merged: false,
+                    merged_at: 0,
                     closed: false,
                     reopen_issue: false,
                     review: Default::default(),
@@ -2059,6 +2091,19 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            message,
+            Message::Mouse(_)
+                | Message::Wheel(_)
+                | Message::Escape
+                | Message::Input(_)
+                | Message::Send
+                | Message::OpenCard(_)
+                | Message::OpenThread(_)
+        ) && !self.demo
+        {
+            self.note_presence();
+        }
         // "Saved" shows beside the control that saved, and only after it did.
         let mark = match &message {
             Message::RepoWorkers(index, _) => self.repo_path(*index).map(Saved::Repo),
@@ -2090,6 +2135,25 @@ impl App {
             }
         }
         task
+    }
+
+    /// The user did something. After a long quiet time, build the away
+    /// digest first. Nothing here starts an agent turn.
+    pub(crate) fn note_presence(&mut self) {
+        let (last, now) = (self.state.last_active, model::now());
+        if last == now {
+            return;
+        }
+        if digest::away(last, now) {
+            let old = std::mem::take(&mut self.digests);
+            self.digests = digest::update_all(&self.state.projects, last, old);
+        }
+        self.state.last_active = now;
+        // Saved at most once a minute, so a restart sees a recent time.
+        if now.saturating_sub(self.active_saved) >= 60 {
+            self.active_saved = now;
+            self.save();
+        }
     }
 
     /// Drops typed names and the marker of repos that are no longer open.
@@ -2360,6 +2424,12 @@ impl App {
             }
             Message::Focus(repo) => {
                 self.focus = repo;
+                Task::none()
+            }
+            Message::DismissDigest => {
+                if let Some(key) = self.project().map(|p| p.key) {
+                    self.digests.retain(|(k, _)| *k != key);
+                }
                 Task::none()
             }
             Message::OpenCard(card) => {
@@ -3258,7 +3328,8 @@ impl App {
             }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {
-                    self.images.remove(index);
+                    let image = self.images.remove(index);
+                    discard_unsent(std::slice::from_ref(&image));
                 }
                 Task::none()
             }
@@ -3320,6 +3391,7 @@ impl App {
             Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
                 store::log_exit("clean quit");
+                self.save();
                 self.halt_all();
                 exit_when_ended()
             }
@@ -3525,6 +3597,7 @@ impl App {
             if agent.spec.provider != chief.provider {
                 agent.session = None;
                 agent.primed = false;
+                agent.chats.clear();
             }
             agent.spec = chief.clone();
         }
@@ -3743,7 +3816,7 @@ impl App {
         self.popup = None;
         self.input.clear();
         self.editor = iced::widget::text_editor::Content::new();
-        self.images.clear();
+        discard_unsent(&std::mem::take(&mut self.images));
         self.pulses.clear();
         self.births.clear();
         self.ghosts.clear();
@@ -3853,9 +3926,8 @@ impl App {
                 if in_chief {
                     self.tell_card(id, thread);
                 }
-                let task = self.answer(id, &text);
+                let task = self.answer_in(id, &text, in_chief.then_some(thread));
                 if in_chief {
-                    self.file_message(id, thread);
                     if let Some(card) = mention {
                         let at = self.state.current;
                         if let Some(project) = at.and_then(|at| self.state.projects.get_mut(at)) {
@@ -3877,7 +3949,7 @@ impl App {
         let (Some(pi), Some(id)) = (self.state.current, self.selected) else {
             return Task::none();
         };
-        if text.is_empty() {
+        if text.is_empty() && self.images.is_empty() {
             return Task::none();
         }
         let thread = self.thread;
@@ -3887,7 +3959,19 @@ impl App {
         if !agent.busy && !agent.hold_paused {
             return self.send();
         }
-        agent.hold(text, thread);
+        // The card keeps the images as files, so they survive a restart.
+        let paths = match self.save_images() {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.notice = Some(format!("Could not save the image: {error}"));
+                return Task::none();
+            }
+        };
+        let Some(agent) = self.state.projects[pi].agent_mut(id) else {
+            return Task::none();
+        };
+        agent.hold(text, thread, paths);
+        self.images.clear();
         self.input.clear();
         self.editor = iced::widget::text_editor::Content::new();
         self.save();
@@ -3918,17 +4002,29 @@ impl App {
                 Task::batch(tasks)
             }
             HeldAct::Delete => {
-                agent.unhold(held);
+                if let Some(card) = agent.unhold(held) {
+                    discard_images(&card.images);
+                }
                 self.save();
                 Task::none()
             }
             HeldAct::Edit => {
-                if !self.input.trim().is_empty() {
+                if !self.input.trim().is_empty() || !self.images.is_empty() {
                     self.notice = Some("Send or clear what you typed first.".to_owned());
                     return Task::none();
                 }
                 match agent.unhold(held) {
                     Some(card) => {
+                        // Put the images back in the box, as they were typed.
+                        let folder = store::folder().map(|folder| folder.join("images"));
+                        self.images = card
+                            .images
+                            .iter()
+                            .filter_map(|path| paste::load_saved(path, folder.as_deref()?))
+                            .collect();
+                        if self.images.len() < card.images.len() {
+                            self.notice = Some("Some images could not be found again.".to_owned());
+                        }
                         let task = self.update(Message::Input(card.text));
                         self.save();
                         task
@@ -3959,7 +4055,19 @@ impl App {
     /// Gives the agent a held message, filed in the thread it was typed in.
     fn put_held(&mut self, pi: usize, id: AgentId, card: model::Held) {
         self.chat_rows.show_mine(id);
-        self.deliver_user(pi, id, &card.text);
+        // An image file the user deleted since is left out, and said so.
+        let (present, gone): (Vec<PathBuf>, Vec<PathBuf>) =
+            card.images.iter().cloned().partition(|path| path.is_file());
+        if !gone.is_empty() {
+            self.notice = Some(if gone.len() == 1 {
+                "1 image was no longer on this computer".to_owned()
+            } else {
+                format!("{} images were no longer on this computer", gone.len())
+            });
+        }
+        // The image lines go with the text, as for a message typed now.
+        let text = paste::with_images(&card.text, &present);
+        self.deliver_user(pi, id, &text);
         if let Some(entry) = self.state.projects[pi]
             .agent_mut(id)
             .and_then(|a| a.transcript.last_mut())
@@ -3981,8 +4089,11 @@ impl App {
             .collect();
         for id in over {
             if let Some(agent) = project.agent_mut(id) {
-                let n = agent.held.len();
-                agent.held.clear();
+                let cards = std::mem::take(&mut agent.held);
+                let n = cards.len();
+                for card in &cards {
+                    discard_images(&card.images);
+                }
                 agent.hold_paused = false;
                 self.notice = Some(format!(
                     "Dropped {n} held message(s) for {}: its task is over.",
@@ -4002,7 +4113,11 @@ impl App {
         let folder = folder.join("images");
         self.images
             .iter()
-            .map(|image| paste::save(&folder, image))
+            .map(|image| match &image.saved {
+                // Already a file (it came back from a held message).
+                Some(path) => Ok(path.clone()),
+                None => paste::save(&folder, image),
+            })
             .collect()
     }
 
@@ -4073,9 +4188,10 @@ impl App {
                 let choice = question::choices(question::text(entry), &open.options)
                     .into_iter()
                     .nth(button)?;
-                Some((choice, entry.repo_line.clone(), entry.thread))
+                let asked = question::text(entry).to_owned();
+                Some((choice, entry.repo_line.clone(), entry.thread, asked))
             });
-        let Some((choice, repo_line, thread)) = choice else {
+        let Some((choice, repo_line, thread, asked)) = choice else {
             return Task::none();
         };
         question::answer(agent, &choice.label);
@@ -4103,15 +4219,30 @@ impl App {
             }
             return self.after_change(pi);
         }
-        // The answer belongs to the thread of the question.
+        // The answer belongs to the thread of the question, and is a decision
+        // the other threads should know.
+        if let model::Thread::Card(card) = thread {
+            let asked: String = asked.chars().take(60).collect();
+            let what = format!("asked \"{asked}\", answered \"{}\"", choice.label);
+            thread_brief::decide(&mut self.state.projects[pi], card, &what);
+        }
         self.tell_card(id, thread);
-        let task = self.answer(id, &choice.reply);
-        self.file_message(id, thread);
-        task
+        self.answer_in(id, &choice.reply, Some(thread))
     }
 
     /// Gives an agent a message from the user and lets it carry on.
     fn answer(&mut self, id: AgentId, text: &str) -> Task<Message> {
+        self.answer_in(id, text, None)
+    }
+
+    /// `answer`, filed in `thread` before the turn starts, so the turn runs
+    /// in that thread's chat.
+    fn answer_in(
+        &mut self,
+        id: AgentId,
+        text: &str,
+        thread: Option<model::Thread>,
+    ) -> Task<Message> {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
@@ -4122,6 +4253,9 @@ impl App {
             self.interrupt(pi, id);
         }
         self.deliver_user(pi, id, text);
+        if let Some(thread) = thread {
+            self.file_message(id, thread);
+        }
         self.after_change_steering(pi, steered.then_some(id))
     }
 
@@ -4447,6 +4581,16 @@ impl App {
             return Task::none();
         };
         let mut tasks = Vec::new();
+        // A closed card's thread is archived: its chat is not kept.
+        let open: Vec<u64> = project
+            .cards
+            .iter()
+            .filter(|c| !c.is_over())
+            .map(|c| c.id)
+            .collect();
+        for agent in &mut project.agents {
+            agent.chats.retain(|card, _| open.contains(card));
+        }
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
@@ -4515,13 +4659,28 @@ impl App {
                 }
             };
             let wanted = server.is_some();
-            let (preamble, instructions) = opening(project, agent, wanted, pass.is_some());
+            // The orchestrator's turn takes only what belongs to its thread.
+            let (notes, mail) = thread_brief::take(project, index);
+            let agent = &project.agents[index];
+            let card = thread_card(project, agent);
+            let (preamble, instructions) = opening_in(project, agent, wanted, pass.is_some(), card);
+            // A card thread has its own short chat: it is told the card and
+            // the project, not the General history.
+            // The brief is sent again only when it changed (or the chat is new).
+            let brief = card.and_then(|card| Some((card, thread_brief::brief(project, card)?)));
+            let said = brief.as_ref().and_then(|(card, brief)| {
+                let held = agent.chats.get(card);
+                held.is_none_or(|c| c.session.is_none() || c.brief != *brief)
+                    .then_some(brief.clone())
+            });
+            // The brief is part of the opening, not a note: a stopped turn
+            // leaves no copy of it behind to be said twice.
+            let preamble = match said {
+                Some(said) => format!("{said}\n\n{preamble}"),
+                None => preamble,
+            };
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
-            // Read by a turn that was stopped: said again.
-            agent.notes.append(&mut agent.reading);
-            let notes: Vec<String> = agent.notes.drain(..).collect();
-            let mail: Vec<String> = agent.inbox.drain(..).collect();
             // Notes too: a failed turn leaves its mail there.
             let told: Vec<String> = notes.iter().chain(&mail).cloned().collect();
             agent.turn_mail = agent.mail_ids(told.iter());
@@ -4529,6 +4688,7 @@ impl App {
             agent.busy = true;
             agent.in_flight = true;
             agent.turn_thread = agent.reply_thread;
+            agent.cut_thread = agent.turn_thread;
             // Started by a message of the user, or only by mail?
             let mark = agent.turn_mark;
             agent.turn_user_entry = agent
@@ -4600,12 +4760,17 @@ impl App {
                 self.notice = Some(why);
             }
             let agent = &project.agents[index];
+            #[cfg(test)]
+            let said_prompt = prompt.clone();
             let request = TurnRequest {
                 provider: agent.spec.provider,
                 model: agent.spec.model.clone(),
                 effort: agent.spec.effort.clone(),
                 cwd: agent.cwd.clone(),
-                session: agent.session.clone(),
+                session: match &brief {
+                    Some((card, _)) => agent.chats.get(card).and_then(|c| c.session.clone()),
+                    None => agent.session.clone(),
+                },
                 prompt,
                 full_access,
                 mcp: pass.as_ref().map(mcp::Pass::attach),
@@ -4637,6 +4802,9 @@ impl App {
                     used: Vec::new(),
                     answers: HashMap::new(),
                     sent: Some(Instant::now()),
+                    chat: brief,
+                    #[cfg(test)]
+                    prompt: said_prompt,
                 },
             );
             tasks.push(task);
@@ -4720,13 +4888,23 @@ impl App {
                 Task::none()
             }
             RunEvent::Session(session) => {
-                agent.session = Some(session);
-                agent.primed = true;
                 // The tool answered, so it has the prompt.
                 let given = turn.instructions.take();
                 let new = given.is_some();
-                if let Some(version) = given {
-                    agent.instructions = version;
+                if let Some((card, brief)) = &turn.chat {
+                    // A card thread has its own chat; General keeps its own.
+                    let chat = agent.chats.entry(*card).or_default();
+                    chat.session = Some(session);
+                    chat.brief = brief.clone();
+                    if let Some(version) = given {
+                        chat.instructions = version;
+                    }
+                } else {
+                    agent.session = Some(session);
+                    agent.primed = true;
+                    if let Some(version) = given {
+                        agent.instructions = version;
+                    }
                 }
                 if agent.unsent.take().is_some() || new {
                     self.save();
@@ -5146,6 +5324,7 @@ impl App {
             } => {
                 let column = column.as_deref();
                 let worker = card_tools::finish(project, from, card, outcome, column, &summary)?;
+                thread_brief::decide(project, card, &format!("ended: {summary}"));
                 self.halt(pi, worker, Halt::App);
                 self.reviews.abort(pi, card);
             }
@@ -5932,6 +6111,7 @@ impl App {
         card.merged = true;
         card.needs_user = false;
         card.updated = model::now();
+        card.merged_at = card.updated;
         let (worker, repo, closed) = (card.worker, card.repo, card.closed);
         // Its turn ends below, so closing the app cuts nothing.
         if let Some(agent) = project.agents.iter_mut().find(|a| a.id == worker) {
@@ -6114,6 +6294,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
+        decisions: Vec::new(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
@@ -6328,6 +6509,12 @@ struct Turn {
     instructions: Option<String>,
     /// When the prompt was sent; taken at the first output.
     sent: Option<Instant>,
+    /// Set when the turn runs in a card thread's own chat: the card, and the
+    /// brief the turn was given (kept once the tool has the prompt).
+    chat: Option<(u64, String)>,
+    /// All the turn was told, for tests that count the text sent.
+    #[cfg(test)]
+    prompt: String,
 }
 
 /// Why an agent's process is stopped.
@@ -6372,18 +6559,30 @@ const UPDATED: &str = "Your instructions were updated. They replace the earlier 
 /// The instructions a turn starting now must carry, and their version: all of
 /// them on the first turn, and once more after they changed.
 fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, Option<String>) {
+    instructions_in(project, agent, tools, (agent.primed, &agent.instructions))
+}
+
+/// `instructions_for`, for a chat that has `given`: whether it has any
+/// instructions, and of which version. A card thread has a chat of its own.
+fn instructions_in(
+    project: &Project,
+    agent: &Agent,
+    tools: bool,
+    given: (bool, &str),
+) -> (String, Option<String>) {
     let mut version = prompts::version(project, agent);
     if tools {
         version.push_str("+tools");
     }
-    if agent.primed && agent.instructions == version {
+    let (primed, held) = given;
+    if primed && held == version {
         return (String::new(), None);
     }
     let mut text = prompts::preamble(project, agent);
     if tools {
         text.push_str(prompts::TOOLS);
     }
-    if agent.primed {
+    if primed {
         text = format!("{UPDATED}\n{text}");
     }
     (text, Some(version))
@@ -6392,13 +6591,43 @@ fn instructions_for(project: &Project, agent: &Agent, tools: bool) -> (String, O
 /// The instructions of a turn that should have Sugento's tools (`wanted`) and
 /// has them or not. Without them the agent is told so: an earlier turn of its
 /// session may have said otherwise.
+#[cfg(test)]
 fn opening(
     project: &Project,
     agent: &Agent,
     wanted: bool,
     given: bool,
 ) -> (String, Option<String>) {
-    let (mut text, version) = instructions_for(project, agent, given);
+    opening_in(project, agent, wanted, given, None)
+}
+
+/// The orchestrator chat of a card thread, when the next turn is in one: its
+/// card. Only the orchestrator has them, and only for a card that is open.
+fn thread_card(project: &Project, agent: &Agent) -> Option<u64> {
+    match project.home(agent.reply_thread) {
+        model::Thread::Card(card) if agent.role == Role::Chief => Some(card),
+        _ => None,
+    }
+}
+
+/// `opening` for the chat of card thread `chat`, if the turn is in one.
+fn opening_in(
+    project: &Project,
+    agent: &Agent,
+    wanted: bool,
+    given: bool,
+    chat: Option<u64>,
+) -> (String, Option<String>) {
+    let held = chat.map(|card| agent.chats.get(&card).cloned().unwrap_or_default());
+    let (mut text, version) = match &held {
+        Some(held) => instructions_in(
+            project,
+            agent,
+            given,
+            (held.session.is_some(), &held.instructions),
+        ),
+        None => instructions_for(project, agent, given),
+    };
     if wanted && !given {
         text.push_str(NO_TOOLS);
     }
@@ -6677,6 +6906,7 @@ fn spawn_worker(
         last_alert: String::new(),
         fix_attempts: 0,
         merged: false,
+        merged_at: 0,
         closed: false,
         reopen_issue: false,
         review: Default::default(),
@@ -7603,10 +7833,11 @@ pub(crate) mod tests {
         let _ = app.answer(worker, "go");
         assert!(app.turns.contains_key(&(0, worker)));
         let project = &mut app.state.projects[0];
-        project
-            .agent_mut(worker)
-            .unwrap()
-            .hold("late".to_owned(), model::Thread::General);
+        project.agent_mut(worker).unwrap().hold(
+            "late".to_owned(),
+            model::Thread::General,
+            Vec::new(),
+        );
         project
             .cards
             .iter_mut()
@@ -7661,6 +7892,171 @@ pub(crate) mod tests {
         assert!(agent.transcript.iter().any(|e| e.text == "now"));
     }
 
+    /// Holds "look" with one image in the box, while the agent is busy.
+    fn hold_with_image(app: &mut App) {
+        app.images.push(paste::sample());
+        app.input = "look".to_owned();
+        let _ = app.hold();
+    }
+
+    #[test]
+    fn hold_moves_the_image_onto_the_card() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        assert!(app.images.is_empty() && app.input.is_empty());
+        let card = app.state.projects[0]
+            .agent(id)
+            .unwrap()
+            .held
+            .last()
+            .unwrap();
+        assert_eq!(card.text, "look");
+        assert_eq!(card.images.len(), 1);
+        assert!(card.images[0].is_file(), "the image is saved as a file");
+    }
+
+    #[test]
+    fn a_held_image_is_sent_after_a_clean_turn() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        let path = app.state.projects[0].agent(id).unwrap().held[2].images[0].clone();
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        let expected = paste::with_images("look", std::slice::from_ref(&path));
+        assert!(
+            agent
+                .transcript
+                .iter()
+                .any(|e| e.who == Who::User && e.text == expected),
+            "the sent message carries the image line"
+        );
+    }
+
+    #[test]
+    fn edit_puts_the_held_image_back_in_the_box() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        hold_with_image(&mut app);
+        let card = app.state.projects[0].agent(id).unwrap().held[2].id;
+        let _ = app.held(id, card, HeldAct::Edit);
+        assert_eq!(app.input, "look");
+        assert_eq!(app.images.len(), 1);
+        assert!(app.state.projects[0].agent(id).unwrap().held.len() == 2);
+    }
+
+    #[test]
+    fn a_held_image_stays_held_after_a_user_stop() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        app.stop_by_user(0, id);
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.held.len(), 3, "nothing held went out after Stop");
+        assert!(
+            !agent
+                .transcript
+                .iter()
+                .any(|e| e.text.contains("Attached image"))
+        );
+    }
+
+    #[test]
+    fn a_missing_held_image_is_left_out_with_a_note() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        let path = app.state.projects[0].agent(id).unwrap().held[2].images[0].clone();
+        std::fs::remove_file(&path).unwrap();
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        assert!(
+            agent
+                .transcript
+                .iter()
+                .any(|e| e.who == Who::User && e.text == "look"),
+            "the text goes out with no image line"
+        );
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("1 image was no longer on this computer")
+        );
+    }
+
+    #[test]
+    fn two_held_cards_keep_their_own_images() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        hold_with_image(&mut app);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let (one, two) = (
+            agent.held[2].images[0].clone(),
+            agent.held[3].images[0].clone(),
+        );
+        assert_ne!(one, two);
+        // The turn fails, so Resume sends all four in order.
+        end_turn(&mut app, id, Some("boom"));
+        let _ = app.held(id, 1, HeldAct::Resume);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let line = |path: &std::path::PathBuf| {
+            agent
+                .transcript
+                .iter()
+                .filter(|e| e.who == Who::User && e.text.contains(&path.display().to_string()))
+                .count()
+        };
+        assert_eq!((line(&one), line(&two)), (1, 1));
+    }
+
+    #[test]
+    fn delete_removes_the_held_image_file() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        hold_with_image(&mut app);
+        let card = app.state.projects[0].agent(id).unwrap().held[2].clone();
+        let path = card.images[0].clone();
+        assert!(path.is_file());
+        let _ = app.held(id, card.id, HeldAct::Delete);
+        assert!(!path.exists(), "the deleted card's image file is removed");
+    }
+
+    #[test]
+    fn edit_reuses_the_saved_image_file() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        hold_with_image(&mut app);
+        let card = app.state.projects[0].agent(id).unwrap().held[2].clone();
+        let _ = app.held(id, card.id, HeldAct::Edit);
+        assert_eq!(
+            app.images[0].saved.as_deref(),
+            Some(card.images[0].as_path())
+        );
+        assert_eq!((app.images[0].width, app.images[0].height), (640, 480));
+        let saved = app.save_images().unwrap();
+        assert_eq!(saved, card.images, "no second copy is made");
+    }
+
+    #[test]
+    fn removing_an_edited_image_deletes_its_file() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        hold_with_image(&mut app);
+        let card = app.state.projects[0].agent(id).unwrap().held[2].clone();
+        let _ = app.held(id, card.id, HeldAct::Edit);
+        let path = card.images[0].clone();
+        assert!(path.is_file());
+        let _ = app.update(Message::RemoveImage(0));
+        assert!(app.images.is_empty());
+        assert!(!path.exists(), "the file of an image taken out is removed");
+    }
+
+    #[test]
+    fn an_old_held_card_without_images_loads() {
+        let card: model::Held = serde_json::from_str(r#"{"id":1,"text":"hi"}"#).unwrap();
+        assert_eq!(card.text, "hi");
+        assert!(card.images.is_empty());
+    }
+
     #[test]
     fn held_messages_survive_a_save_and_old_files_load() {
         let (app, id) = busy_with_held();
@@ -7697,7 +8093,7 @@ pub(crate) mod tests {
         project
             .agent_mut(worker)
             .unwrap()
-            .hold("x".to_owned(), model::Thread::General);
+            .hold("x".to_owned(), model::Thread::General, Vec::new());
         project
             .cards
             .iter_mut()

@@ -871,7 +871,7 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
         let name = folder_name(folder);
         let title = if ask.commands {
             format!(
-                "{name}: approve shell commands that run on this computer, env variables and `.claude` files?"
+                "{name}: approve shell commands, env variables, permission rules and `.claude` files?"
             )
         } else {
             format!("{name}: approve `.claude` skills, commands and agents?")
@@ -4719,6 +4719,7 @@ fn message_view<'a>(
 
 pub mod chat;
 mod columns;
+mod digest_card;
 mod plan;
 pub mod strip;
 pub mod threads;
@@ -4946,6 +4947,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         container(tabs.wrap()).padding([8, 14]),
         hline(),
         threads,
+        digest_card::view(app, project, is_chief),
         strip::view(app),
         hline(),
         log,
