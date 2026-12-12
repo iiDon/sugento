@@ -14,6 +14,7 @@ use crate::{chatlog, metrics, queue, stream};
 pub const MAX_STEPS: usize = 12;
 pub const MAX_WORDS: usize = 6;
 pub const MAX_CHARS: usize = 80;
+pub const MAX_STATUS_CHARS: usize = 120;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -90,7 +91,10 @@ pub enum Accent {
 
 /// Whether an action only changes the steps on a card.
 pub fn is_step(action: &Action) -> bool {
-    matches!(action, Action::SetSteps { .. } | Action::UpdateStep { .. })
+    matches!(
+        action,
+        Action::SetSteps { .. } | Action::UpdateStep { .. } | Action::SetStatus { .. }
+    )
 }
 
 /// Does a step action; any other action is left alone.
@@ -100,8 +104,27 @@ pub fn apply(project: &mut Project, from: AgentId, action: &Action) -> Result<()
         Action::UpdateStep { card, index, state } => {
             update_step(project, from, *card, *index, *state)
         }
+        Action::SetStatus { card, text } => set_status(project, from, *card, text),
         _ => Ok(()),
     }
+}
+
+/// Sets the plain line under a card's title. Empty text clears it.
+pub fn set_status(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    text: &str,
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    let text = clean(text);
+    if text.chars().count() > MAX_STATUS_CHARS {
+        return Err(format!(
+            "The status line is too long: at most {MAX_STATUS_CHARS} characters. Nothing changed."
+        ));
+    }
+    card.design.status_line = text;
+    Ok(())
 }
 
 /// Replaces the steps of a card. An empty list removes them.
@@ -414,6 +437,29 @@ mod tests {
     }
 
     #[test]
+    fn the_status_line_is_cleaned_limited_and_owned() {
+        let mut t = team();
+        let p = &mut t.project;
+        set_status(p, t.worker, None, " Tests \u{202E}\n  running ").unwrap();
+        let line = |p: &Project, id| {
+            p.cards
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .design
+                .status_line
+                .clone()
+        };
+        assert_eq!(line(p, t.card), "Tests running");
+        let long = "x".repeat(MAX_STATUS_CHARS + 1);
+        assert!(set_status(p, t.worker, None, &long).is_err());
+        assert_eq!(line(p, t.card), "Tests running");
+        assert!(set_status(p, t.other_lead, Some(t.card), "no").is_err());
+        assert!(set_status(p, t.lead, Some(t.card), "").is_ok());
+        assert_eq!(line(p, t.card), "");
+    }
+
+    #[test]
     fn limits_are_refused_and_change_nothing() {
         let mut t = team();
         let p = &mut t.project;
@@ -600,5 +646,6 @@ mod tests {
         saved["design"] = serde_json::json!({"steps": [{"title": "a"}]});
         let card: Card = serde_json::from_value(saved).unwrap();
         assert_eq!(card.design.steps, [step("a")]);
+        assert_eq!(card.design.status_line, "");
     }
 }

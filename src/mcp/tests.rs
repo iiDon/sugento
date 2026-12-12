@@ -114,7 +114,8 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "request_review",
             "suggest_column",
             "set_steps",
-            "update_step"
+            "update_step",
+            "set_status"
         ]
     );
 
@@ -243,6 +244,7 @@ fn the_who_may_call_table() {
         (Tool::SuggestColumn, false, true, false),
         (Tool::SetSteps, true, true, true),
         (Tool::UpdateStep, true, true, true),
+        (Tool::SetStatus, true, true, true),
         (Tool::AddRepo, true, false, false),
     ];
     assert_eq!(rows.len(), Tool::ALL.len());
@@ -627,6 +629,15 @@ fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
         mine.design.steps[0].state,
         crate::card_design::StepState::Done
     );
+    let status = json!({"text": "  Writing\ntests "});
+    tool(&mut app, &token, "4", Tool::SetStatus, status).unwrap();
+    let long = json!({"text": "x".repeat(500)});
+    assert!(tool(&mut app, &token, "5", Tool::SetStatus, long).is_err());
+    let theirs = json!({"card": other, "text": "mine now"});
+    assert!(tool(&mut app, &token, "6", Tool::SetStatus, theirs).is_err());
+    let cards = &app.state.projects[0].cards;
+    let mine = cards.iter().find(|c| c.id == card).unwrap();
+    assert_eq!(mine.design.status_line, "Writing tests");
     // Showing steps is no last word.
     end(&mut app, worker, "");
     assert!(app.state.projects[0].agent(worker).unwrap().silent);

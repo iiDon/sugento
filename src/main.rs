@@ -5173,7 +5173,9 @@ impl App {
             Action::RequestReview { card } => {
                 return Ok(Applied(Some(self.request_review(pi, from, card)?)));
             }
-            action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
+            action @ (Action::SetSteps { .. }
+            | Action::UpdateStep { .. }
+            | Action::SetStatus { .. }) => {
                 card_design::apply(project, from, &action)?;
             }
             // A user who does not code must not read "PR" on the board.
