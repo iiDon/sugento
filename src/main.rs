@@ -3962,6 +3962,14 @@ impl App {
                 }
                 self.images.clear();
                 self.input.clear();
+                if let Some(agent) = self
+                    .state
+                    .current
+                    .and_then(|i| self.state.projects.get_mut(i))
+                    .and_then(|p| p.agent_mut(id))
+                {
+                    agent.suggestion.clear();
+                }
                 if let Some(id) = self.selected {
                     self.chat_rows.show_mine(id);
                 }
@@ -5412,6 +5420,10 @@ impl App {
                 }
                 ask_user(project, from, &text, options);
                 route_to_card(project, from, &shown);
+            }
+            Action::Suggest { text } => {
+                let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
+                agent.suggestion = plain(&text).chars().take(200).collect();
             }
             Action::StatusReport(report) => {
                 let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
