@@ -345,6 +345,7 @@ Show your progress on your card, so it never looks stuck: before you start, set 
 If only a check or a review is left, report done now. Do not send the same news again with `tell` or `report`.\n\
 If you could not finish, do not use `done`: send one `report` that starts with \"failed:\" and says why, then end your turn. \"failed\" means only that you could not finish.\n\
 If you are sent more work after `done`, push it, answer the sender once with `tell`, and end your turn.\n\
+Never force push, on any branch. Merge main in; do not rebase pushed work.\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {peers}.\n\
 {ask_leads}\
 {lfs}\
@@ -478,6 +479,9 @@ mod tests {
             }
             assert!(lead.contains("no worker or queued task already exists"));
             assert!(worker.contains("Report done exactly once"));
+            assert!(worker.contains(
+                "Never force push, on any branch. Merge main in; do not rebase pushed work."
+            ));
             assert!(worker.contains("what you did, what you found, what is left"));
             assert!(worker.contains("the PR number. Then end your turn."));
             let Role::Worker { card, .. } = each_role(&project)[2].role else {
