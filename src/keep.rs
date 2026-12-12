@@ -72,6 +72,12 @@ pub fn fresh_task(sent: u64, ended: u64, now: u64) -> bool {
     sent > 0 && (now.saturating_sub(sent) < FRESH || (ended > 0 && sent > ended))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: use the app's real hardened setup on this thread.
+    static REAL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     git_with(folder, args, &[])
 }
@@ -79,10 +85,19 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
 fn git_with(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
     // A call that reaches a remote may not use a local-path remote, so a
     // failure there is "unknown" and the work is kept. The tests use local
-    // remotes, so they take the local setup.
-    let network = !cfg!(test) && matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
+    // remotes, so they take plain git, except the one that sets `REAL_SETUP`
+    // to prove the refusal.
+    let network = matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
     #[cfg(test)]
-    let mut command = crate::safe_git::plain_for_tests(folder);
+    let mut command = if REAL_SETUP.with(std::cell::Cell::get) {
+        if network {
+            crate::safe_git::network(folder)
+        } else {
+            crate::safe_git::command(folder)
+        }
+    } else {
+        crate::safe_git::plain_for_tests(folder)
+    };
     #[cfg(not(test))]
     let mut command = if network {
         crate::safe_git::network(folder)
@@ -697,6 +712,24 @@ mod tests {
         git(&work, &["update-ref", "-d", "refs/remotes/origin/task"]).unwrap();
         let merged = [pr(5, "task", "MERGED")];
         assert_eq!(look(&work, "task", &[], &merged).0, Work::None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The app's real network setup refuses a local-path remote, so the answer
+    /// is "unknown" and the work is kept. The control is the test above: with
+    /// plain git the same repo is found pushed.
+    #[test]
+    fn a_local_path_remote_is_refused_in_the_real_setup_and_the_work_is_kept() {
+        let (root, work) = repo("refused");
+        commit(&work, "more");
+        git(&work, &["push", "-q", "origin", "task:refs/pull/5/head"]).unwrap();
+        git(&work, &["update-ref", "-d", "refs/remotes/origin/task"]).unwrap();
+        let merged = [pr(5, "task", "MERGED")];
+        assert_eq!(look(&work, "task", &[], &merged).0, Work::None);
+        REAL_SETUP.with(|flag| flag.set(true));
+        let kept = look(&work, "task", &[], &merged).0;
+        REAL_SETUP.with(|flag| flag.set(false));
+        assert_ne!(kept, Work::None, "the local remote was reached");
         let _ = std::fs::remove_dir_all(root);
     }
 

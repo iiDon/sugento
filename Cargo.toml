@@ -45,6 +45,10 @@ unicode-properties = { version = "0.1", default-features = false, features = ["g
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The owner of the hooks folder, to check it is the current user's.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
 [build-dependencies]
 # Puts the app icon into the Windows executable.
 winresource = { version = "0.1", default-features = false }
