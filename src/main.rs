@@ -88,6 +88,10 @@ const HOUR_TICKS: u64 = 109_000;
 /// steps, so every timer that counts ticks keeps its length in seconds.
 const SLOW_STEPS: u64 = 30;
 const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
+/// While only ambient motion runs (a working card's pulse, a spinner), about
+/// 10 redraws a second look the same and cost a third of the work.
+const AMBIENT_STEPS: u64 = 3;
+const AMBIENT_TICK: Duration = Duration::from_millis(33 * AMBIENT_STEPS);
 
 /// Did the count pass a number that is `offset` more than a multiple of
 /// `period` when it went from `before` to `after`? A slow tick jumps over
@@ -366,10 +370,6 @@ fn main() -> iced::Result {
     // Debug builds only: see src/smoke.rs.
     #[cfg(debug_assertions)]
     if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
-        std::process::exit(code);
-    }
-    #[cfg(debug_assertions)]
-    if let Some(code) = smoke::mail_once(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
     update::tidy();
@@ -666,6 +666,8 @@ pub struct Settings {
     pub confirm_delete: bool,
     /// Column names being typed, by column id, until the user saves them.
     pub column_names: BTreeMap<u64, String>,
+    /// A folder to seed being typed, by repo index, until it is added.
+    pub seed_typed: BTreeMap<usize, String>,
     /// The reset button was pressed once; the next press resets.
     pub confirm_reset: bool,
     /// Which page of the settings is open.
@@ -751,6 +753,12 @@ pub enum Message {
     RepoManagedSeed(usize),
     ManagedSeedAllow(usize),
     ManagedSeedCancel,
+    /// Text typed in the "folder to copy" box of one repo.
+    SeedFolderTyped(usize, String),
+    /// Add the typed folder to the repo's list.
+    SeedFolderAdd(usize),
+    /// Remove the folder at this place in the repo's list.
+    SeedFolderRemove(usize, usize),
     FixTries(i32),
     /// The progress report interval, in steps of 5 minutes.
     ReportEvery(i32),
@@ -967,6 +975,11 @@ pub enum Message {
     DismissCard(u64),
     /// The folder of a card to remove was looked at: has it unpushed work?
     RemoveChecked(usize, u64, bool),
+    /// The processes in a folder to remove are gone: check it and remove it.
+    TidyReady(usize, u64, Box<Tidy>),
+    /// A folder was dealt with, for the card with this title: `Some(reason)`
+    /// when it was kept.
+    FolderTidied(usize, u64, String, PathBuf, Option<String>),
     /// The folder of a card whose pull request merged was looked at.
     MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
@@ -1090,6 +1103,8 @@ pub struct App {
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
     pub cancel_ask: Option<u64>,
+    /// Worker folders being checked for removal: no reopen meanwhile.
+    pub tidying: std::collections::HashSet<PathBuf>,
     pub page: Page,
     /// The GitHub issues of each repo of the open project.
     pub issues: HashMap<usize, Vec<github::Issue>>,
@@ -1272,6 +1287,7 @@ impl App {
             last_frame: Instant::now(),
             model_search: String::new(),
             cancel_ask: None,
+            tidying: Default::default(),
             page: Page::Board,
             issues: HashMap::new(),
             plan: plan_cache::Plan::default(),
@@ -1617,8 +1633,7 @@ impl App {
             Subscription::none()
         };
         Subscription::batch([
-            iced::time::every(if self.animating() { TICK } else { SLOW_TICK })
-                .map(|_| Message::Tick),
+            iced::time::every(self.tick_interval()).map(|_| Message::Tick),
             iced::window::close_requests().map(|_| Message::Quit),
             escape,
             frames,
@@ -1717,6 +1732,7 @@ impl App {
             repo_names: BTreeMap::new(),
             confirm_delete: false,
             column_names: BTreeMap::new(),
+            seed_typed: BTreeMap::new(),
             confirm_reset: false,
             page: 0,
             seed_consent: None,
@@ -1763,6 +1779,28 @@ impl App {
     /// working card, a flying card or spark, a sliding pane, or the demo.
     /// Only then the tick is fast; otherwise it is slow.
     fn animating(&self) -> bool {
+        self.fast_motion() || self.ambient_motion()
+    }
+
+    /// How many ticks one timer beat counts, and so how fast the timer runs.
+    fn beat_steps(&self) -> u64 {
+        if self.fast_motion() {
+            1
+        } else if self.ambient_motion() {
+            AMBIENT_STEPS
+        } else {
+            SLOW_STEPS
+        }
+    }
+
+    /// The time between two ticks now.
+    pub fn tick_interval(&self) -> Duration {
+        TICK * self.beat_steps() as u32
+    }
+
+    /// True while something moves that needs full frame rate: flying cards
+    /// and sparks, sliding panes, bars, step ticks, or the demo.
+    fn fast_motion(&self) -> bool {
         self.demo
             || self.ticks < 3
             || self.sliding()
@@ -1771,13 +1809,18 @@ impl App {
             || !self.ghosts.is_empty()
             || !self.moved.is_empty()
             || self.motion.moving()
-            || self.checking
+            || self.card_motion()
+    }
+
+    /// True while only slow, never-ending motion runs: a spinner or a
+    /// working card's pulse. Ten frames a second are enough for it.
+    fn ambient_motion(&self) -> bool {
+        self.checking
             || self.check_result_at.is_some()
             || self
                 .tools
                 .iter()
                 .any(|t| t.state == setup::ToolState::Checking)
-            || self.card_motion()
             || self.state.projects.iter().any(|project| {
                 project.agents.iter().any(|agent| agent.busy)
                     || project.cards.iter().any(|card| {
@@ -2488,7 +2531,9 @@ impl App {
             Message::RepoWorkers(index, _)
             | Message::RepoSeed(index)
             | Message::RepoSeedWorkers(index)
-            | Message::ManagedSeedAllow(index) => self.repo_path(*index).map(Saved::Repo),
+            | Message::ManagedSeedAllow(index)
+            | Message::SeedFolderAdd(index)
+            | Message::SeedFolderRemove(index, _) => self.repo_path(*index).map(Saved::Repo),
             _ => saved_by(
                 &message,
                 self.settings.as_ref().is_some_and(|s| s.confirm_reset),
@@ -2751,7 +2796,7 @@ impl App {
         }
         match message {
             Message::Tick => {
-                let step = if self.animating() { 1 } else { SLOW_STEPS };
+                let step = self.beat_steps();
                 let before = self.ticks;
                 if !self.lives.is_empty() && (before..before + step).any(|n| n.is_multiple_of(30)) {
                     close_idle_lives(
@@ -2799,8 +2844,14 @@ impl App {
                 }
                 // Some card states depend on time passing, so look again now and then.
                 if crossed(before, ticks, 60, 0) && !self.demo {
+                    let mut retired = false;
                     for project in &mut self.state.projects {
+                        // A task done without a pull request leaves the board.
+                        retired |= card_tools::retire_done(project, model::now()) > 0;
                         project.refresh_cards();
+                    }
+                    if retired {
+                        self.save();
                     }
                 }
                 if crossed(before, ticks, 60, 0) && !self.demo {
@@ -3376,6 +3427,7 @@ impl App {
                     repo_names: BTreeMap::new(),
                     confirm_delete: false,
                     column_names: BTreeMap::new(),
+                    seed_typed: BTreeMap::new(),
                     confirm_reset: false,
                     page: 0,
                     seed_consent: None,
@@ -3555,6 +3607,54 @@ impl App {
                 }
                 task
             }
+            Message::SeedFolderTyped(index, text) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.error = None;
+                    settings.seed_typed.insert(index, text);
+                }
+                Task::none()
+            }
+            Message::SeedFolderAdd(index) => {
+                let typed = self
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.seed_typed.get(&index).cloned())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                let repo_path = self.repo_path(index).unwrap_or_default();
+                // The same text check the copy itself makes: no absolute
+                // path, no `..`. (Git-ignored is checked when a copy starts.)
+                match seed::validate(&repo_path, &typed) {
+                    Ok(clean) => {
+                        let clean = clean.to_string_lossy().replace('\\', "/");
+                        if let Some(settings) = &mut self.settings {
+                            settings.error = None;
+                            settings.seed_typed.remove(&index);
+                        }
+                        self.edit_project(|p| {
+                            if let Some(repo) = p.repos.get_mut(index)
+                                && !repo.seed_folders.contains(&clean)
+                            {
+                                repo.seed_folders.push(clean);
+                            }
+                        })
+                    }
+                    Err(why) => {
+                        if let Some(settings) = &mut self.settings {
+                            settings.error = Some(why);
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::SeedFolderRemove(index, at) => self.edit_project(|p| {
+                if let Some(repo) = p.repos.get_mut(index)
+                    && at < repo.seed_folders.len()
+                {
+                    repo.seed_folders.remove(at);
+                }
+            }),
             Message::RepoSeed(index) => self.edit_project(|p| {
                 if let Some(repo) = p.repos.get_mut(index) {
                     repo.seed_off = !repo.seed_off;
@@ -4067,7 +4167,26 @@ impl App {
                 self.reviews.abort(pi, card_id);
                 queue::cancel(&mut self.state.projects[pi], card_id);
                 self.remove_card(pi, card_id);
-                self.after_change(pi)
+                // Like a lead's cancel: the folder goes at once, but only a
+                // clean, fully pushed one.
+                let repo = self.state.projects[pi]
+                    .repos
+                    .get(card.repo)
+                    .map(|repo| repo.path.clone());
+                let mut tasks = vec![self.after_change(pi)];
+                if let Some(repo) = repo.filter(|_| !self.demo) {
+                    let tidy = Tidy {
+                        repo,
+                        worktree: card.worktree.clone(),
+                        branch: card.branch.clone(),
+                        title: card.title.clone(),
+                        why: TidyWhy::UserCancel,
+                        pr: None,
+                        seed_running: false,
+                    };
+                    tasks.push(self.start_tidy(pi, card.worker, card_id, tidy));
+                }
+                Task::batch(tasks)
             }
             Message::DismissCard(card_id) => {
                 let Some(pi) = self.state.current else {
@@ -4093,6 +4212,58 @@ impl App {
                     });
                 }
                 self.dismiss(pi, card_id)
+            }
+            Message::TidyReady(pi, card_id, tidy) => {
+                let wanted = self
+                    .state
+                    .projects
+                    .get(pi)
+                    .is_some_and(|project| tidy.wanted(project, card_id));
+                if !wanted {
+                    return Task::none();
+                }
+                let (title, folder) = (tidy.title.clone(), tidy.worktree.clone());
+                // From here until it is done, no reopen may start a worker in it.
+                self.tidying.insert(folder.clone());
+                let work = tokio::task::spawn_blocking(move || tidy_now(&tidy));
+                Task::perform(work, move |done| {
+                    let why = done.unwrap_or_else(|_| Some("kept: could not be checked".into()));
+                    Message::FolderTidied(pi, card_id, title.clone(), folder.clone(), why)
+                })
+            }
+            Message::FolderTidied(pi, card_id, title, folder, why) => {
+                self.tidying.remove(&folder);
+                // The folder is gone: a worker that waited for it must make
+                // it again (Retry does) before any turn starts in it.
+                if why.is_none()
+                    && let Some(project) = self.state.projects.get_mut(pi)
+                {
+                    for agent in project.agents.iter_mut().filter(|a| a.cwd == folder) {
+                        agent.ready = false;
+                        agent.error = "Its folder was removed. Retry makes it again.".to_owned();
+                    }
+                }
+                let Some(project) = self.state.projects.get_mut(pi) else {
+                    return Task::none();
+                };
+                match project.cards.iter_mut().find(|c| c.id == card_id) {
+                    Some(card) => {
+                        // A removed folder leaves no old "kept" note behind.
+                        card.marks.folder = why.clone().unwrap_or_default();
+                        if let Some(why) = why {
+                            card_tools::record(card, format!("folder {why}"));
+                        }
+                    }
+                    // The card is gone (the user's Cancel): say it here.
+                    None => {
+                        if let Some(why) = why {
+                            self.notice = Some(format!(
+                                "The folder of the cancelled task \"{title}\" was left: {why}"
+                            ));
+                        }
+                    }
+                }
+                self.after_change(pi)
             }
             Message::RemoveChecked(pi, card_id, has_work) => {
                 if !has_work {
@@ -5081,6 +5252,14 @@ impl App {
         let Some(agent) = project.agent(id) else {
             return Task::none();
         };
+        let folder = project.cards.iter().find(|c| c.worker == id);
+        if self.tidying.contains(&agent.cwd)
+            || folder.is_some_and(|c| self.tidying.contains(&c.worktree))
+        {
+            self.notice =
+                Some("Its folder is being removed right now; try again in a moment.".to_owned());
+            return Task::none();
+        }
         if project.archived(agent) {
             let card = project.cards.iter().find(|c| c.worker == id).map(|c| c.id);
             if !card.is_some_and(|card| status::reopen(project, card)) {
@@ -5362,6 +5541,11 @@ impl App {
                 continue;
             }
             if project.archived(agent) {
+                continue;
+            }
+            // Its folder is being checked for removal: no turn starts in it
+            // until that is over (the message waits in the inbox).
+            if self.tidying.contains(&agent.cwd) {
                 continue;
             }
             // An ended task runs again only when the user writes to it.
@@ -6303,14 +6487,42 @@ impl App {
                 let column = column.as_deref();
                 let worker = card_tools::finish(project, from, card, outcome, column, &summary)?;
                 thread_brief::decide(project, card, &format!("ended: {summary}"));
+                // A cancelled card's folder goes at once, but only a clean,
+                // fully pushed one; the check is made when it goes.
+                let tidy = (outcome == card_tools::Outcome::Cancelled && !self.demo)
+                    .then(|| {
+                        let found = project.cards.iter().find(|c| c.id == card)?;
+                        Some(Tidy {
+                            repo: project.repos.get(found.repo)?.path.clone(),
+                            worktree: found.worktree.clone(),
+                            branch: found.branch.clone(),
+                            title: found.title.clone(),
+                            why: TidyWhy::Cancelled,
+                            pr: None,
+                            seed_running: false,
+                        })
+                    })
+                    .flatten();
                 self.halt(pi, worker, Halt::App);
                 self.reviews.abort(pi, card);
+                if let Some(tidy) = tidy {
+                    return Ok(Applied(Some(self.start_tidy(pi, worker, card, tidy)), None));
+                }
             }
             Action::ReopenCard {
                 card,
                 column,
                 reason,
             } => {
+                // Its folder is being checked for removal right now.
+                let folder = project.cards.iter().find(|c| c.id == card);
+                if folder.is_some_and(|c| self.tidying.contains(&c.worktree)) {
+                    return Err(
+                        "Its folder is being removed right now; reopen it again in a moment."
+                            .to_owned()
+                            .into(),
+                    );
+                }
                 card_tools::reopen(project, from, card, column.as_deref(), &reason)?;
             }
             Action::MoveCard {
@@ -7004,6 +7216,8 @@ impl App {
         };
         let (worker, repo, issue) = (card.worker, card.repo, card.issue);
         let (title, worktree) = (card.title.clone(), card.worktree.clone());
+        let branch = card.branch.clone();
+        let number = found.pr.number;
         let lead = project.lead_of(repo).map(|a| a.name.clone());
         let now = model::now();
         let mut facts = keep::Facts {
@@ -7046,23 +7260,40 @@ impl App {
                 }
             }
             None => {
-                let path = project.repos.get(repo).map(|repo| repo.path.clone());
+                let tidy = project.repos.get(repo).map(|repo| Tidy {
+                    repo: repo.path.clone(),
+                    worktree,
+                    branch,
+                    title,
+                    why: TidyWhy::Merged,
+                    pr: Some(number),
+                    seed_running: false,
+                });
                 self.ship_card(pi, card_id);
-                if let Some(path) = path {
-                    // A folder a process is still in cannot be removed.
-                    let mut earlier = self.ending_of(pi, worker);
-                    // The reviewer works in the same folder.
-                    earlier.extend(self.reviews.ending_of(pi, card_id));
-                    let remove = async move {
-                        runner::tree::ended(earlier).await;
-                        github::remove_worktree(path, worktree).await;
-                    };
-                    tasks.push(Task::future(remove).discard());
+                if let Some(tidy) = tidy {
+                    tasks.push(self.start_tidy(pi, worker, card_id, tidy));
                 }
             }
         }
         tasks.push(self.after_change(pi));
         Task::batch(tasks)
+    }
+
+    /// Waits until the worker's and the reviewer's processes are gone, then
+    /// asks for the folder to be checked and removed (`Message::TidyReady`).
+    /// The check itself is made at removal time, on a thread, by
+    /// `keep::remove_if_clean`.
+    fn start_tidy(&self, pi: usize, worker: AgentId, card_id: u64, tidy: Tidy) -> Task<Message> {
+        let mut earlier = self.ending_of(pi, worker);
+        earlier.extend(self.reviews.ending_of(pi, card_id));
+        let tidy = Box::new(tidy);
+        Task::future(async move {
+            runner::tree::ended(earlier).await;
+            // A copy still running for this folder ends first.
+            let mut tidy = tidy;
+            tidy.seed_running = !seed::cancel_and_wait(&tidy.worktree).await;
+            Message::TidyReady(pi, card_id, tidy)
+        })
     }
 
     fn merge(&mut self, card_id: u64) -> Task<Message> {
@@ -7177,6 +7408,63 @@ fn exit_when_ended() -> Task<Message> {
     Task::future(runner::tree::all_ended())
         .discard()
         .chain(iced::exit())
+}
+
+/// Why a worker's folder is to be removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TidyWhy {
+    /// A lead ended the card as cancelled.
+    Cancelled,
+    /// The user's Cancel button; the card is gone.
+    UserCancel,
+    /// Its pull request merged.
+    Merged,
+}
+
+/// A folder to remove after its worker stopped, if it is still wanted then.
+#[derive(Debug, Clone)]
+pub struct Tidy {
+    repo: PathBuf,
+    worktree: PathBuf,
+    branch: String,
+    title: String,
+    why: TidyWhy,
+    /// The pull request that merged.
+    pr: Option<u64>,
+    /// A seed copy into the folder had not stopped when the wait ended.
+    seed_running: bool,
+}
+
+/// Checks and removes the folder of `tidy`; `Some(reason)` when it was kept.
+/// Runs git: not on the UI thread.
+fn tidy_now(tidy: &Tidy) -> Option<String> {
+    if tidy.seed_running {
+        return Some("kept: seed copy still running".to_owned());
+    }
+    keep::remove_if_clean(&tidy.repo, &tidy.worktree, &tidy.branch, tidy.pr).err()
+}
+
+impl Tidy {
+    /// After the wait: is the card still in the state that asked for this? A
+    /// card that was reopened, or a folder another card uses now, is left.
+    fn wanted(&self, project: &Project, card_id: u64) -> bool {
+        let card = project.cards.iter().find(|c| c.id == card_id);
+        let shared = project.cards.iter().any(|c| {
+            c.id != card_id && c.worktree == self.worktree && !c.merged && c.marks.ended.is_none()
+        });
+        let state = match self.why {
+            TidyWhy::Cancelled => card.is_some_and(|c| {
+                c.marks
+                    .ended
+                    .as_ref()
+                    .is_some_and(|e| e.outcome == card_tools::Outcome::Cancelled)
+                    && project.agent(c.worker).is_none_or(|a| !a.busy)
+            }),
+            TidyWhy::UserCancel => card.is_none(),
+            TidyWhy::Merged => card.is_none_or(|c| c.merged && c.marks.ended.is_none()),
+        };
+        state && !shared
+    }
 }
 
 /// What was found about a card whose pull request merged.
@@ -8919,6 +9207,172 @@ pub(crate) mod tests {
         assert_eq!(state.attention(), Some(status::Attention::Problem));
         let _ = app.on_worktree(0, last, Err("again".to_owned()));
         assert_eq!(breaker_mail(&app), 1);
+    }
+
+    #[test]
+    fn a_folder_is_removed_only_while_its_card_still_wants_it() {
+        let mut app = queue_app(0);
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let (card, worker) = (project.cards[0].id, project.cards[0].worker);
+        let lead = project.lead_of(0).unwrap().id;
+        project.agent_mut(worker).unwrap().busy = false;
+        let folder = project.cards[0].worktree.clone();
+        let tidy = |why| Tidy {
+            repo: PathBuf::from("r"),
+            worktree: folder.clone(),
+            branch: "b".into(),
+            title: "t".into(),
+            why,
+            pr: None,
+            seed_running: false,
+        };
+        let cancelled = tidy(TidyWhy::Cancelled);
+        // Not ended: nothing asked for it.
+        assert!(!cancelled.wanted(project, card));
+        card_tools::finish(
+            project,
+            lead,
+            card,
+            card_tools::Outcome::Cancelled,
+            None,
+            "x",
+        )
+        .unwrap();
+        assert!(cancelled.wanted(project, card));
+        // Reopened during the wait: the folder stays.
+        card_tools::reopen(project, lead, card, None, "again").unwrap();
+        assert!(!cancelled.wanted(project, card));
+        // A merged card is wanted only while it is merged and not reopened.
+        let merged = tidy(TidyWhy::Merged);
+        assert!(!merged.wanted(project, card));
+        project.cards[0].merged = true;
+        assert!(merged.wanted(project, card));
+        // Another live card in the same folder keeps it.
+        let mut other = project.cards[0].clone();
+        (other.id, other.merged) = (card + 100, false);
+        project.cards.push(other);
+        assert!(!merged.wanted(project, card));
+        // The user's Cancel: only once the card is gone.
+        let user = tidy(TidyWhy::UserCancel);
+        assert!(!user.wanted(project, card));
+        project.cards.retain(|c| c.id != card && c.id != card + 100);
+        assert!(user.wanted(project, card));
+    }
+
+    #[test]
+    fn a_reopen_waits_while_the_folder_is_being_checked_for_removal() {
+        let mut app = queue_app(0);
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let (card, worker) = (project.cards[0].id, project.cards[0].worker);
+        let lead = project.lead_of(0).unwrap().id;
+        project.agent_mut(worker).unwrap().busy = false;
+        card_tools::finish(
+            project,
+            lead,
+            card,
+            card_tools::Outcome::Cancelled,
+            None,
+            "x",
+        )
+        .unwrap();
+        let folder = project.cards[0].worktree.clone();
+        let reopen = format!(
+            "```sugento\n[{{\"do\":\"reopen_card\",\"card\":{card},\"reason\":\"again\"}}]\n```"
+        );
+        app.tidying.insert(folder.clone());
+        let _ = app.apply_actions(0, lead, actions::parse(&reopen).0);
+        assert!(
+            app.state.projects[0].cards[0].marks.ended.is_some(),
+            "refused while the folder is being removed"
+        );
+        app.tidying.remove(&folder);
+        let _ = app.apply_actions(0, lead, actions::parse(&reopen).0);
+        assert!(app.state.projects[0].cards[0].marks.ended.is_none());
+    }
+
+    #[test]
+    fn a_seed_copy_still_running_keeps_the_folder() {
+        let root = std::env::temp_dir().join(format!("sugento-tidy-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tree = root.join(".sugento-worktrees").join("wt");
+        std::fs::create_dir_all(&tree).unwrap();
+        let tidy = Tidy {
+            repo: root.join("repo"),
+            worktree: tree.clone(),
+            branch: "b".into(),
+            title: "t".into(),
+            why: TidyWhy::Cancelled,
+            pr: None,
+            seed_running: true,
+        };
+        assert_eq!(
+            tidy_now(&tidy),
+            Some("kept: seed copy still running".to_owned())
+        );
+        assert!(tree.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn no_turn_starts_and_no_retry_runs_in_a_folder_being_removed() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        app.state.current = Some(0);
+        let id = app.state.projects[0].cards[0].worker;
+        app.state.projects[0].agent_mut(id).unwrap().ready = true;
+        let cwd = app.state.projects[0].agent(id).unwrap().cwd.clone();
+        app.tidying.insert(cwd.clone());
+        // A message waits in the inbox; no turn starts.
+        app.state.projects[0].deliver(id, "lead:web", "hello");
+        let _ = app.after_change(0);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.busy && !agent.inbox.is_empty());
+        // Retry on a closed (archived) worker does not reopen it.
+        app.state.projects[0].cards[0].closed = true;
+        app.state.projects[0].cards[0].merged = true;
+        let _ = app.update(Message::Retry(id));
+        let card = &app.state.projects[0].cards[0];
+        assert!(card.closed && card.merged, "refused while tidying");
+        assert!(app.notice.is_some());
+        // Retry on a plain worker starts nothing either.
+        app.state.projects[0].cards[0].closed = false;
+        app.state.projects[0].cards[0].merged = false;
+        let _ = app.update(Message::Retry(id));
+        assert!(!app.state.projects[0].agent(id).unwrap().busy);
+    }
+
+    #[test]
+    fn a_message_that_waited_does_not_start_a_turn_in_a_removed_folder() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        app.state.current = Some(0);
+        let (card, id) = {
+            let c = &app.state.projects[0].cards[0];
+            (c.id, c.worker)
+        };
+        app.state.projects[0].agent_mut(id).unwrap().ready = true;
+        let cwd = app.state.projects[0].agent(id).unwrap().cwd.clone();
+        app.tidying.insert(cwd.clone());
+        app.state.projects[0].deliver(id, "lead:web", "hello");
+        let _ = app.after_change(0);
+        assert!(!app.state.projects[0].agent(id).unwrap().busy);
+        // The folder was removed: the waiting message must not run there.
+        let _ = app.update(Message::FolderTidied(
+            0,
+            card,
+            "t".into(),
+            cwd.clone(),
+            None,
+        ));
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.busy && !agent.inbox.is_empty());
+        assert!(!agent.ready, "the folder has to be made again first");
+        assert!(!agent.error.is_empty(), "and the user is told");
+        assert!(!app.tidying.contains(&cwd));
     }
 
     #[test]

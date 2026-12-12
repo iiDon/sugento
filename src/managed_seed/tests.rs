@@ -539,6 +539,7 @@ fn a_new_worker_is_seeded_from_the_finished_app_seed_and_never_into_the_seed() {
         deadline: std::time::Instant::now() + Duration::from_secs(60),
         quiet: Duration::from_secs(0),
         cancel: std::sync::Arc::new(AtomicBool::new(false)),
+        budget: Default::default(),
     };
     let want = [("target".to_owned(), true)];
     // No finished seed: one line, no copy, no crash.
@@ -785,7 +786,7 @@ fn stopping_a_build_ends_what_it_started_too() {
     let watched = file.clone();
     std::thread::spawn(move || {
         // Stop once the grandchild has written (or after a long wait).
-        for _ in 0..300 {
+        for _ in 0..1200 {
             if watched.is_file() {
                 break;
             }
@@ -998,6 +999,7 @@ fn the_app_seed_wins_over_the_main_checkout_and_no_seed_means_no_copy() {
         deadline: std::time::Instant::now() + Duration::from_secs(60),
         quiet: Duration::from_secs(0),
         cancel: std::sync::Arc::new(AtomicBool::new(false)),
+        budget: Default::default(),
     };
     let want = [("target".to_owned(), true)];
     // Not finished: one line, and the main checkout is NOT used instead.

@@ -172,7 +172,13 @@ pub struct Env {
     pub quiet: Duration,
     /// Set when the worker is stopped or removed.
     pub cancel: Arc<AtomicBool>,
+    /// Bytes that running copies still plan to write. Copies that share this
+    /// share one free-space budget.
+    pub budget: Arc<Mutex<u64>>,
 }
+
+/// The budget every real copy of the app shares.
+static BUDGET: std::sync::OnceLock<Arc<Mutex<u64>>> = std::sync::OnceLock::new();
 
 impl Env {
     pub fn real() -> Self {
@@ -182,6 +188,7 @@ impl Env {
             deadline: Instant::now() + LIMIT,
             quiet: QUIET,
             cancel: Arc::new(AtomicBool::new(false)),
+            budget: BUDGET.get_or_init(Default::default).clone(),
         }
     }
     fn stop(&self) -> Option<Stop> {
@@ -312,6 +319,7 @@ fn copy_tree(
     to: &Path,
     env: &Env,
     started: SystemTime,
+    held: Option<&Reserved>,
 ) -> Result<(), Stop> {
     std::fs::create_dir_all(to).map_err(|_| Stop::Busy)?;
     let entries = std::fs::read_dir(from).map_err(|_| Stop::Busy)?;
@@ -328,7 +336,7 @@ fn copy_tree(
         }
         let target = to.join(entry.file_name());
         if meta.is_dir() {
-            copy_tree(root, &path, &target, env, started)?;
+            copy_tree(root, &path, &target, env, started, held)?;
         } else if meta.is_file() {
             let time = meta.modified().map_err(|_| Stop::Busy)?;
             if time > started {
@@ -363,6 +371,9 @@ fn copy_tree(
             }
             if !stamped {
                 return Err(Stop::Busy);
+            }
+            if let Some(held) = held {
+                held.release(meta.len());
             }
         }
     }
@@ -489,17 +500,18 @@ pub fn seed_one(
         Err(_) => return skip("it took too long to look"),
     };
     let need = found.bytes;
-    match (env.free_bytes)(worktree) {
-        Some(free) if free >= need.saturating_add(env.margin) => {}
-        Some(_) => return skip("the disk would be left with too little free space"),
-        None => return skip("the free disk space is not known"),
-    }
+    // Copies running together share one budget: what the others are still
+    // copying is not free any more, even though the disk does not show it yet.
+    let reserved = match reserve(&env.budget, need, || (env.free_bytes)(worktree), env.margin) {
+        Ok(reserved) => reserved,
+        Err(why) => return skip(why),
+    };
     let tmp = folder.join(format!(
         "{TMP}{}-{}",
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = copy_tree(&source, &source, &tmp, env, started);
+    let result = copy_tree(&source, &source, &tmp, env, started, Some(&reserved));
     if let Err(stop) = result {
         remove_tmp(folder, &tmp);
         return match stop {
@@ -658,6 +670,47 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     }
 }
 
+/// Holds a share of the free-space budget until dropped.
+struct Reserved(Arc<Mutex<u64>>, std::sync::atomic::AtomicU64);
+
+impl Reserved {
+    /// Gives back `bytes` that are now written: the disk's own free-space
+    /// number already shows them, so they must not be counted twice.
+    fn release(&self, bytes: u64) {
+        let give = bytes.min(self.1.load(Ordering::Relaxed));
+        self.1.fetch_sub(give, Ordering::Relaxed);
+        let mut total = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *total = total.saturating_sub(give);
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.release(u64::MAX);
+    }
+}
+
+/// Takes `need` bytes from the shared budget: `free` minus what the other
+/// copies hold must stay at least `need` plus `margin`. The check and the
+/// reservation happen under one lock, so two copies cannot both pass.
+fn reserve(
+    budget: &Arc<Mutex<u64>>,
+    need: u64,
+    free: impl FnOnce() -> Option<u64>,
+    margin: u64,
+) -> Result<Reserved, &'static str> {
+    let mut total = budget.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(free) = free() else {
+        return Err("the free disk space is not known");
+    };
+    let left = free.saturating_sub(*total);
+    if left < need.saturating_add(margin) {
+        return Err("the disk would be left with too little free space");
+    }
+    *total = total.saturating_add(need);
+    Ok(Reserved(budget.clone(), need.into()))
+}
+
 /// The whole job for a new worker folder: checks each folder, copies, and
 /// returns the lines to log. Runs in the background thread of `start`.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -760,8 +813,9 @@ impl Active {
 }
 
 /// Ends the seed of `worktree`, if one runs, and waits (at most 10 s) for it
-/// to stop. Used when a worker is stopped or its folder is removed.
-pub async fn cancel_and_wait(worktree: &Path) {
+/// to stop. Used when a worker is stopped or its folder is removed. False when
+/// a copy has not stopped by then: it may still write into the folder.
+pub async fn cancel_and_wait(worktree: &Path) -> bool {
     let found: Vec<Arc<Active>> = active_list()
         .iter()
         .filter(|(path, _)| path == worktree)
@@ -772,10 +826,11 @@ pub async fn cancel_and_wait(worktree: &Path) {
     }
     for _ in 0..200 {
         if found.iter().all(|a| a.finished.load(Ordering::Relaxed)) {
-            return;
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    found.iter().all(|a| a.finished.load(Ordering::Relaxed))
 }
 
 /// Runs the seed in the background and returns at once. `env.cancel` is

@@ -179,7 +179,7 @@ fn remove_if_empty(repo: &Path, worktree: &Path) -> Result<(), String> {
     std::fs::remove_dir(worktree).map_err(|error| error.to_string())
 }
 
-fn is_reparse(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -193,15 +193,6 @@ fn is_reparse(meta: &std::fs::Metadata) -> bool {
 }
 
 /// The recent pull requests of the repo.
-/// Removes a worker's folder once its pull request is merged. Git refuses
-/// when the folder still has unsaved work, and then it is simply kept.
-pub async fn remove_worktree(repo: PathBuf, worktree: PathBuf) {
-    // A copy still running for this folder ends first.
-    crate::seed::cancel_and_wait(&worktree).await;
-    let path = worktree.display().to_string();
-    let _ = run_git(&repo, &["worktree", "remove", &path]).await;
-}
-
 pub async fn list_prs(repo: PathBuf) -> Result<Vec<PrInfo>, String> {
     let text = run(
         &repo,

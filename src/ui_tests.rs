@@ -4,7 +4,7 @@
 //! there is no network.
 
 use crate::tests::test_app;
-use crate::{App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
+use crate::{AMBIENT_STEPS, App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
 use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
@@ -3732,7 +3732,23 @@ fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
     busy.ticks = 100;
     assert!(busy.animating());
     let _ = busy.update(Message::Tick);
-    assert_eq!(busy.ticks, 101);
+    assert_eq!(busy.ticks, 100 + AMBIENT_STEPS);
+}
+
+/// Guard for #358: the cost of an animation is the number of redraws a
+/// second (each tick rebuilds and lays out the whole board). A working card
+/// alone must stay at 10 a second; flying cards keep 30.
+#[test]
+fn working_card_redraws_at_most_ten_times_a_second() {
+    let mut app = demo_app();
+    app.demo = false;
+    app.ticks = 100;
+    assert!(app.animating() && !app.fast_motion());
+    let per_second = |app: &App| 1000 / app.tick_interval().as_millis();
+    assert!(per_second(&app) <= 10, "{}", per_second(&app));
+    // Real motion still runs at the full rate.
+    app.tree_open = !app.tree_open;
+    assert!(app.sliding() && per_second(&app) >= 30);
 }
 
 #[test]
@@ -4885,4 +4901,50 @@ fn a_step_pop_keeps_the_fast_tick_until_it_ends() {
     let before = app.ticks;
     let _ = app.update(Message::Tick);
     assert_eq!(app.ticks - before, SLOW_STEPS);
+}
+
+#[test]
+fn seed_folders_are_added_and_removed_in_settings() {
+    let mut app = test_app();
+    app.state = demo::state();
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen.click("Repos").expect("the Repos page button");
+    });
+    let list = |app: &App| app.state.projects[0].repos[0].seed_folders.clone();
+    let hint = "Folder, for example node_modules";
+    // A path that leaves the repo is refused, with a reason.
+    interact(&mut app, |screen| {
+        screen.click(hint).expect("the folder box");
+        screen.typewrite("../outside");
+        screen.tap_key(Key::Named(Named::Enter));
+    });
+    assert!(list(&app).is_empty());
+    assert!(app.settings.as_ref().unwrap().error.is_some());
+    // So is an absolute one.
+    let _ = app.update(Message::SeedFolderTyped(0, "C:/Windows".to_owned()));
+    let _ = app.update(Message::SeedFolderAdd(0));
+    assert!(list(&app).is_empty());
+    let _ = app.update(Message::SeedFolderTyped(0, "/etc".to_owned()));
+    let _ = app.update(Message::SeedFolderAdd(0));
+    assert!(list(&app).is_empty());
+    // Blank text (Enter on an empty box) saves nothing.
+    let _ = app.update(Message::SeedFolderTyped(0, "  ".to_owned()));
+    let _ = app.update(Message::SeedFolderAdd(0));
+    assert!(list(&app).is_empty());
+    // A clean one is added and the box is emptied.
+    let _ = app.update(Message::SeedFolderTyped(0, "node_modules".to_owned()));
+    interact(&mut app, |screen| {
+        screen.tap_key(Key::Named(Named::Enter));
+    });
+    assert!(app.settings.as_ref().unwrap().seed_typed.contains_key(&0));
+    let _ = app.update(Message::SeedFolderAdd(0));
+    assert_eq!(list(&app), vec!["node_modules".to_owned()]);
+    assert!(app.settings.as_ref().unwrap().error.is_none());
+    // The row shows, and is removed.
+    interact(&mut app, |screen| {
+        screen.find("node_modules").expect("the folder row");
+    });
+    let _ = app.update(Message::SeedFolderRemove(0, 0));
+    assert!(list(&app).is_empty());
 }

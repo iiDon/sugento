@@ -5653,6 +5653,41 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 );
             }
         }
+        repos = repos.push(
+            text("Folders to copy into new worker folders (git-ignored, inside the repo):")
+                .size(12)
+                .color(MUTED),
+        );
+        for (at, folder) in repo.seed_folders.iter().enumerate() {
+            repos = repos.push(
+                row![
+                    text(folder.clone()).size(13).width(Fill),
+                    icon_button(Icon::Minus, Message::SeedFolderRemove(index, at)),
+                ]
+                .spacing(10)
+                .align_y(Center),
+            );
+        }
+        let typed = settings.seed_typed.get(&index).cloned().unwrap_or_default();
+        let can_add = !typed.trim().is_empty();
+        let add = button(center(icon(Icon::Plus, 16.0, MUTED)))
+            .width(32)
+            .height(32)
+            .padding(0)
+            .style(ghost(can_add))
+            .on_press_maybe(can_add.then_some(Message::SeedFolderAdd(index)));
+        repos = repos.push(
+            row![
+                text_input("Folder, for example node_modules", &typed)
+                    .on_input(move |t| Message::SeedFolderTyped(index, t))
+                    .on_submit(Message::SeedFolderAdd(index))
+                    .size(13)
+                    .padding(6),
+                add,
+            ]
+            .spacing(10)
+            .align_y(Center),
+        );
     }
     repos = repos.push(
         button(labeled(Icon::Plus, "Add a repo", MUTED))

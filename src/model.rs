@@ -1328,9 +1328,21 @@ impl Project {
         for index in 0..self.cards.len() {
             let card = &self.cards[index];
             let (column, label) = if let Some(ended) = &card.marks.ended {
-                (Kind::Shipped, ended.summary.clone())
+                let note = &card.marks.folder;
+                let label = if note.is_empty() {
+                    ended.summary.clone()
+                } else {
+                    format!("{} ({note})", ended.summary)
+                };
+                (Kind::Shipped, label)
             } else if card.merged && !card.closed {
-                (Kind::Shipped, "Merged".to_owned())
+                let note = &card.marks.folder;
+                let label = if note.is_empty() {
+                    "Merged".to_owned()
+                } else {
+                    format!("Merged ({note})")
+                };
+                (Kind::Shipped, label)
             } else {
                 let state = status::of_card(self, card);
                 // The card adds the "last activity" time itself.
@@ -1338,7 +1350,13 @@ impl Project {
                     status::State::Working { step, .. } => step.clone(),
                     other => other.text(crate::resume::local_offset()),
                 };
-                (state.kind(), label)
+                // A merged pull request is never a decision for the user, and
+                // its card never goes back to work: it is Shipped.
+                let merged = card.pr.as_ref().is_some_and(|pr| pr.state == "MERGED");
+                match state.kind() {
+                    Kind::NeedsYou if merged => (Kind::Shipped, "Merged".to_owned()),
+                    kind => (kind, label),
+                }
             };
             // A plain line from the app wins over the state's words.
             let worker = self

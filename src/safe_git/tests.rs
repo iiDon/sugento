@@ -1529,7 +1529,7 @@ fn include_targets_are_resolved_from_the_file_that_names_them() {
 #[test]
 fn nothing_but_the_readme_is_staged_by_the_app() {
     // (file, text, how many times)
-    let allowed: [(&str, &str, usize); 11] = [
+    let allowed: [(&str, &str, usize); 12] = [
         ("add_repo.rs", "[\"add\",\"README.md\"]", 1),
         ("github.rs", "\"worktree\",\"add\"", 2),
         ("keep.rs", "\"remote\",\"add\"", 1),
@@ -1537,11 +1537,12 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
         ("managed_seed.rs", "\"worktree\",\"add\"", 1),
         ("managed_seed/tests.rs", "\"worktree\",\"add\"", 2),
         ("managed_seed/tests.rs", "[\"add\",\".\"]", 3),
-        ("keep.rs", "\"worktree\",\"add\"", 1),
-        ("keep.rs", "[\"add\",\"-A\"]", 1), // a test fixture on plain git
+        ("keep.rs", "\"worktree\",\"add\"", 2), // one is a test fixture
+        ("keep.rs", "[\"stash\"]", 1),          // a test fixture
+        ("keep.rs", "[\"add\",\"-A\"]", 1),     // a test fixture on plain git
         ("keep.rs", "[\"add\",\"big.bin\"]", 1), // a test fixture
         ("keep.rs", "[\"add\",\"real.bin\"]", 1), // a test fixture
-        ("prompts.rs", "[\"add\",\"-A\"]", 1), // a test fixture
+        ("prompts.rs", "[\"add\",\"-A\"]", 1),  // a test fixture
     ];
     fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
