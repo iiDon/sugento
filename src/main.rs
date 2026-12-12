@@ -565,6 +565,7 @@ pub enum Row {
     Tools,
     Live,
     FixTries,
+    Report,
     Columns,
     Usage,
     OldChat,
@@ -596,6 +597,7 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
         Message::ToggleProjectTools => Row::Tools,
         Message::ToggleLiveSession => Row::Live,
         Message::FixTries(_) => Row::FixTries,
+        Message::ReportEvery(_) => Row::Report,
         Message::LaneMove(..)
         | Message::LaneToggle(_)
         | Message::LaneRemove(_)
@@ -700,6 +702,8 @@ pub enum Message {
     /// Change how many workers one repo's lead may run at once.
     RepoWorkers(usize, i32),
     FixTries(i32),
+    /// The progress report interval, in steps of 5 minutes.
+    ReportEvery(i32),
     /// Change how often the orchestrator checks the leads.
     ChiefCheck(i32),
     /// Change how often the leads check their workers.
@@ -943,6 +947,10 @@ pub struct App {
     pub thread_project: u64,
     /// The away digest of each project, by project key, until dismissed.
     pub digests: Vec<(u64, digest::Digest)>,
+    /// The latest progress report of each project, by project key.
+    pub reports: Vec<(u64, digest::Digest)>,
+    /// When each project last had a report (or started counting), by key.
+    report_at: Vec<(u64, u64)>,
     /// When `last_active` was last written to the saved state.
     active_saved: u64,
     /// The agent and time of a first Escape that waits for its second.
@@ -1045,6 +1053,9 @@ pub struct App {
     lane_at: HashMap<(usize, u64), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
     panes: [f32; 2],
+    /// How far each card's progress bar has grown (0 to 100); it eases to
+    /// the card's percent when an agent changes it.
+    bars: HashMap<u64, f32>,
     /// Where the board area is scrolled to, kept so zooming does not scroll.
     board_at: iced::widget::scrollable::AbsoluteOffset,
     /// What the middle showed at the last tick; when it changes, the board
@@ -1142,6 +1153,8 @@ impl App {
             thread: Default::default(),
             thread_project: 0,
             digests: Vec::new(),
+            reports: Vec::new(),
+            report_at: Vec::new(),
             active_saved: model::now(),
             escaped: None,
             images: Vec::new(),
@@ -1197,6 +1210,7 @@ impl App {
             tree: 1.0,
             lane_at: HashMap::new(),
             panes: [1.0, 1.0],
+            bars: HashMap::new(),
             board_at: iced::widget::scrollable::AbsoluteOffset::default(),
             view_key: None,
             seen: HashMap::new(),
@@ -1656,6 +1670,29 @@ impl App {
         {
             let goal = if open { 1.0 } else { 0.0 };
             self.panes[pane] += (goal - self.panes[pane]).clamp(-step, step);
+        }
+    }
+
+    /// The length the bar of a card shows now, in percent.
+    pub fn bar(&self, card: &Card) -> f32 {
+        let goal = f32::from(card.design.progress.unwrap_or(0));
+        self.bars.get(&card.id).copied().unwrap_or(goal)
+    }
+
+    /// Eases every bar towards its card's percent; a bar that is not shown
+    /// is forgotten, so it starts again at the real value.
+    fn grow_bars(&mut self) {
+        let cards = self.state.projects.iter().flat_map(|p| &p.cards);
+        let goals: HashMap<u64, f32> = cards
+            .filter_map(|c| Some((c.id, f32::from(c.design.progress?))))
+            .collect();
+        self.bars.retain(|id, _| goals.contains_key(id));
+        for (id, goal) in goals {
+            let now = self.bars.entry(id).or_insert(goal);
+            *now += (goal - *now) * 0.25;
+            if (goal - *now).abs() < 0.5 {
+                *now = goal;
+            }
         }
     }
 
@@ -2300,6 +2337,28 @@ impl App {
         }
     }
 
+    /// Makes the periodic progress report of each project that is due. It
+    /// is built from the board; no agent is asked or started. The time of
+    /// the last report is not saved: after a restart the clock starts over,
+    /// and the away digest covers the time the app was closed.
+    pub(crate) fn progress_reports(&mut self) {
+        let now = model::now();
+        for project in &self.state.projects {
+            let key = project.key;
+            let Some(entry) = self.report_at.iter_mut().find(|(k, _)| *k == key) else {
+                self.report_at.push((key, now));
+                continue;
+            };
+            let old = self.reports.iter().find(|(k, _)| *k == key).map(|(_, d)| d);
+            if let Some(digest) = digest::report(project, project.report_minutes, entry.1, now, old)
+            {
+                entry.1 = now;
+                self.reports.retain(|(k, _)| *k != key);
+                self.reports.push((key, digest));
+            }
+        }
+    }
+
     /// Drops typed names and the marker of repos that are no longer open.
     fn forget_gone_repos(&mut self) {
         let open: Vec<PathBuf> = self
@@ -2500,6 +2559,7 @@ impl App {
                 }
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
+                self.grow_bars();
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 if self
                     .check_result_at
@@ -2529,6 +2589,9 @@ impl App {
                     for project in &mut self.state.projects {
                         project.refresh_cards();
                     }
+                }
+                if self.ticks.is_multiple_of(60) && !self.demo {
+                    self.progress_reports();
                 }
                 self.watch_cards();
                 self.strip
@@ -2610,6 +2673,7 @@ impl App {
             Message::DismissDigest => {
                 if let Some(key) = self.project().map(|p| p.key) {
                     self.digests.retain(|(k, _)| *k != key);
+                    self.reports.retain(|(k, _)| *k != key);
                 }
                 Task::none()
             }
@@ -3176,6 +3240,10 @@ impl App {
             }),
             Message::FixTries(step) => self.edit_project(|p| {
                 p.max_fix = (p.max_fix as i32 + step).clamp(0, 10) as u32;
+            }),
+            Message::ReportEvery(step) => self.edit_project(|p| {
+                p.report_minutes = (i64::from(p.report_minutes.min(240)) + i64::from(step) * 5)
+                    .clamp(0, 240) as u32;
             }),
             Message::ChiefCheck(step) => self.edit_project(|p| {
                 p.chief_check_minutes = (p.chief_check_minutes as i32 + step).clamp(0, 120) as u32;
@@ -5899,7 +5967,11 @@ impl App {
             | Action::SetBadges { .. }
             | Action::SetFields { .. }
             | Action::SetLinks { .. }
-            | Action::SetStatusLine { .. }) => {
+            | Action::SetStatusLine { .. }
+            | Action::SetProgress(..)
+            | Action::SetNote(..)
+            | Action::SetEmoji(..)
+            | Action::SetAccent(..)) => {
                 card_design::apply(project, from, &action)?;
             }
             // A user who does not code must not read "PR" on the board.
@@ -6837,6 +6909,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_running: 5,
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
+        report_minutes: crate::digest::DEFAULT_REPORT_MINUTES,
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
         // The orchestrator sets them up from the first prompt.
         columns: Vec::new(),
