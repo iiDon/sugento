@@ -608,6 +608,34 @@ fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
         .into()
 }
 
+/// A header button: the icon alone when the bar is tight, else with a short
+/// name. Its hover text is kept either way.
+fn header_button<'a>(
+    which: Icon,
+    label: &'static str,
+    tint: Color,
+    compact: bool,
+    message: Message,
+    hint: &'a str,
+) -> El<'a> {
+    let face = if compact {
+        button(center(icon(which, 16.0, tint))).width(32)
+    } else {
+        button(
+            container(labeled(which, label, tint))
+                .center_y(Fill)
+                .padding([0, 8]),
+        )
+    };
+    tip(
+        face.height(32)
+            .padding(0)
+            .style(ghost(true))
+            .on_press(message),
+        hint,
+    )
+}
+
 /// A button with an icon and a label.
 fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
     row![icon(which, 15.0, tint), text(label).size(13)]
@@ -1204,7 +1232,7 @@ fn welcome(app: &App) -> El<'_> {
                 .padding([11, 18])
                 .style(solid(VIOLET))
                 .on_press(Message::NewProject),
-            button(labeled(Icon::Eye, "Watch the demo", MUTED))
+            button(labeled(Icon::Play, "Watch the demo", MUTED))
                 .padding([11, 18])
                 .style(ghost(true))
                 .on_press(Message::StartDemo),
@@ -1793,10 +1821,15 @@ fn archive_button<'a>(lane: u64, count: usize, open: bool) -> El<'a> {
 
 fn archive_search<'a>(app: &'a App) -> El<'a> {
     container(
-        text_input("Search the archive…", &app.archive_search)
-            .on_input(Message::ArchiveSearch)
-            .size(z(12.0))
-            .padding(z(8.0)),
+        row![
+            icon(Icon::Search, z(13.0), MUTED),
+            text_input("Search the archive…", &app.archive_search)
+                .on_input(Message::ArchiveSearch)
+                .size(z(12.0))
+                .padding(z(8.0)),
+        ]
+        .spacing(z(6.0))
+        .align_y(Center),
     )
     .height(z(SEARCH_H))
     .into()
@@ -2059,7 +2092,8 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 .map(|repo| 50.0 + repo.name.chars().count() as f32 * 8.0)
                 .sum::<f32>()
     };
-    let fixed = 640.0 + project.name.chars().count() as f32 * 10.0;
+    // Six named buttons need about 320 px more than six bare icons.
+    let fixed = 960.0 + project.name.chars().count() as f32 * 10.0;
     let compact = width < fixed;
     let page = |which: Icon, label: &'static str, page: Page| -> El<'a> {
         let go = button(if compact {
@@ -2119,9 +2153,14 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         ),
         _ => Space::new().width(0).height(0).into(),
     };
+    let map_tint = if app.state.show_map { VIOLET } else { MUTED };
     bar(row![
-        tip(
-            icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
+        header_button(
+            Icon::PanelLeft,
+            "Projects",
+            MUTED,
+            compact,
+            Message::TogglePane(Side::Left),
             "Show or hide the projects"
         ),
         if compact {
@@ -2147,37 +2186,48 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         repos,
         update,
         // Show or hide the map with the orchestrator and team leads.
-        tip(
-            button(center(icon(
-                Icon::Eye,
-                16.0,
-                if app.state.show_map { VIOLET } else { MUTED }
-            )))
-            .width(32)
-            .height(32)
-            .padding(0)
-            .style(ghost(true))
-            .on_press(Message::ToggleMap),
+        header_button(
+            Icon::Map,
+            "Map",
+            map_tint,
+            compact,
+            Message::ToggleMap,
             if app.state.show_map {
                 "Hide the team map: plain board"
             } else {
                 "Show the team map"
             }
         ),
-        tip(
-            icon_button(Icon::Fit, Message::FitBoard),
+        header_button(
+            Icon::Fit,
+            "Fit",
+            MUTED,
+            compact,
+            Message::FitBoard,
             "Fit the boards in the window"
         ),
-        tip(
-            icon_button(Icon::Refresh, Message::RefreshAll),
+        header_button(
+            Icon::Refresh,
+            "Refresh",
+            MUTED,
+            compact,
+            Message::RefreshAll,
             "Check GitHub and look for updates"
         ),
-        tip(
-            icon_button(Icon::Settings, Message::OpenSettings),
+        header_button(
+            Icon::Settings,
+            "Settings",
+            MUTED,
+            compact,
+            Message::OpenSettings,
             "Project settings"
         ),
-        tip(
-            icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
+        header_button(
+            Icon::PanelRight,
+            "Chat",
+            MUTED,
+            compact,
+            Message::TogglePane(Side::Right),
             "Show or hide the chat"
         ),
     ]
@@ -4179,7 +4229,8 @@ fn rich_table<'a>(table: table::Table) -> El<'a> {
 fn step_icon(line: &str) -> Icon {
     match line.split(' ').next().unwrap_or_default() {
         "Editing" | "Writing" => Icon::Code,
-        "Reading" | "Searching" => Icon::Eye,
+        "Reading" => Icon::Eye,
+        "Searching" => Icon::Search,
         "Running" => Icon::Cpu,
         _ => Icon::Settings,
     }
@@ -5805,7 +5856,7 @@ fn model_picker<'a>(
 
     let words = app.model_search.trim().to_lowercase();
     let search = row![
-        icon(Icon::Eye, 14.0, MUTED),
+        icon(Icon::Search, 14.0, MUTED),
         text_input("Search models…", &app.model_search)
             .on_input(Message::ModelSearch)
             .padding(4)
