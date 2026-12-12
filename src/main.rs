@@ -957,6 +957,11 @@ pub struct App {
     turns: HashMap<(usize, AgentId), Turn>,
     /// The open Claude process of an agent, when live sessions are on.
     lives: HashMap<(usize, AgentId), session::Live>,
+    /// Turns in a row, by agent, whose live session started without Sugento's
+    /// tools.
+    live_failures: HashMap<(usize, AgentId), u8>,
+    /// Agents that use one process per message after two such turns.
+    live_off: std::collections::HashSet<(usize, AgentId)>,
     /// Processes of stopped turns that may not have ended yet.
     ending: Vec<((usize, AgentId), Tree)>,
     /// The app is closing: nothing new is started.
@@ -1084,6 +1089,8 @@ impl App {
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
             lives: HashMap::new(),
+            live_failures: HashMap::new(),
+            live_off: Default::default(),
             ending: Vec::new(),
             closing: false,
             reviews: Default::default(),
@@ -2975,6 +2982,8 @@ impl App {
                 for live in std::mem::take(&mut self.lives).into_values() {
                     live.close();
                 }
+                self.live_failures.clear();
+                self.live_off.clear();
                 self.edit_project(|p| p.live_session = !p.live_session)
             }
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
@@ -4825,16 +4834,24 @@ impl App {
                 .map(|(_, tree)| tree.clone())
                 .collect();
             let run_tree = tree.clone();
+            // Whether this turn has Sugento's tools, with a pass of its own or
+            // the live process's.
+            let tools = pass.is_some();
             // A live session only when switched on, for Claude, and when this
             // turn can use the open process; otherwise the usual per-turn
             // runner, which is also the fallback for any error.
             let live = if project.live_session
                 && request.provider == Provider::Claude
-                && request.mcp.is_none()
                 && earlier.is_empty()
+                && !self.live_off.contains(&(pi, id))
             {
                 match self.lives.get(&(pi, id)) {
-                    Some(open) if open.fits(&request) => Some(open.clone()),
+                    // The open process keeps its own token; this turn's is
+                    // not needed and is revoked here.
+                    Some(open) if open.fits(&request) => {
+                        drop(pass.take());
+                        Some(open.clone())
+                    }
                     stale => {
                         if stale.is_some()
                             && let Some(old) = self.lives.remove(&(pi, id))
@@ -4842,6 +4859,10 @@ impl App {
                             old.close();
                         }
                         let fresh = session::Live::new(&request);
+                        // The token and its files now belong to the process.
+                        if let Some(own) = pass.take() {
+                            fresh.adopt(own);
+                        }
                         self.lives.insert((pi, id), fresh.clone());
                         Some(fresh)
                     }
@@ -4853,10 +4874,15 @@ impl App {
                 None
             };
             let allowed = resume::may_start(&project.agents[index]);
+            let bind = request
+                .mcp
+                .as_ref()
+                .map(|_| (owner, project.agents[index].role.clone()));
+            let live_connected = live.as_ref().is_some_and(|l| l.connected() == Some(true));
             let events = match live {
                 Some(live) => {
                     use iced::futures::StreamExt;
-                    session::turn(live, request, allowed, run_tree).boxed()
+                    session::turn(live, request, allowed, bind, run_tree).boxed()
                 }
                 None => {
                     use iced::futures::StreamExt;
@@ -4874,7 +4900,9 @@ impl App {
                     tree,
                     instructions,
                     pass,
-                    connected: false,
+                    tools,
+                    retire_live: false,
+                    connected: live_connected,
                     used: Vec::new(),
                     answers: HashMap::new(),
                     sent: Some(Instant::now()),
@@ -5003,9 +5031,26 @@ impl App {
                 Task::none()
             }
             RunEvent::Tools(connected) => {
-                if turn.pass.is_some() {
+                if turn.tools {
                     turn.connected = connected;
+                    if connected {
+                        self.live_failures.remove(&(pi, id));
+                    }
                     if !connected {
+                        // A live process whose server is down would stay so
+                        // for every turn: it closes after this one.
+                        turn.retire_live = true;
+                        if self.lives.contains_key(&(pi, id)) {
+                            let failed = self.live_failures.entry((pi, id)).or_insert(0);
+                            *failed += 1;
+                            if *failed >= 2 && self.live_off.insert((pi, id)) {
+                                self.notice = Some(format!(
+                                    "{}: Sugento's tools did not connect twice in a live session; this agent now uses one process per message.",
+                                    agent.name
+                                ));
+                                return Task::none();
+                            }
+                        }
                         self.notice = Some(format!(
                             "{}: Sugento's tools did not connect; the action block is used.",
                             agent.name
@@ -5087,13 +5132,20 @@ impl App {
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message
                 // resumes the session. Not a Stop: no mark is set.
-                if failed && let Some(live) = self.lives.remove(&(pi, id)) {
+                if (failed || self.lives.get(&(pi, id)).is_some_and(|l| l.is_over()))
+                    && let Some(live) = self.lives.remove(&(pi, id))
+                {
                     live.close();
                 }
                 let mut broke = None;
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
                 let turn = self.turns.remove(&(pi, id));
+                if turn.as_ref().is_some_and(|t| t.retire_live)
+                    && let Some(live) = self.lives.remove(&(pi, id))
+                {
+                    live.close();
+                }
                 let empty = turn
                     .as_ref()
                     .is_some_and(|t| t.empty && t.resumed && !t.output);
@@ -6624,6 +6676,10 @@ struct Turn {
     tree: Tree,
     /// The turn's right to call the MCP server; dropped with the turn.
     pass: Option<mcp::Pass>,
+    /// The turn has Sugento's tools (its own pass, or a live process's).
+    tools: bool,
+    /// The live process closes when this turn ends (its tools did not connect).
+    retire_live: bool,
     /// The tool said Sugento's server is connected.
     connected: bool,
     /// What this turn did through tools.
