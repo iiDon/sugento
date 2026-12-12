@@ -84,11 +84,14 @@ fn validate_takes_only_clean_paths_inside_the_repo() {
         ".git/hooks",
         ".GIT",
         "/etc",
-        "C:\\Windows",
-        "C:/x",
-        "\\\\server\\share",
     ] {
         assert!(validate(root, bad).is_err(), "{bad:?} should be refused");
+    }
+    // Drive letters and share names are paths only on Windows.
+    if cfg!(windows) {
+        for bad in ["C:\\Windows", "C:/x", "\\\\server\\share"] {
+            assert!(validate(root, bad).is_err(), "{bad:?} should be refused");
+        }
     }
 }
 
@@ -321,6 +324,7 @@ fn target_is_suggested_for_a_cargo_repo_unless_switched_off() {
 fn cargo(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("cargo")
         .args(args)
+        .args(["--color", "never"])
         .current_dir(dir)
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")

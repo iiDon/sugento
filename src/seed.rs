@@ -343,6 +343,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
         let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: both pointers are valid for the call.
         let ok = unsafe { libc::statvfs(text.as_ptr(), &mut stat) };
+        #[allow(clippy::unnecessary_cast)]
         (ok == 0).then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
     }
 }
