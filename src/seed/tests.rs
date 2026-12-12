@@ -868,10 +868,7 @@ fn measure_worker_start_by_hand() {
         ("without seed", Vec::new()),
         ("with seed", vec!["target".to_owned()]),
     ] {
-        let worktree = repo
-            .parent()
-            .unwrap()
-            .join(".sugento-worktrees")
+        let worktree = PathBuf::from(std::env::var("SEED_TREES").unwrap())
             .join(format!("measure-start-{tag}-{}", folders.len()));
         let job = Job {
             folders,
@@ -892,7 +889,7 @@ fn measure_worker_start_by_hand() {
         let began = Instant::now();
         // Let the background copy run (the runtime polls it only here).
         for _ in 0..6000 {
-            rt.block_on(tokio::time::sleep(Duration::from_millis(100)));
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
             if worktree.join("target").exists() || label == "without seed" {
                 break;
             }
