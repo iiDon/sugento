@@ -620,7 +620,8 @@ mod tests {
         // Without steps: the latest activity is shown.
         agent.activity = "Edited ui.rs".to_owned();
         assert_eq!(activity(&agent).as_deref(), Some("Edited ui.rs"));
-        // After 10 quiet minutes it says so, in words and not as "needs you".
+        // Before 10 quiet minutes nothing is said; after, it says so.
+        assert_eq!(quiet_for(&card, &agent, 1000 + QUIET_AFTER - 1), None);
         assert!(quiet_for(&card, &agent, 1000 + QUIET_AFTER).is_some());
     }
 }
