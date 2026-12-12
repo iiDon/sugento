@@ -5297,6 +5297,11 @@ impl App {
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message
                 // resumes the session. Not a Stop: no mark is set.
+                // A steered message the process never took is not lost: it goes
+                // out with the next turn, once.
+                if let Some(live) = self.lives.get(&(pi, id)) {
+                    agent.notes.extend(live.take_steers());
+                }
                 if failed || self.lives.get(&(pi, id)).is_some_and(|l| l.is_over()) {
                     end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                 }
@@ -9160,6 +9165,139 @@ pub(crate) mod tests {
         let _ = app.on_run(0, id, number, RunEvent::Empty);
         assert!(app.lives.is_empty() && live.is_over());
         assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
+    }
+
+    /// The server still knows the token (it is revoked once this is false).
+    fn token_known(f: &session::tests::token::Fixture) -> bool {
+        f.server.owner(&f.attach.token).is_some()
+    }
+
+    #[test]
+    fn idle_close_by_the_tick_revokes_the_token_and_deletes_its_file() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, _) = resumed_worker();
+        let f = session::tests::token::fixture("app-idle", 0);
+        assert!(token_known(&f) && f.attach.config.exists());
+        f.live.pretend_idle(LIVE_IDLE + Duration::from_secs(1));
+        app.lives.insert((0, 900), f.live.clone());
+        app.ticks = 30;
+        let _ = app.update(Message::Tick);
+        assert!(app.lives.is_empty() && f.live.is_over());
+        assert!(!token_known(&f) && !f.attach.config.exists());
+    }
+
+    #[test]
+    fn a_cap_eviction_revokes_the_token_of_the_longest_idle_process() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, _) = resumed_worker();
+        let f = session::tests::token::fixture("app-cap", 0);
+        f.live.pretend_idle(Duration::from_secs(300));
+        app.lives.insert((0, 900), f.live.clone());
+        let newer = session::tests::started(0);
+        newer.pretend_idle(Duration::from_secs(10));
+        app.lives.insert((0, 901), newer.clone());
+        let closed = close_idle_lives(
+            &mut app.lives,
+            &mut app.ending,
+            &app.turns,
+            Duration::MAX,
+            1,
+        );
+        assert_eq!(closed, vec![(0, 900)]);
+        assert!(!token_known(&f) && !f.attach.config.exists());
+        assert!(!newer.is_over());
+        newer.halt();
+    }
+
+    #[test]
+    fn a_stop_revokes_the_token_of_an_idle_live_process() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let f = session::tests::token::fixture("app-stop", 0);
+        app.lives.insert((0, id), f.live.clone());
+        app.stop_by_user(0, id);
+        assert!(app.lives.is_empty());
+        assert!(!token_known(&f) && !f.attach.config.exists());
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+    }
+
+    #[test]
+    fn an_interrupt_keeps_the_token_but_the_turn_binding_ends_with_the_turn() {
+        use session::tests::token::{owner, role, who};
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let f = session::tests::token::fixture("app-interrupt", 0);
+        f.live
+            .send("slow job", true, Some((owner(1), role())))
+            .unwrap();
+        assert_eq!(who(&f), Some(1));
+        app.lives.insert((0, id), f.live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        app.interrupt_by_user(0, id);
+        // The session and its token stay; no turn owns the token any more.
+        assert!(!f.live.is_over() && token_known(&f) && f.attach.config.exists());
+        assert_eq!(who(&f), None);
+        // The next turn is bound again, and ends with its own result.
+        f.live.send("next", true, Some((owner(2), role()))).unwrap();
+        assert_eq!(who(&f), Some(2));
+        rt.block_on(async {
+            use iced::futures::StreamExt;
+            f.live.events().collect::<Vec<_>>().await
+        });
+        assert_eq!(who(&f), None);
+        app.halt_all();
+        assert!(!token_known(&f) && !f.attach.config.exists());
+    }
+
+    #[test]
+    fn an_interrupt_after_a_steer_is_a_full_stop() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert((0, id), live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        assert!(app.steer_live(0, id, "and more"));
+        app.interrupt_by_user(0, id);
+        // Nothing may go on running: the process is killed, not just cut.
+        assert!(live.is_over() && app.lives.is_empty());
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+    }
+
+    #[test]
+    fn a_steer_the_process_never_took_goes_out_with_the_next_turn() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let live = session::tests::started(0);
+        live.send("slow vanish", true, None).unwrap();
+        app.lives.insert((0, id), live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        assert!(app.steer_live(0, id, "keep me"));
+        // The process dies before it takes the message.
+        rt.block_on(async {
+            use iced::futures::StreamExt;
+            live.events().collect::<Vec<_>>().await
+        });
+        let number = app.turns[&(0, id)].number;
+        let _ = app.on_run(
+            0,
+            id,
+            number,
+            RunEvent::Finished {
+                error: Some("The agent's tool stopped.".to_owned()),
+            },
+        );
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(
+            agent.notes.iter().filter(|n| n.contains("keep me")).count(),
+            1
+        );
     }
 
     #[test]

@@ -23,9 +23,14 @@ fn fake_claude() {
     std::thread::sleep(Duration::from_millis(start));
     let mut out = std::io::stdout();
     let pid = std::process::id();
-    let answer = |out: &mut std::io::Stdout, prompt: &str| {
-        let quoted = serde_json::to_string(prompt).unwrap();
+    let echo_line = |out: &mut std::io::Stdout, text: &str| {
+        let quoted = serde_json::to_string(text).unwrap();
         writeln!(out, r#"{{"type":"user","message":{{"role":"user","content":{quoted}}},"session_id":"s1","isReplay":true}}"#).unwrap();
+    };
+    let answer = |out: &mut std::io::Stdout, prompt: &str, echo: bool| {
+        if echo {
+            echo_line(out, prompt);
+        }
         if prompt.contains("deny") {
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"rm x"}}}}]}},"session_id":"s1"}}"#).unwrap();
             writeln!(out, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"Permission denied","is_error":true}}]}},"session_id":"s1"}}"#).unwrap();
@@ -54,7 +59,7 @@ fn fake_claude() {
         for line in stdin.lock().lines() {
             all.push_str(&line.unwrap());
         }
-        answer(&mut out, &all);
+        answer(&mut out, &all, true);
         return;
     }
     // Lines are read on a thread of their own, so a slow turn can see a
@@ -73,23 +78,46 @@ fn fake_claude() {
             continue;
         }
         assert_eq!(value["type"], "user");
-        let mut prompt = value["message"]["content"].as_str().unwrap().to_owned();
-        if prompt.contains("slow") {
-            // Waits for a steer (ends the wait) or an interrupt (cuts it).
-            if let Ok(next) = rx.recv_timeout(Duration::from_secs(5)) {
-                let next: Value = serde_json::from_str(&next).unwrap();
-                if next["type"] == "control_request" {
-                    writeln!(out, r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"result":"interrupted","session_id":"s1","num_turns":1}}"#).unwrap();
-                    out.flush().unwrap();
-                    continue;
-                }
-                prompt = format!(
-                    "{prompt} + {}",
-                    next["message"]["content"].as_str().unwrap()
-                );
-            }
+        let prompt = value["message"]["content"].as_str().unwrap().to_owned();
+        if !prompt.contains("slow") {
+            answer(&mut out, &prompt, true);
+            continue;
         }
-        answer(&mut out, &prompt);
+        // What the real tool does (recorded with claude 2.1.341 on haiku):
+        // the message is echoed first.
+        echo_line(&mut out, &prompt);
+        // Waits for a steer or an interrupt while the turn runs.
+        let Ok(next) = rx.recv_timeout(Duration::from_secs(5)) else {
+            answer(&mut out, &prompt, false);
+            continue;
+        };
+        let next: Value = serde_json::from_str(&next).unwrap();
+        if next["type"] == "control_request" {
+            if prompt.contains("mute") {
+                // No answer at all.
+                continue;
+            }
+            // `control_response` first, then the one `result` of the cut turn.
+            let id = next["request_id"].as_str().unwrap();
+            writeln!(out, r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"still_queued":[]}}}}}}"#).unwrap();
+            writeln!(out, r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1","num_turns":1}}"#).unwrap();
+            out.flush().unwrap();
+            continue;
+        }
+        let steer = next["message"]["content"].as_str().unwrap().to_owned();
+        if prompt.contains("vanish") {
+            // Gone before it took the steered message.
+            std::process::exit(3);
+        }
+        if prompt.contains("late") {
+            // The steer came too late for the turn: two turns, two results.
+            answer(&mut out, &prompt, false);
+            answer(&mut out, &steer, true);
+            continue;
+        }
+        // Merged into the running turn: echoed, one answer, one `result`.
+        echo_line(&mut out, &steer);
+        answer(&mut out, &format!("{prompt} + {steer}"), false);
     }
 }
 
@@ -472,8 +500,10 @@ fn a_steer_goes_into_the_running_turn_and_the_step_is_not_lost() {
             events.last(),
             Some(RunEvent::Finished { error: None })
         ));
+        // The process took it: nothing is left to hand back.
+        assert!(live.take_steers().is_empty());
         live.halt();
-        assert_eq!(live.steer("late", true), Err(Refused::Stopped));
+        assert_eq!(live.steer("again", true), Err(Refused::Stopped));
     });
 }
 
@@ -560,13 +590,152 @@ fn a_turn_waits_for_the_killed_process_before_it_starts() {
     });
 }
 
+#[test]
+fn a_steer_the_process_never_took_is_handed_back_once() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.send("slow vanish", true, None).unwrap();
+        until_busy(&live).await;
+        live.steer("do this too", true).unwrap();
+        let events =
+            tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
+                .await
+                .unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: Some(_) })
+        ));
+        assert_eq!(live.take_steers(), vec!["do this too".to_owned()]);
+        assert!(live.take_steers().is_empty(), "never twice");
+    });
+}
+
+#[test]
+fn two_results_after_a_steer_are_one_turn_and_the_next_message_gets_its_own_answer() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.send("slow late", true, None).unwrap();
+        until_busy(&live).await;
+        live.steer("and this", true).unwrap();
+        let events =
+            tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
+                .await
+                .unwrap();
+        // Both answers are shown, and the turn ends once, at the last result.
+        let said = texts(&events);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[1].ends_with("and this"), "{said:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RunEvent::Finished { .. }))
+                .count(),
+            1
+        );
+        // The next message is not answered by an old result.
+        let next = texts(&one(&live, "next").await);
+        assert_eq!(next.len(), 1);
+        assert!(next[0].ends_with("next"), "{next:?}");
+        live.halt();
+    });
+}
+
+#[test]
+fn an_interrupt_with_no_result_closes_the_process_instead_of_hanging() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_millis(300));
+        live.send("slow mute", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        for _ in 0..100 {
+            if live.is_over() && live.0.tree.gone() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(live.is_over() && live.0.tree.gone());
+        // Over: it is idle for the reaper, and the app starts a new process.
+        assert!(live.idle_for().is_some());
+        assert!(!live.fits(&request("x")));
+    });
+}
+
+#[test]
+fn an_interrupt_that_is_answered_does_not_close_the_process() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_secs(1));
+        live.send("slow job", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        // Answered (a slow machine may take a while), then past the time limit.
+        for _ in 0..400 {
+            if !live.0.cut.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!live.0.cut.load(Ordering::SeqCst), "no answer");
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!live.is_over());
+        assert_eq!(texts(&one(&live, "next").await).len(), 1);
+        live.halt();
+    });
+}
+
+#[test]
+fn an_interrupt_after_a_steer_is_refused_so_the_caller_stops_the_process() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.send("slow job", true, None).unwrap();
+        until_busy(&live).await;
+        live.steer("more", true).unwrap();
+        // Until the process takes it, it would run as a turn after the cut.
+        assert!(!live.interrupt());
+        live.halt();
+    });
+}
+
+#[test]
+fn the_fallback_starts_only_after_the_killed_process_is_gone() {
+    runtime().block_on(async {
+        let live = started(0);
+        // A process that ended: the message cannot be sent.
+        live.0.dead.store(true, Ordering::SeqCst);
+        let seen = Arc::new(AtomicBool::new(false));
+        let (flag, tree) = (seen.clone(), live.tree());
+        let mut events = Box::pin(turn_with(
+            live.clone(),
+            request("hi"),
+            true,
+            None,
+            Tree::default(),
+            Vec::new(),
+            move |_, _| {
+                flag.store(tree.gone(), Ordering::SeqCst);
+                Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+            },
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+        assert!(matches!(
+            first,
+            Ok(Some(RunEvent::Finished { error: None }))
+        ));
+        assert!(
+            seen.load(Ordering::SeqCst),
+            "it started before the tree was gone"
+        );
+    });
+}
+
 /// A server and a live session that holds one token for its whole life.
-mod token {
+pub(crate) mod token {
     use super::*;
     use crate::mcp::{Attach, Owner, Server};
     use crate::model::Role;
 
-    fn owner(turn: u64) -> Owner {
+    pub(crate) fn owner(turn: u64) -> Owner {
         Owner {
             project: 0,
             agent: 1,
@@ -574,7 +743,7 @@ mod token {
         }
     }
 
-    fn role() -> Role {
+    pub(crate) fn role() -> Role {
         Role::Worker { repo: 0, card: 1 }
     }
 
@@ -585,14 +754,14 @@ mod token {
         dir
     }
 
-    struct Fixture {
-        server: Server,
-        live: Live,
-        attach: Attach,
+    pub(crate) struct Fixture {
+        pub(crate) server: Server,
+        pub(crate) live: Live,
+        pub(crate) attach: Attach,
         bearer: String,
     }
 
-    fn fixture(name: &str, start_ms: u64) -> Fixture {
+    pub(crate) fn fixture(name: &str, start_ms: u64) -> Fixture {
         let (server, _listener) = Server::bind(folder(name)).unwrap();
         let pass = server.pass(owner(1), role()).unwrap();
         let attach = pass.attach();
@@ -618,7 +787,7 @@ mod token {
         }
     }
 
-    fn who(f: &Fixture) -> Option<u64> {
+    pub(crate) fn who(f: &Fixture) -> Option<u64> {
         f.server
             .owner(&f.attach.token)
             .map(|o| o.turn)

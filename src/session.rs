@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,10 @@ use tokio::process::Child;
 use tokio::sync::mpsc;
 
 use crate::runner::{self, LiveFiles, RunEvent, Tree, TurnRequest};
+
+/// How long an Interrupt waits for the `result` of the cut turn. The real tool
+/// answers within a second; after this the process is closed.
+const CUT_WAIT: Duration = Duration::from_secs(10);
 
 /// What the reader hands to the turn that waits.
 enum Out {
@@ -76,6 +80,14 @@ struct Shared {
     /// An Interrupt was sent: the next `result` and what comes before it
     /// belong to the cut turn and are dropped.
     cut: AtomicBool,
+    /// Counts the Interrupts, for their request ids and the time limit.
+    interrupts: AtomicU64,
+    /// How long an Interrupt may wait for its `result` before the process is
+    /// closed.
+    cut_wait: Mutex<Duration>,
+    /// Steered messages the process has not taken yet (its echo has not come).
+    /// While there is one, a `result` is not the end of the turn.
+    steers: Mutex<Vec<String>>,
     /// When the process last did something for a turn.
     last: Mutex<Instant>,
     files: Mutex<Option<LiveFiles>>,
@@ -119,6 +131,9 @@ impl Live {
             busy: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             cut: AtomicBool::new(false),
+            interrupts: AtomicU64::new(0),
+            cut_wait: Mutex::new(CUT_WAIT),
+            steers: Mutex::new(Vec::new()),
             last: Mutex::new(Instant::now()),
             files: Mutex::new(None),
             notice: Mutex::new(None),
@@ -177,7 +192,11 @@ impl Live {
 
     /// How long the process has had no turn, or `None` while one runs.
     pub fn idle_for(&self) -> Option<Duration> {
-        if self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst) {
+        // A process that ended or was closed has nothing running, whatever
+        // state the turn was left in.
+        if !self.is_over()
+            && (self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst))
+        {
             return None;
         }
         Some(lock(&self.0.last).elapsed())
@@ -187,6 +206,18 @@ impl Live {
     #[cfg(test)]
     pub(crate) fn pretend_idle(&self, ago: Duration) {
         *lock(&self.0.last) = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+    }
+
+    /// For tests: a shorter wait for the `result` of an Interrupt.
+    #[cfg(test)]
+    pub(crate) fn set_cut_wait(&self, wait: Duration) {
+        *lock(&self.0.cut_wait) = wait;
+    }
+
+    /// Steered messages the process never took (it ended first). The caller
+    /// sends them as a normal message; they are handed out once.
+    pub fn take_steers(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.0.steers))
     }
 
     fn touch(&self) {
@@ -212,15 +243,22 @@ impl Live {
         if !self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst) {
             return Err(Refused::Idle);
         }
-        writer
-            .send(user_line(prompt))
-            .map_err(|_| Refused::Closed)?;
+        // Kept until the process echoes it: if it ends first, the caller
+        // gets it back from `take_steers`.
+        lock(&self.0.steers).push(prompt.to_owned());
+        if writer.send(user_line(prompt)).is_err() {
+            lock(&self.0.steers).pop();
+            return Err(Refused::Closed);
+        }
         self.touch();
         Ok(())
     }
 
     /// Ends the running turn and keeps the process. False when there is no
-    /// turn to end (the caller then stops it the usual way).
+    /// turn to end, or a steered message is still waiting in the process (it
+    /// would run as a turn of its own after the cut): the caller then stops
+    /// the process the usual way. If the `result` of the cut turn does not
+    /// come in time, the process is closed.
     pub fn interrupt(&self) -> bool {
         let gate = lock(&self.0.gate);
         let Some(writer) = gate.writer.as_ref() else {
@@ -230,21 +268,43 @@ impl Live {
             || self.0.dead.load(Ordering::SeqCst)
             || !self.0.busy.load(Ordering::SeqCst)
             || self.0.cut.load(Ordering::SeqCst)
+            || !lock(&self.0.steers).is_empty()
         {
             return false;
         }
+        let number = self.0.interrupts.fetch_add(1, Ordering::SeqCst) + 1;
         let line = serde_json::json!({
             "type": "control_request",
-            "request_id": "sugento-interrupt",
+            "request_id": format!("sugento-interrupt-{number}"),
             "request": {"subtype": "interrupt"},
         })
         .to_string();
-        if writer.send(line).is_err() {
-            return false;
-        }
+        // Before the line goes: a quick answer must find the mark set.
         self.0.cut.store(true, Ordering::SeqCst);
         self.0.busy.store(false, Ordering::SeqCst);
+        if writer.send(line).is_err() {
+            self.0.cut.store(false, Ordering::SeqCst);
+            self.0.busy.store(true, Ordering::SeqCst);
+            return false;
+        }
+        // The turn is over: no call with the token until the next one is bound.
+        self.unbind();
         self.touch();
+        drop(gate);
+        let wait = *lock(&self.0.cut_wait);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let live = self.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(wait).await;
+                if live.0.interrupts.load(Ordering::SeqCst) == number
+                    && live.0.cut.load(Ordering::SeqCst)
+                {
+                    // No answer: the process is closed, and the next message
+                    // starts a new one that resumes the chat.
+                    live.close();
+                }
+            });
+        }
         true
     }
 
@@ -435,6 +495,29 @@ pub fn turn(
     fallback_tree: Tree,
     earlier: Vec<Tree>,
 ) -> impl Stream<Item = RunEvent> + Send + 'static {
+    turn_with(
+        live,
+        request,
+        allowed,
+        bind,
+        fallback_tree,
+        earlier,
+        |r, t| Box::pin(runner::run(r, t)),
+    )
+}
+
+type Events = Pin<Box<dyn Stream<Item = RunEvent> + Send>>;
+
+/// `turn`, with the per-turn runner given (tests give one that is not Claude).
+fn turn_with(
+    live: Live,
+    request: TurnRequest,
+    allowed: bool,
+    bind: Option<(crate::mcp::Owner, crate::model::Role)>,
+    fallback_tree: Tree,
+    earlier: Vec<Tree>,
+    run: impl FnOnce(TurnRequest, Tree) -> Events + Send + 'static,
+) -> impl Stream<Item = RunEvent> + Send + 'static {
     stream::once(async move {
         // A killed process of this agent is gone before the next one starts
         // on the same chat session.
@@ -483,9 +566,14 @@ pub fn turn(
                     pass.bind(owner, role);
                     request.mcp = Some(pass.attach());
                 }
-                let inner = runner::run(request, fallback_tree);
+                // The killed process is gone before the usual runner starts on
+                // the same chat session.
+                let killed = live.tree();
+                let inner: Events = Box::pin(runner::tree::after(vec![killed], move || {
+                    run(request, fallback_tree)
+                }));
                 Box::pin(stream::unfold(
-                    (Box::pin(inner), pass),
+                    (inner, pass),
                     |(mut inner, pass)| async move {
                         let event = inner.next().await?;
                         Some((event, (inner, pass)))
@@ -536,6 +624,16 @@ async fn read(
             continue;
         };
         runner::read_claude(&line, &value, &mut pending, &mut error);
+        // The process took a steered message: its echo.
+        if value["type"] == "user"
+            && value["isReplay"] == true
+            && let Some(text) = value["message"]["content"].as_str()
+        {
+            let mut steers = lock(&shared.steers);
+            if let Some(at) = steers.iter().position(|s| s == text) {
+                steers.remove(at);
+            }
+        }
         // A cut turn: what it still says is dropped, up to its `result`.
         if shared.cut.load(Ordering::SeqCst) {
             pending.clear();
@@ -555,12 +653,20 @@ async fn read(
             let _ = out.send(Out::Event(event));
         }
         if value["type"] == "result" {
+            // Decided under the gate, so a steer cannot slip in between: while
+            // a steered message is not taken yet, its answer is another
+            // `result`, and this one is not the end of the turn.
+            let gate = lock(&shared.gate);
+            if !lock(&shared.steers).is_empty() {
+                continue;
+            }
             // The turn is over: no call with the token until the next one.
             if let Some(pass) = lock(&shared.pass).as_ref() {
                 pass.unbind();
             }
             shared.busy.store(false, Ordering::SeqCst);
             *lock(&shared.last) = Instant::now();
+            drop(gate);
             let _ = out.send(Out::TurnEnd(error.take()));
         }
     }
