@@ -59,10 +59,13 @@
 //!   forgives a file when HEAD holds a strict pointer and the file's size and
 //!   sha256 equal the pointer's (`keep::only_pulled_lfs`); any other
 //!   difference keeps the worktree.
-//! - proxy: `http.proxy` and `http.sslVerify` are the user's own (else none and
-//!   true), and a proxy or `sslVerify` named for one URL or one remote in the
-//!   repo's config is blanked, so a repo cannot route the credential through a
-//!   proxy it names. Diff and merge drivers (`diff.external`, `diff.*.command`,
+//! - http: every `http.*` / `https.*` key the repo's config sets (proxy,
+//!   `curloptResolve`, `sslCAInfo`, `sslBackend`, `sslVerify`, also named for one
+//!   URL) is put back to the user's own value, else git's default, and
+//!   `remote.*.proxy`, `core.gitProxy` and `ssh.variant` likewise, so a repo
+//!   cannot send the credential to a server it picked. `url.*.insteadOf` cannot
+//!   be undone (values add up): a call that reaches a remote is refused when
+//!   the repo has one. Diff and merge drivers (`diff.external`, `diff.*.command`,
 //!   `diff.*.textconv`, `merge.*.driver`) from the repo's config are blanked too.
 //! - pager and editor: off.
 //! - fail closed: a config read, `rev-parse` or `ls-files` that fails in a
@@ -91,11 +94,35 @@ struct User {
     ask_pass: Option<String>,
     /// `(credential.<url>.helper, value)` from the user's own config.
     url_helpers: Vec<(String, String)>,
-    /// `http.proxy` and `http.sslVerify` from the user's own config.
-    proxy: Option<String>,
-    ssl_verify: Option<String>,
-    /// `(http.<url>.proxy or .sslverify, value)` from the user's own config.
-    url_http: Vec<(String, String)>,
+    /// Every `http.*` and `https.*` entry (key as git prints it, value) from
+    /// the user's own config.
+    http: Vec<(String, String)>,
+}
+
+impl User {
+    /// The user's values for a key a repo also sets: its own entries; for a
+    /// key named for one URL, else the plain `http.<name>` ones (a company
+    /// proxy still applies there). Empty when the user has none.
+    fn http_values(&self, key: &str) -> Vec<&str> {
+        let find = |wanted: &str| -> Vec<&str> {
+            self.http
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(wanted))
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        let exact = find(key);
+        if !exact.is_empty() {
+            return exact;
+        }
+        match key.split_once('.') {
+            Some((family, rest)) if rest.contains('.') => {
+                let name = rest.rsplit('.').next().unwrap_or("");
+                find(&format!("{family}.{name}"))
+            }
+            _ => exact,
+        }
+    }
 }
 
 /// A git started for reading config, with no repo around it.
@@ -142,17 +169,15 @@ fn user() -> &'static User {
                 url_helpers.extend(per_url);
             }
         }
-        let mut url_http = Vec::new();
+        let mut http = Vec::new();
         for scope in ["--system", "--global"] {
-            let args = ["config", scope, "--includes", "--get-regexp", r"^http\."];
+            let args = ["config", scope, "--includes", "--get-regexp", r"^https?\."];
             if let Some(text) = plain(&args, &here) {
-                url_http.extend(parse_url_http(&text));
+                http.extend(parse_http(&text));
             }
         }
         User {
-            proxy: one("http.proxy"),
-            ssl_verify: one("http.sslVerify"),
-            url_http,
+            http,
             ssh: one("core.sshCommand"),
             helpers,
             ask_pass: one("core.askPass"),
@@ -183,17 +208,10 @@ fn parse_helpers(text: &str) -> (Vec<String>, Vec<(String, String)>) {
     (plain_ones, per_url)
 }
 
-/// From `--get-regexp ^http\.` output to the proxy and ssl-verify settings
-/// named for one URL.
-fn parse_url_http(text: &str) -> Vec<(String, String)> {
+/// From `--get-regexp ^https?\.` output (`key value` per line) to entries.
+fn parse_http(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| line.split_once(char::is_whitespace))
-        .filter(|(key, value)| {
-            let key = key.to_ascii_lowercase();
-            key.matches('.').count() > 1
-                && (key.ends_with(".proxy") || key.ends_with(".sslverify"))
-                && !value.trim().is_empty()
-        })
         .map(|(key, value)| (key.to_owned(), value.trim().to_owned()))
         .collect()
 }
@@ -286,16 +304,19 @@ mod windows_owner {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_OWNER, TOKEN_QUERY,
+        TOKEN_USER, TokenOwner, TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    /// `false` on any error: an unknown owner is not trusted.
+    /// Is the owner of `path` this user's SID, or the default owner of this
+    /// process's token? (An elevated run owns what it makes as the
+    /// Administrators group, not as the user.) `false` on any error: an
+    /// unknown owner is not trusted.
     pub fn is_current_user(path: &Path) -> bool {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: plain calls with valid pointers; the descriptor and the token
-        // buffer are freed or owned below.
+        // SAFETY: plain calls with valid pointers; the descriptor is freed and
+        // the token buffers are owned below.
         unsafe {
             let mut owner: PSID = std::ptr::null_mut();
             let mut descriptor = std::ptr::null_mut();
@@ -314,21 +335,39 @@ mod windows_owner {
             }
             let mut token: HANDLE = std::ptr::null_mut();
             let same = if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
-                let mut need = 0u32;
-                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut need);
-                // 8-byte aligned buffer for TOKEN_USER.
-                let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
-                let got =
-                    GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), need, &mut need);
-                let same =
-                    got != 0 && EqualSid((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, owner) != 0;
+                let user = token_sid(token, TokenUser, |buf| (*buf.cast::<TOKEN_USER>()).User.Sid);
+                let default_owner =
+                    token_sid(token, TokenOwner, |buf| (*buf.cast::<TOKEN_OWNER>()).Owner);
                 CloseHandle(token);
-                same
+                [user, default_owner]
+                    .into_iter()
+                    .flatten()
+                    .any(|sid| EqualSid(sid.0, owner) != 0)
             } else {
                 false
             };
             LocalFree(descriptor);
             same
+        }
+    }
+
+    /// A SID read from a token, with the buffer that holds it.
+    struct Sid(PSID, #[allow(dead_code)] Vec<u64>);
+
+    /// # Safety
+    /// `token` is an open token; `pick` reads the right struct for `class`.
+    unsafe fn token_sid(
+        token: HANDLE,
+        class: i32,
+        pick: impl Fn(*const u8) -> PSID,
+    ) -> Option<Sid> {
+        unsafe {
+            let mut need = 0u32;
+            GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut need);
+            // 8-byte aligned, as the token structs need.
+            let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
+            let got = GetTokenInformation(token, class, buf.as_mut_ptr().cast(), need, &mut need);
+            (got != 0).then(|| Sid(pick(buf.as_ptr().cast()), buf))
         }
     }
 }
@@ -478,19 +517,22 @@ impl Setup {
                 set(&format!("filter.{name}.required"), "false");
             }
         }
-        // A repo must not pick the proxy or switch off the certificate check:
-        // a proxy it names, with `sslVerify=false`, could read the user's
-        // credential during `ls-remote`. The user's own values are kept.
-        set("http.proxy", user.proxy.as_deref().unwrap_or(""));
-        set(
-            "http.sslVerify",
-            user.ssl_verify.as_deref().unwrap_or("true"),
-        );
-        for (key, safe) in &local.other {
-            set(key, safe);
+        // A repo must not steer where the traffic goes or how the server is
+        // checked (a proxy, `curloptResolve`, its own CA file, `sslVerify`):
+        // the user's credential would go to a server the repo chose. Every
+        // `http.*` and `https.*` key the repo sets is put back to the user's
+        // own value, or to git's default when the user has none.
+        for (key, default) in [("http.proxy", ""), ("http.sslVerify", "true")] {
+            set(key, default);
+            for value in user.http_values(key) {
+                set(key, value);
+            }
         }
-        for (key, value) in &user.url_http {
-            set(key, value);
+        for (key, default) in &local.other {
+            set(key, default);
+            for value in user.http_values(key) {
+                set(key, value);
+            }
         }
         // The user's own `GIT_CONFIG_COUNT` settings stay, after ours.
         let count: usize = std::env::var("GIT_CONFIG_COUNT")
@@ -551,8 +593,11 @@ struct Local {
     /// Keys such as `credential.https://host.helper`.
     credential_keys: Vec<String>,
     /// Keys such as `diff.x.textconv`, `merge.x.driver`, `remote.x.proxy` or
-    /// `http.<url>.proxy`, each with the harmless value that replaces it.
+    /// any `http.*`, each with the harmless value that replaces it.
     other: Vec<(String, String)>,
+    /// The repo rewrites URLs (`url.*.insteadOf`). That cannot be undone by a
+    /// setting (values add up), so a call that reaches a remote is refused.
+    rewrites: bool,
 }
 
 /// From the repo's config entries (exact key, value) to what is blanked.
@@ -570,6 +615,8 @@ fn parse_local(entries: &[(String, String)]) -> Local {
             && !local.credential_keys.iter().any(|k| k == key)
         {
             local.credential_keys.push(key.to_owned());
+        } else if is_rewrite(key) {
+            local.rewrites = true;
         } else if let Some(safe) = harmless_value(key)
             && !local.other.iter().any(|(k, _)| k == key)
         {
@@ -579,9 +626,15 @@ fn parse_local(entries: &[(String, String)]) -> Local {
     local
 }
 
-/// For a key that can start a program or send traffic through a repo-chosen
-/// proxy: the value that does neither. Matched on the lower-cased key (the
-/// section and the last part are case-blind, a middle part is a name or URL).
+/// `url.<base>.insteadOf` and `.pushInsteadOf`.
+fn is_rewrite(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    low.starts_with("url.") && (low.ends_with(".insteadof") || low.ends_with(".pushinsteadof"))
+}
+
+/// For a key that can start a program or steer traffic: the value that does
+/// neither (git's default). Matched on the lower-cased key (the section and the
+/// last part are case-blind, a middle part is a name or URL).
 fn harmless_value(key: &str) -> Option<&'static str> {
     let low = key.to_ascii_lowercase();
     let dots = key.matches('.').count();
@@ -591,9 +644,30 @@ fn harmless_value(key: &str) -> Option<&'static str> {
         "diff" if dots >= 2 && (last == "command" || last == "textconv") => Some(""),
         "merge" if dots >= 2 && last == "driver" => Some(""),
         "remote" if dots >= 2 && last == "proxy" => Some(""),
-        "http" if dots >= 2 && last == "proxy" => Some(""),
-        "http" if dots >= 2 && last == "sslverify" => Some("true"),
+        "core" if low == "core.gitproxy" => Some(""),
+        "ssh" if low == "ssh.variant" => Some("auto"),
+        "http" | "https" if dots >= 1 => http_default(last),
         _ => None,
+    }
+}
+
+/// Git's default for one `http.*` variable. The number settings are left alone
+/// (they steer nothing, and an empty value is an error for them); a name
+/// that is not known is emptied.
+fn http_default(name: &str) -> Option<&'static str> {
+    match name {
+        "maxrequests" | "minsessions" | "postbuffer" | "lowspeedlimit" | "lowspeedtime" => None,
+        "sslverify" | "schannelcheckrevoke" => Some("true"),
+        "emptyauth"
+        | "noepsv"
+        | "savecookies"
+        | "sslcertpasswordprotected"
+        | "proxysslkeypasswordprotected"
+        | "schannelusesslcainfo"
+        | "ssltry" => Some("false"),
+        "followredirects" => Some("initial"),
+        "delegation" | "proactiveauth" => Some("none"),
+        _ => Some(""),
     }
 }
 
@@ -779,12 +853,12 @@ fn collect(
     Ok(())
 }
 
-fn make(folder: &Path, network: bool) -> Command {
+fn make(folder: &Path) -> Command {
     let user = user();
     let hooks = hooks_dir();
     let env_ok = env_config_works();
     match read_local(folder, user, &hooks, env_ok) {
-        Ok(local) => build(folder, &Setup::new(user, &hooks, network, &local), env_ok),
+        Ok(local) => build(folder, &Setup::new(user, &hooks, false, &local), env_ok),
         Err(_) => refused(folder, "config-could-not-be-checked"),
     }
 }
@@ -845,22 +919,80 @@ fn build(folder: &Path, setup: &Setup, env_ok: bool) -> Command {
 
 /// A git command for a call that stays on this computer.
 pub fn command(folder: &Path) -> Command {
-    make(folder, false)
+    make(folder)
 }
 
-/// A git command for a call that reaches a remote (`ls-remote`, `fetch`,
-/// `push`). A failure there is treated by the callers as "unknown".
+/// `git ls-remote <url of the remote>` for the one call of the app that
+/// reaches a remote. The repo's own config is not in play at all: the call
+/// runs in an empty folder of the app's (no repo), with the URL read from the
+/// repo's `remote.<name>.url` alone. So no `http.*`, `url.*.insteadOf`,
+/// `credential.*`, `core.sshCommand`, proxy or include of the repo can steer
+/// it; only the user's own global and system config applies. The caller adds
+/// the ref names. A failure is treated by the caller as "unknown".
 #[cfg_attr(test, allow(dead_code))]
-pub fn network(folder: &Path) -> Command {
-    make(folder, true)
+pub fn ls_remote(folder: &Path, remote: &str) -> Command {
+    ls_remote_with(user(), &hooks_dir(), folder, remote)
+}
+
+fn ls_remote_with(user: &User, hooks: &Path, folder: &Path, remote: &str) -> Command {
+    let env_ok = env_config_works();
+    let name_ok = !remote.is_empty()
+        && remote
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let local = match read_local(folder, user, hooks, env_ok) {
+        Ok(local) if name_ok => local,
+        _ => return refused(folder, "config-could-not-be-checked"),
+    };
+    // Only this one key of the repo is used.
+    let mut read = build(folder, &Setup::new(user, hooks, false, &local), env_ok);
+    read.args([
+        "config",
+        "--local",
+        "--no-includes",
+        "--get",
+        &format!("remote.{remote}.url"),
+    ]);
+    let url = match read.output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        _ => return refused(folder, "no-remote-url"),
+    };
+    if url.is_empty() {
+        return refused(folder, "no-remote-url");
+    }
+    let mut command = neutral_with(user, hooks);
+    command.args(["ls-remote", "--", &url]);
+    command
+}
+
+/// A git for a network call, run in an empty folder of the app's: no repo, so
+/// none of a repo's config.
+fn neutral_with(user: &User, hooks: &Path) -> Command {
+    let mut command = build(
+        hooks,
+        &Setup::new(user, hooks, true, &Local::default()),
+        env_config_works(),
+    );
+    if let Some(above) = hooks.parent() {
+        // Git must not look for a repo above the empty folder.
+        command.env("GIT_CEILING_DIRECTORIES", above);
+    }
+    command
 }
 
 /// A `gh` command with the same environment, because `gh` runs git itself.
 pub fn gh(folder: &Path) -> Command {
-    let user = user();
-    let hooks = hooks_dir();
+    gh_with(user(), &hooks_dir(), folder)
+}
+
+fn gh_with(user: &User, hooks: &Path, folder: &Path) -> Command {
+    let hooks = hooks.to_path_buf();
     // `gh` starts git itself: a repo that cannot be checked refuses the call.
-    let Ok(local) = read_local(folder, user, &hooks, true) else {
+    let local = match read_local(folder, user, &hooks, true) {
+        Ok(local) if !local.rewrites => Some(local),
+        _ => None,
+    };
+    let Some(local) = local else {
         let mut command = Command::new("gh");
         command
             .arg("--sugento-refused-config-could-not-be-checked")

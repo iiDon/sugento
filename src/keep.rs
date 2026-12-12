@@ -72,6 +72,30 @@ pub fn fresh_task(sent: u64, ended: u64, now: u64) -> bool {
     sent > 0 && (now.saturating_sub(sent) < FRESH || (ended > 0 && sent > ended))
 }
 
+/// Tests use plain git for their local fixtures, except the one that sets
+/// `REAL_SETUP` to prove the refusal.
+fn real_setup() -> bool {
+    #[cfg(test)]
+    {
+        REAL_SETUP.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+fn plain(folder: &Path) -> Command {
+    #[cfg(test)]
+    {
+        crate::safe_git::plain_for_tests(folder)
+    }
+    #[cfg(not(test))]
+    {
+        crate::safe_git::command(folder)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: use the app's real hardened setup on this thread.
@@ -88,21 +112,14 @@ fn git_with(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String
     // remotes, so they take plain git, except the one that sets `REAL_SETUP`
     // to prove the refusal.
     let network = matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
-    #[cfg(test)]
-    let mut command = if REAL_SETUP.with(std::cell::Cell::get) {
-        if network {
-            crate::safe_git::network(folder)
-        } else {
-            crate::safe_git::command(folder)
+    // `ls-remote <remote> <refs>` is the one call that reaches a remote: the
+    // repo's config plays no part in it (only the remote's URL is read).
+    let (mut command, args) = match args {
+        ["ls-remote", remote, rest @ ..] if real_setup() => {
+            (crate::safe_git::ls_remote(folder, remote), rest)
         }
-    } else {
-        crate::safe_git::plain_for_tests(folder)
-    };
-    #[cfg(not(test))]
-    let mut command = if network {
-        crate::safe_git::network(folder)
-    } else {
-        crate::safe_git::command(folder)
+        _ if real_setup() => (crate::safe_git::command(folder), args),
+        _ => (plain(folder), args),
     };
     command.args(args);
     command.envs(env.iter().copied());
