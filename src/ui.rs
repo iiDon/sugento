@@ -1775,12 +1775,16 @@ fn steps_h(item: &Card) -> f32 {
 }
 
 /// One piece of the bar for each step, and "Step 3 of 5: Writing tests".
-fn steps_line<'a>(item: &'a Card, accent: Color) -> El<'a> {
+fn steps_line<'a>(app: &App, item: &'a Card, accent: Color) -> El<'a> {
     let steps = &item.design.steps;
-    let mut bar = Row::new().spacing(z(3.0));
-    for step in steps {
+    let mut bar = Row::new().spacing(z(3.0)).height(z(7.0)).align_y(Center);
+    for (index, step) in steps.iter().enumerate() {
+        // A step just ticked done: its piece grows taller for a moment and
+        // fades from the accent to green.
+        let pop = app.step_pop(item.id, index);
+        let swell = (pop * std::f32::consts::PI).sin();
         let color = match step.state {
-            StepState::Done => GREEN,
+            StepState::Done => crate::style::mix(accent, GREEN, pop),
             StepState::Doing => accent,
             StepState::Failed => RED,
             StepState::Skipped => MUTED,
@@ -1789,12 +1793,12 @@ fn steps_line<'a>(item: &'a Card, accent: Color) -> El<'a> {
         bar = bar.push(
             container(Space::new())
                 .width(Fill)
-                .height(z(4.0))
+                .height(z(4.0 + 3.0 * swell))
                 .style(panel(color, color, 2.0)),
         );
     }
     let now = one_line(card_design::current(steps), 12.0, TEXT);
-    container(column![bar, container(now).width(Fill).height(z(17.0))].spacing(z(6.0)))
+    container(column![bar, container(now).width(Fill).height(z(17.0))].spacing(z(3.0)))
         .padding([0.0, z(12.0)])
         .height(z(STEPS_H))
         .clip(true)
@@ -3616,7 +3620,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         body = body.push(container(line).padding([0.0, z(12.0)]).height(z(LINE_H)));
     }
     if !item.design.steps.is_empty() {
-        body = body.push(steps_line(item, accent));
+        body = body.push(steps_line(app, item, accent));
     }
     if parts_h(item) > 0.0 {
         body = body.push(parts_view(item));
