@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Build cache: cargo registry and target, keyed on Cargo.lock, the Rust version and the OS.
       - uses: Swatinem/rust-cache@v2
       # Check the code formatting. Only once is enough, so Windows only.
       - name: Check formatting
