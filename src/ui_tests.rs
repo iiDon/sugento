@@ -2965,6 +2965,98 @@ fn card_parts_show_and_a_link_opens_only_on_click() {
     ));
 }
 
+/// A card shows the progress bar, emoji and accent its agent set, and the
+/// open card also shows the note. Saves snapshots when SUGENTO_EVIDENCE
+/// names a folder.
+#[test]
+fn card_shows_progress_emoji_accent_and_note() {
+    let mut app = demo_app();
+    let card = &mut app.state.projects[0].cards[0];
+    let title = card.title.clone();
+    card.design.progress = Some(40);
+    card.design.emoji = "🔧".into();
+    card.design.accent = Some(crate::card_design::Accent::Violet);
+    card.design.note = "Waiting for the build to finish".into();
+    let id = card.id;
+    let size = iced::Size::new(2600.0, 1400.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    // The collapsed card keeps to title, line, step and badges: no bar.
+    assert!(screen.find("40%").is_err());
+    assert!(screen.find(format!("🔧 {title}")).is_ok());
+    assert!(screen.find("Waiting for the build to finish").is_err());
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join("card-look-board"))
+            .expect("save the image");
+    }
+    drop(screen);
+    // Opened: the note shows.
+    let _ = app.update(Message::OpenCard(id));
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    assert!(screen.find("Waiting for the build to finish").is_ok());
+    assert!(screen.find("40%").is_ok());
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join("card-look-open"))
+            .expect("save the image");
+    }
+    // A narrow window still draws every part whole: the percent, the emoji
+    // with its title, and the note when open.
+    for width in [1200.0, 900.0] {
+        let narrow = iced::Size::new(width, 1000.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), narrow, app.view());
+        assert!(
+            screen.find("Waiting for the build to finish").is_ok(),
+            "{width}"
+        );
+        assert!(screen.find("40%").is_ok(), "{width}");
+    }
+}
+
+/// The bar grows to a new percent over a few ticks, and a bar seen for the
+/// first time shows the real value at once.
+#[test]
+fn the_progress_bar_grows_to_a_new_percent() {
+    let mut app = demo_app();
+    app.state.projects[0].cards[0].design.progress = Some(20);
+    let id = app.state.projects[0].cards[0].id;
+    let shown = |app: &App| app.bar(&app.state.projects[0].cards[0]);
+    assert_eq!(shown(&app), 20.0, "a new bar starts at its value");
+    let _ = app.update(Message::Tick);
+    app.state.projects[0].cards[0].design.progress = Some(80);
+    let _ = app.update(Message::Tick);
+    let part = shown(&app);
+    assert!(part > 20.0 && part < 80.0, "{part}");
+    for _ in 0..60 {
+        let _ = app.update(Message::Tick);
+    }
+    assert_eq!(shown(&app), 80.0);
+    app.state.projects[0].cards[0].design.progress = None;
+    let _ = app.update(Message::Tick);
+    assert!(!app.bars.contains_key(&id));
+}
+
+/// The bar at its two ends: 0% and 100% both draw with their number.
+#[test]
+fn progress_at_zero_and_one_hundred_draws() {
+    for percent in [0u8, 100] {
+        let mut app = demo_app();
+        app.state.projects[0].cards[0].design.progress = Some(percent);
+        let id = app.state.projects[0].cards[0].id;
+        let _ = app.update(Message::OpenCard(id));
+        let size = iced::Size::new(2600.0, 1400.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        assert!(screen.find(format!("{percent}%")).is_ok(), "{percent}");
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            if percent == 100 {
+                let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+                snap.matches_image(std::path::Path::new(&dir).join("card-progress-100"))
+                    .expect("save the image");
+            }
+        }
+    }
+}
+
 /// Every limit at its maximum: the card still draws, each link shows its
 /// whole host, and the label is what gives way.
 #[test]

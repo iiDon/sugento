@@ -1045,6 +1045,9 @@ pub struct App {
     lane_at: HashMap<(usize, u64), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
     panes: [f32; 2],
+    /// How far each card's progress bar has grown (0 to 100); it eases to
+    /// the card's percent when an agent changes it.
+    bars: HashMap<u64, f32>,
     /// Where the board area is scrolled to, kept so zooming does not scroll.
     board_at: iced::widget::scrollable::AbsoluteOffset,
     /// What the middle showed at the last tick; when it changes, the board
@@ -1196,6 +1199,7 @@ impl App {
             tree: 1.0,
             lane_at: HashMap::new(),
             panes: [1.0, 1.0],
+            bars: HashMap::new(),
             board_at: iced::widget::scrollable::AbsoluteOffset::default(),
             view_key: None,
             seen: HashMap::new(),
@@ -1655,6 +1659,29 @@ impl App {
         {
             let goal = if open { 1.0 } else { 0.0 };
             self.panes[pane] += (goal - self.panes[pane]).clamp(-step, step);
+        }
+    }
+
+    /// The length the bar of a card shows now, in percent.
+    pub fn bar(&self, card: &Card) -> f32 {
+        let goal = f32::from(card.design.progress.unwrap_or(0));
+        self.bars.get(&card.id).copied().unwrap_or(goal)
+    }
+
+    /// Eases every bar towards its card's percent; a bar that is not shown
+    /// is forgotten, so it starts again at the real value.
+    fn grow_bars(&mut self) {
+        let cards = self.state.projects.iter().flat_map(|p| &p.cards);
+        let goals: HashMap<u64, f32> = cards
+            .filter_map(|c| Some((c.id, f32::from(c.design.progress?))))
+            .collect();
+        self.bars.retain(|id, _| goals.contains_key(id));
+        for (id, goal) in goals {
+            let now = self.bars.entry(id).or_insert(goal);
+            *now += (goal - *now) * 0.25;
+            if (goal - *now).abs() < 0.5 {
+                *now = goal;
+            }
         }
     }
 
@@ -2499,6 +2526,7 @@ impl App {
                 }
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
+                self.grow_bars();
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 if self
                     .check_result_at
@@ -5896,7 +5924,11 @@ impl App {
             | Action::SetBadges { .. }
             | Action::SetFields { .. }
             | Action::SetLinks { .. }
-            | Action::SetStatusLine { .. }) => {
+            | Action::SetStatusLine { .. }
+            | Action::SetProgress(..)
+            | Action::SetNote(..)
+            | Action::SetEmoji(..)
+            | Action::SetAccent(..)) => {
                 card_design::apply(project, from, &action)?;
             }
             // A user who does not code must not read "PR" on the board.
