@@ -275,11 +275,46 @@ struct Inert<'a> {
     blocked: bool,
 }
 
+#[derive(Default)]
+struct InertState {
+    blocked: bool,
+    /// The cover just went up: every ring under it must go out.
+    clear: bool,
+}
+
+/// Takes the ring off every button it meets.
+struct Unfocus;
+
+impl Operation for Unfocus {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        _: Option<&iced::advanced::widget::Id>,
+        _: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        state.unfocus();
+    }
+}
+
 impl iced::advanced::Widget<Message, Theme, Renderer> for Inert<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<InertState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(InertState::default())
+    }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.child)]
     }
     fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<InertState>();
+        if self.blocked && !state.blocked {
+            state.clear = true;
+        }
+        state.blocked = self.blocked;
         tree.diff_children(std::slice::from_ref(&self.child));
     }
     fn size(&self) -> Size<Length> {
@@ -334,6 +369,20 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Inert<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if self.blocked {
+            if std::mem::take(&mut tree.state.downcast_mut::<InertState>().clear) {
+                self.child.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut Unfocus,
+                );
+            }
+            // What is under a popup gets no key at all.
+            if matches!(event, Event::Keyboard(_)) {
+                return;
+            }
+        }
         self.child.as_widget_mut().update(
             &mut tree.children[0],
             event,

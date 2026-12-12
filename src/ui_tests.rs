@@ -3177,8 +3177,11 @@ fn space_and_enter_in_the_chat_box_press_no_button_and_send_once() {
     let mut keys = Keys::new(app.view());
     keys.tab(false);
     assert_eq!(keys.stops().1, Some(0), "a button shows the ring");
-    // A click in the box (bottom right) moves the keyboard there.
-    keys.click_at(800.0, 690.0);
+    // Tab on to the box (the last stop): the keyboard moves there.
+    let total = keys.stops().0;
+    for _ in 1..total {
+        keys.tab(false);
+    }
     let (total, at) = keys.stops();
     assert_eq!(at, Some(total - 1), "the box, the last stop, has it");
     keys.messages.clear();
@@ -3199,4 +3202,109 @@ fn space_and_enter_in_the_chat_box_press_no_button_and_send_once() {
         "only the box reacted: {:?}",
         keys.messages
     );
+}
+
+/// A widget that takes every key, like an input that is typed in.
+struct Eater;
+
+impl iced::advanced::Widget<Message, iced::Theme, iced::Renderer> for Eater {
+    fn size(&self) -> iced::Size<iced::Length> {
+        iced::Size::new(iced::Length::Shrink, iced::Length::Shrink)
+    }
+    fn layout(
+        &mut self,
+        _: &mut iced::advanced::widget::Tree,
+        _: &iced::Renderer,
+        _: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(iced::Size::new(10.0, 10.0))
+    }
+    fn draw(
+        &self,
+        _: &iced::advanced::widget::Tree,
+        _: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &iced::advanced::renderer::Style,
+        _: iced::advanced::Layout<'_>,
+        _: iced::advanced::mouse::Cursor,
+        _: &iced::Rectangle,
+    ) {
+    }
+    fn update(
+        &mut self,
+        _: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        _: iced::advanced::Layout<'_>,
+        _: iced::advanced::mouse::Cursor,
+        _: &iced::Renderer,
+        _: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        _: &iced::Rectangle,
+    ) {
+        if matches!(event, iced::Event::Keyboard(_)) {
+            shell.capture_event();
+        }
+    }
+}
+
+#[test]
+fn a_key_an_input_already_took_is_not_a_press() {
+    use crate::focus::button;
+    let screen = || -> iced::Element<'static, Message> {
+        iced::widget::row![
+            iced::Element::new(Eater),
+            button("A").on_press(Message::FitBoard)
+        ]
+        .into()
+    };
+    let mut keys = Keys::new(screen());
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0));
+    keys.key(Named::Enter);
+    keys.key(Named::Space);
+    assert!(keys.messages.is_empty(), "{:?}", keys.messages);
+}
+
+#[test]
+fn a_ringed_button_that_leaves_the_view_leaves_no_ring_behind() {
+    use crate::focus::button;
+    let mut keys = Keys::new(
+        iced::widget::column![
+            button("A").on_press(Message::FitBoard),
+            button("B").on_press(Message::ToggleMotion)
+        ]
+        .into(),
+    );
+    keys.tab(false);
+    keys = keys.redraw(button("B").on_press(Message::ToggleMotion).into());
+    assert_eq!(keys.stops().1, None);
+    keys.key(Named::Enter);
+    assert!(keys.messages.is_empty());
+    keys = keys.redraw(iced::widget::column![].into());
+    assert_eq!(keys.stops().0, 0);
+}
+
+#[test]
+fn a_popup_that_opens_takes_the_ring_and_the_keys_of_the_board() {
+    use crate::focus::{button, inert};
+    let screen = |popup: bool| -> iced::Element<'static, Message> {
+        let board = iced::widget::column![button("A").on_press(Message::FitBoard)];
+        let mut layers = iced::widget::Stack::new().push(inert(board.into(), popup));
+        if popup {
+            layers = layers.push(button("Close").on_press(Message::ClosePopup));
+        }
+        layers.into()
+    };
+    let mut keys = Keys::new(screen(false));
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0), "the board button has the ring");
+    keys = keys.redraw(screen(true));
+    keys.key(Named::Enter);
+    keys.key(Named::Space);
+    assert!(keys.messages.is_empty(), "{:?}", keys.messages);
+    // Closed again: the old ring is gone, so Enter still does nothing.
+    keys = keys.redraw(screen(false));
+    assert_eq!(keys.stops().1, None);
+    keys.key(Named::Enter);
+    assert!(keys.messages.is_empty());
 }
