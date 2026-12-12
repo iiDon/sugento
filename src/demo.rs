@@ -396,6 +396,7 @@ pub fn state() -> State {
         suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
+        decisions: Vec::new(),
     };
 
     let id = project.next();
