@@ -3105,16 +3105,19 @@ mod tests {
 
     #[test]
     fn a_rule_with_many_stars_is_matched_fast_and_right() {
-        let start = std::time::Instant::now();
+        // Only the matcher is timed, not the disk work below, and the limit
+        // is generous: a linear matcher takes microseconds here, while an
+        // exponential one would never finish these inputs at all.
         let rule = format!("{}x", "*".repeat(400));
+        let spread = format!("{}x", "*a".repeat(200));
+        let start = std::time::Instant::now();
         assert!(!glob(&rule, "mcp__sugento"));
         assert!(glob(&rule, "mcp__sugentox"));
+        assert!(!glob(&spread, &"a".repeat(300)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
         let (dir, ask) = permissions_ask("perm-stars", &format!(r#"{{"deny": ["{rule}"]}}"#));
         assert!(ask.approvals.contains_key("settings.json"));
         let _ = std::fs::remove_dir_all(dir);
-        let spread = format!("{}x", "*a".repeat(200));
-        assert!(!glob(&spread, &"a".repeat(300)));
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
         for (pattern, text, wanted) in [
             ("mcp__*", "mcp__sugento", true),
             ("mcp__*__report", "mcp__sugento__report", true),

@@ -382,6 +382,14 @@ pub fn live_card(project: &Project, repo: usize, issue: u64) -> Option<&Card> {
         .find(|c| c.repo == repo && c.issue == Some(issue) && live(project, c))
 }
 
+/// The card of the unmerged task that the spawn with this print started.
+pub fn live_spawn(project: &Project, repo: usize, print: u64) -> Option<&Card> {
+    project
+        .cards
+        .iter()
+        .find(|c| c.repo == repo && c.marks.spawn == Some(print) && live(project, c))
+}
+
 /// The refusal for an issue a worker already has.
 pub fn taken_note(project: &Project, card: &Card) -> String {
     let worker = project
@@ -392,6 +400,24 @@ pub fn taken_note(project: &Project, card: &Card) -> String {
         "`{worker}` already works on issue #{}, so nothing new was started. Use `tell` to give it more.",
         card.issue.unwrap_or_default()
     )
+}
+
+/// The refusal for `spawn` when the issue is held: a worker (running or idle)
+/// works on it, or a task for it waits in the queue. Says who holds it.
+pub fn spawn_refusal(project: &Project, repo: usize, issue: u64) -> Option<String> {
+    if let Some(card) = live_card(project, repo, issue) {
+        return Some(taken_note(project, card));
+    }
+    let queued = project
+        .queue
+        .iter()
+        .any(|i| i.repo == repo && i.issue == issue && i.waiting());
+    queued.then(|| {
+        let lead = project.lead_of(repo).map_or("The lead", |a| a.name.as_str());
+        format!(
+            "Issue #{issue} is already queued by `{lead}`, so nothing new was started. The app starts it when it may."
+        )
+    })
 }
 
 /// Puts a task in the queue. Queueing a waiting issue again replaces it.

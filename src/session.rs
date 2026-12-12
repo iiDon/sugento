@@ -12,13 +12,16 @@
 //! Automatic closes (`Live::close`) use the same kill but are not a Stop: the
 //! caller never sets `stopped_by_user` for them.
 //!
-//! Not here yet (later PRs of #111): steering a busy agent, the Interrupt
-//! button, idle close and the cap of live processes.
+//! Interrupt: `interrupt` ends the running turn and keeps the process; the
+//! `result` the tool answers with is dropped, not shown as a turn end.
+//! Idle close and the cap of live processes are decided by the app, from
+//! `idle_for`.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use iced::futures::{Stream, StreamExt, stream};
 use serde_json::Value;
@@ -27,6 +30,13 @@ use tokio::process::Child;
 use tokio::sync::mpsc;
 
 use crate::runner::{self, LiveFiles, RunEvent, Tree, TurnRequest};
+
+/// How long an Interrupt waits for the `result` of the cut turn. The real tool
+/// answers within a second; after this the process is closed.
+const CUT_WAIT: Duration = Duration::from_secs(10);
+
+/// Makes a token for one turn of the per-turn runner.
+pub type Fresh = Box<dyn FnOnce() -> Option<crate::mcp::Pass> + Send>;
 
 /// What the reader hands to the turn that waits.
 enum Out {
@@ -44,7 +54,7 @@ pub enum Refused {
     Stopped,
     /// The agent may not start now (`resume::may_start` said no).
     NotAllowed,
-    /// An earlier turn is still running (steering comes in a later PR).
+    /// An earlier turn is still running.
     Busy,
     /// No process, or it ended.
     Closed,
@@ -67,6 +77,18 @@ struct Shared {
     /// A turn is in flight (from `send` to its `result`).
     busy: AtomicBool,
     dead: AtomicBool,
+    /// An Interrupt was sent: the next `result` and what comes before it
+    /// belong to the cut turn and are dropped.
+    cut: AtomicBool,
+    /// Counts the Interrupts, for their request ids and the time limit.
+    interrupts: AtomicU64,
+    /// The process was closed because an Interrupt got no `result` in time.
+    timed_out: AtomicBool,
+    /// How long an Interrupt may wait for its `result` before the process is
+    /// closed.
+    cut_wait: Mutex<Duration>,
+    /// When the process last did something for a turn.
+    last: Mutex<Instant>,
     files: Mutex<Option<LiveFiles>>,
     /// Said once, at the start of the first turn, as on the per-turn runner.
     notice: Mutex<Option<String>>,
@@ -77,6 +99,10 @@ struct Shared {
     tools: Mutex<Option<bool>>,
     /// Hidden wherever the process's output shows it.
     secret: Mutex<Option<crate::mcp::Secret>>,
+    /// Makes a new token for a turn that has to run on the per-turn runner
+    /// (the process was closed and took its token with it). Set by the app
+    /// for each turn; used once.
+    fresh: Mutex<Option<Fresh>>,
     /// The role of the last bound turn. The tool list is fixed at start, so a
     /// turn with another role cannot use this process.
     role: Mutex<Option<crate::model::Role>>,
@@ -107,12 +133,18 @@ impl Live {
             out: tokio::sync::Mutex::new(None),
             busy: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            interrupts: AtomicU64::new(0),
+            timed_out: AtomicBool::new(false),
+            cut_wait: Mutex::new(CUT_WAIT),
+            last: Mutex::new(Instant::now()),
             files: Mutex::new(None),
             notice: Mutex::new(None),
             pass: Mutex::new(None),
             tools: Mutex::new(None),
             secret: Mutex::new(None),
             role: Mutex::new(None),
+            fresh: Mutex::new(None),
         }))
     }
 
@@ -140,6 +172,12 @@ impl Live {
         *lock(&self.0.pass) = Some(pass);
     }
 
+    /// What to call for a new token if this turn falls back to the per-turn
+    /// runner.
+    pub fn set_fresh(&self, fresh: Fresh) {
+        *lock(&self.0.fresh) = Some(fresh);
+    }
+
     /// Took the pass back, for a turn that runs on the per-turn runner.
     fn take_pass(&self) -> Option<crate::mcp::Pass> {
         lock(&self.0.pass).take()
@@ -160,6 +198,101 @@ impl Live {
     /// The process and all it started, for the heartbeat's CPU reading.
     pub fn tree(&self) -> Tree {
         self.0.tree.clone()
+    }
+
+    /// How long the process has had no turn, or `None` while one runs.
+    pub fn idle_for(&self) -> Option<Duration> {
+        // A process that ended or was closed has nothing running, whatever
+        // state the turn was left in.
+        if !self.is_over()
+            && (self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst))
+        {
+            return None;
+        }
+        Some(lock(&self.0.last).elapsed())
+    }
+
+    /// For tests: the process looks as if its last turn was `ago` ago.
+    #[cfg(test)]
+    pub(crate) fn pretend_idle(&self, ago: Duration) {
+        *lock(&self.0.last) = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+    }
+
+    /// For tests: an Interrupt was sent to this process.
+    #[cfg(test)]
+    pub(crate) fn was_cut(&self) -> bool {
+        self.0.interrupts.load(Ordering::SeqCst) > 0
+    }
+
+    /// Waits until the cut turn's `result` has come (or the process was
+    /// closed for want of it). True when the process can take the next message.
+    pub(crate) async fn settled(&self) -> bool {
+        while self.0.cut.load(Ordering::SeqCst) && !self.is_over() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        !self.0.timed_out.load(Ordering::SeqCst)
+    }
+
+    /// For tests: a shorter wait for the `result` of an Interrupt.
+    #[cfg(test)]
+    pub(crate) fn set_cut_wait(&self, wait: Duration) {
+        *lock(&self.0.cut_wait) = wait;
+    }
+
+    fn touch(&self) {
+        *lock(&self.0.last) = Instant::now();
+    }
+
+    /// Ends the running turn and keeps the process. False when there is no
+    /// turn to end (the caller then stops the process the usual way). If the `result` of the cut turn does not
+    /// come in time, the process is closed.
+    pub fn interrupt(&self) -> bool {
+        let gate = lock(&self.0.gate);
+        let Some(writer) = gate.writer.as_ref() else {
+            return false;
+        };
+        if gate.halted
+            || self.0.dead.load(Ordering::SeqCst)
+            || !self.0.busy.load(Ordering::SeqCst)
+            || self.0.cut.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let number = self.0.interrupts.fetch_add(1, Ordering::SeqCst) + 1;
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": format!("sugento-interrupt-{number}"),
+            "request": {"subtype": "interrupt"},
+        })
+        .to_string();
+        // Before the line goes: a quick answer must find the mark set.
+        self.0.cut.store(true, Ordering::SeqCst);
+        self.0.busy.store(false, Ordering::SeqCst);
+        if writer.send(line).is_err() {
+            self.0.cut.store(false, Ordering::SeqCst);
+            self.0.busy.store(true, Ordering::SeqCst);
+            return false;
+        }
+        // The turn is over: no call with the token until the next one is bound.
+        self.unbind();
+        self.touch();
+        drop(gate);
+        let wait = *lock(&self.0.cut_wait);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let live = self.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(wait).await;
+                if live.0.interrupts.load(Ordering::SeqCst) == number
+                    && live.0.cut.load(Ordering::SeqCst)
+                {
+                    // No answer: the process is closed, and the next message
+                    // starts a new one that resumes the chat.
+                    live.0.timed_out.store(true, Ordering::SeqCst);
+                    live.close();
+                }
+            });
+        }
+        true
     }
 
     /// The Stop of a session. The caller has already marked the agent as
@@ -262,7 +395,9 @@ impl Live {
         if self.0.dead.load(Ordering::SeqCst) {
             return Err(Refused::Closed);
         }
-        if self.0.busy.load(Ordering::SeqCst) {
+        // The cut turn may still use the token: the next one is bound only
+        // after its `result` (`settled`).
+        if self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst) {
             return Err(Refused::Busy);
         }
         // Output nobody asked for (a background command finished) is old
@@ -273,11 +408,6 @@ impl Live {
         if let Some(out) = out.as_mut() {
             while out.try_recv().is_ok() {}
         }
-        let line = serde_json::json!({
-            "type": "user",
-            "message": {"role": "user", "content": prompt},
-        })
-        .to_string();
         // The token works for this turn from here, under the same lock as
         // the queueing: a Stop cannot land between the two.
         if let Some((owner, role)) = bind {
@@ -294,11 +424,12 @@ impl Live {
             }
         }
         self.0.busy.store(true, Ordering::SeqCst);
-        if writer.send(line).is_err() {
+        if writer.send(user_line(prompt)).is_err() {
             self.0.busy.store(false, Ordering::SeqCst);
             self.unbind();
             return Err(Refused::Closed);
         }
+        self.touch();
         Ok(())
     }
 
@@ -331,6 +462,17 @@ impl Live {
     }
 }
 
+fn user_line(prompt: &str) -> String {
+    serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": prompt},
+    })
+    .to_string()
+}
+
+/// The text of a turn that was not started because the agent may not start.
+pub const NOT_STARTED: &str = "Not started: the agent may not start now.";
+
 /// One turn through the live session. Any failure to use it (no process, a
 /// Stop, a busy one) closes it and runs the turn on the per-turn runner
 /// instead, in `fallback_tree`.
@@ -340,24 +482,60 @@ pub fn turn(
     allowed: bool,
     bind: Option<(crate::mcp::Owner, crate::model::Role)>,
     fallback_tree: Tree,
+    earlier: Vec<Tree>,
+) -> impl Stream<Item = RunEvent> + Send + 'static {
+    turn_with(
+        live,
+        request,
+        allowed,
+        bind,
+        fallback_tree,
+        earlier,
+        |r, t| Box::pin(runner::run(r, t)),
+    )
+}
+
+type Events = Pin<Box<dyn Stream<Item = RunEvent> + Send>>;
+
+/// `turn`, with the per-turn runner given (tests give one that is not Claude).
+#[allow(clippy::too_many_arguments)]
+fn turn_with(
+    live: Live,
+    request: TurnRequest,
+    allowed: bool,
+    bind: Option<(crate::mcp::Owner, crate::model::Role)>,
+    fallback_tree: Tree,
+    earlier: Vec<Tree>,
+    run: impl FnOnce(TurnRequest, Tree) -> Events + Send + 'static,
 ) -> impl Stream<Item = RunEvent> + Send + 'static {
     stream::once(async move {
+        // A killed process of this agent is gone before the next one starts
+        // on the same chat session.
+        runner::tree::ended(earlier).await;
         // Nothing is started for an agent that may not start now.
         if !allowed {
             live.unbind();
             let none: Pin<Box<dyn Stream<Item = RunEvent> + Send>> =
                 Box::pin(stream::once(async {
                     RunEvent::Finished {
-                        error: Some("Not started: the agent may not start now.".to_owned()),
+                        error: Some(NOT_STARTED.to_owned()),
                     }
                 }));
             return none;
         }
-        let sent = match live.ready(&request).await {
-            Ok(()) => live.send(&request.prompt, allowed, bind.clone()),
-            // A Stop during the start is a Stop: nothing else starts.
-            Err(_) if live.is_halted() => Err(Refused::Stopped),
-            Err(_) => Err(Refused::Closed),
+        // A message that cut a running turn goes out after that turn's one
+        // `result`. If it never comes, the process is closed and the message
+        // runs on the per-turn runner, which resumes the chat.
+        let sent = if !live.settled().await {
+            live.unbind();
+            Err(Refused::Closed)
+        } else {
+            match live.ready(&request).await {
+                Ok(()) => live.send(&request.prompt, allowed, bind.clone()),
+                // A Stop during the start is a Stop: nothing else starts.
+                Err(_) if live.is_halted() => Err(Refused::Stopped),
+                Err(_) => Err(Refused::Closed),
+            }
         };
         let boxed: Pin<Box<dyn Stream<Item = RunEvent> + Send>> = match sent {
             Ok(()) => {
@@ -372,23 +550,41 @@ pub fn turn(
             })),
             Err(Refused::NotAllowed) => Box::pin(stream::once(async {
                 RunEvent::Finished {
-                    error: Some("Not started: the agent may not start now.".to_owned()),
+                    error: Some(NOT_STARTED.to_owned()),
                 }
             })),
             Err(_) => {
                 // The usual runner takes the process's token with it, so the
                 // turn has the same tools; it is revoked when the turn ends or
                 // is stopped (the stream is dropped).
-                let pass = live.take_pass();
+                // A process closed for want of a `result` took its token with
+                // it: the turn gets a new one.
+                let fresh = lock(&live.0.fresh).take();
+                let pass = live.take_pass().or_else(|| {
+                    request
+                        .mcp
+                        .as_ref()
+                        .and_then(|_| fresh.and_then(|make| make()))
+                });
                 live.close();
                 let mut request = request;
-                if let (Some(pass), Some((owner, role))) = (&pass, bind) {
-                    pass.bind(owner, role);
-                    request.mcp = Some(pass.attach());
+                match (&pass, bind) {
+                    (Some(pass), Some((owner, role))) => {
+                        pass.bind(owner, role);
+                        request.mcp = Some(pass.attach());
+                    }
+                    // The old token and its file are gone: no stale path.
+                    (None, _) => request.mcp = None,
+                    _ => {}
                 }
-                let inner = runner::run(request, fallback_tree);
+                // The killed process is gone before the usual runner starts on
+                // the same chat session.
+                let killed = live.tree();
+                let inner: Events = Box::pin(runner::tree::after(vec![killed], move || {
+                    run(request, fallback_tree)
+                }));
                 Box::pin(stream::unfold(
-                    (Box::pin(inner), pass),
+                    (inner, pass),
                     |(mut inner, pass)| async move {
                         let event = inner.next().await?;
                         Some((event, (inner, pass)))
@@ -420,6 +616,19 @@ async fn write(
     }
 }
 
+/// The `result` of a turn: no call with the token until the next turn, and
+/// the turn's waiter is told.
+fn end_turn(shared: &Shared, out: &mpsc::UnboundedSender<Out>, error: &mut Option<String>) {
+    let gate = lock(&shared.gate);
+    if let Some(pass) = lock(&shared.pass).as_ref() {
+        pass.unbind();
+    }
+    shared.busy.store(false, Ordering::SeqCst);
+    *lock(&shared.last) = Instant::now();
+    drop(gate);
+    let _ = out.send(Out::TurnEnd(error.take()));
+}
+
 /// Reads the output for the life of the process.
 async fn read(
     shared: Arc<Shared>,
@@ -439,6 +648,15 @@ async fn read(
             continue;
         };
         runner::read_claude(&line, &value, &mut pending, &mut error);
+        // A cut turn: what it still says is dropped, up to its `result`.
+        if shared.cut.load(Ordering::SeqCst) {
+            pending.clear();
+            if value["type"] == "result" {
+                error = None;
+                shared.cut.store(false, Ordering::SeqCst);
+            }
+            continue;
+        }
         if matches!(value["type"].as_str(), Some("assistant" | "stream_event")) {
             shared.busy.store(true, Ordering::SeqCst);
         }
@@ -449,12 +667,7 @@ async fn read(
             let _ = out.send(Out::Event(event));
         }
         if value["type"] == "result" {
-            // The turn is over: no call with the token until the next one.
-            if let Some(pass) = lock(&shared.pass).as_ref() {
-                pass.unbind();
-            }
-            shared.busy.store(false, Ordering::SeqCst);
-            let _ = out.send(Out::TurnEnd(error.take()));
+            end_turn(&shared, &out, &mut error);
         }
     }
     shared.dead.store(true, Ordering::SeqCst);
@@ -487,4 +700,4 @@ async fn read(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
