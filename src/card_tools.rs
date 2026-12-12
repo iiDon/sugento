@@ -372,6 +372,7 @@ pub fn reopen(
     queue::uncancel(project, id);
     if let Some(card) = project.cards.iter_mut().find(|c| c.id == id) {
         card.marks.ended = None;
+        card.marks.folder.clear();
         card.marks.archived = false;
         card.marks.placed = column.map(|column| Placed {
             column,

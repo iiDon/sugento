@@ -952,8 +952,11 @@ pub enum Message {
     DismissCard(u64),
     /// The folder of a card to remove was looked at: has it unpushed work?
     RemoveChecked(usize, u64, bool),
-    /// A cancelled card's folder was dealt with: `Some(reason)` when it was kept.
-    FolderTidied(usize, u64, Option<String>),
+    /// The processes in a folder to remove are gone: check it and remove it.
+    TidyReady(usize, u64, Box<Tidy>),
+    /// A folder was dealt with, for the card with this title: `Some(reason)`
+    /// when it was kept.
+    FolderTidied(usize, u64, String, Option<String>),
     /// The folder of a card whose pull request merged was looked at.
     MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
@@ -3982,25 +3985,22 @@ impl App {
                 queue::cancel(&mut self.state.projects[pi], card_id);
                 self.remove_card(pi, card_id);
                 // Like a lead's cancel: the folder goes at once, but only a
-                // clean, fully pushed one. The card is gone, so a kept folder
-                // has no card to say why on.
+                // clean, fully pushed one.
                 let repo = self.state.projects[pi]
                     .repos
                     .get(card.repo)
                     .map(|repo| repo.path.clone());
                 let mut tasks = vec![self.after_change(pi)];
                 if let Some(repo) = repo.filter(|_| !self.demo) {
-                    let mut earlier = self.ending_of(pi, card.worker);
-                    earlier.extend(self.reviews.ending_of(pi, card_id));
-                    let (worktree, branch) = (card.worktree.clone(), card.branch.clone());
-                    let tidy = async move {
-                        runner::tree::ended(earlier).await;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            keep::remove_if_clean(&repo, &worktree, &branch)
-                        })
-                        .await;
+                    let tidy = Tidy {
+                        repo,
+                        worktree: card.worktree.clone(),
+                        branch: card.branch.clone(),
+                        title: card.title.clone(),
+                        why: TidyWhy::UserCancel,
+                        pr: None,
                     };
-                    tasks.push(Task::future(tidy).discard());
+                    tasks.push(self.start_tidy(pi, card.worker, card_id, tidy));
                 }
                 Task::batch(tasks)
             }
@@ -4029,17 +4029,44 @@ impl App {
                 }
                 self.dismiss(pi, card_id)
             }
-            Message::FolderTidied(pi, card_id, why) => {
-                let Some(why) = why else {
-                    return Task::none();
-                };
-                if let Some(card) = self
+            Message::TidyReady(pi, card_id, tidy) => {
+                let wanted = self
                     .state
                     .projects
-                    .get_mut(pi)
-                    .and_then(|p| p.cards.iter_mut().find(|c| c.id == card_id))
-                {
-                    card.marks.folder = why;
+                    .get(pi)
+                    .is_some_and(|project| tidy.wanted(project, card_id));
+                if !wanted {
+                    return Task::none();
+                }
+                let title = tidy.title.clone();
+                let work = tokio::task::spawn_blocking(move || {
+                    keep::remove_if_clean(&tidy.repo, &tidy.worktree, &tidy.branch, tidy.pr).err()
+                });
+                Task::perform(work, move |done| {
+                    let why = done.unwrap_or_else(|_| Some("kept: could not be checked".into()));
+                    Message::FolderTidied(pi, card_id, title.clone(), why)
+                })
+            }
+            Message::FolderTidied(pi, card_id, title, why) => {
+                let Some(project) = self.state.projects.get_mut(pi) else {
+                    return Task::none();
+                };
+                match project.cards.iter_mut().find(|c| c.id == card_id) {
+                    Some(card) => {
+                        // A removed folder leaves no old "kept" note behind.
+                        card.marks.folder = why.clone().unwrap_or_default();
+                        if let Some(why) = why {
+                            card_tools::record(card, format!("folder {why}"));
+                        }
+                    }
+                    // The card is gone (the user's Cancel): say it here.
+                    None => {
+                        if let Some(why) = why {
+                            self.notice = Some(format!(
+                                "The folder of the cancelled task \"{title}\" was left: {why}"
+                            ));
+                        }
+                    }
                 }
                 self.after_change(pi)
             }
@@ -6228,28 +6255,23 @@ impl App {
                 thread_brief::decide(project, card, &format!("ended: {summary}"));
                 // A cancelled card's folder goes at once, but only a clean,
                 // fully pushed one; the check is made when it goes.
-                let folder = (outcome == card_tools::Outcome::Cancelled && !self.demo)
+                let tidy = (outcome == card_tools::Outcome::Cancelled && !self.demo)
                     .then(|| {
                         let found = project.cards.iter().find(|c| c.id == card)?;
-                        let repo = project.repos.get(found.repo)?.path.clone();
-                        Some((repo, found.worktree.clone(), found.branch.clone()))
+                        Some(Tidy {
+                            repo: project.repos.get(found.repo)?.path.clone(),
+                            worktree: found.worktree.clone(),
+                            branch: found.branch.clone(),
+                            title: found.title.clone(),
+                            why: TidyWhy::Cancelled,
+                            pr: None,
+                        })
                     })
                     .flatten();
                 self.halt(pi, worker, Halt::App);
                 self.reviews.abort(pi, card);
-                if let Some((repo, worktree, branch)) = folder {
-                    let mut earlier = self.ending_of(pi, worker);
-                    earlier.extend(self.reviews.ending_of(pi, card));
-                    let tidy = async move {
-                        runner::tree::ended(earlier).await;
-                        tokio::task::spawn_blocking(move || {
-                            keep::remove_if_clean(&repo, &worktree, &branch).err()
-                        })
-                        .await
-                        .unwrap_or_else(|_| Some("kept: could not be checked".to_owned()))
-                    };
-                    let task = Task::perform(tidy, move |why| Message::FolderTidied(pi, card, why));
-                    return Ok(Applied(Some(task), None));
+                if let Some(tidy) = tidy {
+                    return Ok(Applied(Some(self.start_tidy(pi, worker, card, tidy)), None));
                 }
             }
             Action::ReopenCard {
@@ -6950,6 +6972,8 @@ impl App {
         };
         let (worker, repo, issue) = (card.worker, card.repo, card.issue);
         let (title, worktree) = (card.title.clone(), card.worktree.clone());
+        let branch = card.branch.clone();
+        let number = found.pr.number;
         let lead = project.lead_of(repo).map(|a| a.name.clone());
         let now = model::now();
         let mut facts = keep::Facts {
@@ -6992,23 +7016,36 @@ impl App {
                 }
             }
             None => {
-                let path = project.repos.get(repo).map(|repo| repo.path.clone());
+                let tidy = project.repos.get(repo).map(|repo| Tidy {
+                    repo: repo.path.clone(),
+                    worktree,
+                    branch,
+                    title,
+                    why: TidyWhy::Merged,
+                    pr: Some(number),
+                });
                 self.ship_card(pi, card_id);
-                if let Some(path) = path {
-                    // A folder a process is still in cannot be removed.
-                    let mut earlier = self.ending_of(pi, worker);
-                    // The reviewer works in the same folder.
-                    earlier.extend(self.reviews.ending_of(pi, card_id));
-                    let remove = async move {
-                        runner::tree::ended(earlier).await;
-                        github::remove_worktree(path, worktree).await;
-                    };
-                    tasks.push(Task::future(remove).discard());
+                if let Some(tidy) = tidy {
+                    tasks.push(self.start_tidy(pi, worker, card_id, tidy));
                 }
             }
         }
         tasks.push(self.after_change(pi));
         Task::batch(tasks)
+    }
+
+    /// Waits until the worker's and the reviewer's processes are gone, then
+    /// asks for the folder to be checked and removed (`Message::TidyReady`).
+    /// The check itself is made at removal time, on a thread, by
+    /// `keep::remove_if_clean`.
+    fn start_tidy(&self, pi: usize, worker: AgentId, card_id: u64, tidy: Tidy) -> Task<Message> {
+        let mut earlier = self.ending_of(pi, worker);
+        earlier.extend(self.reviews.ending_of(pi, card_id));
+        let tidy = Box::new(tidy);
+        Task::future(async move {
+            runner::tree::ended(earlier).await;
+            Message::TidyReady(pi, card_id, tidy)
+        })
     }
 
     fn merge(&mut self, card_id: u64) -> Task<Message> {
@@ -7123,6 +7160,52 @@ fn exit_when_ended() -> Task<Message> {
     Task::future(runner::tree::all_ended())
         .discard()
         .chain(iced::exit())
+}
+
+/// Why a worker's folder is to be removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TidyWhy {
+    /// A lead ended the card as cancelled.
+    Cancelled,
+    /// The user's Cancel button; the card is gone.
+    UserCancel,
+    /// Its pull request merged.
+    Merged,
+}
+
+/// A folder to remove after its worker stopped, if it is still wanted then.
+#[derive(Debug, Clone)]
+pub struct Tidy {
+    repo: PathBuf,
+    worktree: PathBuf,
+    branch: String,
+    title: String,
+    why: TidyWhy,
+    /// The pull request that merged.
+    pr: Option<u64>,
+}
+
+impl Tidy {
+    /// After the wait: is the card still in the state that asked for this? A
+    /// card that was reopened, or a folder another card uses now, is left.
+    fn wanted(&self, project: &Project, card_id: u64) -> bool {
+        let card = project.cards.iter().find(|c| c.id == card_id);
+        let shared = project.cards.iter().any(|c| {
+            c.id != card_id && c.worktree == self.worktree && !c.merged && c.marks.ended.is_none()
+        });
+        let state = match self.why {
+            TidyWhy::Cancelled => card.is_some_and(|c| {
+                c.marks
+                    .ended
+                    .as_ref()
+                    .is_some_and(|e| e.outcome == card_tools::Outcome::Cancelled)
+                    && project.agent(c.worker).is_none_or(|a| !a.busy)
+            }),
+            TidyWhy::UserCancel => card.is_none(),
+            TidyWhy::Merged => card.is_none_or(|c| c.merged && c.marks.ended.is_none()),
+        };
+        state && !shared
+    }
 }
 
 /// What was found about a card whose pull request merged.
@@ -8852,6 +8935,57 @@ pub(crate) mod tests {
         assert_eq!(state.attention(), Some(status::Attention::Problem));
         let _ = app.on_worktree(0, last, Err("again".to_owned()));
         assert_eq!(breaker_mail(&app), 1);
+    }
+
+    #[test]
+    fn a_folder_is_removed_only_while_its_card_still_wants_it() {
+        let mut app = queue_app(0);
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let (card, worker) = (project.cards[0].id, project.cards[0].worker);
+        let lead = project.lead_of(0).unwrap().id;
+        project.agent_mut(worker).unwrap().busy = false;
+        let folder = project.cards[0].worktree.clone();
+        let tidy = |why| Tidy {
+            repo: PathBuf::from("r"),
+            worktree: folder.clone(),
+            branch: "b".into(),
+            title: "t".into(),
+            why,
+            pr: None,
+        };
+        let cancelled = tidy(TidyWhy::Cancelled);
+        // Not ended: nothing asked for it.
+        assert!(!cancelled.wanted(project, card));
+        card_tools::finish(
+            project,
+            lead,
+            card,
+            card_tools::Outcome::Cancelled,
+            None,
+            "x",
+        )
+        .unwrap();
+        assert!(cancelled.wanted(project, card));
+        // Reopened during the wait: the folder stays.
+        card_tools::reopen(project, lead, card, None, "again").unwrap();
+        assert!(!cancelled.wanted(project, card));
+        // A merged card is wanted only while it is merged and not reopened.
+        let merged = tidy(TidyWhy::Merged);
+        assert!(!merged.wanted(project, card));
+        project.cards[0].merged = true;
+        assert!(merged.wanted(project, card));
+        // Another live card in the same folder keeps it.
+        let mut other = project.cards[0].clone();
+        (other.id, other.merged) = (card + 100, false);
+        project.cards.push(other);
+        assert!(!merged.wanted(project, card));
+        // The user's Cancel: only once the card is gone.
+        let user = tidy(TidyWhy::UserCancel);
+        assert!(!user.wanted(project, card));
+        project.cards.retain(|c| c.id != card && c.id != card + 100);
+        assert!(user.wanted(project, card));
     }
 
     #[test]

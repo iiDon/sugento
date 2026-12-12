@@ -1320,7 +1320,13 @@ impl Project {
                 };
                 (Kind::Shipped, label)
             } else if card.merged && !card.closed {
-                (Kind::Shipped, "Merged".to_owned())
+                let note = &card.marks.folder;
+                let label = if note.is_empty() {
+                    "Merged".to_owned()
+                } else {
+                    format!("Merged ({note})")
+                };
+                (Kind::Shipped, label)
             } else {
                 let state = status::of_card(self, card);
                 // The card adds the "last activity" time itself.
