@@ -6708,11 +6708,11 @@ const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
 
-/// Adds a line to the agent's next turn without starting a turn for it.
 /// Said when a resumed chat gave an empty answer to the prompt twice.
 const EMPTY_TWICE: &str =
     "The agent gave an empty answer twice, so the message was not run. Write to it to try again.";
 
+/// Adds a line to the agent's next turn without starting a turn for it.
 fn agent_note(project: &mut Project, id: AgentId, text: &str) {
     if let Some(agent) = project.agent_mut(id) {
         agent.notes.push(format!("[from system] {text}"));
