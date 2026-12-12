@@ -2637,6 +2637,108 @@ fn a_restart_after_a_long_absence_shows_what_changed() {
     );
 }
 
+/// A card shows the badges, fields and links its agent set, and a link only
+/// asks to open when clicked. Saves snapshots when SUGENTO_EVIDENCE names a
+/// folder.
+#[test]
+fn card_parts_show_and_a_link_opens_only_on_click() {
+    use crate::card_design::{Badge, Field, Link, Tone};
+    let mut app = demo_app();
+    let card = app.state.projects[0].cards[0].id;
+    app.state.projects[0].cards[0].design.badges = vec![
+        Badge {
+            text: "Tests pass".into(),
+            tone: Tone::Good,
+        },
+        Badge {
+            text: "Needs review".into(),
+            tone: Tone::Warn,
+        },
+    ];
+    app.state.projects[0].cards[0].design.fields = vec![Field {
+        label: "Branch".into(),
+        value: "card-badges-161".into(),
+    }];
+    app.state.projects[0].cards[0].design.links = vec![Link {
+        label: "Pull request".into(),
+        url: "https://example.com/pr/1".into(),
+    }];
+    for (name, width, height) in [
+        ("card-parts-wide", 1600.0, 1100.0),
+        ("card-parts-normal", 2600.0, 1400.0),
+        ("card-parts-narrow", 2000.0, 1100.0),
+    ] {
+        let size = iced::Size::new(width, height);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        assert!(screen.find("Tests pass").is_ok());
+        assert!(screen.find("Branch:").is_ok());
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+            snap.matches_image(std::path::Path::new(&dir).join(name))
+                .expect("save the image");
+        }
+        if width == 2600.0 {
+            assert!(screen.find("Pull request").is_ok());
+            // Looking at the card opens nothing.
+            assert!(
+                !screen
+                    .into_messages()
+                    .any(|m| matches!(m, Message::OpenLink(..)))
+            );
+        }
+    }
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(2600.0, 1400.0),
+        app.view(),
+    );
+    screen.click("Pull request").expect("click the link");
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(messages.iter().any(
+        |m| matches!(m, Message::OpenLink(c, u) if *c == card && u == "https://example.com/pr/1")
+    ));
+}
+
+/// Every limit at its maximum: the card still draws, each link shows its
+/// whole host, and the label is what gives way.
+#[test]
+fn a_card_with_every_limit_at_maximum_shows_every_host_whole() {
+    use crate::card_design::{self as cd, Badge, Field, Link, Tone};
+    let mut app = demo_app();
+    let host = format!("{}.example.com", "h".repeat(cd::MAX_HOST - 12));
+    assert_eq!(host.len(), cd::MAX_HOST);
+    let design = &mut app.state.projects[0].cards[0].design;
+    design.badges = (0..cd::MAX_BADGES)
+        .map(|i| Badge {
+            text: format!("{i}{}", "b".repeat(cd::BADGE_CHARS - 1)),
+            tone: Tone::Warn,
+        })
+        .collect();
+    design.fields = (0..cd::MAX_FIELDS)
+        .map(|i| Field {
+            label: format!("{i}{}", "l".repeat(cd::LABEL_CHARS - 1)),
+            value: "v".repeat(cd::VALUE_CHARS),
+        })
+        .collect();
+    design.links = (0..cd::MAX_LINKS)
+        .map(|i| Link {
+            label: format!("{i}{}", "k".repeat(cd::LINK_CHARS - 1)),
+            url: format!("https://{host}/p{i}"),
+        })
+        .collect();
+    let size = iced::Size::new(2600.0, 1400.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    assert!(
+        screen.find(host.as_str()).is_ok(),
+        "the host is drawn whole"
+    );
+    assert!(
+        screen
+            .find(format!("0{}:", "l".repeat(cd::LABEL_CHARS - 1)).as_str())
+            .is_ok()
+    );
+}
+
 #[test]
 fn a_cards_status_line_shows_on_the_board() {
     let mut app = test_app();

@@ -769,6 +769,9 @@ pub enum Message {
     SetProfile(model::Profile),
     /// Open a web page in the user's browser.
     Open(String),
+    /// A link of an agent's card (card id and the address), clicked by
+    /// the user.
+    OpenLink(u64, String),
     SelectAgent(AgentId),
     /// Show one thread of the orchestrator chat.
     OpenThread(model::Thread),
@@ -2820,26 +2823,24 @@ impl App {
                 }
                 Task::none()
             }
+            Message::OpenLink(card, url) => {
+                // The address is read from the saved card and checked again;
+                // only a click gets here.
+                let command = self
+                    .project()
+                    .and_then(|p| link_click_command(p, card, &url));
+                if let Some(mut command) = command
+                    && command.spawn().is_err()
+                {
+                    self.notice = Some("Could not open the browser.".to_owned());
+                }
+                Task::none()
+            }
             Message::Open(url) => {
                 // Only pages on GitHub are ever opened, and the address is
                 // built by the app, never taken from an agent.
-                if url.starts_with("https://github.com/") {
-                    let mut command = if cfg!(windows) {
-                        let mut shell = std::process::Command::new("cmd");
-                        shell.args(["/C", "start", "", &url]);
-                        shell
-                    } else if cfg!(target_os = "macos") {
-                        let mut open = std::process::Command::new("open");
-                        open.arg(&url);
-                        open
-                    } else {
-                        let mut open = std::process::Command::new("xdg-open");
-                        open.arg(&url);
-                        open
-                    };
-                    if command.spawn().is_err() {
-                        self.notice = Some("Could not open the browser.".to_owned());
-                    }
+                if url.starts_with("https://github.com/") && github_command(&url).spawn().is_err() {
+                    self.notice = Some("Could not open the browser.".to_owned());
                 }
                 Task::none()
             }
@@ -5393,6 +5394,9 @@ impl App {
             }
             action @ (Action::SetSteps { .. }
             | Action::UpdateStep { .. }
+            | Action::SetBadges { .. }
+            | Action::SetFields { .. }
+            | Action::SetLinks { .. }
             | Action::SetStatusLine { .. }) => {
                 card_design::apply(project, from, &action)?;
             }
@@ -6978,6 +6982,41 @@ fn spawn_worker(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A click on a link runs one program with the address as one argument,
+    /// never a shell, so `&calc.exe` stays part of the address.
+    #[test]
+    fn a_link_click_runs_one_program_with_the_address_as_one_argument() {
+        let mut project = demo::state().projects.remove(0);
+        let card = project.cards[0].id;
+        let url = "https://example.com/?a=1&calc.exe";
+        project.cards[0].design.links = vec![card_design::Link {
+            label: "x".into(),
+            url: url.into(),
+        }];
+        let command = link_click_command(&project, card, url).expect("a command");
+        let program = command.get_program().to_string_lossy().into_owned();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if cfg!(windows) {
+            assert_eq!(program, "rundll32");
+            assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
+        } else if cfg!(target_os = "macos") {
+            assert_eq!((program.as_str(), args), ("open", vec![url.to_owned()]));
+        } else {
+            assert_eq!((program.as_str(), args), ("xdg-open", vec![url.to_owned()]));
+        }
+        assert_ne!(program, "cmd");
+        // An address that is not on the card, an unknown card and a link that
+        // does not pass the check open nothing.
+        assert!(link_click_command(&project, card, "https://other.example/").is_none());
+        assert!(link_click_command(&project, 99999, url).is_none());
+        let bad = "https://example.com/a^b";
+        project.cards[0].design.links[0].url = bad.into();
+        assert!(link_click_command(&project, card, bad).is_none());
+    }
 
     /// A new app that is kept away from the real data.
     #[test]
@@ -9196,4 +9235,54 @@ pub(crate) mod tests {
         assert!(project.agents.iter().all(|a| a.cwd == new));
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+/// The command that opens a page of GitHub the app built itself. On Windows
+/// this goes through `cmd`, so it must never get an address from an agent.
+fn github_command(url: &str) -> std::process::Command {
+    if cfg!(windows) {
+        let mut shell = std::process::Command::new("cmd");
+        shell.args(["/C", "start", "", url]);
+        shell
+    } else {
+        direct_command(url)
+    }
+}
+
+/// The command that opens an address of an agent's link: the address is one
+/// argument of the program and never goes through a shell.
+fn link_command(url: &str) -> std::process::Command {
+    if cfg!(windows) {
+        let mut open = std::process::Command::new("rundll32");
+        open.args(["url.dll,FileProtocolHandler", url]);
+        open
+    } else {
+        direct_command(url)
+    }
+}
+
+fn direct_command(url: &str) -> std::process::Command {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut open = std::process::Command::new(program);
+    open.arg(url);
+    open
+}
+
+/// The command for a click on the link of a card with this address, found by
+/// the address (a list that changed since the click cannot misdirect it) and
+/// checked again.
+fn link_click_command(project: &Project, card: u64, url: &str) -> Option<std::process::Command> {
+    let link = project
+        .cards
+        .iter()
+        .find(|c| c.id == card)?
+        .design
+        .links
+        .iter()
+        .find(|l| l.url == url)?;
+    card_design::https_url(&link.url).map(|url| link_command(&url))
 }

@@ -115,6 +115,9 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "suggest_column",
             "set_steps",
             "update_step",
+            "set_badges",
+            "set_fields",
+            "set_links",
             "set_status_line"
         ]
     );
@@ -244,6 +247,9 @@ fn the_who_may_call_table() {
         (Tool::SuggestColumn, false, true, false),
         (Tool::SetSteps, true, true, true),
         (Tool::UpdateStep, true, true, true),
+        (Tool::SetBadges, true, true, true),
+        (Tool::SetFields, true, true, true),
+        (Tool::SetLinks, true, true, true),
         (Tool::SetStatusLine, true, true, true),
         (Tool::SetStatus, true, false, false),
         (Tool::AddRepo, true, false, false),
@@ -1387,5 +1393,73 @@ fn request_review_refuses_another_repo_no_pr_and_the_demo() {
     let why = app.request_review(0, lead, card).unwrap_err();
     assert!(why.contains("demo"), "{why}");
     assert!(app.reviews.looking.is_empty());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn badges_fields_and_links_by_tool_follow_the_same_checks() {
+    let (mut app, folder) = app("design-parts");
+    let (lead, worker, card) = team(&mut app);
+    let other = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id != card)
+        .unwrap()
+        .id;
+    let token = start(&mut app, worker);
+    let badges = json!({"badges": [{"text": "Tests pass", "tone": "good"}, {"text": "x"}]});
+    tool(&mut app, &token, "1", Tool::SetBadges, badges).unwrap();
+    let fields = json!({"fields": [{"label": "Branch", "value": "main"}]});
+    tool(&mut app, &token, "2", Tool::SetFields, fields.clone()).unwrap();
+    let ok = json!({"links": [{"label": "PR", "url": "https://example.com/pr/1"}]});
+    tool(&mut app, &token, "3", Tool::SetLinks, ok).unwrap();
+    // A bad address, too many badges and another worker's card are refused.
+    let bad = json!({"links": [{"label": "PR", "url": "https://example.com/?a=1\"x"}]});
+    assert!(tool(&mut app, &token, "4", Tool::SetLinks, bad).is_err());
+    let six =
+        json!({"badges": (0..5).map(|i| json!({"text": format!("b{i}")})).collect::<Vec<_>>()});
+    assert!(tool(&mut app, &token, "5", Tool::SetBadges, six).is_err());
+    for (id, tool_, args) in [
+        ("6", Tool::SetFields, json!({"card": other, "fields": []})),
+        ("7", Tool::SetBadges, json!({"card": other, "badges": []})),
+        ("8", Tool::SetLinks, json!({"card": other, "links": []})),
+    ] {
+        let why = tool(&mut app, &token, id, tool_, args).unwrap_err();
+        assert!(why.contains("own card"), "{why}");
+    }
+    let design = |app: &App, id: u64| {
+        app.state.projects[0]
+            .cards
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .design
+            .clone()
+    };
+    let mine = design(&app, card);
+    assert_eq!(
+        (mine.badges.len(), mine.fields.len(), mine.links.len()),
+        (2, 1, 1)
+    );
+    assert!(design(&app, other).badges.is_empty());
+    // A lead of the repo may change a card of its repo; an unknown card is a clear error.
+    let token = start(&mut app, lead);
+    tool(
+        &mut app,
+        &token,
+        "1",
+        Tool::SetFields,
+        json!({"card": card, "fields": []}),
+    )
+    .unwrap();
+    let why = tool(
+        &mut app,
+        &token,
+        "2",
+        Tool::SetFields,
+        json!({"card": 99999, "fields": []}),
+    )
+    .unwrap_err();
+    assert!(why.contains("no card"), "{why}");
     let _ = std::fs::remove_dir_all(folder);
 }

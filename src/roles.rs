@@ -39,6 +39,9 @@ pub enum Verb {
     Done,
     SetSteps,
     UpdateStep,
+    SetBadges,
+    SetFields,
+    SetLinks,
     SetStatusLine,
     AddRepo,
     /// Any change to the board's columns.
@@ -63,6 +66,9 @@ impl Verb {
             Action::Done { .. } => Self::Done,
             Action::SetSteps { .. } => Self::SetSteps,
             Action::UpdateStep { .. } => Self::UpdateStep,
+            Action::SetBadges { .. } => Self::SetBadges,
+            Action::SetFields { .. } => Self::SetFields,
+            Action::SetLinks { .. } => Self::SetLinks,
             Action::SetStatusLine { .. } => Self::SetStatusLine,
             Action::AddRepo { .. } => Self::AddRepo,
             Action::SetColumns { .. }
@@ -96,7 +102,7 @@ use Reach::{No, OwnCard, OwnRepo, Yes};
 
 /// Columns: orchestrator, team lead, worker.
 #[rustfmt::skip]
-pub const MAY: [(Verb, [Reach; 3]); 18] = [
+pub const MAY: [(Verb, [Reach; 3]); 21] = [
     (Verb::Tell,       [Yes, Yes,     Yes]),
     (Verb::AskUser,    [Yes, Yes,     Yes]),
     (Verb::Report,     [No,  Yes,     OwnCard]),
@@ -105,6 +111,9 @@ pub const MAY: [(Verb, [Reach; 3]); 18] = [
     (Verb::Queue,      [No,  OwnRepo, No]),
     (Verb::SetSteps,   [Yes, OwnRepo, OwnCard]),
     (Verb::UpdateStep, [Yes, OwnRepo, OwnCard]),
+    (Verb::SetBadges,  [Yes, OwnRepo, OwnCard]),
+    (Verb::SetFields,  [Yes, OwnRepo, OwnCard]),
+    (Verb::SetLinks,   [Yes, OwnRepo, OwnCard]),
     (Verb::SetStatusLine,  [Yes, OwnRepo, OwnCard]),
     (Verb::AddRepo,    [Yes, No,      No]),
     (Verb::Columns,    [Yes, No,      No]),
@@ -199,6 +208,9 @@ mod tests {
             (Verb::Queue, No, OwnRepo, No),
             (Verb::SetSteps, Yes, OwnRepo, OwnCard),
             (Verb::UpdateStep, Yes, OwnRepo, OwnCard),
+            (Verb::SetBadges, Yes, OwnRepo, OwnCard),
+            (Verb::SetFields, Yes, OwnRepo, OwnCard),
+            (Verb::SetLinks, Yes, OwnRepo, OwnCard),
             (Verb::SetStatusLine, Yes, OwnRepo, OwnCard),
             (Verb::AddRepo, Yes, No, No),
             (Verb::Columns, Yes, No, No),
