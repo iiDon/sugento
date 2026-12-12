@@ -36,6 +36,9 @@ pub enum Icon {
     PanelLeft,
     PanelRight,
     Fit,
+    Search,
+    Map,
+    Play,
 }
 
 macro_rules! icon_svg {
@@ -98,6 +101,11 @@ fn source(icon: Icon) -> &'static str {
             r#"<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>"#
         ),
         Icon::Code => icon_svg!(r#"<path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/>"#),
+        Icon::Search => icon_svg!(r#"<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>"#),
+        Icon::Map => {
+            icon_svg!(r#"<path d="M9 5 3.5 7v12L9 17l6 2 5.5-2V5L15 7zM9 5v12M15 7v12"/>"#)
+        }
+        Icon::Play => icon_svg!(r#"<path d="M7 5v14l12-7z"/>"#),
         Icon::Eye => icon_svg!(
             r#"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>"#
         ),
