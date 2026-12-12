@@ -10,7 +10,7 @@ use iced::Task;
 
 use crate::github::{self, Issue};
 use crate::model::{self, Agent, AgentId, Card, Kind, Mode, Project, Role, Who};
-use crate::{App, Message, resume};
+use crate::{App, Message, resume, status};
 
 /// An open turn with no tool call open and no stream event for this long,
 /// with mail waiting, is stuck.
@@ -408,16 +408,19 @@ fn action(project: &Project, card: &Card, name: &str) -> Option<Finding> {
     // `events` already told the lead about a missing PR or failing checks.
     let told = |failed: bool| !card.told.is_empty() && failed;
     let Some(pr) = &card.pr else {
-        return match card.kind {
-            Kind::NeedsYou if !told(true) => idle(),
-            _ => None,
+        return if status::stalled(project, card) && !told(true) {
+            idle()
+        } else {
+            None
         };
     };
     if pr.state != "OPEN" {
         return None;
     }
+    if status::stalled(project, card) && pr.placement().2 && !told(pr.checks_failed > 0) {
+        return idle();
+    }
     match card.kind {
-        Kind::NeedsYou if pr.placement().2 && !told(pr.checks_failed > 0) => idle(),
         Kind::Ready if autopilot => Some(finding(
             format!("merge:{}", pr.number),
             format!("PR #{} ({name}) is ready to review and merge", pr.number),

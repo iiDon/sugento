@@ -278,19 +278,25 @@ impl State {
     }
 
     /// Does the user have to answer?
+    /// This is the rule of the needs-you column too, so the header and the
+    /// column counts cannot disagree.
     pub fn needs_you(&self) -> bool {
-        self.attention() == Some(Attention::NeedsYou)
+        self.kind() == Kind::NeedsYou
+    }
+
+    /// A problem an agent should look at: failed, or stopped early.
+    pub fn is_problem(&self) -> bool {
+        self.attention() == Some(Attention::Problem)
     }
 
     /// The column of a card in this state.
     pub fn kind(&self) -> Kind {
         match self {
             State::Closed | State::Ended(_) => Kind::Shipped,
-            State::NeedsAnswer { .. }
-            | State::Failed(_)
-            | State::StoppedEarly(_)
-            | State::StoppedByUser
-            | State::LostToUser => Kind::NeedsYou,
+            // Only a real decision for the user, or their own stop, goes here.
+            // A problem an agent can fix stays in its working column, with
+            // the problem as its text.
+            State::NeedsAnswer { .. } | State::StoppedByUser | State::LostToUser => Kind::NeedsYou,
             State::WaitingForReview | State::ChecksRunning { .. } => Kind::InReview,
             State::Working { step, .. } if step == "Looking for the pull request" => Kind::InReview,
             State::Done { .. } => Kind::Ready,
@@ -470,6 +476,13 @@ fn card_facts<'a>(project: &'a Project, card: &'a Card) -> Facts<'a> {
     facts.done = card.is_finished();
     facts.done_at = card.updated;
     facts
+}
+
+/// A card that sits in the needs-you column, or has a problem whose fixer is
+/// an agent: nobody is working on it.
+pub fn stalled(project: &Project, card: &Card) -> bool {
+    let state = of_card(project, card);
+    card.kind == Kind::NeedsYou || state.is_problem()
 }
 
 pub fn of_card(project: &Project, card: &Card) -> State {
@@ -1439,6 +1452,96 @@ mod tests {
             assert_eq!(state.text(0), text);
             assert_eq!(state.needs_you(), attention == Attention::NeedsYou);
         }
+    }
+
+    fn open_card(project: &mut Project) -> usize {
+        for agent in &mut project.agents {
+            agent.needs_user = false;
+            agent.error.clear();
+            agent.stopped_by_user = false;
+            agent.resume = Default::default();
+            agent.kept.clear();
+        }
+        let index = project.cards.iter().position(|c| !c.merged).unwrap();
+        let card = &mut project.cards[index];
+        card.done = false;
+        card.finished = Some(false);
+        card.marks.ended = None;
+        card.marks.placed = None;
+        index
+    }
+
+    // #369: a problem an agent can fix stays in its working or review column,
+    // and the header agrees with the columns.
+    #[test]
+    fn a_fixable_problem_is_not_a_decision_for_the_user() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let index = open_card(&mut project);
+        project.cards[index].pr = Some(PrInfo {
+            number: 7,
+            state: "OPEN".into(),
+            mergeable: "CONFLICTING".into(),
+            ..PrInfo::default()
+        });
+        project.refresh_cards();
+        let card = &project.cards[index];
+        assert_ne!(card.kind, Kind::NeedsYou);
+        assert!(card.label.contains("merge conflict"));
+        let header = summary(&of_project(&project));
+        assert!(header.contains("with a problem"), "{header}");
+        assert!(
+            !project.cards.iter().any(|c| c.kind == Kind::NeedsYou),
+            "{header}"
+        );
+        assert!(header.ends_with("nothing needs you"), "{header}");
+        // A closed pull request is the same.
+        project.cards[index].pr.as_mut().unwrap().state = "CLOSED".into();
+        project.refresh_cards();
+        assert_ne!(project.cards[index].kind, Kind::NeedsYou);
+    }
+
+    #[test]
+    fn a_real_question_and_the_header_agree() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let index = open_card(&mut project);
+        project.cards[index].pr = None;
+        let id = project.cards[index].worker;
+        let agent = project.agent_mut(id).unwrap();
+        agent.needs_user = true;
+        crate::question::ask(agent, id, "Which one?", Vec::new());
+        project.refresh_cards();
+        assert_eq!(project.cards[index].kind, Kind::NeedsYou);
+        let in_column = project
+            .cards
+            .iter()
+            .filter(|c| !c.is_over() && c.kind == Kind::NeedsYou)
+            .count();
+        assert!(in_column >= 1);
+        assert!(needs_you_count(&project, None) >= in_column);
+        assert!(!summary(&of_project(&project)).contains("nothing needs you"));
+    }
+
+    // #369: a merged card ships at once, though its worker is kept.
+    #[test]
+    fn a_merged_card_ships_even_when_its_worker_is_kept() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let index = open_card(&mut project);
+        project.cards[index].pr = Some(PrInfo {
+            number: 342,
+            state: "MERGED".into(),
+            ..PrInfo::default()
+        });
+        let id = project.cards[index].worker;
+        project.agent_mut(id).unwrap().kept =
+            "PR #342 merged; its team lead just sent it more".into();
+        project.refresh_cards();
+        let card = &project.cards[index];
+        assert_eq!(card.kind, Kind::Shipped);
+        assert!(
+            card.label.contains("team lead just sent it more"),
+            "{}",
+            card.label
+        );
     }
 
     #[test]

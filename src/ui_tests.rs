@@ -4496,7 +4496,7 @@ fn text_boxes_in_settings_and_setup_block_shortcuts() {
 }
 
 /// Counted with and without the zero-size skip: the same, so it loses none.
-const BOARD_STOPS: usize = 69;
+const BOARD_STOPS: usize = 71;
 
 #[test]
 fn the_board_keeps_a_stop_for_every_visible_button() {

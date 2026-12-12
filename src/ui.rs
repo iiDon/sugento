@@ -6986,7 +6986,8 @@ mod tests {
         project.refresh_cards();
         let [needs, problems, _] = call_counts(&project, &all);
         assert_eq!(needs, status::needs_you_count(&project, None));
-        assert_eq!((needs, problems > 0), (2, true));
+        // A problem an agent can fix is not in the needs-you column.
+        assert_eq!((needs, problems), (2, 0));
         for &repo in &all {
             let [needs, ..] = call_counts(&project, &[repo]);
             assert_eq!(needs, status::needs_you_count(&project, Some(repo)));
