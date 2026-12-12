@@ -84,14 +84,28 @@ fn validate_takes_only_clean_paths_inside_the_repo() {
         ".git/hooks",
         ".GIT",
         "/etc",
+        "target:stream",
+        "target::$DATA",
+        "target.",
+        "target ",
+        "a/target./b",
+        "CON",
+        "con.txt",
+        "a/NUL",
+        "Aux",
+        "COM1",
+        "lpt9.log",
+        "a|b",
+        "a?",
     ] {
         assert!(validate(root, bad).is_err(), "{bad:?} should be refused");
     }
-    // Drive letters and share names are paths only on Windows.
-    if cfg!(windows) {
-        for bad in ["C:\\Windows", "C:/x", "\\\\server\\share"] {
-            assert!(validate(root, bad).is_err(), "{bad:?} should be refused");
-        }
+    for bad in ["C:\\Windows", "C:/x", "\\\\server\\share", "//server/share"] {
+        assert!(validate(root, bad).is_err(), "{bad:?} should be refused");
+    }
+    // Close to a device name, but fine.
+    for ok in ["console", "com10", "com0", "lpt", "target2"] {
+        assert!(validate(root, ok).is_ok(), "{ok:?} should be accepted");
     }
 }
 
@@ -384,6 +398,16 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
     );
     assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
 
+    // The sources keep their times (`fs::copy` does), so the seed alone must
+    // be enough: the crate is Fresh, nothing is compiled. (A git checkout has
+    // new times, and then the crate is rebuilt once; the seed's gain is the
+    // dependencies.)
+    let before = cargo(&tree.0, &["build", "-v"]);
+    assert!(
+        before.lines().any(|l| l.contains("Fresh seedprobe"))
+            && !before.lines().any(|l| l.contains("Compiling seedprobe")),
+        "the seed must make the unedited crate Fresh:\n{before}"
+    );
     // Edit a source file in the new folder (a different length, a new time).
     fs::write(
         tree.0.join("src/main.rs"),
@@ -404,6 +428,50 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
     assert_eq!(run_out(&main.0), "original");
 }
 
+/// A file that changes while it is copied is never kept: the copy is dropped.
+#[test]
+fn a_file_rewritten_during_the_copy_drops_the_copy() {
+    let main = Temp::new("rewrite-main");
+    let tree = Temp::new("rewrite-tree");
+    put(&main.0, "target/a.txt", "first", 100);
+    // The check after the copy: same time, different size.
+    let from = main.0.join("target");
+    let to = tree.0.join("target");
+    let started = SystemTime::now();
+    // Rewrites the file from a thread as soon as the copy starts.
+    let file = from.join("a.txt");
+    let old_time = fs::metadata(&file).unwrap().modified().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (file, stop) = (file.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut long = false;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                long = !long;
+                let text = if long { "a longer text now" } else { "short" };
+                // Errors (the copy holds the file) are fine: try again.
+                if fs::write(&file, text).is_ok()
+                    && let Ok(f) = fs::OpenOptions::new().write(true).open(&file)
+                {
+                    let _ = f.set_modified(old_time);
+                }
+            }
+        })
+    };
+    let mut dropped = false;
+    for _ in 0..3000 {
+        let _ = fs::remove_dir_all(&to);
+        if copy_tree(&from, &from, &to, &env(), started).is_err() {
+            dropped = true;
+            break;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    // The size changed from 5 to 15 bytes with the time put back: caught.
+    assert!(dropped, "a rewritten file must stop the copy");
+}
+
 /// Measurement helper, run by hand: seeds `SEED_TO` from `SEED_FROM` (both
 /// worker folders) with the real limits and prints the outcome.
 #[test]
@@ -422,4 +490,22 @@ fn measure_seed_by_hand() {
         &real,
     );
     eprintln!("seed outcome: {out:?} in {:?}", started.elapsed());
+}
+
+#[test]
+fn a_link_on_any_part_of_a_path_is_found() {
+    let base = Temp::new("chain-base");
+    let outside = Temp::new("chain-outside");
+    put(&outside.0, "b/file.txt", "x", 100);
+    fs::create_dir_all(base.0.join("plain/b")).unwrap();
+    assert!(no_link_below(&base.0, &base.0.join("plain/b")));
+    assert!(no_link_below(&base.0, &base.0.join("missing/b")));
+    if !make_link(&base.0.join("a"), &outside.0) {
+        eprintln!("no link allowed here; skipped");
+        return;
+    }
+    // `a` is the link; the folder below it is reached only through it.
+    assert!(!no_link_below(&base.0, &base.0.join("a")));
+    assert!(!no_link_below(&base.0, &base.0.join("a/b/file.txt")));
+    assert!(validate(&base.0, "a/b").is_err());
 }

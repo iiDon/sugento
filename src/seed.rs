@@ -48,14 +48,18 @@ pub fn folders_for(repo: &Repo) -> Vec<String> {
 /// path. Git-ignored is checked by the caller (it needs git).
 pub fn validate(repo: &Path, rel: &str) -> Result<PathBuf, String> {
     let bad = |why: &str| Err(format!("{rel:?}: {why}"));
-    let rel = rel.trim();
-    if rel.is_empty() {
+    if rel.trim().is_empty() {
         return bad("empty");
     }
     let mut clean = PathBuf::new();
     for part in Path::new(rel).components() {
         match part {
-            Component::Normal(name) => clean.push(name),
+            Component::Normal(name) => {
+                if let Some(why) = odd_name(&name.to_string_lossy()) {
+                    return bad(why);
+                }
+                clean.push(name)
+            }
             Component::CurDir => {}
             Component::ParentDir => return bad("has `..`"),
             _ => return bad("not a path inside the repo"),
@@ -72,14 +76,8 @@ pub fn validate(repo: &Path, rel: &str) -> Result<PathBuf, String> {
         return bad("is inside .git");
     }
     // No link on the way, and what exists must resolve inside the repo.
-    let mut walk = repo.to_path_buf();
-    for part in clean.components() {
-        walk.push(part);
-        match std::fs::symlink_metadata(&walk) {
-            Ok(meta) if is_link(&meta) => return bad("is, or is under, a link"),
-            Ok(_) => {}
-            Err(_) => break,
-        }
+    if !no_link_below(repo, &repo.join(&clean)) {
+        return bad("is, or is under, a link");
     }
     if let (Ok(root), Ok(full)) = (repo.canonicalize(), repo.join(&clean).canonicalize())
         && !full.starts_with(&root)
@@ -87,6 +85,29 @@ pub fn validate(repo: &Path, rel: &str) -> Result<PathBuf, String> {
         return bad("resolves outside the repo");
     }
     Ok(clean)
+}
+
+/// Names Windows reads in a surprising way: a stream (`name:stream`), a drive,
+/// a trailing dot or space, characters it refuses, and device names such as
+/// `CON`. Refused on every system, so one list of settings works everywhere.
+fn odd_name(name: &str) -> Option<&'static str> {
+    if name.contains(':') {
+        return Some("has a `:` (a drive or a stream)");
+    }
+    if name.contains(['<', '>', '"', '|', '?', '*']) || name.chars().any(|c| c.is_control()) {
+        return Some("has a character that is not allowed");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("ends in a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    let upper = stem.to_ascii_uppercase();
+    let device = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
+    device.then_some("is a reserved device name")
 }
 
 fn is_link(meta: &std::fs::Metadata) -> bool {
@@ -170,7 +191,8 @@ fn scan(dir: &Path, env: &Env, into: &mut Scan) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The newest finished copy of `rel` among `places`. A copy with a file that
+/// The one place that decides which folders may seed a new one: the newest
+/// finished copy of `rel` among `places`. A copy with a file that
 /// changed less than `quiet` ago is thought to be in the middle of a build.
 fn newest_finished(
     places: &[PathBuf],
@@ -181,6 +203,9 @@ fn newest_finished(
     let now = SystemTime::now();
     for place in places {
         let dir = place.join(rel);
+        if !no_link_below(place, &dir) {
+            continue;
+        }
         match std::fs::symlink_metadata(&dir) {
             Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
             _ => continue,
@@ -208,9 +233,36 @@ fn newest_finished(
     Ok(best)
 }
 
+/// True when no part of `path` below `base` is a link (a missing part is
+/// fine). Checked again right before each copy, so a link swapped in while the
+/// copy runs is never followed.
+fn no_link_below(base: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(base) else {
+        return false;
+    };
+    let mut walk = base.to_path_buf();
+    for part in rest.components() {
+        walk.push(part);
+        match std::fs::symlink_metadata(&walk) {
+            Ok(meta) if is_link(&meta) => return false,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    true
+}
+
 /// Copies one folder. Every file keeps its time (cargo compares them).
-/// Links are left out. A file that changes while it is copied stops the copy.
-fn copy_tree(from: &Path, to: &Path, env: &Env, started: SystemTime) -> Result<(), Stop> {
+/// Links are left out. A file that changes while it is copied (its time or
+/// size differs after the copy) stops the copy: it could be half written but
+/// carry its old time, and cargo would call it Fresh.
+fn copy_tree(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    env: &Env,
+    started: SystemTime,
+) -> Result<(), Stop> {
     std::fs::create_dir_all(to).map_err(|_| Stop::Busy)?;
     let entries = std::fs::read_dir(from).map_err(|_| Stop::Busy)?;
     for entry in entries.flatten() {
@@ -226,13 +278,25 @@ fn copy_tree(from: &Path, to: &Path, env: &Env, started: SystemTime) -> Result<(
         }
         let target = to.join(entry.file_name());
         if meta.is_dir() {
-            copy_tree(&path, &target, env, started)?;
+            copy_tree(root, &path, &target, env, started)?;
         } else if meta.is_file() {
             let time = meta.modified().map_err(|_| Stop::Busy)?;
             if time > started {
                 return Err(Stop::Busy);
             }
+            // A link swapped in since the listing is not followed.
+            if !no_link_below(root, &path) {
+                return Err(Stop::Busy);
+            }
             std::fs::copy(&path, &target).map_err(|_| Stop::Busy)?;
+            let after = std::fs::symlink_metadata(&path).map_err(|_| Stop::Busy)?;
+            let same = !is_link(&after)
+                && after.len() == meta.len()
+                && after.modified().is_ok_and(|t| t == time)
+                && std::fs::metadata(&target).is_ok_and(|m| m.len() == meta.len());
+            if !same {
+                return Err(Stop::Busy);
+            }
             // Not every platform's copy keeps the time.
             let file = std::fs::OpenOptions::new()
                 .write(true)
@@ -259,16 +323,10 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
     let name = rel.display().to_string();
     let skip = |why: &str| Outcome::Skipped(format!("seed {name}: skipped, {why}"));
     // The destination must be real folders inside the worktree, and empty.
-    let mut walk = worktree.to_path_buf();
-    for part in rel.components() {
-        walk.push(part);
-        if let Ok(meta) = std::fs::symlink_metadata(&walk)
-            && is_link(&meta)
-        {
-            return skip("the destination is, or is under, a link");
-        }
-    }
     let dest = worktree.join(rel);
+    if !no_link_below(worktree, &dest) {
+        return skip("the destination is, or is under, a link");
+    }
     if !is_empty_or_missing(&dest) {
         return skip("the destination is not empty");
     }
@@ -285,7 +343,7 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
         Some(_) => return skip("the disk would be left with too little free space"),
         None => return skip("the free disk space is not known"),
     }
-    let result = copy_tree(&source, &dest, env, started);
+    let result = copy_tree(&source, &source, &dest, env, started);
     match result {
         Ok(()) => Outcome::Copied(name, need),
         Err(stop) => {
