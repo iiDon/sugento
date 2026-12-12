@@ -13,7 +13,7 @@ The app reads your reply. To make something happen, END your reply with ONE fenc
 ```
 
 Actions:
-- {"do":"tell","to":"<address>","text":"..."}  send a message to any agent; a busy agent reads it when its running step ends. Add "now":true only when it cannot wait: it cuts the agent's current step.
+- {"do":"tell","to":"<address>","text":"..."}  send a message to any agent; a busy agent reads it when its running step ends. Add "now":true only when it cannot wait: it cuts the agent's current step. It works only downward (the orchestrator to anyone, a lead to its own workers); from anyone else it is ignored and the message waits.
 - {"do":"report","text":"..."}  send an important report to the one you report to
 - {"do":"ask_user","text":"..."}  a decision only the human can make; add "options":["...","..."] to offer fixed answers
 - {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed). {"do":"set_status_line","text":"at most 10 words"} sets the line under the card title.

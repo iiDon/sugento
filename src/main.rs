@@ -85,6 +85,37 @@ const LIVE_CAP: usize = 4;
 
 type Lives = HashMap<(usize, AgentId), session::Live>;
 
+/// What a turn that falls back to the per-turn runner gets for tools: a new
+/// token, with the same repo servers as the closed live process had.
+fn fresh_pass(
+    server: mcp::Server,
+    owner: mcp::Owner,
+    role: Role,
+    provider: Provider,
+    project_config: Option<String>,
+) -> session::Fresh {
+    Box::new(move || {
+        let mut pass = match provider {
+            Provider::Codex => server.pass_codex(owner, role),
+            _ => server.pass(owner, role),
+        }
+        .ok()?;
+        if let Some(config) = project_config {
+            pass.add_project(&config).ok()?;
+        }
+        Some(pass)
+    })
+}
+
+/// May `now` on a tell cut the target: from above, never from below or aside.
+fn sends_down(from: &Role, to: &Role) -> bool {
+    match (from, to) {
+        (Role::Chief, Role::Lead { .. } | Role::Worker { .. }) => true,
+        (Role::Lead { repo }, Role::Worker { repo: other, .. }) => repo == other,
+        _ => false,
+    }
+}
+
 /// Takes a live session out and ends it (`halt` for a Stop or the app's
 /// exit, `close` for the rest). Its tree is listed as ending, so the next
 /// start waits until the killed process is really gone.
@@ -980,6 +1011,11 @@ pub struct App {
     pub checked: bool,
     /// Why the last update did not work.
     pub update_error: Option<String>,
+    /// The last look for a release by hand failed (not the install).
+    pub check_failed: bool,
+    /// When a look by hand came back: its result shows by the refresh
+    /// button for a few seconds.
+    pub check_result_at: Option<Instant>,
     /// How full each subscription is, as last read.
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
@@ -1144,6 +1180,8 @@ impl App {
             checking: false,
             checked: false,
             update_error: None,
+            check_failed: false,
+            check_result_at: None,
             last_frame: Instant::now(),
             model_search: String::new(),
             cancel_ask: None,
@@ -2462,6 +2500,12 @@ impl App {
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
+                if self
+                    .check_result_at
+                    .is_some_and(|at| at.elapsed() > Duration::from_secs(5))
+                {
+                    self.check_result_at = None;
+                }
                 self.births.retain(|birth| birth.at.elapsed() < BIRTH);
                 if !self.sliding() {
                     self.last_frame = Instant::now();
@@ -2727,7 +2771,8 @@ impl App {
             }
             Message::RefreshAll => Task::batch([
                 Task::done(Message::PollGithub),
-                Task::done(Message::CheckUpdate),
+                // At once, so the button shows it is checking in this frame.
+                self.update(Message::CheckUpdate),
                 if self.page == Page::Plan {
                     Task::done(Message::RefreshPlan)
                 } else {
@@ -2740,6 +2785,8 @@ impl App {
                 }
                 self.checking = true;
                 self.checked = false;
+                self.check_failed = false;
+                self.check_result_at = None;
                 self.update_error = None;
                 Task::perform(
                     async {
@@ -2759,8 +2806,14 @@ impl App {
                         self.update_error = None;
                         self.update = release;
                     }
-                    Err(error) if self.checking => self.update_error = Some(error),
+                    Err(error) if self.checking => {
+                        self.update_error = Some(error);
+                        self.check_failed = true;
+                    }
                     Err(_) => {}
+                }
+                if self.checking {
+                    self.check_result_at = Some(Instant::now());
                 }
                 self.checking = false;
                 Task::none()
@@ -4431,7 +4484,7 @@ impl App {
         if steered && self.has_live_turn(id) {
             let thread = thread.unwrap_or(self.thread);
             if let Some(agent) = self.state.projects[pi].agent_mut(id) {
-                agent.hold(text.to_owned(), thread, Vec::new());
+                agent.queue(text.to_owned(), thread);
             }
             self.save();
             return Task::none();
@@ -5118,18 +5171,14 @@ impl App {
             // process was closed), it gets a token of its own, with the
             // same repo servers.
             if let (Some(live), Some(server)) = (&live, server.cloned()) {
-                let (role, provider) = (project.agents[index].role.clone(), request.provider);
-                live.set_fresh(Box::new(move || {
-                    let mut pass = match provider {
-                        Provider::Codex => server.pass_codex(owner, role),
-                        _ => server.pass(owner, role),
-                    }
-                    .ok()?;
-                    if let Some(config) = project_config {
-                        pass.add_project(&config).ok()?;
-                    }
-                    Some(pass)
-                }));
+                let role = project.agents[index].role.clone();
+                live.set_fresh(fresh_pass(
+                    server,
+                    owner,
+                    role,
+                    request.provider,
+                    project_config,
+                ));
             }
             let live_connected = live.as_ref().is_some_and(|l| l.connected() == Some(true));
             let events = match live {
@@ -5508,15 +5557,16 @@ impl App {
                     if failed {
                         agent.hold_paused = true;
                     }
-                    if !failed
-                        && broke.is_none()
-                        && !agent.stopped_by_user
-                        && !agent.hold_paused
-                        && !agent.busy
-                        // The resend carries exactly the first turn's messages.
-                        && !agent.resume.resent
-                    {
-                        release = agent.unhold_all();
+                    // The resend carries exactly the first turn's messages.
+                    if !agent.stopped_by_user && !agent.busy && !agent.resume.resent {
+                        release = if !failed && broke.is_none() && !agent.hold_paused {
+                            agent.unhold_all()
+                        } else {
+                            // A plain message queued behind the turn goes out
+                            // whatever happened to it; cards the user held
+                            // wait for Resume.
+                            agent.unqueue()
+                        };
                     }
                 }
                 for card in release {
@@ -5616,12 +5666,16 @@ impl App {
                 }
                 self.note_pulse(pi, from, target);
                 // Marked urgent by the sender: a busy target is cut now and
-                // starts on the message as its next turn. Otherwise the
-                // message waits for the end of its running turn.
+                // starts on the message as its next turn. Only downward (the
+                // orchestrator to anyone, a lead to its own workers), and only
+                // when the target has a live turn to cut; otherwise it is a
+                // normal tell and waits for the end of its running turn.
                 if now
                     && self.state.projects[pi]
                         .agent(target)
-                        .is_some_and(|a| a.busy)
+                        .is_some_and(|a| a.busy && sends_down(&caller.role, &a.role))
+                    && self.turns.contains_key(&(pi, target))
+                    && self.lives.contains_key(&(pi, target))
                 {
                     self.interrupt_for_message(pi, target);
                 }
@@ -9687,6 +9741,153 @@ pub(crate) mod tests {
             serde_json::from_str(r#"{"do":"tell","to":"x","text":"a","now":true}"#).unwrap();
         assert!(matches!(plain, Action::Tell { now: false, .. }));
         assert!(matches!(urgent, Action::Tell { now: true, .. }));
+    }
+
+    #[test]
+    fn now_with_no_live_turn_cuts_nothing_and_is_a_normal_tell() {
+        let (mut app, id) = resumed_worker();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let to = app.state.projects[0].agent(id).unwrap().name.clone();
+        let number = app.turns[&(0, id)].number;
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        let tell = Action::Tell {
+            to,
+            text: "now please".to_owned(),
+            now: true,
+        };
+        let _ = app.apply_actions(0, lead, vec![tell]);
+        // Same turn, nobody stopped; the message waits in the inbox.
+        assert_eq!(app.turns[&(0, id)].number, number);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.busy && !agent.stopped_by_user);
+        assert!(agent.inbox.iter().any(|m| m.contains("now please")));
+    }
+
+    #[test]
+    fn a_workers_now_to_its_lead_queues_and_cuts_nothing() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker) = resumed_worker();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let agent = app.state.projects[0].agent_mut(lead).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(lead, "go");
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert((0, lead), live.clone());
+        app.state.projects[0].agent_mut(lead).unwrap().busy = true;
+        let number = app.turns[&(0, lead)].number;
+        let to = app.state.projects[0].agent(lead).unwrap().name.clone();
+        let tell = Action::Tell {
+            to,
+            text: "urgent from below".to_owned(),
+            now: true,
+        };
+        let _ = app.apply_actions(0, worker, vec![tell]);
+        assert!(!live.was_cut() && !live.is_over());
+        assert_eq!(app.turns[&(0, lead)].number, number);
+        assert!(
+            app.state.projects[0]
+                .agent(lead)
+                .unwrap()
+                .inbox
+                .iter()
+                .any(|m| m.contains("urgent from below"))
+        );
+        app.halt_all();
+    }
+
+    #[test]
+    fn now_goes_only_downward() {
+        let chief = Role::Chief;
+        let lead = |repo| Role::Lead { repo };
+        let worker = |repo| Role::Worker { repo, card: 1 };
+        assert!(sends_down(&chief, &lead(0)) && sends_down(&chief, &worker(1)));
+        assert!(sends_down(&lead(0), &worker(0)));
+        assert!(!sends_down(&lead(0), &worker(1)), "not its own worker");
+        assert!(!sends_down(&lead(0), &lead(1)) && !sends_down(&lead(0), &chief));
+        assert!(!sends_down(&worker(0), &lead(0)) && !sends_down(&worker(0), &worker(0)));
+        assert!(!sends_down(&worker(0), &chief));
+    }
+
+    #[test]
+    fn a_message_queued_behind_a_turn_that_fails_still_goes_out_without_resume() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id, _, live) = busy_live_worker();
+        let _ = app.answer(id, "plain message");
+        // A card the user chose to hold stays held.
+        app.state.projects[0].agent_mut(id).unwrap().hold(
+            "my card".to_owned(),
+            model::Thread::General,
+            Vec::new(),
+        );
+        let number = app.turns[&(0, id)].number;
+        let _ = app.on_run(
+            0,
+            id,
+            number,
+            RunEvent::Finished {
+                error: Some("The agent's tool stopped.".to_owned()),
+            },
+        );
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.hold_paused, "the failed turn pauses the held cards");
+        assert!(agent.held.iter().all(|h| h.text != "plain message"));
+        assert!(agent.held.iter().any(|h| h.text == "my card"));
+        let said = agent.transcript.iter().any(|e| e.text == "plain message")
+            || agent.inbox.iter().any(|m| m.contains("plain message"))
+            || app
+                .turns
+                .get(&(0, id))
+                .is_some_and(|t| t.prompt.contains("plain message"));
+        assert!(said, "the queued message was not delivered");
+        live.halt();
+    }
+
+    #[test]
+    fn a_stop_keeps_a_queued_message_from_going_out() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id, _, _) = busy_live_worker();
+        let _ = app.answer(id, "plain message");
+        app.stop_by_user(0, id);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.stopped_by_user && agent.held.len() == 1);
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, id)));
+    }
+
+    #[test]
+    fn the_fallback_token_is_new_and_carries_the_repo_servers() {
+        let dir = std::env::temp_dir().join(format!("sugento-fresh-{}", std::process::id()));
+        let (server, _listener) = mcp::Server::bind(dir.clone()).unwrap();
+        let owner = mcp::Owner {
+            project: 0,
+            agent: 7,
+            turn: 3,
+        };
+        let role = Role::Worker { repo: 0, card: 1 };
+        let make = fresh_pass(
+            server.clone(),
+            owner,
+            role,
+            Provider::Claude,
+            Some(r#"{"mcpServers":{"repo":{"type":"http","url":"http://x"}}}"#.to_owned()),
+        );
+        let pass = make().expect("no token was made");
+        let attach = pass.attach();
+        assert!(server.owner(&attach.token).is_some());
+        assert!(attach.config.exists());
+        assert!(attach.project.as_ref().is_some_and(|file| file.exists()));
+        // Dropping it (the turn's end) revokes it and removes the files.
+        let files = (attach.config.clone(), attach.project.clone().unwrap());
+        drop(pass);
+        assert!(server.owner(&attach.token).is_none());
+        assert!(!files.0.exists() && !files.1.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

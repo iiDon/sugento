@@ -471,7 +471,7 @@ impl Tool {
                 json!([]),
             ),
             Tool::Send => (
-                "Send a message to another agent by address (or to `user`). It is delivered at once; a busy agent reads it when its running step ends, unless `now` is true (only when it cannot wait: it cuts the agent's current step).",
+                "Send a message to another agent by address (or to `user`). It is delivered at once; a busy agent reads it when its running step ends, unless `now` is true (only when it cannot wait: it cuts the agent's current step; honoured only from the orchestrator to anyone and from a lead to its own workers, ignored otherwise).",
                 json!({"to": {"type": "string"}, "text": {"type": "string"}, "now": {"type": "boolean"}}),
                 json!(["to", "text"]),
             ),
