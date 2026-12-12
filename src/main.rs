@@ -33,6 +33,7 @@ mod plan_view;
 mod prompts;
 mod question;
 mod queue;
+mod quote;
 mod rename;
 mod resume;
 mod review;
@@ -800,6 +801,10 @@ pub enum Message {
     PasteText(Option<String>),
     /// Take an attached image out of the message box.
     RemoveImage(usize),
+    /// Quote these words in the next message (the Quote button of a message).
+    QuoteWords(String),
+    /// Take the quote out of the message box.
+    RemoveQuote,
     /// Open a sent image in the system's viewer.
     OpenImage(String),
     Stop(AgentId),
@@ -821,6 +826,14 @@ pub enum Message {
     CancelCard(u64),
     /// An agent called a tool of the MCP server.
     Mcp(mcp::Call),
+}
+
+/// Words quoted for the next message, with the chat they were quoted in.
+pub struct Quoted {
+    project: u64,
+    agent: AgentId,
+    thread: model::Thread,
+    words: String,
 }
 
 pub struct App {
@@ -849,6 +862,8 @@ pub struct App {
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
+    /// Words quoted for the next message, sent as `> ` lines before it.
+    pub quote: Option<Quoted>,
     /// Small pictures of the images sent in this run, by saved path.
     pub sent_thumbs: paste::Thumbs,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -1033,6 +1048,7 @@ impl App {
             active_saved: model::now(),
             escaped: None,
             images: Vec::new(),
+            quote: None,
             sent_thumbs: Default::default(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -2258,6 +2274,25 @@ impl App {
 
     /// The thread the orchestrator chat shows: General when it is of another
     /// project, or its card is over or gone.
+    /// The project, agent and thread of the chat that is open.
+    fn here(&self) -> Option<(u64, AgentId, model::Thread)> {
+        Some((self.project()?.key, self.selected?, self.open_thread()))
+    }
+
+    /// The quoted words, only while the chat they were made in is open.
+    pub fn quote_here(&self) -> Option<&str> {
+        let quoted = self.quote.as_ref()?;
+        (self.here()? == (quoted.project, quoted.agent, quoted.thread))
+            .then_some(quoted.words.as_str())
+    }
+
+    /// Takes the quote out; words from another chat are dropped, not sent.
+    fn take_quote(&mut self) -> Option<String> {
+        let here = self.quote_here().map(str::to_owned);
+        self.quote = None;
+        here
+    }
+
     pub fn open_thread(&self) -> model::Thread {
         match self.project() {
             Some(p) if p.key == self.thread_project => p.home(self.thread),
@@ -2333,6 +2368,8 @@ impl App {
                     | Message::PasteKey
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
+                    | Message::QuoteWords(_)
+                    | Message::RemoveQuote
                     | Message::OpenImage(_)
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
@@ -3370,6 +3407,19 @@ impl App {
                 }
                 Task::none()
             }
+            Message::QuoteWords(words) => {
+                self.quote = self.here().map(|(project, agent, thread)| Quoted {
+                    project,
+                    agent,
+                    thread,
+                    words,
+                });
+                Task::none()
+            }
+            Message::RemoveQuote => {
+                self.quote = None;
+                Task::none()
+            }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {
                     let image = self.images.remove(index);
@@ -3954,6 +4004,10 @@ impl App {
                 if let Some(card) = mention {
                     thread = model::Thread::Card(card);
                 }
+                let text = match self.take_quote() {
+                    Some(quote) => quote::with_quote(&text, &quote),
+                    None => text,
+                };
                 let text = paste::with_images(&text, &paths);
                 for (path, image) in paths.iter().zip(&self.images) {
                     self.sent_thumbs
@@ -4010,6 +4064,10 @@ impl App {
                 self.notice = Some(format!("Could not save the image: {error}"));
                 return Task::none();
             }
+        };
+        let text = match self.take_quote() {
+            Some(quote) => quote::with_quote(&text, &quote),
+            None => text,
         };
         let Some(agent) = self.state.projects[pi].agent_mut(id) else {
             return Task::none();

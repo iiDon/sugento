@@ -130,7 +130,7 @@ fn header<'a>(project: &Project, said: &Row) -> iced::widget::Row<'a, Message> {
 }
 
 /// The first words of a message, on one line and without markdown signs.
-fn excerpt(words: &str) -> String {
+pub fn excerpt(words: &str) -> String {
     let mut line = String::new();
     // Fences and heading marks say nothing; "#118" does.
     let marks = |word: &str| word == "```" || word.chars().all(|c| c == '#');
@@ -173,17 +173,48 @@ fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>) -> El<'a> {
             .color(MUTED)
             .shaping(text::Shaping::Advanced),
     );
-    let bar = container(Space::new().width(3).height(Fill)).style(panel(
-        BLUE.scale_alpha(0.7),
-        Color::TRANSPARENT,
-        2.0,
-    ));
+    let bar = bar();
     button(row![bar, said].spacing(8).height(iced::Shrink))
         .width(Fill)
         .padding([5, 8])
         .style(ghost(true))
         .on_press_maybe(target.map(|key| Message::Chat(Event::Jump(key))))
         .into()
+}
+
+/// The blue bar at the side of a quote.
+pub fn bar<'a>() -> El<'a> {
+    container(Space::new().width(3).height(Fill))
+        .style(panel(BLUE.scale_alpha(0.7), Color::TRANSPARENT, 2.0))
+        .into()
+}
+
+/// The Quote button and the Copy button of a message.
+fn copy_and_quote<'a>(words: &str) -> El<'a> {
+    row![
+        button(text("Quote").size(11).color(MUTED))
+            .padding([3, 6])
+            .style(ghost(false))
+            .on_press(Message::QuoteWords(words.to_owned())),
+        copy_button(words),
+    ]
+    .align_y(Center)
+    .into()
+}
+
+/// The quote inside a message the user sent: a bar and the start of the words.
+fn sent_strip<'a>(words: &str) -> El<'a> {
+    let bar = bar();
+    row![
+        bar,
+        text(excerpt(words))
+            .size(12)
+            .color(MUTED)
+            .shaping(text::Shaping::Advanced)
+    ]
+    .spacing(8)
+    .height(iced::Shrink)
+    .into()
 }
 
 /// The sent images as small pictures; a click opens the file. After a restart
@@ -270,16 +301,22 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     } else {
         (entry.text.as_str(), Vec::new())
     };
+    // The quote the user sent comes off the words and shows as a bar.
+    let (sent_quote, words) = if from_user {
+        crate::quote::split_quote(words)
+    } else {
+        (None, words)
+    };
     let mut all = Column::new().spacing(6);
     if !look.stacked {
         let mut head = header(look.project, said);
         if !words.is_empty() {
             head = if from_user {
-                row![space::horizontal(), copy_button(words), head]
+                row![space::horizontal(), copy_and_quote(words), head]
                     .spacing(6)
                     .align_y(Center)
             } else {
-                head.push(space::horizontal()).push(copy_button(words))
+                head.push(space::horizontal()).push(copy_and_quote(words))
             };
         } else if from_user {
             head = row![space::horizontal(), head];
@@ -290,6 +327,9 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
         all = all.push(quoted(look.project, quote, *target));
     }
     if from_user {
+        if let Some(sent) = &sent_quote {
+            all = all.push(row![space::horizontal(), sent_strip(sent)]);
+        }
         // An editor alone is as wide as it may be, so the bubble is told the
         // width of its words.
         if !pictures.is_empty() {
@@ -319,7 +359,7 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
         }
         // Without a header the copy button sits beside the bubble.
         if look.stacked {
-            line = line.push(copy_button(words));
+            line = line.push(copy_and_quote(words));
         }
         all = all.push(line.push(bubble));
         return container(all.max_width(WIDEST)).align_right(Fill).into();
@@ -340,7 +380,7 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
             }
         };
         all = all.push(if look.stacked {
-            row![container(body).width(Fill), copy_button(words)]
+            row![container(body).width(Fill), copy_and_quote(words)]
                 .spacing(6)
                 .into()
         } else {
