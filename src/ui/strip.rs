@@ -47,7 +47,7 @@ impl Group {
 
 fn group(state: &State) -> Option<Group> {
     match state {
-        State::NeedsAnswer { .. } => Some(Group::NeedsYou),
+        State::NeedsAnswer { .. } | State::LostToUser => Some(Group::NeedsYou),
         State::Failed(_)
         | State::StoppedEarly(_)
         | State::Paused { .. }

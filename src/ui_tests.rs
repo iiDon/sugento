@@ -4736,3 +4736,132 @@ fn a_slow_tick_closes_an_idle_live_process_once() {
     assert_eq!(app.ticks, 100 + SLOW_STEPS);
     assert!(app.lives.is_empty() && f.live.is_over());
 }
+
+/// A step ticked done pops for a moment and then stops by itself; a board
+/// with nothing changing holds no running animation. With SUGENTO_EVIDENCE
+/// set, saves the start, middle and end.
+#[test]
+fn a_ticked_step_pops_and_then_the_board_is_still() {
+    use crate::card_design::{Step, StepState};
+    let mut app = demo_app();
+    let n = app.state.projects[0]
+        .cards
+        .iter()
+        .position(|c| c.title == "Show balance in the header")
+        .expect("a card on screen");
+    let step = |title: &str, state| Step {
+        title: title.into(),
+        state,
+    };
+    app.state.projects[0].cards[n].design.steps = vec![
+        step("Read the code", StepState::Done),
+        step("Write tests", StepState::Doing),
+        step("Open the PR", StepState::Todo),
+    ];
+    let id = app.state.projects[0].cards[n].id;
+    // A card seen for the first time pops nothing, and the board is idle.
+    let _ = app.update(Message::Tick);
+    assert!(!app.card_motion(), "idle board: nothing animates");
+    assert_eq!(app.step_pop(id, 0), 1.0);
+    let snap_at = |app: &App, name: &str| {
+        let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+            return;
+        };
+        let size = iced::Size::new(1600.0, 1000.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    snap_at(&app, "step-1-before");
+    // Many idle ticks scan nothing.
+    let scans = app.step_scans;
+    for _ in 0..20 {
+        let _ = app.update(Message::Tick);
+    }
+    assert_eq!(app.step_scans, scans, "an idle board does no step scan");
+    app.state.projects[0].cards[n].design.steps[1].state = StepState::Done;
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    assert!(app.card_motion(), "a tick starts the pop");
+    assert!(app.step_pop(id, 1) < 1.0);
+    assert_eq!(app.step_pop(id, 0), 1.0, "the old step does not pop");
+    snap_at(&app, "step-2-middle");
+    let mut ticks = 0;
+    while app.card_motion() {
+        let _ = app.update(Message::Tick);
+        ticks += 1;
+        assert!(ticks < 30, "the pop must end by itself");
+    }
+    assert!(app.step_pops.is_empty());
+    snap_at(&app, "step-3-end");
+    // Redrawing without a change starts nothing.
+    let _ = app.update(Message::Tick);
+    assert!(!app.card_motion());
+}
+
+/// A step that fades back (done to todo) or a removed card leaves no pop.
+#[test]
+fn a_pop_is_dropped_when_its_card_loses_the_step() {
+    use crate::card_design::{Step, StepState};
+    let mut app = demo_app();
+    let step = |state| Step {
+        title: "x".into(),
+        state,
+    };
+    app.state.projects[0].cards[0].design.steps = vec![step(StepState::Doing)];
+    let _ = app.update(Message::Tick);
+    app.state.projects[0].cards[0].design.steps[0].state = StepState::Done;
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    assert!(app.card_motion());
+    app.state.projects[0].cards[0].design.steps.clear();
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    assert!(!app.card_motion());
+    // A removed card leaves no pop either.
+    app.state.projects[0].cards[0].design.steps = vec![step(StepState::Doing)];
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    app.state.projects[0].cards[0].design.steps[0].state = StepState::Done;
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    assert!(app.card_motion());
+    app.state.projects[0].cards.remove(0);
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    assert!(!app.card_motion());
+}
+
+#[test]
+fn a_slow_tick_still_starts_the_github_poll() {
+    use crate::model::Kind;
+    let mut app = demo_app();
+    settled(&mut app);
+    for project in &mut app.state.projects {
+        project
+            .cards
+            .retain(|c| !matches!(c.kind, Kind::Working | Kind::InReview) && c.pr.is_none());
+        project
+            .cards
+            .iter_mut()
+            .for_each(|c| c.review.running = false);
+        project.agents.iter_mut().for_each(|a| a.busy = false);
+    }
+    assert!(
+        app.state.projects[0].cards.iter().any(|c| c.repo == 0),
+        "a card to poll"
+    );
+    app.ticks = 100;
+    app.motion = Default::default();
+    app.step_pops.clear();
+    assert!(!app.animating());
+    // The poll is due inside this slow step, and not at the one before.
+    let period = app.poll_ticks();
+    app.ticks = period - SLOW_STEPS / 2;
+    let task = app.update(Message::Tick);
+    assert_eq!(app.ticks, period - SLOW_STEPS / 2 + SLOW_STEPS);
+    assert!(task.units() > 0, "the poll started");
+    let again = app.update(Message::Tick);
+    assert_eq!(again.units(), 0, "and does not start twice");
+}

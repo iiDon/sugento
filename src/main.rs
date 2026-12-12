@@ -589,6 +589,7 @@ pub enum Row {
     Parallel,
     ChiefCheck,
     LeadCheck,
+    QuietMinutes,
     Mode,
     Access,
     Tools,
@@ -621,6 +622,7 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
         Message::Parallel(_) => Row::Parallel,
         Message::ChiefCheck(_) => Row::ChiefCheck,
         Message::LeadCheck(_) => Row::LeadCheck,
+        Message::QuietMinutes(_) => Row::QuietMinutes,
         Message::SetMode(_) => Row::Mode,
         Message::ToggleAccess => Row::Access,
         Message::ToggleProjectTools => Row::Tools,
@@ -737,6 +739,8 @@ pub enum Message {
     ChiefCheck(i32),
     /// Change how often the leads check their workers.
     LeadCheck(i32),
+    /// Change how long a worker may be quiet before it is nudged.
+    QuietMinutes(i32),
     /// A lead's check, with the repo's issues from GitHub.
     HeartbeatIssues(
         usize,
@@ -1091,6 +1095,20 @@ pub struct App {
     /// How far each card's progress bar has grown (0 to 100); it eases to
     /// the card's percent when an agent changes it.
     bars: HashMap<u64, f32>,
+    /// The step states each card showed last, to see which step was just
+    /// ticked done.
+    seen_steps: HashMap<u64, Vec<card_design::StepState>>,
+    /// Steps just ticked done: how far their small pop has run (0 to 1).
+    /// An entry is removed when it ends, so an idle board holds none.
+    step_pops: HashMap<(u64, usize), f32>,
+    /// Set when a step was set or changed (and once at the start); only
+    /// then does a tick look at the cards' steps.
+    /// `card_design::apply` is the only code that writes steps, and both
+    /// places that call it set this.
+    steps_dirty: bool,
+    /// How many times the cards' steps were scanned (tests only).
+    #[cfg(test)]
+    step_scans: usize,
     /// Where the board area is scrolled to, kept so zooming does not scroll.
     board_at: iced::widget::scrollable::AbsoluteOffset,
     /// What the middle showed at the last tick; when it changes, the board
@@ -1247,6 +1265,11 @@ impl App {
             lane_at: HashMap::new(),
             panes: [1.0, 1.0],
             bars: HashMap::new(),
+            seen_steps: HashMap::new(),
+            step_pops: HashMap::new(),
+            steps_dirty: true,
+            #[cfg(test)]
+            step_scans: 0,
             board_at: iced::widget::scrollable::AbsoluteOffset::default(),
             view_key: None,
             seen: HashMap::new(),
@@ -1731,12 +1754,7 @@ impl App {
                 .tools
                 .iter()
                 .any(|t| t.state == setup::ToolState::Checking)
-            || self.state.projects.iter().flat_map(|p| &p.cards).any(|c| {
-                // A progress bar still easing towards its percent.
-                c.design
-                    .progress
-                    .is_some_and(|goal| self.bars.get(&c.id) != Some(&f32::from(goal)))
-            })
+            || self.card_motion()
             || self.state.projects.iter().any(|project| {
                 project.agents.iter().any(|agent| agent.busy)
                     || project.cards.iter().any(|card| {
@@ -1777,6 +1795,63 @@ impl App {
     pub fn bar(&self, card: &Card) -> f32 {
         let goal = f32::from(card.design.progress.unwrap_or(0));
         self.bars.get(&card.id).copied().unwrap_or(goal)
+    }
+
+    /// How far the pop of a step just ticked done has run: 0 at the start,
+    /// 1 when it is over or there is none.
+    pub fn step_pop(&self, card: u64, index: usize) -> f32 {
+        self.step_pops.get(&(card, index)).copied().unwrap_or(1.0)
+    }
+
+    /// True while any card part is still animating (bars or step ticks).
+    pub fn card_motion(&self) -> bool {
+        !self.step_pops.is_empty()
+            || self.state.projects.iter().flat_map(|p| &p.cards).any(|c| {
+                c.design
+                    .progress
+                    .is_some_and(|goal| self.bars.get(&c.id).is_some_and(|b| *b != f32::from(goal)))
+            })
+    }
+
+    /// Starts a pop for each step that turned done since the last look, and
+    /// moves the running ones on; a pop ends by itself in about 0.3 s. A
+    /// card seen for the first time pops nothing.
+    fn tick_steps(&mut self) {
+        if self.steps_dirty {
+            self.steps_dirty = false;
+            self.scan_steps();
+        }
+        self.step_pops.retain(|(id, index), at| {
+            *at += 0.12;
+            *at < 1.0 && self.seen_steps.get(id).is_some_and(|s| *index < s.len())
+        });
+    }
+
+    /// Looks at every card's steps once, after a change.
+    fn scan_steps(&mut self) {
+        #[cfg(test)]
+        {
+            self.step_scans += 1;
+        }
+        let mut now = HashMap::new();
+        for card in self.state.projects.iter().flat_map(|p| &p.cards) {
+            if card.design.steps.is_empty() {
+                continue;
+            }
+            let states: Vec<_> = card.design.steps.iter().map(|s| s.state).collect();
+            if let Some(before) = self.seen_steps.get(&card.id) {
+                for (index, state) in states.iter().enumerate() {
+                    let was = before.get(index).copied();
+                    if *state == card_design::StepState::Done
+                        && was.is_some_and(|w| w != card_design::StepState::Done)
+                    {
+                        self.step_pops.insert((card.id, index), 0.0);
+                    }
+                }
+            }
+            now.insert(card.id, states);
+        }
+        self.seen_steps = now;
     }
 
     /// Eases every bar towards its card's percent; a bar that is not shown
@@ -2668,6 +2743,7 @@ impl App {
                 // Timers that fall in the same (slow) tick all run: their
                 // tasks are batched, none returns early and drops the rest.
                 let mut tasks = Vec::new();
+                self.tick_steps();
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 if self
                     .check_result_at
@@ -3398,6 +3474,11 @@ impl App {
             }),
             Message::LeadCheck(step) => self.edit_project(|p| {
                 p.lead_check_minutes = (p.lead_check_minutes as i32 + step).clamp(0, 120) as u32;
+            }),
+            Message::QuietMinutes(step) => self.edit_project(|p| {
+                p.quiet_minutes = (p.quiet_minutes as i32 + step)
+                    .clamp(resume::MIN_QUIET as i32, resume::MAX_QUIET as i32)
+                    as u32;
             }),
             Message::HeartbeatIssues(pi, id, found, issues) => {
                 self.heartbeat_issues(pi, id, found, issues)
@@ -5637,6 +5718,7 @@ impl App {
                         continue;
                     }
                     let _ = card_design::apply(project, id, &action);
+                    self.steps_dirty = true;
                 }
                 let Some(agent) = project.agent_mut(id) else {
                     return Task::none();
@@ -6135,6 +6217,9 @@ impl App {
             | Action::SetEmoji(..)
             | Action::SetAccent(..)) => {
                 card_design::apply(project, from, &action)?;
+                if matches!(action, Action::SetSteps { .. } | Action::UpdateStep { .. }) {
+                    self.steps_dirty = true;
+                }
             }
             // A user who does not code must not read "PR" on the board.
             Action::SetColumns { columns } => {
@@ -7073,6 +7158,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         report_minutes: crate::digest::DEFAULT_REPORT_MINUTES,
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
+        quiet_minutes: crate::resume::default_quiet_minutes(),
         // The orchestrator sets them up from the first prompt.
         columns: Vec::new(),
         bad_column_sets: 0,
