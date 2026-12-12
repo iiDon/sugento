@@ -321,6 +321,7 @@ fn target_is_suggested_for_a_cargo_repo_unless_switched_off() {
         max_workers: 0,
         seed_folders: Vec::new(),
         seed_off: false,
+        seed_from_workers: false,
         github: None,
         mcp_approved: None,
         claude_approved: Default::default(),
@@ -508,4 +509,104 @@ fn a_link_on_any_part_of_a_path_is_found() {
     assert!(!no_link_below(&base.0, &base.0.join("a")));
     assert!(!no_link_below(&base.0, &base.0.join("a/b/file.txt")));
     assert!(validate(&base.0, "a/b").is_err());
+}
+
+/// A repo folder `root/repo` with worker folders beside it, as the app lays
+/// them out.
+fn layout(label: &str) -> (Temp, PathBuf, PathBuf, PathBuf) {
+    let root = Temp::new(label);
+    let repo = root.0.join("repo");
+    let older = root.0.join(".sugento-worktrees/w-old");
+    let newer = root.0.join(".sugento-worktrees/w-new");
+    for dir in [&repo, &older, &newer] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    (root, repo, older, newer)
+}
+
+#[test]
+fn by_default_only_the_main_checkout_is_a_source() {
+    let (root, repo, older, newer) = layout("default-main");
+    put(&repo, "target/who.txt", "main", 7200);
+    put(&older, "target/who.txt", "old", 3600);
+    put(&newer, "target/who.txt", "new", 600);
+    let tree = root.0.join(".sugento-worktrees/w-fresh");
+    fs::create_dir_all(&tree).unwrap();
+    assert_eq!(places(&repo, false), [repo.clone()]);
+    let out = seed_one(&places(&repo, false), &tree, Path::new("target"), &env());
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(tree.join("target/who.txt")).unwrap(),
+        "main"
+    );
+}
+
+#[test]
+fn no_finished_copy_in_main_means_skip_with_one_line_and_no_build() {
+    let (root, repo, _older, newer) = layout("default-none");
+    // Workers have a finished copy, the main checkout has none.
+    put(&newer, "target/who.txt", "new", 600);
+    let tree = root.0.join(".sugento-worktrees/w-fresh");
+    fs::create_dir_all(&tree).unwrap();
+    let out = seed_one(&places(&repo, false), &tree, Path::new("target"), &env());
+    let Outcome::Skipped(line) = out else {
+        panic!("must skip");
+    };
+    assert!(
+        line.contains("no finished copy") && !line.contains('\n'),
+        "{line}"
+    );
+    // Nothing was made: no folder, and no build (the main checkout is untouched).
+    assert!(!tree.join("target").exists());
+    assert!(!repo.join("target").exists());
+    // Also when the main copy exists but is still being written.
+    put(&repo, "target/a.txt", "a", 1);
+    let out = seed_one(&places(&repo, false), &tree, Path::new("target"), &env());
+    assert!(matches!(out, Outcome::Skipped(_)), "{out:?}");
+}
+
+#[test]
+fn with_the_opt_in_the_newest_finished_worker_folder_is_used() {
+    let (root, repo, older, newer) = layout("optin");
+    put(&repo, "target/who.txt", "main", 7200);
+    put(&older, "target/who.txt", "old", 3600);
+    put(&newer, "target/who.txt", "new", 600);
+    let busy = root.0.join(".sugento-worktrees/w-busy");
+    put(&busy, "target/who.txt", "busy", 0);
+    let tree = root.0.join(".sugento-worktrees/w-fresh");
+    fs::create_dir_all(&tree).unwrap();
+    let all = places(&repo, true);
+    assert!(all.contains(&repo) && all.contains(&older) && all.contains(&newer));
+    let out = seed_one(&all, &tree, Path::new("target"), &env());
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(tree.join("target/who.txt")).unwrap(),
+        "new"
+    );
+}
+
+#[test]
+fn a_safe_mode_project_never_uses_worker_folders() {
+    // The repo opted in, but the project is in safe mode (no full access).
+    assert!(!allow_workers(true, false));
+    assert!(!allow_workers(false, true));
+    assert!(!allow_workers(false, false));
+    assert!(allow_workers(true, true));
+    let dir = Temp::new("job");
+    fs::write(dir.0.join("Cargo.toml"), "").unwrap();
+    let mut repo = Repo {
+        name: "r".into(),
+        path: dir.0.clone(),
+        max_workers: 0,
+        seed_folders: Vec::new(),
+        seed_off: false,
+        seed_from_workers: true,
+        github: None,
+        mcp_approved: None,
+        claude_approved: Default::default(),
+    };
+    assert!(!Job::for_repo(&repo, false).from_workers);
+    assert!(Job::for_repo(&repo, true).from_workers);
+    repo.seed_from_workers = false;
+    assert!(!Job::for_repo(&repo, true).from_workers);
 }

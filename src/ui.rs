@@ -5575,6 +5575,24 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             .style(ghost(!repo.seed_off))
             .on_press(Message::RepoSeed(index)),
         );
+        repos = repos.push(
+            button(
+                text(if repo.seed_from_workers {
+                    "Also copy from other workers' folders: on"
+                } else {
+                    "Also copy from other workers' folders: off"
+                })
+                .size(13),
+            )
+            .padding([7, 12])
+            .style(ghost(repo.seed_from_workers))
+            .on_press(Message::RepoSeedWorkers(index)),
+        );
+        repos = repos.push(
+            text("Copies compiled build helpers from other workers' branches.")
+                .size(12)
+                .color(MUTED),
+        );
     }
     repos = repos.push(
         button(labeled(Icon::Plus, "Add a repo", MUTED))

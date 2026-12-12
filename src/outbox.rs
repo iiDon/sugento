@@ -163,7 +163,7 @@ impl crate::App {
                         repo.path.clone(),
                         card.worktree.clone(),
                         card.branch.clone(),
-                        crate::seed::folders_for(repo),
+                        crate::seed::Job::for_repo(repo, project.full_access),
                     ),
                     move |result| crate::Message::Worktree(pi, id, result),
                 ));

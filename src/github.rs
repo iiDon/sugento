@@ -49,7 +49,7 @@ pub async fn add_worktree(
     repo: PathBuf,
     worktree: PathBuf,
     branch: String,
-    seed: Vec<String>,
+    seed: crate::seed::Job,
 ) -> Result<(), String> {
     if worktree.exists() {
         return Ok(());
@@ -85,12 +85,12 @@ pub async fn add_worktree(
 
 /// Copies the build folders into a folder that was just made. One log line
 /// per folder; a problem here never stops the worker.
-async fn seed_new_folder(repo: &Path, worktree: &Path, seed: Vec<String>) {
-    if seed.is_empty() {
+async fn seed_new_folder(repo: &Path, worktree: &Path, seed: crate::seed::Job) {
+    if seed.folders.is_empty() {
         return;
     }
     let mut checked = Vec::new();
-    for rel in seed {
+    for rel in seed.folders {
         // `check-ignore` says yes (exit 0) only for a path git ignores.
         let ignored = run_git(repo, &["check-ignore", "-q", "--", &format!("{rel}/")])
             .await
@@ -98,9 +98,11 @@ async fn seed_new_folder(repo: &Path, worktree: &Path, seed: Vec<String>) {
         checked.push((rel, ignored));
     }
     let (repo, worktree) = (repo.to_path_buf(), worktree.to_path_buf());
-    let lines = tokio::task::spawn_blocking(move || crate::seed::run(&repo, &worktree, &checked))
-        .await
-        .unwrap_or_default();
+    let lines = tokio::task::spawn_blocking(move || {
+        crate::seed::run(&repo, &worktree, &checked, seed.from_workers)
+    })
+    .await
+    .unwrap_or_default();
     for line in lines {
         eprintln!("sugento: {line}");
     }

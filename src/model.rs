@@ -730,6 +730,10 @@ pub struct Repo {
     /// The user switched seeding new worker folders off for this repo.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seed_off: bool,
+    /// Also seed from other worker folders (the newest finished copy), not
+    /// only from the main checkout. Off unless the user asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seed_from_workers: bool,
 }
 
 /// A column a lead asked the orchestrator for.

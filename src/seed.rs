@@ -9,8 +9,9 @@
 //! Rules:
 //! - Each folder is a repo-relative path that is git-ignored and inside the
 //!   repo. No `..`, no absolute path, no link on the way.
-//! - The source is the newest folder, among the main checkout and the other
-//!   worker folders, that is *finished*: no file in it changed in the last
+//! - The source is, by default, the main checkout's folder only. With the
+//!   repo's opt-in (and not in safe mode) it is the newest folder among the
+//!   main checkout and the worker folders. It must be *finished*: no file in it changed in the last
 //!   `QUIET` seconds (a running build keeps writing files), and no file changes
 //!   while it is copied. A copy that sees a change is dropped.
 //! - Plain copy. Links (symlinks, junctions) are never copied. No hard links,
@@ -30,6 +31,32 @@ pub const MARGIN: u64 = 4 << 30;
 pub const TIMEOUT: Duration = Duration::from_secs(45);
 /// A source with a file newer than this is thought to be still written to.
 pub const QUIET: Duration = Duration::from_secs(20);
+
+/// What a new worker folder is seeded with: the folders, and whether other
+/// worker folders may be a source (the main checkout always may).
+#[derive(Default, Clone, Debug)]
+pub struct Job {
+    pub folders: Vec<String>,
+    pub from_workers: bool,
+}
+
+impl Job {
+    /// `full_access` is the project's mode: in safe mode (it is off) the
+    /// workers cannot be trusted to have built only what the user would run,
+    /// so their folders are never a source.
+    pub fn for_repo(repo: &Repo, full_access: bool) -> Self {
+        Job {
+            folders: folders_for(repo),
+            from_workers: allow_workers(repo.seed_from_workers, full_access),
+        }
+    }
+}
+
+/// Worker folders may be a source only when the repo asked for it and the
+/// project is not in safe mode.
+pub fn allow_workers(opted_in: bool, full_access: bool) -> bool {
+    opted_in && full_access
+}
 
 /// The folders to copy for `repo`: its own list, plus `target` when the repo
 /// has a `Cargo.toml`, unless the user switched seeding off for this repo.
@@ -94,7 +121,7 @@ fn odd_name(name: &str) -> Option<&'static str> {
     if name.contains(':') {
         return Some("has a `:` (a drive or a stream)");
     }
-    if name.contains(['<', '>', '"', '|', '?', '*']) || name.chars().any(|c| c.is_control()) {
+    if name.contains(['<', '>', '"', '|', '?', '*', '\\']) || name.chars().any(|c| c.is_control()) {
         return Some("has a character that is not allowed");
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -334,7 +361,7 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
     let started = SystemTime::now();
     let (source, found) = match newest_finished(&sources, rel, env) {
         Ok(Some(found)) => found,
-        Ok(None) => return skip("no finished copy to take from"),
+        Ok(None) => return skip("no finished copy to take from (nothing is built to make one)"),
         Err(_) => return skip("it took too long to look"),
     };
     let need = found.bytes;
@@ -357,10 +384,13 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
     }
 }
 
-/// The places to take a folder from: the main checkout, then every folder in
-/// the shared worktrees folder.
-pub fn places(repo: &Path) -> Vec<PathBuf> {
+/// The places to take a folder from: the main checkout, and, only when
+/// `from_workers`, every folder in the shared worktrees folder.
+pub fn places(repo: &Path, from_workers: bool) -> Vec<PathBuf> {
     let mut found = vec![repo.to_path_buf()];
+    if !from_workers {
+        return found;
+    }
     if let Some(root) = repo.parent().map(|d| d.join(".sugento-worktrees"))
         && let Ok(entries) = std::fs::read_dir(root)
     {
@@ -408,9 +438,14 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 /// The whole job for a new worker folder: checks each folder, copies, and
 /// returns the lines to log. Runs in a blocking thread.
-pub fn run(repo: &Path, worktree: &Path, ignored: &[(String, bool)]) -> Vec<String> {
+pub fn run(
+    repo: &Path,
+    worktree: &Path,
+    ignored: &[(String, bool)],
+    from_workers: bool,
+) -> Vec<String> {
     let env = Env::real();
-    let places = places(repo);
+    let places = places(repo, from_workers);
     let mut lines = Vec::new();
     for (rel, is_ignored) in ignored {
         if !is_ignored {

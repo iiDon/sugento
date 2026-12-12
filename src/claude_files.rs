@@ -1741,6 +1741,7 @@ mod tests {
             path: path.to_path_buf(),
             seed_folders: Vec::new(),
             seed_off: false,
+            seed_from_workers: false,
             max_workers: 0,
             github: None,
             mcp_approved: None,
