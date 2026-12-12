@@ -367,6 +367,11 @@ pub struct Agent {
     /// The user pressed Remove card once while its folder had unpushed work.
     #[serde(skip)]
     pub remove_warned: bool,
+    /// The next message the agent proposes; the empty box shows it as ghost
+    /// text, in the thread it was made for. Cleared when the user sends or
+    /// holds something, and when a new turn starts.
+    #[serde(skip)]
+    pub suggestion: Option<(Thread, String)>,
 }
 
 impl Agent {
@@ -440,6 +445,7 @@ impl Agent {
             turn_ended: 0,
             kept: String::new(),
             remove_warned: false,
+            suggestion: None,
         }
     }
 
