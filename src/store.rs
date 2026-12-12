@@ -12,8 +12,14 @@ use crate::model::{self, State};
 /// away from the real data. A debug or test build without it uses
 /// `Sugento-dev`, never the real `Sugento` folder.
 pub fn folder() -> Option<PathBuf> {
-    // A test-only switch passed its folder in explicitly: guarded on every use.
-    if let Some(own) = EXPLICIT.get() {
+    // A test-only start switch (debug builds, not unit tests, which have their
+    // own per-test folders): its folder must be passed in explicitly, and is
+    // guarded on every use. Without one, the real folder is never reached.
+    #[cfg(all(debug_assertions, not(test)))]
+    if TEST_ONLY_SWITCH.load(std::sync::atomic::Ordering::SeqCst) {
+        let own = EXPLICIT
+            .get()
+            .expect("a test-only switch reached the data folder without passing its own");
         assert_not_real_folder(own);
         return Some(own.clone());
     }
@@ -36,7 +42,20 @@ pub fn folder() -> Option<PathBuf> {
     folder_in(std::env::var_os("SUGENTO_HOME"), dirs::config_dir())
 }
 
+#[cfg(debug_assertions)]
 static EXPLICIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+#[cfg(debug_assertions)]
+#[cfg_attr(test, allow(dead_code))]
+static TEST_ONLY_SWITCH: AtomicBool = AtomicBool::new(false);
+
+/// Called at start-up, before anything else, when the command line has a
+/// test-only switch: from now on `folder()` panics unless the switch passed
+/// its own folder to `use_explicit_test_folder`.
+#[cfg(debug_assertions)]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn enter_test_only_switch() {
+    TEST_ONLY_SWITCH.store(true, Ordering::SeqCst);
+}
 
 /// For test-only start switches (`--check-worktree`, `--mail-once`): the data
 /// folder is given here, never read from the environment or the config folder.

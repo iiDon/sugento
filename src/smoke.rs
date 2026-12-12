@@ -5,6 +5,12 @@
 
 use std::path::PathBuf;
 
+/// Every test-only start switch. Any of them puts the data folder under the
+/// guard: it must be passed in explicitly (`store::use_explicit_test_folder`)
+/// or `store::folder()` panics. Add new switches here.
+#[cfg_attr(test, allow(dead_code))]
+pub const SWITCHES: &[&str] = &["--check-worktree", "--mail-once"];
+
 /// Returns the exit code when the switch was given (and has been handled).
 /// 0 only when the add and the keep check both worked.
 pub fn run(args: &[String]) -> Option<i32> {
