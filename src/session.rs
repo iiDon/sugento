@@ -233,6 +233,17 @@ impl Live {
         !self.0.timed_out.load(Ordering::SeqCst)
     }
 
+    /// The process was closed because an Interrupt got no `result` in time.
+    pub fn timed_out(&self) -> bool {
+        self.0.timed_out.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn mark_timed_out_for_test(&self) {
+        self.0.timed_out.store(true, Ordering::SeqCst);
+        self.close();
+    }
+
     /// For tests: a shorter wait for the `result` of an Interrupt.
     #[cfg(test)]
     pub(crate) fn set_cut_wait(&self, wait: Duration) {

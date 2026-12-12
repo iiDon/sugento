@@ -5205,6 +5205,16 @@ impl App {
             // turn can use the open process; otherwise the usual per-turn
             // runner, which is also the fallback for any error. Nothing is
             // opened for an agent that may not start now.
+            // An Interrupt that got no answer closed the process: this agent
+            // uses one process per message from now on.
+            if self.lives.get(&(pi, id)).is_some_and(|l| l.timed_out()) {
+                live_fallback(
+                    &mut self.live_off,
+                    &mut self.live_lines,
+                    (pi, id),
+                    "the interrupt got no answer in time",
+                );
+            }
             let wants_live = project.live_session
                 && request.provider == Provider::Claude
                 && allowed
@@ -10405,6 +10415,25 @@ pub(crate) mod tests {
         let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
         assert!(app.live_off.contains(&(0, id)));
         assert_eq!(app.live_lines.len(), 1);
+    }
+
+    #[test]
+    fn an_interrupt_timeout_turns_live_off_for_that_agent_with_one_log_line() {
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[]);
+        let live = live_for(&app, id);
+        app.lives.insert((0, id), live.clone());
+        live.mark_timed_out_for_test();
+        app.state.projects[0].deliver(id, "user", "next");
+        let _ = app.after_change(0);
+        assert!(app.live_off.contains(&(0, id)));
+        assert_eq!(app.live_lines.len(), 1);
+        assert!(app.live_lines[0].contains("interrupt"));
+        assert!(
+            !app.lives.contains_key(&(0, id)),
+            "the next turn runs per message"
+        );
+        assert!(app.turns.contains_key(&(0, id)));
     }
 
     #[test]
