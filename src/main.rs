@@ -4910,6 +4910,7 @@ impl App {
                 agent: id,
                 turn: number,
             };
+            let mut project_config: Option<String> = None;
             let mut pass = match server
                 .map(|server| match agent.spec.provider {
                     Provider::Codex => server.pass_codex(owner, agent.role.clone()),
@@ -4997,6 +4998,7 @@ impl App {
                         if let Err(error) = pass.add_project(&config) {
                             self.notice = Some(format!("Project tools not loaded: {error}"));
                         }
+                        project_config = Some(config);
                     }
                     mcp::project::Load::Unapproved(ask) => {
                         self.mcp_asks.insert(found.path.clone(), ask);
@@ -5112,6 +5114,23 @@ impl App {
                 .mcp
                 .as_ref()
                 .map(|_| (owner, project.agents[index].role.clone()));
+            // If this turn has to run on the per-turn runner after all (the
+            // process was closed), it gets a token of its own, with the
+            // same repo servers.
+            if let (Some(live), Some(server)) = (&live, server.cloned()) {
+                let (role, provider) = (project.agents[index].role.clone(), request.provider);
+                live.set_fresh(Box::new(move || {
+                    let mut pass = match provider {
+                        Provider::Codex => server.pass_codex(owner, role),
+                        _ => server.pass(owner, role),
+                    }
+                    .ok()?;
+                    if let Some(config) = project_config {
+                        pass.add_project(&config).ok()?;
+                    }
+                    Some(pass)
+                }));
+            }
             let live_connected = live.as_ref().is_some_and(|l| l.connected() == Some(true));
             let events = match live {
                 Some(live) => {
@@ -9452,6 +9471,7 @@ pub(crate) mod tests {
         assert!(!f.live.is_over() && token_known(&f) && f.attach.config.exists());
         assert_eq!(who(&f), None);
         // The next turn is bound again, and ends with its own result.
+        rt.block_on(f.live.settled());
         f.live.send("next", true, Some((owner(2), role()))).unwrap();
         assert_eq!(who(&f), Some(2));
         rt.block_on(async {

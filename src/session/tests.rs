@@ -78,8 +78,8 @@ fn fake_claude() {
         answer(&mut out, &all, true);
         return;
     }
-    // Lines are read on a thread of their own, so a slow turn can see a
-    // steer or an interrupt that comes while it runs.
+    // Lines are read on a thread of their own, so a slow turn can see an
+    // interrupt that comes while it runs.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in stdin.lock().lines() {
@@ -134,7 +134,7 @@ fn fake_claude() {
             out.flush().unwrap();
             continue;
         }
-        // Anything else while the turn runs: the turn just goes on.
+        // No other line is expected while a turn runs: it just goes on.
         answer(&mut out, &prompt, false);
     }
 }
@@ -181,6 +181,8 @@ pub(crate) fn started(start_ms: u64) -> Live {
 }
 
 async fn one(live: &Live, prompt: &str) -> Vec<RunEvent> {
+    // After an Interrupt the next message waits for the cut turn's result.
+    live.settled().await;
     live.send(prompt, true, None).unwrap();
     tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
         .await
@@ -851,6 +853,83 @@ fn a_cut_that_gets_no_answer_still_leaves_no_child_process() {
         // The whole tree is killed after the time limit, the child with it.
         assert!(gone_within(pid, 15).await, "the child survived the close");
         assert!(live.is_over());
+    });
+}
+
+#[test]
+fn a_send_while_the_cut_is_open_is_refused_and_binds_no_token() {
+    use token::{fixture, owner, role, who};
+    runtime().block_on(async {
+        let f = fixture("cutbind", 0);
+        f.live
+            .send("slow job", true, Some((owner(1), role())))
+            .unwrap();
+        until_busy(&f.live).await;
+        assert!(f.live.interrupt());
+        // The cut turn may still run: the next turn is not bound yet.
+        assert_eq!(
+            f.live.send("next", true, Some((owner(2), role()))),
+            Err(Refused::Busy)
+        );
+        assert_eq!(who(&f), None);
+        // Once the cut turn's result is in, it is.
+        assert!(f.live.settled().await);
+        f.live.send("next", true, Some((owner(2), role()))).unwrap();
+        assert_eq!(who(&f), Some(2));
+        f.live.halt();
+    });
+}
+
+#[test]
+fn after_a_cut_with_no_answer_the_fallback_turn_gets_a_new_token() {
+    use token::{fixture, owner, role};
+    runtime().block_on(async {
+        let f = fixture("fresh", 0);
+        f.live.set_cut_wait(Duration::from_millis(300));
+        f.live
+            .send("slow mute", true, Some((owner(1), role())))
+            .unwrap();
+        until_busy(&f.live).await;
+        assert!(f.live.interrupt());
+        // The closed process took its token; the app gives one for this turn.
+        let made = Arc::new(AtomicBool::new(false));
+        let (flag, server) = (made.clone(), f.server.clone());
+        f.live.set_fresh(Box::new(move || {
+            flag.store(true, Ordering::SeqCst);
+            server.pass(owner(2), role()).ok()
+        }));
+        let seen = Arc::new(Mutex::new(None));
+        let slot = seen.clone();
+        let events: Vec<RunEvent> = tokio::time::timeout(
+            Duration::from_secs(20),
+            turn_with(
+                f.live.clone(),
+                TurnRequest {
+                    mcp: Some(f.attach.clone()),
+                    ..request("the new message")
+                },
+                true,
+                Some((owner(2), role())),
+                Tree::default(),
+                Vec::new(),
+                move |request, _| {
+                    *slot.lock().unwrap() = request.mcp.clone();
+                    Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+                },
+            )
+            .collect(),
+        )
+        .await
+        .expect("the next turn hung");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        assert!(made.load(Ordering::SeqCst));
+        let attach = seen.lock().unwrap().clone().expect("the turn had no tools");
+        // A new token, not the revoked one.
+        assert_ne!(attach.token, f.attach.token);
+        assert!(f.server.owner(&f.attach.token).is_none());
     });
 }
 

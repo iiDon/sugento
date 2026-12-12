@@ -152,6 +152,7 @@ impl Drop for Pass {
 }
 
 /// The app's side of the server.
+#[derive(Clone)]
 pub struct Server {
     port: u16,
     folder: PathBuf,
