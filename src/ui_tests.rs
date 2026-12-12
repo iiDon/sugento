@@ -1822,6 +1822,66 @@ fn chief_of(app: &App, chief: u64) -> &model::Agent {
     app.state.projects[0].agent(chief).unwrap()
 }
 
+/// An empty resumed turn is sent again in its own card thread and chat,
+/// with the same messages.
+#[test]
+fn the_orchestrators_resend_stays_in_its_card_thread() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let there = model::Thread::Card(card);
+    say(&mut app, chief, there, "details");
+    give_session(&mut app, chief, "card-1");
+    end_turn(&mut app, chief);
+    // Three messages in one turn, so the order can be checked.
+    say(&mut app, chief, there, "one");
+    let _ = app.answer_in(chief, "two", Some(there));
+    let _ = app.answer_in(chief, "three", Some(there));
+    let first = prompt_of(&app, chief);
+    assert!(app.turns[&(0, chief)].resumed);
+    let number = app.turns[&(0, chief)].number;
+    for event in [
+        crate::runner::RunEvent::Empty,
+        crate::runner::RunEvent::Finished { error: None },
+    ] {
+        let _ = app.update(Message::Run(0, chief, number, event));
+    }
+    let turn = &app.turns[&(0, chief)];
+    assert_ne!(turn.number, number);
+    assert_eq!(turn.chat.as_ref().map(|c| c.0), Some(card));
+    assert!(turn.resumed);
+    let again = turn.prompt.clone();
+    let at = |text: &str, word: &str| text.find(word).unwrap_or_else(|| panic!("{word}: {text}"));
+    assert!(at(&again, "one") < at(&again, "two") && at(&again, "two") < at(&again, "three"));
+    // Only the "interrupted" line of the steered first turn is not repeated.
+    assert!(first.ends_with(&again), "{first}\n--\n{again}");
+    assert_eq!(chief_of(&app, chief).reply_thread, there);
+}
+
+/// With only notes left to send, the resend still runs in the first thread.
+#[test]
+fn a_resend_of_notes_only_takes_the_thread_of_the_turn_that_ended() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let there = model::Thread::Card(card);
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.turn_thread = there;
+    agent.resume.resent = true;
+    agent.notes.push(format!(
+        "[from system] The user wrote this in the thread of card #{card} (title: \"t\"). It is about that card."
+    ));
+    agent.notes.push("[from system] a General note".to_owned());
+    let index = app.state.projects[0]
+        .agents
+        .iter()
+        .position(|a| a.id == chief)
+        .unwrap();
+    let (notes, mail) = crate::thread_brief::take(&mut app.state.projects[0], index);
+    let agent = chief_of(&app, chief);
+    assert_eq!(agent.reply_thread, there);
+    assert_eq!((notes.len(), mail.len()), (1, 0));
+    assert_eq!(agent.notes.len(), 1);
+}
+
 #[test]
 fn decisions_are_short_unique_and_capped() {
     let (mut app, _) = quiet_chief_app();
