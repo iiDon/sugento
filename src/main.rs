@@ -5540,8 +5540,8 @@ impl App {
                 if let Some(note) = issue.and_then(|n| queue::broken_note(project, repo, n)) {
                     return Err(note.into());
                 }
-                if let Some(card) = issue.and_then(|n| queue::live_card(project, repo, n)) {
-                    return Err(queue::taken_note(project, card).into());
+                if let Some(note) = issue.and_then(|n| queue::spawn_refusal(project, repo, n)) {
+                    return Err(note.into());
                 }
                 let task = self.start_worker(pi, from, repo, title, task, branch, model, issue);
                 return Ok(Applied(Some(task)));
@@ -8146,6 +8146,32 @@ pub(crate) mod tests {
         );
         // The old attempt can no longer finish the task.
         assert!(queue::stale(project, card));
+    }
+
+    #[test]
+    fn spawn_is_refused_for_a_queued_or_held_issue_and_names_the_holder() {
+        let mut app = queue_app(0);
+        // Waiting in the queue: the lead is named.
+        let why = queue::spawn_refusal(&app.state.projects[0], 0, 7).unwrap();
+        assert!(why.contains("already queued by"), "{why}");
+        assert!(queue::spawn_refusal(&app.state.projects[0], 0, 8).is_none());
+        // Held by a worker: the worker is named.
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        let worker = project.agent(project.cards[0].worker).unwrap().name.clone();
+        let why = queue::spawn_refusal(project, 0, 7).unwrap();
+        assert!(why.contains(&worker), "{why}");
+        // A cancelled task frees the issue again.
+        let card = project.cards[0].id;
+        let project = &mut app.state.projects[0];
+        project.cards[0].marks.ended = Some(card_tools::Ended {
+            outcome: card_tools::Outcome::Cancelled,
+            summary: "x".to_owned(),
+            column: 0,
+            cancelled_issue: false,
+        });
+        let _ = card;
+        assert!(queue::spawn_refusal(project, 0, 7).is_none());
     }
 
     #[test]
