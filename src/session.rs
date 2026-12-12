@@ -77,6 +77,9 @@ struct Shared {
     tools: Mutex<Option<bool>>,
     /// Hidden wherever the process's output shows it.
     secret: Mutex<Option<crate::mcp::Secret>>,
+    /// The role of the last bound turn. The tool list is fixed at start, so a
+    /// turn with another role cannot use this process.
+    role: Mutex<Option<crate::model::Role>>,
 }
 
 /// The handle of one agent's live session. Cheap to clone.
@@ -109,6 +112,7 @@ impl Live {
             pass: Mutex::new(None),
             tools: Mutex::new(None),
             secret: Mutex::new(None),
+            role: Mutex::new(None),
         }))
     }
 
@@ -117,6 +121,11 @@ impl Live {
     /// The Sugento token is the process's own and is bound to each turn.
     pub fn fits(&self, request: &TurnRequest) -> bool {
         self.0.print == runner::live_print(request) && !self.is_over()
+    }
+
+    /// A Stop (or halt) came.
+    fn is_halted(&self) -> bool {
+        lock(&self.0.gate).halted
     }
 
     /// Halted, closed or ended: it cannot be used again.
@@ -272,6 +281,13 @@ impl Live {
         // The token works for this turn from here, under the same lock as
         // the queueing: a Stop cannot land between the two.
         if let Some((owner, role)) = bind {
+            let mut last = lock(&self.0.role);
+            if last.as_ref().is_some_and(|last| *last != role) {
+                // Its tool list was made for the other role.
+                return Err(Refused::Closed);
+            }
+            *last = Some(role.clone());
+            drop(last);
             match lock(&self.0.pass).as_ref() {
                 Some(pass) => pass.bind(owner, role),
                 None => return Err(Refused::Closed),
@@ -339,6 +355,8 @@ pub fn turn(
         }
         let sent = match live.ready(&request).await {
             Ok(()) => live.send(&request.prompt, allowed, bind.clone()),
+            // A Stop during the start is a Stop: nothing else starts.
+            Err(_) if live.is_halted() => Err(Refused::Stopped),
             Err(_) => Err(Refused::Closed),
         };
         let boxed: Pin<Box<dyn Stream<Item = RunEvent> + Send>> = match sent {
@@ -449,6 +467,10 @@ async fn read(
         None => String::new(),
     };
     shared.tree.release();
+    let stderr = match lock(&shared.secret).as_ref() {
+        Some(secret) => secret.hide(&stderr),
+        None => stderr,
+    };
     let failed = !status.as_ref().is_ok_and(|s| s.success());
     let error = error.or_else(|| {
         failed.then(|| {

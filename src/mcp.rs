@@ -80,6 +80,10 @@ pub struct Attach {
     pub token: Secret,
 }
 
+/// The turn number of a token that is bound to no turn (between the turns of
+/// a live session). Real turns count from 1.
+pub const IDLE: u64 = 0;
+
 /// Whose token it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
@@ -117,10 +121,14 @@ impl Pass {
         lock(&self.tokens).insert(self.attach.token.clone(), (owner, role, false));
     }
 
-    /// The turn is over: a call with the token is refused until the next
-    /// `bind`. The file stays; the token is the same for the whole process.
+    /// The turn is over: a tool call with the token is refused until the next
+    /// `bind`, but the server still answers `initialize`, `ping` and
+    /// `tools/list`, so the tool's own reconnect or a late request does not
+    /// leave it without tools. The file stays; the token is the process's.
     pub fn unbind(&self) {
-        lock(&self.tokens).remove(&self.attach.token);
+        if let Some((owner, ..)) = lock(&self.tokens).get_mut(&self.attach.token) {
+            owner.turn = IDLE;
+        }
     }
 
     /// Adds the repo's servers to this turn.
@@ -801,6 +809,10 @@ pub struct Call {
     pub tool: Tool,
     pub arguments: Value,
     reply: Arc<Mutex<Option<Reply>>>,
+    /// Whose token it was when the call reached the door. If it is someone
+    /// else's turn by the time the app carries it out, it is refused: a call
+    /// of turn N never counts for turn N+1.
+    stamp: Option<Owner>,
 }
 
 impl Call {
@@ -817,6 +829,7 @@ impl Call {
             tool,
             arguments,
             reply: Arc::new(Mutex::new(Some(reply))),
+            stamp: None,
         };
         (call, answer)
     }
@@ -1038,7 +1051,7 @@ async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u
                 .collect();
             Ok(json!({"tools": tools}))
         }
-        "tools/call" => call(params, token, id.to_string(), calls).await,
+        "tools/call" => call(params, token, id.to_string(), calls, &door.tokens).await,
         _ => Err((-32601, "Method not found.".to_owned())),
     };
     let reply = match result {
@@ -1058,7 +1071,15 @@ async fn call(
     token: Secret,
     id: String,
     mut calls: mpsc::Sender<Call>,
+    tokens: &Tokens,
 ) -> Result<Value, (i64, String)> {
+    // Between the turns of a live session the token lists tools but acts
+    // on nothing.
+    let stamp = lock(tokens).get(&token).map(|(owner, ..)| *owner);
+    let Some(stamp) = stamp.filter(|owner| owner.turn != IDLE) else {
+        let why = "This turn is over, so nothing was done.".to_owned();
+        return Ok(outcome(Err(why)));
+    };
     let name = params["name"].as_str().unwrap_or_default();
     let Some(tool) = Tool::named(name) else {
         return Err((-32602, "There is no such tool.".to_owned()));
@@ -1070,7 +1091,8 @@ async fn call(
     if !arguments.is_object() {
         return Ok(outcome(Err("`arguments` must be an object.".to_owned())));
     }
-    let (call, answer) = Call::new(token, id, tool, arguments);
+    let (mut call, answer) = Call::new(token, id, tool, arguments);
+    call.stamp = Some(stamp);
     let busy = || Err("Sugento is busy. Nothing was done; call again.".to_owned());
     let result = timeout(ANSWER_LIMIT, async {
         calls.send(call).await.ok()?;
@@ -1129,6 +1151,10 @@ impl crate::App {
         let Some(owner) = owner else {
             return over();
         };
+        // Taken in by an earlier turn, finished in a later one: refused.
+        if call.stamp.is_some_and(|stamp| stamp != owner) {
+            return over();
+        }
         let key = (owner.project, owner.agent);
         self.sync_connected(key);
         let Some(turn) = self.turns.get(&key).filter(|t| t.number == owner.turn) else {

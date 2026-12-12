@@ -30,6 +30,10 @@ fn fake_claude() {
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"rm x"}}}}]}},"session_id":"s1"}}"#).unwrap();
             writeln!(out, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"Permission denied","is_error":true}}]}},"session_id":"s1"}}"#).unwrap();
         }
+        if let Some(said) = prompt.strip_prefix("oops ") {
+            eprintln!("{said}");
+            std::process::exit(3);
+        }
         if let Some(said) = prompt.strip_prefix("echo ") {
             let quoted = serde_json::to_string(said).unwrap();
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":{quoted}}}]}},"session_id":"s1"}}"#).unwrap();
@@ -456,7 +460,10 @@ mod token {
     }
 
     fn who(f: &Fixture) -> Option<u64> {
-        f.server.owner(&f.attach.token).map(|o| o.turn)
+        f.server
+            .owner(&f.attach.token)
+            .map(|o| o.turn)
+            .filter(|turn| *turn != crate::mcp::IDLE)
     }
 
     #[test]
@@ -615,6 +622,57 @@ mod token {
             assert!(matches!(events[0], RunEvent::Finished { error: Some(_) }));
             assert_eq!(who(&f), None);
             f.live.halt();
+        });
+    }
+
+    #[test]
+    fn another_role_cannot_use_the_process() {
+        runtime().block_on(async {
+            let f = fixture("role", 0);
+            f.live.send("hi", true, Some((owner(1), role()))).unwrap();
+            f.live.events().collect::<Vec<_>>().await;
+            let other = Role::Lead { repo: 0 };
+            assert_eq!(
+                f.live.send("hi", true, Some((owner(2), other))),
+                Err(Refused::Closed)
+            );
+            // Nothing was bound for the refused turn.
+            assert_eq!(who(&f), None);
+            f.live.halt();
+        });
+    }
+
+    #[test]
+    fn the_error_text_of_a_dead_process_does_not_show_the_token() {
+        runtime().block_on(async {
+            let f = fixture("stderr", 0);
+            f.live
+                .send(
+                    &format!("oops {} was here", f.bearer),
+                    true,
+                    Some((owner(1), role())),
+                )
+                .unwrap();
+            let events = f.live.events().collect::<Vec<_>>().await;
+            let Some(RunEvent::Finished { error: Some(error) }) = events.last() else {
+                panic!("{events:?}");
+            };
+            assert!(error.contains("was here"), "{error}");
+            assert!(!error.contains(&f.bearer), "{error}");
+            assert!(error.contains("***"));
+        });
+    }
+
+    #[test]
+    fn a_stop_during_the_start_is_a_stop_and_nothing_else_runs() {
+        runtime().block_on(async {
+            let live = Live::new(&request("hi"));
+            live.halt();
+            let events: Vec<_> = turn(live.clone(), request("hi"), true, None, Tree::default())
+                .collect()
+                .await;
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(matches!(&events[0], RunEvent::Finished { error: Some(e) } if e == "Stopped."));
         });
     }
 }

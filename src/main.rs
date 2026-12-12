@@ -4891,6 +4891,7 @@ impl App {
                     instructions,
                     pass,
                     tools,
+                    retire_live: false,
                     connected: live_connected,
                     used: Vec::new(),
                     answers: HashMap::new(),
@@ -5023,6 +5024,9 @@ impl App {
                 if turn.tools {
                     turn.connected = connected;
                     if !connected {
+                        // A live process whose server is down would stay so
+                        // for every turn: it closes after this one.
+                        turn.retire_live = true;
                         self.notice = Some(format!(
                             "{}: Sugento's tools did not connect; the action block is used.",
                             agent.name
@@ -5113,6 +5117,11 @@ impl App {
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
                 let turn = self.turns.remove(&(pi, id));
+                if turn.as_ref().is_some_and(|t| t.retire_live)
+                    && let Some(live) = self.lives.remove(&(pi, id))
+                {
+                    live.close();
+                }
                 let empty = turn
                     .as_ref()
                     .is_some_and(|t| t.empty && t.resumed && !t.output);
@@ -6645,6 +6654,8 @@ struct Turn {
     pass: Option<mcp::Pass>,
     /// The turn has Sugento's tools (its own pass, or a live process's).
     tools: bool,
+    /// The live process closes when this turn ends (its tools did not connect).
+    retire_live: bool,
     /// The tool said Sugento's server is connected.
     connected: bool,
     /// What this turn did through tools.

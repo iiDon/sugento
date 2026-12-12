@@ -1463,3 +1463,103 @@ fn badges_fields_and_links_by_tool_follow_the_same_checks() {
     assert!(why.contains("no card"), "{why}");
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn between_turns_the_door_lists_tools_but_refuses_every_call() {
+    let folder = folder("idle");
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    serving(&server, listener);
+    let port = server.port;
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass(owner(1), role.clone()).unwrap();
+    let token = token_in(&pass.attach().config);
+    let call = rpc("tools/call", json!({"name": "whoami", "arguments": {}}));
+    // Bound: the call reaches the app (the served handler names the tool).
+    let (_, reply) = post(port, &token, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+
+    pass.unbind();
+    // Between turns the tool's own reconnect still works...
+    let init = rpc("initialize", json!({"protocolVersion": "2025-03-26"}));
+    assert_eq!(post(port, &token, &init).0, 200);
+    let (status, reply) = post(port, &token, &rpc("ping", json!({})));
+    assert_eq!((status, reply["result"].is_object()), (200, true));
+    let (status, reply) = post(port, &token, &rpc("tools/list", json!({})));
+    assert_eq!(status, 200);
+    assert!(!reply["result"]["tools"].as_array().unwrap().is_empty());
+    // ...and only the call that acts is refused, before it reaches the app.
+    let (status, reply) = post(port, &token, &call);
+    assert_eq!(status, 200);
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("over")
+    );
+
+    // The next turn binds it again.
+    pass.bind(owner(2), role);
+    let (_, reply) = post(port, &token, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+    drop(pass);
+    // Revoked: nothing at all.
+    assert_eq!(post(port, &token, &init).0, 401);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_call_taken_in_by_an_earlier_turn_is_refused_in_a_later_one() {
+    let (mut app, folder) = app("stamp");
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let token = start(&mut app, chief);
+    let number = app.turns[&(0, chief)].number;
+    let current = app.mcp.as_ref().unwrap().owner(&token).unwrap();
+    let mut call = |stamp: Option<Owner>| {
+        let (mut call, mut answer) =
+            Call::new(token.clone(), "1".to_owned(), Tool::Whoami, json!({}));
+        call.stamp = stamp;
+        let _ = app.update(Message::Mcp(call));
+        answer.try_recv().unwrap().expect("an answer")
+    };
+    let _ = number;
+    // Stamped with the owner it has now: carried out.
+    assert!(call(Some(current)).is_ok());
+    // Stamped by an earlier turn of the same process: refused.
+    let earlier = Owner {
+        turn: current.turn - 1,
+        ..current
+    };
+    let why = call(Some(earlier)).unwrap_err();
+    assert!(why.contains("over"), "{why}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_turn_that_starts_without_the_server_closes_the_live_process_after_it() {
+    let (mut app, folder) = app("retire");
+    let worker = team(&mut app).1;
+    start(&mut app, worker);
+    let live = crate::session::Live::new(&crate::runner::TurnRequest {
+        provider: crate::model::Provider::Claude,
+        model: "haiku".to_owned(),
+        effort: String::new(),
+        cwd: std::env::temp_dir(),
+        session: None,
+        prompt: String::new(),
+        full_access: false,
+        mcp: None,
+        plugins: Vec::new(),
+    });
+    app.lives.insert((0, worker), live.clone());
+    let number = app.turns[&(0, worker)].number;
+    let _ = app.on_run(0, worker, number, RunEvent::Tools(false));
+    // Still open while the turn runs.
+    assert!(app.lives.contains_key(&(0, worker)));
+    let _ = app.on_run(0, worker, number, RunEvent::Finished { error: None });
+    assert!(!app.lives.contains_key(&(0, worker)));
+    assert!(live.is_over());
+    // Not a Stop: no mark on the agent.
+    assert!(!app.state.projects[0].agent(worker).unwrap().stopped_by_user);
+    let _ = std::fs::remove_dir_all(folder);
+}
