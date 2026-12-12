@@ -148,7 +148,7 @@ pub enum Action {
         state: StepState,
     },
     /// The one plain line under a card's title. Empty clears it.
-    SetStatus {
+    SetStatusLine {
         #[serde(default)]
         card: Option<u64>,
         text: String,
@@ -182,7 +182,7 @@ fn label(action: &Action) -> String {
         Action::RequestReview { card } => format!("asked for a review of card {card}"),
         Action::SetSteps { .. } => "set steps".into(),
         Action::UpdateStep { index, .. } => format!("updated step {index}"),
-        Action::SetStatus { .. } => "set status".into(),
+        Action::SetStatusLine { .. } => "set status".into(),
     }
 }
 

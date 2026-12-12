@@ -39,7 +39,7 @@ pub enum Verb {
     Done,
     SetSteps,
     UpdateStep,
-    SetStatus,
+    SetStatusLine,
     AddRepo,
     /// Any change to the board's columns.
     Columns,
@@ -63,7 +63,7 @@ impl Verb {
             Action::Done { .. } => Self::Done,
             Action::SetSteps { .. } => Self::SetSteps,
             Action::UpdateStep { .. } => Self::UpdateStep,
-            Action::SetStatus { .. } => Self::SetStatus,
+            Action::SetStatusLine { .. } => Self::SetStatusLine,
             Action::AddRepo { .. } => Self::AddRepo,
             Action::SetColumns { .. }
             | Action::AddColumn { .. }
@@ -105,7 +105,7 @@ pub const MAY: [(Verb, [Reach; 3]); 18] = [
     (Verb::Queue,      [No,  OwnRepo, No]),
     (Verb::SetSteps,   [Yes, OwnRepo, OwnCard]),
     (Verb::UpdateStep, [Yes, OwnRepo, OwnCard]),
-    (Verb::SetStatus,  [Yes, OwnRepo, OwnCard]),
+    (Verb::SetStatusLine,  [Yes, OwnRepo, OwnCard]),
     (Verb::AddRepo,    [Yes, No,      No]),
     (Verb::Columns,    [Yes, No,      No]),
     (Verb::SuggestColumn, [No, Yes,   No]),
@@ -199,7 +199,7 @@ mod tests {
             (Verb::Queue, No, OwnRepo, No),
             (Verb::SetSteps, Yes, OwnRepo, OwnCard),
             (Verb::UpdateStep, Yes, OwnRepo, OwnCard),
-            (Verb::SetStatus, Yes, OwnRepo, OwnCard),
+            (Verb::SetStatusLine, Yes, OwnRepo, OwnCard),
             (Verb::AddRepo, Yes, No, No),
             (Verb::Columns, Yes, No, No),
             (Verb::SuggestColumn, No, Yes, No),

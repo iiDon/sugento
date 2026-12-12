@@ -5034,7 +5034,7 @@ impl App {
                         agent.inbox.extend(agent.notes.pop());
                     }
                 }
-                // Showing steps is no last word.
+                // Showing steps or a status line is no last word.
                 let silent = broke.is_none()
                     && used.iter().all(card_design::is_step)
                     && calls.iter().all(|(_, a)| card_design::is_step(a))
@@ -5354,7 +5354,7 @@ impl App {
             }
             action @ (Action::SetSteps { .. }
             | Action::UpdateStep { .. }
-            | Action::SetStatus { .. }) => {
+            | Action::SetStatusLine { .. }) => {
                 card_design::apply(project, from, &action)?;
             }
             // A user who does not code must not read "PR" on the board.

@@ -14,7 +14,7 @@ use crate::{chatlog, metrics, queue, stream};
 pub const MAX_STEPS: usize = 12;
 pub const MAX_WORDS: usize = 6;
 pub const MAX_CHARS: usize = 80;
-pub const MAX_STATUS_CHARS: usize = 120;
+pub const MAX_LINE_WORDS: usize = 10;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -89,11 +89,12 @@ pub enum Accent {
     Pink,
 }
 
-/// Whether an action only changes the steps on a card.
+/// Whether an action only changes the design of a card: its steps or its
+/// status line.
 pub fn is_step(action: &Action) -> bool {
     matches!(
         action,
-        Action::SetSteps { .. } | Action::UpdateStep { .. } | Action::SetStatus { .. }
+        Action::SetSteps { .. } | Action::UpdateStep { .. } | Action::SetStatusLine { .. }
     )
 }
 
@@ -104,13 +105,13 @@ pub fn apply(project: &mut Project, from: AgentId, action: &Action) -> Result<()
         Action::UpdateStep { card, index, state } => {
             update_step(project, from, *card, *index, *state)
         }
-        Action::SetStatus { card, text } => set_status(project, from, *card, text),
+        Action::SetStatusLine { card, text } => set_status_line(project, from, *card, text),
         _ => Ok(()),
     }
 }
 
 /// Sets the plain line under a card's title. Empty text clears it.
-pub fn set_status(
+pub fn set_status_line(
     project: &mut Project,
     from: AgentId,
     card: Option<u64>,
@@ -118,9 +119,9 @@ pub fn set_status(
 ) -> Result<(), String> {
     let card = card_for(project, from, card)?;
     let text = clean(text);
-    if text.chars().count() > MAX_STATUS_CHARS {
+    if text.chars().count() > MAX_CHARS || text.split_whitespace().count() > MAX_LINE_WORDS {
         return Err(format!(
-            "The status line is too long: at most {MAX_STATUS_CHARS} characters. Nothing changed."
+            "The status line is too long: at most {MAX_LINE_WORDS} words and {MAX_CHARS} characters. Nothing changed."
         ));
     }
     card.design.status_line = text;
@@ -440,7 +441,7 @@ mod tests {
     fn the_status_line_is_cleaned_limited_and_owned() {
         let mut t = team();
         let p = &mut t.project;
-        set_status(p, t.worker, None, " Tests \u{202E}\n  running ").unwrap();
+        set_status_line(p, t.worker, None, " Tests \u{202E}\n  running ").unwrap();
         let line = |p: &Project, id| {
             p.cards
                 .iter()
@@ -451,11 +452,12 @@ mod tests {
                 .clone()
         };
         assert_eq!(line(p, t.card), "Tests running");
-        let long = "x".repeat(MAX_STATUS_CHARS + 1);
-        assert!(set_status(p, t.worker, None, &long).is_err());
+        let long = "x".repeat(MAX_CHARS + 1);
+        assert!(set_status_line(p, t.worker, None, &long).is_err());
         assert_eq!(line(p, t.card), "Tests running");
-        assert!(set_status(p, t.other_lead, Some(t.card), "no").is_err());
-        assert!(set_status(p, t.lead, Some(t.card), "").is_ok());
+        assert!(set_status_line(p, t.other_lead, Some(t.card), "no").is_err());
+        assert!(set_status_line(p, t.worker, None, "a b c d e f g h i j k").is_err());
+        assert!(set_status_line(p, t.lead, Some(t.card), "").is_ok());
         assert_eq!(line(p, t.card), "");
     }
 
