@@ -3963,6 +3963,61 @@ fn progress_report_interval_is_a_setting() {
 }
 
 #[test]
+fn the_live_session_switch_is_on_by_default_and_turns_off_in_settings() {
+    let mut app = demo_app();
+    app.demo = false;
+    app.state.projects[0].live_session = true;
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen
+            .click("Permissions")
+            .expect("the Permissions page button");
+    });
+    let page = app.settings.as_ref().unwrap().page;
+    assert_eq!(page, 3);
+    let mut help = false;
+    interact(&mut app, |screen| {
+        help = screen.find("Live Claude session").is_ok()
+            && screen
+                .find(|c: Candidate<'_>| match c {
+                    Candidate::Text { content, .. } => {
+                        content.contains("Any problem falls back").then_some(())
+                    }
+                    _ => None,
+                })
+                .is_ok();
+    });
+    assert!(help, "the label and one line of help");
+    let shot = |app: &mut App, name: &str| {
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            interact(app, |screen| {
+                let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+                snap.matches_image(std::path::Path::new(&dir).join(name))
+                    .expect("save the image");
+            });
+        }
+    };
+    shot(&mut app, "live-on");
+    interact(&mut app, |screen| {
+        let label = screen.find("Live Claude session").unwrap().bounds();
+        let (right, y) = (label.x + label.width, label.center_y());
+        let found = screen.find(|c: Candidate<'_>| {
+            let b = c.bounds();
+            let button = matches!(c, Candidate::Container { .. })
+                && b.x > right
+                && b.width > 76.0
+                && b.width < 100.0
+                && (b.center_y() - y).abs() < 40.0;
+            button.then_some(b)
+        });
+        screen.point_at(found.expect("the switch").center());
+        let _ = screen.simulate(iced_test::simulator::click());
+    });
+    assert!(!app.state.projects[0].live_session);
+    shot(&mut app, "live-off");
+}
+
+#[test]
 fn a_lost_worker_card_says_who_acts_next() {
     let mut app = demo_app();
     let project = &mut app.state.projects[0];
