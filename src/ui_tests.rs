@@ -4,7 +4,7 @@
 //! there is no network.
 
 use crate::tests::test_app;
-use crate::{App, Message, AMBIENT_STEPS, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
+use crate::{AMBIENT_STEPS, App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
 use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
