@@ -51,6 +51,8 @@ pub struct Facts<'a> {
     pub stopped_by_user: bool,
     /// Its pull request merged, but the worker stays.
     pub kept: bool,
+    /// Reminded too often with no sign of life; its lead has been told.
+    pub lost: bool,
     pub now: u64,
 }
 
@@ -85,6 +87,10 @@ pub enum State {
     StoppedEarly(String),
     /// The user pressed Stop before the task was finished.
     StoppedByUser,
+    /// Quiet after every reminder. Its boss decides what happens next.
+    Lost {
+        boss: String,
+    },
     /// Told another agent something and waits for it.
     WaitingFor {
         name: String,
@@ -137,6 +143,12 @@ pub fn derive(facts: &Facts) -> State {
         }
         return State::Paused {
             until: facts.paused_until,
+        };
+    }
+    // Never after the user's Stop, which has its own state.
+    if !stopped && facts.lost && facts.task {
+        return State::Lost {
+            boss: facts.boss.to_owned(),
         };
     }
     let waiting = |step: &str| State::Working {
@@ -250,7 +262,7 @@ impl State {
     pub fn attention(&self) -> Option<Attention> {
         match self {
             State::NeedsAnswer { .. } => Some(Attention::NeedsYou),
-            State::WaitingFor { .. } => Some(Attention::Waiting),
+            State::WaitingFor { .. } | State::Lost { .. } => Some(Attention::Waiting),
             State::Failed(_) | State::StoppedEarly(_) | State::Paused { .. } => {
                 Some(Attention::Problem)
             }
@@ -311,6 +323,8 @@ impl State {
             State::Failed(why) | State::StoppedEarly(why) => format!("Problem: {why}"),
             State::NeedsAnswer { .. } => "Needs you".to_owned(),
             State::StoppedByUser => "Stopped by you".to_owned(),
+            State::Lost { boss } if boss.is_empty() => "Lost: no reply to reminders".to_owned(),
+            State::Lost { boss } => format!("Lost: no reply to reminders. {boss} acts next"),
             State::WaitingFor { name, since: 0 } => format!("Waiting for {name}"),
             State::WaitingFor { name, since } => {
                 format!("Waiting for {name} since {}", clock(*since, offset))
@@ -416,6 +430,7 @@ fn agent_facts<'a>(project: &'a Project, agent: &'a Agent) -> Facts<'a> {
         paused_until: agent.resume.paused_until,
         stopped_by_user: agent.stopped_by_user,
         kept: !agent.kept.is_empty(),
+        lost: agent.resume.lost,
         now: now(),
         ..Facts::default()
     }
