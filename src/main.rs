@@ -9657,11 +9657,16 @@ pub(crate) mod tests {
         assert_eq!(who(&f), None);
         // The next turn is bound again, and ends with its own result.
         rt.block_on(f.live.settled());
-        f.live.send("next", true, Some((owner(2), role()))).unwrap();
+        // "slow": the fake holds this turn until released, so its end (which
+        // unbinds the token) cannot come before the check below.
+        f.live.send("slow", true, Some((owner(2), role()))).unwrap();
         assert_eq!(who(&f), Some(2));
+        std::fs::write(&f.release, "").unwrap();
         rt.block_on(async {
             use iced::futures::StreamExt;
-            f.live.events().collect::<Vec<_>>().await
+            tokio::time::timeout(Duration::from_secs(20), f.live.events().collect::<Vec<_>>())
+                .await
+                .expect("the turn was not released")
         });
         assert_eq!(who(&f), None);
         app.halt_all();
