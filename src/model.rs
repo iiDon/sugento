@@ -775,6 +775,9 @@ pub struct Project {
     /// Minutes between the orchestrator's checks on the leads. 0 is off.
     #[serde(default = "crate::heartbeat::default_chief_minutes")]
     pub chief_check_minutes: u32,
+    /// Minutes between progress reports to the user in Autopilot. 0 is off.
+    #[serde(default = "crate::digest::default_report_minutes")]
+    pub report_minutes: u32,
     /// Minutes between a lead's checks on its workers. 0 is off.
     #[serde(default = "crate::heartbeat::default_lead_minutes")]
     pub lead_check_minutes: u32,
@@ -1626,6 +1629,7 @@ mod lane_tests {
             max_running: 5,
             max_fix: 3,
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
+            report_minutes: crate::digest::DEFAULT_REPORT_MINUTES,
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
             columns,
             bad_column_sets: 0,
