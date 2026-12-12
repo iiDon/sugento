@@ -4424,9 +4424,20 @@ impl App {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
-        // A busy agent does not make the user wait: its turn is stopped and a
-        // new one starts right away with the message.
         let steered = self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
+        // A running live turn is not cut by a message: it waits as a held
+        // message and goes out as the next turn on the same process when the
+        // turn ends. "Send now" on the card (or `now` on a tell) cuts it.
+        if steered && self.has_live_turn(id) {
+            let thread = thread.unwrap_or(self.thread);
+            if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+                agent.hold(text.to_owned(), thread, Vec::new());
+            }
+            self.save();
+            return Task::none();
+        }
+        // On the per-turn runner a busy agent does not make the user wait:
+        // its turn is stopped and a new one starts right away.
         if steered {
             self.interrupt_for_message(pi, id);
         }
@@ -5541,7 +5552,7 @@ impl App {
         let role = &caller.role;
         roles::may(role, Verb::of(&action))?;
         match action {
-            Action::Tell { to, text } => {
+            Action::Tell { to, text, now } => {
                 if to.trim().eq_ignore_ascii_case("user") {
                     ask_user(project, from, &text, Vec::new());
                     return Ok(Applied(None));
@@ -5585,6 +5596,16 @@ impl App {
                     agent.reported = true;
                 }
                 self.note_pulse(pi, from, target);
+                // Marked urgent by the sender: a busy target is cut now and
+                // starts on the message as its next turn. Otherwise the
+                // message waits for the end of its running turn.
+                if now
+                    && self.state.projects[pi]
+                        .agent(target)
+                        .is_some_and(|a| a.busy)
+                {
+                    self.interrupt_for_message(pi, target);
+                }
             }
             Action::Report { text } => {
                 if let Role::Worker { card, .. } = *role
@@ -7140,10 +7161,11 @@ fn did(used: &Action, wanted: &Action) -> bool {
     match (used, wanted) {
         (Action::Done { .. } | Action::Report { .. }, Action::Done { .. }) => true,
         (
-            Action::Tell { to, text },
+            Action::Tell { to, text, .. },
             Action::Tell {
                 to: other,
                 text: said,
+                ..
             },
         ) => to.trim() == other.trim() && text.trim() == said.trim(),
         (Action::AskUser { text, .. }, Action::AskUser { text: said, .. }) => {
@@ -7804,6 +7826,7 @@ pub(crate) mod tests {
         let tell = actions::Action::Tell {
             to: format!("worker:{card}"),
             text: "more".into(),
+            now: false,
         };
         let _ = app.apply_actions(0, lead, vec![tell]);
         let notes = &app.state.projects[0].agent(lead).unwrap().notes;
@@ -7925,6 +7948,7 @@ pub(crate) mod tests {
         let tell = Action::Tell {
             to: address,
             text: "go on".to_owned(),
+            now: false,
         };
         let _ = app.apply_actions(0, lead, vec![tell]);
         let project = &mut app.state.projects[0];
@@ -8086,6 +8110,7 @@ pub(crate) mod tests {
         let tell = |to: &str| Action::Tell {
             to: to.to_owned(),
             text: "hi".into(),
+            now: false,
         };
         let refused = |app: &mut App, from: AgentId, action: Action| {
             let _ = app.apply_actions(0, from, vec![action]);
@@ -8135,6 +8160,7 @@ pub(crate) mod tests {
         let tell = actions::Action::Tell {
             to: lead.clone(),
             text: "Which API?".into(),
+            now: false,
         };
         let _ = app.apply_actions(0, worker, vec![tell]);
         let project = &app.state.projects[0];
@@ -9545,6 +9571,102 @@ pub(crate) mod tests {
         app.state.projects[0].deliver(id, "lead", "more");
         let _ = app.pump(0, None);
         assert!(!app.turns.contains_key(&(0, id)));
+    }
+
+    /// A busy worker with an open live turn, and the lead that may tell it.
+    fn busy_live_worker() -> (App, AgentId, AgentId, session::Live) {
+        let (mut app, id) = resumed_worker();
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert((0, id), live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        (app, id, lead, live)
+    }
+
+    #[test]
+    fn a_message_to_a_busy_live_agent_waits_and_never_cuts_the_running_step() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id, _, live) = busy_live_worker();
+        let number = app.turns[&(0, id)].number;
+        let _ = app.answer(id, "later");
+        // The same turn goes on; the message is a held card.
+        assert_eq!(app.turns[&(0, id)].number, number);
+        assert!(!live.was_cut() && !live.is_over());
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.busy && agent.inbox.is_empty());
+        assert_eq!(agent.held.len(), 1);
+        assert_eq!(agent.held[0].text, "later");
+        live.halt();
+    }
+
+    #[test]
+    fn two_queued_messages_keep_their_order_and_start_the_next_turn_on_the_same_process() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id, _, live) = busy_live_worker();
+        let _ = app.answer(id, "first");
+        let _ = app.answer(id, "second");
+        let texts: Vec<_> = app.state.projects[0]
+            .agent(id)
+            .unwrap()
+            .held
+            .iter()
+            .map(|h| h.text.clone())
+            .collect();
+        assert_eq!(texts, ["first", "second"]);
+        // The turn ends cleanly: the held ones go out, oldest first.
+        finish_with(&mut app, id, &[]);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        let prompt = &app.turns[&(0, id)].prompt;
+        let at = |word: &str| prompt.find(word).unwrap_or(usize::MAX);
+        assert!(at("first") < at("second"), "{prompt}");
+        assert!(!live.was_cut());
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_tell_marked_now_cuts_a_busy_live_agent_and_a_plain_tell_does_not() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id, lead, live) = busy_live_worker();
+        let to = app.state.projects[0].agent(id).unwrap().name.clone();
+        let tell = |text: &str, now: bool| Action::Tell {
+            to: to.clone(),
+            text: text.to_owned(),
+            now,
+        };
+        let _ = app.apply_actions(0, lead, vec![tell("when you can", false)]);
+        assert!(!live.was_cut() && app.turns.contains_key(&(0, id)));
+        assert!(
+            app.state.projects[0]
+                .agent(id)
+                .unwrap()
+                .inbox
+                .iter()
+                .any(|m| m.contains("when you can"))
+        );
+        let _ = app.apply_actions(0, lead, vec![tell("stop that, do this", true)]);
+        assert!(live.was_cut() && !live.is_over());
+        assert!(!app.turns.contains_key(&(0, id)));
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.stopped_by_user && !agent.busy);
+        // Both messages are waiting, in the order they were sent.
+        let inbox: Vec<_> = agent.inbox.iter().cloned().collect();
+        let at = |word: &str| inbox.iter().position(|m| m.contains(word)).unwrap();
+        assert!(at("when you can") < at("do this"));
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_tell_with_now_is_read_from_a_json_action_and_defaults_to_false() {
+        let plain: Action = serde_json::from_str(r#"{"do":"tell","to":"x","text":"a"}"#).unwrap();
+        let urgent: Action =
+            serde_json::from_str(r#"{"do":"tell","to":"x","text":"a","now":true}"#).unwrap();
+        assert!(matches!(plain, Action::Tell { now: false, .. }));
+        assert!(matches!(urgent, Action::Tell { now: true, .. }));
     }
 
     #[test]

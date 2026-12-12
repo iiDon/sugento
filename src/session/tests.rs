@@ -20,6 +20,11 @@ fn fake_claude() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    if mode == "sleeper" {
+        // A tool's child process: lives until it is killed.
+        std::thread::sleep(Duration::from_secs(20));
+        return;
+    }
     std::thread::sleep(Duration::from_millis(start));
     let mut out = std::io::stdout();
     let pid = std::process::id();
@@ -86,7 +91,18 @@ fn fake_claude() {
         // What the real tool does (recorded with claude 2.1.341 on haiku):
         // the message is echoed first.
         echo_line(&mut out, &prompt);
-        // Waits for a steer or an interrupt while the turn runs.
+        // Like a tool call: a child process that runs for the whole turn.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::tests::fake_claude", "--nocapture"])
+            .env("SUGENTO_FAKE_CLAUDE", "sleeper")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"child {}"}}]}},"session_id":"s1"}}"#, child.id()).unwrap();
+        out.flush().unwrap();
+        // Waits for an interrupt while the turn runs.
         let Ok(next) = rx.recv_timeout(Duration::from_secs(5)) else {
             answer(&mut out, &prompt, false);
             continue;
@@ -94,9 +110,12 @@ fn fake_claude() {
         let next: Value = serde_json::from_str(&next).unwrap();
         if next["type"] == "control_request" {
             if prompt.contains("mute") {
-                // No answer at all.
+                // No answer at all, and the tool call keeps running.
                 continue;
             }
+            // The tool call is cancelled, as the real tool does.
+            let _ = child.kill();
+            let _ = child.wait();
             // `control_response` first, then the one `result` of the cut turn.
             let id = next["request_id"].as_str().unwrap();
             writeln!(out, r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"still_queued":[]}}}}}}"#).unwrap();
@@ -745,6 +764,82 @@ fn a_stop_while_the_message_waits_for_the_cut_wins() {
             !ran.load(Ordering::SeqCst),
             "something started after the Stop"
         );
+    });
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// The pid of the tool call's child, from the turn's own output.
+async fn child_of_the_turn(live: &Live) -> u32 {
+    let mut events = Box::pin(live.events());
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(20), events.next())
+        .await
+        .expect("no output")
+    {
+        if let RunEvent::Text(text) = event
+            && let Some(pid) = text.strip_prefix("child ")
+        {
+            return pid.trim().parse().unwrap();
+        }
+    }
+    panic!("the turn had no child");
+}
+
+async fn gone_within(pid: u32, secs: u64) -> bool {
+    for _ in 0..secs * 20 {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[test]
+fn an_urgent_cut_leaves_no_child_process_of_the_cut_step() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.send("slow job", true, None).unwrap();
+        let pid = child_of_the_turn(&live).await;
+        assert!(pid_alive(pid));
+        assert!(live.interrupt());
+        assert!(
+            gone_within(pid, 10).await,
+            "the child of the cut step runs on"
+        );
+        // The process itself is still there for the next turn.
+        assert_eq!(texts(&one(&live, "next").await).len(), 1);
+        live.halt();
+    });
+}
+
+#[test]
+fn a_cut_that_gets_no_answer_still_leaves_no_child_process() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_millis(300));
+        live.send("slow mute", true, None).unwrap();
+        let pid = child_of_the_turn(&live).await;
+        assert!(live.interrupt());
+        // The whole tree is killed after the time limit, the child with it.
+        assert!(gone_within(pid, 15).await, "the child survived the close");
+        assert!(live.is_over());
     });
 }
 

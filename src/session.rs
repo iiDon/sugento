@@ -204,6 +204,12 @@ impl Live {
         *lock(&self.0.last) = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
     }
 
+    /// For tests: an Interrupt was sent to this process.
+    #[cfg(test)]
+    pub(crate) fn was_cut(&self) -> bool {
+        self.0.interrupts.load(Ordering::SeqCst) > 0
+    }
+
     /// Waits until the cut turn's `result` has come (or the process was
     /// closed for want of it). True when the process can take the next message.
     async fn settled(&self) -> bool {

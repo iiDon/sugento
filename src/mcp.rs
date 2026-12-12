@@ -470,8 +470,8 @@ impl Tool {
                 json!([]),
             ),
             Tool::Send => (
-                "Send a message to another agent by address (or to `user`). It is delivered at once.",
-                json!({"to": {"type": "string"}, "text": {"type": "string"}}),
+                "Send a message to another agent by address (or to `user`). It is delivered at once; a busy agent reads it when its running step ends, unless `now` is true (only when it cannot wait: it cuts the agent's current step).",
+                json!({"to": {"type": "string"}, "text": {"type": "string"}, "now": {"type": "boolean"}}),
                 json!(["to", "text"]),
             ),
             Tool::ReportDone => (
@@ -758,6 +758,7 @@ impl Tool {
             Tool::Send => Some(Action::Tell {
                 to: needed("to")?.to_owned(),
                 text: needed("text")?.to_owned(),
+                now: given.get("now").and_then(Value::as_bool).unwrap_or(false),
             }),
             Tool::ReportDone => {
                 let failed = match needed("outcome")? {
