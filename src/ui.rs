@@ -25,11 +25,11 @@ use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, Attention, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
-use crate::style::CLAUDE;
 use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
+use crate::style::{CARD_HOVER, CLAUDE};
 use crate::table::{self, Align};
 use crate::words;
 use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Settings, Side};
@@ -606,6 +606,58 @@ fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
         .style(ghost(true))
         .on_press(message)
         .into()
+}
+
+/// A header button. It lights up under the mouse, darkens while pressed and
+/// shows a violet tint while its thing is on (a pane open, the map shown).
+fn toolbar_button<'a>(glyph: El<'a>, on: bool, message: Message) -> crate::focus::Button<'a> {
+    button(center(glyph))
+        .width(32)
+        .height(32)
+        .padding(0)
+        .style(move |_, status| {
+            let fill = match (status, on) {
+                (button::Status::Pressed, _) => VIOLET.scale_alpha(0.3),
+                (button::Status::Hovered, true) => VIOLET.scale_alpha(0.24),
+                (button::Status::Hovered, false) => CARD_HOVER,
+                (_, true) => VIOLET.scale_alpha(0.15),
+                _ => Color::TRANSPARENT,
+            };
+            button::Style {
+                background: Some(iced::Background::Color(fill)),
+                text_color: TEXT,
+                border: iced::Border {
+                    color: if on {
+                        VIOLET.scale_alpha(0.4)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press(message)
+}
+
+fn pane_tint(on: bool) -> Color {
+    if on { VIOLET } else { MUTED }
+}
+
+/// What the refresh button says: busy, or how the last look went.
+pub(crate) fn refresh_words(app: &App) -> String {
+    if app.checking {
+        "Checking for updates…".to_owned()
+    } else if app.update_error.is_some() {
+        "Could not reach GitHub".to_owned()
+    } else if let Some(release) = &app.update {
+        format!("Update {} is ready", release.version)
+    } else if app.checked {
+        "You have the latest version".to_owned()
+    } else {
+        "Check GitHub and look for updates".to_owned()
+    }
 }
 
 /// A button with an icon and a label.
@@ -2121,8 +2173,16 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     };
     bar(row![
         tip(
-            icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
-            "Show or hide the projects"
+            toolbar_button(
+                icon(Icon::PanelLeft, 16.0, pane_tint(app.state.sidebar_open)),
+                app.state.sidebar_open,
+                Message::TogglePane(Side::Left)
+            ),
+            if app.state.sidebar_open {
+                "Hide the projects"
+            } else {
+                "Show the projects"
+            }
         ),
         if compact {
             El::from(container(name).width(Fill).clip(true))
@@ -2148,16 +2208,11 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         update,
         // Show or hide the map with the orchestrator and team leads.
         tip(
-            button(center(icon(
-                Icon::Eye,
-                16.0,
-                if app.state.show_map { VIOLET } else { MUTED }
-            )))
-            .width(32)
-            .height(32)
-            .padding(0)
-            .style(ghost(true))
-            .on_press(Message::ToggleMap),
+            toolbar_button(
+                icon(Icon::Eye, 16.0, pane_tint(app.state.show_map)),
+                app.state.show_map,
+                Message::ToggleMap
+            ),
             if app.state.show_map {
                 "Hide the team map: plain board"
             } else {
@@ -2165,20 +2220,40 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             }
         ),
         tip(
-            icon_button(Icon::Fit, Message::FitBoard),
+            toolbar_button(icon(Icon::Fit, 16.0, MUTED), false, Message::FitBoard),
             "Fit the boards in the window"
         ),
         tip(
-            icon_button(Icon::Refresh, Message::RefreshAll),
-            "Check GitHub and look for updates"
+            toolbar_button(
+                if app.checking {
+                    spinner(app, VIOLET)
+                } else {
+                    icon(Icon::Refresh, 16.0, MUTED)
+                },
+                app.checking,
+                Message::RefreshAll
+            ),
+            refresh_words(app)
         ),
         tip(
-            icon_button(Icon::Settings, Message::OpenSettings),
+            toolbar_button(
+                icon(Icon::Settings, 16.0, pane_tint(app.settings.is_some())),
+                app.settings.is_some(),
+                Message::OpenSettings
+            ),
             "Project settings"
         ),
         tip(
-            icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
-            "Show or hide the chat"
+            toolbar_button(
+                icon(Icon::PanelRight, 16.0, pane_tint(app.state.chat_open)),
+                app.state.chat_open,
+                Message::TogglePane(Side::Right)
+            ),
+            if app.state.chat_open {
+                "Hide the chat"
+            } else {
+                "Show the chat"
+            }
         ),
     ]
     .spacing(if compact { 8 } else { 14 })

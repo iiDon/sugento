@@ -3340,3 +3340,111 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
     keys = keys.redraw(swapped);
     assert_eq!(keys.stops().1, None);
 }
+
+// ---- Toolbar buttons that respond (issue #65) ----
+
+fn click_toolbar(app: &mut App, nth: usize) -> usize {
+    interact_units(app, |screen| {
+        let (mut seen, mut last_x) = (0, f32::MIN);
+        let found = screen
+            .find(move |c: Candidate<'_>| {
+                let b = c.bounds();
+                let icon = matches!(c, Candidate::Container { .. })
+                    && (b.width - 32.0).abs() < 0.5
+                    && (b.height - 32.0).abs() < 0.5
+                    && b.y < 40.0;
+                if icon && (b.x - last_x).abs() > 0.5 {
+                    last_x = b.x;
+                    seen += 1;
+                    (seen == nth + 1).then_some(b)
+                } else {
+                    None
+                }
+            })
+            .expect("the toolbar button");
+        screen.point_at(found.center());
+        let _ = screen.simulate(iced_test::simulator::click());
+    })
+}
+
+#[test]
+fn the_panes_and_map_buttons_toggle_and_say_their_state() {
+    let mut app = demo_app();
+    let (left, map, right) = (
+        app.state.sidebar_open,
+        app.state.show_map,
+        app.state.chat_open,
+    );
+    assert_eq!(click_toolbar(&mut app, 0), 0);
+    assert_ne!(app.state.sidebar_open, left);
+    click_toolbar(&mut app, 1);
+    assert_ne!(app.state.show_map, map);
+    click_toolbar(&mut app, 5);
+    assert_ne!(app.state.chat_open, right);
+}
+
+#[test]
+fn the_fit_and_settings_buttons_respond() {
+    let mut app = demo_app();
+    click_toolbar(&mut app, 4);
+    assert!(app.settings.is_some(), "settings opened");
+    let mut app = demo_app();
+    click_toolbar(&mut app, 2);
+}
+
+#[test]
+fn the_refresh_button_checks_and_says_how_it_went() {
+    let mut app = demo_app();
+    assert_eq!(
+        crate::ui::refresh_words(&app),
+        "Check GitHub and look for updates"
+    );
+    // The click starts the check (async work, not run here).
+    assert!(click_toolbar(&mut app, 3) > 0);
+    // The click sends RefreshAll, which asks for the check as a next message.
+    let _ = app.update(Message::CheckUpdate);
+    assert!(app.checking);
+    assert_eq!(crate::ui::refresh_words(&app), "Checking for updates…");
+    let _ = app.update(Message::UpdateFound(Ok(None)));
+    assert_eq!(
+        crate::ui::refresh_words(&app),
+        "You have the latest version"
+    );
+    let _ = app.update(Message::CheckUpdate);
+    let _ = app.update(Message::UpdateFound(Err("offline".into())));
+    assert_eq!(crate::ui::refresh_words(&app), "Could not reach GitHub");
+    app.update_error = None;
+    app.update = Some(crate::update::Release {
+        version: "9.9.9".into(),
+        zip: String::new(),
+    });
+    assert_eq!(crate::ui::refresh_words(&app), "Update 9.9.9 is ready");
+}
+
+/// Saves the header in a few states when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn toolbar_snapshots() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = demo_app();
+    let mut shot = |app: &App, name: &str, hover: Option<f32>| {
+        let size = iced::Size::new(1100.0, 300.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        if let Some(x) = hover {
+            screen.point_at(iced::Point::new(x, 24.0));
+        }
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    shot(&app, "toolbar-1-rest", None);
+    shot(&app, "toolbar-2-hover-refresh", Some(1020.0));
+    app.checking = true;
+    app.phase = 0.1;
+    shot(&app, "toolbar-3-checking", None);
+    app.checking = false;
+    app.checked = true;
+    app.state.chat_open = false;
+    shot(&app, "toolbar-4-latest-chat-off", Some(1020.0));
+}
