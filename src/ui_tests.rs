@@ -3738,3 +3738,37 @@ fn tab_accept_snapshots() {
     let _ = app.update(Message::Input("Ship the login page".into()));
     shoot(&app, "after-tab");
 }
+
+#[test]
+fn a_new_turn_without_a_suggest_clears_the_old_suggestion() {
+    use crate::runner::RunEvent;
+    let (mut app, chief, _, number) = chief_in_a_card_turn();
+    let _ = app.update(Message::Run(
+        0,
+        chief,
+        number,
+        RunEvent::Finished { error: None },
+    ));
+    suggest(&mut app, chief, model::Thread::General, "Go on");
+    app.state.projects[0].deliver(chief, "user", "again");
+    let _ = app.after_change(0);
+    let number = app.turns[&(0, chief)].number;
+    assert!(
+        app.state.projects[0]
+            .agent(chief)
+            .unwrap()
+            .suggestion
+            .is_none(),
+        "the new turn started with the old suggestion still there"
+    );
+    let _ = app.update(Message::Run(
+        0,
+        chief,
+        number,
+        RunEvent::Finished { error: None },
+    ));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert!(agent.suggestion.is_none());
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_ne!(crate::ui::chat::suggestion_for(&app, agent), Some("Go on"));
+}
