@@ -480,6 +480,7 @@ pub enum Row {
     Tools,
     Live,
     FixTries,
+    Report,
     Columns,
     Usage,
     OldChat,
@@ -511,6 +512,7 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
         Message::ToggleProjectTools => Row::Tools,
         Message::ToggleLiveSession => Row::Live,
         Message::FixTries(_) => Row::FixTries,
+        Message::ReportEvery(_) => Row::Report,
         Message::LaneMove(..)
         | Message::LaneToggle(_)
         | Message::LaneRemove(_)
@@ -613,6 +615,8 @@ pub enum Message {
     /// Change how many workers one repo's lead may run at once.
     RepoWorkers(usize, i32),
     FixTries(i32),
+    /// The progress report interval, in steps of 5 minutes.
+    ReportEvery(i32),
     /// Change how often the orchestrator checks the leads.
     ChiefCheck(i32),
     /// Change how often the leads check their workers.
@@ -856,6 +860,10 @@ pub struct App {
     pub thread_project: u64,
     /// The away digest of each project, by project key, until dismissed.
     pub digests: Vec<(u64, digest::Digest)>,
+    /// The latest progress report of each project, by project key.
+    pub reports: Vec<(u64, digest::Digest)>,
+    /// When each project last had a report (or started counting), by key.
+    report_at: Vec<(u64, u64)>,
     /// When `last_active` was last written to the saved state.
     active_saved: u64,
     /// The agent and time of a first Escape that waits for its second.
@@ -1049,6 +1057,8 @@ impl App {
             thread: Default::default(),
             thread_project: 0,
             digests: Vec::new(),
+            reports: Vec::new(),
+            report_at: Vec::new(),
             active_saved: model::now(),
             escaped: None,
             images: Vec::new(),
@@ -2205,6 +2215,24 @@ impl App {
         }
     }
 
+    /// Makes the periodic progress report of each project that is due. It
+    /// is built from the board; no agent is asked or started.
+    pub(crate) fn progress_reports(&mut self) {
+        let now = model::now();
+        for project in &self.state.projects {
+            let key = project.key;
+            let Some(entry) = self.report_at.iter_mut().find(|(k, _)| *k == key) else {
+                self.report_at.push((key, now));
+                continue;
+            };
+            if let Some(digest) = digest::report(project, project.report_minutes, entry.1, now) {
+                entry.1 = now;
+                self.reports.retain(|(k, _)| *k != key);
+                self.reports.push((key, digest));
+            }
+        }
+    }
+
     /// Drops typed names and the marker of repos that are no longer open.
     fn forget_gone_repos(&mut self) {
         let open: Vec<PathBuf> = self
@@ -2420,6 +2448,9 @@ impl App {
                         project.refresh_cards();
                     }
                 }
+                if self.ticks.is_multiple_of(60) && !self.demo {
+                    self.progress_reports();
+                }
                 self.watch_cards();
                 self.strip
                     .tick(self.ticks, &self.state.projects, self.state.current);
@@ -2500,6 +2531,7 @@ impl App {
             Message::DismissDigest => {
                 if let Some(key) = self.project().map(|p| p.key) {
                     self.digests.retain(|(k, _)| *k != key);
+                    self.reports.retain(|(k, _)| *k != key);
                 }
                 Task::none()
             }
@@ -3058,6 +3090,9 @@ impl App {
             }),
             Message::FixTries(step) => self.edit_project(|p| {
                 p.max_fix = (p.max_fix as i32 + step).clamp(0, 10) as u32;
+            }),
+            Message::ReportEvery(step) => self.edit_project(|p| {
+                p.report_minutes = (p.report_minutes as i32 + step * 5).clamp(0, 240) as u32;
             }),
             Message::ChiefCheck(step) => self.edit_project(|p| {
                 p.chief_check_minutes = (p.chief_check_minutes as i32 + step).clamp(0, 120) as u32;
@@ -6550,6 +6585,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_running: 5,
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
+        report_minutes: crate::digest::DEFAULT_REPORT_MINUTES,
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
         // The orchestrator sets them up from the first prompt.
         columns: Vec::new(),

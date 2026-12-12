@@ -171,3 +171,149 @@ pub fn update_all(projects: &[Project], since: u64, old: Vec<(u64, Digest)>) -> 
     }
     out
 }
+
+// ---- the periodic progress report (#62) ----
+//
+// Built by the app from board facts with `build`; it never asks an agent, so
+// a report costs no tokens, and it never starts, restarts or messages any
+// agent. A stop or cancel by the user is therefore never undone by it.
+
+/// The default minutes between reports. 0 turns them off.
+pub const DEFAULT_REPORT_MINUTES: u32 = 60;
+/// After a report, a milestone (a merge) may report again only after this
+/// many seconds, so a batch of merges makes one report.
+pub const MILESTONE_GAP: u64 = 5 * 60;
+
+pub fn default_report_minutes() -> u32 {
+    DEFAULT_REPORT_MINUTES
+}
+
+/// What the app knows about a project when it asks "report now?".
+#[derive(Clone, Copy, Debug)]
+pub struct Facts {
+    pub autopilot: bool,
+    pub minutes: u32,
+    /// Unix seconds of the last report. 0: none yet.
+    pub last: u64,
+    /// Some agent of the project is working.
+    pub running: bool,
+    /// Something changed on the board after `last`.
+    pub changed: bool,
+    /// A card was merged after `last`.
+    pub milestone: bool,
+}
+
+/// Should a progress report be made now? Pure: no clock, no timer.
+pub fn should_report(f: Facts, now: u64) -> bool {
+    if !f.autopilot || f.minutes == 0 || !f.running || !f.changed || f.last == 0 {
+        return false;
+    }
+    let gap = now.saturating_sub(f.last);
+    let every = u64::from(f.minutes) * 60;
+    gap >= every || (f.milestone && gap >= MILESTONE_GAP.min(every))
+}
+
+/// True when any agent of `project` is working now.
+pub fn running(project: &Project) -> bool {
+    project.agents.iter().any(|a| a.busy)
+}
+
+/// The report of `project` since `since`, if one is due.
+pub fn report(project: &Project, minutes: u32, since: u64, now: u64) -> Option<Digest> {
+    let digest = build(project, since);
+    let facts = Facts {
+        autopilot: project.mode == crate::model::Mode::Autopilot,
+        minutes,
+        last: since,
+        running: running(project),
+        changed: digest.is_some(),
+        milestone: digest
+            .as_ref()
+            .is_some_and(|d| d.lines.iter().any(|l| l.mark == Mark::Done)),
+    };
+    if should_report(facts, now) {
+        digest
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    fn facts() -> Facts {
+        Facts {
+            autopilot: true,
+            minutes: 60,
+            last: 1000,
+            running: true,
+            changed: true,
+            milestone: false,
+        }
+    }
+
+    #[test]
+    fn reports_after_the_interval() {
+        assert!(!should_report(facts(), 1000 + 3599));
+        assert!(should_report(facts(), 1000 + 3600));
+    }
+
+    #[test]
+    fn only_in_autopilot() {
+        let f = Facts {
+            autopilot: false,
+            ..facts()
+        };
+        assert!(!should_report(f, 1000 + 99_999));
+    }
+
+    #[test]
+    fn zero_minutes_is_off() {
+        let f = Facts {
+            minutes: 0,
+            ..facts()
+        };
+        assert!(!should_report(f, 1000 + 99_999));
+    }
+
+    #[test]
+    fn nothing_running_or_nothing_changed_is_quiet() {
+        let f = Facts {
+            running: false,
+            ..facts()
+        };
+        assert!(!should_report(f, 1000 + 99_999));
+        let f = Facts {
+            changed: false,
+            ..facts()
+        };
+        assert!(!should_report(f, 1000 + 99_999));
+    }
+
+    #[test]
+    fn never_reports_before_a_start_time() {
+        let f = Facts { last: 0, ..facts() };
+        assert!(!should_report(f, 99_999));
+    }
+
+    #[test]
+    fn a_milestone_reports_early_but_not_at_once() {
+        let f = Facts {
+            milestone: true,
+            ..facts()
+        };
+        assert!(!should_report(f, 1000 + MILESTONE_GAP - 1));
+        assert!(should_report(f, 1000 + MILESTONE_GAP));
+    }
+
+    #[test]
+    fn a_short_interval_wins_over_the_milestone_gap() {
+        let f = Facts {
+            milestone: true,
+            minutes: 1,
+            ..facts()
+        };
+        assert!(should_report(f, 1000 + 60));
+    }
+}

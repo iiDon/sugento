@@ -3489,3 +3489,62 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
     keys = keys.redraw(swapped);
     assert_eq!(keys.stops().1, None);
 }
+
+// ---- the progress report (#62) ----
+
+#[test]
+fn progress_report_shows_in_general_and_dismiss_clears_it() {
+    let mut app = digest_app(LONG_AGO);
+    app.state.projects[0].mode = model::Mode::Autopilot;
+    app.state.projects[0].agents[0].busy = true;
+    let key = app.state.projects[0].key;
+    // The last report was long ago; the first call only starts counting.
+    app.progress_reports();
+    assert!(app.reports.is_empty());
+    app.report_at = vec![(key, LONG_AGO)];
+    app.progress_reports();
+    assert_eq!(app.reports.len(), 1);
+    // Nothing changed since: no second report, and no agent was started.
+    let before = app.reports.clone();
+    app.progress_reports();
+    assert_eq!(app.reports, before);
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1600.0, 1000.0),
+        app.view(),
+    );
+    assert!(screen.find("Progress report").is_ok());
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join("report-general"))
+            .expect("save the image");
+    }
+    drop(screen);
+    interact(&mut app, |screen| {
+        screen.click("Dismiss").expect("the button");
+    });
+    assert!(app.reports.is_empty());
+}
+
+#[test]
+fn progress_report_is_quiet_in_ask_me_mode() {
+    let mut app = digest_app(LONG_AGO);
+    app.state.projects[0].mode = model::Mode::AskMe;
+    app.state.projects[0].agents[0].busy = true;
+    let key = app.state.projects[0].key;
+    app.report_at = vec![(key, LONG_AGO)];
+    app.progress_reports();
+    assert!(app.reports.is_empty());
+}
+
+#[test]
+fn progress_report_interval_is_a_setting() {
+    let mut app = chief_app();
+    assert_eq!(app.state.projects[0].report_minutes, 60);
+    let _ = app.update(Message::ReportEvery(-1));
+    assert_eq!(app.state.projects[0].report_minutes, 55);
+    for _ in 0..20 {
+        let _ = app.update(Message::ReportEvery(-1));
+    }
+    assert_eq!(app.state.projects[0].report_minutes, 0);
+}

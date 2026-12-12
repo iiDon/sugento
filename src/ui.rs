@@ -5539,6 +5539,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     .into(),
             ),
             setting(
+                "Progress report to you",
+                "In Autopilot, a short report on General every this many minutes while work runs, and after merges. Sugento builds it from the board, so it costs nothing. 0 turns it off.",
+                saved_row(settings, Setting::Report, stepper(project.report_minutes.to_string(), Message::ReportEvery)),
+            ),
+            setting(
                 "Self-fix tries",
                 "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
                 saved_row(settings, Setting::FixTries, stepper(project.max_fix.to_string(), Message::FixTries)),

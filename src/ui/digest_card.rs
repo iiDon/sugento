@@ -5,7 +5,7 @@ use iced::{Center, Color, Fill};
 
 use super::El;
 use crate::Message;
-use crate::digest::Mark;
+use crate::digest::{Digest, Mark};
 use crate::icons::{Icon, icon};
 use crate::model::Project;
 use crate::style::{GREEN, LANE, MUTED, ORANGE, RED, TEXT, bold, ghost, mix, panel};
@@ -19,18 +19,31 @@ fn look(mark: Mark) -> (Icon, Color) {
     }
 }
 
-/// The card, or nothing: when it is not General, or nothing changed.
+/// The cards, or nothing: when it is not General, or nothing changed. The
+/// progress report comes first, then the away digest.
 pub fn view<'a>(app: &'a crate::App, project: &'a Project, is_chief: bool) -> El<'a> {
     let shown =
         is_chief && !app.state.old_chat && app.open_thread() == crate::model::Thread::General;
-    let digest = app
-        .digests
-        .iter()
-        .find(|(key, _)| *key == project.key)
-        .map(|(_, digest)| digest);
-    let (true, Some(digest)) = (shown, digest) else {
-        return space::vertical().height(0).into();
+    let find = |list: &'a [(u64, Digest)]| {
+        list.iter()
+            .find(|(key, _)| *key == project.key)
+            .map(|(_, digest)| digest)
     };
+    let mut cards = Column::new();
+    if shown {
+        for (title, digest) in [
+            ("Progress report", find(&app.reports)),
+            ("While you were away", find(&app.digests)),
+        ] {
+            if let Some(digest) = digest {
+                cards = cards.push(card(title, digest));
+            }
+        }
+    }
+    cards.into()
+}
+
+fn card<'a>(title: &'a str, digest: &Digest) -> El<'a> {
     let lines = Column::with_children(digest.shown().into_iter().map(|line| {
         let (which, color) = look(line.mark);
         let label = text(line.text)
@@ -53,10 +66,7 @@ pub fn view<'a>(app: &'a crate::App, project: &'a Project, is_chief: bool) -> El
     }))
     .spacing(3);
     let head = row![
-        text("While you were away")
-            .size(13)
-            .font(bold())
-            .color(TEXT),
+        text(title).size(13).font(bold()).color(TEXT),
         space::horizontal(),
         button(text("Dismiss").size(12).color(MUTED))
             .padding([3, 9])
