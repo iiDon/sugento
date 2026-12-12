@@ -4861,10 +4861,11 @@ impl App {
                         {
                             card.metrics.resent();
                         }
-                    } else if empty && was_resent {
-                        if let Some(agent) = project.agent_mut(id) {
-                            agent.push(Who::System, EMPTY_TWICE);
-                        }
+                    } else if empty
+                        && was_resent
+                        && let Some(agent) = project.agent_mut(id)
+                    {
+                        agent.push(Who::System, EMPTY_TWICE);
                     }
                 }
                 let (mut calls, problems) = actions::parse_calls(&text);
