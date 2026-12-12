@@ -45,14 +45,12 @@ pub fn folder() -> Option<PathBuf> {
 #[cfg(debug_assertions)]
 static EXPLICIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 #[cfg(debug_assertions)]
-#[cfg_attr(test, allow(dead_code))]
 static TEST_ONLY_SWITCH: AtomicBool = AtomicBool::new(false);
 
 /// Called at start-up, before anything else, when the command line has a
 /// test-only switch: from now on `folder()` panics unless the switch passed
 /// its own folder to `use_explicit_test_folder`.
 #[cfg(debug_assertions)]
-#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn enter_test_only_switch() {
     TEST_ONLY_SWITCH.store(true, Ordering::SeqCst);
 }

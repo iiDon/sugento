@@ -5,15 +5,35 @@
 
 use std::path::PathBuf;
 
-/// Every test-only start switch. Any of them puts the data folder under the
-/// guard: it must be passed in explicitly (`store::use_explicit_test_folder`)
-/// or `store::folder()` panics. Add new switches here.
-#[cfg_attr(test, allow(dead_code))]
-pub const SWITCHES: &[&str] = &["--check-worktree", "--mail-once"];
+/// Every test-only switch is listed here and nowhere else. `run` puts the data
+/// folder under the guard before it calls any of them, so a new switch cannot
+/// skip it: it must pass its own folder to `store::use_explicit_test_folder`,
+/// or `store::folder()` panics.
+type Handler = fn(&[String]) -> Option<i32>;
 
-/// Returns the exit code when the switch was given (and has been handled).
-/// 0 only when the add and the keep check both worked.
+const SWITCHES: &[(&str, Handler)] = &[
+    ("--check-worktree", check_worktree),
+    ("--guard-probe", guard_probe),
+];
+
+/// Returns the exit code when a switch was given (and has been handled).
 pub fn run(args: &[String]) -> Option<i32> {
+    let (_, handler) = SWITCHES
+        .iter()
+        .find(|(name, _)| args.iter().any(|a| a == name))?;
+    crate::store::enter_test_only_switch();
+    handler(args)
+}
+
+/// Test helper for the guard: a switch that forgets to pass its own folder and
+/// reads the data folder. It must panic, never return a folder.
+fn guard_probe(_args: &[String]) -> Option<i32> {
+    let _ = crate::store::folder();
+    Some(0)
+}
+
+/// 0 only when the add and the keep check both worked.
+fn check_worktree(args: &[String]) -> Option<i32> {
     let at = args.iter().position(|a| a == "--check-worktree")?;
     let Some(repo) = args.get(at + 1).map(PathBuf::from) else {
         println!("check-worktree: error: give a repo folder");
