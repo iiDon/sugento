@@ -612,7 +612,7 @@ impl App {
             for agent in &self.state.projects[pi].agents {
                 let key = (pi, agent.id);
                 if let Some(turn) = self.turns.get(&key)
-                    && let Some(total) = turn.tree.cpu_time()
+                    && let Some(total) = self.watched_tree(key, turn).cpu_time()
                 {
                     self.watch.cpu(key, turn.number, total, now);
                 }

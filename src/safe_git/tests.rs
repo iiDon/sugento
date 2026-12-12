@@ -906,7 +906,7 @@ fn only_this_folder_starts_git_or_gh() {
                 "main.rs",
                 "runner/leftovers.rs",
                 // Test only: starts this test binary as the fake Claude.
-                "session.rs",
+                "session/tests.rs",
                 "mcp/tests.rs",
                 "add_repo.rs",
             ];

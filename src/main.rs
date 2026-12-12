@@ -4342,6 +4342,15 @@ impl App {
         }
     }
 
+    /// The process tree whose CPU shows a turn is alive: the live session's
+    /// when the turn runs in one (the turn's own tree is empty then).
+    pub(crate) fn watched_tree(&self, key: (usize, AgentId), turn: &Turn) -> Tree {
+        match self.lives.get(&key) {
+            Some(live) if !live.is_over() => live.tree(),
+            _ => turn.tree.clone(),
+        }
+    }
+
     /// The stopped processes of an agent that have not ended yet.
     fn ending_of(&self, pi: usize, id: AgentId) -> Vec<Tree> {
         self.ending
@@ -4355,7 +4364,11 @@ impl App {
     /// so no agent counts as stopped by the user.
     fn halt_all(&mut self) {
         self.closing = true;
-        let running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
+        // Idle live processes too: nothing stays open after the app.
+        let mut running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
+        running.extend(self.lives.keys().copied());
+        running.sort_unstable_by_key(|(pi, id)| (*pi, *id));
+        running.dedup();
         for (pi, id) in running {
             self.halt(pi, id, Halt::App);
         }
@@ -8677,6 +8690,50 @@ pub(crate) mod tests {
     fn said_empty_twice(app: &App, id: AgentId) -> bool {
         let agent = app.state.projects[0].agent(id).unwrap();
         agent.transcript.iter().any(|e| e.text == EMPTY_TWICE)
+    }
+
+    fn live_for(app: &App, id: AgentId) -> session::Live {
+        let agent = app.state.projects[0].agent(id).unwrap();
+        session::Live::new(&TurnRequest {
+            provider: Provider::Claude,
+            model: agent.spec.model.clone(),
+            effort: String::new(),
+            cwd: std::env::temp_dir(),
+            session: None,
+            prompt: String::new(),
+            full_access: false,
+            mcp: None,
+            plugins: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn the_heartbeat_reads_the_live_sessions_tree_for_a_live_turn() {
+        let (mut app, id) = resumed_worker();
+        let key = (0, id);
+        let own = app.turns[&key].tree.clone();
+        assert!(app.watched_tree(key, &app.turns[&key]).same(&own));
+        let live = live_for(&app, id);
+        app.lives.insert(key, live.clone());
+        let watched = app.watched_tree(key, &app.turns[&key]);
+        assert!(watched.same(&live.tree()) && !watched.same(&own));
+        // A closed one is not watched: the turn's own tree is.
+        live.close();
+        assert!(app.watched_tree(key, &app.turns[&key]).same(&own));
+    }
+
+    #[test]
+    fn closing_the_app_stops_idle_live_sessions_too() {
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[]);
+        app.turns.clear();
+        let live = live_for(&app, id);
+        app.lives.insert((0, id), live.clone());
+        app.halt_all();
+        assert!(app.lives.is_empty());
+        assert!(live.is_over());
+        // The app's own reason: nobody counts as stopped by the user.
+        assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
     }
 
     #[test]
