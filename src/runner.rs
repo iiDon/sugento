@@ -1104,6 +1104,9 @@ mod tests {
         let repos = [crate::model::Repo {
             name: "r".to_owned(),
             path: repo.clone(),
+            seed_folders: Vec::new(),
+            seed_off: false,
+            seed_from_workers: false,
             max_workers: 0,
             github: None,
             mcp_approved: None,
