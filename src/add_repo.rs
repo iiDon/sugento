@@ -263,7 +263,16 @@ pub fn real_gh() -> Gh {
     std::sync::Arc::new(|folder, args| {
         // `gh` starts git for `--push`: it gets the same hardened environment
         // (the user's own credential helpers still work).
-        let mut command = tokio::process::Command::from(crate::safe_git::gh(folder));
+        // Only the call that makes the repo may run in a folder that has no
+        // recorded GitHub repo.
+        let creates =
+            args.first().is_some_and(|a| a == "repo") && args.get(1).is_some_and(|a| a == "create");
+        let base = if creates {
+            crate::safe_git::gh_for_create(folder)
+        } else {
+            crate::safe_git::gh(folder)
+        };
+        let mut command = tokio::process::Command::from(base);
         command.args(args);
         run_limited(command, GH_WAIT)
     })
