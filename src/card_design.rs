@@ -650,4 +650,27 @@ mod tests {
         assert_eq!(card.design.steps, [step("a")]);
         assert_eq!(card.design.status_line, "");
     }
+
+    #[test]
+    fn a_working_card_never_looks_stuck() {
+        let t = team();
+        let mut card = t.project.cards[0].clone();
+        let mut agent = t.project.agent(t.worker).unwrap().clone();
+        card.design.steps.clear();
+        card.merged = false;
+        card.closed = false;
+        agent.busy = true;
+        agent.stopped_by_user = false;
+        agent.heard = 1000;
+        // With steps: the card says which step it is on.
+        card.design.steps = vec![step("Reading the code"), step("Building")];
+        card.design.steps[0].state = StepState::Doing;
+        assert_eq!(current(&card.design.steps), "Step 1 of 2: Reading the code");
+        // Without steps: the latest activity is shown.
+        agent.activity = "Edited ui.rs".to_owned();
+        assert_eq!(activity(&agent).as_deref(), Some("Edited ui.rs"));
+        // Before 10 quiet minutes nothing is said; after, it says so.
+        assert_eq!(quiet_for(&card, &agent, 1000 + QUIET_AFTER - 1), None);
+        assert!(quiet_for(&card, &agent, 1000 + QUIET_AFTER).is_some());
+    }
 }
