@@ -40,6 +40,7 @@ mod review;
 mod roles;
 mod runner;
 mod safe_git;
+mod seed;
 mod select;
 mod session;
 mod setup;
@@ -736,6 +737,10 @@ pub enum Message {
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once.
     RepoWorkers(usize, i32),
+    /// Switch copying build folders into new worker folders, for one repo.
+    RepoSeed(usize),
+    /// Also seed from other worker folders, for one repo.
+    RepoSeedWorkers(usize),
     FixTries(i32),
     /// The progress report interval, in steps of 5 minutes.
     ReportEvery(i32),
@@ -2471,7 +2476,9 @@ impl App {
         }
         // "Saved" shows beside the control that saved, and only after it did.
         let mark = match &message {
-            Message::RepoWorkers(index, _) => self.repo_path(*index).map(Saved::Repo),
+            Message::RepoWorkers(index, _)
+            | Message::RepoSeed(index)
+            | Message::RepoSeedWorkers(index) => self.repo_path(*index).map(Saved::Repo),
             _ => saved_by(
                 &message,
                 self.settings.as_ref().is_some_and(|s| s.confirm_reset),
@@ -3475,6 +3482,16 @@ impl App {
             Message::RepoWorkers(index, step) => self.edit_project(|p| {
                 if let Some(repo) = p.repos.get_mut(index) {
                     repo.max_workers = (repo.max_workers as i32 + step).clamp(0, 20) as usize;
+                }
+            }),
+            Message::RepoSeedWorkers(index) => self.edit_project(|p| {
+                if let Some(repo) = p.repos.get_mut(index) {
+                    repo.seed_from_workers = !repo.seed_from_workers;
+                }
+            }),
+            Message::RepoSeed(index) => self.edit_project(|p| {
+                if let Some(repo) = p.repos.get_mut(index) {
+                    repo.seed_off = !repo.seed_off;
                 }
             }),
             Message::FixTries(step) => self.edit_project(|p| {
@@ -5077,10 +5094,17 @@ impl App {
             .iter()
             .find(|c| c.worker == id)
             .and_then(|card| {
-                let repo = project.repos.get(card.repo)?.path.clone();
-                Some((card.id, repo, card.worktree.clone(), card.branch.clone()))
+                let repo = project.repos.get(card.repo)?;
+                let seed = seed::Job::for_repo(repo, project.full_access);
+                Some((
+                    card.id,
+                    repo.path.clone(),
+                    card.worktree.clone(),
+                    card.branch.clone(),
+                    seed,
+                ))
             });
-        let Some((card, repo, worktree, branch)) = folder else {
+        let Some((card, repo, worktree, branch, seed)) = folder else {
             return Task::none();
         };
         if let Some(agent) = project.agent_mut(id) {
@@ -5088,7 +5112,7 @@ impl App {
         }
         queue::reopen(project, card);
         let task = Task::perform(
-            github::add_worktree(repo, worktree, branch),
+            github::add_worktree(repo, worktree, branch, seed),
             move |result| Message::Worktree(pi, card, result),
         );
         Task::batch([task, self.after_change(pi)])
@@ -7044,6 +7068,8 @@ impl App {
         let tidy = Box::new(tidy);
         Task::future(async move {
             runner::tree::ended(earlier).await;
+            // A copy still running for this folder ends first.
+            seed::cancel_and_wait(&tidy.worktree).await;
             Message::TidyReady(pi, card_id, tidy)
         })
     }
@@ -7273,6 +7299,9 @@ fn build_project(form: &Form) -> Result<Project, String> {
             claude_approved: Default::default(),
             name: repo_name,
             path,
+            seed_folders: Vec::new(),
+            seed_off: false,
+            seed_from_workers: false,
             max_workers: 0,
             github: None,
         };
@@ -7364,6 +7393,9 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         claude_approved: Default::default(),
         name,
         path,
+        seed_folders: Vec::new(),
+        seed_off: false,
+        seed_from_workers: false,
         max_workers: 0,
         github: None,
     };
@@ -8050,8 +8082,9 @@ fn spawn_worker(
         lead,
         &format!("Started `{name}` for \"{title}\" on branch `{branch}`."),
     );
+    let seed = seed::Job::for_repo(&repo_info, project.full_access);
     Task::perform(
-        github::add_worktree(repo_info.path, worktree, branch),
+        github::add_worktree(repo_info.path, worktree, branch, seed),
         move |result| Message::Worktree(pi, card_id, result),
     )
 }
@@ -8166,6 +8199,9 @@ pub(crate) mod tests {
         let repo = |name: &str, path: &Path| Repo {
             name: name.to_owned(),
             path: path.to_path_buf(),
+            seed_folders: Vec::new(),
+            seed_off: false,
+            seed_from_workers: false,
             max_workers: 0,
             mcp_approved: None,
             claude_approved: Default::default(),

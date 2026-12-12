@@ -370,6 +370,9 @@ pub fn state() -> State {
                 github: None,
                 name: (*name).to_owned(),
                 path: PathBuf::from(format!("C:/code/acme/{name}")),
+                seed_folders: Vec::new(),
+                seed_off: false,
+                seed_from_workers: false,
                 max_workers: match *name {
                     "web" => 5,
                     "api" => 3,

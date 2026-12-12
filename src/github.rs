@@ -42,7 +42,15 @@ async fn finish(program: &str, mut command: Command, args: &[&str]) -> Result<St
 }
 
 /// Makes a separate folder for one branch, so a worker has its own copy.
-pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> Result<(), String> {
+///
+/// A new folder is then seeded with `seed` (repo-relative build folders, see
+/// `seed.rs`). That is bounded by a timeout and never makes this fail.
+pub async fn add_worktree(
+    repo: PathBuf,
+    worktree: PathBuf,
+    branch: String,
+    seed: crate::seed::Job,
+) -> Result<(), String> {
     if worktree.exists() {
         return Ok(());
     }
@@ -71,7 +79,36 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
             None => error,
         });
     }
+    // The worker starts now; the copy runs on its own, in the background.
+    if !seed.folders.is_empty() {
+        let active = crate::seed::register(&worktree);
+        tokio::spawn(seed_new_folder(repo, worktree, seed, active));
+    }
     Ok(())
+}
+
+/// Copies the build folders into a folder that was just made, in the
+/// background (see `seed.rs`). One log line per folder; a problem here never
+/// stops the worker.
+async fn seed_new_folder(
+    repo: PathBuf,
+    worktree: PathBuf,
+    seed: crate::seed::Job,
+    active: std::sync::Arc<crate::seed::Active>,
+) {
+    let mut checked = Vec::new();
+    for rel in seed.folders {
+        if active.is_cancelled() {
+            break;
+        }
+        // `check-ignore` says yes (exit 0) only for a path git ignores.
+        let ignored = run_git(&repo, &["check-ignore", "-q", "--", &format!("{rel}/")])
+            .await
+            .is_ok();
+        checked.push((rel, ignored));
+    }
+    let env = crate::seed::Env::real();
+    crate::seed::start(repo, worktree, checked, seed.from_workers, env, active);
 }
 
 /// Takes away a worktree this call just made (no files in it yet). When git
