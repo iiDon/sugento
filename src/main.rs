@@ -826,6 +826,8 @@ pub struct App {
     pub thread_project: u64,
     /// The away digest of each project, by project key, until dismissed.
     pub digests: Vec<(u64, digest::Digest)>,
+    /// When `last_active` was last written to the saved state.
+    active_saved: u64,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
@@ -1003,6 +1005,7 @@ impl App {
             thread: Default::default(),
             thread_project: 0,
             digests: Vec::new(),
+            active_saved: model::now(),
             escaped: None,
             images: Vec::new(),
             sent_thumbs: Default::default(),
@@ -1999,6 +2002,7 @@ impl App {
                     let card = &mut project.cards[index];
                     let worker = card.worker;
                     card.merged = true;
+                    card.merged_at = now;
                     card.kind = Kind::Shipped;
                     card.label = "Merged".to_owned();
                     card.updated = now;
@@ -2060,6 +2064,7 @@ impl App {
                     last_alert: String::new(),
                     fix_attempts: 0,
                     merged: false,
+                    merged_at: 0,
                     closed: false,
                     reopen_issue: false,
                     review: Default::default(),
@@ -2133,9 +2138,15 @@ impl App {
             return;
         }
         if digest::away(last, now) {
-            self.digests = digest::build_all(&self.state.projects, last);
+            let old = std::mem::take(&mut self.digests);
+            self.digests = digest::update_all(&self.state.projects, last, old);
         }
         self.state.last_active = now;
+        // Saved at most once a minute, so a restart sees a recent time.
+        if now.saturating_sub(self.active_saved) >= 60 {
+            self.active_saved = now;
+            self.save();
+        }
     }
 
     /// Drops typed names and the marker of repos that are no longer open.
@@ -3372,6 +3383,7 @@ impl App {
             Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
                 store::log_exit("clean quit");
+                self.save();
                 self.halt_all();
                 exit_when_ended()
             }
@@ -6089,6 +6101,7 @@ impl App {
         card.merged = true;
         card.needs_user = false;
         card.updated = model::now();
+        card.merged_at = card.updated;
         let (worker, repo, closed) = (card.worker, card.repo, card.closed);
         // Its turn ends below, so closing the app cuts nothing.
         if let Some(agent) = project.agents.iter_mut().find(|a| a.id == worker) {
@@ -6883,6 +6896,7 @@ fn spawn_worker(
         last_alert: String::new(),
         fix_attempts: 0,
         merged: false,
+        merged_at: 0,
         closed: false,
         reopen_issue: false,
         review: Default::default(),

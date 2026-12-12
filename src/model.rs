@@ -650,6 +650,9 @@ pub struct Card {
     /// The pull request was merged. The card stays for the Shipped column.
     #[serde(default)]
     pub merged: bool,
+    /// Unix seconds when it was merged; 0 in files from before this.
+    #[serde(default)]
+    pub merged_at: u64,
     /// Its folder was removed, so it closed itself. `merged` is set too, so it
     /// rests with the finished cards.
     #[serde(default)]
@@ -1669,6 +1672,7 @@ mod lane_tests {
         card.kind = Kind::Working;
         card.marks = Default::default();
         (card.closed, card.merged) = (false, false);
+        card.merged_at = 0;
         assert_eq!(project.column_for(&card).map(|c| c.id), Some(6));
         // With every column of the kind hidden, the card still shows.
         project.columns[5].shown = false;

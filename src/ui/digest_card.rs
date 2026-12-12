@@ -15,6 +15,7 @@ fn look(mark: Mark) -> (Icon, Color) {
         Mark::Done => (Icon::CheckCircle, GREEN),
         Mark::Waiting => (Icon::User, ORANGE),
         Mark::Failed => (Icon::Alert, RED),
+        Mark::More => (Icon::Chat, MUTED),
     }
 }
 
@@ -30,9 +31,9 @@ pub fn view<'a>(app: &'a crate::App, project: &'a Project, is_chief: bool) -> El
     let (true, Some(digest)) = (shown, digest) else {
         return space::vertical().height(0).into();
     };
-    let lines = Column::with_children(digest.lines.iter().map(|line| {
+    let lines = Column::with_children(digest.shown().into_iter().map(|line| {
         let (which, color) = look(line.mark);
-        let label = text(line.text.as_str())
+        let label = text(line.text)
             .size(12)
             .color(TEXT)
             .width(Fill)
