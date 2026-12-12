@@ -6530,14 +6530,13 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         max_workers: 0,
         github: None,
     };
-    // An existing clone is recorded and pinned now. A repo that was just
-    // made has no remote yet: it is recorded as having none, but not pinned,
-    // so `gh repo create` can run; it is pinned when it is published.
-    let slug = safe_git::origin_slug(&repo.path);
-    repo.github = Some(slug.clone().unwrap_or_default());
-    if slug.is_some() {
-        pin_repo(&mut repo);
-    }
+    // The repo is recorded and pinned now, also when it has no GitHub repo
+    // (one that was just made, or a local one): its `gh` calls are refused,
+    // so an origin an agent adds later is not acted on in this session. Only
+    // the app's own `gh repo create` is let through (`safe_git::gh_for_create`);
+    // after a good publish `record_github` pins `owner/name`.
+    repo.github = Some(safe_git::origin_slug(&repo.path).unwrap_or_default());
+    pin_repo(&mut repo);
     project.repos.push(repo);
     (id, lead)
 }
@@ -7329,6 +7328,40 @@ pub(crate) mod tests {
                 .get_args()
                 .any(|a| a.to_string_lossy().contains("refused"))
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A repo the app just made is recorded as having no GitHub repo and
+    /// pinned at once: an origin an agent adds in the same session does not
+    /// make `gh` act on it. Control: the app's own `gh repo create` is not
+    /// refused there.
+    #[test]
+    fn a_new_local_repo_refuses_gh_at_once_even_after_an_origin_is_added() {
+        let root = std::env::temp_dir().join(format!("sugento-fresh-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("fresh");
+        std::fs::create_dir_all(&folder).unwrap();
+        plain_git(&folder, &["init", "-q"]);
+        let mut project = demo::state().projects.remove(0);
+        let _ = attach_repo(&mut project, "fresh".to_owned(), folder.clone());
+        assert_eq!(project.repos.last().unwrap().github.as_deref(), Some(""));
+        let refused = |c: &std::process::Command| {
+            c.get_args()
+                .any(|a| a.to_string_lossy().contains("refused"))
+        };
+        assert!(refused(&safe_git::gh(&folder)));
+        // An agent adds a hostile origin; still refused in this session.
+        plain_git(
+            &folder,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/victim/repo.git",
+            ],
+        );
+        assert!(refused(&safe_git::gh(&folder)));
+        // Control: the app's own `gh repo create` is let through.
+        assert!(!refused(&safe_git::gh_for_create(&folder)));
         let _ = std::fs::remove_dir_all(root);
     }
 

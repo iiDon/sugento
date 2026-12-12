@@ -1052,6 +1052,12 @@ fn github_slug(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
+/// The `gh` for the app's own `gh repo create` in a folder that has no GitHub
+/// repo yet: not pinned and not refused, because the call makes the repo.
+pub fn gh_for_create(folder: &Path) -> Command {
+    gh_with(user(), &hooks_dir(), folder)
+}
+
 /// A `gh` command with the same environment, because `gh` runs git itself.
 pub fn gh(folder: &Path) -> Command {
     let pinned = pins().lock().ok().and_then(|map| map.get(folder).cloned());
