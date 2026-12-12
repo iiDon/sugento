@@ -980,6 +980,11 @@ pub struct App {
     pub checked: bool,
     /// Why the last update did not work.
     pub update_error: Option<String>,
+    /// The last look for a release by hand failed (not the install).
+    pub check_failed: bool,
+    /// When a look by hand came back: its result shows by the refresh
+    /// button for a few seconds.
+    pub check_result_at: Option<Instant>,
     /// How full each subscription is, as last read.
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
@@ -1144,6 +1149,8 @@ impl App {
             checking: false,
             checked: false,
             update_error: None,
+            check_failed: false,
+            check_result_at: None,
             last_frame: Instant::now(),
             model_search: String::new(),
             cancel_ask: None,
@@ -2462,6 +2469,12 @@ impl App {
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
+                if self
+                    .check_result_at
+                    .is_some_and(|at| at.elapsed() > Duration::from_secs(5))
+                {
+                    self.check_result_at = None;
+                }
                 self.births.retain(|birth| birth.at.elapsed() < BIRTH);
                 if !self.sliding() {
                     self.last_frame = Instant::now();
@@ -2727,7 +2740,8 @@ impl App {
             }
             Message::RefreshAll => Task::batch([
                 Task::done(Message::PollGithub),
-                Task::done(Message::CheckUpdate),
+                // At once, so the button shows it is checking in this frame.
+                self.update(Message::CheckUpdate),
                 if self.page == Page::Plan {
                     Task::done(Message::RefreshPlan)
                 } else {
@@ -2740,6 +2754,8 @@ impl App {
                 }
                 self.checking = true;
                 self.checked = false;
+                self.check_failed = false;
+                self.check_result_at = None;
                 self.update_error = None;
                 Task::perform(
                     async {
@@ -2759,8 +2775,14 @@ impl App {
                         self.update_error = None;
                         self.update = release;
                     }
-                    Err(error) if self.checking => self.update_error = Some(error),
+                    Err(error) if self.checking => {
+                        self.update_error = Some(error);
+                        self.check_failed = true;
+                    }
                     Err(_) => {}
+                }
+                if self.checking {
+                    self.check_result_at = Some(Instant::now());
                 }
                 self.checking = false;
                 Task::none()
