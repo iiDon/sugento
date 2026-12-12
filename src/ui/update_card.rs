@@ -1,6 +1,7 @@
 //! The orchestrator's status report as one compact card in the chat.
 
-use iced::widget::{Column, button, column, container, row, space, text};
+use crate::focus::button;
+use iced::widget::{Column, column, container, row, space, text};
 use iced::{Center, Color, Fill};
 
 use super::{El, byline, copy_button};

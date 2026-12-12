@@ -4,9 +4,10 @@
 //! Enter sends (while the agent works, that steers it), Shift+Enter starts a
 //! new line, Up and Down bring back what was said before, Escape twice stops.
 
+use crate::focus::button;
 use iced::keyboard::{Key, key::Named};
 use iced::widget::text_editor::{Binding, Content, KeyPress};
-use iced::widget::{Row, button, center, column, container, image, row, space, text};
+use iced::widget::{Row, center, column, container, image, row, space, text};
 use iced::{Center, Color, Fill};
 
 use crate::icons::{Icon, icon};

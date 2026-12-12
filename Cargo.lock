@@ -3650,6 +3650,7 @@ dependencies = [
  "dirs",
  "getrandom 0.4.4",
  "iced",
+ "iced_runtime",
  "iced_test",
  "libc",
  "png 0.18.1",

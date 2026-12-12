@@ -1,8 +1,9 @@
 //! Everything drawn on screen: the project list, the map with its boards,
 //! the chat, the card popup, the settings page and the new-project form.
 
+use crate::focus::button;
 use iced::widget::{
-    Column, Row, Space, button, canvas, center, column, container, mouse_area, opaque, row, rule,
+    Column, Row, Space, canvas, center, column, container, mouse_area, opaque, row, rule,
     scrollable, space, stack, text, text_input,
 };
 use iced::{Center, Color, Element, Fill, Length, Padding};

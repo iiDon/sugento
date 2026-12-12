@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use iced::widget::{Row, button, column, container, scrollable, text, tooltip};
+use crate::focus::button;
+use iced::widget::{Row, column, container, scrollable, text, tooltip};
 use iced::{Background, Border, Center, Color, Fill};
 
 use super::{El, cut_title, offset};

@@ -64,3 +64,5 @@ strip = "symbols"
 # Headless UI tests: builds the real screen, clicks and types in it, and
 # shows no window.
 iced_test = "=0.14.0"
+iced_runtime = "=0.14.0"
+png = "0.18"

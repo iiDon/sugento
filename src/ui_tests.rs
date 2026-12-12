@@ -1792,3 +1792,221 @@ fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
     let agent = app.state.projects[0].agent(chief).unwrap();
     assert_eq!(agent.turn_user_entry, None);
 }
+
+// ---- Keyboard: Tab order, focus ring, Enter/Space on a focused button ----
+
+/// A screen the keyboard can drive. The simulator cannot move focus, so this
+/// builds the same kind of user interface by hand.
+struct Keys<'a> {
+    ui: iced_runtime::UserInterface<'a, Message, iced::Theme, iced::Renderer>,
+    renderer: iced::Renderer,
+    messages: Vec<Message>,
+}
+
+impl<'a> Keys<'a> {
+    fn new(view: iced::Element<'a, Message>) -> Self {
+        use iced::advanced::renderer::Headless;
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+        let ui = iced_runtime::UserInterface::build(
+            view,
+            iced::Size::new(1024.0, 768.0),
+            iced_runtime::user_interface::Cache::default(),
+            &mut renderer,
+        );
+        Keys {
+            ui,
+            renderer,
+            messages: Vec::new(),
+        }
+    }
+
+    /// What Message::Tab does in the real window: the focus operation runs
+    /// until it has no follow-up step.
+    fn tab(&mut self, back: bool) {
+        use iced::advanced::widget::Operation;
+        use iced::advanced::widget::operation::{Outcome, focusable};
+        let mut op: Box<dyn Operation<()>> = if back {
+            Box::new(focusable::focus_previous())
+        } else {
+            Box::new(focusable::focus_next())
+        };
+        loop {
+            self.ui.operate(&self.renderer, op.as_mut());
+            match op.finish() {
+                Outcome::Chain(next) => op = next,
+                _ => break,
+            }
+        }
+    }
+
+    fn key(&mut self, key: Named) {
+        let events: Vec<iced::Event> =
+            iced_test::simulator::tap_key(Key::Named(key), None).collect();
+        self.ui.update(
+            &events,
+            iced::mouse::Cursor::Unavailable,
+            &mut self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut self.messages,
+        );
+    }
+
+    /// Which stops (in Tab order) there are, and which one holds the focus.
+    fn stops(&mut self) -> (usize, Option<usize>) {
+        use iced::advanced::widget::{Id, Operation, operation::Focusable};
+        #[derive(Default)]
+        struct Probe {
+            total: usize,
+            at: Option<usize>,
+        }
+        impl Operation for Probe {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, _: iced::Rectangle, state: &mut dyn Focusable) {
+                if state.is_focused() {
+                    self.at = Some(self.total);
+                }
+                self.total += 1;
+            }
+        }
+        let mut probe = Probe::default();
+        self.ui.operate(&self.renderer, &mut probe);
+        (probe.total, probe.at)
+    }
+}
+
+#[test]
+fn tab_walks_the_buttons_of_the_board_and_back() {
+    let app = demo_app();
+    let mut keys = Keys::new(app.view());
+    let (total, at) = keys.stops();
+    assert!(total >= 5, "the board has few stops: {total}");
+    assert_eq!(at, None, "nothing is focused until Tab");
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0));
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(1));
+    keys.tab(true);
+    assert_eq!(keys.stops().1, Some(0));
+    // Back from the first stop leaves the ring; one more goes to the last.
+    keys.tab(true);
+    assert_eq!(keys.stops().1, None);
+    keys.tab(true);
+    assert_eq!(keys.stops().1, Some(total - 1));
+}
+
+#[test]
+fn enter_and_space_press_only_the_focused_button() {
+    use crate::focus::button;
+    let view = || -> iced::Element<'static, Message> {
+        iced::widget::column![
+            button("A").on_press(Message::FitBoard),
+            button("B").on_press(Message::ToggleMotion),
+            button("C"),
+        ]
+        .into()
+    };
+    let mut keys = Keys::new(view());
+    keys.key(Named::Enter);
+    assert!(keys.messages.is_empty(), "no focus, no press");
+    // C has no action, so it is not a stop.
+    assert_eq!(keys.stops().0, 2);
+    keys.tab(false);
+    keys.tab(false);
+    keys.key(Named::Enter);
+    keys.key(Named::Space);
+    assert_eq!(keys.messages.len(), 2);
+    assert!(
+        keys.messages
+            .iter()
+            .all(|m| matches!(m, Message::ToggleMotion))
+    );
+}
+
+#[test]
+fn a_click_drops_the_keyboard_focus_ring() {
+    use crate::focus::button;
+    let mut keys = Keys::new(button("A").on_press(Message::FitBoard).into());
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0));
+    let events = [iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+        iced::mouse::Button::Left,
+    ))];
+    keys.ui.update(
+        &events,
+        iced::mouse::Cursor::Unavailable,
+        &mut keys.renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut keys.messages,
+    );
+    assert_eq!(keys.stops().1, None);
+}
+
+#[test]
+fn tab_message_moves_focus_and_is_allowed_in_the_demo() {
+    let mut app = demo_app();
+    app.demo = true;
+    assert_eq!(app.update(Message::Tab(false)).units(), 1);
+    assert_eq!(app.update(Message::Tab(true)).units(), 1);
+}
+
+impl Keys<'_> {
+    /// Saves what the screen looks like now, as a PNG in `dir`.
+    fn save(&mut self, dir: &str, name: &str) {
+        use iced::advanced::renderer::Headless;
+        use iced::theme::Base;
+        let theme = crate::style::theme();
+        let base = theme.base();
+        self.ui.draw(
+            &mut self.renderer,
+            &theme,
+            &iced::advanced::renderer::Style {
+                text_color: base.text_color,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+        let size = iced::Size::new(2048u32, 1536u32);
+        let rgba = self.renderer.screenshot(size, 2.0, base.background_color);
+        let file = std::fs::File::create(std::path::Path::new(dir).join(format!("{name}.png")))
+            .expect("create the picture");
+        let mut encoder = png::Encoder::new(file, size.width, size.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&rgba))
+            .expect("write the picture");
+    }
+}
+
+/// Pictures for the pull request, only when SUGENTO_EVIDENCE names a folder:
+/// the focus ring on a toolbar button, on a card, and on the chat box.
+#[test]
+fn focus_ring_pictures() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = demo_app();
+    // Board: Tab to the first stop (a button), then on to a card.
+    let mut keys = Keys::new(app.view());
+    keys.tab(false);
+    keys.save(&dir, "focus-1-button");
+    for _ in 0..6 {
+        keys.tab(false);
+    }
+    keys.save(&dir, "focus-2-card");
+    drop(keys);
+    // Chat: the open agent's box.
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    let mut keys = Keys::new(app.view());
+    // Shift+Tab from nothing goes to the last stop: the chat box.
+    keys.tab(true);
+    keys.save(&dir, "focus-3-chat");
+}
