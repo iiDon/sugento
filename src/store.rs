@@ -14,6 +14,7 @@ use crate::model::{self, State};
 pub fn folder() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(own) = TEST_FOLDER.with(|own| own.borrow().as_ref().map(|own| own.0.clone())) {
+        assert_not_real_folder(&own);
         return Some(own);
     }
     #[cfg(test)]
@@ -63,16 +64,18 @@ fn resolve(path: &Path) -> PathBuf {
 }
 
 /// Says why `folder` must not be written by a test: it is the real `Sugento`
-/// or `Sugento-dev` folder under `config`, or a parent of one.
+/// or `Sugento-dev` folder under `config`, or a parent or a child of one
+/// (links are followed first).
 pub(crate) fn real_folder_problem(folder: &Path, config: &Path) -> Option<String> {
     let norm = |path: &Path| resolve(path).to_string_lossy().to_lowercase();
     let folder_text = norm(folder);
     let folder_path = Path::new(&folder_text);
     for name in ["Sugento", "Sugento-dev"] {
         let real = norm(&config.join(name));
-        if Path::new(&real).starts_with(folder_path) {
+        let real_path = Path::new(&real);
+        if real_path.starts_with(folder_path) || folder_path.starts_with(real_path) {
             return Some(format!(
-                "{} is the real {name} data folder or a parent of it",
+                "{} is the real {name} data folder, a parent or a child of it",
                 folder.display()
             ));
         }
@@ -86,7 +89,12 @@ pub(crate) fn assert_not_real_folder(folder: &Path) {
     let Some(config) = dirs::config_dir() else {
         return;
     };
-    if let Some(problem) = real_folder_problem(folder, &config) {
+    assert_not_real_in(folder, &config);
+}
+
+/// Like `assert_not_real_folder`, with the config folder given (for tests).
+pub(crate) fn assert_not_real_in(folder: &Path, config: &Path) {
+    if let Some(problem) = real_folder_problem(folder, config) {
         panic!("refusing to use a real data folder: {problem}");
     }
 }
@@ -335,6 +343,53 @@ mod tests {
         assert!(
             real_folder_problem(&std::env::temp_dir().join("sugento-other"), &config).is_none()
         );
+    }
+
+    /// A stand-in config folder; the real ones are never touched.
+    fn stand_in(name: &str) -> PathBuf {
+        let config = temp_folder(&format!("guard-{name}"));
+        std::fs::create_dir_all(config.join("Sugento-dev")).unwrap();
+        config
+    }
+
+    #[test]
+    #[should_panic(expected = "refusing to use a real data folder")]
+    fn guard_panics_on_the_real_folder() {
+        let config = stand_in("real");
+        assert_not_real_in(&config.join("Sugento-dev"), &config);
+    }
+
+    #[test]
+    #[should_panic(expected = "refusing to use a real data folder")]
+    fn guard_panics_on_a_parent() {
+        let config = stand_in("parent");
+        assert_not_real_in(&config, &config);
+    }
+
+    #[test]
+    #[should_panic(expected = "refusing to use a real data folder")]
+    fn guard_panics_on_a_child() {
+        let config = stand_in("child");
+        assert_not_real_in(&config.join("Sugento-dev").join("sub"), &config);
+    }
+
+    #[test]
+    #[should_panic(expected = "refusing to use a real data folder")]
+    fn guard_panics_on_a_link_into_the_real_folder() {
+        let config = stand_in("link");
+        let link = temp_folder("guard-link-from").join("link");
+        let target = config.join("Sugento-dev");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .is_ok_and(|out| out.status.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+        assert!(made, "could not make the link");
+        assert_not_real_in(&link.join("sub"), &config);
     }
 
     /// Fails if a test resolves the real Sugento or Sugento-dev folder.
