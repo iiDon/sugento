@@ -2998,10 +2998,36 @@ fn card_shows_progress_emoji_accent_and_note() {
         snap.matches_image(std::path::Path::new(&dir).join("card-look-open"))
             .expect("save the image");
     }
-    // A narrow window still draws it.
-    let narrow = iced::Size::new(1200.0, 1000.0);
-    let screen = Simulator::with_size(iced::Settings::default(), narrow, app.view());
-    drop(screen);
+    // A narrow window still draws every part whole: the percent, the emoji
+    // with its title, and the note when open.
+    for width in [1200.0, 900.0] {
+        let narrow = iced::Size::new(width, 1000.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), narrow, app.view());
+        assert!(
+            screen.find("Waiting for the build to finish").is_ok(),
+            "{width}"
+        );
+        assert!(screen.find("40%").is_ok(), "{width}");
+    }
+}
+
+/// The bar at its two ends: 0% and 100% both draw with their number.
+#[test]
+fn progress_at_zero_and_one_hundred_draws() {
+    for percent in [0u8, 100] {
+        let mut app = demo_app();
+        app.state.projects[0].cards[0].design.progress = Some(percent);
+        let size = iced::Size::new(2600.0, 1400.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        assert!(screen.find(format!("{percent}%")).is_ok(), "{percent}");
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            if percent == 100 {
+                let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+                snap.matches_image(std::path::Path::new(&dir).join("card-progress-100"))
+                    .expect("save the image");
+            }
+        }
+    }
 }
 
 /// Every limit at its maximum: the card still draws, each link shows its

@@ -74,10 +74,10 @@ impl Verb {
             Action::SetFields { .. } => Self::SetFields,
             Action::SetLinks { .. } => Self::SetLinks,
             Action::SetStatusLine { .. } => Self::SetStatusLine,
-            Action::SetProgress { .. } => Self::SetProgress,
-            Action::SetNote { .. } => Self::SetNote,
-            Action::SetEmoji { .. } => Self::SetEmoji,
-            Action::SetAccent { .. } => Self::SetAccent,
+            Action::SetProgress(..) => Self::SetProgress,
+            Action::SetNote(..) => Self::SetNote,
+            Action::SetEmoji(..) => Self::SetEmoji,
+            Action::SetAccent(..) => Self::SetAccent,
             Action::AddRepo { .. } => Self::AddRepo,
             Action::SetColumns { .. }
             | Action::AddColumn { .. }

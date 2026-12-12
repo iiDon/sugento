@@ -98,11 +98,30 @@ pub struct Link {
 #[serde(rename_all = "snake_case")]
 pub enum Accent {
     Blue,
-    Green,
-    Orange,
-    Red,
     Violet,
     Pink,
+    Teal,
+    Grey,
+}
+
+impl Accent {
+    /// Only colours the app does not use to say how a task is going: red,
+    /// orange and green are left out on purpose.
+    pub const NAMES: &'static str = "blue, violet, pink, teal, grey";
+
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "blue" => Ok(Self::Blue),
+            "violet" => Ok(Self::Violet),
+            "pink" => Ok(Self::Pink),
+            "teal" => Ok(Self::Teal),
+            "grey" | "gray" => Ok(Self::Grey),
+            _ => Err(format!(
+                "The accent must be one of: {}. Red, orange and green show how a task is going, so they are not allowed. Nothing changed.",
+                Self::NAMES
+            )),
+        }
+    }
 }
 
 /// Whether an action only changes the design of a card: its steps or its
@@ -113,10 +132,10 @@ pub fn is_step(action: &Action) -> bool {
         Action::SetSteps { .. }
             | Action::UpdateStep { .. }
             | Action::SetStatusLine { .. }
-            | Action::SetProgress { .. }
-            | Action::SetNote { .. }
-            | Action::SetEmoji { .. }
-            | Action::SetAccent { .. }
+            | Action::SetProgress(..)
+            | Action::SetNote(..)
+            | Action::SetEmoji(..)
+            | Action::SetAccent(..)
             | Action::SetBadges { .. }
             | Action::SetFields { .. }
             | Action::SetLinks { .. }
@@ -134,10 +153,10 @@ pub fn apply(project: &mut Project, from: AgentId, action: &Action) -> Result<()
         Action::SetFields { card, fields } => set_fields(project, from, *card, fields),
         Action::SetLinks { card, links } => set_links(project, from, *card, links),
         Action::SetStatusLine { card, text } => set_status_line(project, from, *card, text),
-        Action::SetProgress { card, percent } => set_progress(project, from, *card, *percent),
-        Action::SetNote { card, text } => set_note(project, from, *card, text),
-        Action::SetEmoji { card, emoji } => set_emoji(project, from, *card, emoji),
-        Action::SetAccent { card, accent } => set_accent(project, from, *card, *accent),
+        Action::SetProgress(a) => set_progress(project, from, a.card, a.percent.as_ref()),
+        Action::SetNote(a) => set_note(project, from, a.card, &a.text),
+        Action::SetEmoji(a) => set_emoji(project, from, a.card, &a.emoji),
+        Action::SetAccent(a) => set_accent(project, from, a.card, a.accent.as_deref()),
         _ => Ok(()),
     }
 }
@@ -299,19 +318,26 @@ pub fn set_status_line(
     Ok(())
 }
 
-/// Sets the percent done of a card. `None` clears the bar.
+/// Sets the percent done of a card. `None` (written as `null`) clears the bar.
 pub fn set_progress(
     project: &mut Project,
     from: AgentId,
     card: Option<u64>,
-    percent: Option<i64>,
+    percent: Option<&serde_json::Value>,
 ) -> Result<(), String> {
     let card = card_for(project, from, card)?;
     let percent = match percent {
         None => None,
-        Some(n) => Some(u8::try_from(n).ok().filter(|n| *n <= 100).ok_or_else(|| {
-            format!("Progress is a number from 0 to 100; you sent {n}. Nothing changed.")
-        })?),
+        Some(sent) => Some(
+            sent.as_i64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| *n <= 100)
+                .ok_or_else(|| {
+                    format!(
+                        "Progress is a whole number from 0 to 100; you sent {sent}. Nothing changed."
+                    )
+                })?,
+        ),
     };
     card.design.progress = percent;
     Ok(())
@@ -357,58 +383,22 @@ pub fn set_accent(
     project: &mut Project,
     from: AgentId,
     card: Option<u64>,
-    accent: Option<Accent>,
+    accent: Option<&str>,
 ) -> Result<(), String> {
-    card_for(project, from, card)?.design.accent = accent;
+    let card = card_for(project, from, card)?;
+    card.design.accent = accent.map(Accent::parse).transpose()?;
     Ok(())
 }
 
-/// Whether the text is one emoji: a picture, a flag, a keycap, or pictures
-/// joined into one, each with an optional colour of skin or text mark.
+/// Whether the text is exactly one emoji, by the Unicode list: a picture, a
+/// flag, a keycap or a joined sequence. Other symbols are not.
 pub fn is_one_emoji(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() || chars.len() > EMOJI_CHARS {
+    if text.is_empty() || text.chars().count() > EMOJI_CHARS {
         return false;
     }
-    let flag = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
-    if chars.len() == 2 && chars.iter().all(|c| flag(*c)) {
-        return true;
-    }
-    // A keycap: 1, then an optional mark, then the keycap sign.
-    if matches!(chars[0], '0'..='9' | '#' | '*') {
-        let rest = &chars[1..];
-        return rest == ['\u{20E3}'] || rest == ['\u{FE0F}', '\u{20E3}'];
-    }
-    let mut i = 0;
-    loop {
-        if i >= chars.len() || !picture(chars[i]) {
-            return false;
-        }
-        i += 1;
-        if i < chars.len() && chars[i] == '\u{FE0F}' {
-            i += 1;
-        }
-        if i < chars.len() && ('\u{1F3FB}'..='\u{1F3FF}').contains(&chars[i]) {
-            i += 1;
-        }
-        match chars.get(i) {
-            None => return true,
-            Some('\u{200D}') => i += 1,
-            Some(_) => return false,
-        }
-    }
-}
-
-/// A character that is drawn as a picture.
-fn picture(c: char) -> bool {
-    matches!(c,
-        '\u{1F300}'..='\u{1F3FA}' | '\u{1F400}'..='\u{1FAFF}'
-        | '\u{1F000}'..='\u{1F1E5}' | '\u{1F200}'..='\u{1F2FF}' | '\u{2600}'..='\u{27BF}'
-        | '\u{2300}'..='\u{23FF}' | '\u{2B00}'..='\u{2BFF}'
-        | '\u{00A9}' | '\u{00AE}' | '\u{203C}' | '\u{2049}' | '\u{2122}'
-        | '\u{2139}' | '\u{2194}'..='\u{21AA}' | '\u{25AA}'..='\u{25FE}'
-        | '\u{2934}' | '\u{2935}' | '\u{3030}' | '\u{303D}'
-        | '\u{3297}' | '\u{3299}')
+    // A picture written without its picture mark is still that picture.
+    emojis::get(text).is_some()
+        || (!text.is_ascii() && emojis::get(&format!("{text}\u{FE0F}")).is_some())
 }
 
 /// Replaces the steps of a card. An empty list removes them.
@@ -746,15 +736,26 @@ mod tests {
 
     #[test]
     fn progress_note_emoji_and_accent_obey_their_limits_and_owner() {
+        use serde_json::json;
         let mut t = team();
         let p = &mut t.project;
         let d = |p: &Project, id| p.cards.iter().find(|c| c.id == id).unwrap().design.clone();
         for ok in [0, 55, 100] {
-            set_progress(p, t.worker, None, Some(ok)).unwrap();
+            set_progress(p, t.worker, None, Some(&json!(ok))).unwrap();
         }
         assert_eq!(d(p, t.card).progress, Some(100));
-        for bad in [-1, 101, 300, i64::MAX] {
-            assert!(set_progress(p, t.worker, None, Some(bad)).is_err());
+        for bad in [
+            json!(-1),
+            json!(101),
+            json!(300),
+            json!(50.5),
+            json!("50"),
+            json!(true),
+        ] {
+            assert!(
+                set_progress(p, t.worker, None, Some(&bad)).is_err(),
+                "{bad}"
+            );
         }
         assert_eq!(d(p, t.card).progress, Some(100));
         set_progress(p, t.worker, None, None).unwrap();
@@ -777,6 +778,7 @@ mod tests {
         ] {
             assert!(is_one_emoji(ok), "{ok}");
         }
+        // Other symbols are not emoji, and neither is more than one.
         for bad in [
             "a",
             "ab",
@@ -788,23 +790,37 @@ mod tests {
             "\u{200D}",
             "🔧\u{200D}",
             "🇸",
+            "☃\u{2B1C}",
+            "\u{2300}",
+            "\u{2B00}",
+            "\u{25AA}\u{25AA}",
+            "\u{2190}",
+            "\u{27C0}",
+            "\u{1F000}\u{1F001}",
         ] {
             assert!(!is_one_emoji(bad), "{bad:?}");
         }
         set_emoji(p, t.worker, None, "🔧").unwrap();
         assert!(set_emoji(p, t.worker, None, "🔧🔧").is_err());
+        assert!(set_emoji(p, t.worker, None, "\u{2300}").is_err());
         assert_eq!(d(p, t.card).emoji, "🔧");
         set_emoji(p, t.worker, None, "").unwrap();
         assert_eq!(d(p, t.card).emoji, "");
 
-        set_accent(p, t.worker, None, Some(Accent::Pink)).unwrap();
+        set_accent(p, t.worker, None, Some("pink")).unwrap();
         assert_eq!(d(p, t.card).accent, Some(Accent::Pink));
-        // A colour outside the list cannot even be read.
-        assert!(serde_json::from_str::<Accent>("\"#ff0000\"").is_err());
-        assert!(serde_json::from_str::<Accent>("\"teal\"").is_err());
+        // Status colours, free colour values and unknown names are refused,
+        // and the message lists what is allowed.
+        for bad in ["red", "orange", "green", "#ff0000", "teal-ish", ""] {
+            let why = set_accent(p, t.worker, None, Some(bad)).unwrap_err();
+            assert!(why.contains(Accent::NAMES), "{why}");
+        }
+        assert_eq!(d(p, t.card).accent, Some(Accent::Pink));
+        set_accent(p, t.worker, None, None).unwrap();
+        assert_eq!(d(p, t.card).accent, None);
 
         // Who may call is the same rule as the other card tools.
-        assert!(set_progress(p, t.other_lead, Some(t.card), Some(5)).is_err());
+        assert!(set_progress(p, t.other_lead, Some(t.card), Some(&json!(5))).is_err());
         assert!(set_note(p, t.other_lead, Some(t.card), "no").is_err());
         assert!(set_emoji(p, t.other_lead, Some(t.card), "🔧").is_err());
         assert!(set_accent(p, t.other_lead, Some(t.card), None).is_err());
@@ -812,6 +828,65 @@ mod tests {
         assert!(set_accent(p, t.chief, Some(t.card), None).is_ok());
         assert!(set_note(p, t.chief, Some(9999), "x").is_err());
         assert!(set_progress(p, 9999, Some(t.card), None).is_err());
+    }
+
+    #[test]
+    fn a_block_with_a_wrong_or_missing_key_is_refused() {
+        let read = |text: &str| serde_json::from_str::<Action>(text);
+        assert!(read(r#"{"do":"set_progress","percent":10}"#).is_ok());
+        assert!(read(r#"{"do":"set_progress","percent":null}"#).is_ok());
+        let why = read(r#"{"do":"set_progress","progress":10}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("percent"), "{why}");
+        assert!(read(r#"{"do":"set_progress"}"#).is_err());
+        assert!(read(r#"{"do":"set_accent"}"#).is_err());
+        assert!(read(r#"{"do":"set_accent","accent":null}"#).is_ok());
+        assert!(read(r#"{"do":"set_note","note":"x"}"#).is_err());
+        assert!(read(r#"{"do":"set_emoji","emoji":"🔧","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn a_stop_or_a_closed_card_refuses_the_look_tools() {
+        use serde_json::json;
+        let mut t = team();
+        t.project.agent_mut(t.worker).unwrap().stopped_by_user = true;
+        let p = &mut t.project;
+        assert!(set_progress(p, t.worker, None, Some(&json!(5))).is_err());
+        assert!(set_note(p, t.worker, None, "x").is_err());
+        assert!(set_emoji(p, t.worker, None, "🔧").is_err());
+        assert!(set_accent(p, t.worker, None, Some("blue")).is_err());
+        p.agent_mut(t.worker).unwrap().stopped_by_user = false;
+        p.cards[0].closed = true;
+        assert!(set_progress(p, t.lead, Some(t.card), Some(&json!(5))).is_err());
+        assert!(set_note(p, t.lead, Some(t.card), "x").is_err());
+        assert!(set_emoji(p, t.lead, Some(t.card), "🔧").is_err());
+        assert!(set_accent(p, t.lead, Some(t.card), Some("blue")).is_err());
+        assert_eq!(p.cards[0].design, Design::default());
+    }
+
+    #[test]
+    fn the_look_parts_survive_saving_and_old_files_load() {
+        let design = Design {
+            progress: Some(40),
+            note: "On it".into(),
+            emoji: "🔧".into(),
+            accent: Some(Accent::Teal),
+            ..Design::default()
+        };
+        let saved = serde_json::to_string(&design).unwrap();
+        assert_eq!(serde_json::from_str::<Design>(&saved).unwrap(), design);
+        // A file from before these parts existed has none of the keys.
+        let mut old = serde_json::to_value(&design).unwrap();
+        for key in ["progress", "note", "emoji", "accent"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let loaded: Design = serde_json::from_value(old).unwrap();
+        assert_eq!(loaded, Design::default());
+        assert_eq!(
+            serde_json::from_str::<Design>("{}").unwrap(),
+            Design::default()
+        );
     }
 
     #[test]

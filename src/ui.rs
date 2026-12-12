@@ -1598,11 +1598,10 @@ fn accent_color(accent: card_design::Accent) -> Color {
     use card_design::Accent;
     match accent {
         Accent::Blue => BLUE,
-        Accent::Green => GREEN,
-        Accent::Orange => ORANGE,
-        Accent::Red => RED,
         Accent::Violet => VIOLET,
         Accent::Pink => Color::from_rgb(0.949, 0.435, 0.753),
+        Accent::Teal => Color::from_rgb(0.18, 0.78, 0.78),
+        Accent::Grey => Color::from_rgb(0.62, 0.64, 0.68),
     }
 }
 
@@ -1611,7 +1610,7 @@ fn progress_line<'a>(percent: u8, color: Color) -> El<'a> {
     let done = u16::from(percent.min(100));
     let bar = row![
         container(Space::new())
-            .width(Length::FillPortion(done.max(0)))
+            .width(Length::FillPortion(done))
             .height(z(4.0))
             .style(panel(color, color, 2.0)),
         container(Space::new())

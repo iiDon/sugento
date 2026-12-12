@@ -1484,12 +1484,49 @@ fn progress_note_emoji_and_accent_by_tool_follow_the_same_checks() {
     .unwrap();
     for (id, tool_, args) in [
         ("5", Tool::SetProgress, json!({"percent": 101})),
+        ("5a", Tool::SetProgress, json!({"percent": -3})),
+        ("5b", Tool::SetProgress, json!({"percent": 50.5})),
+        ("5c", Tool::SetProgress, json!({"percent": "50"})),
         ("6", Tool::SetEmoji, json!({"emoji": "ab"})),
         ("7", Tool::SetAccent, json!({"accent": "#ff0000"})),
+        ("7a", Tool::SetAccent, json!({"accent": "red"})),
         ("8", Tool::SetNote, json!({"text": "w ".repeat(41)})),
+        // A mistyped key is refused and names the right one; it never clears.
+        ("8a", Tool::SetProgress, json!({"progress": 10})),
+        ("8b", Tool::SetProgress, json!({})),
+        ("8c", Tool::SetAccent, json!({"colour": "blue"})),
+        ("8d", Tool::SetNote, json!({"note": "x"})),
+        ("8e", Tool::SetEmoji, json!({"text": "🔧"})),
     ] {
         assert!(tool(&mut app, &token, id, tool_, args).is_err(), "{id}");
     }
+    let why = tool(
+        &mut app,
+        &token,
+        "8f",
+        Tool::SetProgress,
+        json!({"progress": 10}),
+    )
+    .unwrap_err();
+    assert!(why.contains("percent"), "{why}");
+    let why = tool(
+        &mut app,
+        &token,
+        "8g",
+        Tool::SetAccent,
+        json!({"accent": "red"}),
+    )
+    .unwrap_err();
+    assert!(why.contains("blue, violet, pink, teal, grey"), "{why}");
+    let still = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .unwrap();
+    assert_eq!(
+        (still.design.progress, still.design.note.as_str()),
+        (Some(40), "On it")
+    );
     for (id, tool_, args) in [
         ("9", Tool::SetProgress, json!({"card": other, "percent": 1})),
         ("10", Tool::SetNote, json!({"card": other, "text": "x"})),
@@ -1514,6 +1551,31 @@ fn progress_note_emoji_and_accent_by_tool_follow_the_same_checks() {
     assert_eq!(mine.note, "On it");
     assert_eq!(mine.emoji, "🔧");
     assert_eq!(mine.accent, Some(crate::card_design::Accent::Violet));
+    // An explicit null or empty text clears a part.
+    tool(
+        &mut app,
+        &token,
+        "13",
+        Tool::SetProgress,
+        json!({"percent": null}),
+    )
+    .unwrap();
+    tool(
+        &mut app,
+        &token,
+        "14",
+        Tool::SetAccent,
+        json!({"accent": null}),
+    )
+    .unwrap();
+    tool(&mut app, &token, "15", Tool::SetNote, json!({"text": ""})).unwrap();
+    tool(&mut app, &token, "16", Tool::SetEmoji, json!({"emoji": ""})).unwrap();
+    let mine = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .unwrap();
+    assert_eq!(mine.design, crate::card_design::Design::default());
     let _ = std::fs::remove_dir_all(folder);
 }
 

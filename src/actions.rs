@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::card_design::{Accent, Badge, Field, Link, Step, StepState};
+use crate::card_design::{Badge, Field, Link, Step, StepState};
 use crate::card_tools::Outcome;
 use crate::column_actions::Spec;
 
@@ -171,32 +171,63 @@ pub enum Action {
         card: Option<u64>,
         text: String,
     },
-    /// Percent done, 0 to 100. Leaving it out clears the bar.
-    SetProgress {
-        #[serde(default)]
-        card: Option<u64>,
-        #[serde(default)]
-        percent: Option<i64>,
-    },
+    /// Percent done, 0 to 100. `null` clears the bar.
+    SetProgress(ProgressArgs),
     /// A short note shown when the card is opened. Empty clears it.
-    SetNote {
-        #[serde(default)]
-        card: Option<u64>,
-        text: String,
-    },
+    SetNote(NoteArgs),
     /// One emoji before the card's title. Empty clears it.
-    SetEmoji {
-        #[serde(default)]
-        card: Option<u64>,
-        emoji: String,
-    },
-    /// One colour of a fixed list. Leaving it out clears it.
-    SetAccent {
-        #[serde(default)]
-        card: Option<u64>,
-        #[serde(default)]
-        accent: Option<Accent>,
-    },
+    SetEmoji(EmojiArgs),
+    /// One colour of a fixed list. `null` clears it.
+    SetAccent(AccentArgs),
+}
+
+/// The fields of the four look actions. A key that is not listed is refused,
+/// and the one that matters must be there, so a mistyped key cannot clear
+/// anything by accident.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressArgs {
+    #[serde(default)]
+    pub card: Option<u64>,
+    /// A number from 0 to 100, or `null`. Checked when applied, so the error
+    /// can say what is wrong.
+    #[serde(deserialize_with = "present")]
+    pub percent: Option<serde_json::Value>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NoteArgs {
+    #[serde(default)]
+    pub card: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EmojiArgs {
+    #[serde(default)]
+    pub card: Option<u64>,
+    pub emoji: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AccentArgs {
+    #[serde(default)]
+    pub card: Option<u64>,
+    /// A colour name, or `null`.
+    #[serde(deserialize_with = "present")]
+    pub accent: Option<String>,
+}
+
+/// An optional value that must be written down, `null` included.
+fn present<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(from)
 }
 
 /// What an action did, as a short chip under the reply.
@@ -230,10 +261,10 @@ fn label(action: &Action) -> String {
         Action::SetFields { .. } => "set fields".into(),
         Action::SetLinks { .. } => "set links".into(),
         Action::SetStatusLine { .. } => "set status".into(),
-        Action::SetProgress { .. } => "set progress".into(),
-        Action::SetNote { .. } => "set note".into(),
-        Action::SetEmoji { .. } => "set emoji".into(),
-        Action::SetAccent { .. } => "set accent".into(),
+        Action::SetProgress(..) => "set progress".into(),
+        Action::SetNote(..) => "set note".into(),
+        Action::SetEmoji(..) => "set emoji".into(),
+        Action::SetAccent(..) => "set accent".into(),
     }
 }
 
