@@ -4760,12 +4760,15 @@ impl App {
         model: Option<String>,
         issue: Option<u64>,
     ) -> Task<Message> {
+        let print = outbox::spawn_print(&title, &task, branch.as_deref(), issue);
         let project = &mut self.state.projects[pi];
         let before = project.cards.len();
         let worktree = spawn_worker(project, pi, lead, repo, title, task, branch, model, issue);
         if project.cards.len() > before
-            && let Some(card) = project.cards.last().map(|c| c.id)
+            && let Some(card) = project.cards.last_mut()
         {
+            card.marks.spawn = Some(print);
+            let card = card.id;
             if let Some(issue) = issue {
                 queue::started(project, repo, issue, card);
             }
