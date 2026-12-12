@@ -116,6 +116,11 @@ fn fake_claude() {
             .unwrap();
         writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"child {}"}}]}},"session_id":"s1"}}"#, child.id()).unwrap();
         out.flush().unwrap();
+        if prompt.contains("crash") {
+            out.flush().unwrap();
+            // A hard death with the child still running.
+            std::process::exit(9);
+        }
         // Waits for an interrupt while the turn runs.
         let Ok(next) = rx.recv_timeout(Duration::from_secs(30)) else {
             answer(&mut out, &prompt, false);
@@ -862,6 +867,18 @@ fn an_urgent_cut_leaves_no_child_process_of_the_cut_step() {
         // The process itself is still there for the next turn.
         assert_eq!(texts(&one(&live, "next").await).len(), 1);
         live.halt();
+    });
+}
+
+#[test]
+fn a_process_that_dies_from_outside_takes_its_children_with_it() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.send("slow crash", true, None).unwrap();
+        let pid = child_of_the_turn(&live).await;
+        assert!(gone_within(pid, 15).await, "the child outlived its parent");
+        assert!(!live.0.gate.lock().unwrap().halted, "not a user Stop");
+        assert_eq!(live.send("next", true, None), Err(Refused::Closed));
     });
 }
 
