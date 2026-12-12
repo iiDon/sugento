@@ -631,8 +631,7 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
                     .any(|e| matches!(e.who, Who::From(_)) && e.at > since)
                     || project.cards.iter().any(|card| {
                         card.worker == agent.id
-                            && (card.updated > since
-                                || card.marks.history.last().is_some_and(|e| e.at > since))
+                            && card.marks.history.last().is_some_and(|e| e.at > since)
                     });
                 agent.resume.told_at = now;
                 if !acted {
@@ -1683,7 +1682,8 @@ mod tests {
         let (mut project, id, now) = just_lost();
         // The lead moves the card during the spell.
         let card = project.cards.iter_mut().find(|c| c.worker == id).unwrap();
-        card.updated = now + 5;
+        crate::card_tools::record(card, "moved to Done by lead".to_owned());
+        card.marks.history.last_mut().unwrap().at = now + 5;
         tick(&mut project, now + IDLE_LIMIT, 0);
         assert_eq!(chief_mail(&project), 0);
         assert_eq!(project.agent(id).unwrap().resume.escalated, 0);
@@ -1746,5 +1746,14 @@ mod tests {
             .merged = false;
         user_wrote(project.agent_mut(id).unwrap());
         assert_eq!(crate::status::needs_you_count(&project, None), before);
+    }
+
+    #[test]
+    fn the_app_refreshing_a_card_is_not_the_lead_acting() {
+        let (mut project, id, now) = just_lost();
+        let card = project.cards.iter_mut().find(|c| c.worker == id).unwrap();
+        card.updated = now + 5;
+        tick(&mut project, now + IDLE_LIMIT, 0);
+        assert_eq!(chief_mail(&project), 1);
     }
 }
