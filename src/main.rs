@@ -347,6 +347,10 @@ fn main() -> iced::Result {
     fix_path();
     // Debug builds only: see src/smoke.rs.
     #[cfg(debug_assertions)]
+    if std::env::args().any(|arg| smoke::SWITCHES.contains(&arg.as_str())) {
+        store::enter_test_only_switch();
+    }
+    #[cfg(debug_assertions)]
     if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }

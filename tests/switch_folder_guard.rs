@@ -10,18 +10,35 @@ fn a_test_only_switch_without_its_own_folder_never_touches_the_data_folder() {
     let fake = std::env::temp_dir().join(format!("sugento-switch-guard-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&fake);
     std::fs::create_dir_all(&fake).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_sugento"))
+    // Not a real switch handler: start-up goes on and resolves the data folder
+    // at once. The switch name alone puts it under the guard, so it must panic.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sugento"))
         .env("APPDATA", &fake)
         .env("XDG_CONFIG_HOME", &fake)
         .env("HOME", &fake)
         .env("USERPROFILE", &fake)
         .env_remove("SUGENTO_HOME")
-        // Not a real switch handler: the app falls through to start-up, which
-        // resolves the data folder at once. The switch name puts it under guard.
-        .args(["--mail-once", "--path"])
-        .output()
+        .arg("--mail-once")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .unwrap();
-    let _ = out;
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "the switch did not panic without its own folder"
+    );
     assert_eq!(
         std::fs::read_dir(&fake).unwrap().count(),
         0,
