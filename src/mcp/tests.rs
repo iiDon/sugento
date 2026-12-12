@@ -1959,7 +1959,7 @@ fn a_flood_in_the_backlog_does_not_hold_bind_longer_than_the_limit() {
     // Takes in what waits, and never longer than the limit.
     let began = std::time::Instant::now();
     pass.bind(owner(2), role);
-    assert!(began.elapsed() < DRAIN_LIMIT + Duration::from_secs(5));
+    assert!(began.elapsed() < DRAIN_LIMIT + Duration::from_secs(1));
     // One for each, in case the limit leaves some to the normal loop.
     for _ in 0..=FLOOD {
         release.send(()).unwrap();
@@ -1972,10 +1972,9 @@ fn a_flood_in_the_backlog_does_not_hold_bind_longer_than_the_limit() {
         let body: Value = serde_json::from_str(body).unwrap();
         seen.push(body["result"]["isError"].as_bool().unwrap());
     }
-    // Everything taken in within the limit is turn 1's, so refused. A
-    // connection left to the normal loop after the limit is not counted on.
-    assert!(seen.iter().filter(|refused| **refused).count() > 0);
+    // All of them were taken in within the limit, as turn 1's: all refused.
     assert_eq!(seen.len(), FLOOD);
+    assert!(seen.iter().all(|refused| *refused), "{seen:?}");
     assert_eq!(first.join().unwrap().0, 200);
     drop(pass);
     let _ = std::fs::remove_dir_all(folder);
