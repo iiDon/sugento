@@ -1,6 +1,6 @@
 [package]
 name = "sugento"
-version = "0.11.10"
+version = "0.11.11"
 edition = "2024"
 description = "Desktop app that runs a team of coding agents: one orchestrator, a lead per repo, and workers."
 license = "MIT"
@@ -40,6 +40,7 @@ getrandom = "0.4"
 # written and tested against; it only reads a 64 KB header, never writes.
 serde_yaml = "0.9"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+emojis = "0.9.1"
 
 # The user id, to check who owns the hooks folder.
 [target.'cfg(unix)'.dependencies]

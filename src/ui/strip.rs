@@ -47,10 +47,11 @@ impl Group {
 
 fn group(state: &State) -> Option<Group> {
     match state {
-        State::NeedsAnswer { .. } => Some(Group::NeedsYou),
+        State::NeedsAnswer { .. } | State::LostToUser => Some(Group::NeedsYou),
         State::Failed(_)
         | State::StoppedEarly(_)
         | State::Paused { .. }
+        | State::Lost { .. }
         | State::WaitingFor { .. } => Some(Group::Blocked),
         State::WaitingForReview | State::ChecksRunning { .. } => Some(Group::InReview),
         State::Working { step, .. } if step == "Looking for the pull request" => {

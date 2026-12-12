@@ -118,7 +118,11 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "set_badges",
             "set_fields",
             "set_links",
-            "set_status_line"
+            "set_status_line",
+            "set_progress",
+            "set_note",
+            "set_emoji",
+            "set_accent"
         ]
     );
 
@@ -251,6 +255,10 @@ fn the_who_may_call_table() {
         (Tool::SetFields, true, true, true),
         (Tool::SetLinks, true, true, true),
         (Tool::SetStatusLine, true, true, true),
+        (Tool::SetProgress, true, true, true),
+        (Tool::SetNote, true, true, true),
+        (Tool::SetEmoji, true, true, true),
+        (Tool::SetAccent, true, true, true),
         (Tool::SetStatus, true, false, false),
         (Tool::AddRepo, true, false, false),
     ];
@@ -1432,6 +1440,149 @@ fn request_review_refuses_another_repo_no_pr_and_the_demo() {
 }
 
 #[test]
+fn progress_note_emoji_and_accent_by_tool_follow_the_same_checks() {
+    let (mut app, folder) = app("design-look");
+    let (_lead, worker, card) = team(&mut app);
+    let other = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id != card)
+        .unwrap()
+        .id;
+    let token = start(&mut app, worker);
+    tool(
+        &mut app,
+        &token,
+        "1",
+        Tool::SetProgress,
+        json!({"percent": 40}),
+    )
+    .unwrap();
+    tool(
+        &mut app,
+        &token,
+        "2",
+        Tool::SetNote,
+        json!({"text": "On it"}),
+    )
+    .unwrap();
+    tool(
+        &mut app,
+        &token,
+        "3",
+        Tool::SetEmoji,
+        json!({"emoji": "🔧"}),
+    )
+    .unwrap();
+    tool(
+        &mut app,
+        &token,
+        "4",
+        Tool::SetAccent,
+        json!({"accent": "violet"}),
+    )
+    .unwrap();
+    for (id, tool_, args) in [
+        ("5", Tool::SetProgress, json!({"percent": 101})),
+        ("5a", Tool::SetProgress, json!({"percent": -3})),
+        ("5b", Tool::SetProgress, json!({"percent": 50.5})),
+        ("5c", Tool::SetProgress, json!({"percent": "50"})),
+        ("6", Tool::SetEmoji, json!({"emoji": "ab"})),
+        ("7", Tool::SetAccent, json!({"accent": "#ff0000"})),
+        ("7a", Tool::SetAccent, json!({"accent": "red"})),
+        ("8", Tool::SetNote, json!({"text": "w ".repeat(41)})),
+        // A mistyped key is refused and names the right one; it never clears.
+        ("8a", Tool::SetProgress, json!({"progress": 10})),
+        ("8b", Tool::SetProgress, json!({})),
+        ("8c", Tool::SetAccent, json!({"colour": "blue"})),
+        ("8d", Tool::SetNote, json!({"note": "x"})),
+        ("8e", Tool::SetEmoji, json!({"text": "🔧"})),
+    ] {
+        assert!(tool(&mut app, &token, id, tool_, args).is_err(), "{id}");
+    }
+    let why = tool(
+        &mut app,
+        &token,
+        "8f",
+        Tool::SetProgress,
+        json!({"progress": 10}),
+    )
+    .unwrap_err();
+    assert!(why.contains("percent"), "{why}");
+    let why = tool(
+        &mut app,
+        &token,
+        "8g",
+        Tool::SetAccent,
+        json!({"accent": "red"}),
+    )
+    .unwrap_err();
+    assert!(
+        why.contains("blue, violet, pink, teal, grey, brown"),
+        "{why}"
+    );
+    let still = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .unwrap();
+    assert_eq!(
+        (still.design.progress, still.design.note.as_str()),
+        (Some(40), "On it")
+    );
+    for (id, tool_, args) in [
+        ("9", Tool::SetProgress, json!({"card": other, "percent": 1})),
+        ("10", Tool::SetNote, json!({"card": other, "text": "x"})),
+        ("11", Tool::SetEmoji, json!({"card": other, "emoji": "🔧"})),
+        (
+            "12",
+            Tool::SetAccent,
+            json!({"card": other, "accent": "red"}),
+        ),
+    ] {
+        let why = tool(&mut app, &token, id, tool_, args).unwrap_err();
+        assert!(why.contains("own card"), "{why}");
+    }
+    let mine = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .unwrap()
+        .design
+        .clone();
+    assert_eq!(mine.progress, Some(40));
+    assert_eq!(mine.note, "On it");
+    assert_eq!(mine.emoji, "🔧");
+    assert_eq!(mine.accent, Some(crate::card_design::Accent::Violet));
+    // An explicit null or empty text clears a part.
+    tool(
+        &mut app,
+        &token,
+        "13",
+        Tool::SetProgress,
+        json!({"percent": null}),
+    )
+    .unwrap();
+    tool(
+        &mut app,
+        &token,
+        "14",
+        Tool::SetAccent,
+        json!({"accent": null}),
+    )
+    .unwrap();
+    tool(&mut app, &token, "15", Tool::SetNote, json!({"text": ""})).unwrap();
+    tool(&mut app, &token, "16", Tool::SetEmoji, json!({"emoji": ""})).unwrap();
+    let mine = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .unwrap();
+    assert_eq!(mine.design, crate::card_design::Design::default());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn badges_fields_and_links_by_tool_follow_the_same_checks() {
     let (mut app, folder) = app("design-parts");
     let (lead, worker, card) = team(&mut app);
@@ -1602,31 +1753,25 @@ fn a_turn_that_starts_without_the_server_closes_the_live_process_after_it() {
 }
 
 #[test]
-fn a_second_failure_to_connect_moves_the_agent_to_the_usual_runner_with_one_notice() {
+fn a_failure_to_connect_moves_the_agent_to_the_usual_runner_with_one_log_line() {
     let (mut app, folder) = app("twice");
     app.state.projects[0].live_session = true;
     let worker = team(&mut app).1;
-    for round in 1..=3 {
+    for round in 1..=2 {
         // Like `start`, but the tool says "not connected" by itself.
         app.state.projects[0].deliver(worker, "user", "go");
         let _ = app.after_change(0);
         let number = app.turns[&(0, worker)].number;
-        if round < 3 {
-            // The first two turns use a live session.
-            assert!(app.lives.contains_key(&(0, worker)), "round {round}");
+        if round == 1 {
+            assert!(app.lives.contains_key(&(0, worker)));
             let _ = app.on_run(0, worker, number, RunEvent::Tools(false));
         } else {
-            // The third does not: one process per message for this agent.
+            // One process per message for this agent from now on.
             assert!(!app.lives.contains_key(&(0, worker)));
-        }
-        if round == 1 {
-            assert!(!app.notice.as_ref().unwrap().contains("one process"));
-        }
-        if round == 2 {
-            assert!(app.notice.as_ref().unwrap().contains("one process"));
         }
         let _ = app.on_run(0, worker, number, RunEvent::Finished { error: None });
     }
+    assert_eq!(app.live_lines.len(), 1);
     let _ = std::fs::remove_dir_all(folder);
 }
 

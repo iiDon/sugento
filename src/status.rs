@@ -51,6 +51,10 @@ pub struct Facts<'a> {
     pub stopped_by_user: bool,
     /// Its pull request merged, but the worker stays.
     pub kept: bool,
+    /// Reminded too often with no sign of life; its lead has been told.
+    pub lost: bool,
+    /// Lost, and passed up to the user.
+    pub lost_to_user: bool,
     pub now: u64,
 }
 
@@ -85,6 +89,12 @@ pub enum State {
     StoppedEarly(String),
     /// The user pressed Stop before the task was finished.
     StoppedByUser,
+    /// Quiet after every reminder. Its boss decides what happens next.
+    Lost {
+        boss: String,
+    },
+    /// Lost, and the lead and the orchestrator did not act: the user decides.
+    LostToUser,
     /// Told another agent something and waits for it.
     WaitingFor {
         name: String,
@@ -165,6 +175,15 @@ pub fn derive(facts: &Facts) -> State {
             return waiting("Looking for the pull request");
         }
         return State::Done { ready: false };
+    }
+    // Below error, setup, queue, pull request and done: they say more.
+    if !stopped && facts.lost && facts.task {
+        if facts.lost_to_user {
+            return State::LostToUser;
+        }
+        return State::Lost {
+            boss: facts.boss.to_owned(),
+        };
     }
     let waits_for = || State::WaitingFor {
         name: facts.boss.to_owned(),
@@ -249,8 +268,8 @@ impl State {
     /// The one place that says who is needed, and why.
     pub fn attention(&self) -> Option<Attention> {
         match self {
-            State::NeedsAnswer { .. } => Some(Attention::NeedsYou),
-            State::WaitingFor { .. } => Some(Attention::Waiting),
+            State::NeedsAnswer { .. } | State::LostToUser => Some(Attention::NeedsYou),
+            State::WaitingFor { .. } | State::Lost { .. } => Some(Attention::Waiting),
             State::Failed(_) | State::StoppedEarly(_) | State::Paused { .. } => {
                 Some(Attention::Problem)
             }
@@ -270,7 +289,8 @@ impl State {
             State::NeedsAnswer { .. }
             | State::Failed(_)
             | State::StoppedEarly(_)
-            | State::StoppedByUser => Kind::NeedsYou,
+            | State::StoppedByUser
+            | State::LostToUser => Kind::NeedsYou,
             State::WaitingForReview | State::ChecksRunning { .. } => Kind::InReview,
             State::Working { step, .. } if step == "Looking for the pull request" => Kind::InReview,
             State::Done { .. } => Kind::Ready,
@@ -311,6 +331,9 @@ impl State {
             State::Failed(why) | State::StoppedEarly(why) => format!("Problem: {why}"),
             State::NeedsAnswer { .. } => "Needs you".to_owned(),
             State::StoppedByUser => "Stopped by you".to_owned(),
+            State::Lost { boss } if boss.is_empty() => "Lost: no reply to reminders".to_owned(),
+            State::LostToUser => "Lost: no reply to reminders. You act next".to_owned(),
+            State::Lost { boss } => format!("Lost: no reply to reminders. {boss} acts next"),
             State::WaitingFor { name, since: 0 } => format!("Waiting for {name}"),
             State::WaitingFor { name, since } => {
                 format!("Waiting for {name} since {}", clock(*since, offset))
@@ -403,6 +426,12 @@ fn agent_facts<'a>(project: &'a Project, agent: &'a Agent) -> Facts<'a> {
             Role::Chief => "the orchestrator",
             _ => boss.name.as_str(),
         });
+    // A lost worker is passed up: the lead, then the orchestrator.
+    let boss = if agent.resume.escalated == 1 {
+        "the orchestrator"
+    } else {
+        boss
+    };
     Facts {
         boss,
         running: agent.busy,
@@ -416,6 +445,8 @@ fn agent_facts<'a>(project: &'a Project, agent: &'a Agent) -> Facts<'a> {
         paused_until: agent.resume.paused_until,
         stopped_by_user: agent.stopped_by_user,
         kept: !agent.kept.is_empty(),
+        lost: agent.resume.lost,
+        lost_to_user: agent.resume.lost && agent.resume.escalated >= 2,
         now: now(),
         ..Facts::default()
     }
@@ -430,6 +461,8 @@ fn card_facts<'a>(project: &'a Project, card: &'a Card) -> Facts<'a> {
             ..Facts::default()
         });
     facts.folder_gone = card.closed;
+    // A merged card or one with no folder has nothing left to act on.
+    facts.lost_to_user &= !card.merged && !card.closed;
     facts.ended = card.marks.ended.as_ref().map(|ended| ended.outcome);
     facts.setting_up = worker.is_some_and(|a| !a.ready);
     facts.task = true;
@@ -776,6 +809,38 @@ mod tests {
 
     fn stopped() -> State {
         State::StoppedEarly("It ended without saying it finished.".into())
+    }
+
+    #[test]
+    fn lost_says_less_than_a_failure_a_pull_request_or_a_stop() {
+        let lost = Facts {
+            lost: true,
+            boss: "web",
+            ..task()
+        };
+        assert!(matches!(derive(&lost), State::Lost { .. }));
+        let open = pr(|_| {});
+        let with_pr = Facts {
+            pr: Some(&open),
+            ..lost
+        };
+        assert!(matches!(derive(&with_pr), State::Done { ready: true }));
+        let with_error = Facts {
+            error: Some("boom"),
+            ..lost
+        };
+        assert!(matches!(derive(&with_error), State::Failed(_)));
+        let done = Facts {
+            done: true,
+            done_at: 0,
+            ..lost
+        };
+        assert!(matches!(derive(&done), State::Done { .. }));
+        let stopped = Facts {
+            stopped_by_user: true,
+            ..lost
+        };
+        assert_eq!(derive(&stopped), State::StoppedByUser);
     }
 
     #[test]

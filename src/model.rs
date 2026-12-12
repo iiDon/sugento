@@ -367,6 +367,11 @@ pub struct Agent {
     /// The user pressed Remove card once while its folder had unpushed work.
     #[serde(skip)]
     pub remove_warned: bool,
+    /// The next message the agent proposes; the empty box shows it as ghost
+    /// text, in the thread it was made for. Cleared when the user sends or
+    /// holds something, and when a new turn starts.
+    #[serde(skip)]
+    pub suggestion: Option<(Thread, String)>,
 }
 
 impl Agent {
@@ -440,6 +445,7 @@ impl Agent {
             turn_ended: 0,
             kept: String::new(),
             remove_warned: false,
+            suggestion: None,
         }
     }
 
@@ -752,8 +758,8 @@ pub struct Project {
     #[serde(default)]
     pub sugento_tools_only: bool,
     /// Keep one Claude process open per agent instead of starting one for
-    /// every message (#111). Off unless the user turns it on.
-    #[serde(default)]
+    /// every message (#111). On unless the user turned it off.
+    #[serde(default = "default_live")]
     pub live_session: bool,
     pub next_id: u64,
     /// The last mail id given out. Not `next_id`, which numbers the cards.
@@ -769,9 +775,16 @@ pub struct Project {
     /// Minutes between the orchestrator's checks on the leads. 0 is off.
     #[serde(default = "crate::heartbeat::default_chief_minutes")]
     pub chief_check_minutes: u32,
+    /// Minutes between progress reports to the user in Autopilot. 0 is off.
+    #[serde(default = "crate::digest::default_report_minutes")]
+    pub report_minutes: u32,
     /// Minutes between a lead's checks on its workers. 0 is off.
     #[serde(default = "crate::heartbeat::default_lead_minutes")]
     pub lead_check_minutes: u32,
+    /// Quiet minutes before a worker is nudged, and before each step up of
+    /// a lost worker (lead, orchestrator, user).
+    #[serde(default = "crate::resume::default_quiet_minutes")]
+    pub quiet_minutes: u32,
     /// The board's columns, in board order. Empty until a new project's
     /// columns are set up. Saved as `lanes`, as earlier versions did.
     #[serde(rename = "lanes", default = "default_columns")]
@@ -876,6 +889,10 @@ pub fn default_columns() -> Vec<BoardColumn> {
         column(4, Kind::Ready, true),
         column(5, Kind::Shipped, false),
     ]
+}
+
+fn default_live() -> bool {
+    true
 }
 
 fn default_parallel() -> usize {
@@ -1397,6 +1414,31 @@ pub struct State {
     /// Unix seconds of the user's last input. 0 in files from before this.
     #[serde(default)]
     pub last_active: u64,
+    /// Set once live sessions were switched on for everyone (#318). v0.11.10
+    /// saved `live_session: false` for every project, set by hand or not, so
+    /// the first start of the version that makes them the default turns them
+    /// on once; after that an explicit OFF is kept. Files from before this
+    /// have no marker.
+    #[serde(default)]
+    pub live_default_applied: bool,
+    /// Only for this run: the flip just happened for at least one project,
+    /// so the app says so once.
+    #[serde(skip)]
+    pub live_flip_said: bool,
+}
+
+impl State {
+    /// The one-time switch to live sessions. Sets the marker either way.
+    pub fn apply_live_default(&mut self) {
+        if self.live_default_applied {
+            return;
+        }
+        self.live_default_applied = true;
+        self.live_flip_said = !self.projects.is_empty();
+        for project in &mut self.projects {
+            project.live_session = true;
+        }
+    }
 }
 
 fn default_sidebar() -> f32 {
@@ -1424,6 +1466,9 @@ impl Default for State {
             reduce_motion: false,
             profile: None,
             last_active: 0,
+            // A fresh install starts with live sessions on: nothing to flip.
+            live_default_applied: true,
+            live_flip_said: false,
         }
     }
 }
@@ -1599,10 +1644,10 @@ mod mail_tests {
 }
 
 #[cfg(test)]
-mod lane_tests {
+pub(super) mod lane_tests {
     use super::*;
 
-    fn project(columns: Vec<BoardColumn>) -> Project {
+    pub(super) fn project(columns: Vec<BoardColumn>) -> Project {
         Project {
             key: fresh_key(),
             name: "p".to_owned(),
@@ -1614,13 +1659,15 @@ mod lane_tests {
             reviewer_spec: None,
             full_access: false,
             sugento_tools_only: false,
-            live_session: false,
+            live_session: true,
             next_id: 0,
             last_mail: 0,
             max_running: 5,
             max_fix: 3,
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
+            report_minutes: crate::digest::DEFAULT_REPORT_MINUTES,
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
+            quiet_minutes: crate::resume::default_quiet_minutes(),
             columns,
             bad_column_sets: 0,
             profile: Profile::Auto,
@@ -1788,6 +1835,11 @@ pub struct Held {
     /// The images attached to it, saved as files. Old files have none.
     #[serde(default)]
     pub images: Vec<PathBuf>,
+    /// A plain message that waits for the end of the running turn (live
+    /// sessions): it goes out then, whatever happened to the turn, unlike a
+    /// card the user chose to hold.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 impl Agent {
@@ -1799,8 +1851,27 @@ impl Agent {
             text,
             thread,
             images,
+            auto: false,
         });
         id
+    }
+
+    /// Queues a plain message for the end of the running turn.
+    pub fn queue(&mut self, text: String, thread: Thread) -> u64 {
+        let id = self.hold(text, thread, Vec::new());
+        if let Some(held) = self.held.last_mut() {
+            held.auto = true;
+        }
+        id
+    }
+
+    /// Takes the queued plain messages out, oldest first; held cards stay.
+    pub fn unqueue(&mut self) -> Vec<Held> {
+        let (auto, kept) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|held| held.auto);
+        self.held = kept;
+        auto
     }
 
     /// Takes one held message out, if it is still there.
@@ -1812,5 +1883,35 @@ impl Agent {
     /// Takes all held messages out, oldest first.
     pub fn unhold_all(&mut self) -> Vec<Held> {
         std::mem::take(&mut self.held)
+    }
+}
+
+#[cfg(test)]
+mod live_default_tests {
+    use super::*;
+
+    fn load(extra: &str) -> Project {
+        let mut state: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/state-0.10.13.json")).unwrap();
+        let project = &mut state["projects"][0];
+        project.as_object_mut().unwrap().remove("live_session");
+        if !extra.is_empty() {
+            project["live_session"] = serde_json::from_str(extra).unwrap();
+        }
+        serde_json::from_value::<State>(state)
+            .unwrap()
+            .projects
+            .remove(0)
+    }
+
+    #[test]
+    fn live_sessions_are_on_for_old_data_and_fresh_projects_and_off_stays_off() {
+        assert!(load("").live_session, "an old file without the field");
+        assert!(load("true").live_session);
+        assert!(!load("false").live_session, "set off by hand stays off");
+        assert!(
+            super::lane_tests::project(Vec::new()).live_session,
+            "a fresh project"
+        );
     }
 }
