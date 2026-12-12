@@ -2101,3 +2101,21 @@ fn a_connection_taken_in_just_before_a_bind_is_not_stamped_after_it() {
     drop(pass);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_change_the_full_door_refuses_to_mark_is_still_written_down() {
+    // A port nobody listens on refuses every mark, like a full door.
+    let closed = {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap()
+    };
+    let marks = Marks::default();
+    let began = std::time::Instant::now();
+    assert!(!write_mark(&marks, closed, 42, Duration::from_millis(30)));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(marks.unmarked.load(Ordering::SeqCst), 42);
+    // A later, smaller count never lowers it.
+    assert!(!write_mark(&marks, closed, 7, Duration::from_millis(30)));
+    assert_eq!(marks.unmarked.load(Ordering::SeqCst), 42);
+    assert!(marks.pending.lock().unwrap().is_empty());
+}

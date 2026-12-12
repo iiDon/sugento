@@ -122,6 +122,35 @@ type Drain = Arc<Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>;
 struct Marks {
     pending: Mutex<HashMap<std::net::SocketAddr, (u64, std::net::TcpStream)>>,
     accepted: AtomicU64,
+    /// The latest change that could not be marked in the queue.
+    unmarked: AtomicU64,
+}
+
+/// Writes a mark into the queue of the door at `address`, trying again until
+/// `limit`. If the door stays full, the change is still written down: the
+/// accept thread then stamps every connection it takes in from now on with
+/// the new count, so the calls of the turn that starts are not refused (the
+/// ones already waiting are then counted as new: the limit of a full door).
+/// Returns whether the mark went into the queue.
+fn write_mark(marks: &Marks, address: std::net::SocketAddr, count: u64, limit: Duration) -> bool {
+    let until = std::time::Instant::now() + limit;
+    loop {
+        let mut pending = marks.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(client) =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_millis(50))
+        {
+            if let Ok(local) = client.local_addr() {
+                pending.insert(local, (count, client));
+            }
+            return true;
+        }
+        drop(pending);
+        if std::time::Instant::now() >= until {
+            marks.unmarked.fetch_max(count, Ordering::SeqCst);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Counts a change of a token and marks it at the door. Called with the lock
@@ -1049,23 +1078,11 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
         let (marks, folder) = (door.marks.clone(), door.folder.clone());
         let address: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, door.port).into();
         move |count: u64| {
-            let until = std::time::Instant::now() + DRAIN_LIMIT;
-            loop {
-                let mut pending = marks.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Ok(client) =
-                    std::net::TcpStream::connect_timeout(&address, Duration::from_millis(50))
-                {
-                    if let Ok(local) = client.local_addr() {
-                        pending.insert(local, (count, client));
-                    }
-                    return;
-                }
-                drop(pending);
-                if std::time::Instant::now() >= until {
-                    log(&folder, "the door was full: a change was not marked");
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            if !write_mark(&marks, address, count, DRAIN_LIMIT) {
+                log(
+                    &folder,
+                    "the door was full: a change was marked without its queue",
+                );
             }
         }
     };
@@ -1095,6 +1112,7 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
                     continue;
                 }
                 drop(pending);
+                seen = seen.max(marks.unmarked.load(Ordering::SeqCst));
                 start(stream, calls.clone(), seen);
             }
         }
