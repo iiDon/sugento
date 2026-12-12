@@ -3597,11 +3597,25 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
 
 /// Clicks the `nth` header button and gives back the messages it made.
 fn toolbar_messages(app: &App, nth: usize) -> Vec<Message> {
-    let mut screen = Simulator::with_size(
-        iced::Settings::default(),
-        iced::Size::new(1024.0, 768.0),
-        app.view(),
-    );
+    toolbar_messages_in(app, nth, iced::Size::new(1024.0, 768.0))
+}
+
+/// The header buttons in order. In a wide window they carry a name, in a
+/// narrow one only an icon: this finds either kind.
+const TOOLBAR_NAMES: [&str; 6] = ["Projects", "Map", "Fit", "Refresh", "Settings", "Chat"];
+
+fn toolbar_messages_in(app: &App, nth: usize, size: iced::Size) -> Vec<Message> {
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    if let Ok(named) = screen.find(|c: Candidate<'_>| {
+        let b = c.bounds();
+        (matches!(c, Candidate::Text { content, .. } if content == TOOLBAR_NAMES[nth])
+            && b.y < 40.0)
+            .then_some(b)
+    }) {
+        screen.point_at(named.center());
+        let _ = screen.simulate(iced_test::simulator::click());
+        return screen.into_messages().collect();
+    }
     let (mut seen, mut last_x) = (0, f32::MIN);
     let found = screen
         .find(move |c: Candidate<'_>| {
@@ -3633,7 +3647,11 @@ fn click_toolbar(app: &mut App, nth: usize) -> usize {
 
 /// Clicks the refresh button. The network look it starts is not run.
 fn press_refresh(app: &mut App) {
-    for message in toolbar_messages(app, 3) {
+    press_refresh_in(app, iced::Size::new(1024.0, 768.0));
+}
+
+fn press_refresh_in(app: &mut App, size: iced::Size) {
+    for message in toolbar_messages_in(app, 3, size) {
         assert!(matches!(message, Message::RefreshAll));
         let _ = app.update(message);
     }
@@ -3766,4 +3784,32 @@ fn toolbar_snapshots() {
     app.checked = true;
     app.state.chat_open = false;
     shot(&app, "toolbar-4-latest-chat-off", Some(1020.0));
+}
+
+#[test]
+fn the_named_buttons_of_a_wide_header_respond_and_show_the_result() {
+    let mut app = demo_app();
+    app.state.sidebar_open = false;
+    app.state.chat_open = false;
+    app.panes = [0.0, 0.0];
+    let wide = iced::Size::new(2200.0, 700.0);
+    let mut named = false;
+    interact_sized(&mut app, wide, |screen| {
+        named = screen.find("Refresh").is_ok()
+    });
+    assert!(named, "the wide header has names on its buttons");
+    app.state.board_zoom = 1.0;
+    for message in toolbar_messages_in(&app, 2, wide) {
+        let _ = app.update(message);
+    }
+    assert_ne!(app.state.board_zoom, 1.0, "the Fit button worked");
+    assert_eq!(app.state.board_zoom, app.fit.get());
+    press_refresh_in(&mut app, wide);
+    assert!(app.checking);
+    let _ = app.update(Message::UpdateFound(Err("offline".into())));
+    let mut said = false;
+    interact_sized(&mut app, wide, |screen| {
+        said = screen.find("Could not reach GitHub").is_ok();
+    });
+    assert!(said, "the result is by the Refresh button");
 }
