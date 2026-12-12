@@ -152,6 +152,7 @@ impl Drop for Pass {
 }
 
 /// The app's side of the server.
+#[derive(Clone)]
 pub struct Server {
     port: u16,
     folder: PathBuf,
@@ -470,8 +471,8 @@ impl Tool {
                 json!([]),
             ),
             Tool::Send => (
-                "Send a message to another agent by address (or to `user`). It is delivered at once.",
-                json!({"to": {"type": "string"}, "text": {"type": "string"}}),
+                "Send a message to another agent by address (or to `user`). It is delivered at once; a busy agent reads it when its running step ends, unless `now` is true (only when it cannot wait: it cuts the agent's current step; honoured only from the orchestrator to anyone and from a lead to its own workers, ignored otherwise).",
+                json!({"to": {"type": "string"}, "text": {"type": "string"}, "now": {"type": "boolean"}}),
                 json!(["to", "text"]),
             ),
             Tool::ReportDone => (
@@ -758,6 +759,7 @@ impl Tool {
             Tool::Send => Some(Action::Tell {
                 to: needed("to")?.to_owned(),
                 text: needed("text")?.to_owned(),
+                now: given.get("now").and_then(Value::as_bool).unwrap_or(false),
             }),
             Tool::ReportDone => {
                 let failed = match needed("outcome")? {
@@ -1208,13 +1210,15 @@ impl crate::App {
         }
         let wanted = action.clone();
         let (result, task) = match self.apply_action(&caller, action) {
-            Ok(crate::Applied(started)) => {
+            Ok(crate::Applied(started, said)) => {
                 let changed = self.after_change(owner.project);
                 let task = Task::batch(started.into_iter().chain([changed]));
                 let result = if self.save_failed.get() {
                     Err("It was done, but could not be saved. Do not repeat it.".to_owned())
                 } else if call.tool == Tool::Ask {
                     Ok("Asked. The answer will arrive as a message.".to_owned())
+                } else if let Some(said) = said {
+                    Ok(format!("Done. {said}"))
                 } else {
                     Ok("Done.".to_owned())
                 };

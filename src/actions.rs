@@ -16,7 +16,14 @@ use crate::column_actions::Spec;
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Action {
     /// Send a message to another agent by address.
-    Tell { to: String, text: String },
+    Tell {
+        to: String,
+        text: String,
+        /// Urgent: a busy agent is interrupted and gets this as its next
+        /// turn. Without it the message waits for the end of the turn.
+        #[serde(default)]
+        now: bool,
+    },
     /// Leads only: start a worker on one task.
     Spawn {
         title: String,

@@ -193,7 +193,7 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
         }
         cards = cards.push(
             container(
-                line.push(act("Steer", HeldAct::Steer))
+                line.push(act("Send now", HeldAct::Steer))
                     .push(act("Edit", HeldAct::Edit))
                     .push(act("Delete", HeldAct::Delete))
                     .spacing(4)
