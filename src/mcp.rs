@@ -105,11 +105,9 @@ fn tick() -> u64 {
     EPOCH.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// The most connections one `bind` takes in.
-#[cfg(not(test))]
-const DRAIN_CAP: usize = 128;
-#[cfg(test)]
-const DRAIN_CAP: usize = 3;
+/// The longest one `bind` spends taking in waiting connections. What still
+/// waits after that goes to the normal accept loop.
+const DRAIN_LIMIT: Duration = Duration::from_millis(250);
 
 /// Takes in the connections that wait at the door and stamps them with the
 /// count of now. Set once the server runs. `bind` calls it first, so a
@@ -967,9 +965,10 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
         let drain = move || {
             let _inside = runtime.enter();
             // Not blocking: it ends when nothing waits.
-            // A flood cannot hold the next turn back: the rest is left to
-            // the normal loop.
-            for _ in 0..DRAIN_CAP {
+            // A flood cannot hold the next turn back: after the limit the
+            // rest is left to the normal loop.
+            let until = std::time::Instant::now() + DRAIN_LIMIT;
+            while std::time::Instant::now() < until {
                 let Ok((stream, _)) = waiting.accept() else {
                     break;
                 };

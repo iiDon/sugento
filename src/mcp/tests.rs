@@ -1767,7 +1767,7 @@ fn a_request_waiting_in_the_backlog_when_the_next_turn_binds_is_refused() {
 }
 
 #[test]
-fn a_flood_in_the_backlog_is_only_taken_in_up_to_the_cap() {
+fn a_flood_in_the_backlog_does_not_hold_bind_longer_than_the_limit() {
     let folder = folder("flood");
     let (server, listener) = Server::bind(folder.clone()).unwrap();
     let port = server.port;
@@ -1796,13 +1796,14 @@ fn a_flood_in_the_backlog_is_only_taken_in_up_to_the_cap() {
         std::thread::spawn(move || post(port, &token, &call))
     };
     entered.recv().unwrap();
-    // More waiting connections than one bind takes in.
+    // Many waiting connections.
+    const FLOOD: usize = 40;
     let request = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
          Content-Length: {}\r\n\r\n{call}",
         call.len()
     );
-    let mut waiting: Vec<Client> = (0..DRAIN_CAP + 2)
+    let mut waiting: Vec<Client> = (0..FLOOD)
         .map(|_| {
             let mut client = Client::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             client.write_all(request.as_bytes()).unwrap();
@@ -1810,9 +1811,12 @@ fn a_flood_in_the_backlog_is_only_taken_in_up_to_the_cap() {
         })
         .collect();
     pass.unbind();
-    // Returns at once, having taken in the cap and no more.
+    // Takes in what waits, and never longer than the limit.
+    let began = std::time::Instant::now();
     pass.bind(owner(2), role);
-    for _ in 0..3 {
+    assert!(began.elapsed() < DRAIN_LIMIT + Duration::from_secs(5));
+    // One for each, in case the limit leaves some to the normal loop.
+    for _ in 0..=FLOOD {
         release.send(()).unwrap();
     }
     let mut seen = Vec::new();
@@ -1823,9 +1827,10 @@ fn a_flood_in_the_backlog_is_only_taken_in_up_to_the_cap() {
         let body: Value = serde_json::from_str(body).unwrap();
         seen.push(body["result"]["isError"].as_bool().unwrap());
     }
-    // The first ones were taken in as turn 1's; the rest went to the normal
-    // loop, which stamped them after the bind.
-    assert_eq!(seen.iter().filter(|refused| **refused).count(), DRAIN_CAP);
+    // Everything taken in within the limit is turn 1's, so refused. A
+    // connection left to the normal loop after the limit is not counted on.
+    assert!(seen.iter().filter(|refused| **refused).count() > 0);
+    assert_eq!(seen.len(), FLOOD);
     assert_eq!(first.join().unwrap().0, 200);
     drop(pass);
     let _ = std::fs::remove_dir_all(folder);
