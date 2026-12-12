@@ -410,7 +410,7 @@ fn claude_command(
     for folder in plugins {
         command.arg("--plugin-dir").arg(folder);
     }
-    // The repo's approved hooks and env, in Sugento's own private file. Only
+    // The repo's approved hooks, env and permission rules, in Sugento's own private file. Only
     // that: `--setting-sources` above stays `user`. The path is all that
     // is passed: no token, no text of the file.
     if let Some(file) = settings {

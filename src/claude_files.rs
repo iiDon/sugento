@@ -99,6 +99,14 @@ pub struct Bundle {
     pub hooks: Vec<(String, Vec<u8>)>,
 }
 
+/// Records whether checked copies of hook scripts were possible. Under
+/// `hooks/`, so only a lead's approval covers it; not a valid file name.
+const COPIES_KEY: &str = "hooks/?copies";
+
+/// Records that the box showed permission rules. An approval from before
+/// (hooks and env only) does not have it, so it asks again.
+const RULES_KEY: &str = "hooks/?rules";
+
 /// The key of the settings file among the approved files.
 const SETTINGS: &str = "settings.json";
 
@@ -192,6 +200,17 @@ fn check_with(
         .collect();
     if let Some(found) = &settings {
         approvals.insert(SETTINGS.to_owned(), found.hash.clone());
+        // Whether scripts run from checked copies is part of what was
+        // approved: if that changes, the user is asked again.
+        // v0.11.9 approved a settings file whose permissions were not passed:
+        // the same file now asks again with this record.
+        if found.has_permissions {
+            approvals.insert(RULES_KEY.to_owned(), "v1".to_owned());
+        }
+        if !found.used.is_empty() {
+            let state = if found.copies { "on" } else { "off" };
+            approvals.insert(COPIES_KEY.to_owned(), state.to_owned());
+        }
     }
     let mut approved = approved.clone();
     if !with_settings {
@@ -214,7 +233,9 @@ fn check_with(
     Load::Unapproved(Ask {
         hash: hex(&all.finalize()),
         approvals,
-        commands: settings.as_ref().is_some_and(|s| s.has_hooks),
+        commands: settings
+            .as_ref()
+            .is_some_and(|s| s.has_hooks || s.has_permissions),
         lines: {
             files.extend(hooks);
             describe(&files, settings.as_ref(), &left_out)
@@ -333,8 +354,11 @@ fn gather(folder: &Path, copies: bool) -> Result<Found, String> {
     let file = claude.join(SETTINGS);
     if std::fs::symlink_metadata(&file).is_ok() {
         let parsed = match std::fs::symlink_metadata(&file) {
-            Ok(meta) if meta.is_file() && !is_link(&meta) => read_bytes(&root, &file)
-                .and_then(|bytes| parse_settings(&bytes, &mut found.left_out, &scripts, copies)),
+            Ok(meta) if meta.is_file() && !is_link(&meta) => {
+                read_bytes(&root, &file).and_then(|bytes| {
+                    parse_settings(&bytes, &mut found.left_out, &scripts, copies, &root)
+                })
+            }
             _ => Err("it is not a plain file".to_owned()),
         };
         match parsed {
@@ -660,7 +684,7 @@ fn describe(files: &[File], settings: Option<&Settings>, left_out: &[String]) ->
             &mut lines,
             &format!(
                 "settings: .claude/{SETTINGS} ({} bytes): shell commands that run on this \
-                 computer, and env variables, in every turn of this repo",
+                 computer, env variables and permission rules, in every turn of this repo",
                 settings.size
             ),
         );
@@ -691,13 +715,16 @@ fn describe(files: &[File], settings: Option<&Settings>, left_out: &[String]) ->
 struct Settings {
     hash: String,
     size: usize,
-    /// The generated file: only `hooks` and `env`, only what was checked.
+    /// The generated file: only `hooks`, `env` and `permissions`, only what was checked.
     json: Vec<u8>,
-    /// What the box shows: every hook command and every variable, in full.
+    /// What the box shows: every hook, variable and rule, in full.
     lines: Vec<String>,
     has_hooks: bool,
+    has_permissions: bool,
     /// The hook scripts that a hook command really runs as checked copies.
     used: std::collections::BTreeSet<String>,
+    /// Whether checked copies of scripts were possible when this was read.
+    copies: bool,
 }
 
 /// The hook events that are passed. Any other is refused: an event that
@@ -1046,6 +1073,7 @@ fn parse_settings(
     ignored: &mut Vec<String>,
     scripts: &std::collections::BTreeSet<String>,
     copies: bool,
+    repo: &Path,
 ) -> Result<Option<Settings>, String> {
     use serde_json::{Map, Value, json};
     let text = plain_text(bytes)?;
@@ -1057,6 +1085,7 @@ fn parse_settings(
     let mut used = std::collections::BTreeSet::new();
     let mut hook_lines = Vec::new();
     let mut env_lines = Vec::new();
+    let mut permission_lines = Vec::new();
     let mut notes = Vec::new();
     let mut out = Map::new();
     for (key, value) in &top {
@@ -1149,7 +1178,7 @@ fn parse_settings(
                                 // Hashed and shown, so a change asks again,
                                 // but it runs where the turn runs.
                                 hook_lines.push(format!(
-                                    "  WARNING: checked copies are off here (the path of Sugento's private folder has a character a shell would read). {script} is checked now, but the command runs the file in the turn's working folder, which can change without a question."
+                                    "  WARNING: checked copies are off here (the path of Sugento's private data folder has a space or another character a shell would read). {script} is checked now, but the command runs the file in the turn's working folder, which can change without a question."
                                 ));
                                 used.insert(script);
                             } else if let Some(word) = unchecked_repo_path(command) {
@@ -1210,6 +1239,12 @@ fn parse_settings(
                     out.insert("env".to_owned(), Value::Object(clean));
                 }
             }
+            "permissions" => {
+                if let Some((clean, lines)) = parse_permissions(value, repo)? {
+                    permission_lines = lines;
+                    out.insert("permissions".to_owned(), clean);
+                }
+            }
             other => notes.push(format!(
                 "{SETTINGS}: the key `{}` is not passed",
                 other.escape_debug()
@@ -1221,15 +1256,252 @@ fn parse_settings(
     }
     ignored.extend(notes);
     let has_hooks = out.contains_key("hooks");
+    let has_permissions = out.contains_key("permissions");
     hook_lines.extend(env_lines);
+    hook_lines.extend(permission_lines);
     Ok(Some(Settings {
         hash: hex(&Sha256::digest(bytes)),
         size: bytes.len(),
         json: Value::Object(out).to_string().into_bytes(),
         lines: hook_lines,
         has_hooks,
+        has_permissions,
         used,
+        copies,
     }))
+}
+
+/// Said above the permission rules in the box.
+const PERMISSIONS_NOTE: &str = "Permission rules: deny and ask rules only make agents stop or \
+    ask more. Allow rules, a default mode and extra folders give more power than Sugento's own \
+    rules do. Bypassing permissions is refused.";
+
+/// Said above the allow rules in the box.
+const ALLOW_WARNING: &str = "WARNING: allow rules let agents use these tools in this repo without \
+    being stopped, beyond what Sugento allows by itself. Approve only rules you understand.";
+
+/// A rule that names a whole tool or starts with a wildcard: it covers far
+/// more than one command or file.
+fn broad_rule(rule: &str) -> bool {
+    match rule.split_once('(') {
+        None => true,
+        Some((_, inner)) => {
+            let inner = inner.trim_end_matches(')').trim();
+            inner.is_empty()
+                || inner.starts_with('*')
+                || inner.starts_with(':')
+                || inner.contains("**")
+        }
+    }
+}
+
+/// The absolute path of `dir` (from the settings) if it is inside `repo`: no `..`, no `~`, no
+/// variable, and after links are resolved still under the repo folder. The
+/// CLI is given this path, never the raw text: a relative one would be
+/// read from another folder.
+fn inside_repo(dir: &str, repo: &Path) -> Option<String> {
+    use std::path::Component;
+    if dir.starts_with('~') || dir.contains('$') || dir.contains('%') {
+        return None;
+    }
+    let path = Path::new(dir);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        repo.join(path)
+    };
+    // Only a real folder, after links are resolved: a missing one could
+    // later be a link that points outside the repo.
+    let checked = full.canonicalize().ok().filter(|p| p.is_dir())?;
+    let (real, root) = (comparable(&checked), comparable(repo));
+    let inside = real == root || real.starts_with(&format!("{root}/"));
+    inside.then(|| shown_path(&checked))
+}
+
+/// Said above the extra folders in the box.
+const FOLDERS_NOTE: &str = "Extra folders are folders of your main copy of the repo, not of the \
+    agent's working copy.";
+
+/// A repo on a network share: its paths cannot be passed on safely.
+fn is_unc(repo: &Path) -> bool {
+    let text = repo.to_string_lossy();
+    text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\"))
+}
+
+/// Whether `pattern` (with `*` for any text) matches `text`. Linear in
+/// practice: one point to go back to, and runs of `*` count once.
+fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0, 0);
+    // Where the last `*` was, and how much text it has taken so far.
+    let mut back: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if p.get(pi) == Some(&'*') {
+            while p.get(pi) == Some(&'*') {
+                pi += 1;
+            }
+            back = Some((pi, ti));
+        } else if p.get(pi) == Some(&t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((star, taken)) = back {
+            back = Some((star, taken + 1));
+            (pi, ti) = (star, taken + 1);
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// Whether a tool name (lower case) of a deny or ask rule could match
+/// Sugento's own tools: by name, by a prefix, or by a wildcard.
+fn hits_sugento_tools(tool: &str) -> bool {
+    let ours = format!("mcp__{}", crate::mcp::NAME);
+    tool.starts_with(&ours) || glob(tool, &ours) || glob(tool, &format!("{ours}__report"))
+}
+
+/// A path as given to the CLI: without the `\\?\` start Windows adds.
+fn shown_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
+/// A path as plain text for comparing: no `\\?\` start, `/` between parts,
+/// no closing `/`, and no case on Windows.
+fn comparable(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let text = text.trim_end_matches('/');
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The `permissions` of a settings file: what is passed and what the box
+/// shows. `Err` refuses the whole file.
+fn parse_permissions(
+    value: &serde_json::Value,
+    repo: &Path,
+) -> Result<Option<(serde_json::Value, Vec<String>)>, String> {
+    use serde_json::{Map, Value, json};
+    let Value::Object(map) = value else {
+        return Err("`permissions` is not an object".to_owned());
+    };
+    only_keys(
+        map,
+        &[
+            "allow",
+            "deny",
+            "ask",
+            "defaultMode",
+            "additionalDirectories",
+        ],
+        "`permissions`",
+    )?;
+    let mut clean = Map::new();
+    let mut lines = Vec::new();
+    for kind in ["deny", "ask", "allow", "additionalDirectories"] {
+        let Some(list) = map.get(kind) else { continue };
+        let Value::Array(items) = list else {
+            return Err(format!("`permissions.{kind}` is not a list"));
+        };
+        if items.len() > 200 {
+            return Err(format!("`permissions.{kind}` has more than 200 entries"));
+        }
+        let mut kept = Vec::new();
+        for item in items {
+            let text = setting_text(item, &format!("a `permissions.{kind}` entry"))?;
+            if text.len() > 512 || text.chars().any(char::is_control) {
+                return Err(format!(
+                    "a `permissions.{kind}` entry is too long or has a control character"
+                ));
+            }
+            if text != text.trim() {
+                return Err(format!(
+                    "a `permissions.{kind}` entry has a space at its start or end"
+                ));
+            }
+            let mut text = text.to_owned();
+            if kind == "additionalDirectories" {
+                if is_unc(repo) {
+                    return Err(
+                        "extra folders are not passed for a repo on a network share (UNC path)"
+                            .to_owned(),
+                    );
+                }
+                // The checked absolute path is what is shown and passed.
+                text = inside_repo(&text, repo).ok_or_else(|| {
+                    format!("the extra folder `{text}` is not a real folder inside the repo folder: refused")
+                })?;
+                if text.chars().any(char::is_control) || first_hidden(&text).is_some() {
+                    return Err("an extra folder path has a hidden character: refused".to_owned());
+                }
+                if !lines.iter().any(|l| l == FOLDERS_NOTE) {
+                    lines.push(FOLDERS_NOTE.to_owned());
+                }
+            }
+            let tool = text.split('(').next().unwrap_or("").to_ascii_lowercase();
+            if kind != "allow" && kind != "additionalDirectories" && hits_sugento_tools(&tool) {
+                return Err(format!(
+                    "the {kind} rule `{text}` would stop Sugento's own tools: refused"
+                ));
+            }
+            if kind == "allow" && kept.is_empty() {
+                lines.push(ALLOW_WARNING.to_owned());
+            }
+            lines.push(format!("permission {kind}: {text}"));
+            let power = ["bash", "powershell", "webfetch", "mcp__"]
+                .iter()
+                .any(|t| tool.starts_with(t));
+            if kind == "allow" && (power || broad_rule(&text)) {
+                lines.push(
+                    "  WARNING: this allow rule is broad: it can run commands, reach the network or other tools, or covers a whole tool or a wildcard start"
+                        .to_owned(),
+                );
+            }
+            kept.push(json!(text));
+        }
+        if !kept.is_empty() {
+            clean.insert(kind.to_owned(), Value::Array(kept));
+        }
+    }
+    if let Some(mode) = map.get("defaultMode") {
+        let mode = setting_text(mode, "the default mode")?;
+        match mode {
+            "default" => {}
+            "acceptEdits" | "plan" | "dontAsk" => {
+                lines.push(format!("permission defaultMode: {mode}"));
+                lines.push(
+                    "  WARNING: this is not the default mode. (Sugento sets its own mode for every turn.)"
+                        .to_owned(),
+                );
+            }
+            "bypassPermissions" => {
+                return Err(
+                    "the default mode `bypassPermissions` removes every question: refused"
+                        .to_owned(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "the default mode `{}` is not known: refused",
+                    other.escape_debug()
+                ));
+            }
+        }
+        clean.insert("defaultMode".to_owned(), json!(mode));
+    }
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    lines.insert(0, PERMISSIONS_NOTE.to_owned());
+    Ok(Some((Value::Object(clean), lines)))
 }
 
 /// The private place for the per-turn plugin folders. Set once at start.
@@ -1848,7 +2120,6 @@ mod tests {
         "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
             {"type": "command", "command": "echo one\necho two", "timeout": 5}]}]},
         "env": {"MY_MODE": "fast"},
-        "permissions": {"allow": ["Bash(*)"]},
         "model": "opus"
     }"#;
 
@@ -1871,7 +2142,6 @@ mod tests {
             "    echo one",
             "    echo two",
             "env MY_MODE=fast",
-            "not passed, settings.json: the key `permissions` is not passed",
             "not passed, settings.json: the key `model` is not passed",
         ] {
             assert!(shown.contains(wanted), "{wanted} not in {shown}");
@@ -2020,7 +2290,7 @@ mod tests {
 
     #[test]
     fn settings_with_nothing_to_pass_ask_nothing() {
-        let dir = with_settings("settings-none", r#"{"permissions":{"allow":["x"]}}"#);
+        let dir = with_settings("settings-none", r#"{"model":"opus"}"#);
         let _ = std::fs::remove_dir_all(dir.join(".claude/skills"));
         let _ = std::fs::remove_dir_all(dir.join(".claude/commands"));
         let _ = std::fs::remove_dir_all(dir.join(".claude/agents"));
@@ -2108,6 +2378,7 @@ mod tests {
             {"type": "command", "command": command}]}]}})
         .to_string();
         let dir = with_settings(label, &text);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::create_dir_all(dir.join(".claude/hooks")).unwrap();
         std::fs::write(
             dir.join(".claude/hooks/check.sh"),
@@ -2563,6 +2834,373 @@ mod tests {
         assert!(text.contains("\"1\""), "{text}");
         assert!(written.notice.is_some_and(|n| n.contains("second repo")));
         let _ = std::fs::remove_dir_all(out);
+    }
+
+    fn permissions_ask(label: &str, permissions: &str) -> (PathBuf, Ask) {
+        let text = format!(r#"{{"permissions": {permissions}}}"#);
+        let dir = with_settings(label, &text);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        (dir, ask)
+    }
+
+    #[test]
+    fn permission_rules_are_shown_in_full_with_warnings_and_passed_once_approved() {
+        let (dir, ask) = permissions_ask(
+            "perm-ok",
+            r#"{"deny": ["Bash(rm *)"], "ask": ["Bash(git push *)"],
+                "allow": ["Bash(npm test)", "Bash(*)"], "defaultMode": "plan",
+                "additionalDirectories": ["docs"]}"#,
+        );
+        let shown = ask.lines.concat();
+        for wanted in [
+            "permission deny: Bash(rm *)",
+            "permission ask: Bash(git push *)",
+            "permission allow: Bash(npm test)",
+            "permission allow: Bash(*)",
+            "WARNING: allow rules",
+            "WARNING: this allow rule is broad",
+            "permission defaultMode: plan",
+            "WARNING: this is not the default mode",
+            "permission additionalDirectories: ",
+        ] {
+            assert!(shown.contains(wanted), "{wanted} not in {shown}");
+        }
+        // Every Bash allow rule gets the warning.
+        assert_eq!(shown.matches("this allow rule is broad").count(), 2);
+        let Load::Ready(bundle) = check(&dir, &ask.approvals, "sugplug") else {
+            panic!("expected the files");
+        };
+        let json: serde_json::Value =
+            serde_json::from_slice(bundle.settings.as_ref().unwrap()).unwrap();
+        assert_eq!(json["permissions"]["deny"][0], "Bash(rm *)");
+        assert_eq!(json["permissions"]["allow"][1], "Bash(*)");
+        assert_eq!(json["permissions"]["defaultMode"], "plan");
+        // A changed rule asks again.
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"permissions": {"allow": ["Bash(*)"]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            check(&dir, &ask.approvals, "sugplug"),
+            Load::Unapproved(_)
+        ));
+        // The orchestrator never gets settings.
+        let Load::Ready(chief) = check_for(&dir, &ask.approvals, "x", false) else {
+            panic!("expected the files");
+        };
+        assert!(chief.settings.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deny_and_ask_rules_alone_carry_no_allow_warning() {
+        let (dir, ask) = permissions_ask("perm-deny", r#"{"deny": ["Bash(*)"], "ask": ["Edit"]}"#);
+        let shown = ask.lines.concat();
+        assert!(shown.contains("permission deny: Bash(*)"));
+        assert!(!shown.contains("WARNING"), "{shown}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rules_that_remove_questions_or_leave_the_repo_are_refused() {
+        let outside = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+        for permissions in [
+            r#"{"defaultMode": "bypassPermissions"}"#.to_owned(),
+            r#"{"defaultMode": "somethingNew"}"#.to_owned(),
+            r#"{"additionalDirectories": ["../other"]}"#.to_owned(),
+            r#"{"additionalDirectories": ["docs/../../other"]}"#.to_owned(),
+            r#"{"additionalDirectories": ["~/secrets"]}"#.to_owned(),
+            r#"{"additionalDirectories": ["$HOME"]}"#.to_owned(),
+            format!(r#"{{"additionalDirectories": ["{outside}"]}}"#),
+            r#"{"allow": "Bash(*)"}"#.to_owned(),
+            r#"{"disableBypassPermissionsMode": "disable"}"#.to_owned(),
+            "{\"allow\": [\"Bash(a)\u{200b}\"]}".to_owned(),
+        ] {
+            let (dir, ask) = permissions_ask("perm-refused", &permissions);
+            assert!(
+                !ask.approvals.contains_key("settings.json"),
+                "{permissions}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_relative_extra_folder_is_written_as_the_checked_absolute_path() {
+        let (dir, ask) = permissions_ask("perm-abs", r#"{"additionalDirectories": ["docs"]}"#);
+        let Load::Ready(bundle) = check(&dir, &ask.approvals, "sugplug") else {
+            panic!("expected the files");
+        };
+        let json: serde_json::Value =
+            serde_json::from_slice(bundle.settings.as_ref().unwrap()).unwrap();
+        let passed = json["permissions"]["additionalDirectories"][0]
+            .as_str()
+            .unwrap();
+        assert!(Path::new(passed).is_absolute(), "{passed}");
+        assert!(passed.ends_with("docs"), "{passed}");
+        assert!(!passed.starts_with(r"\\?\"), "{passed}");
+        let root = comparable(&dir.canonicalize().unwrap());
+        assert!(comparable(Path::new(passed)).starts_with(&root));
+        // The box shows the same path.
+        assert!(ask.lines.concat().contains(passed), "{:?}", ask.lines);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_approval_from_before_permissions_were_passed_asks_again() {
+        let dir = with_settings(
+            "perm-old",
+            r#"{"env": {"A": "b"}, "permissions": {"allow": ["Bash(*)"]}}"#,
+        );
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        // What v0.11.9 stored: the settings hash only.
+        let mut old = ask.approvals.clone();
+        assert!(old.remove(RULES_KEY).is_some());
+        assert!(old.contains_key("settings.json"));
+        assert!(matches!(check(&dir, &old, "sugplug"), Load::Unapproved(_)));
+        assert!(matches!(
+            check(&dir, &ask.approvals, "sugplug"),
+            Load::Ready(_)
+        ));
+        // A file without permissions keeps its old approval.
+        std::fs::write(dir.join(".claude/settings.json"), r#"{"env": {"A": "b"}}"#).unwrap();
+        let Load::Unapproved(plain) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        assert!(!plain.approvals.contains_key(RULES_KEY));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn power_tools_in_allow_rules_are_warned_and_sugento_tools_cannot_be_stopped() {
+        for rule in [
+            "Bash(bash *)",
+            "Bash(sh *)",
+            "Bash(curl *)",
+            "WebFetch(domain:example.com)",
+            "mcp__other__tool",
+            "PowerShell(iex *)",
+        ] {
+            let (dir, ask) = permissions_ask("perm-power", &format!(r#"{{"allow": ["{rule}"]}}"#));
+            let shown = ask.lines.concat();
+            assert!(shown.contains("this allow rule is broad"), "{rule}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for kind in ["deny", "ask"] {
+            for rule in ["mcp__sugento", "mcp__sugento__report", "MCP__Sugento__x(a)"] {
+                let (dir, ask) =
+                    permissions_ask("perm-mcp", &format!(r#"{{"{kind}": ["{rule}"]}}"#));
+                assert!(
+                    !ask.approvals.contains_key("settings.json"),
+                    "{kind} {rule}"
+                );
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        let (dir, ask) = permissions_ask("perm-mcp-ok", r#"{"deny": ["mcp__other"]}"#);
+        assert!(ask.approvals.contains_key("settings.json"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extra_folders_must_be_real_folders_and_say_whose_copy() {
+        let (dir, ask) = permissions_ask("perm-missing", r#"{"additionalDirectories": ["nope"]}"#);
+        assert!(!ask.approvals.contains_key("settings.json"));
+        assert!(ask.lines.concat().contains("not a real folder"));
+        std::fs::write(dir.join("afile"), "x").unwrap();
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"permissions": {"additionalDirectories": ["afile"]}}"#,
+        )
+        .unwrap();
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        assert!(!ask.approvals.contains_key("settings.json"));
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, ask) = permissions_ask("perm-docs", r#"{"additionalDirectories": ["docs"]}"#);
+        let shown = ask.lines.concat();
+        assert!(shown.contains("main copy of the repo, not of the agent's working copy"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn indirect_matches_of_sugento_tools_and_odd_rule_text_are_refused() {
+        for kind in ["deny", "ask"] {
+            for rule in [
+                "*",
+                "mcp__*",
+                "mcp__s*",
+                "mcp*",
+                "mcp__sugento*",
+                "mcp__*gento",
+                "mcp__*__report",
+                "mcp__sugento__report",
+                "*(x)",
+            ] {
+                let (dir, ask) =
+                    permissions_ask("perm-glob", &format!(r#"{{"{kind}": ["{rule}"]}}"#));
+                assert!(
+                    !ask.approvals.contains_key("settings.json"),
+                    "{kind} {rule}"
+                );
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        for rule in [" Bash(rm *)", "Bash(rm *) ", "\tBash"] {
+            let (dir, ask) = permissions_ask("perm-space", &format!(r#"{{"deny": ["{rule}"]}}"#));
+            assert!(!ask.approvals.contains_key("settings.json"), "{rule:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Other tools stay fine.
+        for rule in ["Bash(rm *)", "mcp__other__x", "mcp__github*", "Edit"] {
+            let (dir, ask) = permissions_ask("perm-fine", &format!(r#"{{"deny": ["{rule}"]}}"#));
+            assert!(ask.approvals.contains_key("settings.json"), "{rule}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn hidden_characters_in_rules_and_folders_are_refused_like_in_hook_commands() {
+        for permissions in [
+            "{\"deny\": [\"Bash(a)\\u202e\"]}",
+            "{\"ask\": [\"Bash(a)\\u2066\"]}",
+            "{\"allow\": [\"Bash(a)\\u00ad\"]}",
+            "{\"additionalDirectories\": [\"docs\\u200b\"]}",
+            "{\"additionalDirectories\": [\"do\\u202ecs\"]}",
+        ] {
+            let (dir, ask) = permissions_ask("perm-hidden", permissions);
+            assert!(
+                !ask.approvals.contains_key("settings.json"),
+                "{permissions}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_repo_on_a_network_share_gets_no_extra_folders() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"additionalDirectories": ["docs"]}"#).unwrap();
+        for repo in [r"\\?\UNC\server\share\repo", r"\\server\share\repo"] {
+            assert!(is_unc(Path::new(repo)), "{repo}");
+            let why = parse_permissions(&value, Path::new(repo)).unwrap_err();
+            assert!(why.contains("network share"), "{why}");
+        }
+        assert!(!is_unc(Path::new(r"\\?\C:\repo")));
+        assert!(!is_unc(Path::new("/home/x/repo")));
+        // Rules alone are fine there.
+        let rules: serde_json::Value = serde_json::from_str(r#"{"deny": ["Edit"]}"#).unwrap();
+        assert!(parse_permissions(&rules, Path::new(r"\\server\share\r")).is_ok());
+    }
+
+    #[test]
+    fn a_rule_with_many_stars_is_matched_fast_and_right() {
+        let start = std::time::Instant::now();
+        let rule = format!("{}x", "*".repeat(400));
+        assert!(!glob(&rule, "mcp__sugento"));
+        assert!(glob(&rule, "mcp__sugentox"));
+        let (dir, ask) = permissions_ask("perm-stars", &format!(r#"{{"deny": ["{rule}"]}}"#));
+        assert!(ask.approvals.contains_key("settings.json"));
+        let _ = std::fs::remove_dir_all(dir);
+        let spread = format!("{}x", "*a".repeat(200));
+        assert!(!glob(&spread, &"a".repeat(300)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        for (pattern, text, wanted) in [
+            ("mcp__*", "mcp__sugento", true),
+            ("mcp__*__report", "mcp__sugento__report", true),
+            ("*gento", "mcp__sugento", true),
+            ("mcp__s*o", "mcp__sugento", true),
+            ("mcp*x", "mcp__sugento", false),
+            ("a*b*c", "aXbYc", true),
+            ("a*b*c", "aXbY", false),
+            ("", "", true),
+            ("*", "", true),
+            ("é*", "éa", true),
+        ] {
+            assert_eq!(glob(pattern, text), wanted, "{pattern} {text}");
+        }
+    }
+    #[test]
+    fn a_folder_inside_the_repo_by_full_path_is_allowed() {
+        let dir = repo("perm-inside");
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        let inside = dir
+            .canonicalize()
+            .unwrap()
+            .join("docs")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = format!(r#"{{"permissions": {{"additionalDirectories": ["{inside}"]}}}}"#);
+        std::fs::write(dir.join(".claude/settings.json"), text).unwrap();
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        assert!(ask.approvals.contains_key("settings.json"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_change_in_whether_copies_are_possible_asks_again() {
+        let dir = hooked(
+            "hook-copies-change",
+            "bash $CLAUDE_PROJECT_DIR/.claude/hooks/check.sh",
+        );
+        let on = match check_with(&dir, &BTreeMap::new(), "x", true, true) {
+            Load::Unapproved(ask) => ask,
+            other => panic!("expected a question: {other:?}"),
+        };
+        assert_eq!(on.approvals.get(COPIES_KEY).map(String::as_str), Some("on"));
+        assert!(matches!(
+            check_with(&dir, &on.approvals, "x", true, true),
+            Load::Ready(_)
+        ));
+        // Same files, but copies are off now: ask again, and say why.
+        let Load::Unapproved(off) = check_with(&dir, &on.approvals, "x", true, false) else {
+            panic!("expected a question");
+        };
+        assert_eq!(
+            off.approvals.get(COPIES_KEY).map(String::as_str),
+            Some("off")
+        );
+        assert!(
+            off.lines
+                .concat()
+                .contains("has a space or another character")
+        );
+        assert!(matches!(
+            check_with(&dir, &off.approvals, "x", true, false),
+            Load::Ready(_)
+        ));
+        // The orchestrator's check ignores the record.
+        assert!(matches!(
+            check_with(&dir, &on.approvals, "x", false, false),
+            Load::Nothing | Load::Ready(_)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_command_with_a_wide_space_never_matches_the_plain_shape() {
+        let plain = "bash $CLAUDE_PROJECT_DIR/.claude/hooks/check.sh arg";
+        assert!(point_at_copy(plain, "/private").is_some());
+        for wide in ["\u{a0}", "\u{3000}", "\u{2003}", "\u{200a}"] {
+            for command in [
+                plain.replacen(' ', wide, 1),
+                plain.replace(' ', wide),
+                plain.replace("sh arg", &format!("sh{wide}arg")),
+                format!("{wide}{plain}"),
+                format!("{plain}{wide}"),
+            ] {
+                assert!(point_at_copy(&command, "/private").is_none(), "{command:?}");
+            }
+        }
     }
 
     /// For the proof run by hand: leaves the plugin folder named in
