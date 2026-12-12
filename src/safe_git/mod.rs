@@ -698,8 +698,86 @@ pub fn network(folder: &Path) -> Command {
     make(folder, true)
 }
 
+/// Which GitHub repo each of the app's repo folders is. `Some(slug)` pins every
+/// `gh` call in that folder to `owner/name` (through `GH_REPO`), `None` refuses
+/// them (the folder has no recorded GitHub repo). A folder that is not listed
+/// (the home folder, a folder `gh repo create` is about to use) is not pinned.
+/// The slug comes from the app's own record, never from the repo's remotes: a
+/// hostile remote URL cannot make the app list or merge pull requests of
+/// another repo.
+fn pins() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Option<String>>> {
+    static PINS: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Option<String>>>> =
+        OnceLock::new();
+    PINS.get_or_init(Default::default)
+}
+
+/// Records the GitHub repo (`owner/name`) of a folder for the `gh` calls.
+pub fn pin(folder: &Path, slug: Option<String>) {
+    if let Ok(mut map) = pins().lock() {
+        map.insert(folder.to_path_buf(), slug);
+    }
+}
+
+/// The `owner/name` that the repo's own `remote.origin.url` names, when that is
+/// a single github.com address. Read once, when the app first records a repo;
+/// after that the record is used, not the remote.
+pub fn origin_slug(folder: &Path) -> Option<String> {
+    let out = command(folder)
+        .args([
+            "config",
+            "--local",
+            "--no-includes",
+            "--get-all",
+            "remote.origin.url",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let url = lines.next()?;
+    lines.next().is_none().then(|| github_slug(url)).flatten()
+}
+
+/// `owner/name` from `https://github.com/o/r(.git)`, `git@github.com:o/r.git`
+/// or `ssh://git@github.com/o/r.git`; anything else is `None`.
+fn github_slug(url: &str) -> Option<String> {
+    let rest = [
+        "https://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| url.strip_prefix(prefix))?;
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (owner, name) = rest.split_once('/')?;
+    for part in [owner, name] {
+        crate::add_repo::github_name(part).ok()?;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
 /// A `gh` command with the same environment, because `gh` runs git itself.
 pub fn gh(folder: &Path) -> Command {
+    let pinned = pins().lock().ok().and_then(|map| map.get(folder).cloned());
+    if let Some(None) = pinned {
+        // No recorded GitHub repo for this folder: nothing is asked of `gh`.
+        let mut command = Command::new("gh");
+        command
+            .arg("--sugento-refused-no-recorded-github-repo")
+            .current_dir(folder)
+            .stdin(Stdio::null());
+        return command;
+    }
+    let mut command = gh_unpinned(folder);
+    if let Some(Some(slug)) = pinned {
+        command.env("GH_REPO", slug);
+    }
+    command
+}
+
+fn gh_unpinned(folder: &Path) -> Command {
     let user = user();
     let hooks = hooks_dir();
     // `gh` runs no status: a repo that cannot be read gets no extras.

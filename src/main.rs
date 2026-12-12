@@ -992,6 +992,9 @@ impl App {
         let demo = std::env::args().any(|arg| arg == "--demo");
         let mut state = if demo { demo::state() } else { store::load() };
         metrics::loaded(&mut state.projects);
+        if !demo {
+            pin_repos(&mut state);
+        }
         if state
             .current
             .is_some_and(|index| index >= state.projects.len())
@@ -5681,6 +5684,9 @@ impl App {
                     result,
                 } => {
                     self.github_running = self.github_running.saturating_sub(1);
+                    if let (Ok(()), Some(owner)) = (&result, &account) {
+                        self.record_github(pi, &lead, &format!("{owner}/{name}"));
+                    }
                     let Some(agent) = self
                         .state
                         .projects
@@ -6371,13 +6377,16 @@ fn build_project(form: &Form) -> Result<Project, String> {
             return Err(format!("{raw} is not a git repo (no .git inside)."));
         }
         let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
-        repos.push(Repo {
+        let mut repo = Repo {
             mcp_approved: None,
             claude_approved: Default::default(),
             name: repo_name,
             path,
             max_workers: 0,
-        });
+            github: None,
+        };
+        pin_repo(&mut repo);
+        repos.push(repo);
     }
     if repos.is_empty() {
         return Err("Add at least one repo folder.".to_owned());
@@ -6457,14 +6466,57 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         project.chief_spec.clone(),
         path.clone(),
     ));
-    project.repos.push(Repo {
+    let mut repo = Repo {
         mcp_approved: None,
         claude_approved: Default::default(),
         name,
         path,
         max_workers: 0,
-    });
+        github: None,
+    };
+    // An existing clone is recorded now; a repo that was just made has no
+    // remote yet and is recorded when it is published.
+    if let Some(slug) = safe_git::origin_slug(&repo.path) {
+        repo.github = Some(slug);
+        pin_repo(&mut repo);
+    }
+    project.repos.push(repo);
     (id, lead)
+}
+
+/// Gives every repo its recorded GitHub repo and tells `gh` about it. A repo
+/// that has none yet is read once from its `origin` (the first time the app
+/// sees it); from then on the record is used and the remote is not asked, so a
+/// later hostile remote URL changes nothing. A repo without a github.com
+/// origin is pinned to nothing: `gh` calls in it are refused.
+fn pin_repos(state: &mut State) {
+    for project in &mut state.projects {
+        project.repos.iter_mut().for_each(pin_repo);
+    }
+}
+
+fn pin_repo(repo: &mut Repo) {
+    if repo.github.is_none() {
+        repo.github = safe_git::origin_slug(&repo.path);
+    }
+    safe_git::pin(&repo.path, repo.github.clone());
+}
+
+impl App {
+    /// Records the GitHub repo the app just made for a lead's repo.
+    fn record_github(&mut self, pi: usize, lead: &str, slug: &str) {
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        let index = project.agents.iter().find_map(|agent| match agent.role {
+            Role::Lead { repo } if agent.name == lead => Some(repo),
+            _ => None,
+        });
+        if let Some(repo) = index.and_then(|i| project.repos.get_mut(i)) {
+            repo.github = Some(slug.to_owned());
+            safe_git::pin(&repo.path, repo.github.clone());
+        }
+    }
 }
 
 /// The folder an `add_repo` request would create, if it is allowed.

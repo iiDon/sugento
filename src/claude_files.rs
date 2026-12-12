@@ -1740,6 +1740,7 @@ mod tests {
             name: "r".to_owned(),
             path: path.to_path_buf(),
             max_workers: 0,
+            github: None,
             mcp_approved: None,
             claude_approved: approved,
         }

@@ -1097,6 +1097,7 @@ mod tests {
             name: "r".to_owned(),
             path: repo.clone(),
             max_workers: 0,
+            github: None,
             mcp_approved: None,
             claude_approved: if approved {
                 ask.approvals

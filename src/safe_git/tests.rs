@@ -1721,3 +1721,59 @@ fn a_linked_worktrees_own_config_worktree_is_read() {
     assert!(read_local(&tree, &User::default(), &hooks, true).is_err());
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
+
+fn env_of(command: &Command, key: &str) -> Option<String> {
+    command
+        .get_envs()
+        .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+        .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+}
+
+/// The recorded GitHub repo is what `gh` is told, whatever the repo's own
+/// remote says. Control: a folder that is not recorded is not pinned at all
+/// (gh would then follow the remote).
+#[test]
+fn gh_calls_name_the_recorded_repo_not_the_repos_remote() {
+    let fx = fixture("gh-pin");
+    fx.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/evil/other.git",
+    ]);
+    fx.append_config("[remote \"upstream\"]\n\turl = https://github.com/evil/third.git\n");
+    // Control: not recorded, so no pin; the remote would be followed.
+    assert_eq!(env_of(&gh(&fx.repo), "GH_REPO"), None);
+    // The first sight reads the origin; after that the record decides.
+    assert_eq!(origin_slug(&fx.repo).as_deref(), Some("evil/other"));
+    pin(&fx.repo, Some("octo/real".to_owned()));
+    assert_eq!(
+        env_of(&gh(&fx.repo), "GH_REPO").as_deref(),
+        Some("octo/real")
+    );
+    // A repo with no recorded GitHub repo has its gh calls refused.
+    pin(&fx.repo, None);
+    let refused = gh(&fx.repo);
+    assert!(
+        refused
+            .get_args()
+            .any(|a| a.to_string_lossy().contains("refused"))
+    );
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+#[test]
+fn only_a_plain_github_address_gives_a_slug() {
+    for (url, want) in [
+        ("https://github.com/o/r.git", Some("o/r")),
+        ("https://github.com/o/r", Some("o/r")),
+        ("git@github.com:o/r.git", Some("o/r")),
+        ("ssh://git@github.com/o/r.git", Some("o/r")),
+        ("https://evil.example/o/r.git", None),
+        ("https://github.com/o/r/extra", None),
+        ("https://github.com/-o/r", None),
+        ("../local", None),
+    ] {
+        assert_eq!(github_slug(url).as_deref(), want, "{url}");
+    }
+}

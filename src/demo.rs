@@ -367,6 +367,7 @@ pub fn state() -> State {
             .map(|name| Repo {
                 mcp_approved: None,
                 claude_approved: Default::default(),
+                github: None,
                 name: (*name).to_owned(),
                 path: PathBuf::from(format!("C:/code/acme/{name}")),
                 max_workers: match *name {
