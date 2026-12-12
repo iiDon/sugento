@@ -257,25 +257,22 @@ fn mention_picker<'a>(app: &'a App, is_chief: bool) -> El<'a> {
     Row::with_children(buttons).spacing(6).wrap().into()
 }
 
-/// What the empty box suggests: the agent's own `suggest`, else a question
-/// from the state of the board. `None` once the user writes, attaches an image
-/// or has a question to answer.
+/// What the empty box suggests: the agent's own `suggest`, shown in the
+/// thread it was made for; else, in the orchestrator's chat, "What needs me?"
+/// while something waits for the user. `None` otherwise (and once the user
+/// writes, attaches an image or has a question to answer), so Tab keeps
+/// moving the keyboard focus.
 pub fn suggestion_for<'a>(app: &App, agent: &'a Agent) -> Option<&'a str> {
     if !app.input.is_empty() || !app.images.is_empty() || question::pending(agent).is_some() {
         return None;
     }
-    if !agent.suggestion.is_empty() {
-        return Some(&agent.suggestion);
+    if let Some((thread, words)) = &agent.suggestion {
+        return (*thread == app.open_thread()).then_some(words.as_str());
     }
     let waiting = app
         .project()
         .is_some_and(|p| crate::status::needs_you_count(p, None) > 0);
-    Some(match (agent.role == Role::Chief, waiting, agent.busy) {
-        (true, true, _) => "What needs me?",
-        (true, false, _) => "Status report",
-        (false, _, true) => "What are you doing?",
-        (false, _, false) => "What is blocking you?",
-    })
+    (agent.role == Role::Chief && waiting).then_some("What needs me?")
 }
 
 pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {

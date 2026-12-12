@@ -3595,69 +3595,101 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
 
 // ---- Tab accepts the suggested next message (#66) ----
 
-fn tab_in_the_box(app: &mut App) -> Vec<Message> {
+const WITH_GHOST: &str = "Tab takes the suggestion  ·  Enter sends";
+const NO_GHOST: &str = "Enter sends  ·  Shift+Enter: new line";
+
+/// Clicks into the message box (the line `tips` is just under it) and
+/// presses Tab.
+fn tab_in_the_box(app: &mut App, tips: &str) -> Vec<Message> {
     let mut screen = Simulator::with_size(
         iced::Settings::default(),
         iced::Size::new(1600.0, 1000.0),
         app.view(),
     );
-    // The line under the box says Tab; the box itself is just above it.
-    let tips = screen
-        .find("Tab takes the suggestion  ·  Enter sends")
-        .expect("the tips line")
-        .bounds();
+    let tips = screen.find(tips).expect("the tips line").bounds();
     screen.point_at(iced::Point::new(tips.x + 20.0, tips.y - 24.0));
     let _ = screen.simulate(iced_test::simulator::click());
     screen.tap_key(Key::Named(Named::Tab));
     screen.into_messages().collect()
 }
 
+fn takes(messages: &[Message], words: &str) -> bool {
+    messages
+        .iter()
+        .any(|m| matches!(m, Message::Input(t) if t == words))
+}
+
+fn suggest(app: &mut App, id: model::AgentId, thread: model::Thread, words: &str) {
+    app.state.projects[0].agent_mut(id).unwrap().suggestion = Some((thread, words.into()));
+}
+
 #[test]
 fn tab_in_an_empty_box_takes_the_agents_suggestion() {
     let mut app = chief_app();
     let id = app.selected.unwrap();
-    app.state.projects[0].agent_mut(id).unwrap().suggestion = "Ship the login page".into();
-    let messages = tab_in_the_box(&mut app);
-    assert!(
-        messages
-            .iter()
-            .any(|m| matches!(m, Message::Input(t) if t == "Ship the login page")),
-        "{messages:?}"
-    );
+    suggest(&mut app, id, model::Thread::General, "Ship the login page");
+    let messages = tab_in_the_box(&mut app, WITH_GHOST);
+    assert!(takes(&messages, "Ship the login page"), "{messages:?}");
     assert!(!messages.iter().any(|m| matches!(m, Message::Tab(_))));
     let _ = app.update(Message::Input("Ship the login page".into()));
     assert_eq!(app.input, "Ship the login page");
 }
 
 #[test]
-fn without_a_suggestion_the_box_offers_a_question_from_the_board() {
+fn the_board_fallback_shows_only_while_something_needs_the_user() {
     let mut app = chief_app();
     let id = app.selected.unwrap();
-    app.state.projects[0]
-        .agent_mut(id)
-        .unwrap()
-        .suggestion
-        .clear();
-    let project = app.project().unwrap();
-    let asks = if crate::status::needs_you_count(project, None) > 0 {
-        "What needs me?"
-    } else {
-        "Status report"
-    };
-    let messages = tab_in_the_box(&mut app);
+    app.state.projects[0].agent_mut(id).unwrap().suggestion = None;
+    assert!(crate::status::needs_you_count(&app.state.projects[0], None) > 0);
+    let messages = tab_in_the_box(&mut app, WITH_GHOST);
+    assert!(takes(&messages, "What needs me?"), "{messages:?}");
+}
+
+#[test]
+fn with_no_ghost_text_tab_is_left_to_move_the_focus() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    let agent = app.state.projects[0].agent_mut(lead).unwrap();
+    (agent.suggestion, agent.busy) = (None, false);
+    let agent = app.state.projects[0].agent(lead).unwrap();
+    assert_eq!(crate::ui::chat::suggestion_for(&app, agent), None);
+    let messages = tab_in_the_box(&mut app, NO_GHOST);
     assert!(
-        messages
-            .iter()
-            .any(|m| matches!(m, Message::Input(t) if t == asks)),
+        !messages.iter().any(|m| matches!(m, Message::Input(_))),
         "{messages:?}"
     );
 }
 
 #[test]
-fn sending_clears_the_suggestion_and_a_typed_box_shows_none() {
+fn a_popup_swallows_tab_so_nothing_is_accepted() {
     let mut app = chief_app();
     let id = app.selected.unwrap();
-    app.state.projects[0].agent_mut(id).unwrap().suggestion = "Go on".into();
+    suggest(&mut app, id, model::Thread::General, "Ship the login page");
+    app.agent_popup = Some((id, std::time::Instant::now()));
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1600.0, 1000.0),
+        app.view(),
+    );
+    screen.tap_key(Key::Named(Named::Tab));
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(!takes(&messages, "Ship the login page"), "{messages:?}");
+}
+
+#[test]
+fn a_suggestion_shows_only_in_its_own_thread_and_dies_on_send_hold_or_a_new_turn() {
+    let mut app = chief_app();
+    let id = app.selected.unwrap();
+    let card = app.state.projects[0].cards[0].id;
+    suggest(&mut app, id, model::Thread::Card(card), "About the card");
+    let agent = app.state.projects[0].agent(id).unwrap();
+    assert_eq!(app.open_thread(), model::Thread::General);
+    assert_ne!(
+        crate::ui::chat::suggestion_for(&app, agent),
+        Some("About the card")
+    );
+    suggest(&mut app, id, model::Thread::General, "Go on");
     let agent = app.state.projects[0].agent(id).unwrap();
     assert_eq!(crate::ui::chat::suggestion_for(&app, agent), Some("Go on"));
     app.input = "hello".into();
@@ -3669,15 +3701,20 @@ fn sending_clears_the_suggestion_and_a_typed_box_shows_none() {
             .agent(id)
             .unwrap()
             .suggestion
-            .is_empty()
+            .is_none()
     );
-}
-
-#[test]
-fn a_suggest_action_sets_the_ghost_text_for_any_role() {
-    let a: crate::actions::Action =
-        serde_json::from_str(r#"{"do":"suggest","text":"Merge it"}"#).unwrap();
-    assert!(matches!(a, crate::actions::Action::Suggest { ref text } if text == "Merge it"));
+    // Held while the agent works.
+    suggest(&mut app, id, model::Thread::General, "Go on");
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
+    app.input = "later".into();
+    let _ = app.update(Message::Hold);
+    assert!(
+        app.state.projects[0]
+            .agent(id)
+            .unwrap()
+            .suggestion
+            .is_none()
+    );
 }
 
 /// Saves snapshots when SUGENTO_EVIDENCE names a folder.
@@ -3696,7 +3733,7 @@ fn tab_accept_snapshots() {
             .expect("save the image");
     };
     shoot(&app, "fallback-from-board");
-    app.state.projects[0].agent_mut(id).unwrap().suggestion = "Ship the login page".into();
+    suggest(&mut app, id, model::Thread::General, "Ship the login page");
     shoot(&app, "agent-suggestion");
     let _ = app.update(Message::Input("Ship the login page".into()));
     shoot(&app, "after-tab");
