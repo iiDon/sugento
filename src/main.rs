@@ -540,6 +540,15 @@ pub struct Settings {
     pub page: usize,
 }
 
+/// Deletes the saved image files of a held message that is gone for good.
+fn discard_images(paths: &[PathBuf]) {
+    if let Some(folder) = store::folder().map(|folder| folder.join("images")) {
+        for path in paths {
+            paste::discard(path, &folder);
+        }
+    }
+}
+
 /// What a button on a held message does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HeldAct {
@@ -3878,7 +3887,7 @@ impl App {
         let (Some(pi), Some(id)) = (self.state.current, self.selected) else {
             return Task::none();
         };
-        if text.is_empty() {
+        if text.is_empty() && self.images.is_empty() {
             return Task::none();
         }
         let thread = self.thread;
@@ -3888,7 +3897,19 @@ impl App {
         if !agent.busy && !agent.hold_paused {
             return self.send();
         }
-        agent.hold(text, thread);
+        // The card keeps the images as files, so they survive a restart.
+        let paths = match self.save_images() {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.notice = Some(format!("Could not save the image: {error}"));
+                return Task::none();
+            }
+        };
+        let Some(agent) = self.state.projects[pi].agent_mut(id) else {
+            return Task::none();
+        };
+        agent.hold(text, thread, paths);
+        self.images.clear();
         self.input.clear();
         self.editor = iced::widget::text_editor::Content::new();
         self.save();
@@ -3919,17 +3940,29 @@ impl App {
                 Task::batch(tasks)
             }
             HeldAct::Delete => {
-                agent.unhold(held);
+                if let Some(card) = agent.unhold(held) {
+                    discard_images(&card.images);
+                }
                 self.save();
                 Task::none()
             }
             HeldAct::Edit => {
-                if !self.input.trim().is_empty() {
+                if !self.input.trim().is_empty() || !self.images.is_empty() {
                     self.notice = Some("Send or clear what you typed first.".to_owned());
                     return Task::none();
                 }
                 match agent.unhold(held) {
                     Some(card) => {
+                        // Put the images back in the box, as they were typed.
+                        let folder = store::folder().map(|folder| folder.join("images"));
+                        self.images = card
+                            .images
+                            .iter()
+                            .filter_map(|path| paste::load_saved(path, folder.as_deref()?))
+                            .collect();
+                        if self.images.len() < card.images.len() {
+                            self.notice = Some("Some images could not be found again.".to_owned());
+                        }
                         let task = self.update(Message::Input(card.text));
                         self.save();
                         task
@@ -3960,7 +3993,19 @@ impl App {
     /// Gives the agent a held message, filed in the thread it was typed in.
     fn put_held(&mut self, pi: usize, id: AgentId, card: model::Held) {
         self.chat_rows.show_mine(id);
-        self.deliver_user(pi, id, &card.text);
+        // An image file the user deleted since is left out, and said so.
+        let (present, gone): (Vec<PathBuf>, Vec<PathBuf>) =
+            card.images.iter().cloned().partition(|path| path.is_file());
+        if !gone.is_empty() {
+            self.notice = Some(if gone.len() == 1 {
+                "1 image was no longer on this computer".to_owned()
+            } else {
+                format!("{} images were no longer on this computer", gone.len())
+            });
+        }
+        // The image lines go with the text, as for a message typed now.
+        let text = paste::with_images(&card.text, &present);
+        self.deliver_user(pi, id, &text);
         if let Some(entry) = self.state.projects[pi]
             .agent_mut(id)
             .and_then(|a| a.transcript.last_mut())
@@ -3982,8 +4027,11 @@ impl App {
             .collect();
         for id in over {
             if let Some(agent) = project.agent_mut(id) {
-                let n = agent.held.len();
-                agent.held.clear();
+                let cards = std::mem::take(&mut agent.held);
+                let n = cards.len();
+                for card in &cards {
+                    discard_images(&card.images);
+                }
                 agent.hold_paused = false;
                 self.notice = Some(format!(
                     "Dropped {n} held message(s) for {}: its task is over.",
@@ -4003,7 +4051,11 @@ impl App {
         let folder = folder.join("images");
         self.images
             .iter()
-            .map(|image| paste::save(&folder, image))
+            .map(|image| match &image.saved {
+                // Already a file (it came back from a held message).
+                Some(path) => Ok(path.clone()),
+                None => paste::save(&folder, image),
+            })
             .collect()
     }
 
@@ -7715,10 +7767,11 @@ pub(crate) mod tests {
         let _ = app.answer(worker, "go");
         assert!(app.turns.contains_key(&(0, worker)));
         let project = &mut app.state.projects[0];
-        project
-            .agent_mut(worker)
-            .unwrap()
-            .hold("late".to_owned(), model::Thread::General);
+        project.agent_mut(worker).unwrap().hold(
+            "late".to_owned(),
+            model::Thread::General,
+            Vec::new(),
+        );
         project
             .cards
             .iter_mut()
@@ -7773,6 +7826,156 @@ pub(crate) mod tests {
         assert!(agent.transcript.iter().any(|e| e.text == "now"));
     }
 
+    /// Holds "look" with one image in the box, while the agent is busy.
+    fn hold_with_image(app: &mut App) {
+        app.images.push(paste::sample());
+        app.input = "look".to_owned();
+        let _ = app.hold();
+    }
+
+    #[test]
+    fn hold_moves_the_image_onto_the_card() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        assert!(app.images.is_empty() && app.input.is_empty());
+        let card = app.state.projects[0]
+            .agent(id)
+            .unwrap()
+            .held
+            .last()
+            .unwrap();
+        assert_eq!(card.text, "look");
+        assert_eq!(card.images.len(), 1);
+        assert!(card.images[0].is_file(), "the image is saved as a file");
+    }
+
+    #[test]
+    fn a_held_image_is_sent_after_a_clean_turn() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        let path = app.state.projects[0].agent(id).unwrap().held[2].images[0].clone();
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        let expected = paste::with_images("look", std::slice::from_ref(&path));
+        assert!(
+            agent
+                .transcript
+                .iter()
+                .any(|e| e.who == Who::User && e.text == expected),
+            "the sent message carries the image line"
+        );
+    }
+
+    #[test]
+    fn edit_puts_the_held_image_back_in_the_box() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        hold_with_image(&mut app);
+        let card = app.state.projects[0].agent(id).unwrap().held[2].id;
+        let _ = app.held(id, card, HeldAct::Edit);
+        assert_eq!(app.input, "look");
+        assert_eq!(app.images.len(), 1);
+        assert!(app.state.projects[0].agent(id).unwrap().held.len() == 2);
+    }
+
+    #[test]
+    fn a_held_image_stays_held_after_a_user_stop() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        app.stop_by_user(0, id);
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.held.len(), 3, "nothing held went out after Stop");
+        assert!(
+            !agent
+                .transcript
+                .iter()
+                .any(|e| e.text.contains("Attached image"))
+        );
+    }
+
+    #[test]
+    fn a_missing_held_image_is_left_out_with_a_note() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        let path = app.state.projects[0].agent(id).unwrap().held[2].images[0].clone();
+        std::fs::remove_file(&path).unwrap();
+        end_turn(&mut app, id, None);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        assert!(
+            agent
+                .transcript
+                .iter()
+                .any(|e| e.who == Who::User && e.text == "look"),
+            "the text goes out with no image line"
+        );
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("1 image was no longer on this computer")
+        );
+    }
+
+    #[test]
+    fn two_held_cards_keep_their_own_images() {
+        let (mut app, id) = busy_with_held();
+        hold_with_image(&mut app);
+        hold_with_image(&mut app);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let (one, two) = (
+            agent.held[2].images[0].clone(),
+            agent.held[3].images[0].clone(),
+        );
+        assert_ne!(one, two);
+        // The turn fails, so Resume sends all four in order.
+        end_turn(&mut app, id, Some("boom"));
+        let _ = app.held(id, 1, HeldAct::Resume);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let line = |path: &std::path::PathBuf| {
+            agent
+                .transcript
+                .iter()
+                .filter(|e| e.who == Who::User && e.text.contains(&path.display().to_string()))
+                .count()
+        };
+        assert_eq!((line(&one), line(&two)), (1, 1));
+    }
+
+    #[test]
+    fn delete_removes_the_held_image_file() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        hold_with_image(&mut app);
+        let card = app.state.projects[0].agent(id).unwrap().held[2].clone();
+        let path = card.images[0].clone();
+        assert!(path.is_file());
+        let _ = app.held(id, card.id, HeldAct::Delete);
+        assert!(!path.exists(), "the deleted card's image file is removed");
+    }
+
+    #[test]
+    fn edit_reuses_the_saved_image_file() {
+        let (mut app, id) = busy_with_held();
+        app.demo = false;
+        hold_with_image(&mut app);
+        let card = app.state.projects[0].agent(id).unwrap().held[2].clone();
+        let _ = app.held(id, card.id, HeldAct::Edit);
+        assert_eq!(
+            app.images[0].saved.as_deref(),
+            Some(card.images[0].as_path())
+        );
+        let saved = app.save_images().unwrap();
+        assert_eq!(saved, card.images, "no second copy is made");
+    }
+
+    #[test]
+    fn an_old_held_card_without_images_loads() {
+        let card: model::Held = serde_json::from_str(r#"{"id":1,"text":"hi"}"#).unwrap();
+        assert_eq!(card.text, "hi");
+        assert!(card.images.is_empty());
+    }
+
     #[test]
     fn held_messages_survive_a_save_and_old_files_load() {
         let (app, id) = busy_with_held();
@@ -7809,7 +8012,7 @@ pub(crate) mod tests {
         project
             .agent_mut(worker)
             .unwrap()
-            .hold("x".to_owned(), model::Thread::General);
+            .hold("x".to_owned(), model::Thread::General, Vec::new());
         project
             .cards
             .iter_mut()

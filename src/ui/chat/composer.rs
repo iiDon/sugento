@@ -68,9 +68,13 @@ fn at_edge(editor: &Content, older: bool) -> bool {
 /// The keys of the message box: Enter sends, a paste is handled by the app, so
 /// an image can be attached, and Up or Down may recall. Every other key does
 /// its usual job.
-fn keys(press: KeyPress, recalls: impl Fn(bool) -> bool) -> Option<Binding<Message>> {
+fn keys(press: KeyPress, busy: bool, recalls: impl Fn(bool) -> bool) -> Option<Binding<Message>> {
     let plain = press.modifiers.is_empty();
     match press.key {
+        // While the agent works, Ctrl+Enter holds the message instead of steering.
+        Key::Named(Named::Enter) if busy && press.modifiers.control() => {
+            return Some(Binding::Custom(Message::Hold));
+        }
         Key::Named(Named::Enter) if !press.modifiers.shift() => {
             return Some(Binding::Custom(Message::Send));
         }
@@ -128,16 +132,23 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
                 .on_press(Message::Held(agent.id, held.id, what))
         };
         let preview = held.text.lines().next().unwrap_or("");
+        let count = held.images.len();
+        let mut line = row![text(preview).size(13).color(TEXT).width(Fill)].spacing(6);
+        if count > 0 {
+            let note = if count == 1 {
+                "1 image".to_owned()
+            } else {
+                format!("{count} images")
+            };
+            line = line.push(text(note).size(SMALL).color(MUTED));
+        }
         cards = cards.push(
             container(
-                row![
-                    text(preview).size(13).color(TEXT).width(Fill),
-                    act("Steer", HeldAct::Steer),
-                    act("Edit", HeldAct::Edit),
-                    act("Delete", HeldAct::Delete),
-                ]
-                .spacing(4)
-                .align_y(Center),
+                line.push(act("Steer", HeldAct::Steer))
+                    .push(act("Edit", HeldAct::Edit))
+                    .push(act("Delete", HeldAct::Delete))
+                    .spacing(4)
+                    .align_y(Center),
             )
             .padding([4, 10])
             .style(panel(CARD, LINE, 8.0)),
@@ -226,7 +237,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         })
         .on_action(Message::Edit)
         .key_binding(move |press| {
-            keys(press, |older| {
+            keys(press, agent.busy, |older| {
                 at_edge(&app.editor, older) && recall(agent, &app.input, older).is_some()
             })
         })
@@ -272,11 +283,23 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         .on_press_maybe(can_send.then_some(Message::Send)),
     );
     if agent.busy && !app.input.trim().is_empty() {
+        let queue = button(text("Queue").size(12))
+            .padding([6, 10])
+            .style(ghost(true))
+            .on_press(Message::Hold);
         buttons = buttons.push(
-            button(text("Queue").size(12))
-                .padding([6, 10])
-                .style(ghost(true))
-                .on_press(Message::Hold),
+            iced::widget::tooltip(
+                queue,
+                container(
+                    text("Hold it until the agent is done (Ctrl+Enter)")
+                        .size(12)
+                        .color(TEXT),
+                )
+                .padding([5, 9])
+                .style(panel(CARD, LINE, 8.0)),
+                iced::widget::tooltip::Position::Top,
+            )
+            .gap(6),
         );
     }
     let mut writing = column![].spacing(8);
@@ -346,7 +369,23 @@ mod tests {
     }
 
     fn pressed(key: KeyPress) -> Option<Binding<Message>> {
-        keys(key, |_| false)
+        keys(key, false, |_| false)
+    }
+
+    fn pressed_while_busy(key: KeyPress) -> Option<Binding<Message>> {
+        keys(key, true, |_| false)
+    }
+
+    #[test]
+    fn ctrl_enter_holds_only_while_the_agent_works() {
+        assert!(matches!(
+            pressed_while_busy(enter(Modifiers::CTRL)),
+            Some(Binding::Custom(Message::Hold))
+        ));
+        assert!(matches!(
+            pressed(enter(Modifiers::CTRL)),
+            Some(Binding::Custom(Message::Send))
+        ));
     }
 
     #[test]
@@ -374,7 +413,7 @@ mod tests {
 
     #[test]
     fn up_recalls_only_when_it_may() {
-        let binding = keys(up(), |older| older);
+        let binding = keys(up(), false, |older| older);
         assert!(matches!(
             binding,
             Some(Binding::Custom(Message::Recall(true)))

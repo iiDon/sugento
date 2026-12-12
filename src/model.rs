@@ -1766,13 +1766,21 @@ pub struct Held {
     /// The chat thread it was typed in.
     #[serde(default)]
     pub thread: Thread,
+    /// The images attached to it, saved as files. Old files have none.
+    #[serde(default)]
+    pub images: Vec<PathBuf>,
 }
 
 impl Agent {
-    /// Holds a message back. Returns its id.
-    pub fn hold(&mut self, text: String, thread: Thread) -> u64 {
+    /// Holds a message back, with its saved images. Returns its id.
+    pub fn hold(&mut self, text: String, thread: Thread, images: Vec<PathBuf>) -> u64 {
         let id = self.held.iter().map(|h| h.id).max().unwrap_or(0) + 1;
-        self.held.push(Held { id, text, thread });
+        self.held.push(Held {
+            id,
+            text,
+            thread,
+            images,
+        });
         id
     }
 
