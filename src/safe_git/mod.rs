@@ -59,6 +59,11 @@
 //!   forgives a file when HEAD holds a strict pointer and the file's size and
 //!   sha256 equal the pointer's (`keep::only_pulled_lfs`); any other
 //!   difference keeps the worktree.
+//! - proxy: `http.proxy` and `http.sslVerify` are the user's own (else none and
+//!   true), and a proxy or `sslVerify` named for one URL or one remote in the
+//!   repo's config is blanked, so a repo cannot route the credential through a
+//!   proxy it names. Diff and merge drivers (`diff.external`, `diff.*.command`,
+//!   `diff.*.textconv`, `merge.*.driver`) from the repo's config are blanked too.
 //! - pager and editor: off.
 //! - fail closed: a config read, `rev-parse` or `ls-files` that fails in a
 //!   repo refuses the call (a folder that is no repo, such as a `git init`
@@ -86,6 +91,11 @@ struct User {
     ask_pass: Option<String>,
     /// `(credential.<url>.helper, value)` from the user's own config.
     url_helpers: Vec<(String, String)>,
+    /// `http.proxy` and `http.sslVerify` from the user's own config.
+    proxy: Option<String>,
+    ssl_verify: Option<String>,
+    /// `(http.<url>.proxy or .sslverify, value)` from the user's own config.
+    url_http: Vec<(String, String)>,
 }
 
 /// A git started for reading config, with no repo around it.
@@ -132,7 +142,17 @@ fn user() -> &'static User {
                 url_helpers.extend(per_url);
             }
         }
+        let mut url_http = Vec::new();
+        for scope in ["--system", "--global"] {
+            let args = ["config", scope, "--includes", "--get-regexp", r"^http\."];
+            if let Some(text) = plain(&args, &here) {
+                url_http.extend(parse_url_http(&text));
+            }
+        }
         User {
+            proxy: one("http.proxy"),
+            ssl_verify: one("http.sslVerify"),
+            url_http,
             ssh: one("core.sshCommand"),
             helpers,
             ask_pass: one("core.askPass"),
@@ -161,6 +181,21 @@ fn parse_helpers(text: &str) -> (Vec<String>, Vec<(String, String)>) {
         }
     }
     (plain_ones, per_url)
+}
+
+/// From `--get-regexp ^http\.` output to the proxy and ssl-verify settings
+/// named for one URL.
+fn parse_url_http(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| line.split_once(char::is_whitespace))
+        .filter(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            key.matches('.').count() > 1
+                && (key.ends_with(".proxy") || key.ends_with(".sslverify"))
+                && !value.trim().is_empty()
+        })
+        .map(|(key, value)| (key.to_owned(), value.trim().to_owned()))
+        .collect()
 }
 
 /// The empty folder that `core.hooksPath` points at. It is in the app's data
@@ -201,7 +236,8 @@ fn use_if_ours(dir: &Path) -> bool {
 }
 
 fn use_if_ours_checked(dir: &Path, mine: impl Fn(&Path) -> bool) -> bool {
-    let is_link = std::fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir());
+    let is_link =
+        std::fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir() || is_reparse(&meta));
     if is_link || !mine(dir) {
         return false;
     }
@@ -221,11 +257,79 @@ fn owned_by_me(dir: &Path) -> bool {
         // SAFETY: `geteuid` has no arguments and cannot fail.
         meta.uid() == unsafe { libc::geteuid() }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Windows: not checked (the rights are set by `make_empty_private`).
+        // A junction or link is refused; the owner must be the current user.
+        !is_reparse(&meta) && windows_owner::is_current_user(dir)
+    }
+}
+
+/// Is this a link, junction or other reparse point (Windows only)?
+fn is_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
         let _ = meta;
-        true
+        false
+    }
+}
+
+/// The owner SID of a path against the SID of this process's user.
+#[cfg(windows)]
+mod windows_owner {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// `false` on any error: an unknown owner is not trusted.
+    pub fn is_current_user(path: &Path) -> bool {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: plain calls with valid pointers; the descriptor and the token
+        // buffer are freed or owned below.
+        unsafe {
+            let mut owner: PSID = std::ptr::null_mut();
+            let mut descriptor = std::ptr::null_mut();
+            let code = GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            );
+            if code != 0 || owner.is_null() {
+                return false;
+            }
+            let mut token: HANDLE = std::ptr::null_mut();
+            let same = if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
+                let mut need = 0u32;
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut need);
+                // 8-byte aligned buffer for TOKEN_USER.
+                let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
+                let got =
+                    GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), need, &mut need);
+                let same =
+                    got != 0 && EqualSid((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, owner) != 0;
+                CloseHandle(token);
+                same
+            } else {
+                false
+            };
+            LocalFree(descriptor);
+            same
+        }
     }
 }
 
@@ -244,7 +348,14 @@ fn fresh_private() -> PathBuf {
         }
     }
     // Nothing else can be trusted: a name that is not a folder at all.
-    tmp.join("sugento-no-hooks-unavailable")
+    unavailable_hooks()
+}
+
+/// A hooks path that is no folder and cannot be made one by somebody else: the
+/// null device, so git finds no hook in it. (A fixed name in a shared temp
+/// folder could be prepared by another user.)
+fn unavailable_hooks() -> PathBuf {
+    PathBuf::from(if cfg!(windows) { "NUL" } else { "/dev/null" })
 }
 
 /// Is `dir` a real folder (not a link) that is ours and closed to others?
@@ -261,10 +372,10 @@ fn owned_and_private(dir: &Path) -> bool {
         // SAFETY: `geteuid` has no arguments and cannot fail.
         meta.uid() == unsafe { libc::geteuid() } && meta.permissions().mode() & 0o077 == 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Windows: made with only the owner's rights by `make_empty_private`.
-        true
+        // Made with only the owner's rights by `make_empty_private`.
+        !is_reparse(&meta) && windows_owner::is_current_user(dir)
     }
 }
 
@@ -367,6 +478,20 @@ impl Setup {
                 set(&format!("filter.{name}.required"), "false");
             }
         }
+        // A repo must not pick the proxy or switch off the certificate check:
+        // a proxy it names, with `sslVerify=false`, could read the user's
+        // credential during `ls-remote`. The user's own values are kept.
+        set("http.proxy", user.proxy.as_deref().unwrap_or(""));
+        set(
+            "http.sslVerify",
+            user.ssl_verify.as_deref().unwrap_or("true"),
+        );
+        for (key, safe) in &local.other {
+            set(key, safe);
+        }
+        for (key, value) in &user.url_http {
+            set(key, value);
+        }
         // The user's own `GIT_CONFIG_COUNT` settings stay, after ours.
         let count: usize = std::env::var("GIT_CONFIG_COUNT")
             .ok()
@@ -425,6 +550,9 @@ struct Local {
     filters: Vec<String>,
     /// Keys such as `credential.https://host.helper`.
     credential_keys: Vec<String>,
+    /// Keys such as `diff.x.textconv`, `merge.x.driver`, `remote.x.proxy` or
+    /// `http.<url>.proxy`, each with the harmless value that replaces it.
+    other: Vec<(String, String)>,
 }
 
 /// From the repo's config entries (exact key, value) to what is blanked.
@@ -442,9 +570,31 @@ fn parse_local(entries: &[(String, String)]) -> Local {
             && !local.credential_keys.iter().any(|k| k == key)
         {
             local.credential_keys.push(key.to_owned());
+        } else if let Some(safe) = harmless_value(key)
+            && !local.other.iter().any(|(k, _)| k == key)
+        {
+            local.other.push((key.to_owned(), safe.to_owned()));
         }
     }
     local
+}
+
+/// For a key that can start a program or send traffic through a repo-chosen
+/// proxy: the value that does neither. Matched on the lower-cased key (the
+/// section and the last part are case-blind, a middle part is a name or URL).
+fn harmless_value(key: &str) -> Option<&'static str> {
+    let low = key.to_ascii_lowercase();
+    let dots = key.matches('.').count();
+    let last = low.rsplit('.').next().unwrap_or("");
+    match low.split('.').next().unwrap_or("") {
+        "diff" if low == "diff.external" => Some(""),
+        "diff" if dots >= 2 && (last == "command" || last == "textconv") => Some(""),
+        "merge" if dots >= 2 && last == "driver" => Some(""),
+        "remote" if dots >= 2 && last == "proxy" => Some(""),
+        "http" if dots >= 2 && last == "proxy" => Some(""),
+        "http" if dots >= 2 && last == "sslverify" => Some("true"),
+        _ => None,
+    }
 }
 
 const MAX_INCLUDES: usize = 30;
@@ -538,14 +688,21 @@ fn collect(
     // `config.worktree` (in this worktree's own git dir; the common dir for
     // the main one) is always read as a file, whatever `extensions.worktreeConfig`
     // says or however an include changes it: git honours that key only from
-    // the repo's own config, so it is not asked. Missing file: nothing.
+    // the repo's own config, so it is not asked. Only a missing file means nothing to read.
     let git_dir = match ask(&["rev-parse", "--git-dir"]) {
         Ok(out) => folder.join(String::from_utf8_lossy(&out).trim()),
         Err(text) => return Err(format!("git could not read the repo: {text}")),
     };
     let own = git_dir.join("config.worktree");
     let mut own_entries = Vec::new();
-    if own.symlink_metadata().is_ok() {
+    // Only "not found" means there is no file; any other error (no rights, a
+    // bad path) refuses the call.
+    let present = match own.symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("config.worktree cannot be checked: {error}")),
+    };
+    if present {
         let args = [
             "config",
             "--file",
@@ -702,8 +859,15 @@ pub fn network(folder: &Path) -> Command {
 pub fn gh(folder: &Path) -> Command {
     let user = user();
     let hooks = hooks_dir();
-    // `gh` runs no status: a repo that cannot be read gets no extras.
-    let local = read_local(folder, user, &hooks, true).unwrap_or_default();
+    // `gh` starts git itself: a repo that cannot be checked refuses the call.
+    let Ok(local) = read_local(folder, user, &hooks, true) else {
+        let mut command = Command::new("gh");
+        command
+            .arg("--sugento-refused-config-could-not-be-checked")
+            .current_dir(folder)
+            .stdin(Stdio::null());
+        return command;
+    };
     let mut command = Command::new("gh");
     command.current_dir(folder);
     Setup::new(user, &hooks, true, &local).apply(&mut command);

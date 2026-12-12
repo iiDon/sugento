@@ -65,11 +65,23 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
             .map_err(|second| format!("{first}\n{second}"))?;
     }
     if let Err(error) = run_git(&worktree, &["reset", "--hard", "-q"]).await {
-        // Do not leave an empty folder that the next start takes for done.
-        let _ = run_git(&repo, &["worktree", "remove", "--force", &path]).await;
+        discard_new_worktree(&repo, &worktree).await;
         return Err(error);
     }
     Ok(())
+}
+
+/// Takes away a worktree this call just made (no files in it yet). When git
+/// itself is refused (a repo whose config cannot be read), the empty folder is
+/// deleted by hand: it was made a moment ago, and the stale entry that is left
+/// is dropped by the `worktree remove` at the start of the next `add_worktree`.
+async fn discard_new_worktree(repo: &Path, worktree: &Path) {
+    let path = worktree.to_string_lossy().into_owned();
+    let _ = run_git(repo, &["worktree", "remove", "--force", &path]).await;
+    // Do not leave an empty folder that the next start takes for done.
+    if worktree.exists() {
+        let _ = std::fs::remove_dir_all(worktree);
+    }
 }
 
 /// The recent pull requests of the repo.
@@ -156,6 +168,25 @@ fn merge_args<'a>(number: &'a str, head: Option<&'a str>) -> Vec<&'a str> {
 mod tests {
     use super::*;
     use crate::model::Kind;
+
+    /// Git cannot take the folder away (here: the repo is no repo at all), so
+    /// the empty folder is deleted by hand.
+    #[test]
+    fn a_failed_fill_leaves_no_empty_worktree_even_when_git_refuses() {
+        let dir = std::env::temp_dir().join(format!("sugento-gh-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, tree) = (dir.join("not-a-repo"), dir.join("tree"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".git"), "gitdir: nowhere").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(discard_new_worktree(&repo, &tree));
+        assert!(!tree.exists(), "an empty worktree was left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_merge_after_a_review_is_pinned_to_its_commit() {
