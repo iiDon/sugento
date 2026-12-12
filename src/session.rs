@@ -641,6 +641,9 @@ fn end_turn(shared: &Shared, out: &mpsc::UnboundedSender<Out>, error: &mut Optio
 }
 
 /// Reads the output for the life of the process.
+/// The longest the reader waits for the pipes to close after the process ended.
+const DRAIN: Duration = Duration::from_secs(5);
+
 async fn read(
     shared: Arc<Shared>,
     mut child: Child,
@@ -655,7 +658,12 @@ async fn read(
     let mut status = None;
     loop {
         let next = if status.is_some() {
-            lines.next_line().await
+            // The kill closes the pipe; a child that escaped it must not
+            // hold the session busy for ever.
+            match tokio::time::timeout(DRAIN, lines.next_line()).await {
+                Ok(line) => line,
+                Err(_) => break,
+            }
         } else {
             use iced::futures::future::{Either, select};
             let read = std::pin::pin!(lines.next_line());
@@ -702,6 +710,10 @@ async fn read(
         }
     }
     shared.dead.store(true, Ordering::SeqCst);
+    // The session is dead (nothing new starts on it), so this ends only
+    // this process's own tree. The tool ended by itself: its children go
+    // with it (#359).
+    shared.tree.kill();
     shared.busy.store(false, Ordering::SeqCst);
     // The process ended: its token and files go with it.
     drop(lock(&shared.pass).take());
@@ -710,11 +722,11 @@ async fn read(
         None => child.wait().await,
     };
     let stderr = match stderr {
-        Some(handle) => handle.await.unwrap_or_default(),
+        Some(handle) => tokio::time::timeout(DRAIN, handle)
+            .await
+            .map_or_else(|_| String::new(), Result::unwrap_or_default),
         None => String::new(),
     };
-    // The tool ended by itself: its children go with it (#359).
-    shared.tree.kill();
     let stderr = match lock(&shared.secret).as_ref() {
         Some(secret) => secret.hide(&stderr),
         None => stderr,
