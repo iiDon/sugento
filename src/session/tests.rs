@@ -38,6 +38,10 @@ fn fake_claude() {
             let quoted = serde_json::to_string(said).unwrap();
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":{quoted}}}]}},"session_id":"s1"}}"#).unwrap();
         }
+        if prompt.contains("slow") {
+            // A turn that is still running when the test looks at its token.
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         if prompt.contains("die") {
             std::process::exit(3);
         }
@@ -473,9 +477,11 @@ mod token {
             assert_eq!(who(&f), Some(1));
             for turn in 1..=3 {
                 f.live
-                    .send("hi", true, Some((owner(turn), role())))
+                    .send("slow", true, Some((owner(turn), role())))
                     .unwrap();
-                // While the turn runs, the token is this turn's.
+                // While the turn runs (the fake holds it for a while, so
+                // the end of the turn cannot come first), the token is
+                // this turn's.
                 assert_eq!(who(&f), Some(turn));
                 f.live.events().collect::<Vec<_>>().await;
                 // Between turns: refused.
