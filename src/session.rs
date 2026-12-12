@@ -12,13 +12,17 @@
 //! Automatic closes (`Live::close`) use the same kill but are not a Stop: the
 //! caller never sets `stopped_by_user` for them.
 //!
-//! Not here yet (later PRs of #111): steering a busy agent, the Interrupt
-//! button, idle close and the cap of live processes.
+//! Steer: a message for a busy agent goes into the open process (`steer`).
+//! Interrupt: `interrupt` ends the running turn and keeps the process; the
+//! `result` the tool answers with is dropped, not shown as a turn end.
+//! Idle close and the cap of live processes are decided by the app, from
+//! `idle_for`.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use iced::futures::{Stream, StreamExt, stream};
 use serde_json::Value;
@@ -44,8 +48,10 @@ pub enum Refused {
     Stopped,
     /// The agent may not start now (`resume::may_start` said no).
     NotAllowed,
-    /// An earlier turn is still running (steering comes in a later PR).
+    /// An earlier turn is still running.
     Busy,
+    /// Nothing is running, so there is nothing to steer.
+    Idle,
     /// No process, or it ended.
     Closed,
 }
@@ -67,6 +73,11 @@ struct Shared {
     /// A turn is in flight (from `send` to its `result`).
     busy: AtomicBool,
     dead: AtomicBool,
+    /// An Interrupt was sent: the next `result` and what comes before it
+    /// belong to the cut turn and are dropped.
+    cut: AtomicBool,
+    /// When the process last did something for a turn.
+    last: Mutex<Instant>,
     files: Mutex<Option<LiveFiles>>,
     /// Said once, at the start of the first turn, as on the per-turn runner.
     notice: Mutex<Option<String>>,
@@ -97,6 +108,8 @@ impl Live {
             out: tokio::sync::Mutex::new(None),
             busy: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            last: Mutex::new(Instant::now()),
             files: Mutex::new(None),
             notice: Mutex::new(None),
         }))
@@ -118,6 +131,79 @@ impl Live {
     /// The process and all it started, for the heartbeat's CPU reading.
     pub fn tree(&self) -> Tree {
         self.0.tree.clone()
+    }
+
+    /// How long the process has had no turn, or `None` while one runs.
+    pub fn idle_for(&self) -> Option<Duration> {
+        if self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(lock(&self.0.last).elapsed())
+    }
+
+    /// For tests: the process looks as if its last turn was `ago` ago.
+    #[cfg(test)]
+    pub(crate) fn pretend_idle(&self, ago: Duration) {
+        *lock(&self.0.last) = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+    }
+
+    fn touch(&self) {
+        *lock(&self.0.last) = Instant::now();
+    }
+
+    /// Puts a message into the turn that is running. Same checks as `send`,
+    /// under the same lock. The turn's one `result` still ends it.
+    pub fn steer(&self, prompt: &str, allowed: bool) -> Result<(), Refused> {
+        let gate = lock(&self.0.gate);
+        if gate.halted {
+            return Err(Refused::Stopped);
+        }
+        if !allowed {
+            return Err(Refused::NotAllowed);
+        }
+        let Some(writer) = gate.writer.as_ref() else {
+            return Err(Refused::Closed);
+        };
+        if self.0.dead.load(Ordering::SeqCst) {
+            return Err(Refused::Closed);
+        }
+        if !self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst) {
+            return Err(Refused::Idle);
+        }
+        writer
+            .send(user_line(prompt))
+            .map_err(|_| Refused::Closed)?;
+        self.touch();
+        Ok(())
+    }
+
+    /// Ends the running turn and keeps the process. False when there is no
+    /// turn to end (the caller then stops it the usual way).
+    pub fn interrupt(&self) -> bool {
+        let gate = lock(&self.0.gate);
+        let Some(writer) = gate.writer.as_ref() else {
+            return false;
+        };
+        if gate.halted
+            || self.0.dead.load(Ordering::SeqCst)
+            || !self.0.busy.load(Ordering::SeqCst)
+            || self.0.cut.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "sugento-interrupt",
+            "request": {"subtype": "interrupt"},
+        })
+        .to_string();
+        if writer.send(line).is_err() {
+            return false;
+        }
+        self.0.cut.store(true, Ordering::SeqCst);
+        self.0.busy.store(false, Ordering::SeqCst);
+        self.touch();
+        true
     }
 
     /// The Stop of a session. The caller has already marked the agent as
@@ -224,16 +310,12 @@ impl Live {
         if let Some(out) = out.as_mut() {
             while out.try_recv().is_ok() {}
         }
-        let line = serde_json::json!({
-            "type": "user",
-            "message": {"role": "user", "content": prompt},
-        })
-        .to_string();
         self.0.busy.store(true, Ordering::SeqCst);
-        if writer.send(line).is_err() {
+        if writer.send(user_line(prompt)).is_err() {
             self.0.busy.store(false, Ordering::SeqCst);
             return Err(Refused::Closed);
         }
+        self.touch();
         Ok(())
     }
 
@@ -266,6 +348,17 @@ impl Live {
     }
 }
 
+fn user_line(prompt: &str) -> String {
+    serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": prompt},
+    })
+    .to_string()
+}
+
+/// The text of a turn that was not started because the agent may not start.
+pub const NOT_STARTED: &str = "Not started: the agent may not start now.";
+
 /// One turn through the live session. Any failure to use it (no process, a
 /// Stop, a busy one) closes it and runs the turn on the per-turn runner
 /// instead, in `fallback_tree`.
@@ -274,14 +367,18 @@ pub fn turn(
     request: TurnRequest,
     allowed: bool,
     fallback_tree: Tree,
+    earlier: Vec<Tree>,
 ) -> impl Stream<Item = RunEvent> + Send + 'static {
     stream::once(async move {
+        // A killed process of this agent is gone before the next one starts
+        // on the same chat session.
+        runner::tree::ended(earlier).await;
         // Nothing is started for an agent that may not start now.
         if !allowed {
             let none: Pin<Box<dyn Stream<Item = RunEvent> + Send>> =
                 Box::pin(stream::once(async {
                     RunEvent::Finished {
-                        error: Some("Not started: the agent may not start now.".to_owned()),
+                        error: Some(NOT_STARTED.to_owned()),
                     }
                 }));
             return none;
@@ -303,7 +400,7 @@ pub fn turn(
             })),
             Err(Refused::NotAllowed) => Box::pin(stream::once(async {
                 RunEvent::Finished {
-                    error: Some("Not started: the agent may not start now.".to_owned()),
+                    error: Some(NOT_STARTED.to_owned()),
                 }
             })),
             Err(_) => {
@@ -351,6 +448,15 @@ async fn read(
             continue;
         };
         runner::read_claude(&line, &value, &mut pending, &mut error);
+        // A cut turn: what it still says is dropped, up to its `result`.
+        if shared.cut.load(Ordering::SeqCst) {
+            pending.clear();
+            if value["type"] == "result" {
+                error = None;
+                shared.cut.store(false, Ordering::SeqCst);
+            }
+            continue;
+        }
         if matches!(value["type"].as_str(), Some("assistant" | "stream_event")) {
             shared.busy.store(true, Ordering::SeqCst);
         }
@@ -359,6 +465,7 @@ async fn read(
         }
         if value["type"] == "result" {
             shared.busy.store(false, Ordering::SeqCst);
+            *lock(&shared.last) = Instant::now();
             let _ = out.send(Out::TurnEnd(error.take()));
         }
     }
@@ -386,4 +493,4 @@ async fn read(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -76,6 +76,60 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// A live process with no turn for this long is closed.
+const LIVE_IDLE: Duration = Duration::from_secs(10 * 60);
+/// At most this many live processes at once.
+const LIVE_CAP: usize = 4;
+
+type Lives = HashMap<(usize, AgentId), session::Live>;
+
+/// Takes a live session out and ends it (`halt` for a Stop or the app's
+/// exit, `close` for the rest). Its tree is listed as ending, so the next
+/// start waits until the killed process is really gone.
+fn end_live(
+    lives: &mut Lives,
+    ending: &mut Vec<((usize, AgentId), Tree)>,
+    key: (usize, AgentId),
+    halt: bool,
+) {
+    let Some(live) = lives.remove(&key) else {
+        return;
+    };
+    if halt {
+        live.halt();
+    } else {
+        live.close();
+    }
+    ending.retain(|(_, tree)| !tree.gone());
+    ending.push((key, live.tree()));
+}
+
+/// Closes live processes that had no turn for `idle`, and then the longest
+/// idle ones until at most `keep` are left. A process with a turn running is
+/// never closed here. Not a Stop: no agent is marked.
+fn close_idle_lives(
+    lives: &mut Lives,
+    ending: &mut Vec<((usize, AgentId), Tree)>,
+    turns: &HashMap<(usize, AgentId), Turn>,
+    idle: Duration,
+    keep: usize,
+) -> Vec<(usize, AgentId)> {
+    let mut waiting: Vec<((usize, AgentId), Duration)> = lives
+        .iter()
+        .filter(|(key, _)| !turns.contains_key(key))
+        .filter_map(|(key, live)| Some((*key, live.idle_for()?)))
+        .collect();
+    waiting.sort_by_key(|(_, quiet)| std::cmp::Reverse(*quiet));
+    let mut closed = Vec::new();
+    for (key, quiet) in waiting {
+        if quiet >= idle || lives.len() > keep {
+            end_live(lives, ending, key, false);
+            closed.push(key);
+        }
+    }
+    closed
+}
+
 /// A second Escape this soon after the first stops the open agent.
 const ESC_AGAIN: Duration = Duration::from_secs(2);
 /// How long the "a worker is born" effect on the map lasts.
@@ -600,6 +654,8 @@ pub enum Message {
     /// Whether workers also get their repo's `.mcp.json`.
     ToggleProjectTools,
     ToggleLiveSession,
+    /// Ends the running turn of a live session, keeps the process.
+    Interrupt(AgentId),
     /// The user's yes to a repo's `.mcp.json`: the repo folder and SHA-256.
     ApproveMcp(PathBuf, String),
     /// The repo's `.claude` skills, commands and agents: path and each file's SHA-256.
@@ -2333,6 +2389,15 @@ impl App {
         }
         match message {
             Message::Tick => {
+                if !self.lives.is_empty() && self.ticks.is_multiple_of(30) {
+                    close_idle_lives(
+                        &mut self.lives,
+                        &mut self.ending,
+                        &self.turns,
+                        LIVE_IDLE,
+                        usize::MAX,
+                    );
+                }
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
@@ -3378,6 +3443,13 @@ impl App {
                 self.stop_by_user(pi, id);
                 self.after_change(pi)
             }
+            Message::Interrupt(id) => {
+                let Some(pi) = self.state.current else {
+                    return Task::none();
+                };
+                self.interrupt_by_user(pi, id);
+                self.after_change(pi)
+            }
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
             Message::Worktree(pi, card_id, result) => self.on_worktree(pi, card_id, result),
             Message::PollGithub => self.poll_all(),
@@ -4264,6 +4336,19 @@ impl App {
         // A busy agent does not make the user wait: its turn is stopped and a
         // new one starts right away with the message.
         let steered = self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
+        // A live turn takes the message into the open process: nothing is
+        // stopped and the step is not lost.
+        if steered && self.steer_live(pi, id, text) {
+            self.deliver_user(pi, id, text);
+            if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+                // It went in already: it is not mail for a later turn.
+                agent.inbox.pop_back();
+            }
+            if let Some(thread) = thread {
+                self.file_message(id, thread);
+            }
+            return self.after_change(pi);
+        }
         if steered {
             self.interrupt(pi, id);
         }
@@ -4328,9 +4413,7 @@ impl App {
         }
         // The live process too, also when no turn is running: closed even if
         // it is idle. The mark is set above; the tree is killed, then stdin.
-        if let Some(live) = self.lives.remove(&(pi, id)) {
-            live.halt();
-        }
+        end_live(&mut self.lives, &mut self.ending, (pi, id), true);
         // Without its entry, late output of the turn is ignored.
         if let Some(turn) = self.turns.remove(&(pi, id)) {
             // First, so nothing it calls from here on is carried out.
@@ -4340,6 +4423,56 @@ impl App {
             turn.handle.abort();
             self.ending.retain(|(_, tree)| !tree.gone());
             self.ending.push(((pi, id), turn.tree));
+        }
+    }
+
+    /// Puts a message of the user into the live turn of an agent. False when
+    /// there is none to take it (then the message goes the usual way).
+    fn steer_live(&mut self, pi: usize, id: AgentId, text: &str) -> bool {
+        let key = (pi, id);
+        let Some(live) = self.lives.get(&key) else {
+            return false;
+        };
+        let Some(agent) = self.state.projects[pi].agent(id) else {
+            return false;
+        };
+        self.turns.contains_key(&key)
+            && live
+                .steer(&format!("[from user] {text}"), resume::may_start(agent))
+                .is_ok()
+    }
+
+    /// A turn of this agent runs in an open live process.
+    pub(crate) fn has_live_turn(&self, id: AgentId) -> bool {
+        let Some(pi) = self.state.current else {
+            return false;
+        };
+        self.turns.contains_key(&(pi, id)) && self.lives.contains_key(&(pi, id))
+    }
+
+    /// The user pressed Interrupt: the turn ends, the process stays open and
+    /// the next message is fast. Like a Stop, nothing starts the agent again
+    /// until the user writes to it. Without a live turn it is a plain Stop.
+    fn interrupt_by_user(&mut self, pi: usize, id: AgentId) {
+        let key = (pi, id);
+        let cut = self.turns.contains_key(&key)
+            && self.lives.get(&key).is_some_and(session::Live::interrupt);
+        if !cut {
+            self.stop_by_user(pi, id);
+            return;
+        }
+        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+            resume::user_stopped(agent);
+        }
+        if let Some(turn) = self.turns.remove(&key) {
+            drop(turn.pass);
+            turn.handle.abort();
+        }
+        self.reset_turn(pi, id, "Interrupted by you.");
+        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+            agent.unsent = None;
+            agent.hold_paused = true;
+            question::cancel(agent);
         }
     }
 
@@ -4457,6 +4590,11 @@ impl App {
     /// Stops an agent's running turn and says why in its chat.
     fn stop_turn(&mut self, pi: usize, id: AgentId, why: &str) {
         self.halt(pi, id, Halt::App);
+        self.reset_turn(pi, id, why);
+    }
+
+    /// What the agent shows and keeps once its turn is over.
+    fn reset_turn(&mut self, pi: usize, id: AgentId, why: &str) {
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.busy = false;
             agent.in_flight = false;
@@ -4816,47 +4954,60 @@ impl App {
             };
             let resumed = request.provider == Provider::Claude && request.session.is_some();
             let tree = Tree::default();
+            let run_tree = tree.clone();
+            let allowed = resume::may_start(&project.agents[index]);
+            // A live session only when switched on, for Claude, and when this
+            // turn can use the open process; otherwise the usual per-turn
+            // runner, which is also the fallback for any error. Nothing is
+            // opened for an agent that may not start now.
+            let wants_live = project.live_session
+                && request.provider == Provider::Claude
+                && request.mcp.is_none()
+                && allowed;
+            if !wants_live
+                || !self
+                    .lives
+                    .get(&(pi, id))
+                    .is_some_and(|open| open.fits(&request))
+            {
+                end_live(&mut self.lives, &mut self.ending, (pi, id), false);
+            }
+            // Room for a new process: the longest idle one goes first.
+            if wants_live && !self.lives.contains_key(&(pi, id)) {
+                close_idle_lives(
+                    &mut self.lives,
+                    &mut self.ending,
+                    &self.turns,
+                    Duration::MAX,
+                    LIVE_CAP - 1,
+                );
+            }
             // An earlier turn of this agent may still be ending, in the same
             // folder and chat session. This one starts after it.
             let earlier: Vec<Tree> = self
                 .ending
                 .iter()
-                .filter(|(key, _)| *key == (pi, id))
+                .filter(|(key, tree)| *key == (pi, id) && !tree.gone())
                 .map(|(_, tree)| tree.clone())
                 .collect();
-            let run_tree = tree.clone();
-            // A live session only when switched on, for Claude, and when this
-            // turn can use the open process; otherwise the usual per-turn
-            // runner, which is also the fallback for any error.
-            let live = if project.live_session
-                && request.provider == Provider::Claude
-                && request.mcp.is_none()
-                && earlier.is_empty()
-            {
-                match self.lives.get(&(pi, id)) {
-                    Some(open) if open.fits(&request) => Some(open.clone()),
-                    stale => {
-                        if stale.is_some()
-                            && let Some(old) = self.lives.remove(&(pi, id))
-                        {
-                            old.close();
-                        }
-                        let fresh = session::Live::new(&request);
-                        self.lives.insert((pi, id), fresh.clone());
-                        Some(fresh)
-                    }
+            let live = if wants_live {
+                if self.lives.contains_key(&(pi, id)) {
+                    self.lives.get(&(pi, id)).cloned()
+                } else if self.lives.len() < LIVE_CAP {
+                    let fresh = session::Live::new(&request);
+                    self.lives.insert((pi, id), fresh.clone());
+                    Some(fresh)
+                } else {
+                    // All of them have a turn running: this one runs alone.
+                    None
                 }
             } else {
-                if let Some(old) = self.lives.remove(&(pi, id)) {
-                    old.close();
-                }
                 None
             };
-            let allowed = resume::may_start(&project.agents[index]);
             let events = match live {
                 Some(live) => {
                     use iced::futures::StreamExt;
-                    session::turn(live, request, allowed, run_tree).boxed()
+                    session::turn(live, request, allowed, run_tree, earlier).boxed()
                 }
                 None => {
                     use iced::futures::StreamExt;
@@ -4942,9 +5093,7 @@ impl App {
                 turn.empty = true;
                 // The resend must reach a fresh process, not this one that
                 // dropped the prompt. Not a Stop: no mark.
-                if let Some(live) = self.lives.remove(&(pi, id)) {
-                    live.close();
-                }
+                end_live(&mut self.lives, &mut self.ending, (pi, id), false);
             }
             RunEvent::Text(_) | RunEvent::Tool(_) | RunEvent::Row(_) => turn.output = true,
             _ => {}
@@ -5087,8 +5236,8 @@ impl App {
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message
                 // resumes the session. Not a Stop: no mark is set.
-                if failed && let Some(live) = self.lives.remove(&(pi, id)) {
-                    live.close();
+                if failed {
+                    end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                 }
                 let mut broke = None;
                 let role = agent.role.clone();
@@ -5109,7 +5258,14 @@ impl App {
                     } else if let Some(agent) = project.agent_mut(id) {
                         question::cancel(agent);
                         agent.needs_user = false;
-                        agent.push(Who::System, format!("The turn failed: {error}"));
+                        if error == session::NOT_STARTED {
+                            agent.push(
+                                Who::System,
+                                "Not started yet: it is paused. Write to it to start it.",
+                            );
+                        } else {
+                            agent.push(Who::System, format!("The turn failed: {error}"));
+                        }
                         broke = Some(error.clone());
                         agent.error = error;
                         // The tool never got the prompt: a retry sends it again.
@@ -8744,6 +8900,194 @@ pub(crate) mod tests {
             mcp: None,
             plugins: Vec::new(),
         })
+    }
+
+    #[test]
+    fn a_message_to_a_busy_live_agent_is_steered_in_and_stops_nothing() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let key = (0, id);
+        let live = session::tests::started(0);
+        live.send("slow job", true).unwrap();
+        app.lives.insert(key, live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        let number = app.turns[&key].number;
+        let _ = app.answer(id, "change course");
+        // The same turn goes on; nothing was cut or queued for later.
+        assert_eq!(app.turns[&key].number, number);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.busy && agent.inbox.is_empty());
+        assert!(
+            !agent
+                .transcript
+                .iter()
+                .any(|e| e.text.contains("Interrupted"))
+        );
+        assert!(agent.transcript.iter().any(|e| e.text == "change course"));
+        let events = rt.block_on(async {
+            use iced::futures::StreamExt;
+            live.events().collect::<Vec<_>>().await
+        });
+        let said: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            said[0].contains("slow job + [from user] change course"),
+            "{said:?}"
+        );
+        live.halt();
+    }
+
+    #[test]
+    fn a_stopped_agent_is_not_steered() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let live = session::tests::started(0);
+        live.send("slow job", true).unwrap();
+        app.lives.insert((0, id), live.clone());
+        resume::user_stopped(app.state.projects[0].agent_mut(id).unwrap());
+        assert!(!app.steer_live(0, id, "hello"));
+        live.halt();
+    }
+
+    #[test]
+    fn interrupt_ends_the_turn_keeps_the_process_and_nothing_restarts_it() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let key = (0, id);
+        let live = session::tests::started(0);
+        live.send("slow job", true).unwrap();
+        app.lives.insert(key, live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        app.interrupt_by_user(0, id);
+        assert!(!app.turns.contains_key(&key));
+        assert!(app.lives.contains_key(&key) && !live.is_over());
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.busy && agent.stopped_by_user);
+        // Mail alone does not start it again; only a message of the user.
+        app.state.projects[0].deliver(id, "lead", "more work");
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&key));
+        live.halt();
+    }
+
+    #[test]
+    fn interrupt_without_a_live_turn_is_a_stop() {
+        let (mut app, id) = resumed_worker();
+        app.interrupt_by_user(0, id);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        let ending = app.ending_of(0, id);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+    }
+
+    #[test]
+    fn idle_lives_close_and_the_cap_closes_the_longest_idle_first() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        // The agent of the running turn keeps its process however old.
+        let running = session::tests::started(0);
+        running.pretend_idle(Duration::from_secs(3600));
+        app.lives.insert((0, id), running.clone());
+        let mut others = Vec::new();
+        for (n, ago) in [(100, 5), (101, 900), (102, 60), (103, 500)] {
+            let live = session::tests::started(0);
+            live.pretend_idle(Duration::from_secs(ago));
+            app.lives.insert((0, n), live.clone());
+            others.push(live);
+        }
+        let closed = close_idle_lives(
+            &mut app.lives,
+            &mut app.ending,
+            &app.turns,
+            LIVE_IDLE,
+            usize::MAX,
+        );
+        closed.iter().for_each(|key| assert!(*key == (0, 101)));
+        assert_eq!(closed.len(), 1);
+        assert!(others[1].is_over() && !running.is_over());
+        // The cap: two have to go, the longest idle first.
+        let closed = close_idle_lives(
+            &mut app.lives,
+            &mut app.ending,
+            &app.turns,
+            Duration::MAX,
+            2,
+        );
+        assert_eq!(closed, vec![(0, 103), (0, 102)]);
+        assert!(app.lives.contains_key(&(0, 100)) && app.lives.contains_key(&(0, id)));
+        // Not a Stop: nobody is marked, and the killed trees are listed.
+        assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        assert!(app.ending.len() >= 3);
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_closed_live_process_is_waited_for_before_the_next_start() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let live = session::tests::started(0);
+        app.lives.insert((0, id), live.clone());
+        end_live(&mut app.lives, &mut app.ending, (0, id), false);
+        assert!(app.lives.is_empty());
+        assert!(
+            app.ending
+                .iter()
+                .any(|(key, tree)| *key == (0, id) && tree.same(&live.tree()))
+        );
+        rt.block_on(runner::tree::ended(app.ending_of(0, id)));
+    }
+
+    #[test]
+    fn not_started_reads_as_a_pause_and_leaves_no_live_process() {
+        let (mut app, id) = resumed_worker();
+        let key = (0, id);
+        app.lives.insert(key, live_for(&app, id));
+        let number = app.turns[&key].number;
+        let _ = app.on_run(
+            0,
+            id,
+            number,
+            RunEvent::Finished {
+                error: Some(session::NOT_STARTED.to_owned()),
+            },
+        );
+        assert!(app.lives.is_empty());
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.busy && !agent.in_flight);
+        assert!(
+            !agent
+                .transcript
+                .iter()
+                .any(|e| e.text.contains("The turn failed"))
+        );
+        assert!(
+            agent
+                .transcript
+                .iter()
+                .any(|e| e.text.starts_with("Not started yet"))
+        );
+    }
+
+    #[test]
+    fn an_empty_result_closes_the_live_process_for_a_fresh_one() {
+        let (mut app, id) = resumed_worker();
+        let key = (0, id);
+        let live = live_for(&app, id);
+        app.lives.insert(key, live.clone());
+        let number = app.turns[&key].number;
+        let _ = app.on_run(0, id, number, RunEvent::Empty);
+        assert!(app.lives.is_empty() && live.is_over());
+        assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
     }
 
     #[test]

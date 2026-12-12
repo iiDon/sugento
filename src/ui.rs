@@ -323,6 +323,15 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     ]
     .spacing(10)
     .align_y(Center);
+    // Only a live session can end the turn and stay open.
+    if agent.busy && project.live_session && app.has_live_turn(agent.id) {
+        actions = actions.push(
+            button(labeled(Icon::Stop, "Interrupt", MUTED))
+                .padding([9, 12])
+                .style(ghost(true))
+                .on_press(Message::Interrupt(agent.id)),
+        );
+    }
     if agent.busy {
         actions = actions.push(
             button(labeled(Icon::Stop, "Stop", RED))
