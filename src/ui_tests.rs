@@ -4912,6 +4912,10 @@ fn seed_folders_are_added_and_removed_in_settings() {
     let _ = app.update(Message::SeedFolderTyped(0, "/etc".to_owned()));
     let _ = app.update(Message::SeedFolderAdd(0));
     assert!(list(&app).is_empty());
+    // Blank text (Enter on an empty box) saves nothing.
+    let _ = app.update(Message::SeedFolderTyped(0, "  ".to_owned()));
+    let _ = app.update(Message::SeedFolderAdd(0));
+    assert!(list(&app).is_empty());
     // A clean one is added and the box is emptied.
     let _ = app.update(Message::SeedFolderTyped(0, "node_modules".to_owned()));
     interact(&mut app, |screen| {

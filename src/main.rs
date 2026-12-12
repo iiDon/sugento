@@ -3502,7 +3502,9 @@ impl App {
                     .settings
                     .as_ref()
                     .and_then(|s| s.seed_typed.get(&index).cloned())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
                 let repo_path = self.repo_path(index).unwrap_or_default();
                 // The same text check the copy itself makes: no absolute
                 // path, no `..`. (Git-ignored is checked when a copy starts.)
