@@ -844,6 +844,7 @@ pub struct App {
     pulses: Vec<Pulse>,
     /// Runs `gh` for `add_repo`; tests give a fake one.
     gh: add_repo::Gh,
+    push: add_repo::Push,
     /// News from the threads that talk to GitHub for `add_repo`.
     repo_events: (
         std::sync::mpsc::Sender<add_repo::Event>,
@@ -1006,6 +1007,7 @@ impl App {
             ticks: 0,
             pulses: Vec::new(),
             gh: add_repo::real_gh(),
+            push: add_repo::real_push(),
             repo_events: std::sync::mpsc::channel(),
             github_auto: 0,
             github_running: 0,
@@ -5459,7 +5461,8 @@ impl App {
             // local repo stays whatever GitHub says.
             self.github_running += 1;
             self.github_auto += u8::from(auto);
-            let (gh, events, folder) = (self.gh.clone(), self.repo_events.0.clone(), path.clone());
+            let (gh, push) = (self.gh.clone(), self.push.clone());
+            let (events, folder) = (self.repo_events.0.clone(), path.clone());
             let lead = lead.clone();
             std::thread::spawn(move || {
                 // Every GitHub repo is shown with its name and owner; without
@@ -5470,7 +5473,7 @@ impl App {
                     .unwrap_or_default();
                 let account = add_repo::account(&gh, folder.parent().unwrap_or(&folder));
                 let result = match &account {
-                    Ok(_) => add_repo::publish(&gh, &folder),
+                    Ok(owner) => add_repo::publish(&gh, &push, &folder, owner),
                     Err(why) => Err(format!("the GitHub account could not be read: {why}")),
                 };
                 let _ = events.send(add_repo::Event::Published {
@@ -7843,6 +7846,7 @@ pub(crate) mod tests {
         let chief = project.chief().unwrap().id;
         // The real `gh` never runs in tests.
         app.gh = fake_gh(Ok(String::new())).0;
+        app.push = ok_push();
         app.state.projects = vec![project];
         app.state.current = Some(0);
         (app, root, chief)
@@ -8227,6 +8231,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A push that sends nothing and says it worked.
+    fn ok_push() -> add_repo::Push {
+        std::sync::Arc::new(|_, _, _| Ok(()))
+    }
+
     type GhCalls = std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>;
 
     /// A `gh` that never runs anything: it logs its arguments and answers
@@ -8276,6 +8285,7 @@ pub(crate) mod tests {
         let (mut app, root, chief) = repo_app("gh", model::Mode::AskMe);
         let (gh, calls) = fake_gh(Ok(String::new()));
         app.gh = gh;
+        app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
         pump(&mut app, |app| has_card(app, chief));
         let agent = app.state.projects[0].agent(chief).unwrap();
@@ -8297,6 +8307,7 @@ pub(crate) mod tests {
     fn no_github_repo_when_the_account_cannot_be_read() {
         let (mut app, root, chief) = repo_app("gh-acct", model::Mode::AskMe);
         app.gh = std::sync::Arc::new(|_, _| Err("not logged in".to_owned()));
+        app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
         pump(&mut app, |app| has_card(app, chief));
         let agent = app.state.projects[0].agent(chief).unwrap();
@@ -8327,7 +8338,17 @@ pub(crate) mod tests {
         ] {
             let (mut app, root, chief) = repo_app(&format!("gh-{label}"), model::Mode::Autopilot);
             let (gh, calls) = fake_gh(made.clone());
+            let pushes: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
+                Default::default();
+            let log = pushes.clone();
+            let push: add_repo::Push = std::sync::Arc::new(move |_, owner, name| {
+                log.lock()
+                    .unwrap()
+                    .push((owner.to_owned(), name.to_owned()));
+                Ok(())
+            });
             app.gh = gh;
+            app.push = push;
             // Busy, so the news stays in the inbox for this test to read.
             app.state.projects[0].agent_mut(chief).unwrap().busy = true;
             let _ = app.apply_actions(0, chief, github_block(""));
@@ -8346,11 +8367,18 @@ pub(crate) mod tests {
                 ".",
                 "--remote",
                 "origin",
-                "--push",
                 "--",
                 "admin",
             ];
             assert_eq!(calls[1], exact, "{label}");
+            // The app pushes itself, to the account `gh` named, only after the
+            // repo was made.
+            let pushed = pushes.lock().unwrap().clone();
+            if made.is_ok() {
+                assert_eq!(pushed, [("octo".to_owned(), "admin".to_owned())], "{label}");
+            } else {
+                assert!(pushed.is_empty(), "{label}");
+            }
             let agent = app.state.projects[0].agent(chief).unwrap();
             // Nobody clicked, so the chat says what was made and under whom.
             let notice = &agent.transcript.last().unwrap().text;
@@ -8429,6 +8457,7 @@ pub(crate) mod tests {
             log.lock().unwrap().push(args.to_vec());
             Err("not logged in".to_owned())
         });
+        app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
         pump(&mut app, |app| app.github_running == 0);
         // Only the owner was asked; the local repo stays.
@@ -8452,6 +8481,7 @@ pub(crate) mod tests {
             let (mut app, root, chief) = repo_app("gh-cap", model::Mode::Autopilot);
             let (gh, calls) = fake_gh(Ok(String::new()));
             app.gh = gh;
+            app.push = ok_push();
             app.github_auto = made;
             app.github_running = u8::from(busy);
             let _ = app.apply_actions(0, chief, github_block(""));
