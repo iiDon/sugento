@@ -1629,3 +1629,47 @@ fn a_second_failure_to_connect_moves_the_agent_to_the_usual_runner_with_one_noti
     }
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_call_accepted_in_one_turn_and_read_in_the_next_is_refused() {
+    let folder = folder("late");
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    serving(&server, listener);
+    let port = server.port;
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass(owner(1), role.clone()).unwrap();
+    let token = token_in(&pass.attach().config);
+    let call = rpc("tools/call", json!({"name": "whoami", "arguments": {}}));
+    // Turn 1: the connection is open and the head is sent, the body is held
+    // back, so the server has accepted it but not read the call.
+    let mut late = Client::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\n\r\n",
+        call.len()
+    );
+    late.write_all(head.as_bytes()).unwrap();
+    // The accept loop is in order: once this answers, `late` was accepted.
+    let ping = rpc("ping", json!({}));
+    assert_eq!(post(port, &token, &ping).0, 200);
+    // The turn is interrupted and the next one is bound.
+    pass.unbind();
+    pass.bind(owner(2), role);
+    late.write_all(call.as_bytes()).unwrap();
+    let mut reply = String::new();
+    late.read_to_string(&mut reply).unwrap();
+    let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["result"]["isError"], true);
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("over")
+    );
+    // A call of turn 2 still works, and nothing is stuck.
+    let (_, reply) = post(port, &token, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+    drop(pass);
+    let _ = std::fs::remove_dir_all(folder);
+}
