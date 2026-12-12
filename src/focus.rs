@@ -18,12 +18,14 @@ use crate::style::VIOLET;
 pub struct Button<'a> {
     inner: widget::Button<'a, Message>,
     press: Option<Message>,
+    id: Option<String>,
 }
 
 pub fn button<'a>(content: impl Into<Element<'a, Message>>) -> Button<'a> {
     Button {
         inner: widget::button(content),
         press: None,
+        id: None,
     }
 }
 
@@ -39,6 +41,14 @@ impl<'a> Button<'a> {
             Some(message) => self.on_press(message),
             None => self,
         }
+    }
+
+    /// A name that stays the same between redraws. The ring follows it
+    /// instead of the message, which suits a button whose message carries
+    /// data that changes, or two buttons that send the same message.
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self {
@@ -86,11 +96,13 @@ impl operation::Focusable for State {
 struct Focus<'a> {
     child: Element<'a, Message>,
     press: Option<Message>,
+    id: Option<String>,
 }
 
 impl Focus<'_> {
     fn key(&self) -> Option<String> {
-        self.press.as_ref().map(|message| format!("{message:?}"))
+        let press = self.press.as_ref()?;
+        Some(self.id.clone().unwrap_or_else(|| format!("{press:?}")))
     }
 }
 
@@ -256,6 +268,7 @@ impl<'a> From<Button<'a>> for Element<'a, Message> {
         Element::new(Focus {
             child: button.inner.into(),
             press: button.press,
+            id: button.id,
         })
     }
 }

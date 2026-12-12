@@ -3308,3 +3308,35 @@ fn a_popup_that_opens_takes_the_ring_and_the_keys_of_the_board() {
     keys.key(Named::Enter);
     assert!(keys.messages.is_empty());
 }
+
+#[test]
+fn a_named_button_keeps_its_ring_when_its_message_changes() {
+    use crate::focus::button;
+    let screen = |text: &str| -> iced::Element<'static, Message> {
+        iced::widget::column![
+            button("A")
+                .id("a")
+                .on_press(Message::Input(text.to_owned())),
+            button("B")
+                .id("b")
+                .on_press(Message::Input(text.to_owned())),
+        ]
+        .into()
+    };
+    let mut keys = Keys::new(screen("one"));
+    keys.tab(false);
+    keys.tab(false);
+    keys = keys.redraw(screen("two"));
+    assert_eq!(keys.stops().1, Some(1), "same button, new message");
+    keys.key(Named::Enter);
+    assert!(matches!(keys.messages.as_slice(), [Message::Input(t)] if t == "two"));
+    // The names swap places: the ring leaves, even with equal messages.
+    keys.messages.clear();
+    let swapped: iced::Element<'static, Message> = iced::widget::column![
+        button("B").id("b2").on_press(Message::Input("two".into())),
+        button("A").id("a").on_press(Message::Input("two".into())),
+    ]
+    .into();
+    keys = keys.redraw(swapped);
+    assert_eq!(keys.stops().1, None);
+}
