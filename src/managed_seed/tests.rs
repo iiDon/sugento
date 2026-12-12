@@ -778,15 +778,55 @@ fn stopping_a_build_ends_what_it_started_too() {
     use std::os::windows::process::CommandExt;
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
+    let watched = file.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
+        // Stop once the grandchild has written (or after a long wait).
+        for _ in 0..300 {
+            if watched.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(500));
         stop.store(true, Ordering::Relaxed);
     });
-    assert!(run_one(command, "tree", &cancel, 0, Path::new(".")).is_err());
+    let result = run_one(command, "tree", &cancel, 0, Path::new("."));
+    assert!(
+        result.as_ref().is_err_and(|e| e.contains("stopped")),
+        "{result:?}"
+    );
     std::thread::sleep(Duration::from_millis(500));
     let first = fs::metadata(&file).map_or(0, |m| m.len());
     assert!(first > 0, "the grandchild never wrote");
     std::thread::sleep(Duration::from_secs(3));
     let later = fs::metadata(&file).map_or(0, |m| m.len());
     assert_eq!(first, later, "the grandchild kept writing after the stop");
+}
+
+#[test]
+fn a_delete_belongs_to_the_build_it_stopped_not_to_a_newer_one() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("off-on");
+    let folder = seed_folder(&seeds, &repo);
+    fs::create_dir_all(folder.join("next")).unwrap();
+    fs::write(folder.join("next/work.txt"), "new build").unwrap();
+    // Off while build A runs.
+    let a = std::sync::Arc::new(AtomicBool::new(false));
+    running().push((repo_id(&repo), a.clone()));
+    let stopped = switch_off(&repo);
+    assert_eq!(stopped.len(), 1);
+    assert!(a.load(Ordering::Relaxed));
+    // A ends, and the user switched on again: build B owns the folder.
+    let b = std::sync::Arc::new(AtomicBool::new(false));
+    running().push((repo_id(&repo), b.clone()));
+    running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &a));
+    delete_after(&repo, &seeds, stopped);
+    assert!(
+        folder.join("next/work.txt").is_file(),
+        "the old delete removed the new build"
+    );
+    // With no newer build, the same delete does its work.
+    running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &b));
+    delete_after(&repo, &seeds, Vec::new());
+    assert!(!folder.exists());
 }

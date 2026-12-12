@@ -498,21 +498,16 @@ fn running() -> std::sync::MutexGuard<'static, Running> {
 
 /// The user turned the repo's app seed off: a build that runs is stopped, and
 /// can no longer put its result in place.
-pub fn switch_off(repo: &Path) {
+/// Returns the builds it stopped: the delete that follows (`delete_after`)
+/// belongs to exactly these.
+pub fn switch_off(repo: &Path) -> Vec<std::sync::Arc<AtomicBool>> {
     let id = repo_id(repo);
+    let mut stopped = Vec::new();
     for (_, flag) in running().iter().filter(|(i, _)| *i == id) {
         flag.store(true, Ordering::Relaxed);
+        stopped.push(flag.clone());
     }
-}
-
-fn wait_for_builds_to_end(repo: &Path) {
-    let id = repo_id(repo);
-    for _ in 0..150 {
-        if !running().iter().any(|(i, _)| *i == id) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    stopped
 }
 
 /// One try: builds when due, swaps the result in. Never blocks anything but
@@ -680,6 +675,33 @@ pub fn refresh(
 /// Switch off: deletes the seed of one repo. Only the repo's own seed folder,
 /// and only when it is directly inside `root`.
 pub fn delete(repo: &Path, root: &Path) {
+    delete_after(repo, root, Vec::new());
+}
+
+/// `delete`, after the builds `switch_off` stopped have ended. If a newer
+/// build of the repo has started meanwhile (switched off, then on again), it
+/// owns the folder now and nothing is deleted. The list of running builds is
+/// held during the delete, so no build can start in the middle of it.
+pub fn delete_after(repo: &Path, root: &Path, stopped: Vec<std::sync::Arc<AtomicBool>>) {
+    for _ in 0..150 {
+        if !running()
+            .iter()
+            .any(|(_, f)| stopped.iter().any(|s| std::sync::Arc::ptr_eq(s, f)))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let id = repo_id(repo);
+    let hold = running();
+    if hold.iter().any(|(i, _)| *i == id) {
+        return;
+    }
+    delete_now(repo, root);
+    drop(hold);
+}
+
+fn delete_now(repo: &Path, root: &Path) {
     let folder = seed_folder(root, repo);
     if !folder.exists() {
         return;
@@ -690,7 +712,6 @@ pub fn delete(repo: &Path, root: &Path) {
     if real.parent() != Some(real_root.as_path()) {
         return;
     }
-    wait_for_builds_to_end(repo);
     remove_part(repo, &folder, "next");
     remove_part(repo, &folder, "old");
     remove_part(repo, &folder, "current");
@@ -760,77 +781,78 @@ pub fn run_build(cwd: &Path, commands: &[Vec<String>], cancel: &AtomicBool) -> R
     Ok(())
 }
 
-/// Ends a child and everything it started (rustc, build scripts), not only
-/// the child: they would go on writing into the folder.
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .creation_flags(0x0800_0000)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        // The child leads its own process group (see `low_priority`).
-        // SAFETY: only signals the group of a child we started.
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Runs one prepared command to its end, or stops it (with all it started)
-/// when `cancel` is set, the build limit passes, or the free disk space falls
-/// under `margin` (looked at every few seconds; `0` looks at nothing).
+/// Runs one prepared command to its end, or stops it with everything it
+/// started (rustc, build scripts, the linker) when `cancel` is set, the build
+/// limit passes, or the free disk space falls under `margin` (looked at every
+/// few seconds; `0` looks at nothing). It runs in the same process-tree
+/// handle agents use (`runner::tree`): a job object on Windows, a process
+/// group elsewhere, so nothing is left writing into the folder.
 fn run_one(
-    mut command: std::process::Command,
+    command: std::process::Command,
     label: &str,
     cancel: &AtomicBool,
     margin: u64,
     place: &Path,
 ) -> Result<(), String> {
-    let mut child = command.spawn().map_err(|e| format!("{label}: {e}"))?;
-    let began = std::time::Instant::now();
-    let mut looked = began;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => return Err(e.to_string()),
-        }
-        if cancel.load(Ordering::Relaxed) || began.elapsed() > BUILD_LIMIT {
-            kill_tree(&mut child);
-            return Err(format!("`{label}` was stopped"));
-        }
-        if margin > 0 && looked.elapsed() >= Duration::from_secs(3) {
-            looked = std::time::Instant::now();
-            if crate::seed::free_bytes(place).is_some_and(|free| free < margin) {
-                kill_tree(&mut child);
-                return Err(format!("`{label}` was stopped: the disk is nearly full"));
+    use crate::runner::tree::{Tree, ended};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let tree = Tree::default();
+        let mut command = tokio::process::Command::from(command);
+        let mut child = tree
+            .spawn(&mut command)
+            .map_err(|e| format!("{label}: {e}"))?;
+        below_normal(&child);
+        let began = std::time::Instant::now();
+        let mut looked = began;
+        let stop = |why: String| async {
+            tree.kill();
+            ended(vec![tree.clone()]).await;
+            Err(why)
+        };
+        loop {
+            if let Ok(status) = tokio::time::timeout(Duration::from_millis(100), child.wait()).await
+            {
+                return match status {
+                    Ok(s) if s.success() => Ok(()),
+                    Ok(s) => Err(format!("`{label}` ended with {s}")),
+                    Err(e) => Err(e.to_string()),
+                };
+            }
+            if cancel.load(Ordering::Relaxed) || began.elapsed() > BUILD_LIMIT {
+                return stop(format!("`{label}` was stopped")).await;
+            }
+            if margin > 0 && looked.elapsed() >= Duration::from_secs(3) {
+                looked = std::time::Instant::now();
+                if crate::seed::free_bytes(place).is_some_and(|free| free < margin) {
+                    return stop(format!("`{label}` was stopped: the disk is nearly full")).await;
+                }
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("`{label}` ended with {status}"))
+    })
+}
+
+/// Lowers the priority of the build (a child of it inherits that). On Unix
+/// this is done before the start, in `low_priority`.
+fn below_normal(child: &tokio::process::Child) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, SetPriorityClass,
+        };
+        if let Some(handle) = child.raw_handle() {
+            // SAFETY: the handle is live; the child owns it.
+            unsafe { SetPriorityClass(handle as _, BELOW_NORMAL_PRIORITY_CLASS) };
+        }
     }
+    #[cfg(not(windows))]
+    let _ = child;
 }
 
 fn low_priority(command: &mut std::process::Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
-        command.creation_flags(0x0000_4000 | 0x0800_0000);
-    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -838,12 +860,12 @@ fn low_priority(command: &mut std::process::Command) {
         unsafe {
             command.pre_exec(|| {
                 libc::nice(10);
-                // Its own process group, so the whole tree can be stopped.
-                libc::setpgid(0, 0);
                 Ok(())
             });
         }
     }
+    #[cfg(not(unix))]
+    let _ = command;
 }
 
 /// Starts one try in the background and returns at once. Logs one line.
