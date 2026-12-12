@@ -72,6 +72,10 @@ impl<'a> Button<'a> {
     }
 }
 
+/// Sent just before a button's own stop, so an operation can tell a button
+/// from a text box (see `shortcuts`).
+pub struct IsButton;
+
 #[derive(Default)]
 struct State {
     focused: bool,
@@ -174,10 +178,14 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Focus<'_> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        // Only a button that can be pressed is worth stopping on.
-        if self.press.is_some() {
+        // Only a button that can be pressed is worth stopping on, and one
+        // squeezed to nothing by a narrow row cannot be seen, so Tab skips it.
+        let bounds = layout.bounds();
+        if self.press.is_some() && bounds.width >= 1.0 && bounds.height >= 1.0 {
             let state = tree.state.downcast_mut::<State>();
             state.key = self.key();
+            // Tells a listener the next stop is a button, not a text box.
+            operation.custom(None, layout.bounds(), &mut IsButton);
             operation.focusable(None, layout.bounds(), state);
         }
         self.child

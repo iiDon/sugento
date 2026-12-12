@@ -1,0 +1,303 @@
+//! Keyboard shortcuts and the list that shows them. A shortcut is Ctrl on
+//! Windows and Linux, Cmd on a Mac, plus one key. None of them is a key a
+//! text box uses, and none fires while a text box has the keyboard or while a
+//! popup is open.
+
+use iced::advanced::layout::{Layout, Limits, Node};
+use iced::advanced::widget::{Operation, Tree, operation, tree};
+use iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
+use iced::keyboard::{self, Key, key::Named};
+use iced::widget::{center, column, container, mouse_area, opaque, row, text};
+use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector};
+
+use crate::Message;
+use crate::focus::{IsButton, button};
+use crate::style::{BG, LINE, MUTED, PANEL, bold, ghost, panel};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    NewProject,
+    Settings,
+    Boards,
+    Plan,
+    Help,
+}
+
+impl Shortcut {
+    /// The shortcut a key press makes, if any.
+    pub fn of(key: &Key, modifiers: keyboard::Modifiers) -> Option<Self> {
+        if matches!(key, Key::Named(Named::F1)) && modifiers.is_empty() {
+            return Some(Self::Help);
+        }
+        if !modifiers.command() || modifiers.alt() || modifiers.shift() {
+            return None;
+        }
+        match key {
+            Key::Character(c) => match c.as_str() {
+                "n" | "N" => Some(Self::NewProject),
+                "," => Some(Self::Settings),
+                "1" => Some(Self::Boards),
+                "2" => Some(Self::Plan),
+                "/" => Some(Self::Help),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn modifier() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
+}
+
+/// Every shortcut, as (keys, what it does).
+pub fn list() -> Vec<(String, &'static str)> {
+    let m = modifier();
+    vec![
+        (format!("{m}+N"), "New project"),
+        (format!("{m}+,"), "Open or close the settings"),
+        (format!("{m}+1"), "Show the boards"),
+        (format!("{m}+2"), "Show the plan and issues"),
+        (format!("{m}++ / {m}+-"), "Zoom in / out"),
+        ("F1 or ".to_owned() + m + "+/", "Show or hide this list"),
+        (
+            "Tab / Shift+Tab".to_owned(),
+            "Move to the next / previous control",
+        ),
+        (
+            "Enter or Space".to_owned(),
+            "Press the control with the ring",
+        ),
+        ("Esc".to_owned(), "Close what is open on top"),
+    ]
+}
+
+/// The popup that lists the shortcuts.
+pub fn view<'a>() -> Element<'a, Message> {
+    let mut rows = iced::widget::Column::new().spacing(10);
+    for (keys, what) in list() {
+        rows = rows.push(
+            row![
+                container(text(keys).size(13).font(bold())).width(190),
+                text(what).size(13).color(MUTED),
+            ]
+            .spacing(12),
+        );
+    }
+    let card = container(
+        column![
+            row![
+                text("Keyboard shortcuts")
+                    .size(18)
+                    .font(bold())
+                    .width(Length::Fill),
+                button(text("Close").size(13))
+                    .padding([4, 10])
+                    .style(ghost(true))
+                    .on_press(Message::Help),
+            ]
+            .align_y(iced::Center),
+            rows,
+        ]
+        .spacing(16),
+    )
+    .padding(22)
+    .width(480)
+    .style(panel(PANEL, LINE, 14.0));
+    let scrim = container(center(opaque(card)))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(BG.scale_alpha(0.7))),
+            ..container::Style::default()
+        });
+    opaque(mouse_area(scrim).on_press(Message::Help)).into()
+}
+
+/// Wraps the whole screen. A shortcut that nothing under it took is turned
+/// into a message, unless `blocked` (a popup is open) or a text box holds the
+/// keyboard.
+pub fn listen<'a>(content: Element<'a, Message>, blocked: bool) -> Element<'a, Message> {
+    Element::new(Listen {
+        child: content,
+        blocked,
+    })
+}
+
+struct Listen<'a> {
+    child: Element<'a, Message>,
+    blocked: bool,
+}
+
+/// Finds out if a focused stop that is not a button (a text box) exists.
+#[derive(Default)]
+struct Typing {
+    next_is_button: bool,
+    found: bool,
+}
+
+impl Operation for Typing {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn custom(
+        &mut self,
+        _: Option<&iced::advanced::widget::Id>,
+        _: Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if state.is::<IsButton>() {
+            self.next_is_button = true;
+        }
+    }
+    fn focusable(
+        &mut self,
+        _: Option<&iced::advanced::widget::Id>,
+        _: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if std::mem::take(&mut self.next_is_button) {
+            return;
+        }
+        if state.is_focused() {
+            self.found = true;
+        }
+    }
+}
+
+impl iced::advanced::Widget<Message, Theme, Renderer> for Listen<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.child)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+    fn size(&self) -> Size<Length> {
+        self.child.as_widget().size()
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &Limits) -> Node {
+        self.child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.child.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.child
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.child.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat: false,
+            ..
+        }) = event
+        else {
+            return;
+        };
+        let Some(shortcut) = Shortcut::of(key, *modifiers) else {
+            return;
+        };
+        // The list may always be closed again; the rest wait for the popup.
+        if shell.is_event_captured() || (self.blocked && shortcut != Shortcut::Help) {
+            return;
+        }
+        let mut typing = Typing::default();
+        self.child
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut typing);
+        if typing.found {
+            return;
+        }
+        shell.publish(Message::Shortcut(shortcut));
+        shell.capture_event();
+    }
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.child.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}

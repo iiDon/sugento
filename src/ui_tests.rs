@@ -3489,3 +3489,221 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
     keys = keys.redraw(swapped);
     assert_eq!(keys.stops().1, None);
 }
+
+// ---- Keyboard shortcuts and the list ----
+
+impl Keys<'_> {
+    /// A character key with Ctrl (Cmd on a Mac) held.
+    fn command_char(&mut self, c: &str) {
+        let key = Key::Character(c.into());
+        let event = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        });
+        self.send(&[event]);
+    }
+
+    /// The bounds of every stop, in Tab order.
+    fn stop_bounds(&mut self) -> Vec<iced::Rectangle> {
+        use iced::advanced::widget::{Id, Operation, operation::Focusable};
+        struct Bounds(Vec<iced::Rectangle>);
+        impl Operation for Bounds {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, at: iced::Rectangle, _: &mut dyn Focusable) {
+                self.0.push(at);
+            }
+        }
+        let mut all = Bounds(Vec::new());
+        self.ui.operate(&self.renderer, &mut all);
+        all.0
+    }
+}
+
+fn shortcut_of(app: &App, press: impl FnOnce(&mut Keys<'_>)) -> Vec<Message> {
+    let mut keys = Keys::new(app.view());
+    press(&mut keys);
+    keys.messages
+}
+
+#[test]
+fn each_shortcut_sends_its_message() {
+    use crate::shortcuts::Shortcut as S;
+    let app = demo_app();
+    for (key, want) in [
+        ("n", S::NewProject),
+        (",", S::Settings),
+        ("1", S::Boards),
+        ("2", S::Plan),
+        ("/", S::Help),
+    ] {
+        let sent = shortcut_of(&app, |k| k.command_char(key));
+        assert!(
+            matches!(sent.as_slice(), [Message::Shortcut(s)] if *s == want),
+            "{key}: {sent:?}"
+        );
+    }
+    let sent = shortcut_of(&app, |k| k.key(Named::F1));
+    assert!(matches!(sent.as_slice(), [Message::Shortcut(S::Help)]));
+    // Keys that are not shortcuts, and Ctrl+Enter, send nothing.
+    assert!(shortcut_of(&app, |k| k.command_char("q")).is_empty());
+    assert!(shortcut_of(&app, |k| k.ctrl_key(Named::Enter)).is_empty());
+}
+
+#[test]
+fn a_shortcut_does_what_it_says() {
+    let mut app = demo_app();
+    use crate::shortcuts::Shortcut as S;
+    let _ = app.update(Message::Shortcut(S::Settings));
+    assert!(app.settings.is_some());
+    let _ = app.update(Message::Shortcut(S::Settings));
+    assert!(app.settings.is_none());
+    let _ = app.update(Message::Shortcut(S::NewProject));
+    assert!(app.form.is_some());
+    let _ = app.update(Message::Shortcut(S::Boards));
+    assert!(app.form.is_none());
+    let _ = app.update(Message::Shortcut(S::Plan));
+    assert_eq!(app.page, crate::Page::Plan);
+    let _ = app.update(Message::Shortcut(S::Boards));
+    assert_eq!(app.page, crate::Page::Board);
+    // The list opens, takes no other shortcut, and Esc closes it.
+    let _ = app.update(Message::Shortcut(S::Help));
+    assert!(app.help);
+    let _ = app.update(Message::Shortcut(S::Settings));
+    assert!(app.settings.is_none());
+    let _ = app.update(Message::Escape);
+    assert!(!app.help);
+}
+
+#[test]
+fn no_shortcut_while_typing_or_under_a_popup() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    // Tab back from nothing lands in the chat box: the user is typing.
+    let mut keys = Keys::new(app.view());
+    keys.tab(true);
+    let (total, at) = keys.stops();
+    assert_eq!(at, Some(total - 1));
+    for key in ["n", ",", "1", "2", "/"] {
+        keys.command_char(key);
+    }
+    keys.key(Named::F1);
+    assert!(keys.messages.is_empty(), "{:?}", keys.messages);
+    drop(keys);
+    // A button with the ring is not typing.
+    let mut keys = Keys::new(app.view());
+    keys.tab(false);
+    keys.command_char("n");
+    assert_eq!(keys.messages.len(), 1);
+    drop(keys);
+    // Under a card popup only the list key works.
+    let card = app.state.projects[0].cards[0].id;
+    let _ = app.update(Message::OpenCard(card));
+    let sent = shortcut_of(&app, |k| k.command_char("n"));
+    assert!(sent.is_empty(), "{sent:?}");
+    let sent = shortcut_of(&app, |k| k.key(Named::F1));
+    assert_eq!(sent.len(), 1);
+}
+
+#[test]
+fn the_shortcut_list_shows_and_closes() {
+    let mut app = demo_app();
+    let _ = app.update(Message::Help);
+    let mut keys = Keys::new(app.view());
+    // The keyboard is in the list: its Close button is the only stop.
+    assert_eq!(keys.stops().0, 1);
+    keys.tab(false);
+    keys.key(Named::Enter);
+    assert!(matches!(keys.messages.as_slice(), [Message::Help]));
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1024.0, 768.0),
+        app.view(),
+    );
+    assert!(screen.find("Keyboard shortcuts").is_ok());
+    assert!(screen.find("New project").is_ok());
+}
+
+#[test]
+fn settings_tab_order_follows_the_screen() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    for page in 0..6 {
+        app.settings.as_mut().unwrap().page = page;
+        let mut keys = Keys::new(app.view());
+        let stops = keys.stop_bounds();
+        assert!(stops.len() >= 16, "page {page}: {} stops", stops.len());
+        // Nothing squeezed to zero size: Tab must not stop on what cannot be seen.
+        for s in &stops {
+            assert!(s.width >= 1.0 && s.height >= 1.0, "page {page}: {s:?}");
+        }
+        // Three groups, each top to bottom: the project list, the page
+        // names, then the page itself.
+        for (name, group) in [
+            (
+                "sidebar",
+                stops.iter().filter(|s| s.x < 250.0).collect::<Vec<_>>(),
+            ),
+            (
+                "pages",
+                stops
+                    .iter()
+                    .filter(|s| (250.0..500.0).contains(&s.x))
+                    .collect(),
+            ),
+            ("content", stops.iter().filter(|s| s.x >= 500.0).collect()),
+        ] {
+            for pair in group.windows(2) {
+                assert!(
+                    pair[1].y + 12.0 >= pair[0].y,
+                    "page {page}, {name}: {:?} comes before {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+        // The groups come one after the other, in that order.
+        let at = |keep: &dyn Fn(&iced::Rectangle) -> bool| -> Vec<usize> {
+            stops
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| keep(s))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let side = at(&|s| s.x < 250.0);
+        let pages = at(&|s| (250.0..500.0).contains(&s.x));
+        let content = at(&|s| s.x >= 500.0);
+        assert!(side.last() < pages.first(), "page {page}");
+        assert!(
+            content.is_empty() || pages.last() < content.first(),
+            "page {page}"
+        );
+    }
+}
+
+/// Pictures for the pull request, only when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn shortcut_pictures() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = demo_app();
+    Keys::new(app.view()).save(&dir, "shortcuts-1-board");
+    let _ = app.update(Message::Shortcut(crate::shortcuts::Shortcut::Help));
+    Keys::new(app.view()).save(&dir, "shortcuts-2-list");
+    let _ = app.update(Message::Escape);
+    let _ = app.update(Message::Shortcut(crate::shortcuts::Shortcut::Settings));
+    Keys::new(app.view()).save(&dir, "shortcuts-3-settings");
+    let _ = app.update(Message::Shortcut(crate::shortcuts::Shortcut::NewProject));
+    Keys::new(app.view()).save(&dir, "shortcuts-4-new-project");
+}

@@ -43,6 +43,7 @@ mod safe_git;
 mod select;
 mod session;
 mod setup;
+mod shortcuts;
 #[cfg(debug_assertions)]
 mod smoke;
 mod status;
@@ -664,6 +665,10 @@ pub enum Message {
     DismissLockNotice,
     /// The Esc key: closes whatever is open on top.
     Escape,
+    /// A keyboard shortcut (Ctrl, or Cmd on a Mac, and a key).
+    Shortcut(shortcuts::Shortcut),
+    /// Show or hide the list of shortcuts.
+    Help,
     /// Tab (or Shift+Tab, `true`) moves the keyboard focus on.
     Tab(bool),
     /// Mouse moves and buttons anywhere in the window: for dragging the
@@ -860,6 +865,8 @@ pub struct App {
     active_saved: u64,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
+    /// The list of keyboard shortcuts is open.
+    help: bool,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Words quoted for the next message, sent as `> ` lines before it.
@@ -1051,6 +1058,7 @@ impl App {
             digests: Vec::new(),
             active_saved: model::now(),
             escaped: None,
+            help: false,
             images: Vec::new(),
             quote: None,
             sent_thumbs: Default::default(),
@@ -2387,6 +2395,8 @@ impl App {
                     | Message::SelectProject(_)
                     | Message::SelectRepo(_, _)
                     | Message::Escape
+                    | Message::Shortcut(_)
+                    | Message::Help
                     | Message::Tab(_)
             )
         {
@@ -2878,8 +2888,43 @@ impl App {
                     iced::widget::operation::focus_next()
                 }
             }
+            Message::Help => {
+                self.help = !self.help;
+                Task::none()
+            }
+            Message::Shortcut(shortcut) => {
+                use shortcuts::Shortcut;
+                if shortcut == Shortcut::Help {
+                    return self.update(Message::Help);
+                }
+                // Under a popup nothing else answers.
+                if self.help || self.popup.is_some() || self.agent_popup.is_some() {
+                    return Task::none();
+                }
+                match shortcut {
+                    Shortcut::NewProject => self.update(Message::NewProject),
+                    Shortcut::Settings if self.settings.is_some() => {
+                        self.update(Message::CloseSettings)
+                    }
+                    Shortcut::Settings => self.update(Message::OpenSettings),
+                    Shortcut::Boards | Shortcut::Plan if self.project().is_none() => Task::none(),
+                    Shortcut::Boards | Shortcut::Plan => {
+                        self.settings = None;
+                        self.form = None;
+                        let page = if shortcut == Shortcut::Boards {
+                            Page::Board
+                        } else {
+                            Page::Plan
+                        };
+                        self.update(Message::ShowPage(page))
+                    }
+                    Shortcut::Help => Task::none(),
+                }
+            }
             Message::Escape => {
-                if self.agent_popup.is_some() {
+                if self.help {
+                    self.help = false;
+                } else if self.agent_popup.is_some() {
                     self.agent_popup = None;
                 } else if self.popup.is_some() {
                     self.popup = None;
