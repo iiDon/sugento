@@ -1410,6 +1410,31 @@ pub struct State {
     /// Unix seconds of the user's last input. 0 in files from before this.
     #[serde(default)]
     pub last_active: u64,
+    /// Set once live sessions were switched on for everyone (#318). v0.11.10
+    /// saved `live_session: false` for every project, set by hand or not, so
+    /// the first start of the version that makes them the default turns them
+    /// on once; after that an explicit OFF is kept. Files from before this
+    /// have no marker.
+    #[serde(default)]
+    pub live_default_applied: bool,
+    /// Only for this run: the flip just happened for at least one project,
+    /// so the app says so once.
+    #[serde(skip)]
+    pub live_flip_said: bool,
+}
+
+impl State {
+    /// The one-time switch to live sessions. Sets the marker either way.
+    pub fn apply_live_default(&mut self) {
+        if self.live_default_applied {
+            return;
+        }
+        self.live_default_applied = true;
+        self.live_flip_said = self.projects.iter().any(|p| !p.live_session);
+        for project in &mut self.projects {
+            project.live_session = true;
+        }
+    }
 }
 
 fn default_sidebar() -> f32 {
@@ -1437,6 +1462,9 @@ impl Default for State {
             reduce_motion: false,
             profile: None,
             last_active: 0,
+            // A fresh install starts with live sessions on: nothing to flip.
+            live_default_applied: true,
+            live_flip_said: false,
         }
     }
 }

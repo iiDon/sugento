@@ -1430,6 +1430,12 @@ impl App {
         } else {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
+        if !demo && app.state.live_flip_said {
+            app.state.live_flip_said = false;
+            app.notice = Some(LIVE_FLIP_NOTICE.to_owned());
+            // The marker reaches the disk now, so this is said only once.
+            app.save();
+        }
         app.sync_texts();
         (app, Task::batch([serving, recovered, start, check]))
     }
@@ -5533,13 +5539,17 @@ impl App {
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message
                 // resumes the session. Not a Stop: no mark is set.
-                let ended = failed || self.lives.get(&(pi, id)).is_some_and(|l| l.is_over());
-                if ended {
+                // The process is gone or cannot be used: it did not start,
+                // died, or was closed. Read before it is closed here.
+                let gone = self.lives.get(&(pi, id)).is_some_and(|l| l.is_over());
+                if failed || gone {
                     end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                 }
-                // Any live error: this agent starts a process per message
-                // from now on. A Stop never gets here (its turn is gone).
-                if ended && turn.live {
+                // Only a process that is gone sends this agent to one process
+                // per message. A failed turn of a healthy process (a usage
+                // limit, an overloaded API) does not. A Stop never gets here:
+                // its turn is gone.
+                if gone && turn.live {
                     let why = error.as_deref().unwrap_or("the process ended");
                     live_fallback(&mut self.live_off, &mut self.live_lines, (pi, id), why);
                 }
@@ -7436,6 +7446,10 @@ const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
 
+/// Said once, when live sessions were switched on for existing projects.
+const LIVE_FLIP_NOTICE: &str =
+    "Live sessions are now on: agents answer faster. Turn off in Settings.";
+
 /// Turns live sessions off for one agent after an error, with one log line.
 /// No dialog, no retry; the setting stays on for the other agents.
 fn live_fallback(
@@ -7445,11 +7459,16 @@ fn live_fallback(
     why: &str,
 ) {
     if off.insert(key) {
+        // One short line: the first line of the reason only.
+        let why: String = why.lines().next().unwrap_or("").chars().take(120).collect();
         let line = format!(
             "sugento: live session off for agent {}: {why}; one process per message",
             key.1
         );
         eprintln!("{line}");
+        // The release build has no console: the data folder's `live.log`.
+        #[cfg(not(test))]
+        store::log_line("live.log", &line);
         lines.push(line);
     }
 }
@@ -7720,6 +7739,25 @@ pub(crate) mod tests {
             .output()
             .unwrap();
         assert!(done.status.success(), "{args:?}: {done:?}");
+    }
+
+    /// The one-time flip is said once: on the first start with a v0.11.10 file,
+    /// not on the second, and not on a fresh install.
+    #[test]
+    fn the_live_flip_is_said_on_the_first_start_only() {
+        let _ = test_app();
+        let path = store::folder().unwrap().join("state.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, include_str!("testdata/state-0.11.10.json")).unwrap();
+        let first = App::boot().0;
+        assert_eq!(first.notice.as_deref(), Some(LIVE_FLIP_NOTICE));
+        assert!(first.state.projects.iter().all(|p| p.live_session));
+        let second = App::boot().0;
+        assert_ne!(second.notice.as_deref(), Some(LIVE_FLIP_NOTICE));
+        // A fresh install: no file, nothing said.
+        std::fs::remove_file(&path).unwrap();
+        let fresh = App::boot().0;
+        assert_ne!(fresh.notice.as_deref(), Some(LIVE_FLIP_NOTICE));
     }
 
     /// Starting the app records and pins each repo's GitHub repo, saves the
@@ -10388,6 +10426,8 @@ pub(crate) mod tests {
         ] {
             let (mut app, id) = resumed_worker();
             let live = live_turn(&mut app, id);
+            // The process is gone: closed, or dead.
+            live.close();
             let number = app.turns[&(0, id)].number;
             let _ = app.on_run(
                 0,
@@ -10400,6 +10440,7 @@ pub(crate) mod tests {
             assert!(app.live_off.contains(&(0, id)), "{error}");
             assert_eq!(app.live_lines.len(), 1, "{error}");
             assert!(app.live_lines[0].contains(error));
+            assert!(app.live_lines[0].len() <= 200, "{}", app.live_lines[0]);
             assert!(live.is_over() && !app.lives.contains_key(&(0, id)));
             assert!(
                 !app.notice.as_deref().is_some_and(|n| n.contains("live")),
@@ -10434,6 +10475,47 @@ pub(crate) mod tests {
             "the next turn runs per message"
         );
         assert!(app.turns.contains_key(&(0, id)));
+    }
+
+    #[test]
+    fn a_usage_limit_or_overload_keeps_the_agent_live() {
+        for error in [
+            "Claude usage limit reached. Resets at 5pm.",
+            "API Error: 529 overloaded",
+        ] {
+            let (mut app, id) = resumed_worker();
+            let live = live_turn(&mut app, id);
+            let number = app.turns[&(0, id)].number;
+            // The process is alive and answered with an error result.
+            let _ = app.on_run(
+                0,
+                id,
+                number,
+                RunEvent::Finished {
+                    error: Some(error.to_owned()),
+                },
+            );
+            assert!(
+                app.live_off.is_empty() && app.live_lines.is_empty(),
+                "{error}"
+            );
+            assert!(!live.is_over() || app.lives.get(&(0, id)).is_none());
+        }
+    }
+
+    #[test]
+    fn codex_and_gemini_agents_never_get_a_live_session() {
+        for spec in ["codex:gpt-5", "gemini:gemini-2.5-pro"] {
+            let (mut app, id) = resumed_worker();
+            finish_with(&mut app, id, &[]);
+            app.state.projects[0].live_session = true;
+            app.state.projects[0].agent_mut(id).unwrap().spec = ModelSpec::parse(spec).unwrap();
+            app.state.projects[0].deliver(id, "user", "next");
+            let _ = app.after_change(0);
+            assert!(app.turns.contains_key(&(0, id)), "{spec}");
+            assert!(!app.turns[&(0, id)].live, "{spec}");
+            assert!(app.lives.is_empty(), "{spec}");
+        }
     }
 
     #[test]
