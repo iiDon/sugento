@@ -5686,8 +5686,8 @@ impl App {
                 if let Some(note) = issue.and_then(|n| queue::broken_note(project, repo, n)) {
                     return Err(note.into());
                 }
-                if let Some(card) = issue.and_then(|n| queue::live_card(project, repo, n)) {
-                    return Err(queue::taken_note(project, card).into());
+                if let Some(note) = issue.and_then(|n| queue::spawn_refusal(project, repo, n)) {
+                    return Err(note.into());
                 }
                 let task = self.start_worker(pi, from, repo, title, task, branch, model, issue);
                 return Ok(Applied(Some(task)));
@@ -8292,6 +8292,64 @@ pub(crate) mod tests {
         );
         // The old attempt can no longer finish the task.
         assert!(queue::stale(project, card));
+    }
+
+    #[test]
+    fn spawn_is_refused_for_a_queued_or_held_issue_and_names_the_holder() {
+        let mut app = queue_app(0);
+        // Waiting in the queue: the lead is named.
+        let why = queue::spawn_refusal(&app.state.projects[0], 0, 7).unwrap();
+        assert!(why.contains("already queued by"), "{why}");
+        assert!(queue::spawn_refusal(&app.state.projects[0], 0, 8).is_none());
+        // Held by a worker: the worker is named.
+        let _ = app.start_queued(0);
+        let project = &app.state.projects[0];
+        let worker = project.agent(project.cards[0].worker).unwrap().name.clone();
+        let why = queue::spawn_refusal(project, 0, 7).unwrap();
+        assert!(why.contains(&worker), "{why}");
+        // A cancelled task frees the issue again.
+        let project = &mut app.state.projects[0];
+        project.cards[0].marks.ended = Some(card_tools::Ended {
+            outcome: card_tools::Outcome::Cancelled,
+            summary: "x".to_owned(),
+            column: 0,
+            cancelled_issue: false,
+        });
+        assert!(queue::spawn_refusal(project, 0, 7).is_none());
+    }
+
+    #[test]
+    fn spawn_refusal_covers_an_idle_holder_but_not_another_repo_or_a_merged_card() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let worker = project.cards[0].worker;
+        // Idle: not busy, nothing to do, still holds the issue.
+        project.agent_mut(worker).unwrap().busy = false;
+        assert!(queue::spawn_refusal(project, 0, 7).is_some());
+        // The same number in another repo is a different issue.
+        assert!(queue::spawn_refusal(project, 1, 7).is_none());
+        // A merged card no longer holds it.
+        project.cards[0].merged = true;
+        assert!(queue::spawn_refusal(project, 0, 7).is_none());
+    }
+
+    #[test]
+    fn cancelling_halts_the_running_turn_of_the_worker() {
+        let (mut app, card, worker) = merged_app();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        app.state.projects[0].deliver(worker, "user", "go");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, worker)));
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Cancelled,
+            column: None,
+            summary: "not needed".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        assert!(!app.turns.contains_key(&(0, worker)));
+        assert!(!app.state.projects[0].agent(worker).unwrap().busy);
     }
 
     #[test]

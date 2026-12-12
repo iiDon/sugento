@@ -402,6 +402,24 @@ pub fn taken_note(project: &Project, card: &Card) -> String {
     )
 }
 
+/// The refusal for `spawn` when the issue is held: a worker (running or idle)
+/// works on it, or a task for it waits in the queue. Says who holds it.
+pub fn spawn_refusal(project: &Project, repo: usize, issue: u64) -> Option<String> {
+    if let Some(card) = live_card(project, repo, issue) {
+        return Some(taken_note(project, card));
+    }
+    let queued = project
+        .queue
+        .iter()
+        .any(|i| i.repo == repo && i.issue == issue && i.waiting());
+    queued.then(|| {
+        let lead = project.lead_of(repo).map_or("The lead", |a| a.name.as_str());
+        format!(
+            "Issue #{issue} is already queued by `{lead}`, so nothing new was started. The app starts it when it may."
+        )
+    })
+}
+
 /// Puts a task in the queue. Queueing a waiting issue again replaces it.
 pub fn add(project: &mut Project, item: Item) -> Result<(), String> {
     let (repo, issue) = (item.repo, item.issue);
