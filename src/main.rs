@@ -1056,6 +1056,12 @@ pub struct App {
     /// How far each card's progress bar has grown (0 to 100); it eases to
     /// the card's percent when an agent changes it.
     bars: HashMap<u64, f32>,
+    /// The step states each card showed last, to see which step was just
+    /// ticked done.
+    seen_steps: HashMap<u64, Vec<card_design::StepState>>,
+    /// Steps just ticked done: how far their small pop has run (0 to 1).
+    /// An entry is removed when it ends, so an idle board holds none.
+    step_pops: HashMap<(u64, usize), f32>,
     /// Where the board area is scrolled to, kept so zooming does not scroll.
     board_at: iced::widget::scrollable::AbsoluteOffset,
     /// What the middle showed at the last tick; when it changes, the board
@@ -1210,6 +1216,8 @@ impl App {
             lane_at: HashMap::new(),
             panes: [1.0, 1.0],
             bars: HashMap::new(),
+            seen_steps: HashMap::new(),
+            step_pops: HashMap::new(),
             board_at: iced::widget::scrollable::AbsoluteOffset::default(),
             view_key: None,
             seen: HashMap::new(),
@@ -1676,6 +1684,52 @@ impl App {
     pub fn bar(&self, card: &Card) -> f32 {
         let goal = f32::from(card.design.progress.unwrap_or(0));
         self.bars.get(&card.id).copied().unwrap_or(goal)
+    }
+
+    /// How far the pop of a step just ticked done has run: 0 at the start,
+    /// 1 when it is over or there is none.
+    pub fn step_pop(&self, card: u64, index: usize) -> f32 {
+        self.step_pops.get(&(card, index)).copied().unwrap_or(1.0)
+    }
+
+    /// True while any card part is still animating (bars or step ticks).
+    pub fn card_motion(&self) -> bool {
+        !self.step_pops.is_empty()
+            || self.state.projects.iter().flat_map(|p| &p.cards).any(|c| {
+                c.design
+                    .progress
+                    .is_some_and(|goal| self.bars.get(&c.id).is_some_and(|b| *b != f32::from(goal)))
+            })
+    }
+
+    /// Starts a pop for each step that turned done since the last look, and
+    /// moves the running ones on; a pop ends by itself in about 0.3 s. A
+    /// card seen for the first time pops nothing.
+    fn tick_steps(&mut self) {
+        let mut now = HashMap::new();
+        for card in self.state.projects.iter().flat_map(|p| &p.cards) {
+            if card.design.steps.is_empty() {
+                continue;
+            }
+            let states: Vec<_> = card.design.steps.iter().map(|s| s.state).collect();
+            if let Some(before) = self.seen_steps.get(&card.id) {
+                for (index, state) in states.iter().enumerate() {
+                    let was = before.get(index).copied();
+                    if *state == card_design::StepState::Done
+                        && was.is_some_and(|w| w != card_design::StepState::Done)
+                    {
+                        self.step_pops.insert((card.id, index), 0.0);
+                    }
+                }
+            }
+            now.insert(card.id, states);
+        }
+        self.seen_steps = now;
+        let seen = &self.seen_steps;
+        self.step_pops.retain(|(id, index), at| {
+            *at += 0.12;
+            *at < 1.0 && seen.get(id).is_some_and(|s| *index < s.len())
+        });
     }
 
     /// Eases every bar towards its card's percent; a bar that is not shown
@@ -2559,6 +2613,7 @@ impl App {
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
                 self.grow_bars();
+                self.tick_steps();
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 if self
                     .check_result_at
