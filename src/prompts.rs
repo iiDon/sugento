@@ -346,6 +346,7 @@ If only a check or a review is left, report done now. Do not send the same news 
 If you could not finish, do not use `done`: send one `report` that starts with \"failed:\" and says why, then end your turn. \"failed\" means only that you could not finish.\n\
 If you are sent more work after `done`, push it, answer the sender once with `tell`, and end your turn.\n\
 Never force push, on any branch. Merge main in; do not rebase pushed work.\n\
+No simulated OS input at all on this machine (no mouse, wheel, keyboard, SendInput, PostMessage). Prove UI behaviour with headless iced tests and screenshots of your own test window.\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {peers}.\n\
 {ask_leads}\
 {lfs}\
@@ -481,6 +482,9 @@ mod tests {
             assert!(worker.contains("Report done exactly once"));
             assert!(worker.contains(
                 "Never force push, on any branch. Merge main in; do not rebase pushed work."
+            ));
+            assert!(worker.contains(
+                "No simulated OS input at all on this machine (no mouse, wheel, keyboard, SendInput, PostMessage)."
             ));
             assert!(worker.contains("what you did, what you found, what is left"));
             assert!(worker.contains("the PR number. Then end your turn."));
