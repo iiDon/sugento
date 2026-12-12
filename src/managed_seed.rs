@@ -674,15 +674,26 @@ pub fn refresh(
 
 /// Switch off: deletes the seed of one repo. Only the repo's own seed folder,
 /// and only when it is directly inside `root`.
+#[cfg(test)]
 pub fn delete(repo: &Path, root: &Path) {
     delete_after(repo, root, Vec::new());
 }
 
 /// `delete`, after the builds `switch_off` stopped have ended. If a newer
 /// build of the repo has started meanwhile (switched off, then on again), it
-/// owns the folder now and nothing is deleted. The list of running builds is
-/// held during the delete, so no build can start in the middle of it.
+/// owns the folder now and nothing is deleted. The repo is marked "deleting"
+/// under the lock, then the lock is let go: the recursive delete can take
+/// minutes and must not hold up `kick`, which runs on the UI thread.
 pub fn delete_after(repo: &Path, root: &Path, stopped: Vec<std::sync::Arc<AtomicBool>>) {
+    delete_hooked(repo, root, stopped, &|| {});
+}
+
+fn delete_hooked(
+    repo: &Path,
+    root: &Path,
+    stopped: Vec<std::sync::Arc<AtomicBool>>,
+    during: &dyn Fn(),
+) {
     for _ in 0..150 {
         if !running()
             .iter()
@@ -693,12 +704,36 @@ pub fn delete_after(repo: &Path, root: &Path, stopped: Vec<std::sync::Arc<Atomic
         std::thread::sleep(Duration::from_millis(200));
     }
     let id = repo_id(repo);
-    let hold = running();
-    if hold.iter().any(|(i, _)| *i == id) {
-        return;
+    {
+        let hold = running();
+        if hold.iter().any(|(i, _)| *i == id) {
+            return;
+        }
+        deleting().push(id.clone());
     }
+    during();
     delete_now(repo, root);
-    drop(hold);
+    deleting().retain(|i| *i != id);
+}
+
+/// Repos whose seed folder is being deleted now. Lock order: `running`, then
+/// this one.
+static DELETING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn deleting() -> std::sync::MutexGuard<'static, Vec<String>> {
+    DELETING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes the place of a build for `id`: `None` while its folder is being
+/// deleted. Never waits for a delete.
+fn claim(id: &str) -> Option<std::sync::Arc<AtomicBool>> {
+    let mut list = running();
+    if deleting().iter().any(|i| i == id) {
+        return None;
+    }
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    list.push((id.to_owned(), flag.clone()));
+    Some(flag)
 }
 
 fn delete_now(repo: &Path, root: &Path) {
@@ -871,8 +906,9 @@ fn low_priority(command: &mut std::process::Command) {
 /// Starts one try in the background and returns at once. Logs one line.
 pub fn kick(repo: PathBuf, workers: Vec<PathBuf>) {
     let Some(root) = root() else { return };
-    let cancel = std::sync::Arc::new(AtomicBool::new(false));
-    running().push((repo_id(&repo), cancel.clone()));
+    let Some(cancel) = claim(&repo_id(&repo)) else {
+        return;
+    };
     let flag = cancel.clone();
     let spawned = std::thread::Builder::new()
         .name("managed-seed".to_owned())

@@ -830,3 +830,69 @@ fn a_delete_belongs_to_the_build_it_stopped_not_to_a_newer_one() {
     delete_after(&repo, &seeds, Vec::new());
     assert!(!folder.exists());
 }
+
+#[test]
+fn switching_off_during_a_build_ends_with_no_seed_folder() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("off-during");
+    let folder = seed_folder(&seeds, &repo);
+    let flag = claim(&repo_id(&repo)).unwrap();
+    let worker = {
+        let (repo, seeds, flag) = (repo.clone(), seeds.clone(), flag.clone());
+        std::thread::spawn(move || {
+            // A build that runs until it is stopped.
+            let build = |cwd: &Path, c: &[Vec<String>], cancel: &AtomicBool| {
+                fake(cwd, c, cancel).unwrap();
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err("stopped".to_owned())
+            };
+            let report = refresh(&repo, &seeds, &[], &machine(), &build, &flag);
+            running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
+            report
+        })
+    };
+    for _ in 0..200 {
+        if folder.join("next/target/built.txt").is_file() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        folder.join("next/target/built.txt").is_file(),
+        "the build never started"
+    );
+    // What the switch does: stop what runs, then delete after it ended.
+    let stopped = switch_off(&repo);
+    assert_eq!(stopped.len(), 1);
+    delete_after(&repo, &seeds, stopped);
+    assert!(matches!(worker.join().unwrap(), Report::Failed(_)));
+    assert!(!folder.exists(), "the seed folder was left behind");
+}
+
+#[test]
+fn a_slow_delete_never_holds_up_a_build_start_of_another_repo() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("slow-delete");
+    let other = repo_id(Path::new("another-repo"));
+    let mine = repo_id(&repo);
+    let began = std::time::Instant::now();
+    let during = || {
+        // In the middle of the delete: the lock is free, another repo gets
+        // its place at once, and this one is refused.
+        assert!(deleting().contains(&mine));
+        let got = claim(&other).expect("another repo was held up");
+        assert!(
+            claim(&mine).is_none(),
+            "a build started in a folder being deleted"
+        );
+        running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &got));
+    };
+    delete_hooked(&repo, &seeds, Vec::new(), &during);
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert!(!deleting().contains(&mine));
+    // After the delete the repo can build again.
+    let again = claim(&mine).unwrap();
+    running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &again));
+}

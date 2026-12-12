@@ -3524,8 +3524,8 @@ impl App {
                 });
                 if let (Some(path), Some(root)) = (path, managed_seed::root()) {
                     // Stops a running build first; it can never put the seed back.
-                    managed_seed::switch_off(&path);
-                    std::thread::spawn(move || managed_seed::delete(&path, &root));
+                    let stopped = managed_seed::switch_off(&path);
+                    std::thread::spawn(move || managed_seed::delete_after(&path, &root, stopped));
                 }
                 task
             }
