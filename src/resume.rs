@@ -76,6 +76,10 @@ pub struct Resume {
     pub limited: bool,
     /// Turns cut by the app closing since one last went well.
     pub restarts: u32,
+    /// The turn that runs is the automatic resend of an empty resumed turn.
+    /// Never saved; only a Finished event clears it.
+    #[serde(skip)]
+    pub resent: bool,
     /// Since when the watchdog has seen it idle; 0 when it is not.
     #[serde(skip)]
     idle_since: u64,
@@ -107,6 +111,29 @@ pub fn user_wrote(agent: &mut Agent) {
     agent.resume.nudges = 0;
     agent.resume.tries = 0;
     agent.resume.restarts = 0;
+    agent.resume.resent = false;
+}
+
+/// Puts the messages of the turn that just ended back, so the next turn sends
+/// the same prompt again. Once per message, and only where an automatic start
+/// is allowed. Never sets or clears the user's stop.
+pub fn resend(project: &mut Project, id: AgentId) -> bool {
+    let Some(agent) = project.agent_mut(id) else {
+        return false;
+    };
+    if agent.resume.resent || !may_start(agent) {
+        return false;
+    }
+    let (notes, mail) = std::mem::take(&mut agent.resume.sent);
+    if notes.is_empty() && mail.is_empty() {
+        return false;
+    }
+    agent.notes.splice(0..0, notes);
+    for message in mail.into_iter().rev() {
+        agent.inbox.push_front(message);
+    }
+    agent.resume.resent = true;
+    true
 }
 
 /// A usage or rate limit, with the reset time if the text gives one.

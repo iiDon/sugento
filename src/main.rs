@@ -4427,6 +4427,8 @@ impl App {
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.busy = false;
             agent.in_flight = false;
+            // A resend that is cut is over; the next turn is a new one.
+            agent.resume.resent = false;
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
@@ -4691,12 +4693,15 @@ impl App {
             agent.cut_thread = agent.turn_thread;
             // Started by a message of the user, or only by mail?
             let mark = agent.turn_mark;
-            agent.turn_user_entry = agent
-                .transcript
-                .iter()
-                .rev()
-                .find(|e| e.who == Who::User && e.id > mark)
-                .map(|e| e.id);
+            // A resend is the same turn again: it keeps its starter.
+            if !agent.resume.resent {
+                agent.turn_user_entry = agent
+                    .transcript
+                    .iter()
+                    .rev()
+                    .find(|e| e.who == Who::User && e.id > mark)
+                    .map(|e| e.id);
+            }
             agent.turn_mark = agent.last_entry;
             agent.activity.clear();
             agent.turn_text.clear();
@@ -4776,6 +4781,7 @@ impl App {
                 mcp: pass.as_ref().map(mcp::Pass::attach),
                 plugins: files.bundles,
             };
+            let resumed = request.provider == Provider::Claude && request.session.is_some();
             let tree = Tree::default();
             // An earlier turn of this agent may still be ending, in the same
             // folder and chat session. This one starts after it.
@@ -4802,6 +4808,9 @@ impl App {
                     used: Vec::new(),
                     answers: HashMap::new(),
                     sent: Some(Instant::now()),
+                    resumed,
+                    output: false,
+                    empty: false,
                     chat: brief,
                     #[cfg(test)]
                     prompt: said_prompt,
@@ -4857,6 +4866,11 @@ impl App {
                     stream::Block::Text(_) => {}
                 }
             }
+        }
+        match &event {
+            RunEvent::Empty => turn.empty = true,
+            RunEvent::Text(_) | RunEvent::Tool(_) | RunEvent::Row(_) => turn.output = true,
+            _ => {}
         }
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
@@ -4977,7 +4991,10 @@ impl App {
                 stream::add(&mut agent.rows, row);
                 Task::none()
             }
+            // Read with the end of the turn.
+            RunEvent::Empty => Task::none(),
             RunEvent::Finished { error } => {
+                let was_resent = std::mem::take(&mut agent.resume.resent);
                 agent.busy = false;
                 // The next reply is not about the card of this one, unless
                 // mail is already waiting for the turn that follows.
@@ -4995,6 +5012,9 @@ impl App {
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
                 let turn = self.turns.remove(&(pi, id));
+                let empty = turn
+                    .as_ref()
+                    .is_some_and(|t| t.empty && t.resumed && !t.output);
                 let connected = turn.as_ref().is_some_and(|t| t.connected);
                 let used = turn.map(|t| t.used).unwrap_or_default();
                 if let Some(error) = error {
@@ -5017,6 +5037,23 @@ impl App {
                     }
                 } else {
                     resume::succeeded(project, id);
+                    // A resumed chat dropped the prompt: send it once more.
+                    if empty && !was_resent && resume::resend(project, id) {
+                        // The same turn again: its reply stays in its thread.
+                        if let Some(agent) = project.agent_mut(id) {
+                            agent.reply_thread = agent.turn_thread;
+                        }
+                        if let Role::Worker { card, .. } = role
+                            && let Some(card) = project.cards.iter_mut().find(|c| c.id == card)
+                        {
+                            card.metrics.resent();
+                        }
+                    } else if empty
+                        && was_resent
+                        && let Some(agent) = project.agent_mut(id)
+                    {
+                        agent.push(Who::System, EMPTY_TWICE);
+                    }
                 }
                 let (mut calls, problems) = actions::parse_calls(&text);
                 // Left undone because the turn had tools, and not done
@@ -5086,6 +5123,8 @@ impl App {
                         && !agent.stopped_by_user
                         && !agent.hold_paused
                         && !agent.busy
+                        // The resend carries exactly the first turn's messages.
+                        && !agent.resume.resent
                     {
                         release = agent.unhold_all();
                     }
@@ -6507,6 +6546,12 @@ struct Turn {
     instructions: Option<String>,
     /// When the prompt was sent; taken at the first output.
     sent: Option<Instant>,
+    /// The turn continued a saved chat (`--resume`).
+    resumed: bool,
+    /// The tool gave text or a tool call.
+    output: bool,
+    /// The tool's result said `num_turns: 0` with no text.
+    empty: bool,
     /// Set when the turn runs in a card thread's own chat: the card, and the
     /// brief the turn was given (kept once the tool has the prompt).
     chat: Option<(u64, String)>,
@@ -6725,6 +6770,10 @@ fn has_mcp(provider: Provider) -> bool {
 const NO_PROJECT_TOOLS: &str = "Project tools off: needs full access.";
 
 const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
+
+/// Said when a resumed chat gave an empty answer to the prompt twice.
+const EMPTY_TWICE: &str =
+    "The agent gave an empty answer twice, so the message was not run. Write to it to try again.";
 
 /// Adds a line to the agent's next turn without starting a turn for it.
 fn agent_note(project: &mut Project, id: AgentId, text: &str) {
@@ -8524,6 +8573,149 @@ pub(crate) mod tests {
         let _ = app.on_run(0, worker, number, RunEvent::Delta("a".to_owned()));
         let _ = app.on_run(0, worker, number, RunEvent::Delta("b".to_owned()));
         assert_eq!(answered(&app), before + 1);
+    }
+
+    /// A demo app with one worker that has a chat to resume and mail to read.
+    fn resumed_worker() -> (App, AgentId) {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        agent.session = Some("s1".to_owned());
+        let _ = app.answer(worker, "go");
+        (app, worker)
+    }
+
+    fn finish_with(app: &mut App, id: AgentId, events: &[RunEvent]) {
+        let number = app.turns[&(0, id)].number;
+        for event in events {
+            let _ = app.on_run(0, id, number, event.clone());
+        }
+        let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
+    }
+
+    fn resent(app: &App) -> u32 {
+        app.state.projects[0].cards[0].metrics.resent
+    }
+
+    fn said_empty_twice(app: &App, id: AgentId) -> bool {
+        let agent = app.state.projects[0].agent(id).unwrap();
+        agent.transcript.iter().any(|e| e.text == EMPTY_TWICE)
+    }
+
+    #[test]
+    fn an_empty_resumed_turn_is_sent_again_once() {
+        let (mut app, id) = resumed_worker();
+        let first = app.turns[&(0, id)].number;
+        finish_with(&mut app, id, &[RunEvent::Empty]);
+        // A new turn runs with the same message; it is counted.
+        let second = app.turns[&(0, id)].number;
+        assert_ne!(first, second);
+        assert_eq!(resent(&app), 1);
+        assert!(app.turns[&(0, id)].resumed);
+        // Empty again: no third try, and the chat says so.
+        finish_with(&mut app, id, &[RunEvent::Empty]);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert_eq!(resent(&app), 1);
+        assert!(said_empty_twice(&app, id));
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.stopped_by_user && !agent.resume.resent);
+    }
+
+    #[test]
+    fn the_resend_carries_the_same_messages_thread_and_starter() {
+        let (mut app, id) = resumed_worker();
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.turn_thread = model::Thread::Card(7);
+        let starter = agent.turn_user_entry;
+        let first = app.turns[&(0, id)].prompt.clone();
+        assert!(first.contains("go"));
+        // Held cards wait for a clean end.
+        app.state.projects[0].agent_mut(id).unwrap().hold(
+            "later".to_owned(),
+            model::Thread::General,
+            Vec::new(),
+        );
+        finish_with(&mut app, id, &[RunEvent::Empty]);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.turn_thread, model::Thread::Card(7));
+        assert_eq!(agent.turn_user_entry, starter);
+        assert_eq!(agent.held.len(), 1);
+        assert_eq!(app.turns[&(0, id)].prompt, first);
+        // A clean end of the resend lets the held card go.
+        finish_with(&mut app, id, &[RunEvent::Text("ok".to_owned())]);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        assert_eq!(resent(&app), 1);
+    }
+
+    #[test]
+    fn an_interrupted_resend_is_forgotten() {
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[RunEvent::Empty]);
+        assert!(app.state.projects[0].agent(id).unwrap().resume.resent);
+        app.interrupt(0, id);
+        assert!(!app.state.projects[0].agent(id).unwrap().resume.resent);
+    }
+
+    #[test]
+    fn a_stop_during_the_resend_starts_nothing_more() {
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[RunEvent::Empty]);
+        let resend = app.turns[&(0, id)].number;
+        app.demo = false;
+        let _ = app.update(Message::Stop(id));
+        assert!(!app.turns.contains_key(&(0, id)));
+        // The old turn's last events arrive late: nothing starts.
+        let _ = app.on_run(0, id, resend, RunEvent::Empty);
+        let _ = app.on_run(0, id, resend, RunEvent::Finished { error: None });
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        let ending = app.ending_of(0, id);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+    }
+
+    #[test]
+    fn a_stop_before_an_empty_turn_ends_is_not_overridden() {
+        let (mut app, id) = resumed_worker();
+        // The stop is marked but the turn's events still reach the app.
+        let number = app.turns[&(0, id)].number;
+        let _ = app.on_run(0, id, number, RunEvent::Empty);
+        app.state.projects[0].agent_mut(id).unwrap().stopped_by_user = true;
+        let _ = app.on_run(0, id, number, RunEvent::Finished { error: None });
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert_eq!(resent(&app), 0);
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+    }
+
+    #[test]
+    fn normal_turns_are_not_sent_again() {
+        // Text came before the empty result: not resent.
+        let (mut app, id) = resumed_worker();
+        finish_with(
+            &mut app,
+            id,
+            &[RunEvent::Text("hi".to_owned()), RunEvent::Empty],
+        );
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert_eq!(resent(&app), 0);
+        // No empty result: not resent.
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[RunEvent::Session("s1".to_owned())]);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert_eq!(resent(&app), 0);
+        // A first turn (no chat to resume): not resent.
+        let (mut app, id) = resumed_worker();
+        app.turns.get_mut(&(0, id)).unwrap().resumed = false;
+        finish_with(&mut app, id, &[RunEvent::Empty]);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert_eq!(resent(&app), 0);
     }
 
     #[test]

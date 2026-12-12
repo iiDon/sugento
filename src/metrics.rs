@@ -80,6 +80,8 @@ pub struct Metrics {
     pub first_output_ms: u64,
     /// Turns in that sum: one that gave no output is left out.
     pub answered: u32,
+    /// Empty resumed turns (`num_turns: 0`) whose prompt was sent again.
+    pub resent: u32,
     /// A turn is counted and has not ended yet.
     pub open: bool,
     /// That turn gave its token count.
@@ -150,6 +152,11 @@ impl Metrics {
         let ms = u64::try_from(after.min(LONGEST_WAIT).as_millis()).unwrap_or(0);
         self.first_output_ms = self.first_output_ms.saturating_add(ms);
         self.answered = self.answered.saturating_add(1);
+    }
+
+    /// Notes an empty resumed turn that was sent again.
+    pub fn resent(&mut self) {
+        self.resent = self.resent.saturating_add(1);
     }
 
     /// Adds a count the tool reported. `running_total` says the count covers
@@ -251,6 +258,7 @@ pub fn sum<'a>(all: impl IntoIterator<Item = &'a Metrics>) -> Metrics {
         sum.turns += one.turns;
         sum.first_output_ms = sum.first_output_ms.saturating_add(one.first_output_ms);
         sum.answered = sum.answered.saturating_add(one.answered);
+        sum.resent = sum.resent.saturating_add(one.resent);
         sum.silent += one.silent;
         sum.tokens = match (sum.tokens, one.tokens) {
             (Some(a), Some(b)) => Some(a.plus(b)),
