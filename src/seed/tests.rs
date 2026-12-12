@@ -40,6 +40,7 @@ fn env() -> Env {
         deadline: Instant::now() + Duration::from_secs(60),
         quiet: Duration::from_secs(20),
         cancel: Arc::new(AtomicBool::new(false)),
+        budget: Arc::default(),
     }
 }
 
@@ -1134,4 +1135,40 @@ fn a_listed_folder_must_point_back_to_this_repo() {
     )
     .unwrap();
     assert!(!points_back(&liar, &a_common));
+}
+
+#[test]
+fn copies_running_together_share_one_free_space_budget() {
+    let budget: Arc<Mutex<u64>> = Arc::default();
+    let free = || Some(10_000u64);
+    // Each copy (6000 bytes, margin 1000) fits alone, but not together.
+    let first = reserve(&budget, 6000, free, 1000).expect("fits alone");
+    let second = reserve(&budget, 6000, free, 1000);
+    assert!(second.is_err(), "together they would go below the margin");
+    assert_eq!(*budget.lock().unwrap(), 6000);
+    // When the first ends, its share goes back and the second fits.
+    drop(first);
+    assert_eq!(*budget.lock().unwrap(), 0);
+    let again = reserve(&budget, 6000, free, 1000).expect("fits once the first is done");
+    drop(again);
+    assert_eq!(*budget.lock().unwrap(), 0);
+}
+
+#[test]
+fn a_skipped_copy_gives_its_share_back() {
+    let temp = Temp::new("budget-skip");
+    let mut env = env();
+    env.free_bytes = |_| Some(10_000);
+    let held = reserve(&env.budget, 9_500, || Some(10_000), 0).unwrap();
+    let repo = temp.0.join("repo");
+    let wt = temp.0.join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    put(&repo, "target/a.bin", &"x".repeat(2000), 100);
+    let out = seed_one(&[repo], &wt, Path::new("target"), &env);
+    assert!(
+        matches!(&out, Outcome::Skipped(l) if l.contains("too little free space")),
+        "{out:?}"
+    );
+    drop(held);
+    assert_eq!(*env.budget.lock().unwrap(), 0);
 }

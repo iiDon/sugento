@@ -169,7 +169,13 @@ pub struct Env {
     pub quiet: Duration,
     /// Set when the worker is stopped or removed.
     pub cancel: Arc<AtomicBool>,
+    /// Bytes that running copies still plan to write. Copies that share this
+    /// share one free-space budget.
+    pub budget: Arc<Mutex<u64>>,
 }
+
+/// The budget every real copy of the app shares.
+static BUDGET: std::sync::OnceLock<Arc<Mutex<u64>>> = std::sync::OnceLock::new();
 
 impl Env {
     pub fn real() -> Self {
@@ -179,6 +185,7 @@ impl Env {
             deadline: Instant::now() + LIMIT,
             quiet: QUIET,
             cancel: Arc::new(AtomicBool::new(false)),
+            budget: BUDGET.get_or_init(Default::default).clone(),
         }
     }
     fn stop(&self) -> Option<Stop> {
@@ -486,11 +493,12 @@ pub fn seed_one(
         Err(_) => return skip("it took too long to look"),
     };
     let need = found.bytes;
-    match (env.free_bytes)(worktree) {
-        Some(free) if free >= need.saturating_add(env.margin) => {}
-        Some(_) => return skip("the disk would be left with too little free space"),
-        None => return skip("the free disk space is not known"),
-    }
+    // Copies running together share one budget: what the others are still
+    // copying is not free any more, even though the disk does not show it yet.
+    let _reserved = match reserve(&env.budget, need, || (env.free_bytes)(worktree), env.margin) {
+        Ok(reserved) => reserved,
+        Err(why) => return skip(why),
+    };
     let tmp = folder.join(format!(
         "{TMP}{}-{}",
         std::process::id(),
@@ -652,6 +660,37 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
         #[allow(clippy::unnecessary_cast)]
         (ok == 0).then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
     }
+}
+
+/// Holds a share of the free-space budget until dropped.
+struct Reserved(Arc<Mutex<u64>>, u64);
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let mut total = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *total = total.saturating_sub(self.1);
+    }
+}
+
+/// Takes `need` bytes from the shared budget: `free` minus what the other
+/// copies hold must stay at least `need` plus `margin`. The check and the
+/// reservation happen under one lock, so two copies cannot both pass.
+fn reserve(
+    budget: &Arc<Mutex<u64>>,
+    need: u64,
+    free: impl FnOnce() -> Option<u64>,
+    margin: u64,
+) -> Result<Reserved, &'static str> {
+    let mut total = budget.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(free) = free() else {
+        return Err("the free disk space is not known");
+    };
+    let left = free.saturating_sub(*total);
+    if left < need.saturating_add(margin) {
+        return Err("the disk would be left with too little free space");
+    }
+    *total = total.saturating_add(need);
+    Ok(Reserved(budget.clone(), need))
 }
 
 /// The whole job for a new worker folder: checks each folder, copies, and

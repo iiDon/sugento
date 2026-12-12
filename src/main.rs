@@ -663,6 +663,8 @@ pub struct Settings {
     pub confirm_delete: bool,
     /// Column names being typed, by column id, until the user saves them.
     pub column_names: BTreeMap<u64, String>,
+    /// A folder to seed being typed, by repo index, until it is added.
+    pub seed_typed: BTreeMap<usize, String>,
     /// The reset button was pressed once; the next press resets.
     pub confirm_reset: bool,
     /// Which page of the settings is open.
@@ -741,6 +743,12 @@ pub enum Message {
     RepoSeed(usize),
     /// Also seed from other worker folders, for one repo.
     RepoSeedWorkers(usize),
+    /// Text typed in the "folder to copy" box of one repo.
+    SeedFolderTyped(usize, String),
+    /// Add the typed folder to the repo's list.
+    SeedFolderAdd(usize),
+    /// Remove the folder at this place in the repo's list.
+    SeedFolderRemove(usize, usize),
     FixTries(i32),
     /// The progress report interval, in steps of 5 minutes.
     ReportEvery(i32),
@@ -1704,6 +1712,7 @@ impl App {
             repo_names: BTreeMap::new(),
             confirm_delete: false,
             column_names: BTreeMap::new(),
+            seed_typed: BTreeMap::new(),
             confirm_reset: false,
             page: 0,
         };
@@ -2473,7 +2482,9 @@ impl App {
         let mark = match &message {
             Message::RepoWorkers(index, _)
             | Message::RepoSeed(index)
-            | Message::RepoSeedWorkers(index) => self.repo_path(*index).map(Saved::Repo),
+            | Message::RepoSeedWorkers(index)
+            | Message::SeedFolderAdd(index)
+            | Message::SeedFolderRemove(index, _) => self.repo_path(*index).map(Saved::Repo),
             _ => saved_by(
                 &message,
                 self.settings.as_ref().is_some_and(|s| s.confirm_reset),
@@ -3358,6 +3369,7 @@ impl App {
                     repo_names: BTreeMap::new(),
                     confirm_delete: false,
                     column_names: BTreeMap::new(),
+                    seed_typed: BTreeMap::new(),
                     confirm_reset: false,
                     page: 0,
                 });
@@ -3476,6 +3488,52 @@ impl App {
             Message::RepoSeedWorkers(index) => self.edit_project(|p| {
                 if let Some(repo) = p.repos.get_mut(index) {
                     repo.seed_from_workers = !repo.seed_from_workers;
+                }
+            }),
+            Message::SeedFolderTyped(index, text) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.error = None;
+                    settings.seed_typed.insert(index, text);
+                }
+                Task::none()
+            }
+            Message::SeedFolderAdd(index) => {
+                let typed = self
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.seed_typed.get(&index).cloned())
+                    .unwrap_or_default();
+                let repo_path = self.repo_path(index).unwrap_or_default();
+                // The same text check the copy itself makes: no absolute
+                // path, no `..`. (Git-ignored is checked when a copy starts.)
+                match seed::validate(&repo_path, &typed) {
+                    Ok(clean) => {
+                        let clean = clean.to_string_lossy().replace('\\', "/");
+                        if let Some(settings) = &mut self.settings {
+                            settings.error = None;
+                            settings.seed_typed.remove(&index);
+                        }
+                        self.edit_project(|p| {
+                            if let Some(repo) = p.repos.get_mut(index)
+                                && !repo.seed_folders.contains(&clean)
+                            {
+                                repo.seed_folders.push(clean);
+                            }
+                        })
+                    }
+                    Err(why) => {
+                        if let Some(settings) = &mut self.settings {
+                            settings.error = Some(why);
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::SeedFolderRemove(index, at) => self.edit_project(|p| {
+                if let Some(repo) = p.repos.get_mut(index)
+                    && at < repo.seed_folders.len()
+                {
+                    repo.seed_folders.remove(at);
                 }
             }),
             Message::RepoSeed(index) => self.edit_project(|p| {
