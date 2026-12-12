@@ -119,6 +119,39 @@ fn chips<'a>(images: &'a [PastedImage]) -> El<'a> {
     chips.wrap().into()
 }
 
+/// The quoted words above the message box: a bar, the start of the words, and
+/// a button to remove them.
+fn quote_chip<'a>(words: &str) -> El<'a> {
+    let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
+        .width(20)
+        .height(20)
+        .padding(0)
+        .style(ghost(true))
+        .on_press(Message::RemoveQuote);
+    let bar = container(space().width(3).height(Fill)).style(panel(
+        crate::style::BLUE.scale_alpha(0.7),
+        Color::TRANSPARENT,
+        2.0,
+    ));
+    container(
+        row![
+            bar,
+            text(super::message::excerpt(words))
+                .size(12)
+                .color(MUTED)
+                .width(Fill)
+                .shaping(text::Shaping::Advanced),
+            remove,
+        ]
+        .spacing(8)
+        .height(iced::Shrink)
+        .align_y(Center),
+    )
+    .padding([3, 6])
+    .style(panel(CARD, LINE, 8.0))
+    .into()
+}
+
 /// The held messages, one small card each: Steer sends it now, interrupting;
 /// after a failed turn they wait and one Resume sends them all.
 fn held<'a>(agent: &'a Agent) -> El<'a> {
@@ -303,6 +336,9 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         );
     }
     let mut writing = column![].spacing(8);
+    if let Some(words) = &app.quote {
+        writing = writing.push(quote_chip(words));
+    }
     if !app.images.is_empty() {
         writing = writing.push(chips(&app.images));
     }

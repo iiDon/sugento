@@ -2849,3 +2849,82 @@ fn ended_cards_images() {
             .expect("save the image");
     }
 }
+
+// ---- quote and reply (#30) ----
+
+/// The Quote button of an agent's message puts a chip over the message box;
+/// Send gives the agent `> ` lines before the text, and the chat shows the
+/// quote with a bar, without the `> ` signs. Saves snapshots when
+/// SUGENTO_EVIDENCE names a folder.
+#[test]
+fn a_quote_goes_from_message_to_chip_to_prompt_to_bar() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.state.projects[0].agents[1].transcript.clear();
+    app.state.projects[0].agents[1].busy = false;
+    app.state.projects[0].agents[1].push(model::Who::Agent, "The login page is ready for review");
+    app.selected = Some(lead);
+    let snap = |app: &mut App, name: &str| {
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            let size = iced::Size::new(1024.0, 768.0);
+            let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+            let shot = screen.snapshot(&crate::style::theme()).expect("snapshot");
+            shot.matches_image(std::path::Path::new(&dir).join(name))
+                .expect("evidence");
+        }
+    };
+    snap(&mut app, "quote-1-button");
+    // Click Quote on the message.
+    let _ = interact_units(&mut app, |screen| {
+        screen.click("Quote").expect("the Quote button");
+    });
+    assert_eq!(
+        app.quote.as_deref(),
+        Some("The login page is ready for review")
+    );
+    // The chip shows the words over the box, and can be removed.
+    let _ = interact_units(&mut app, |screen| {
+        screen
+            .find("The login page is ready for review")
+            .expect("the chip words");
+    });
+    snap(&mut app, "quote-2-chip");
+    app.input = "Please merge it".to_owned();
+    let _ = app.update(Message::Send);
+    assert_eq!(app.quote, None, "the chip is used up");
+    let sent = app.state.projects[0].agents[1]
+        .transcript
+        .iter()
+        .rev()
+        .find(|e| e.who == model::Who::User)
+        .expect("the sent message")
+        .text
+        .clone();
+    assert_eq!(
+        sent,
+        "> The login page is ready for review\n\nPlease merge it"
+    );
+    // In the chat the user's message has the quote above it and no `> `.
+    let size = iced::Size::new(1024.0, 768.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    screen.find("Please merge it").expect("the user's words");
+    screen
+        .find(|c: Candidate<'_>| match c {
+            Candidate::Text { content, .. } => content.starts_with("> ").then_some(()),
+            _ => None,
+        })
+        .expect_err("no raw quote signs");
+    drop(screen);
+    snap(&mut app, "quote-3-sent");
+}
+
+#[test]
+fn the_quote_chip_is_removed_by_its_button() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    let _ = app.update(Message::QuoteWords("some words".to_owned()));
+    assert!(app.quote.is_some());
+    let _ = app.update(Message::RemoveQuote);
+    assert_eq!(app.quote, None);
+}

@@ -32,6 +32,7 @@ mod plan_view;
 mod prompts;
 mod question;
 mod queue;
+mod quote;
 mod rename;
 mod resume;
 mod review;
@@ -797,6 +798,10 @@ pub enum Message {
     PasteText(Option<String>),
     /// Take an attached image out of the message box.
     RemoveImage(usize),
+    /// Quote these words in the next message (the Quote button of a message).
+    QuoteWords(String),
+    /// Take the quote out of the message box.
+    RemoveQuote,
     /// Open a sent image in the system's viewer.
     OpenImage(String),
     Stop(AgentId),
@@ -846,6 +851,8 @@ pub struct App {
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
+    /// Words quoted for the next message, sent as `> ` lines before it.
+    pub quote: Option<String>,
     /// Small pictures of the images sent in this run, by saved path.
     pub sent_thumbs: paste::Thumbs,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -1024,6 +1031,7 @@ impl App {
             active_saved: model::now(),
             escaped: None,
             images: Vec::new(),
+            quote: None,
             sent_thumbs: Default::default(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -2314,6 +2322,8 @@ impl App {
                     | Message::PasteKey
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
+                    | Message::QuoteWords(_)
+                    | Message::RemoveQuote
                     | Message::OpenImage(_)
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
@@ -3341,6 +3351,14 @@ impl App {
                 }
                 Task::none()
             }
+            Message::QuoteWords(words) => {
+                self.quote = Some(words);
+                Task::none()
+            }
+            Message::RemoveQuote => {
+                self.quote = None;
+                Task::none()
+            }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {
                     let image = self.images.remove(index);
@@ -3925,6 +3943,10 @@ impl App {
                 if let Some(card) = mention {
                     thread = model::Thread::Card(card);
                 }
+                let text = match self.quote.take() {
+                    Some(quote) => quote::with_quote(&text, &quote),
+                    None => text,
+                };
                 let text = paste::with_images(&text, &paths);
                 for (path, image) in paths.iter().zip(&self.images) {
                     self.sent_thumbs
@@ -3981,6 +4003,10 @@ impl App {
                 self.notice = Some(format!("Could not save the image: {error}"));
                 return Task::none();
             }
+        };
+        let text = match self.quote.take() {
+            Some(quote) => quote::with_quote(&text, &quote),
+            None => text,
         };
         let Some(agent) = self.state.projects[pi].agent_mut(id) else {
             return Task::none();
