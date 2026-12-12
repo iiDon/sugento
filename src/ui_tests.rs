@@ -2965,6 +2965,45 @@ fn card_parts_show_and_a_link_opens_only_on_click() {
     ));
 }
 
+/// A card shows the progress bar, emoji and accent its agent set, and the
+/// open card also shows the note. Saves snapshots when SUGENTO_EVIDENCE
+/// names a folder.
+#[test]
+fn card_shows_progress_emoji_accent_and_note() {
+    let mut app = demo_app();
+    let card = &mut app.state.projects[0].cards[0];
+    let title = card.title.clone();
+    card.design.progress = Some(40);
+    card.design.emoji = "🔧".into();
+    card.design.accent = Some(crate::card_design::Accent::Violet);
+    card.design.note = "Waiting for the build to finish".into();
+    let id = card.id;
+    let size = iced::Size::new(2600.0, 1400.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    assert!(screen.find("40%").is_ok());
+    assert!(screen.find(format!("🔧 {title}")).is_ok());
+    assert!(screen.find("Waiting for the build to finish").is_err());
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join("card-look-board"))
+            .expect("save the image");
+    }
+    drop(screen);
+    // Opened: the note shows.
+    let _ = app.update(Message::OpenCard(id));
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    assert!(screen.find("Waiting for the build to finish").is_ok());
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join("card-look-open"))
+            .expect("save the image");
+    }
+    // A narrow window still draws it.
+    let narrow = iced::Size::new(1200.0, 1000.0);
+    let screen = Simulator::with_size(iced::Settings::default(), narrow, app.view());
+    drop(screen);
+}
+
 /// Every limit at its maximum: the card still draws, each link shows its
 /// whole host, and the label is what gives way.
 #[test]

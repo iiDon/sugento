@@ -43,6 +43,10 @@ pub enum Verb {
     SetFields,
     SetLinks,
     SetStatusLine,
+    SetProgress,
+    SetNote,
+    SetEmoji,
+    SetAccent,
     AddRepo,
     /// Any change to the board's columns.
     Columns,
@@ -70,6 +74,10 @@ impl Verb {
             Action::SetFields { .. } => Self::SetFields,
             Action::SetLinks { .. } => Self::SetLinks,
             Action::SetStatusLine { .. } => Self::SetStatusLine,
+            Action::SetProgress { .. } => Self::SetProgress,
+            Action::SetNote { .. } => Self::SetNote,
+            Action::SetEmoji { .. } => Self::SetEmoji,
+            Action::SetAccent { .. } => Self::SetAccent,
             Action::AddRepo { .. } => Self::AddRepo,
             Action::SetColumns { .. }
             | Action::AddColumn { .. }
@@ -102,7 +110,7 @@ use Reach::{No, OwnCard, OwnRepo, Yes};
 
 /// Columns: orchestrator, team lead, worker.
 #[rustfmt::skip]
-pub const MAY: [(Verb, [Reach; 3]); 21] = [
+pub const MAY: [(Verb, [Reach; 3]); 25] = [
     (Verb::Tell,       [Yes, Yes,     Yes]),
     (Verb::AskUser,    [Yes, Yes,     Yes]),
     (Verb::Report,     [No,  Yes,     OwnCard]),
@@ -115,6 +123,10 @@ pub const MAY: [(Verb, [Reach; 3]); 21] = [
     (Verb::SetFields,  [Yes, OwnRepo, OwnCard]),
     (Verb::SetLinks,   [Yes, OwnRepo, OwnCard]),
     (Verb::SetStatusLine,  [Yes, OwnRepo, OwnCard]),
+    (Verb::SetProgress, [Yes, OwnRepo, OwnCard]),
+    (Verb::SetNote,    [Yes, OwnRepo, OwnCard]),
+    (Verb::SetEmoji,   [Yes, OwnRepo, OwnCard]),
+    (Verb::SetAccent,  [Yes, OwnRepo, OwnCard]),
     (Verb::AddRepo,    [Yes, No,      No]),
     (Verb::Columns,    [Yes, No,      No]),
     (Verb::SuggestColumn, [No, Yes,   No]),
@@ -212,6 +224,10 @@ mod tests {
             (Verb::SetFields, Yes, OwnRepo, OwnCard),
             (Verb::SetLinks, Yes, OwnRepo, OwnCard),
             (Verb::SetStatusLine, Yes, OwnRepo, OwnCard),
+            (Verb::SetProgress, Yes, OwnRepo, OwnCard),
+            (Verb::SetNote, Yes, OwnRepo, OwnCard),
+            (Verb::SetEmoji, Yes, OwnRepo, OwnCard),
+            (Verb::SetAccent, Yes, OwnRepo, OwnCard),
             (Verb::AddRepo, Yes, No, No),
             (Verb::Columns, Yes, No, No),
             (Verb::SuggestColumn, No, Yes, No),

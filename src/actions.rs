@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::card_design::{Badge, Field, Link, Step, StepState};
+use crate::card_design::{Accent, Badge, Field, Link, Step, StepState};
 use crate::card_tools::Outcome;
 use crate::column_actions::Spec;
 
@@ -171,6 +171,32 @@ pub enum Action {
         card: Option<u64>,
         text: String,
     },
+    /// Percent done, 0 to 100. Leaving it out clears the bar.
+    SetProgress {
+        #[serde(default)]
+        card: Option<u64>,
+        #[serde(default)]
+        percent: Option<i64>,
+    },
+    /// A short note shown when the card is opened. Empty clears it.
+    SetNote {
+        #[serde(default)]
+        card: Option<u64>,
+        text: String,
+    },
+    /// One emoji before the card's title. Empty clears it.
+    SetEmoji {
+        #[serde(default)]
+        card: Option<u64>,
+        emoji: String,
+    },
+    /// One colour of a fixed list. Leaving it out clears it.
+    SetAccent {
+        #[serde(default)]
+        card: Option<u64>,
+        #[serde(default)]
+        accent: Option<Accent>,
+    },
 }
 
 /// What an action did, as a short chip under the reply.
@@ -204,6 +230,10 @@ fn label(action: &Action) -> String {
         Action::SetFields { .. } => "set fields".into(),
         Action::SetLinks { .. } => "set links".into(),
         Action::SetStatusLine { .. } => "set status".into(),
+        Action::SetProgress { .. } => "set progress".into(),
+        Action::SetNote { .. } => "set note".into(),
+        Action::SetEmoji { .. } => "set emoji".into(),
+        Action::SetAccent { .. } => "set accent".into(),
     }
 }
 

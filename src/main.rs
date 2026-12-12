@@ -5612,7 +5612,11 @@ impl App {
             | Action::SetBadges { .. }
             | Action::SetFields { .. }
             | Action::SetLinks { .. }
-            | Action::SetStatusLine { .. }) => {
+            | Action::SetStatusLine { .. }
+            | Action::SetProgress { .. }
+            | Action::SetNote { .. }
+            | Action::SetEmoji { .. }
+            | Action::SetAccent { .. }) => {
                 card_design::apply(project, from, &action)?;
             }
             // A user who does not code must not read "PR" on the board.

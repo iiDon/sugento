@@ -118,7 +118,11 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "set_badges",
             "set_fields",
             "set_links",
-            "set_status_line"
+            "set_status_line",
+            "set_progress",
+            "set_note",
+            "set_emoji",
+            "set_accent"
         ]
     );
 
@@ -251,6 +255,10 @@ fn the_who_may_call_table() {
         (Tool::SetFields, true, true, true),
         (Tool::SetLinks, true, true, true),
         (Tool::SetStatusLine, true, true, true),
+        (Tool::SetProgress, true, true, true),
+        (Tool::SetNote, true, true, true),
+        (Tool::SetEmoji, true, true, true),
+        (Tool::SetAccent, true, true, true),
         (Tool::SetStatus, true, false, false),
         (Tool::AddRepo, true, false, false),
     ];
@@ -1428,6 +1436,84 @@ fn request_review_refuses_another_repo_no_pr_and_the_demo() {
     let why = app.request_review(0, lead, card).unwrap_err();
     assert!(why.contains("demo"), "{why}");
     assert!(app.reviews.looking.is_empty());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn progress_note_emoji_and_accent_by_tool_follow_the_same_checks() {
+    let (mut app, folder) = app("design-look");
+    let (_lead, worker, card) = team(&mut app);
+    let other = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id != card)
+        .unwrap()
+        .id;
+    let token = start(&mut app, worker);
+    tool(
+        &mut app,
+        &token,
+        "1",
+        Tool::SetProgress,
+        json!({"percent": 40}),
+    )
+    .unwrap();
+    tool(
+        &mut app,
+        &token,
+        "2",
+        Tool::SetNote,
+        json!({"text": "On it"}),
+    )
+    .unwrap();
+    tool(
+        &mut app,
+        &token,
+        "3",
+        Tool::SetEmoji,
+        json!({"emoji": "🔧"}),
+    )
+    .unwrap();
+    tool(
+        &mut app,
+        &token,
+        "4",
+        Tool::SetAccent,
+        json!({"accent": "violet"}),
+    )
+    .unwrap();
+    for (id, tool_, args) in [
+        ("5", Tool::SetProgress, json!({"percent": 101})),
+        ("6", Tool::SetEmoji, json!({"emoji": "ab"})),
+        ("7", Tool::SetAccent, json!({"accent": "#ff0000"})),
+        ("8", Tool::SetNote, json!({"text": "w ".repeat(41)})),
+    ] {
+        assert!(tool(&mut app, &token, id, tool_, args).is_err(), "{id}");
+    }
+    for (id, tool_, args) in [
+        ("9", Tool::SetProgress, json!({"card": other, "percent": 1})),
+        ("10", Tool::SetNote, json!({"card": other, "text": "x"})),
+        ("11", Tool::SetEmoji, json!({"card": other, "emoji": "🔧"})),
+        (
+            "12",
+            Tool::SetAccent,
+            json!({"card": other, "accent": "red"}),
+        ),
+    ] {
+        let why = tool(&mut app, &token, id, tool_, args).unwrap_err();
+        assert!(why.contains("own card"), "{why}");
+    }
+    let mine = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id == card)
+        .unwrap()
+        .design
+        .clone();
+    assert_eq!(mine.progress, Some(40));
+    assert_eq!(mine.note, "On it");
+    assert_eq!(mine.emoji, "🔧");
+    assert_eq!(mine.accent, Some(crate::card_design::Accent::Violet));
     let _ = std::fs::remove_dir_all(folder);
 }
 

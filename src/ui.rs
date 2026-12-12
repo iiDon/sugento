@@ -1476,7 +1476,7 @@ const LINE_H: f32 = 18.0;
 /// A card with steps is taller by its progress part; a card still on its
 /// way, by its sign of life.
 fn card_h(item: &Card) -> f32 {
-    CARD_H + steps_h(item) + parts_h(item) + life_h(item) + line_h(item)
+    CARD_H + steps_h(item) + progress_h(item) + parts_h(item) + life_h(item) + line_h(item)
 }
 
 fn line_h(item: &Card) -> f32 {
@@ -1485,6 +1485,60 @@ fn line_h(item: &Card) -> f32 {
     } else {
         LINE_H
     }
+}
+
+/// Height of the bar that shows percent done.
+const PROGRESS_H: f32 = 20.0;
+
+fn progress_h(item: &Card) -> f32 {
+    if item.design.progress.is_some() {
+        PROGRESS_H
+    } else {
+        0.0
+    }
+}
+
+/// The colour an agent chose for a card, from the fixed list.
+fn accent_color(accent: card_design::Accent) -> Color {
+    use card_design::Accent;
+    match accent {
+        Accent::Blue => BLUE,
+        Accent::Green => GREEN,
+        Accent::Orange => ORANGE,
+        Accent::Red => RED,
+        Accent::Violet => VIOLET,
+        Accent::Pink => Color::from_rgb(0.949, 0.435, 0.753),
+    }
+}
+
+/// A thin bar and "40%".
+fn progress_line<'a>(percent: u8, color: Color) -> El<'a> {
+    let done = u16::from(percent.min(100));
+    let bar = row![
+        container(Space::new())
+            .width(Length::FillPortion(done.max(0)))
+            .height(z(4.0))
+            .style(panel(color, color, 2.0)),
+        container(Space::new())
+            .width(Length::FillPortion(100 - done))
+            .height(z(4.0)),
+    ];
+    let bar = container(bar).width(Fill).style(panel(LINE, LINE, 2.0));
+    container(
+        row![
+            bar,
+            text(format!("{percent}%"))
+                .size(z(SMALL))
+                .color(MUTED)
+                .wrapping(text::Wrapping::None)
+        ]
+        .spacing(z(8.0))
+        .align_y(Center),
+    )
+    .padding([0.0, z(12.0)])
+    .height(z(PROGRESS_H))
+    .align_y(Center)
+    .into()
 }
 
 fn life_h(item: &Card) -> f32 {
@@ -3151,17 +3205,26 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         .center_x(z(28.0))
         .center_y(z(28.0))
         .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 8.0));
+    let mut head = Row::new().spacing(z(10.0));
+    if let Some(chosen) = item.design.accent {
+        let color = accent_color(chosen);
+        head = head.push(
+            container(Space::new())
+                .width(z(4.0))
+                .height(Fill)
+                .style(panel(color, color, 2.0)),
+        );
+    }
+    head = head.push(avatar);
+    let title = if item.design.emoji.is_empty() {
+        item.title.clone()
+    } else {
+        format!("{} {}", item.design.emoji, item.title)
+    };
+    head = head.push(text(title).size(z(14.0)).font(bold()).width(Fill));
     let top = column![
         // Room for two lines of title, so every card is the same height.
-        container(
-            row![
-                avatar,
-                text(&item.title).size(z(14.0)).font(bold()).width(Fill)
-            ]
-            .spacing(z(10.0))
-        )
-        .height(z(38.0))
-        .clip(true),
+        container(head).height(z(38.0)).clip(true),
         // The branch on the left; the model doing the work on the right.
         row![
             container(
@@ -3410,6 +3473,10 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(item, accent));
     }
+    if let Some(percent) = item.design.progress {
+        let color = item.design.accent.map_or(accent, accent_color);
+        body = body.push(progress_line(percent, color));
+    }
     if parts_h(item) > 0.0 {
         body = body.push(parts_view(item));
     }
@@ -3650,9 +3717,18 @@ fn card_popup<'a>(
         ));
     }
     let head = row![
-        column![pills, text(&item.title).size(20).font(bold()),]
-            .spacing(10)
-            .width(Fill),
+        column![
+            pills,
+            text(if item.design.emoji.is_empty() {
+                item.title.clone()
+            } else {
+                format!("{} {}", item.design.emoji, item.title)
+            })
+            .size(20)
+            .font(bold()),
+        ]
+        .spacing(10)
+        .width(Fill),
         icon_button(Icon::Close, Message::ClosePopup),
     ]
     .spacing(12);
@@ -3769,6 +3845,17 @@ fn card_popup<'a>(
         .first()
         .filter(|entry| matches!(entry.who, Who::From(_)));
     let mut body = column![facts].spacing(16);
+    if let Some(percent) = item.design.progress {
+        let color = item.design.accent.map_or(accent, accent_color);
+        body = body.push(progress_line(percent, color));
+    }
+    if !item.design.note.is_empty() {
+        body = body.push(
+            column![section("NOTE"), text(item.design.note.clone()).size(13)]
+                .spacing(8)
+                .padding([0, 10]),
+        );
+    }
     if let Some(entry) = brief {
         let cut: String = entry.text.chars().take(700).collect();
         body = body.push(hline()).push(

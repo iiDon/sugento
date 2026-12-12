@@ -25,6 +25,10 @@ pub const URL_CHARS: usize = 300;
 /// A card shows a link's host whole, so it must fit one line.
 pub const MAX_HOST: usize = 36;
 pub const MAX_LINE_WORDS: usize = 10;
+pub const MAX_NOTE_WORDS: usize = 40;
+pub const MAX_NOTE_CHARS: usize = 280;
+/// The longest emoji, such as a family, is far shorter than this.
+const EMOJI_CHARS: usize = 16;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -109,6 +113,10 @@ pub fn is_step(action: &Action) -> bool {
         Action::SetSteps { .. }
             | Action::UpdateStep { .. }
             | Action::SetStatusLine { .. }
+            | Action::SetProgress { .. }
+            | Action::SetNote { .. }
+            | Action::SetEmoji { .. }
+            | Action::SetAccent { .. }
             | Action::SetBadges { .. }
             | Action::SetFields { .. }
             | Action::SetLinks { .. }
@@ -126,6 +134,10 @@ pub fn apply(project: &mut Project, from: AgentId, action: &Action) -> Result<()
         Action::SetFields { card, fields } => set_fields(project, from, *card, fields),
         Action::SetLinks { card, links } => set_links(project, from, *card, links),
         Action::SetStatusLine { card, text } => set_status_line(project, from, *card, text),
+        Action::SetProgress { card, percent } => set_progress(project, from, *card, *percent),
+        Action::SetNote { card, text } => set_note(project, from, *card, text),
+        Action::SetEmoji { card, emoji } => set_emoji(project, from, *card, emoji),
+        Action::SetAccent { card, accent } => set_accent(project, from, *card, *accent),
         _ => Ok(()),
     }
 }
@@ -285,6 +297,118 @@ pub fn set_status_line(
     }
     card.design.status_line = text;
     Ok(())
+}
+
+/// Sets the percent done of a card. `None` clears the bar.
+pub fn set_progress(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    percent: Option<i64>,
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    let percent = match percent {
+        None => None,
+        Some(n) => Some(u8::try_from(n).ok().filter(|n| *n <= 100).ok_or_else(|| {
+            format!("Progress is a number from 0 to 100; you sent {n}. Nothing changed.")
+        })?),
+    };
+    card.design.progress = percent;
+    Ok(())
+}
+
+/// Sets the note shown when a card is opened. Empty text clears it.
+pub fn set_note(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    text: &str,
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    let text = clean(text);
+    if text.chars().count() > MAX_NOTE_CHARS || text.split_whitespace().count() > MAX_NOTE_WORDS {
+        return Err(format!(
+            "The note is too long: at most {MAX_NOTE_WORDS} words and {MAX_NOTE_CHARS} characters. Nothing changed."
+        ));
+    }
+    card.design.note = text;
+    Ok(())
+}
+
+/// Sets the one emoji before a card's title. Empty text clears it.
+pub fn set_emoji(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    emoji: &str,
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    if !emoji.is_empty() && !is_one_emoji(emoji) {
+        return Err(
+            "The emoji must be exactly one emoji and nothing else. Nothing changed.".into(),
+        );
+    }
+    card.design.emoji = emoji.to_owned();
+    Ok(())
+}
+
+/// Sets the accent colour of a card. `None` clears it.
+pub fn set_accent(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    accent: Option<Accent>,
+) -> Result<(), String> {
+    card_for(project, from, card)?.design.accent = accent;
+    Ok(())
+}
+
+/// Whether the text is one emoji: a picture, a flag, a keycap, or pictures
+/// joined into one, each with an optional colour of skin or text mark.
+pub fn is_one_emoji(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || chars.len() > EMOJI_CHARS {
+        return false;
+    }
+    let flag = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    if chars.len() == 2 && chars.iter().all(|c| flag(*c)) {
+        return true;
+    }
+    // A keycap: 1, then an optional mark, then the keycap sign.
+    if matches!(chars[0], '0'..='9' | '#' | '*') {
+        let rest = &chars[1..];
+        return rest == ['\u{20E3}'] || rest == ['\u{FE0F}', '\u{20E3}'];
+    }
+    let mut i = 0;
+    loop {
+        if i >= chars.len() || !picture(chars[i]) {
+            return false;
+        }
+        i += 1;
+        if i < chars.len() && chars[i] == '\u{FE0F}' {
+            i += 1;
+        }
+        if i < chars.len() && ('\u{1F3FB}'..='\u{1F3FF}').contains(&chars[i]) {
+            i += 1;
+        }
+        match chars.get(i) {
+            None => return true,
+            Some('\u{200D}') => i += 1,
+            Some(_) => return false,
+        }
+    }
+}
+
+/// A character that is drawn as a picture.
+fn picture(c: char) -> bool {
+    matches!(c,
+        '\u{1F300}'..='\u{1F3FA}' | '\u{1F400}'..='\u{1FAFF}'
+        | '\u{1F000}'..='\u{1F1E5}' | '\u{1F200}'..='\u{1F2FF}' | '\u{2600}'..='\u{27BF}'
+        | '\u{2300}'..='\u{23FF}' | '\u{2B00}'..='\u{2BFF}'
+        | '\u{00A9}' | '\u{00AE}' | '\u{203C}' | '\u{2049}' | '\u{2122}'
+        | '\u{2139}' | '\u{2194}'..='\u{21AA}' | '\u{25AA}'..='\u{25FE}'
+        | '\u{2934}' | '\u{2935}' | '\u{3030}' | '\u{303D}'
+        | '\u{3297}' | '\u{3299}')
 }
 
 /// Replaces the steps of a card. An empty list removes them.
@@ -618,6 +742,76 @@ mod tests {
         assert!(set_status_line(p, t.worker, None, "a b c d e f g h i j k").is_err());
         assert!(set_status_line(p, t.lead, Some(t.card), "").is_ok());
         assert_eq!(line(p, t.card), "");
+    }
+
+    #[test]
+    fn progress_note_emoji_and_accent_obey_their_limits_and_owner() {
+        let mut t = team();
+        let p = &mut t.project;
+        let d = |p: &Project, id| p.cards.iter().find(|c| c.id == id).unwrap().design.clone();
+        for ok in [0, 55, 100] {
+            set_progress(p, t.worker, None, Some(ok)).unwrap();
+        }
+        assert_eq!(d(p, t.card).progress, Some(100));
+        for bad in [-1, 101, 300, i64::MAX] {
+            assert!(set_progress(p, t.worker, None, Some(bad)).is_err());
+        }
+        assert_eq!(d(p, t.card).progress, Some(100));
+        set_progress(p, t.worker, None, None).unwrap();
+        assert_eq!(d(p, t.card).progress, None);
+
+        set_note(p, t.worker, None, " Waiting \u{202E}\n  on CI ").unwrap();
+        assert_eq!(d(p, t.card).note, "Waiting on CI");
+        let words = vec!["w"; MAX_NOTE_WORDS + 1].join(" ");
+        assert!(set_note(p, t.worker, None, &words).is_err());
+        assert!(set_note(p, t.worker, None, &"x".repeat(MAX_NOTE_CHARS + 1)).is_err());
+        assert_eq!(d(p, t.card).note, "Waiting on CI");
+
+        for ok in [
+            "🔧",
+            "❤️",
+            "👍🏽",
+            "🇸🇦",
+            "👨\u{200D}👩\u{200D}👧",
+            "1\u{FE0F}\u{20E3}",
+        ] {
+            assert!(is_one_emoji(ok), "{ok}");
+        }
+        for bad in [
+            "a",
+            "ab",
+            "🔧🔧",
+            "🔧a",
+            "",
+            " 🔧",
+            "1",
+            "\u{200D}",
+            "🔧\u{200D}",
+            "🇸",
+        ] {
+            assert!(!is_one_emoji(bad), "{bad:?}");
+        }
+        set_emoji(p, t.worker, None, "🔧").unwrap();
+        assert!(set_emoji(p, t.worker, None, "🔧🔧").is_err());
+        assert_eq!(d(p, t.card).emoji, "🔧");
+        set_emoji(p, t.worker, None, "").unwrap();
+        assert_eq!(d(p, t.card).emoji, "");
+
+        set_accent(p, t.worker, None, Some(Accent::Pink)).unwrap();
+        assert_eq!(d(p, t.card).accent, Some(Accent::Pink));
+        // A colour outside the list cannot even be read.
+        assert!(serde_json::from_str::<Accent>("\"#ff0000\"").is_err());
+        assert!(serde_json::from_str::<Accent>("\"teal\"").is_err());
+
+        // Who may call is the same rule as the other card tools.
+        assert!(set_progress(p, t.other_lead, Some(t.card), Some(5)).is_err());
+        assert!(set_note(p, t.other_lead, Some(t.card), "no").is_err());
+        assert!(set_emoji(p, t.other_lead, Some(t.card), "🔧").is_err());
+        assert!(set_accent(p, t.other_lead, Some(t.card), None).is_err());
+        assert!(set_accent(p, t.lead, None, None).is_err());
+        assert!(set_accent(p, t.chief, Some(t.card), None).is_ok());
+        assert!(set_note(p, t.chief, Some(9999), "x").is_err());
+        assert!(set_progress(p, 9999, Some(t.card), None).is_err());
     }
 
     #[test]

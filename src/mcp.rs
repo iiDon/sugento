@@ -354,6 +354,10 @@ pub enum Tool {
     SetFields,
     SetLinks,
     SetStatusLine,
+    SetProgress,
+    SetNote,
+    SetEmoji,
+    SetAccent,
     /// Orchestrator only: the status report card for the user.
     SetStatus,
     /// Orchestrator only: make a new repo.
@@ -361,7 +365,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 26] = [
+    pub const ALL: [Tool; 30] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -386,6 +390,10 @@ impl Tool {
         Tool::SetFields,
         Tool::SetLinks,
         Tool::SetStatusLine,
+        Tool::SetProgress,
+        Tool::SetNote,
+        Tool::SetEmoji,
+        Tool::SetAccent,
         Tool::SetStatus,
         Tool::AddRepo,
     ];
@@ -416,6 +424,10 @@ impl Tool {
             Tool::SetFields => "set_fields",
             Tool::SetLinks => "set_links",
             Tool::SetStatusLine => "set_status_line",
+            Tool::SetProgress => "set_progress",
+            Tool::SetNote => "set_note",
+            Tool::SetEmoji => "set_emoji",
+            Tool::SetAccent => "set_accent",
             Tool::SetStatus => "set_status",
             Tool::AddRepo => "add_repo",
         }
@@ -451,6 +463,10 @@ impl Tool {
             Tool::SetFields => Some(Verb::SetFields),
             Tool::SetLinks => Some(Verb::SetLinks),
             Tool::SetStatusLine => Some(Verb::SetStatusLine),
+            Tool::SetProgress => Some(Verb::SetProgress),
+            Tool::SetNote => Some(Verb::SetNote),
+            Tool::SetEmoji => Some(Verb::SetEmoji),
+            Tool::SetAccent => Some(Verb::SetAccent),
             Tool::SetStatus => Some(Verb::StatusReport),
             Tool::AddRepo => Some(Verb::AddRepo),
         }
@@ -666,6 +682,26 @@ impl Tool {
                 "Set the one plain line under a task card's title (at most 10 words, 80 characters). Empty text clears it. A worker may leave out `card`.",
                 json!({"card": {"type": "integer"}, "text": {"type": "string"}}),
                 json!(["text"]),
+            ),
+            Tool::SetProgress => (
+                "Set how far a task is, as a whole number of percent from 0 to 100. Leave out `percent` to clear the bar. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "percent": {"type": ["integer", "null"], "minimum": 0, "maximum": 100}}),
+                json!([]),
+            ),
+            Tool::SetNote => (
+                "Set a short note shown when the task card is opened (at most 40 words, 280 characters, one line). Empty text clears it. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "text": {"type": "string"}}),
+                json!(["text"]),
+            ),
+            Tool::SetEmoji => (
+                "Set exactly one emoji shown before a task card's title. Empty text clears it. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "emoji": {"type": "string"}}),
+                json!(["emoji"]),
+            ),
+            Tool::SetAccent => (
+                "Set the accent colour of a task card, one of a fixed list. Leave out `accent` to clear it. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "accent": {"type": ["string", "null"], "enum": ["blue", "green", "orange", "red", "violet", "pink", null]}}),
+                json!([]),
             ),
             Tool::SetStatus => (
                 "Tell the user how it is going, as one status card in your chat: a headline (at most 10 words) and a few items. Orchestrator only.",
