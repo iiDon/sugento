@@ -14,6 +14,7 @@ type Handler = fn(&[String]) -> Option<i32>;
 const SWITCHES: &[(&str, Handler)] = &[
     ("--check-worktree", check_worktree),
     ("--guard-probe", guard_probe),
+    ("--mail-once", mail_once),
 ];
 
 /// Returns the exit code when a switch was given (and has been handled).
@@ -133,7 +134,7 @@ fn check_worktree(args: &[String]) -> Option<i32> {
 /// the test; the real data folder is refused. No agent program is started: the
 /// turns the app plans are dropped, and the search path is emptied.
 #[cfg(debug_assertions)]
-pub fn mail_once(args: &[String]) -> Option<i32> {
+fn mail_once(args: &[String]) -> Option<i32> {
     use crate::runner::RunEvent;
     use crate::{App, Message};
     let at = args.iter().position(|a| a == "--mail-once")?;
@@ -152,11 +153,10 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
             return Some(2);
         }
     };
-    // SAFETY: single-threaded start-up, before anything reads them.
-    unsafe {
-        std::env::set_var("SUGENTO_HOME", &home);
-        std::env::set_var("PATH", home.join("no-programs"));
-    }
+    // The folder is passed in, never read from the environment.
+    crate::store::use_explicit_test_folder(&home);
+    // SAFETY: single-threaded start-up, before anything reads it.
+    unsafe { std::env::set_var("PATH", home.join("no-programs")) };
     if crate::store::folder().as_deref() != Some(home.as_path()) {
         println!("mail-once: error: the data folder is not the test folder");
         return Some(2);
@@ -309,5 +309,16 @@ fn checked_folder(home: &std::path::Path) -> Result<PathBuf, String> {
     match std::fs::canonicalize(&wanted) {
         Ok(now) if now == wanted => Ok(wanted),
         _ => Err("the folder resolves somewhere else".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_test_only_switch_goes_through_the_guard() {
+        let names: Vec<&str> = super::SWITCHES.iter().map(|(name, _)| *name).collect();
+        for name in ["--check-worktree", "--mail-once", "--guard-probe"] {
+            assert!(names.contains(&name), "{name} is not in SWITCHES");
+        }
     }
 }
