@@ -25,11 +25,11 @@ use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, Attention, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
-use crate::style::CLAUDE;
 use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
     column_color, ghost, input, line, mix, nav, panel, solid,
 };
+use crate::style::{CARD_HOVER, CLAUDE};
 use crate::table::{self, Align};
 use crate::words;
 use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Settings, Side};
@@ -326,6 +326,15 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     ]
     .spacing(10)
     .align_y(Center);
+    // Only a live session can end the turn and stay open.
+    if agent.busy && project.live_session && app.has_live_turn(agent.id) {
+        actions = actions.push(
+            button(labeled(Icon::Stop, "Interrupt", MUTED))
+                .padding([9, 12])
+                .style(ghost(true))
+                .on_press(Message::Interrupt(agent.id)),
+        );
+    }
     if agent.busy {
         actions = actions.push(
             button(labeled(Icon::Stop, "Stop", RED))
@@ -608,29 +617,87 @@ fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
         .into()
 }
 
+/// How a header button looks: bare at rest, lit under the mouse, darker while
+/// pressed, and tinted violet while its thing is on.
+pub(crate) fn toolbar_style(on: bool, status: button::Status) -> button::Style {
+    let fill = match (status, on) {
+        (button::Status::Pressed, _) => VIOLET.scale_alpha(0.3),
+        (button::Status::Hovered, true) => VIOLET.scale_alpha(0.24),
+        (button::Status::Hovered, false) => CARD_HOVER,
+        (_, true) => VIOLET.scale_alpha(0.15),
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(iced::Background::Color(fill)),
+        text_color: TEXT,
+        border: iced::Border {
+            color: if on {
+                VIOLET.scale_alpha(0.4)
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// What the refresh button says: busy, or how the last look went.
+pub(crate) fn refresh_words(app: &App) -> String {
+    if app.checking {
+        "Checking for updates…".to_owned()
+    } else if app.check_failed {
+        "Could not reach GitHub".to_owned()
+    } else if let Some(release) = &app.update {
+        format!("Update {} is ready", release.version)
+    } else if app.checked {
+        "You have the latest version".to_owned()
+    } else {
+        "Check GitHub and look for updates".to_owned()
+    }
+}
+
 /// A header button: the icon alone when the bar is tight, else with a short
-/// name. Its hover text is kept either way.
+/// name. Its hover text is kept either way. It lights up under the mouse,
+/// darkens while pressed and is tinted while its thing is `on`; `busy` puts
+/// a spinner in place of the icon.
 fn header_button<'a>(
+    app: &App,
     which: Icon,
     label: &'static str,
-    tint: Color,
+    state: (bool, bool),
     compact: bool,
     message: Message,
-    hint: &'a str,
+    hint: impl text::IntoFragment<'a>,
 ) -> El<'a> {
+    // Whether its thing is on, and whether it is busy (a spinner shows).
+    let (on, busy) = state;
+    let tint = if on { VIOLET } else { MUTED };
+    let glyph = |size: f32| -> El<'a> {
+        if busy {
+            spinner(app, VIOLET)
+        } else {
+            icon(which, size, tint)
+        }
+    };
     let face = if compact {
-        button(center(icon(which, 16.0, tint))).width(32)
+        button(center(glyph(16.0))).width(32)
     } else {
         button(
-            container(labeled(which, label, tint))
-                .center_y(Fill)
-                .padding([0, 8]),
+            container(
+                row![glyph(15.0), text(label).size(13)]
+                    .spacing(8)
+                    .align_y(Center),
+            )
+            .center_y(Fill)
+            .padding([0, 8]),
         )
     };
     tip(
         face.height(32)
             .padding(0)
-            .style(ghost(true))
+            .style(move |_, status| toolbar_style(on, status))
             .on_press(message),
         hint,
     )
@@ -2153,15 +2220,31 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         ),
         _ => Space::new().width(0).height(0).into(),
     };
-    let map_tint = if app.state.show_map { VIOLET } else { MUTED };
+    // The result of a look by hand shows by the button for a few seconds,
+    // only when there is room for it; the tooltip always has it.
+    let refresh_note: El<'a> =
+        if app.check_result_at.is_some() && !compact && width >= fixed + repos_width + 220.0 {
+            text(refresh_words(app))
+                .size(12)
+                .color(if app.check_failed { ORANGE } else { GREEN })
+                .wrapping(text::Wrapping::None)
+                .into()
+        } else {
+            Space::new().width(0).height(0).into()
+        };
     bar(row![
         header_button(
+            app,
             Icon::PanelLeft,
             "Projects",
-            MUTED,
+            (app.state.sidebar_open, false),
             compact,
             Message::TogglePane(Side::Left),
-            "Show or hide the projects"
+            if app.state.sidebar_open {
+                "Hide the projects"
+            } else {
+                "Show the projects"
+            }
         ),
         if compact {
             El::from(container(name).width(Fill).clip(true))
@@ -2187,9 +2270,10 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         update,
         // Show or hide the map with the orchestrator and team leads.
         header_button(
+            app,
             Icon::Map,
             "Map",
-            map_tint,
+            (app.state.show_map, false),
             compact,
             Message::ToggleMap,
             if app.state.show_map {
@@ -2199,36 +2283,45 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             }
         ),
         header_button(
+            app,
             Icon::Fit,
             "Fit",
-            MUTED,
+            (false, false),
             compact,
             Message::FitBoard,
             "Fit the boards in the window"
         ),
+        refresh_note,
         header_button(
+            app,
             Icon::Refresh,
             "Refresh",
-            MUTED,
+            (app.checking, app.checking),
             compact,
             Message::RefreshAll,
-            "Check GitHub and look for updates"
+            refresh_words(app)
         ),
         header_button(
+            app,
             Icon::Settings,
             "Settings",
-            MUTED,
+            (app.settings.is_some(), false),
             compact,
             Message::OpenSettings,
             "Project settings"
         ),
         header_button(
+            app,
             Icon::PanelRight,
             "Chat",
-            MUTED,
+            (app.state.chat_open, false),
             compact,
             Message::TogglePane(Side::Right),
-            "Show or hide the chat"
+            if app.state.chat_open {
+                "Hide the chat"
+            } else {
+                "Show the chat"
+            }
         ),
     ]
     .spacing(if compact { 8 } else { 14 })

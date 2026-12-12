@@ -3593,6 +3593,227 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
     assert_eq!(keys.stops().1, None);
 }
 
+// ---- Toolbar buttons that respond (issue #65) ----
+
+/// Clicks the `nth` header button and gives back the messages it made.
+fn toolbar_messages(app: &App, nth: usize) -> Vec<Message> {
+    toolbar_messages_in(app, nth, iced::Size::new(1024.0, 768.0))
+}
+
+/// The header buttons in order. In a wide window they carry a name, in a
+/// narrow one only an icon: this finds either kind.
+const TOOLBAR_NAMES: [&str; 6] = ["Projects", "Map", "Fit", "Refresh", "Settings", "Chat"];
+
+fn toolbar_messages_in(app: &App, nth: usize, size: iced::Size) -> Vec<Message> {
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    if let Ok(named) = screen.find(|c: Candidate<'_>| {
+        let b = c.bounds();
+        (matches!(c, Candidate::Text { content, .. } if content == TOOLBAR_NAMES[nth])
+            && b.y < 40.0)
+            .then_some(b)
+    }) {
+        screen.point_at(named.center());
+        let _ = screen.simulate(iced_test::simulator::click());
+        return screen.into_messages().collect();
+    }
+    let (mut seen, mut last_x) = (0, f32::MIN);
+    let found = screen
+        .find(move |c: Candidate<'_>| {
+            let b = c.bounds();
+            let icon = matches!(c, Candidate::Container { .. })
+                && (b.width - 32.0).abs() < 0.5
+                && (b.height - 32.0).abs() < 0.5
+                && b.y < 40.0;
+            if icon && (b.x - last_x).abs() > 0.5 {
+                last_x = b.x;
+                seen += 1;
+                (seen == nth + 1).then_some(b)
+            } else {
+                None
+            }
+        })
+        .expect("the toolbar button");
+    screen.point_at(found.center());
+    let _ = screen.simulate(iced_test::simulator::click());
+    screen.into_messages().collect()
+}
+
+fn click_toolbar(app: &mut App, nth: usize) -> usize {
+    toolbar_messages(app, nth)
+        .into_iter()
+        .map(|m| app.update(m).units())
+        .sum()
+}
+
+/// Clicks the refresh button. The network look it starts is not run.
+fn press_refresh(app: &mut App) {
+    press_refresh_in(app, iced::Size::new(1024.0, 768.0));
+}
+
+fn press_refresh_in(app: &mut App, size: iced::Size) {
+    for message in toolbar_messages_in(app, 3, size) {
+        assert!(matches!(message, Message::RefreshAll));
+        let _ = app.update(message);
+    }
+}
+
+#[test]
+fn the_panes_and_map_buttons_toggle_and_say_their_state() {
+    let mut app = demo_app();
+    let (left, map, right) = (
+        app.state.sidebar_open,
+        app.state.show_map,
+        app.state.chat_open,
+    );
+    assert_eq!(click_toolbar(&mut app, 0), 0);
+    assert_ne!(app.state.sidebar_open, left);
+    click_toolbar(&mut app, 1);
+    assert_ne!(app.state.show_map, map);
+    click_toolbar(&mut app, 5);
+    assert_ne!(app.state.chat_open, right);
+}
+
+#[test]
+fn the_fit_and_settings_buttons_respond() {
+    let mut app = demo_app();
+    click_toolbar(&mut app, 4);
+    assert!(app.settings.is_some(), "settings opened");
+    let mut app = demo_app();
+    app.fit.set(0.5);
+    app.state.board_zoom = 1.0;
+    click_toolbar(&mut app, 2);
+    assert_eq!(app.state.board_zoom, 0.5, "the board was fitted");
+}
+
+#[test]
+fn the_refresh_button_checks_and_says_how_it_went() {
+    let mut app = demo_app();
+    assert_eq!(
+        crate::ui::refresh_words(&app),
+        "Check GitHub and look for updates"
+    );
+    press_refresh(&mut app);
+    assert!(app.checking, "the click started the check");
+    assert_eq!(crate::ui::refresh_words(&app), "Checking for updates…");
+    let _ = app.update(Message::UpdateFound(Ok(None)));
+    assert_eq!(
+        crate::ui::refresh_words(&app),
+        "You have the latest version"
+    );
+    assert!(
+        app.check_result_at.is_some(),
+        "the result shows by the button"
+    );
+    press_refresh(&mut app);
+    let _ = app.update(Message::UpdateFound(Err("offline".into())));
+    assert_eq!(crate::ui::refresh_words(&app), "Could not reach GitHub");
+    app.update = Some(crate::update::Release {
+        version: "9.9.9".into(),
+        zip: String::new(),
+    });
+    app.check_failed = false;
+    assert_eq!(crate::ui::refresh_words(&app), "Update 9.9.9 is ready");
+}
+
+#[test]
+fn a_failed_install_does_not_say_github_is_unreachable() {
+    let mut app = demo_app();
+    let _ = app.update(Message::Updated(Err("disk full".into())));
+    assert!(app.update_error.is_some());
+    assert_ne!(crate::ui::refresh_words(&app), "Could not reach GitHub");
+}
+
+#[test]
+fn the_result_shows_by_the_button_when_there_is_room_and_never_clips() {
+    let mut app = demo_app();
+    press_refresh(&mut app);
+    let _ = app.update(Message::UpdateFound(Ok(None)));
+    app.state.sidebar_open = false;
+    app.state.chat_open = false;
+    app.panes = [0.0, 0.0];
+    let mut wide = false;
+    interact_sized(&mut app, iced::Size::new(2200.0, 700.0), |screen| {
+        wide = screen.find("You have the latest version").is_ok();
+    });
+    assert!(wide, "the result is by the button in a wide window");
+    let mut narrow = true;
+    interact_sized(&mut app, iced::Size::new(700.0, 700.0), |screen| {
+        narrow = screen.find("You have the latest version").is_ok();
+    });
+    assert!(!narrow, "a narrow header keeps only the tooltip");
+}
+
+#[test]
+fn the_toolbar_look_changes_with_hover_press_and_on() {
+    use iced::widget::button::Status::{Active, Hovered, Pressed};
+    let bg = |on, status| crate::ui::toolbar_style(on, status).background;
+    assert_ne!(bg(false, Active), bg(false, Hovered), "hover lights it");
+    assert_ne!(bg(false, Hovered), bg(false, Pressed), "pressed is darker");
+    assert_ne!(bg(false, Active), bg(true, Active), "on is tinted");
+    assert_ne!(bg(true, Active), bg(true, Hovered));
+}
+
+/// Saves the header in a few states when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn toolbar_snapshots() {
+    let dir = std::env::var("SUGENTO_EVIDENCE").ok();
+    let mut app = demo_app();
+    let shot = |app: &App, name: &str, hover: Option<f32>| {
+        let Some(dir) = &dir else {
+            // No folder: still draw the screen, so a broken header fails.
+            let size = iced::Size::new(1100.0, 300.0);
+            let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+            assert!(screen.find("Acme Store").is_ok());
+            return;
+        };
+        let size = iced::Size::new(1100.0, 300.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        if let Some(x) = hover {
+            screen.point_at(iced::Point::new(x, 24.0));
+        }
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    shot(&app, "toolbar-1-rest", None);
+    shot(&app, "toolbar-2-hover-refresh", Some(1020.0));
+    app.checking = true;
+    app.phase = 0.1;
+    shot(&app, "toolbar-3-checking", None);
+    app.checking = false;
+    app.checked = true;
+    app.state.chat_open = false;
+    shot(&app, "toolbar-4-latest-chat-off", Some(1020.0));
+}
+
+#[test]
+fn the_named_buttons_of_a_wide_header_respond_and_show_the_result() {
+    let mut app = demo_app();
+    app.state.sidebar_open = false;
+    app.state.chat_open = false;
+    app.panes = [0.0, 0.0];
+    let wide = iced::Size::new(2200.0, 700.0);
+    let mut named = false;
+    interact_sized(&mut app, wide, |screen| {
+        named = screen.find("Refresh").is_ok()
+    });
+    assert!(named, "the wide header has names on its buttons");
+    app.state.board_zoom = 1.0;
+    for message in toolbar_messages_in(&app, 2, wide) {
+        let _ = app.update(message);
+    }
+    assert_ne!(app.state.board_zoom, 1.0, "the Fit button worked");
+    assert_eq!(app.state.board_zoom, app.fit.get());
+    press_refresh_in(&mut app, wide);
+    assert!(app.checking);
+    let _ = app.update(Message::UpdateFound(Err("offline".into())));
+    let mut said = false;
+    interact_sized(&mut app, wide, |screen| {
+        said = screen.find("Could not reach GitHub").is_ok();
+    });
+    assert!(said, "the result is by the Refresh button");
+}
+
 // ---- Tab accepts the suggested next message (#66) ----
 
 const WITH_GHOST: &str = "Tab takes the suggestion  ·  Enter sends";
