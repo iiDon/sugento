@@ -109,3 +109,37 @@ fn numbers(line: &str) -> Vec<u32> {
         .map(|part| part.split('=').nth(1).unwrap().parse().unwrap())
         .collect()
 }
+
+#[test]
+fn the_switch_refuses_real_data_folders_and_other_names() {
+    let temp = std::env::temp_dir();
+    let mut refused = vec![
+        temp.join("other-name"),
+        temp.join("x").join("sugento-mail-once-nested"),
+        temp.join("sugento-mail-once-a").join("..").join("other"),
+        temp.join("..").join("sugento-mail-once-up"),
+    ];
+    if let Some(config) = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME")) {
+        let config = std::path::PathBuf::from(config);
+        refused.push(config.join("Sugento"));
+        refused.push(config.join("Sugento-dev"));
+    }
+    for folder in refused {
+        let existed = folder.exists();
+        let out = Command::new(env!("CARGO_BIN_EXE_sugento"))
+            .args(["--mail-once", "read", "tell"])
+            .arg(&folder)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", folder.display());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("mail-once: error"),
+            "{}: {text}",
+            folder.display()
+        );
+        // Nothing was made or written there.
+        assert_eq!(folder.exists(), existed, "{}", folder.display());
+    }
+}

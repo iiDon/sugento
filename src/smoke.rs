@@ -118,9 +118,11 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
         println!("mail-once: error: give write-stored|write-applied|read, tell|mail and a folder");
         return Some(2);
     };
-    if !home.to_string_lossy().contains("sugento-mail-once")
-        || !home.starts_with(std::env::temp_dir())
-    {
+    // A direct child of the temp folder whose name starts with the test prefix.
+    let named = home
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("sugento-mail-once"));
+    if !named || home.parent() != Some(std::env::temp_dir().as_path()) {
         println!("mail-once: error: the folder must be a temp folder named sugento-mail-once*");
         return Some(2);
     }
