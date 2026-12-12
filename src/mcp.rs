@@ -105,6 +105,12 @@ fn tick() -> u64 {
     EPOCH.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+/// The most connections one `bind` takes in.
+#[cfg(not(test))]
+const DRAIN_CAP: usize = 128;
+#[cfg(test)]
+const DRAIN_CAP: usize = 3;
+
 /// Takes in the connections that wait at the door and stamps them with the
 /// count of now. Set once the server runs. `bind` calls it first, so a
 /// request that a client sent before the next turn's message, and that the
@@ -961,7 +967,12 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
         let drain = move || {
             let _inside = runtime.enter();
             // Not blocking: it ends when nothing waits.
-            while let Ok((stream, _)) = waiting.accept() {
+            // A flood cannot hold the next turn back: the rest is left to
+            // the normal loop.
+            for _ in 0..DRAIN_CAP {
+                let Ok((stream, _)) = waiting.accept() else {
+                    break;
+                };
                 let Ok(()) = stream.set_nonblocking(true) else {
                     continue;
                 };

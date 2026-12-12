@@ -1765,3 +1765,68 @@ fn a_request_waiting_in_the_backlog_when_the_next_turn_binds_is_refused() {
     drop(pass);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_flood_in_the_backlog_is_only_taken_in_up_to_the_cap() {
+    let folder = folder("flood");
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    let port = server.port;
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let stream = server.serve(listener);
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stream.for_each(async |call| {
+                let _ = entered_tx.send(());
+                let _ = released.recv();
+                if let Some(reply) = call.take_reply() {
+                    let _ = reply.send(Ok(call.tool.name().to_owned()));
+                }
+            }));
+    });
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass(owner(1), role.clone()).unwrap();
+    let token = token_in(&pass.attach().config);
+    let call = rpc("tools/call", json!({"name": "whoami", "arguments": {}}));
+    let first = {
+        let (token, call) = (token.clone(), call.clone());
+        std::thread::spawn(move || post(port, &token, &call))
+    };
+    entered.recv().unwrap();
+    // More waiting connections than one bind takes in.
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\n\r\n{call}",
+        call.len()
+    );
+    let mut waiting: Vec<Client> = (0..DRAIN_CAP + 2)
+        .map(|_| {
+            let mut client = Client::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            client.write_all(request.as_bytes()).unwrap();
+            client
+        })
+        .collect();
+    pass.unbind();
+    // Returns at once, having taken in the cap and no more.
+    pass.bind(owner(2), role);
+    for _ in 0..3 {
+        release.send(()).unwrap();
+    }
+    let mut seen = Vec::new();
+    for client in &mut waiting {
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        seen.push(body["result"]["isError"].as_bool().unwrap());
+    }
+    // The first ones were taken in as turn 1's; the rest went to the normal
+    // loop, which stamped them after the bind.
+    assert_eq!(seen.iter().filter(|refused| **refused).count(), DRAIN_CAP);
+    assert_eq!(first.join().unwrap().0, 200);
+    drop(pass);
+    let _ = std::fs::remove_dir_all(folder);
+}
