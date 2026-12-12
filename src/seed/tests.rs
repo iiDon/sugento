@@ -532,7 +532,7 @@ fn by_default_only_the_main_checkout_is_a_source() {
     put(&newer, "target/who.txt", "new", 600);
     let tree = root.0.join(".sugento-worktrees/w-fresh");
     fs::create_dir_all(&tree).unwrap();
-    assert_eq!(places(&repo, false), [repo.clone()]);
+    assert_eq!(places(&repo, false), std::slice::from_ref(&repo));
     let out = seed_one(&places(&repo, false), &tree, Path::new("target"), &env());
     assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
     assert_eq!(
