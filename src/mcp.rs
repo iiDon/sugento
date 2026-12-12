@@ -982,30 +982,48 @@ struct Door {
     drain: Drain,
 }
 
+/// Stops the accept thread when the server's stream is dropped.
+struct Stop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// How long the accept thread rests when nothing waits.
+const REST: Duration = Duration::from_millis(1);
+
 async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
-    // A second handle on the same socket, for `bind` to empty the backlog.
-    // It must never block: `bind` calls it.
+    // The accept thread and `bind` share the one socket. Both must never
+    // block: the socket is non-blocking.
     let waiting = listener
         .try_clone()
         .and_then(|clone| clone.set_nonblocking(true).map(|()| clone));
-    let listener = match tokio::net::TcpListener::from_std(listener) {
-        Ok(listener) => listener,
-        Err(error) => {
-            log(&door.folder, &format!("server did not start: {error}"));
-            return;
-        }
+    let (Ok(waiting), Ok(())) = (waiting, listener.set_nonblocking(true)) else {
+        log(&door.folder, "server did not start");
+        return;
     };
     let busy = Arc::new(());
     let runtime = tokio::runtime::Handle::current();
     let start = {
         let (door, runtime, busy) = (door.clone(), runtime.clone(), busy.clone());
         Arc::new(Mutex::new(
-            move |stream: TcpStream, calls: mpsc::Sender<Call>| {
+            move |stream: std::net::TcpStream, calls: mpsc::Sender<Call>| {
+                // Stamped first, whatever follows: this is the turn the
+                // connection is of.
+                let seen = EPOCH.load(Ordering::SeqCst);
                 // A runaway client must not pile up tasks without end.
                 if Arc::strong_count(&busy) > 64 {
                     return;
                 }
-                let seen = EPOCH.load(Ordering::SeqCst);
+                let Ok(()) = stream.set_nonblocking(true) else {
+                    return;
+                };
+                let _inside = runtime.enter();
+                let Ok(stream) = TcpStream::from_std(stream) else {
+                    return;
+                };
                 let (door, busy) = (door.clone(), busy.clone());
                 runtime.spawn(async move {
                     handle(stream, &door, calls, seen).await;
@@ -1014,37 +1032,56 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
             },
         ))
     };
-    if let Ok(waiting) = waiting {
-        let (start, calls, runtime) = (start.clone(), calls.clone(), runtime.clone());
-        let drain = move || {
-            let _inside = runtime.enter();
-            // Not blocking: it ends when nothing waits.
-            // A flood cannot hold the next turn back: after the limit the
-            // rest is left to the normal loop.
+    let drain = {
+        let (start, calls) = (start.clone(), calls.clone());
+        let waiting = waiting
+            .try_clone()
+            .and_then(|w| w.set_nonblocking(true).map(|()| w));
+        move || {
+            let Ok(waiting) = &waiting else { return };
+            // Not blocking: it ends when nothing waits. A flood cannot hold
+            // the next turn back: after the limit the rest is left to the
+            // accept thread.
             let until = std::time::Instant::now() + DRAIN_LIMIT;
             while std::time::Instant::now() < until {
                 let Ok((stream, _)) = waiting.accept() else {
                     break;
                 };
-                let Ok(()) = stream.set_nonblocking(true) else {
-                    continue;
-                };
-                if let Ok(stream) = TcpStream::from_std(stream) {
-                    let start = start.lock().unwrap_or_else(PoisonError::into_inner);
-                    start(stream, calls.clone());
+                let start = start.lock().unwrap_or_else(PoisonError::into_inner);
+                start(stream, calls.clone());
+            }
+        }
+    };
+    *door.drain.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(drain));
+    // A thread of its own takes the connections in, so a busy app (or a
+    // handler that is slow) cannot let the kernel's backlog fill: a client
+    // that waits outside the backlog could not be told from one of the next
+    // turn (#363).
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop = Stop(stop.clone());
+    let thread = {
+        let calls = calls.clone();
+        move || {
+            while !stop.load(Ordering::SeqCst) {
+                match waiting.accept() {
+                    Ok((stream, _)) => {
+                        let start = start.lock().unwrap_or_else(PoisonError::into_inner);
+                        start(stream, calls.clone());
+                    }
+                    Err(_) => std::thread::sleep(REST),
                 }
             }
-        };
-        *door.drain.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(drain));
+        }
+    };
+    if std::thread::Builder::new()
+        .name("mcp-accept".to_owned())
+        .spawn(thread)
+        .is_err()
+    {
+        log(&door.folder, "server did not start");
+        return;
     }
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let start = start.lock().unwrap_or_else(PoisonError::into_inner);
-        start(stream, calls.clone());
-    }
+    std::future::pending::<()>().await;
 }
 
 struct Request {
