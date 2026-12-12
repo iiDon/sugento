@@ -22,6 +22,8 @@ pub const VALUE_CHARS: usize = 60;
 pub const MAX_LINKS: usize = 4;
 pub const LINK_CHARS: usize = 30;
 pub const URL_CHARS: usize = 300;
+/// A card shows a link's host whole, so it must fit one line.
+pub const MAX_HOST: usize = 36;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -211,24 +213,46 @@ pub fn set_links(
     Ok(())
 }
 
-/// The address when it is a plain `https://host/...` one: no spaces or
-/// control characters, no user name or password, a real host.
+/// The address when it is a plain `https://host[:port]/...` one. The host is
+/// letters, digits, dots and hyphens (punycode for other scripts; at most
+/// `MAX_HOST` characters); the rest
+/// holds only unreserved and percent-encoded characters and `/ ? # = & - _ . ~ : + ,`.
+/// No spaces, quotes, `^ | < > ` $ ( ) ;`, control characters or user name.
 pub fn https_url(text: &str) -> Option<String> {
     let url = text.trim();
     let rest = url.strip_prefix("https://")?;
-    if url.chars().count() > URL_CHARS
-        || url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || invisible(c) || !c.is_ascii())
-    {
+    if url.chars().count() > URL_CHARS {
         return None;
     }
-    let host = link_host(url)?;
-    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let valid_host = host.split('.').all(|part| {
-        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host_ok = host.len() <= MAX_HOST
+        && host.contains('.')
+        && host.split('.').all(|part| {
+            !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty()
+            && p.len() <= 5
+            && p.chars().all(|c| c.is_ascii_digit())
+            && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n))
     });
-    (valid_host && !rest[..host_end].contains(['@', '\\'])).then(|| url.to_owned())
+    let mut chars = tail.chars().peekable();
+    let mut tail_ok = true;
+    while let Some(c) = chars.next() {
+        tail_ok &= match c {
+            '%' => {
+                let hex = |c: Option<char>| c.is_some_and(|c| c.is_ascii_hexdigit());
+                hex(chars.next()) && hex(chars.next())
+            }
+            c => c.is_ascii_alphanumeric() || "/?#=&-_.~:+,".contains(c),
+        };
+    }
+    (host_ok && port_ok && tail_ok).then(|| url.to_owned())
 }
 
 /// The host of an https address, which a card shows next to the label so the
@@ -808,11 +832,28 @@ mod tests {
             "javascript:alert(1)",
             "file:///C:/x",
             "https://",
+            "https://localhost/x",
+            "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com/",
             "https://exa mple.com",
             "https://user:pw@example.com",
             "https://example.com\\evil",
             "https://example.com/\u{202E}",
             "https://ex_ample.com",
+            "https://example.com:0/",
+            "https://example.com:65536/",
+            "https://example.com:/",
+            "https://example.com/?a=1&calc.exe\"",
+            "https://example.com/a^b",
+            "https://example.com/a|b",
+            "https://example.com/a<b>",
+            "https://example.com/a`b",
+            "https://example.com/$(x)",
+            "https://example.com/a;b",
+            "https://example.com/a'b",
+            "https://example.com/%zz",
+            "https://example.com/%4",
+            "https://example.com/a\nb",
+            "https://exämple.com/",
             "ftp://example.com",
             "",
         ] {
@@ -822,6 +863,15 @@ mod tests {
             );
         }
         assert_eq!(design(p, t.card).links, [ok]);
+        for good in [
+            "https://example.com",
+            "https://a.b-c.example.co.uk:8443/p/a_t-h.x~y?q=1&r=2+3,4#frag:1",
+            "https://xn--bcher-kva.example/%C3%A4",
+        ] {
+            assert_eq!(https_url(good).as_deref(), Some(good), "{good}");
+        }
+        // `&` is allowed in a query; opening never goes through a shell (see main).
+        assert!(https_url("https://example.com/?a=1&calc.exe").is_some());
         assert_eq!(
             link_host("https://Example.com:8080/x").as_deref(),
             Some("example.com")

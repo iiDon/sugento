@@ -871,7 +871,7 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
         let name = folder_name(folder);
         let title = if ask.commands {
             format!(
-                "{name}: approve shell commands that run on this computer, env variables and `.claude` files?"
+                "{name}: approve shell commands, env variables, permission rules and `.claude` files?"
             )
         } else {
             format!("{name}: approve `.claude` skills, commands and agents?")
@@ -1573,16 +1573,26 @@ fn parts_view<'a>(item: &'a Card) -> El<'a> {
         .spacing(z(5.0));
         part = part.push(container(line).height(z(PART_ROW_H)).clip(true));
     }
-    for (index, link) in d.links.iter().enumerate() {
+    for link in &d.links {
+        // The host comes first and is never cut (it is at most `MAX_HOST`
+        // characters); only the label gives way.
         let host = card_design::link_host(&link.url).unwrap_or_default();
-        let words = format!("{} ({host})", link.label);
+        let words = row![
+            text(host)
+                .size(z(SMALL))
+                .color(BLUE)
+                .font(bold())
+                .wrapping(text::Wrapping::None),
+            container(one_line(link.label.clone(), SMALL, BLUE)).width(Fill),
+        ]
+        .spacing(z(6.0));
         part = part.push(
-            button(one_line(words, SMALL, BLUE))
+            button(words)
                 .padding(z(0.0))
                 .height(z(PART_ROW_H))
                 .width(Fill)
                 .style(button::text)
-                .on_press(Message::OpenLink(item.id, index)),
+                .on_press(Message::OpenLink(item.id, link.url.clone())),
         );
     }
     container(part)
@@ -4782,6 +4792,7 @@ fn message_view<'a>(
 
 pub mod chat;
 mod columns;
+mod digest_card;
 mod plan;
 pub mod strip;
 pub mod threads;
@@ -5009,6 +5020,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         container(tabs.wrap()).padding([8, 14]),
         hline(),
         threads,
+        digest_card::view(app, project, is_chief),
         strip::view(app),
         hline(),
         log,

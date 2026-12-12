@@ -35,6 +35,28 @@ const CUT: &str = "Turn was interrupted by a restart";
 const CONTINUE: &str = "[from system] The app was restarted in the middle of your turn. \
                         Continue where you left off.";
 
+/// The "continue" message of a turn that was cut in `thread`: the chat of a
+/// card thread is the one that carries on.
+pub fn continue_text(thread: crate::model::Thread) -> String {
+    match thread {
+        crate::model::Thread::Card(card) => format!("{CONTINUE} (card #{card})"),
+        _ => CONTINUE.to_owned(),
+    }
+}
+
+/// The thread a "continue" message is for; None if it is not one.
+pub fn continue_thread(text: &str) -> Option<crate::model::Thread> {
+    let rest = text.strip_prefix(CONTINUE)?;
+    if rest.is_empty() {
+        return Some(crate::model::Thread::General);
+    }
+    let card = rest.strip_prefix(" (card #")?.strip_suffix(')')?;
+    Some(
+        card.parse()
+            .map_or(crate::model::Thread::General, crate::model::Thread::Card),
+    )
+}
+
 const NUDGE: &str = "Your task is not finished and you have been idle for a while. \
                      Carry on. If it is already finished, say so with `done`.";
 
@@ -444,8 +466,9 @@ fn continue_cut(project: &mut Project, id: AgentId) {
     // Once is enough, also when the app closed again before it was read.
     let sent = agent.unsent.as_ref().map(|(_, mail)| mail);
     let waits = agent.inbox.iter().chain(sent.into_iter().flatten());
-    if !waits.into_iter().any(|m| m == CONTINUE) {
-        agent.inbox.push_back(CONTINUE.to_owned());
+    let text = continue_text(agent.cut_thread);
+    if !waits.into_iter().any(|m| *m == text) {
+        agent.inbox.push_back(text);
     }
 }
 

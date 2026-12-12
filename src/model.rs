@@ -231,6 +231,18 @@ fn yes() -> bool {
     true
 }
 
+/// What the orchestrator's chat for one card thread remembers.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ThreadChat {
+    pub session: Option<String>,
+    /// prompts::version of the instructions this chat was last given.
+    #[serde(default)]
+    pub instructions: String,
+    /// The brief this chat was last given, so only a change is sent again.
+    #[serde(default)]
+    pub brief: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Agent {
     pub id: AgentId,
@@ -267,6 +279,10 @@ pub struct Agent {
     /// else the card id). Newer ones from the agent count as unread.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seen: BTreeMap<u64, u64>,
+    /// The orchestrator's own short chat for each open card thread (key is the
+    /// card id). General keeps session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chats: BTreeMap<u64, ThreadChat>,
     /// The thread the agent's next words go to: where the user last wrote.
     #[serde(skip)]
     pub reply_thread: Thread,
@@ -275,6 +291,10 @@ pub struct Agent {
     /// runs cannot move the rest of its reply.
     #[serde(skip)]
     pub turn_thread: Thread,
+    /// `turn_thread` of the turn in flight, saved: a restart that cuts the
+    /// turn continues it in the same thread.
+    #[serde(default, skip_serializing_if = "Thread::is_general")]
+    pub cut_thread: Thread,
     /// The message of the user that started the running turn, if one did
     /// (and not only mail).
     #[serde(skip)]
@@ -399,8 +419,10 @@ impl Agent {
             outbox: Default::default(),
             in_flight: false,
             seen: BTreeMap::new(),
+            chats: BTreeMap::new(),
             reply_thread: Thread::General,
             turn_thread: Thread::General,
+            cut_thread: Thread::General,
             turn_user_entry: None,
             turn_mark: 0,
             busy: false,
@@ -508,7 +530,7 @@ fn numbered<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Entry>, D::
 }
 
 /// Who wrote a message with this sender name.
-fn sender(from: &str) -> Who {
+pub(crate) fn sender(from: &str) -> Who {
     match from {
         "user" => Who::User,
         "system" => Who::System,
@@ -628,6 +650,9 @@ pub struct Card {
     /// The pull request was merged. The card stays for the Shipped column.
     #[serde(default)]
     pub merged: bool,
+    /// Unix seconds when it was merged; 0 in files from before this.
+    #[serde(default)]
+    pub merged_at: u64,
     /// Its folder was removed, so it closed itself. `merged` is set too, so it
     /// rests with the finished cards.
     #[serde(default)]
@@ -763,6 +788,10 @@ pub struct Project {
     /// The tasks the leads planned, in the order they should start.
     #[serde(default)]
     pub queue: Vec<crate::queue::Item>,
+    /// One line for each decision made in a card thread, so the other
+    /// threads know it. Newest last; see 	hread_brief.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
 }
 
 /// A number no other project has: counted up from the start time.
@@ -1355,6 +1384,9 @@ pub struct State {
     /// The user's answer to "developer or not"; `None` until asked.
     #[serde(default)]
     pub profile: Option<Profile>,
+    /// Unix seconds of the user's last input. 0 in files from before this.
+    #[serde(default)]
+    pub last_active: u64,
 }
 
 fn default_sidebar() -> f32 {
@@ -1381,6 +1413,7 @@ impl Default for State {
             chat: default_chat(),
             reduce_motion: false,
             profile: None,
+            last_active: 0,
         }
     }
 }
@@ -1585,6 +1618,7 @@ mod lane_tests {
             suggested: Vec::new(),
             mode: Mode::default(),
             queue: Vec::new(),
+            decisions: Vec::new(),
         }
     }
 
@@ -1638,6 +1672,7 @@ mod lane_tests {
         card.kind = Kind::Working;
         card.marks = Default::default();
         (card.closed, card.merged) = (false, false);
+        card.merged_at = 0;
         assert_eq!(project.column_for(&card).map(|c| c.id), Some(6));
         // With every column of the kind hidden, the card still shows.
         project.columns[5].shown = false;
@@ -1739,13 +1774,21 @@ pub struct Held {
     /// The chat thread it was typed in.
     #[serde(default)]
     pub thread: Thread,
+    /// The images attached to it, saved as files. Old files have none.
+    #[serde(default)]
+    pub images: Vec<PathBuf>,
 }
 
 impl Agent {
-    /// Holds a message back. Returns its id.
-    pub fn hold(&mut self, text: String, thread: Thread) -> u64 {
+    /// Holds a message back, with its saved images. Returns its id.
+    pub fn hold(&mut self, text: String, thread: Thread, images: Vec<PathBuf>) -> u64 {
         let id = self.held.iter().map(|h| h.id).max().unwrap_or(0) + 1;
-        self.held.push(Held { id, text, thread });
+        self.held.push(Held {
+            id,
+            text,
+            thread,
+            images,
+        });
         id
     }
 
