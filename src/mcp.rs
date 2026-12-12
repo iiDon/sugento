@@ -110,6 +110,19 @@ impl Pass {
         self.attach.clone()
     }
 
+    /// Makes the token work for this turn of a live session, and nothing
+    /// else: the entry of the token now names this owner and role. Called
+    /// under the session's lock, before the message is written.
+    pub fn bind(&self, owner: Owner, role: Role) {
+        lock(&self.tokens).insert(self.attach.token.clone(), (owner, role, false));
+    }
+
+    /// The turn is over: a call with the token is refused until the next
+    /// `bind`. The file stays; the token is the same for the whole process.
+    pub fn unbind(&self) {
+        lock(&self.tokens).remove(&self.attach.token);
+    }
+
     /// Adds the repo's servers to this turn.
     pub fn add_project(&mut self, config: &str) -> io::Result<()> {
         let path = self.attach.config.with_extension("project.json");

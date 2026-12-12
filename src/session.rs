@@ -70,6 +70,13 @@ struct Shared {
     files: Mutex<Option<LiveFiles>>,
     /// Said once, at the start of the first turn, as on the per-turn runner.
     notice: Mutex<Option<String>>,
+    /// The Sugento token and its files, for the life of the process. Bound
+    /// to a turn only while one runs; revoked when the process ends.
+    pass: Mutex<Option<crate::mcp::Pass>>,
+    /// Whether the process said Sugento's server connected (its start-up line).
+    tools: Mutex<Option<bool>>,
+    /// Hidden wherever the process's output shows it.
+    secret: Mutex<Option<crate::mcp::Secret>>,
 }
 
 /// The handle of one agent's live session. Cheap to clone.
@@ -99,20 +106,46 @@ impl Live {
             dead: AtomicBool::new(false),
             files: Mutex::new(None),
             notice: Mutex::new(None),
+            pass: Mutex::new(None),
+            tools: Mutex::new(None),
+            secret: Mutex::new(None),
         }))
     }
 
     /// Can this turn use the process? Model, effort, access, the repo's
-    /// notes and approved files are fixed when it starts. A turn with a
-    /// Sugento token cannot: its token and files end with the turn, and the
-    /// process would keep a dead one (that comes with #124).
+    /// notes, approved files and project servers are fixed when it starts.
+    /// The Sugento token is the process's own and is bound to each turn.
     pub fn fits(&self, request: &TurnRequest) -> bool {
-        request.mcp.is_none() && self.0.print == runner::live_print(request) && !self.is_over()
+        self.0.print == runner::live_print(request) && !self.is_over()
     }
 
     /// Halted, closed or ended: it cannot be used again.
     pub fn is_over(&self) -> bool {
         self.0.dead.load(Ordering::SeqCst) || lock(&self.0.gate).halted
+    }
+
+    /// Hands the process the token (and its files) it will start with. The
+    /// request that starts it must carry this pass's `attach`.
+    pub fn adopt(&self, pass: crate::mcp::Pass) {
+        *lock(&self.0.secret) = Some(pass.attach().token);
+        *lock(&self.0.pass) = Some(pass);
+    }
+
+    /// Took the pass back, for a turn that runs on the per-turn runner.
+    fn take_pass(&self) -> Option<crate::mcp::Pass> {
+        lock(&self.0.pass).take()
+    }
+
+    /// The token cannot be used until the next turn is bound.
+    fn unbind(&self) {
+        if let Some(pass) = lock(&self.0.pass).as_ref() {
+            pass.unbind();
+        }
+    }
+
+    /// Did the process say Sugento's server connected? `None`: not said yet.
+    pub fn connected(&self) -> Option<bool> {
+        *lock(&self.0.tools)
     }
 
     /// The process and all it started, for the heartbeat's CPU reading.
@@ -129,6 +162,8 @@ impl Live {
             gate.halted = true;
             gate.writer.take()
         };
+        // Revoked first: no tool call passes from here on.
+        drop(self.take_pass());
         self.0.tree.kill();
         drop(writer);
     }
@@ -199,7 +234,12 @@ impl Live {
 
     /// Queues one message. The check and the queueing are under one lock, so
     /// a Stop cannot come between them. `allowed` is `resume::may_start`.
-    pub fn send(&self, prompt: &str, allowed: bool) -> Result<(), Refused> {
+    pub fn send(
+        &self,
+        prompt: &str,
+        allowed: bool,
+        bind: Option<(crate::mcp::Owner, crate::model::Role)>,
+    ) -> Result<(), Refused> {
         let gate = lock(&self.0.gate);
         if gate.halted {
             return Err(Refused::Stopped);
@@ -229,9 +269,18 @@ impl Live {
             "message": {"role": "user", "content": prompt},
         })
         .to_string();
+        // The token works for this turn from here, under the same lock as
+        // the queueing: a Stop cannot land between the two.
+        if let Some((owner, role)) = bind {
+            match lock(&self.0.pass).as_ref() {
+                Some(pass) => pass.bind(owner, role),
+                None => return Err(Refused::Closed),
+            }
+        }
         self.0.busy.store(true, Ordering::SeqCst);
         if writer.send(line).is_err() {
             self.0.busy.store(false, Ordering::SeqCst);
+            self.unbind();
             return Err(Refused::Closed);
         }
         Ok(())
@@ -273,11 +322,13 @@ pub fn turn(
     live: Live,
     request: TurnRequest,
     allowed: bool,
+    bind: Option<(crate::mcp::Owner, crate::model::Role)>,
     fallback_tree: Tree,
 ) -> impl Stream<Item = RunEvent> + Send + 'static {
     stream::once(async move {
         // Nothing is started for an agent that may not start now.
         if !allowed {
+            live.unbind();
             let none: Pin<Box<dyn Stream<Item = RunEvent> + Send>> =
                 Box::pin(stream::once(async {
                     RunEvent::Finished {
@@ -287,7 +338,7 @@ pub fn turn(
             return none;
         }
         let sent = match live.ready(&request).await {
-            Ok(()) => live.send(&request.prompt, allowed),
+            Ok(()) => live.send(&request.prompt, allowed, bind.clone()),
             Err(_) => Err(Refused::Closed),
         };
         let boxed: Pin<Box<dyn Stream<Item = RunEvent> + Send>> = match sent {
@@ -307,8 +358,24 @@ pub fn turn(
                 }
             })),
             Err(_) => {
+                // The usual runner takes the process's token with it, so the
+                // turn has the same tools; it is revoked when the turn ends or
+                // is stopped (the stream is dropped).
+                let pass = live.take_pass();
                 live.close();
-                Box::pin(runner::run(request, fallback_tree))
+                let mut request = request;
+                if let (Some(pass), Some((owner, role))) = (&pass, bind) {
+                    pass.bind(owner, role);
+                    request.mcp = Some(pass.attach());
+                }
+                let inner = runner::run(request, fallback_tree);
+                Box::pin(stream::unfold(
+                    (Box::pin(inner), pass),
+                    |(mut inner, pass)| async move {
+                        let event = inner.next().await?;
+                        Some((event, (inner, pass)))
+                    },
+                ))
             }
         };
         boxed
@@ -346,7 +413,10 @@ async fn read(
     let mut lines = BufReader::new(stdout).lines();
     let mut pending = VecDeque::new();
     let mut error = None;
-    while let Ok(Some(line)) = lines.next_line().await {
+    while let Ok(Some(mut line)) = lines.next_line().await {
+        if let Some(secret) = lock(&shared.secret).as_ref() {
+            line = secret.hide(&line);
+        }
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -355,15 +425,24 @@ async fn read(
             shared.busy.store(true, Ordering::SeqCst);
         }
         for event in pending.drain(..) {
+            if let RunEvent::Tools(connected) = &event {
+                *lock(&shared.tools) = Some(*connected);
+            }
             let _ = out.send(Out::Event(event));
         }
         if value["type"] == "result" {
+            // The turn is over: no call with the token until the next one.
+            if let Some(pass) = lock(&shared.pass).as_ref() {
+                pass.unbind();
+            }
             shared.busy.store(false, Ordering::SeqCst);
             let _ = out.send(Out::TurnEnd(error.take()));
         }
     }
     shared.dead.store(true, Ordering::SeqCst);
     shared.busy.store(false, Ordering::SeqCst);
+    // The process ended: its token and files go with it.
+    drop(lock(&shared.pass).take());
     let status = child.wait().await;
     let stderr = match stderr {
         Some(handle) => handle.await.unwrap_or_default(),
