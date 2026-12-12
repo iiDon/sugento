@@ -914,8 +914,11 @@ fn a_send_while_the_cut_is_open_is_refused_and_binds_no_token() {
         assert_eq!(who(&f), None);
         // Once the cut turn's result is in, it is.
         assert!(f.live.settled().await);
-        // A bare "slow" is held until released, so the end of the turn
-        // (which unbinds the token) cannot come before the check.
+        // The product guarantee is in `send`: it binds under the `gate` lock
+        // before it writes the line and returns Ok, so a successful send
+        // means the token is bound. A bare "slow" is held until released, so
+        // the end of the turn (which unbinds the token) cannot come before
+        // this check, which then sees exactly that binding.
         f.live.send("slow", true, Some((owner(2), role()))).unwrap();
         assert_eq!(who(&f), Some(2));
         f.live.halt();
