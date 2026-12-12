@@ -1,4 +1,4 @@
-//! Saves and loads the app's data as one JSON file in the user's config folder.
+﻿//! Saves and loads the app's data as one JSON file in the user's config folder.
 
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,11 @@ use crate::model::{self, State};
 /// away from the real data. A debug or test build without it uses
 /// `Sugento-dev`, never the real `Sugento` folder.
 pub fn folder() -> Option<PathBuf> {
+    // A test-only switch passed its folder in explicitly: guarded on every use.
+    if let Some(own) = EXPLICIT.get() {
+        assert_not_real_folder(own);
+        return Some(own.clone());
+    }
     #[cfg(test)]
     if let Some(own) = TEST_FOLDER.with(|own| own.borrow().as_ref().map(|own| own.0.clone())) {
         assert_not_real_folder(&own);
@@ -31,12 +36,25 @@ pub fn folder() -> Option<PathBuf> {
     folder_in(std::env::var_os("SUGENTO_HOME"), dirs::config_dir())
 }
 
-/// Turns a path into a comparable one: the real path of its deepest existing
-/// part, plus the rest. Works for folders that do not exist yet.
+static EXPLICIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// For test-only start switches (`--check-worktree`, `--mail-once`): the data
+/// folder is given here, never read from the environment or the config folder.
+/// Panics when it is a real data folder (or a parent or child of one), and
+/// again on every `folder()` call after.
+#[cfg(debug_assertions)]
+pub(crate) fn use_explicit_test_folder(home: &Path) {
+    assert_not_real_folder(home);
+    assert!(
+        EXPLICIT.set(home.to_path_buf()).is_ok(),
+        "the test data folder was already set"
+    );
+}
+
+/// Turns a path into a comparable one. Walks it part by part and follows
+/// links as it goes, so `link\..` means the parent of the link's target, as the
+/// OS sees it. Parts that do not exist yet are kept as they are.
 fn resolve(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    // Drop `.` and `..` first, so a dotted way to a folder that does not exist
-    // yet is still seen.
     let mut at = PathBuf::new();
     for part in path.components() {
         match part {
@@ -46,21 +64,11 @@ fn resolve(path: &Path) -> PathBuf {
             std::path::Component::CurDir => {}
             other => at.push(other),
         }
-    }
-    loop {
         if let Ok(real) = std::fs::canonicalize(&at) {
-            let mut out = real;
-            out.extend(rest.iter().rev());
-            return out;
-        }
-        match (at.parent().map(Path::to_path_buf), at.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                at = parent;
-            }
-            _ => return path.to_path_buf(),
+            at = real;
         }
     }
+    at
 }
 
 /// Says why `folder` must not be written by a test: it is the real `Sugento`
@@ -390,6 +398,27 @@ mod tests {
         let made = std::os::unix::fs::symlink(&target, &link).is_ok();
         assert!(made, "could not make the link");
         assert_not_real_in(&link.join("sub"), &config);
+    }
+
+    #[test]
+    #[should_panic(expected = "refusing to use a real data folder")]
+    fn guard_panics_on_dotdot_after_a_link() {
+        let config = stand_in("dotdot");
+        let deep = config.join("Sugento-dev").join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        let link = temp_folder("guard-dotdot-from").join("link");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&deep)
+            .output()
+            .is_ok_and(|out| out.status.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&deep, &link).is_ok();
+        assert!(made, "could not make the link");
+        // link\.. is Sugento-dev\a, inside the real folder.
+        assert_not_real_in(&link.join(".."), &config);
     }
 
     /// Fails if a test resolves the real Sugento or Sugento-dev folder.
