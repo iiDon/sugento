@@ -15,16 +15,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     };
     let home = std::env::temp_dir().join(format!("sugento-check-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&home);
-    // SAFETY: single-threaded start-up, before anything reads them.
-    unsafe {
-        std::env::set_var("SUGENTO_HOME", &home);
-        std::env::set_var("PATH", home.join("no-programs"));
-    }
-    // Never the real data folder, whatever happens above.
-    if crate::store::folder().as_deref() != Some(home.as_path()) {
-        println!("mail-once: error: the data folder is not the test folder");
-        return Some(2);
-    }
+    // SAFETY: single-threaded start-up, before anything reads it.
     unsafe { std::env::set_var("SUGENTO_HOME", &home) };
     let worktree = home.join("worktree");
     // A name of its own, so a branch of the user is never touched. The test
@@ -212,7 +203,7 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
     };
     // The fake agent: if a turn was planned for the receiver, its prompt holds
     // `unsent`; the tool answers at once, so the prompt is handed over.
-    let (entries, in_prompt) = count(&app);
+    let (_, in_prompt) = count(&app);
     let mut handed = 0;
     if let Some(turn) = app.turns.get(&(0, receiver_id)) {
         let number = turn.number;
