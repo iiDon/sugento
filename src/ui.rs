@@ -5549,17 +5549,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     .padding([7, 12])
                     .style(ghost(true))
                     .on_press(Message::ChangeFolder(index)),
-                button(
-                    text(if repo.seed_off {
-                        "Copy build folders: off"
-                    } else {
-                        "Copy build folders: on"
-                    })
-                    .size(13)
-                )
-                .padding([7, 12])
-                .style(ghost(!repo.seed_off))
-                .on_press(Message::RepoSeed(index)),
                 icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
                 container(
                     text(limit)
@@ -5572,6 +5561,19 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             ]
             .spacing(10)
             .align_y(Center),
+        );
+        repos = repos.push(
+            button(
+                text(if repo.seed_off {
+                    "Copy build folders: off"
+                } else {
+                    "Copy build folders: on"
+                })
+                .size(13),
+            )
+            .padding([7, 12])
+            .style(ghost(!repo.seed_off))
+            .on_press(Message::RepoSeed(index)),
         );
     }
     repos = repos.push(
