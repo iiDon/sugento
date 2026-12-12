@@ -4365,6 +4365,8 @@ impl App {
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.busy = false;
             agent.in_flight = false;
+            // A resend that is cut is over; the next turn is a new one.
+            agent.resume.resent = false;
             agent.activity.clear();
             agent.turn_text.clear();
             agent.live.clear();
@@ -4629,12 +4631,15 @@ impl App {
             agent.cut_thread = agent.turn_thread;
             // Started by a message of the user, or only by mail?
             let mark = agent.turn_mark;
-            agent.turn_user_entry = agent
-                .transcript
-                .iter()
-                .rev()
-                .find(|e| e.who == Who::User && e.id > mark)
-                .map(|e| e.id);
+            // A resend is the same turn again: it keeps its starter.
+            if !agent.resume.resent {
+                agent.turn_user_entry = agent
+                    .transcript
+                    .iter()
+                    .rev()
+                    .find(|e| e.who == Who::User && e.id > mark)
+                    .map(|e| e.id);
+            }
             agent.turn_mark = agent.last_entry;
             agent.activity.clear();
             agent.turn_text.clear();
@@ -4972,6 +4977,10 @@ impl App {
                     resume::succeeded(project, id);
                     // A resumed chat dropped the prompt: send it once more.
                     if empty && !was_resent && resume::resend(project, id) {
+                        // The same turn again: its reply stays in its thread.
+                        if let Some(agent) = project.agent_mut(id) {
+                            agent.reply_thread = agent.turn_thread;
+                        }
                         if let Role::Worker { card, .. } = role
                             && let Some(card) = project.cards.iter_mut().find(|c| c.id == card)
                         {
@@ -5052,6 +5061,8 @@ impl App {
                         && !agent.stopped_by_user
                         && !agent.hold_paused
                         && !agent.busy
+                        // The resend carries exactly the first turn's messages.
+                        && !agent.resume.resent
                     {
                         release = agent.unhold_all();
                     }
@@ -8535,6 +8546,42 @@ pub(crate) mod tests {
         assert!(said_empty_twice(&app, id));
         let agent = app.state.projects[0].agent(id).unwrap();
         assert!(!agent.stopped_by_user && !agent.resume.resent);
+    }
+
+    #[test]
+    fn the_resend_carries_the_same_messages_thread_and_starter() {
+        let (mut app, id) = resumed_worker();
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.turn_thread = model::Thread::Card(7);
+        let starter = agent.turn_user_entry;
+        let first = app.turns[&(0, id)].prompt.clone();
+        assert!(first.contains("go"));
+        // Held cards wait for a clean end.
+        app.state.projects[0].agent_mut(id).unwrap().hold(
+            "later".to_owned(),
+            model::Thread::General,
+            Vec::new(),
+        );
+        finish_with(&mut app, id, &[RunEvent::Empty]);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert_eq!(agent.turn_thread, model::Thread::Card(7));
+        assert_eq!(agent.turn_user_entry, starter);
+        assert_eq!(agent.held.len(), 1);
+        assert_eq!(app.turns[&(0, id)].prompt, first);
+        // A clean end of the resend lets the held card go.
+        finish_with(&mut app, id, &[RunEvent::Text("ok".to_owned())]);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        assert_eq!(resent(&app), 1);
+    }
+
+    #[test]
+    fn an_interrupted_resend_is_forgotten() {
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[RunEvent::Empty]);
+        assert!(app.state.projects[0].agent(id).unwrap().resume.resent);
+        app.interrupt(0, id);
+        assert!(!app.state.projects[0].agent(id).unwrap().resume.resent);
     }
 
     #[test]
