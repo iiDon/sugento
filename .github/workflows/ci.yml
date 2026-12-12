@@ -5,10 +5,10 @@ on:
   pull_request:
     # ready_for_review starts the full run when a draft is marked ready.
     types: [opened, synchronize, reopened, ready_for_review]
-# A newer push to the same PR branch cancels the older run.
-# Pushes to main are never cancelled.
+# Pull request runs share a group per branch, so a newer push cancels the older run.
+# Each push to main gets its own group (keyed by commit sha), so it is never cancelled.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:

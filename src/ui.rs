@@ -26,8 +26,8 @@ use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, Attention, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
 use crate::style::{
-    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
-    column_color, ghost, input, line, mix, nav, panel, solid,
+    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, PINK, RED, SMALL, TEXT, VIOLET, bold,
+    card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::style::{CARD_HOVER, CLAUDE};
 use crate::table::{self, Align};
@@ -133,6 +133,7 @@ pub fn view(app: &App) -> El<'_> {
             project,
             item,
             progress,
+            app.bar(item),
             app.popup_github.as_deref(),
             &app.popup_talk,
             app.cancel_ask,
@@ -1588,6 +1589,53 @@ fn line_h(item: &Card) -> f32 {
     } else {
         LINE_H
     }
+}
+
+/// Height of the bar that shows percent done, on the open card.
+const PROGRESS_H: f32 = 20.0;
+
+/// The colour an agent chose for a card, from the fixed list.
+fn accent_color(accent: card_design::Accent) -> Color {
+    use card_design::Accent;
+    match accent {
+        Accent::Blue => BLUE,
+        Accent::Violet => VIOLET,
+        Accent::Pink => PINK,
+        Accent::Teal => Color::from_rgb(0.18, 0.78, 0.78),
+        Accent::Grey => Color::from_rgb(0.62, 0.64, 0.68),
+        Accent::Brown => Color::from_rgb(0.70, 0.52, 0.38),
+    }
+}
+
+/// A thin bar and "40%".
+fn progress_line<'a>(percent: u8, shown: f32, color: Color) -> El<'a> {
+    // The bar eases to the number; the number is always the true one.
+    let done = (shown.clamp(0.0, 100.0) * 10.0).round() as u16;
+    let bar = row![
+        container(Space::new())
+            .width(Length::FillPortion(done))
+            .height(z(4.0))
+            .style(panel(color, color, 2.0)),
+        container(Space::new())
+            .width(Length::FillPortion(1000 - done))
+            .height(z(4.0)),
+    ];
+    let bar = container(bar).width(Fill).style(panel(LINE, LINE, 2.0));
+    container(
+        row![
+            bar,
+            text(format!("{percent}%"))
+                .size(z(SMALL))
+                .color(MUTED)
+                .wrapping(text::Wrapping::None)
+        ]
+        .spacing(z(8.0))
+        .align_y(Center),
+    )
+    .padding([0.0, z(12.0)])
+    .height(z(PROGRESS_H))
+    .align_y(Center)
+    .into()
 }
 
 fn life_h(item: &Card) -> f32 {
@@ -3302,17 +3350,26 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         .center_x(z(28.0))
         .center_y(z(28.0))
         .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 8.0));
+    let mut head = Row::new().spacing(z(10.0));
+    if let Some(chosen) = item.design.accent {
+        let color = accent_color(chosen);
+        head = head.push(
+            container(Space::new())
+                .width(z(4.0))
+                .height(Fill)
+                .style(panel(color, color, 2.0)),
+        );
+    }
+    head = head.push(avatar);
+    let title = if item.design.emoji.is_empty() {
+        item.title.clone()
+    } else {
+        format!("{} {}", item.design.emoji, item.title)
+    };
+    head = head.push(text(title).size(z(14.0)).font(bold()).width(Fill));
     let top = column![
         // Room for two lines of title, so every card is the same height.
-        container(
-            row![
-                avatar,
-                text(&item.title).size(z(14.0)).font(bold()).width(Fill)
-            ]
-            .spacing(z(10.0))
-        )
-        .height(z(38.0))
-        .clip(true),
+        container(head).height(z(38.0)).clip(true),
         // The branch on the left; the model doing the work on the right.
         row![
             container(
@@ -3776,6 +3833,7 @@ fn card_popup<'a>(
     project: &'a Project,
     item: &'a Card,
     progress: f32,
+    bar: f32,
     github: Option<&str>,
     talk: &'a [(String, String)],
     cancel_ask: Option<u64>,
@@ -3809,9 +3867,18 @@ fn card_popup<'a>(
         ));
     }
     let head = row![
-        column![pills, text(&item.title).size(20).font(bold()),]
-            .spacing(10)
-            .width(Fill),
+        column![
+            pills,
+            text(if item.design.emoji.is_empty() {
+                item.title.clone()
+            } else {
+                format!("{} {}", item.design.emoji, item.title)
+            })
+            .size(20)
+            .font(bold()),
+        ]
+        .spacing(10)
+        .width(Fill),
         icon_button(Icon::Close, Message::ClosePopup),
     ]
     .spacing(12);
@@ -3928,6 +3995,17 @@ fn card_popup<'a>(
         .first()
         .filter(|entry| matches!(entry.who, Who::From(_)));
     let mut body = column![facts].spacing(16);
+    if let Some(percent) = item.design.progress {
+        let color = item.design.accent.map_or(accent, accent_color);
+        body = body.push(progress_line(percent, bar, color));
+    }
+    if !item.design.note.is_empty() {
+        body = body.push(
+            column![section("NOTE"), text(item.design.note.clone()).size(13)]
+                .spacing(8)
+                .padding([0, 10]),
+        );
+    }
     if let Some(entry) = brief {
         let cut: String = entry.text.chars().take(700).collect();
         body = body.push(hline()).push(
@@ -5697,6 +5775,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     .spacing(8)
                     .align_y(Center)
                     .into(),
+            ),
+            setting(
+                "Progress report to you",
+                "In Autopilot, a short report on General every this many minutes while work runs, and after merges. Sugento builds it from the board, so it costs nothing. 0 turns it off.",
+                saved_row(settings, Setting::Report, stepper(project.report_minutes.to_string(), Message::ReportEvery)),
             ),
             setting(
                 "Self-fix tries",

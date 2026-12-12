@@ -35,6 +35,9 @@ use crate::runner::{self, LiveFiles, RunEvent, Tree, TurnRequest};
 /// answers within a second; after this the process is closed.
 const CUT_WAIT: Duration = Duration::from_secs(10);
 
+/// Makes a token for one turn of the per-turn runner.
+pub type Fresh = Box<dyn FnOnce() -> Option<crate::mcp::Pass> + Send>;
+
 /// What the reader hands to the turn that waits.
 enum Out {
     Event(RunEvent),
@@ -79,6 +82,8 @@ struct Shared {
     cut: AtomicBool,
     /// Counts the Interrupts, for their request ids and the time limit.
     interrupts: AtomicU64,
+    /// The process was closed because an Interrupt got no `result` in time.
+    timed_out: AtomicBool,
     /// How long an Interrupt may wait for its `result` before the process is
     /// closed.
     cut_wait: Mutex<Duration>,
@@ -94,6 +99,10 @@ struct Shared {
     tools: Mutex<Option<bool>>,
     /// Hidden wherever the process's output shows it.
     secret: Mutex<Option<crate::mcp::Secret>>,
+    /// Makes a new token for a turn that has to run on the per-turn runner
+    /// (the process was closed and took its token with it). Set by the app
+    /// for each turn; used once.
+    fresh: Mutex<Option<Fresh>>,
     /// The role of the last bound turn. The tool list is fixed at start, so a
     /// turn with another role cannot use this process.
     role: Mutex<Option<crate::model::Role>>,
@@ -126,6 +135,7 @@ impl Live {
             dead: AtomicBool::new(false),
             cut: AtomicBool::new(false),
             interrupts: AtomicU64::new(0),
+            timed_out: AtomicBool::new(false),
             cut_wait: Mutex::new(CUT_WAIT),
             last: Mutex::new(Instant::now()),
             files: Mutex::new(None),
@@ -134,6 +144,7 @@ impl Live {
             tools: Mutex::new(None),
             secret: Mutex::new(None),
             role: Mutex::new(None),
+            fresh: Mutex::new(None),
         }))
     }
 
@@ -159,6 +170,12 @@ impl Live {
     pub fn adopt(&self, pass: crate::mcp::Pass) {
         *lock(&self.0.secret) = Some(pass.attach().token);
         *lock(&self.0.pass) = Some(pass);
+    }
+
+    /// What to call for a new token if this turn falls back to the per-turn
+    /// runner.
+    pub fn set_fresh(&self, fresh: Fresh) {
+        *lock(&self.0.fresh) = Some(fresh);
     }
 
     /// Took the pass back, for a turn that runs on the per-turn runner.
@@ -199,6 +216,21 @@ impl Live {
     #[cfg(test)]
     pub(crate) fn pretend_idle(&self, ago: Duration) {
         *lock(&self.0.last) = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+    }
+
+    /// For tests: an Interrupt was sent to this process.
+    #[cfg(test)]
+    pub(crate) fn was_cut(&self) -> bool {
+        self.0.interrupts.load(Ordering::SeqCst) > 0
+    }
+
+    /// Waits until the cut turn's `result` has come (or the process was
+    /// closed for want of it). True when the process can take the next message.
+    pub(crate) async fn settled(&self) -> bool {
+        while self.0.cut.load(Ordering::SeqCst) && !self.is_over() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        !self.0.timed_out.load(Ordering::SeqCst)
     }
 
     /// For tests: a shorter wait for the `result` of an Interrupt.
@@ -255,6 +287,7 @@ impl Live {
                 {
                     // No answer: the process is closed, and the next message
                     // starts a new one that resumes the chat.
+                    live.0.timed_out.store(true, Ordering::SeqCst);
                     live.close();
                 }
             });
@@ -362,7 +395,9 @@ impl Live {
         if self.0.dead.load(Ordering::SeqCst) {
             return Err(Refused::Closed);
         }
-        if self.0.busy.load(Ordering::SeqCst) {
+        // The cut turn may still use the token: the next one is bound only
+        // after its `result` (`settled`).
+        if self.0.busy.load(Ordering::SeqCst) || self.0.cut.load(Ordering::SeqCst) {
             return Err(Refused::Busy);
         }
         // Output nobody asked for (a background command finished) is old
@@ -463,6 +498,7 @@ pub fn turn(
 type Events = Pin<Box<dyn Stream<Item = RunEvent> + Send>>;
 
 /// `turn`, with the per-turn runner given (tests give one that is not Claude).
+#[allow(clippy::too_many_arguments)]
 fn turn_with(
     live: Live,
     request: TurnRequest,
@@ -487,11 +523,19 @@ fn turn_with(
                 }));
             return none;
         }
-        let sent = match live.ready(&request).await {
-            Ok(()) => live.send(&request.prompt, allowed, bind.clone()),
-            // A Stop during the start is a Stop: nothing else starts.
-            Err(_) if live.is_halted() => Err(Refused::Stopped),
-            Err(_) => Err(Refused::Closed),
+        // A message that cut a running turn goes out after that turn's one
+        // `result`. If it never comes, the process is closed and the message
+        // runs on the per-turn runner, which resumes the chat.
+        let sent = if !live.settled().await {
+            live.unbind();
+            Err(Refused::Closed)
+        } else {
+            match live.ready(&request).await {
+                Ok(()) => live.send(&request.prompt, allowed, bind.clone()),
+                // A Stop during the start is a Stop: nothing else starts.
+                Err(_) if live.is_halted() => Err(Refused::Stopped),
+                Err(_) => Err(Refused::Closed),
+            }
         };
         let boxed: Pin<Box<dyn Stream<Item = RunEvent> + Send>> = match sent {
             Ok(()) => {
@@ -513,12 +557,25 @@ fn turn_with(
                 // The usual runner takes the process's token with it, so the
                 // turn has the same tools; it is revoked when the turn ends or
                 // is stopped (the stream is dropped).
-                let pass = live.take_pass();
+                // A process closed for want of a `result` took its token with
+                // it: the turn gets a new one.
+                let fresh = lock(&live.0.fresh).take();
+                let pass = live.take_pass().or_else(|| {
+                    request
+                        .mcp
+                        .as_ref()
+                        .and_then(|_| fresh.and_then(|make| make()))
+                });
                 live.close();
                 let mut request = request;
-                if let (Some(pass), Some((owner, role))) = (&pass, bind) {
-                    pass.bind(owner, role);
-                    request.mcp = Some(pass.attach());
+                match (&pass, bind) {
+                    (Some(pass), Some((owner, role))) => {
+                        pass.bind(owner, role);
+                        request.mcp = Some(pass.attach());
+                    }
+                    // The old token and its file are gone: no stale path.
+                    (None, _) => request.mcp = None,
+                    _ => {}
                 }
                 // The killed process is gone before the usual runner starts on
                 // the same chat session.
