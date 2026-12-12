@@ -553,6 +553,31 @@ fn common_dir(folder: &Path) -> Option<PathBuf> {
     folder.join(text).canonicalize().ok()
 }
 
+/// True when the worker folder `candidate` points back to this repo: its own
+/// `.git` is a file (not a folder, not a link) whose `gitdir:` line resolves,
+/// canonically, to a folder directly inside `<common dir>/worktrees`. The
+/// repo's own list of worktrees is not proof: a stale or hand-made entry there
+/// can name any folder.
+fn points_back(candidate: &Path, common: &Path) -> bool {
+    let pointer = candidate.join(".git");
+    if !std::fs::symlink_metadata(&pointer).is_ok_and(|m| m.is_file() && !is_link(&m)) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&pointer) else {
+        return false;
+    };
+    let Some(line) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else {
+        return false;
+    };
+    let Ok(target) = candidate.join(line.trim()).canonicalize() else {
+        return false;
+    };
+    let Ok(home) = common.join("worktrees").canonicalize() else {
+        return false;
+    };
+    target.parent() == Some(home.as_path())
+}
+
 /// The worker folders git lists for `repo` (`git worktree list`, through
 /// `safe_git`), so only this repo's own folders are ever a source.
 fn listed_worktrees(repo: &Path) -> Vec<PathBuf> {
@@ -585,7 +610,8 @@ pub fn places(repo: &Path, from_workers: bool) -> Vec<PathBuf> {
         return found;
     };
     for listed in listed_worktrees(repo) {
-        let same_repo = common_dir(&listed).is_some_and(|dir| dir == mine);
+        let same_repo =
+            common_dir(&listed).is_some_and(|dir| dir == mine) && points_back(&listed, &mine);
         let plain = std::fs::symlink_metadata(&listed).is_ok_and(|m| m.is_dir() && !is_link(&m));
         let tmp = listed.file_name().is_some_and(is_tmp);
         if same_repo && plain && !tmp && !same_folder(&listed, repo) {

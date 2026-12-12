@@ -1087,3 +1087,51 @@ fn a_sweep_never_deletes_a_folder_whose_real_path_is_outside() {
         assert!(outside.0.join("keep.txt").exists());
     }
 }
+
+#[test]
+fn a_listed_folder_must_point_back_to_this_repo() {
+    let root = Temp::new("pointback");
+    let (a, a_worker) = repo_with_worker(&root.0, "a");
+    let (_b, b_worker) = repo_with_worker(&root.0, "b");
+    let a_common = common_dir(&a).unwrap();
+    assert!(points_back(&a_worker, &a_common));
+    // Another repo's worker folder does not point into A's worktrees folder.
+    assert!(!points_back(&b_worker, &a_common));
+    // A stale, hand-made entry in A's own list names B's worker folder.
+    let fake = a_common.join("worktrees/fake");
+    fs::create_dir_all(&fake).unwrap();
+    fs::write(
+        fake.join("gitdir"),
+        format!("{}\n", b_worker.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(fake.join("HEAD"), "ref: refs/heads/w1\n").unwrap();
+    fs::write(fake.join("commondir"), "../..\n").unwrap();
+    put(&b_worker, "target/who.txt", "b-worker", 600);
+    let all = places(&a, true);
+    assert!(
+        !all.iter().any(|p| same_folder(p, &b_worker)),
+        "B's folder became a source: {all:?}"
+    );
+    assert!(all.iter().any(|p| same_folder(p, &a_worker)));
+    // A `.git` that is a folder, or no `.git` at all, is not proof.
+    let dir_git = root.0.join("dirgit");
+    fs::create_dir_all(dir_git.join(".git")).unwrap();
+    assert!(!points_back(&dir_git, &a_common));
+    assert!(!points_back(&root.0.join("nothing"), &a_common));
+    // A pointer into B's folder from a folder of A's listing is refused too.
+    let liar = root.0.join("liar");
+    fs::create_dir_all(&liar).unwrap();
+    let b_common = common_dir(&b_worker).unwrap();
+    let b_entry = fs::read_dir(b_common.join("worktrees"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    fs::write(
+        liar.join(".git"),
+        format!("gitdir: {}\n", b_entry.path().display()),
+    )
+    .unwrap();
+    assert!(!points_back(&liar, &a_common));
+}
