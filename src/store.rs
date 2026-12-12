@@ -111,10 +111,16 @@ pub(crate) fn real_folder_problem(folder: &Path, config: &Path) -> Option<String
 /// The one guard for every test and test-only path that writes app state:
 /// panics when `folder` is the real data folder (or a parent of it).
 pub(crate) fn assert_not_real_folder(folder: &Path) {
-    let Some(config) = dirs::config_dir() else {
-        return;
+    assert_not_real_with(folder, dirs::config_dir().as_deref());
+}
+
+/// Like `assert_not_real_folder`, with the config folder given. Without one the
+/// real folder is unknown, so nothing can be told apart: refuse.
+pub(crate) fn assert_not_real_with(folder: &Path, config: Option<&Path>) {
+    let Some(config) = config else {
+        panic!("refusing: the real data folder is unknown");
     };
-    assert_not_real_in(folder, &config);
+    assert_not_real_in(folder, config);
 }
 
 /// Like `assert_not_real_folder`, with the config folder given (for tests).
@@ -374,6 +380,12 @@ mod tests {
         assert!(
             real_folder_problem(&std::env::temp_dir().join("sugento-other"), &config).is_none()
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "refusing: the real data folder is unknown")]
+    fn guard_panics_when_the_config_folder_is_unknown() {
+        assert_not_real_with(&std::env::temp_dir().join("sugento-anything"), None);
     }
 
     /// A stand-in config folder; the real ones are never touched.
