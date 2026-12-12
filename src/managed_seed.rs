@@ -441,35 +441,78 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Deletes `folder/name` (`current` or `next`) after checking that it is
-/// that: directly inside the seed folder, not a link. Git forgets it first.
-/// The canonical path is printed before the recursive delete.
+/// Deletes `folder/name` (`current`, `next` or `old`). Every check comes
+/// before any git call or delete: the name is one of those, the path is a
+/// plain folder (a link is only unlinked, never followed), and its canonical
+/// path is directly inside the seed folder with that same name. Only then git
+/// forgets it (by its canonical path) and it is deleted; the canonical path is
+/// printed before the recursive delete.
 fn remove_part(repo: &Path, folder: &Path, name: &str) {
     let path = folder.join(name);
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         let _ = git(repo, &["worktree", "prune"]);
         return;
     };
-    let path_text = path.to_string_lossy().into_owned();
-    let _ = git(repo, &["worktree", "remove", "--force", &path_text]);
-    if !meta.is_dir() || is_link(&meta) || !matches!(name, "current" | "next") {
-        eprintln!(
-            "sugento: managed seed: not deleting {}, not a plain folder",
-            path.display()
-        );
+    if !matches!(name, "current" | "next" | "old") {
+        return;
+    }
+    if is_link(&meta) {
+        // Only the link itself goes; what it points to is never touched.
+        eprintln!("sugento: managed seed: unlinking {}", path.display());
+        if std::fs::remove_dir(&path).is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = git(repo, &["worktree", "prune"]);
         return;
     }
     let (Ok(real), Ok(real_parent)) = (path.canonicalize(), folder.canonicalize()) else {
         return;
     };
-    if real.parent() != Some(real_parent.as_path()) {
+    let named = real.file_name().is_some_and(|n| n == name);
+    if !meta.is_dir() || real.parent() != Some(real_parent.as_path()) || !named {
+        eprintln!(
+            "sugento: managed seed: not deleting {}, not a plain folder of the seed",
+            path.display()
+        );
         return;
     }
-    if path.exists() {
+    let _ = git(
+        repo,
+        &["worktree", "remove", "--force", &real.to_string_lossy()],
+    );
+    if real.exists() {
         eprintln!("sugento: managed seed: deleting {}", real.display());
         let _ = std::fs::remove_dir_all(&real);
     }
     let _ = git(repo, &["worktree", "prune"]);
+}
+
+/// Builds that run now, by repo id, each with its stop flag.
+type Running = Vec<(String, std::sync::Arc<AtomicBool>)>;
+
+static RUNNING: std::sync::Mutex<Running> = std::sync::Mutex::new(Vec::new());
+
+fn running() -> std::sync::MutexGuard<'static, Running> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The user turned the repo's app seed off: a build that runs is stopped, and
+/// can no longer put its result in place.
+pub fn switch_off(repo: &Path) {
+    let id = repo_id(repo);
+    for (_, flag) in running().iter().filter(|(i, _)| *i == id) {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+fn wait_for_builds_to_end(repo: &Path) {
+    let id = repo_id(repo);
+    for _ in 0..150 {
+        if !running().iter().any(|(i, _)| *i == id) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// One try: builds when due, swaps the result in. Never blocks anything but
@@ -506,6 +549,7 @@ pub fn refresh(
         .map(|text| hex(&Sha256::digest(text.as_bytes())))
         .unwrap_or_default();
     let old = marker(&folder);
+    let old_marker = old.clone();
     let behind = old
         .as_ref()
         .and_then(|m| {
@@ -570,21 +614,53 @@ pub fn refresh(
     if bytes > CAP {
         return fail(format!("it is {} and the cap is {}", gb(bytes), gb(CAP)));
     }
-    // Swap: the old seed stops being finished first.
+    if cancel.load(Ordering::Relaxed) {
+        return fail("the app seed was switched off".to_owned());
+    }
+    // Swap. The old seed is set aside, not deleted, and is put back if the
+    // new one cannot be moved in. Nothing is lost when a file is locked.
+    let current = folder.join("current");
+    let old = folder.join("old");
+    remove_part(repo, &folder, "old");
+    let had_old = std::fs::symlink_metadata(&current).is_ok();
+    if had_old {
+        let moved = git(
+            repo,
+            &[
+                "worktree",
+                "move",
+                &current.to_string_lossy(),
+                &old.to_string_lossy(),
+            ],
+        );
+        if let Err(e) = moved {
+            return fail(format!("the old seed is in use, kept: {e}"));
+        }
+    }
     let _ = std::fs::remove_file(folder.join("finished.json"));
-    remove_part(repo, &folder, "current");
     if let Err(e) = git(
         repo,
-        &[
-            "worktree",
-            "move",
-            &next_text,
-            &folder.join("current").to_string_lossy(),
-        ],
+        &["worktree", "move", &next_text, &current.to_string_lossy()],
     ) {
+        if had_old {
+            let back = git(
+                repo,
+                &[
+                    "worktree",
+                    "move",
+                    &old.to_string_lossy(),
+                    &current.to_string_lossy(),
+                ],
+            );
+            if back.is_ok() {
+                if let Some(m) = &old_marker {
+                    let _ = write_json(&folder.join("finished.json"), m);
+                }
+            }
+        }
         remove_part(repo, &folder, "next");
         return Report::Failed(format!(
-            "managed seed: could not put the build in place: {e}"
+            "managed seed: could not put the build in place, old seed kept: {e}"
         ));
     }
     let done = Marker {
@@ -595,6 +671,7 @@ pub fn refresh(
     };
     let _ = write_json(&folder.join("finished.json"), &done);
     let _ = write_json(&folder.join("attempt.json"), &Attempt { at: now, ok: true });
+    remove_part(repo, &folder, "old");
     Report::Built(format!(
         "managed seed: built {} ({})",
         &done.commit[..done.commit.len().min(8)],
@@ -615,7 +692,9 @@ pub fn delete(repo: &Path, root: &Path) {
     if real.parent() != Some(real_root.as_path()) {
         return;
     }
+    wait_for_builds_to_end(repo);
     remove_part(repo, &folder, "next");
+    remove_part(repo, &folder, "old");
     remove_part(repo, &folder, "current");
     for file in [
         "finished.json",
@@ -666,7 +745,8 @@ pub fn run_build(cwd: &Path, commands: &[Vec<String>], cancel: &AtomicBool) -> R
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            // Never piped: nobody reads it here, and a full pipe would stop cargo.
+            .stderr(std::process::Stdio::null())
             // Same as an agent's start: no token, not seen as nested, and the
             // target stays inside the folder.
             .env_remove("SUGENTO_TOKEN")
@@ -677,26 +757,38 @@ pub fn run_build(cwd: &Path, commands: &[Vec<String>], cancel: &AtomicBool) -> R
             .env("GIT_TERMINAL_PROMPT", "0")
             .envs(crate::runner::build_cache::vars(cwd));
         low_priority(&mut command);
-        let mut child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
-        let began = std::time::Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {}
-                Err(e) => return Err(e.to_string()),
-            }
-            if cancel.load(Ordering::Relaxed) || began.elapsed() > BUILD_LIMIT {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("`{}` was stopped", words.join(" ")));
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        };
-        if !status.success() {
-            return Err(format!("`{}` ended with {status}", words.join(" ")));
-        }
+        run_one(command, &words.join(" "), cancel)?;
     }
     Ok(())
+}
+
+/// Runs one prepared command to its end, or stops it when `cancel` is set or
+/// the build limit passes.
+fn run_one(
+    mut command: std::process::Command,
+    label: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut child = command.spawn().map_err(|e| format!("{label}: {e}"))?;
+    let began = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if cancel.load(Ordering::Relaxed) || began.elapsed() > BUILD_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("`{label}` was stopped"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{label}` ended with {status}"))
+    }
 }
 
 fn low_priority(command: &mut std::process::Command) {
@@ -722,18 +814,14 @@ fn low_priority(command: &mut std::process::Command) {
 /// Starts one try in the background and returns at once. Logs one line.
 pub fn kick(repo: PathBuf, workers: Vec<PathBuf>) {
     let Some(root) = root() else { return };
-    let _ = std::thread::Builder::new()
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    running().push((repo_id(&repo), cancel.clone()));
+    let flag = cancel.clone();
+    let spawned = std::thread::Builder::new()
         .name("managed-seed".to_owned())
         .spawn(move || {
-            let cancel = AtomicBool::new(false);
-            let report = refresh(
-                &repo,
-                &root,
-                &workers,
-                &Machine::real(),
-                &run_build,
-                &cancel,
-            );
+            let report = refresh(&repo, &root, &workers, &Machine::real(), &run_build, &flag);
+            running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
             match report {
                 Report::Skipped(line) | Report::Failed(line) | Report::Built(line) => {
                     eprintln!("sugento: {line}");
@@ -742,6 +830,9 @@ pub fn kick(repo: PathBuf, workers: Vec<PathBuf>) {
                 Report::NotDue => {}
             }
         });
+    if spawned.is_err() {
+        running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &cancel));
+    }
 }
 
 #[cfg(test)]

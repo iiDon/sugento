@@ -83,6 +83,20 @@ const PULSE: Duration = Duration::from_millis(1400);
 const TICK: Duration = Duration::from_millis(33);
 /// About one hour of ticks: how often the app seeds are looked at.
 const HOUR_TICKS: u64 = 109_000;
+/// How many fast ticks one slow tick stands for. While nothing moves on the
+/// screen the app ticks about once a second, and `ticks` still counts in fast
+/// steps, so every timer that counts ticks keeps its length in seconds.
+const SLOW_STEPS: u64 = 30;
+const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
+
+/// Did the count pass a number that is `offset` more than a multiple of
+/// `period` when it went from `before` to `after`? A slow tick jumps over
+/// many counts, so a plain `ticks % period == offset` would miss it.
+fn crossed(before: u64, after: u64, period: u64, offset: u64) -> bool {
+    let upto = |x: u64| (x + period - offset) / period;
+    upto(after) > upto(before)
+}
+
 /// A live process with no turn for this long is closed.
 const LIVE_IDLE: Duration = Duration::from_secs(10 * 60);
 /// At most this many live processes at once.
@@ -352,6 +366,10 @@ fn main() -> iced::Result {
     // Debug builds only: see src/smoke.rs.
     #[cfg(debug_assertions)]
     if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(code) = smoke::mail_once(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
     update::tidy();
@@ -1599,7 +1617,8 @@ impl App {
             Subscription::none()
         };
         Subscription::batch([
-            iced::time::every(TICK).map(|_| Message::Tick),
+            iced::time::every(if self.animating() { TICK } else { SLOW_TICK })
+                .map(|_| Message::Tick),
             iced::window::close_requests().map(|_| Message::Quit),
             escape,
             frames,
@@ -1738,6 +1757,33 @@ impl App {
     /// How far the boards are scrolled sideways.
     pub fn board_x(&self) -> f32 {
         self.board_at.x
+    }
+
+    /// True while something on the screen moves by the tick: a spinner, a
+    /// working card, a flying card or spark, a sliding pane, or the demo.
+    /// Only then the tick is fast; otherwise it is slow.
+    fn animating(&self) -> bool {
+        self.demo
+            || self.ticks < 3
+            || self.sliding()
+            || !self.pulses.is_empty()
+            || !self.births.is_empty()
+            || !self.ghosts.is_empty()
+            || !self.moved.is_empty()
+            || self.motion.moving()
+            || self.checking
+            || self.check_result_at.is_some()
+            || self
+                .tools
+                .iter()
+                .any(|t| t.state == setup::ToolState::Checking)
+            || self.card_motion()
+            || self.state.projects.iter().any(|project| {
+                project.agents.iter().any(|agent| agent.busy)
+                    || project.cards.iter().any(|card| {
+                        card.review.running || matches!(card.kind, Kind::Working | Kind::InReview)
+                    })
+            })
     }
 
     /// True while a side pane or the repo list is still sliding.
@@ -2705,7 +2751,9 @@ impl App {
         }
         match message {
             Message::Tick => {
-                if !self.lives.is_empty() && self.ticks.is_multiple_of(30) {
+                let step = if self.animating() { 1 } else { SLOW_STEPS };
+                let before = self.ticks;
+                if !self.lives.is_empty() && (before..before + step).any(|n| n.is_multiple_of(30)) {
                     close_idle_lives(
                         &mut self.lives,
                         &mut self.ending,
@@ -2714,12 +2762,16 @@ impl App {
                         usize::MAX,
                     );
                 }
-                self.phase = (self.phase + 0.01) % 1.0;
-                self.ticks += 1;
-                if !self.demo && self.ticks.is_multiple_of(HOUR_TICKS) {
+                self.phase = (self.phase + 0.01 * step as f32) % 1.0;
+                self.ticks += step;
+                let ticks = self.ticks;
+                if crossed(before, ticks, HOUR_TICKS, 0) && !self.demo {
                     self.kick_managed_seeds();
                 }
                 self.grow_bars();
+                // Timers that fall in the same (slow) tick all run: their
+                // tasks are batched, none returns early and drops the rest.
+                let mut tasks = Vec::new();
                 self.tick_steps();
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
                 if self
@@ -2746,33 +2798,35 @@ impl App {
                     demo::sync(&mut self.state.projects[0]);
                 }
                 // Some card states depend on time passing, so look again now and then.
-                if self.ticks.is_multiple_of(60) && !self.demo {
+                if crossed(before, ticks, 60, 0) && !self.demo {
                     for project in &mut self.state.projects {
                         project.refresh_cards();
                     }
                 }
-                if self.ticks.is_multiple_of(60) && !self.demo {
+                if crossed(before, ticks, 60, 0) && !self.demo {
                     self.progress_reports();
                 }
                 self.watch_cards();
-                self.strip
-                    .tick(self.ticks, &self.state.projects, self.state.current);
+                self.strip.tick(
+                    crossed(before, ticks, 15, 0),
+                    &self.state.projects,
+                    self.state.current,
+                );
                 // About once a second: retries after a limit, and the watchdog.
-                if self.ticks % 30 == 7 && !self.demo {
-                    let task = self.resume_tick();
-                    if task.units() > 0 {
-                        return task;
-                    }
+                if crossed(before, ticks, 30, 7) && !self.demo {
+                    tasks.push(self.resume_tick());
                 }
                 // About twice a minute: are the cards' folders still there?
-                if self.ticks % 900 == 45 && !self.demo && !self.looking {
-                    return self.look_at_folders();
+                if crossed(before, ticks, 900, 45) && !self.demo && !self.looking {
+                    tasks.push(self.look_at_folders());
                 }
-                if self.ticks == 2 {
+                if before < 2 && ticks >= 2 {
                     // Colour the window's title bar like the app.
-                    return iced::window::latest()
-                        .and_then(|id| iced::window::run(id, tint_title_bar))
-                        .map(|()| Message::Frame);
+                    tasks.push(
+                        iced::window::latest()
+                            .and_then(|id| iced::window::run(id, tint_title_bar))
+                            .map(|()| Message::Frame),
+                    );
                 }
                 let key = Some((
                     self.state.current,
@@ -2786,46 +2840,47 @@ impl App {
                 // `--demo --fit` presses the Fit button by itself once the
                 // window has settled (used for recordings).
                 if self.demo
-                    && (self.ticks == 60 || self.ticks == 270)
+                    && (before + 1..=ticks).any(|n| n == 60 || n == 270)
                     && std::env::args().any(|arg| arg == "--fit")
                 {
-                    return self.update(Message::FitBoard);
+                    tasks.push(self.update(Message::FitBoard));
                 }
                 if key != self.view_key {
                     self.view_key = key;
                     self.board_at = self.home();
-                    return iced::widget::operation::scroll_to(BOARD, self.home());
+                    tasks.push(iced::widget::operation::scroll_to(BOARD, self.home()));
                 }
                 // A queued task may be free to start, say after a restart or
                 // when the user allows more workers.
-                if self.ticks % 60 == 30
+                if crossed(before, ticks, 60, 30)
                     && !self.demo
                     && let Some(pi) = (0..self.state.projects.len())
                         .find(|pi| !queue::ready(&self.state.projects[*pi]).is_empty())
                 {
-                    return self.after_change(pi);
+                    tasks.push(self.after_change(pi));
                 }
                 // Look for a newer release soon after the start, and then
                 // every six hours.
-                if self.ticks % 650_000 == 90 {
-                    return Task::perform(
+                if crossed(before, ticks, 650_000, 90) {
+                    tasks.push(Task::perform(
                         async {
                             tokio::task::spawn_blocking(update::check)
                                 .await
                                 .unwrap_or_else(|_| Err("The check stopped.".to_owned()))
                         },
                         Message::UpdateFound,
-                    );
+                    ));
                 }
                 // Read the subscriptions' usage soon after the start, and
                 // then every five minutes.
-                if self.ticks % 9000 == 45 && !self.demo && self.state.show_usage {
-                    return Task::perform(usage::fetch(), Message::Usage);
+                if crossed(before, ticks, 9000, 45) && !self.demo && self.state.show_usage {
+                    tasks.push(Task::perform(usage::fetch(), Message::Usage));
                 }
-                if self.ticks.is_multiple_of(self.poll_ticks()) && !self.demo {
-                    return Task::batch([self.poll_all(), self.heartbeat()]);
+                if crossed(before, ticks, self.poll_ticks(), 0) && !self.demo {
+                    tasks.push(self.poll_all());
+                    tasks.push(self.heartbeat());
                 }
-                Task::none()
+                Task::batch(tasks)
             }
             Message::Focus(repo) => {
                 self.focus = repo;
@@ -3468,6 +3523,8 @@ impl App {
                     }
                 });
                 if let (Some(path), Some(root)) = (path, managed_seed::root()) {
+                    // Stops a running build first; it can never put the seed back.
+                    managed_seed::switch_off(&path);
                     std::thread::spawn(move || managed_seed::delete(&path, &root));
                 }
                 task
@@ -9815,6 +9872,36 @@ pub(crate) mod tests {
         let _ = app.pump(0, Some(id));
         assert!(!app.turns.contains_key(&(0, id)));
         assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        let ending = app.ending_of(0, id);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+    }
+
+    #[test]
+    fn mail_from_an_agent_wakes_an_idle_agent_but_never_a_stopped_one() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        app.demo = false;
+        // Idle: mail from a lead starts its turn, nobody polls.
+        app.state.projects[0].deliver(id, "lead", "report");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, id)), "mail did not wake it");
+        let _ = app.update(Message::Stop(id));
+        // Stopped by the user: mail from another agent does not lift it.
+        app.state.projects[0].deliver(id, "lead", "more");
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        // The user's own word does.
+        resume::user_wrote(app.state.projects[0].agent_mut(id).unwrap());
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, id)));
+        let _ = app.update(Message::Stop(id));
         let ending = app.ending_of(0, id);
         runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
     }

@@ -562,3 +562,146 @@ fn a_new_worker_is_seeded_from_the_finished_app_seed_and_never_into_the_seed() {
     assert!(lines.iter().any(|l| l.contains("skipped")), "{lines:?}");
     assert_eq!(fs::read_dir(&current).unwrap().count(), before);
 }
+
+// ---- review fixes -------------------------------------------------------
+
+#[test]
+fn a_child_that_writes_a_lot_to_stderr_does_not_hang() {
+    // More than any pipe holds (64 KB on Linux, 4 KB on Windows).
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = std::process::Command::new("cmd");
+        c.args([
+            "/C",
+            "for /L %i in (1,1,3000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 1>&2",
+        ]);
+        c
+    };
+    #[cfg(unix)]
+    let mut command = {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "head -c 300000 /dev/zero | tr '\\0' x >&2"]);
+        c
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let watchdog = cancel.clone();
+    let guard = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(60));
+        watchdog.store(true, Ordering::Relaxed);
+    });
+    let began = std::time::Instant::now();
+    assert_eq!(run_one(command, "noisy", &cancel), Ok(()));
+    assert!(
+        !cancel.load(Ordering::Relaxed),
+        "it hung until the watchdog"
+    );
+    assert!(began.elapsed() < Duration::from_secs(50));
+    drop(guard);
+}
+
+#[test]
+fn a_link_at_next_or_current_never_removes_a_worker_folder() {
+    let _turn = turn();
+    let (t, repo, seeds) = layout("link-delete");
+    let worker = t.0.join(".sugento-worktrees/w-live");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &worker.to_string_lossy(),
+        ],
+    );
+    fs::write(worker.join("unsaved.txt"), "work").unwrap();
+    let folder = seed_folder(&seeds, &repo);
+    fs::create_dir_all(&folder).unwrap();
+    for name in ["next", "current", "old"] {
+        if !link(&folder.join(name), &worker) {
+            return; // links are not allowed on this machine
+        }
+        remove_part(&repo, &folder, name);
+        assert!(
+            worker.join("unsaved.txt").is_file(),
+            "{name}: worker work was deleted"
+        );
+        assert!(git(&repo, &["worktree", "list", "--porcelain"]).contains("w-live"));
+        assert!(
+            std::fs::symlink_metadata(folder.join(name)).is_err(),
+            "{name}: link stays"
+        );
+    }
+    // A full build with a link planted at `next`, then a switch-off delete
+    // with one at `current`.
+    assert!(link(&folder.join("next"), &worker));
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    assert!(worker.join("unsaved.txt").is_file());
+    fs::remove_dir_all(folder.join("current")).unwrap_or(());
+    let _ = git(&repo, &["worktree", "prune"]);
+    assert!(link(&folder.join("current"), &worker));
+    delete(&repo, &seeds);
+    assert!(worker.join("unsaved.txt").is_file());
+}
+
+#[test]
+fn switching_off_stops_a_build_and_it_never_puts_the_seed_back() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("off");
+    let flag = AtomicBool::new(false);
+    // The user switches off while the build runs.
+    let build = |cwd: &Path, c: &[Vec<String>], cancel: &AtomicBool| {
+        fake(cwd, c, cancel).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    };
+    let report = refresh(&repo, &seeds, &[], &machine(), &build, &flag);
+    assert!(matches!(report, Report::Failed(_)), "{report:?}");
+    let folder = seed_folder(&seeds, &repo);
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+    assert!(!folder.join("current").exists() && !folder.join("next").exists());
+    // The registry: a running build of the repo gets its flag set.
+    let mine = std::sync::Arc::new(AtomicBool::new(false));
+    running().push((repo_id(&repo), mine.clone()));
+    switch_off(&repo);
+    assert!(mine.load(Ordering::Relaxed));
+    running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &mine));
+}
+
+#[test]
+fn a_swap_that_fails_keeps_the_old_seed() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("swap");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    let old = finished_source(&repo, &seeds, &[]).unwrap().1;
+    commit_more(&repo, 1, "lock two\n");
+    fn later() -> u64 {
+        5_000_000 + MIN_GAP + 1
+    }
+    let m = Machine {
+        now: later,
+        ..machine()
+    };
+    // The new build breaks its own folder, so it cannot be moved in.
+    let sabotage = |cwd: &Path, c: &[Vec<String>], cancel: &AtomicBool| {
+        fake(cwd, c, cancel).unwrap();
+        fs::remove_file(cwd.join(".git")).unwrap();
+        Ok(())
+    };
+    let report = go(&repo, &seeds, &m, &sabotage);
+    assert!(matches!(report, Report::Failed(_)), "{report:?}");
+    let (current, marker) = finished_source(&repo, &seeds, &[]).expect("the old seed is lost");
+    assert_eq!(marker, old);
+    assert!(current.join("target/built.txt").is_file());
+    assert!(!seed_folder(&seeds, &repo).join("old").exists());
+}

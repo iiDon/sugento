@@ -163,9 +163,9 @@ impl Watch {
     }
 
     /// Looks if something happened, and twice a second for what time alone
-    /// changes.
-    pub fn tick(&mut self, ticks: u64, projects: &[Project], current: Option<usize>) {
-        if self.stale || self.built.is_none() || ticks.is_multiple_of(15) {
+    /// changes (`due` says that half a second has passed).
+    pub fn tick(&mut self, due: bool, projects: &[Project], current: Option<usize>) {
+        if self.stale || self.built.is_none() || due {
             self.look(projects, current);
         }
     }
