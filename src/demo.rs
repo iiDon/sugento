@@ -383,6 +383,7 @@ pub fn state() -> State {
         reviewer_spec: None,
         full_access: false,
         sugento_tools_only: false,
+        live_session: false,
         next_id: 0,
         last_mail: 0,
         max_running: 5,

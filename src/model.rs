@@ -745,6 +745,10 @@ pub struct Project {
     /// The orchestrator and the leads never get anything else.
     #[serde(default)]
     pub sugento_tools_only: bool,
+    /// Keep one Claude process open per agent instead of starting one for
+    /// every message (#111). Off unless the user turns it on.
+    #[serde(default)]
+    pub live_session: bool,
     pub next_id: u64,
     /// The last mail id given out. Not `next_id`, which numbers the cards.
     #[serde(default)]
@@ -1604,6 +1608,7 @@ mod lane_tests {
             reviewer_spec: None,
             full_access: false,
             sugento_tools_only: false,
+            live_session: false,
             next_id: 0,
             last_mail: 0,
             max_running: 5,

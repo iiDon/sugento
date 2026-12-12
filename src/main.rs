@@ -39,6 +39,7 @@ mod roles;
 mod runner;
 mod safe_git;
 mod select;
+mod session;
 mod setup;
 #[cfg(debug_assertions)]
 mod smoke;
@@ -475,6 +476,7 @@ pub enum Row {
     Mode,
     Access,
     Tools,
+    Live,
     FixTries,
     Columns,
     Usage,
@@ -505,6 +507,7 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
         Message::SetMode(_) => Row::Mode,
         Message::ToggleAccess => Row::Access,
         Message::ToggleProjectTools => Row::Tools,
+        Message::ToggleLiveSession => Row::Live,
         Message::FixTries(_) => Row::FixTries,
         Message::LaneMove(..)
         | Message::LaneToggle(_)
@@ -596,6 +599,7 @@ pub enum Message {
     ToggleAccess,
     /// Whether workers also get their repo's `.mcp.json`.
     ToggleProjectTools,
+    ToggleLiveSession,
     /// The user's yes to a repo's `.mcp.json`: the repo folder and SHA-256.
     ApproveMcp(PathBuf, String),
     /// The repo's `.claude` skills, commands and agents: path and each file's SHA-256.
@@ -951,6 +955,8 @@ pub struct App {
     demo_step: u64,
     /// The turn each busy agent is running.
     turns: HashMap<(usize, AgentId), Turn>,
+    /// The open Claude process of an agent, when live sessions are on.
+    lives: HashMap<(usize, AgentId), session::Live>,
     /// Processes of stopped turns that may not have ended yet.
     ending: Vec<((usize, AgentId), Tree)>,
     /// The app is closing: nothing new is started.
@@ -1077,6 +1083,7 @@ impl App {
             demo_step: 0,
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
+            lives: HashMap::new(),
             ending: Vec::new(),
             closing: false,
             reviews: Default::default(),
@@ -2963,6 +2970,13 @@ impl App {
                 self.claude_asks.clear();
                 self.edit_project(|p| p.sugento_tools_only = !p.sugento_tools_only)
             }
+            Message::ToggleLiveSession => {
+                // The process is fixed at its start: a change closes the ones open.
+                for live in std::mem::take(&mut self.lives).into_values() {
+                    live.close();
+                }
+                self.edit_project(|p| p.live_session = !p.live_session)
+            }
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
@@ -4312,6 +4326,11 @@ impl App {
         {
             resume::user_stopped(agent);
         }
+        // The live process too, also when no turn is running: closed even if
+        // it is idle. The mark is set above; the tree is killed, then stdin.
+        if let Some(live) = self.lives.remove(&(pi, id)) {
+            live.halt();
+        }
         // Without its entry, late output of the turn is ignored.
         if let Some(turn) = self.turns.remove(&(pi, id)) {
             // First, so nothing it calls from here on is carried out.
@@ -4321,6 +4340,15 @@ impl App {
             turn.handle.abort();
             self.ending.retain(|(_, tree)| !tree.gone());
             self.ending.push(((pi, id), turn.tree));
+        }
+    }
+
+    /// The process tree whose CPU shows a turn is alive: the live session's
+    /// when the turn runs in one (the turn's own tree is empty then).
+    pub(crate) fn watched_tree(&self, key: (usize, AgentId), turn: &Turn) -> Tree {
+        match self.lives.get(&key) {
+            Some(live) if !live.is_over() => live.tree(),
+            _ => turn.tree.clone(),
         }
     }
 
@@ -4337,7 +4365,11 @@ impl App {
     /// so no agent counts as stopped by the user.
     fn halt_all(&mut self) {
         self.closing = true;
-        let running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
+        // Idle live processes too: nothing stays open after the app.
+        let mut running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
+        running.extend(self.lives.keys().copied());
+        running.sort_unstable_by_key(|(pi, id)| (*pi, *id));
+        running.dedup();
         for (pi, id) in running {
             self.halt(pi, id, Halt::App);
         }
@@ -4793,7 +4825,44 @@ impl App {
                 .map(|(_, tree)| tree.clone())
                 .collect();
             let run_tree = tree.clone();
-            let events = runner::tree::after(earlier, move || runner::run(request, run_tree));
+            // A live session only when switched on, for Claude, and when this
+            // turn can use the open process; otherwise the usual per-turn
+            // runner, which is also the fallback for any error.
+            let live = if project.live_session
+                && request.provider == Provider::Claude
+                && request.mcp.is_none()
+                && earlier.is_empty()
+            {
+                match self.lives.get(&(pi, id)) {
+                    Some(open) if open.fits(&request) => Some(open.clone()),
+                    stale => {
+                        if stale.is_some()
+                            && let Some(old) = self.lives.remove(&(pi, id))
+                        {
+                            old.close();
+                        }
+                        let fresh = session::Live::new(&request);
+                        self.lives.insert((pi, id), fresh.clone());
+                        Some(fresh)
+                    }
+                }
+            } else {
+                if let Some(old) = self.lives.remove(&(pi, id)) {
+                    old.close();
+                }
+                None
+            };
+            let allowed = resume::may_start(&project.agents[index]);
+            let events = match live {
+                Some(live) => {
+                    use iced::futures::StreamExt;
+                    session::turn(live, request, allowed, run_tree).boxed()
+                }
+                None => {
+                    use iced::futures::StreamExt;
+                    runner::tree::after(earlier, move || runner::run(request, run_tree)).boxed()
+                }
+            };
             let (task, handle) =
                 Task::run(events, move |event| Message::Run(pi, id, number, event)).abortable();
             project.agents[index].unsent = Some((notes, mail));
@@ -4869,7 +4938,14 @@ impl App {
             }
         }
         match &event {
-            RunEvent::Empty => turn.empty = true,
+            RunEvent::Empty => {
+                turn.empty = true;
+                // The resend must reach a fresh process, not this one that
+                // dropped the prompt. Not a Stop: no mark.
+                if let Some(live) = self.lives.remove(&(pi, id)) {
+                    live.close();
+                }
+            }
             RunEvent::Text(_) | RunEvent::Tool(_) | RunEvent::Row(_) => turn.output = true,
             _ => {}
         }
@@ -5009,6 +5085,11 @@ impl App {
                 agent.activity.clear();
                 let mut text = std::mem::take(&mut agent.turn_text);
                 let failed = error.is_some();
+                // A failed turn closes the live process; the next message
+                // resumes the session. Not a Stop: no mark is set.
+                if failed && let Some(live) = self.lives.remove(&(pi, id)) {
+                    live.close();
+                }
                 let mut broke = None;
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
@@ -6321,6 +6402,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         worker_specs,
         reviewer_spec: None,
         sugento_tools_only: false,
+        live_session: false,
         full_access: form.full_access,
         next_id: 0,
         last_mail: 0,
@@ -8647,6 +8729,50 @@ pub(crate) mod tests {
     fn said_empty_twice(app: &App, id: AgentId) -> bool {
         let agent = app.state.projects[0].agent(id).unwrap();
         agent.transcript.iter().any(|e| e.text == EMPTY_TWICE)
+    }
+
+    fn live_for(app: &App, id: AgentId) -> session::Live {
+        let agent = app.state.projects[0].agent(id).unwrap();
+        session::Live::new(&TurnRequest {
+            provider: Provider::Claude,
+            model: agent.spec.model.clone(),
+            effort: String::new(),
+            cwd: std::env::temp_dir(),
+            session: None,
+            prompt: String::new(),
+            full_access: false,
+            mcp: None,
+            plugins: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn the_heartbeat_reads_the_live_sessions_tree_for_a_live_turn() {
+        let (mut app, id) = resumed_worker();
+        let key = (0, id);
+        let own = app.turns[&key].tree.clone();
+        assert!(app.watched_tree(key, &app.turns[&key]).same(&own));
+        let live = live_for(&app, id);
+        app.lives.insert(key, live.clone());
+        let watched = app.watched_tree(key, &app.turns[&key]);
+        assert!(watched.same(&live.tree()) && !watched.same(&own));
+        // A closed one is not watched: the turn's own tree is.
+        live.close();
+        assert!(app.watched_tree(key, &app.turns[&key]).same(&own));
+    }
+
+    #[test]
+    fn closing_the_app_stops_idle_live_sessions_too() {
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[]);
+        app.turns.clear();
+        let live = live_for(&app, id);
+        app.lives.insert((0, id), live.clone());
+        app.halt_all();
+        assert!(app.lives.is_empty());
+        assert!(live.is_over());
+        // The app's own reason: nobody counts as stopped by the user.
+        assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
     }
 
     #[test]
