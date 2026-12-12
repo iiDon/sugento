@@ -112,6 +112,12 @@ fn load_from(path: &Path, blocked: &AtomicBool, keep: impl Fn(&Path) -> bool) ->
     };
     let state = state.map(|mut state: State| {
         state.projects.iter_mut().for_each(card_tools::upgrade);
+        // A hand-edited or old value never shows outside the stepper's range.
+        for project in &mut state.projects {
+            project.quiet_minutes = project
+                .quiet_minutes
+                .clamp(crate::resume::MIN_QUIET, crate::resume::MAX_QUIET);
+        }
         state.apply_live_default();
         state
     });
@@ -266,6 +272,25 @@ mod tests {
 
     fn load(path: &Path) -> State {
         load_from(path, &AtomicBool::new(false), keep_bad_copy)
+    }
+
+    #[test]
+    fn a_saved_quiet_minutes_value_is_held_to_the_range_on_load() {
+        let folder = temp_folder("quiet");
+        let path = folder.join("state.json");
+        let mut state = crate::demo::state();
+        state.projects[0].quiet_minutes = 5000;
+        save_once(&path, &state);
+        assert_eq!(
+            load(&path).projects[0].quiet_minutes,
+            crate::resume::MAX_QUIET
+        );
+        state.projects[0].quiet_minutes = 0;
+        save_once(&path, &state);
+        assert_eq!(
+            load(&path).projects[0].quiet_minutes,
+            crate::resume::MIN_QUIET
+        );
     }
 
     /// One save, as the first one after a start.

@@ -242,6 +242,17 @@ impl Motion {
         seen.columns = now_shown;
     }
 
+    /// Is a column being born, renamed, removed or moved? Then the board
+    /// needs fast ticks (watch() drops each one when its time is over).
+    pub fn moving(&self) -> bool {
+        self.projects.values().any(|seen| {
+            !seen.born.is_empty()
+                || !seen.renamed.is_empty()
+                || !seen.closing.is_empty()
+                || seen.reordered.is_some()
+        })
+    }
+
     /// The columns to draw: the ones `shown` now, and removed ones that are
     /// still leaving, in their old places.
     pub fn drawn<'a>(

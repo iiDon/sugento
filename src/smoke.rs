@@ -98,3 +98,190 @@ pub fn run(args: &[String]) -> Option<i32> {
     }
     Some(code)
 }
+
+/// `sugento --mail-once <write|read> <tell|mail> <folder>`: a headless check
+/// for a hard kill. `write` saves one tell (or one mail) the way the app does
+/// when a message arrives, prints `stored` and then waits to be killed. `read`
+/// is the next start: it loads the folder, finishes what was cut off, saves
+/// and prints how often the message is there. The folder must be one made for
+/// the test; the real data folder is refused. No agent program is started: the
+/// turns the app plans are dropped, and the search path is emptied.
+#[cfg(debug_assertions)]
+pub fn mail_once(args: &[String]) -> Option<i32> {
+    use crate::runner::RunEvent;
+    use crate::{App, Message};
+    let at = args.iter().position(|a| a == "--mail-once")?;
+    let (Some(phase), Some(kind), Some(home)) = (
+        args.get(at + 1),
+        args.get(at + 2),
+        args.get(at + 3).map(PathBuf::from),
+    ) else {
+        println!("mail-once: error: give write-stored|write-applied|read, tell|mail and a folder");
+        return Some(2);
+    };
+    let home = match checked_folder(&home) {
+        Ok(home) => home,
+        Err(why) => {
+            println!("mail-once: error: {why}");
+            return Some(2);
+        }
+    };
+    // SAFETY: single-threaded start-up, before anything reads them.
+    unsafe {
+        std::env::set_var("SUGENTO_HOME", &home);
+        std::env::set_var("PATH", home.join("no-programs"));
+    }
+    if crate::store::folder().as_deref() != Some(home.as_path()) {
+        println!("mail-once: error: the data folder is not the test folder");
+        return Some(2);
+    }
+    let mut app = App::boot().0;
+    // `tell`: a lead tells the orchestrator. `mail`: the orchestrator tells the
+    // lead. Both go through the sender's outbox, like every action.
+    let tell = kind == "tell";
+    let marker = "once-marker";
+    if phase.starts_with("write") {
+        let mut project = crate::demo::state().projects.remove(0);
+        for agent in &mut project.agents {
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.cwd = Default::default();
+        }
+        let lead = project.lead_of(0)?.id;
+        let chief = project.chief()?.id;
+        let (from, to) = if tell { (lead, chief) } else { (chief, lead) };
+        let to_name = project.agent(to)?.name.clone();
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+        app.state.projects[0].deliver(from, "user", "go");
+        let _ = app.after_change(0);
+        let number = app.turns[&(0, from)].number;
+        let block = format!(
+            "```sugento\n[{{\"do\":\"tell\",\"to\":\"{to_name}\",\"text\":\"{marker}\"}}]\n```"
+        );
+        // The block is read: the action is saved, not yet carried out.
+        let _ = app.update(Message::Run(0, from, number, RunEvent::Text(block)));
+        if phase == "write-applied" {
+            // The turn ends: the action is carried out and cleared in one save.
+            let _ = app.update(Message::Run(
+                0,
+                from,
+                number,
+                RunEvent::Finished { error: None },
+            ));
+        }
+        // What the file holds now: actions still waiting, and chats that have
+        // the message. The two kill points must show different states.
+        let saved = std::fs::read_to_string(home.join("state.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let agents = saved
+            .as_ref()
+            .and_then(|v| v["projects"][0]["agents"].as_array().cloned())
+            .unwrap_or_default();
+        let pending: usize = agents
+            .iter()
+            .map(|a| a["outbox"]["pending"].as_array().map_or(0, Vec::len))
+            .sum();
+        let delivered: usize = agents
+            .iter()
+            .flat_map(|a| a["transcript"].as_array().into_iter().flatten())
+            .filter(|e| e["text"] == marker)
+            .count();
+        println!("stored pending={pending} delivered={delivered}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // Waits for the hard kill.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    let _ = app.restart_cut_turns();
+    let _ = app.after_change(0);
+    let receiver_id = {
+        let project = &app.state.projects[0];
+        if tell {
+            project.chief()?.id
+        } else {
+            project.lead_of(0)?.id
+        }
+    };
+    let count = |app: &App| {
+        let receiver = app.state.projects[0].agent(receiver_id).unwrap();
+        let entries = receiver
+            .transcript
+            .iter()
+            .filter(|e| e.text == marker)
+            .count();
+        let unsent = receiver.unsent.iter().flat_map(|(_, mail)| mail);
+        let waiting = receiver.inbox.iter().chain(unsent);
+        (entries, waiting.filter(|m| m.ends_with(marker)).count())
+    };
+    // The fake agent: if a turn was planned for the receiver, its prompt holds
+    // `unsent`; the tool answers at once, so the prompt is handed over.
+    let (_, in_prompt) = count(&app);
+    let mut handed = 0;
+    if let Some(turn) = app.turns.get(&(0, receiver_id)) {
+        let number = turn.number;
+        let held = app.state.projects[0]
+            .agent(receiver_id)
+            .unwrap()
+            .unsent
+            .clone();
+        handed = held
+            .iter()
+            .flat_map(|(_, mail)| mail)
+            .filter(|m| m.ends_with(marker))
+            .count();
+        let _ = app.update(Message::Run(
+            0,
+            receiver_id,
+            number,
+            RunEvent::Session("fake".to_owned()),
+        ));
+    }
+    let (entries, queued) = count(&app);
+    println!("seen entries={entries} in_prompt={in_prompt} handed={handed} queued={queued}");
+    Some(0)
+}
+
+/// The folder to use, as its real path: a direct child of the real temp folder,
+/// named with the test prefix, not a link, and not one of the app's own data
+/// folders. Checked before anything is made or written there.
+#[cfg(debug_assertions)]
+fn checked_folder(home: &std::path::Path) -> Result<PathBuf, String> {
+    let name = home
+        .file_name()
+        .filter(|n| n.to_string_lossy().starts_with("sugento-mail-once"))
+        .ok_or("the folder name must start with sugento-mail-once")?;
+    let parent = home.parent().ok_or("the folder has no parent")?;
+    let parent = std::fs::canonicalize(parent).map_err(|e| format!("parent: {e}"))?;
+    let temp = std::fs::canonicalize(std::env::temp_dir()).map_err(|e| format!("temp: {e}"))?;
+    if parent != temp {
+        return Err("the folder must be directly in the temp folder".into());
+    }
+    let wanted = parent.join(name);
+    // A link or junction: it may point at a real folder.
+    if let Ok(meta) = std::fs::symlink_metadata(&wanted) {
+        let linked = meta.file_type().is_symlink()
+            || std::fs::canonicalize(&wanted).ok().as_deref() != Some(wanted.as_path());
+        if linked {
+            return Err("the folder is a link".into());
+        }
+    }
+    // The app's own data folders, found without SUGENTO_HOME.
+    let own = dirs::config_dir()
+        .into_iter()
+        .flat_map(|config| ["Sugento", "Sugento-dev"].map(|name| config.join(name)));
+    for real in own {
+        if std::fs::canonicalize(&real).is_ok_and(|real| real == wanted) || real == wanted {
+            return Err("that is the app's real data folder".into());
+        }
+    }
+    std::fs::create_dir_all(&wanted).map_err(|e| format!("create: {e}"))?;
+    // Again after it exists: it must still be itself.
+    match std::fs::canonicalize(&wanted) {
+        Ok(now) if now == wanted => Ok(wanted),
+        _ => Err("the folder resolves somewhere else".into()),
+    }
+}

@@ -48,7 +48,7 @@ fn outcome_color(outcome: Outcome) -> Color {
 
 fn status_color(state: &Status) -> Color {
     match state {
-        Status::NeedsAnswer { .. } => RED,
+        Status::NeedsAnswer { .. } | Status::LostToUser => RED,
         Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
         Status::Ended(outcome) => outcome_color(*outcome),
@@ -1775,12 +1775,16 @@ fn steps_h(item: &Card) -> f32 {
 }
 
 /// One piece of the bar for each step, and "Step 3 of 5: Writing tests".
-fn steps_line<'a>(item: &'a Card, accent: Color) -> El<'a> {
+fn steps_line<'a>(app: &App, item: &'a Card, accent: Color) -> El<'a> {
     let steps = &item.design.steps;
-    let mut bar = Row::new().spacing(z(3.0));
-    for step in steps {
+    let mut bar = Row::new().spacing(z(3.0)).height(z(7.0)).align_y(Center);
+    for (index, step) in steps.iter().enumerate() {
+        // A step just ticked done: its piece grows taller for a moment and
+        // fades from the accent to green.
+        let pop = app.step_pop(item.id, index);
+        let swell = (pop * std::f32::consts::PI).sin();
         let color = match step.state {
-            StepState::Done => GREEN,
+            StepState::Done => crate::style::mix(accent, GREEN, pop),
             StepState::Doing => accent,
             StepState::Failed => RED,
             StepState::Skipped => MUTED,
@@ -1789,12 +1793,12 @@ fn steps_line<'a>(item: &'a Card, accent: Color) -> El<'a> {
         bar = bar.push(
             container(Space::new())
                 .width(Fill)
-                .height(z(4.0))
+                .height(z(4.0 + 3.0 * swell))
                 .style(panel(color, color, 2.0)),
         );
     }
     let now = one_line(card_design::current(steps), 12.0, TEXT);
-    container(column![bar, container(now).width(Fill).height(z(17.0))].spacing(z(6.0)))
+    container(column![bar, container(now).width(Fill).height(z(17.0))].spacing(z(3.0)))
         .padding([0.0, z(12.0)])
         .height(z(STEPS_H))
         .clip(true)
@@ -3616,7 +3620,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         body = body.push(container(line).padding([0.0, z(12.0)]).height(z(LINE_H)));
     }
     if !item.design.steps.is_empty() {
-        body = body.push(steps_line(item, accent));
+        body = body.push(steps_line(app, item, accent));
     }
     if parts_h(item) > 0.0 {
         body = body.push(parts_view(item));
@@ -3811,6 +3815,10 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
             } else {
                 format!("It did not answer its reminders. {boss} acts next; nothing for you to do.")
             },
+            Next::Chat,
+        ),
+        Status::LostToUser => say(
+            "It did not answer its reminders, and nobody else acted. Write to it to wake it, or take the task over.",
             Next::Chat,
         ),
         Status::StoppedByUser => say(
@@ -5735,6 +5743,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 "Team leads check their workers",
                 "Every this many minutes, in the same way. 0 turns it off.",
                 saved_row(settings, Setting::LeadCheck, stepper(project.lead_check_minutes.to_string(), Message::LeadCheck)),
+            ),
+            setting(
+                "Quiet minutes before a worker is nudged",
+                "A worker with an unfinished task that sits idle this long is reminded. A worker that stays lost is passed up, one step per this many minutes: team lead, orchestrator, you. A worker you stopped is never nudged.",
+                saved_row(settings, Setting::QuietMinutes, stepper(project.quiet_minutes.to_string(), Message::QuietMinutes)),
             ),
             setting(
                 "Decisions",
