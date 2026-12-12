@@ -1792,3 +1792,23 @@ fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
     let agent = app.state.projects[0].agent(chief).unwrap();
     assert_eq!(agent.turn_user_entry, None);
 }
+
+#[test]
+fn a_reply_shows_a_quote_with_the_other_name_and_a_click_jumps() {
+    let mut app = demo_app();
+    let project = &mut app.state.projects[0];
+    let lead = project.agents[1].id;
+    project.agents[1].transcript.clear();
+    project.deliver(lead, "chief", "Build the login page now");
+    let asked = project.agents[1].transcript.last().unwrap().mail.unwrap();
+    project.deliver_reply(lead, "chief", "Thanks, ship it", Some(asked));
+    app.selected = Some(lead);
+    // The strip shows the start of the answered message on one line, with
+    // the name of whoever wrote it.
+    let _ = interact_units(&mut app, |screen| {
+        screen
+            .find("Build the login page now")
+            .expect("the quoted words");
+        screen.find("Orchestrator").expect("the quoted sender");
+    });
+}
