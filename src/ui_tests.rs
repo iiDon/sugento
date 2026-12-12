@@ -3685,6 +3685,13 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
     assert_eq!(keys.stops().1, None);
 }
 
+/// The tool check at the start is over; nothing else moves.
+fn settled(app: &mut App) {
+    for tool in &mut app.tools {
+        tool.state = crate::setup::ToolState::Ready("ready".to_owned());
+    }
+}
+
 #[test]
 fn crossed_sees_a_count_that_was_jumped_over() {
     // One step at a time it matches the plain remainder check.
@@ -3709,6 +3716,7 @@ fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
     // An idle app: after the first moments it ticks once a second, and each
     // slow tick still counts a second of fast ticks.
     let mut app = test_app();
+    settled(&mut app);
     for _ in 0..5 {
         let _ = app.update(Message::Tick);
     }
@@ -4667,4 +4675,64 @@ fn a_new_turn_without_a_suggest_clears_the_old_suggestion() {
     assert!(agent.suggestion.is_none());
     let agent = app.state.projects[0].agent(chief).unwrap();
     assert_ne!(crate::ui::chat::suggestion_for(&app, agent), Some("Go on"));
+}
+
+#[test]
+fn the_fast_tick_is_on_only_while_something_moves() {
+    let mut app = test_app();
+    assert!(app.animating(), "the start-up tool check spins");
+    settled(&mut app);
+    app.ticks = 100;
+    assert!(!app.animating());
+    // The update check spinner and its result fade are motion.
+    app.checking = true;
+    assert!(app.animating());
+    app.checking = false;
+    app.check_result_at = Some(std::time::Instant::now());
+    assert!(app.animating());
+    app.check_result_at = None;
+    assert!(!app.animating());
+    // A spark flying on the map is motion until it is gone.
+    app.pulses.push(crate::Pulse {
+        project: 0,
+        lead: 1,
+        down: true,
+        at: std::time::Instant::now(),
+    });
+    assert!(app.animating());
+}
+
+#[test]
+fn mixed_fast_and_slow_ticks_fire_each_timer_exactly_once() {
+    // Switching the rate back and forth never repeats or skips a mark.
+    let steps = [
+        1, 1, SLOW_STEPS, SLOW_STEPS, 1, SLOW_STEPS, 1, 1, 1, SLOW_STEPS,
+    ];
+    let (mut at, mut hits) = (0u64, 0u64);
+    for round in 0..200 {
+        let step = steps[round % steps.len()];
+        if crossed(at, at + step, 30, 7) {
+            hits += 1;
+        }
+        at += step;
+    }
+    // Marks at 7, 37, 67, ... up to `at`.
+    assert_eq!(hits, (at + 23) / 30);
+}
+
+#[test]
+fn a_slow_tick_closes_an_idle_live_process_once() {
+    let rt = crate::session::tests::runtime();
+    let _guard = rt.enter();
+    let mut app = test_app();
+    settled(&mut app);
+    let f = crate::session::tests::token::fixture("slow-idle", 0);
+    f.live
+        .pretend_idle(crate::LIVE_IDLE + std::time::Duration::from_secs(1));
+    app.lives.insert((0, 900), f.live.clone());
+    app.ticks = 100;
+    assert!(!app.animating());
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.ticks, 100 + SLOW_STEPS);
+    assert!(app.lives.is_empty() && f.live.is_over());
 }
