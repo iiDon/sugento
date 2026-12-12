@@ -619,3 +619,58 @@ fn a_safe_mode_project_never_uses_worker_folders() {
     repo.seed_from_workers = false;
     assert!(!Job::for_repo(&repo, true).from_workers);
 }
+
+/// Waits (briefly) until `pred` holds.
+fn soon(pred: impl Fn() -> bool) -> bool {
+    for _ in 0..200 {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    pred()
+}
+
+#[test]
+fn a_failed_copy_is_never_seen_under_the_real_name_and_is_deleted_later() {
+    let (root, repo, _o, _n) = layout("tomb");
+    put(&root.0, ".sugento-worktrees/.seed-tomb-9-9/x", "x", 100);
+    let tree = root.0.join(".sugento-worktrees/w-fresh");
+    // A half-copied folder, as a cut copy leaves it.
+    for i in 0..20 {
+        put(&tree, &format!("target/d/f{i}.txt"), "data", 100);
+    }
+    tomb(&tree, &tree.join("target"));
+    // At once, the real name is gone: the worker never sees half a folder.
+    assert!(!tree.join("target").exists());
+    let worktrees = root.0.join(".sugento-worktrees");
+    // And a worker folder's tomb is never a source.
+    assert!(places(&repo, true).iter().all(|p| {
+        !p.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".seed-tomb-")
+    }));
+    // The leftovers are deleted in the background.
+    let tombs = || {
+        fs::read_dir(&worktrees)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            // `9-9` is the planted one that nobody sweeps in this test.
+            .filter(|n| n.starts_with(".seed-tomb-") && n != ".seed-tomb-9-9")
+            .count()
+    };
+    assert!(soon(|| tombs() == 0), "the tomb was not deleted");
+}
+
+#[test]
+fn tombs_from_an_earlier_run_are_swept() {
+    let (root, repo, _o, _n) = layout("sweep");
+    let worktrees = root.0.join(".sugento-worktrees");
+    put(&worktrees, ".seed-tomb-1-1/x.txt", "x", 100);
+    let tree = worktrees.join("w-fresh");
+    fs::create_dir_all(&tree).unwrap();
+    let _ = run(&repo, &tree, &[("target".to_owned(), true)], false);
+    assert!(soon(|| !worktrees.join(".seed-tomb-1-1").exists()));
+}

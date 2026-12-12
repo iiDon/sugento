@@ -335,6 +335,53 @@ fn copy_tree(
     Ok(())
 }
 
+/// Start of the name of a folder waiting to be deleted.
+const TOMB: &str = ".seed-tomb-";
+
+/// Moves a half-copied `dest` out of the way (a rename is instant) and deletes
+/// it in the background. If the rename is refused the folder is deleted at
+/// once, so a worker never sees a half-seeded folder.
+fn tomb(worktree: &Path, dest: &Path) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let Some(parent) = worktree.parent() else {
+        let _ = std::fs::remove_dir_all(dest);
+        return;
+    };
+    let name = format!(
+        "{TOMB}{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    );
+    let grave = parent.join(name);
+    if std::fs::rename(dest, &grave).is_ok() {
+        std::thread::spawn(move || {
+            let _ = std::fs::remove_dir_all(grave);
+        });
+    } else {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+}
+
+/// Deletes tombs an earlier run left behind (the app closed before the
+/// background delete finished). Runs in the background.
+fn sweep_tombs(worktree: &Path) {
+    let Some(parent) = worktree.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let is_tomb = entry.file_name().to_string_lossy().starts_with(TOMB);
+            if is_tomb && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| !is_link(&m)) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    });
+}
+
 /// True when the folder is missing, or an empty folder.
 fn is_empty_or_missing(dir: &Path) -> bool {
     match std::fs::read_dir(dir) {
@@ -375,7 +422,9 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
         Ok(()) => Outcome::Copied(name, need),
         Err(stop) => {
             // Only what this call made: the folder was missing or empty.
-            let _ = std::fs::remove_dir_all(&dest);
+            // Never seen half-copied under the real name, and never deleted
+            // while the worker waits: renamed away, deleted in the background.
+            tomb(worktree, &dest);
             match stop {
                 Stop::Timeout => skip("it took too long"),
                 Stop::Busy => skip("the source changed while it was copied"),
@@ -395,7 +444,10 @@ pub fn places(repo: &Path, from_workers: bool) -> Vec<PathBuf> {
         && let Ok(entries) = std::fs::read_dir(root)
     {
         for entry in entries.flatten() {
-            if std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+            let tomb = entry.file_name().to_string_lossy().starts_with(TOMB);
+            if !tomb
+                && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && !is_link(&m))
+            {
                 found.push(entry.path());
             }
         }
@@ -445,6 +497,7 @@ pub fn run(
     from_workers: bool,
 ) -> Vec<String> {
     let env = Env::real();
+    sweep_tombs(worktree);
     let places = places(repo, from_workers);
     let mut lines = Vec::new();
     for (rel, is_ignored) in ignored {
