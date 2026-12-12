@@ -478,7 +478,7 @@ fn a_file_rewritten_during_the_copy_drops_the_copy() {
     let mut dropped = false;
     for _ in 0..3000 {
         let _ = fs::remove_dir_all(&to);
-        if copy_tree(&from, &from, &to, &env(), started).is_err() {
+        if copy_tree(&from, &from, &to, &env(), started, None).is_err() {
             dropped = true;
             break;
         }
@@ -1171,4 +1171,17 @@ fn a_skipped_copy_gives_its_share_back() {
     );
     drop(held);
     assert_eq!(*env.budget.lock().unwrap(), 0);
+}
+
+#[test]
+fn written_bytes_leave_the_budget() {
+    let budget: Arc<Mutex<u64>> = Arc::default();
+    let held = reserve(&budget, 6000, || Some(10_000), 1000).unwrap();
+    held.release(4000);
+    assert_eq!(*budget.lock().unwrap(), 2000);
+    // The disk now shows 4000 less free; a second copy of 3000 fits.
+    let second = reserve(&budget, 3000, || Some(6_000), 1000).expect("not counted twice");
+    drop(second);
+    drop(held);
+    assert_eq!(*budget.lock().unwrap(), 0);
 }

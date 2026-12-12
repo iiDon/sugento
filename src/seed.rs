@@ -316,6 +316,7 @@ fn copy_tree(
     to: &Path,
     env: &Env,
     started: SystemTime,
+    held: Option<&Reserved>,
 ) -> Result<(), Stop> {
     std::fs::create_dir_all(to).map_err(|_| Stop::Busy)?;
     let entries = std::fs::read_dir(from).map_err(|_| Stop::Busy)?;
@@ -332,7 +333,7 @@ fn copy_tree(
         }
         let target = to.join(entry.file_name());
         if meta.is_dir() {
-            copy_tree(root, &path, &target, env, started)?;
+            copy_tree(root, &path, &target, env, started, held)?;
         } else if meta.is_file() {
             let time = meta.modified().map_err(|_| Stop::Busy)?;
             if time > started {
@@ -367,6 +368,9 @@ fn copy_tree(
             }
             if !stamped {
                 return Err(Stop::Busy);
+            }
+            if let Some(held) = held {
+                held.release(meta.len());
             }
         }
     }
@@ -495,7 +499,7 @@ pub fn seed_one(
     let need = found.bytes;
     // Copies running together share one budget: what the others are still
     // copying is not free any more, even though the disk does not show it yet.
-    let _reserved = match reserve(&env.budget, need, || (env.free_bytes)(worktree), env.margin) {
+    let reserved = match reserve(&env.budget, need, || (env.free_bytes)(worktree), env.margin) {
         Ok(reserved) => reserved,
         Err(why) => return skip(why),
     };
@@ -504,7 +508,7 @@ pub fn seed_one(
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = copy_tree(&source, &source, &tmp, env, started);
+    let result = copy_tree(&source, &source, &tmp, env, started, Some(&reserved));
     if let Err(stop) = result {
         remove_tmp(folder, &tmp);
         return match stop {
@@ -663,12 +667,22 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 }
 
 /// Holds a share of the free-space budget until dropped.
-struct Reserved(Arc<Mutex<u64>>, u64);
+struct Reserved(Arc<Mutex<u64>>, std::sync::atomic::AtomicU64);
+
+impl Reserved {
+    /// Gives back `bytes` that are now written: the disk's own free-space
+    /// number already shows them, so they must not be counted twice.
+    fn release(&self, bytes: u64) {
+        let give = bytes.min(self.1.load(Ordering::Relaxed));
+        self.1.fetch_sub(give, Ordering::Relaxed);
+        let mut total = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *total = total.saturating_sub(give);
+    }
+}
 
 impl Drop for Reserved {
     fn drop(&mut self) {
-        let mut total = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *total = total.saturating_sub(self.1);
+        self.release(u64::MAX);
     }
 }
 
@@ -690,7 +704,7 @@ fn reserve(
         return Err("the disk would be left with too little free space");
     }
     *total = total.saturating_add(need);
-    Ok(Reserved(budget.clone(), need))
+    Ok(Reserved(budget.clone(), need.into()))
 }
 
 /// The whole job for a new worker folder: checks each folder, copies, and
