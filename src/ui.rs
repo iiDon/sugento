@@ -1471,7 +1471,7 @@ const LIFE_H: f32 = 20.0;
 /// A card with steps is taller by its progress part; a card still on its
 /// way, by its sign of life.
 fn card_h(item: &Card) -> f32 {
-    CARD_H + steps_h(item) + life_h(item)
+    CARD_H + steps_h(item) + parts_h(item) + life_h(item)
 }
 
 fn life_h(item: &Card) -> f32 {
@@ -1530,6 +1530,66 @@ fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
     .height(z(LIFE_H))
     .clip(true)
     .into()
+}
+
+/// Height of one row of fields or links on a card, and of the badges row.
+const PART_ROW_H: f32 = 17.0;
+const BADGES_H: f32 = 26.0;
+
+/// The part of a card that shows what its agent put there: badges, fields
+/// and links.
+fn parts_h(item: &Card) -> f32 {
+    let d = &item.design;
+    let badges = if d.badges.is_empty() { 0.0 } else { BADGES_H };
+    badges + PART_ROW_H * (d.fields.len() + d.links.len()) as f32
+}
+
+/// Badges as small tags, a label and its value for each field, and each link
+/// with its host. A link opens only when the user clicks it.
+fn parts_view<'a>(item: &'a Card) -> El<'a> {
+    let d = &item.design;
+    let mut part = Column::new();
+    if !d.badges.is_empty() {
+        let mut tags = Row::new().spacing(z(4.0)).align_y(Center);
+        for badge in &d.badges {
+            let color = match badge.tone {
+                card_design::Tone::Info => BLUE,
+                card_design::Tone::Good => GREEN,
+                card_design::Tone::Warn => ORANGE,
+                card_design::Tone::Bad => RED,
+            };
+            tags = tags.push(pill(badge.text.clone(), color));
+        }
+        part = part.push(container(tags).height(z(BADGES_H)).clip(true));
+    }
+    for field in &d.fields {
+        let line = row![
+            text(format!("{}:", field.label))
+                .size(z(SMALL))
+                .color(MUTED)
+                .wrapping(text::Wrapping::None),
+            container(one_line(field.value.clone(), SMALL, TEXT)).width(Fill),
+        ]
+        .spacing(z(5.0));
+        part = part.push(container(line).height(z(PART_ROW_H)).clip(true));
+    }
+    for (index, link) in d.links.iter().enumerate() {
+        let host = card_design::link_host(&link.url).unwrap_or_default();
+        let words = format!("{} ({host})", link.label);
+        part = part.push(
+            button(one_line(words, SMALL, BLUE))
+                .padding(z(0.0))
+                .height(z(PART_ROW_H))
+                .width(Fill)
+                .style(button::text)
+                .on_press(Message::OpenLink(item.id, index)),
+        );
+    }
+    container(part)
+        .padding([0.0, z(12.0)])
+        .height(z(parts_h(item)))
+        .clip(true)
+        .into()
 }
 
 fn steps_h(item: &Card) -> f32 {
@@ -3322,6 +3382,9 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let mut body = column![container(top).padding(z(12.0)).height(Fill).clip(true)];
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(item, accent));
+    }
+    if parts_h(item) > 0.0 {
+        body = body.push(parts_view(item));
     }
     if !item.is_over() {
         body = body.push(life_line(project, item));

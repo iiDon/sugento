@@ -749,6 +749,9 @@ pub enum Message {
     SetProfile(model::Profile),
     /// Open a web page in the user's browser.
     Open(String),
+    /// A link of an agent's card (card id, place in its list), clicked by
+    /// the user.
+    OpenLink(u64, usize),
     SelectAgent(AgentId),
     /// Show one thread of the orchestrator chat.
     OpenThread(model::Thread),
@@ -2750,26 +2753,26 @@ impl App {
                 }
                 Task::none()
             }
+            Message::OpenLink(card, index) => {
+                // The address is read from the saved card and checked again;
+                // only a click gets here.
+                let url = self
+                    .project()
+                    .and_then(|p| p.cards.iter().find(|c| c.id == card))
+                    .and_then(|c| c.design.links.get(index))
+                    .and_then(|l| card_design::https_url(&l.url));
+                if let Some(url) = url
+                    && !open_in_browser(&url)
+                {
+                    self.notice = Some("Could not open the browser.".to_owned());
+                }
+                Task::none()
+            }
             Message::Open(url) => {
                 // Only pages on GitHub are ever opened, and the address is
                 // built by the app, never taken from an agent.
-                if url.starts_with("https://github.com/") {
-                    let mut command = if cfg!(windows) {
-                        let mut shell = std::process::Command::new("cmd");
-                        shell.args(["/C", "start", "", &url]);
-                        shell
-                    } else if cfg!(target_os = "macos") {
-                        let mut open = std::process::Command::new("open");
-                        open.arg(&url);
-                        open
-                    } else {
-                        let mut open = std::process::Command::new("xdg-open");
-                        open.arg(&url);
-                        open
-                    };
-                    if command.spawn().is_err() {
-                        self.notice = Some("Could not open the browser.".to_owned());
-                    }
+                if url.starts_with("https://github.com/") && !open_in_browser(&url) {
+                    self.notice = Some("Could not open the browser.".to_owned());
                 }
                 Task::none()
             }
@@ -5173,7 +5176,11 @@ impl App {
             Action::RequestReview { card } => {
                 return Ok(Applied(Some(self.request_review(pi, from, card)?)));
             }
-            action @ (Action::SetSteps { .. } | Action::UpdateStep { .. }) => {
+            action @ (Action::SetSteps { .. }
+            | Action::UpdateStep { .. }
+            | Action::SetBadges { .. }
+            | Action::SetFields { .. }
+            | Action::SetLinks { .. }) => {
                 card_design::apply(project, from, &action)?;
             }
             // A user who does not code must not read "PR" on the board.
@@ -8606,4 +8613,22 @@ pub(crate) mod tests {
         assert!(project.agents.iter().all(|a| a.cwd == new));
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+/// Opens an address in the user's browser. Callers check the address.
+fn open_in_browser(url: &str) -> bool {
+    let mut command = if cfg!(windows) {
+        let mut shell = std::process::Command::new("cmd");
+        shell.args(["/C", "start", "", url]);
+        shell
+    } else if cfg!(target_os = "macos") {
+        let mut open = std::process::Command::new("open");
+        open.arg(url);
+        open
+    } else {
+        let mut open = std::process::Command::new("xdg-open");
+        open.arg(url);
+        open
+    };
+    command.spawn().is_ok()
 }

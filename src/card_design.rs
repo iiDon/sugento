@@ -14,6 +14,14 @@ use crate::{chatlog, metrics, queue, stream};
 pub const MAX_STEPS: usize = 12;
 pub const MAX_WORDS: usize = 6;
 pub const MAX_CHARS: usize = 80;
+pub const MAX_BADGES: usize = 4;
+pub const BADGE_CHARS: usize = 16;
+pub const MAX_FIELDS: usize = 6;
+pub const LABEL_CHARS: usize = 20;
+pub const VALUE_CHARS: usize = 60;
+pub const MAX_LINKS: usize = 4;
+pub const LINK_CHARS: usize = 30;
+pub const URL_CHARS: usize = 300;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -53,12 +61,14 @@ pub enum StepState {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Badge {
     pub text: String,
+    #[serde(default)]
     pub tone: Tone,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Tone {
+    #[default]
     Info,
     Good,
     Warn,
@@ -90,7 +100,14 @@ pub enum Accent {
 
 /// Whether an action only changes the steps on a card.
 pub fn is_step(action: &Action) -> bool {
-    matches!(action, Action::SetSteps { .. } | Action::UpdateStep { .. })
+    matches!(
+        action,
+        Action::SetSteps { .. }
+            | Action::UpdateStep { .. }
+            | Action::SetBadges { .. }
+            | Action::SetFields { .. }
+            | Action::SetLinks { .. }
+    )
 }
 
 /// Does a step action; any other action is left alone.
@@ -100,8 +117,128 @@ pub fn apply(project: &mut Project, from: AgentId, action: &Action) -> Result<()
         Action::UpdateStep { card, index, state } => {
             update_step(project, from, *card, *index, *state)
         }
+        Action::SetBadges { card, badges } => set_badges(project, from, *card, badges),
+        Action::SetFields { card, fields } => set_fields(project, from, *card, fields),
+        Action::SetLinks { card, links } => set_links(project, from, *card, links),
         _ => Ok(()),
     }
+}
+
+/// One text of a card, cleaned, not empty and not longer than `max`.
+fn short(what: &str, text: &str, max: usize) -> Result<String, String> {
+    let text = clean(text);
+    if text.is_empty() {
+        return Err(format!("{what} is empty. Nothing changed."));
+    }
+    if text.chars().count() > max {
+        return Err(format!(
+            "{what} is too long: at most {max} characters. Nothing changed."
+        ));
+    }
+    Ok(text)
+}
+
+fn too_many(what: &str, max: usize, sent: usize) -> String {
+    format!("A card takes at most {max} {what}; you sent {sent}. Nothing changed.")
+}
+
+/// Replaces the badges of a card. An empty list removes them.
+pub fn set_badges(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    badges: &[Badge],
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    if badges.len() > MAX_BADGES {
+        return Err(too_many("badges", MAX_BADGES, badges.len()));
+    }
+    let mut clean_badges = Vec::with_capacity(badges.len());
+    for (i, badge) in badges.iter().enumerate() {
+        let text = short(&format!("Badge {}", i + 1), &badge.text, BADGE_CHARS)?;
+        clean_badges.push(Badge {
+            text,
+            tone: badge.tone,
+        });
+    }
+    card.design.badges = clean_badges;
+    Ok(())
+}
+
+/// Replaces the fields of a card. An empty list removes them.
+pub fn set_fields(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    fields: &[Field],
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    if fields.len() > MAX_FIELDS {
+        return Err(too_many("fields", MAX_FIELDS, fields.len()));
+    }
+    let mut clean_fields = Vec::with_capacity(fields.len());
+    for (i, field) in fields.iter().enumerate() {
+        let n = i + 1;
+        clean_fields.push(Field {
+            label: short(&format!("Label of field {n}"), &field.label, LABEL_CHARS)?,
+            value: short(&format!("Value of field {n}"), &field.value, VALUE_CHARS)?,
+        });
+    }
+    card.design.fields = clean_fields;
+    Ok(())
+}
+
+/// Replaces the links of a card. Only https addresses are kept.
+pub fn set_links(
+    project: &mut Project,
+    from: AgentId,
+    card: Option<u64>,
+    links: &[Link],
+) -> Result<(), String> {
+    let card = card_for(project, from, card)?;
+    if links.len() > MAX_LINKS {
+        return Err(too_many("links", MAX_LINKS, links.len()));
+    }
+    let mut clean_links = Vec::with_capacity(links.len());
+    for (i, link) in links.iter().enumerate() {
+        let n = i + 1;
+        let label = short(&format!("Label of link {n}"), &link.label, LINK_CHARS)?;
+        let url = https_url(&link.url)
+            .ok_or_else(|| format!("Link {n} is not a plain https address. Nothing changed."))?;
+        clean_links.push(Link { label, url });
+    }
+    card.design.links = clean_links;
+    Ok(())
+}
+
+/// The address when it is a plain `https://host/...` one: no spaces or
+/// control characters, no user name or password, a real host.
+pub fn https_url(text: &str) -> Option<String> {
+    let url = text.trim();
+    let rest = url.strip_prefix("https://")?;
+    if url.chars().count() > URL_CHARS
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || invisible(c) || !c.is_ascii())
+    {
+        return None;
+    }
+    let host = link_host(url)?;
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let valid_host = host.split('.').all(|part| {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    (valid_host && !rest[..host_end].contains(['@', '\\'])).then(|| url.to_owned())
+}
+
+/// The host of an https address, which a card shows next to the label so the
+/// label cannot hide where a click goes.
+pub fn link_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    // A port is allowed; show the name without it.
+    let name = rest[..end].split(':').next().unwrap_or_default();
+    (!name.is_empty()).then(|| name.to_ascii_lowercase())
 }
 
 /// Replaces the steps of a card. An empty list removes them.
@@ -600,5 +737,111 @@ mod tests {
         saved["design"] = serde_json::json!({"steps": [{"title": "a"}]});
         let card: Card = serde_json::from_value(saved).unwrap();
         assert_eq!(card.design.steps, [step("a")]);
+        assert!(card.design.badges.is_empty() && card.design.links.is_empty());
+    }
+
+    fn badge(text: &str) -> Badge {
+        Badge {
+            text: text.to_owned(),
+            tone: Tone::Good,
+        }
+    }
+
+    fn link(label: &str, url: &str) -> Link {
+        Link {
+            label: label.to_owned(),
+            url: url.to_owned(),
+        }
+    }
+
+    fn design(project: &Project, card: u64) -> &Design {
+        &project.cards.iter().find(|c| c.id == card).unwrap().design
+    }
+
+    #[test]
+    fn badges_obey_their_limits() {
+        let mut t = team();
+        let p = &mut t.project;
+        let four: Vec<Badge> = (0..4).map(|i| badge(&format!("b{i}"))).collect();
+        assert!(set_badges(p, t.worker, None, &four).is_ok());
+        let five: Vec<Badge> = (0..5).map(|i| badge(&format!("b{i}"))).collect();
+        assert!(set_badges(p, t.worker, None, &five).is_err());
+        assert!(set_badges(p, t.worker, None, &[badge(&"x".repeat(16))]).is_ok());
+        assert!(set_badges(p, t.worker, None, &[badge(&"x".repeat(17))]).is_err());
+        assert!(set_badges(p, t.worker, None, &[badge("  \u{202E} ")]).is_err());
+        // A refused call changes nothing; text is cleaned.
+        set_badges(p, t.worker, None, &[badge("a\u{202E}  b\nc")]).unwrap();
+        assert!(set_badges(p, t.worker, None, &five).is_err());
+        assert_eq!(design(p, t.card).badges, [badge("a b c")]);
+    }
+
+    #[test]
+    fn fields_obey_their_limits() {
+        let mut t = team();
+        let p = &mut t.project;
+        let f = |l: &str, v: &str| Field {
+            label: l.to_owned(),
+            value: v.to_owned(),
+        };
+        let six: Vec<Field> = (0..6).map(|i| f(&format!("l{i}"), "v")).collect();
+        assert!(set_fields(p, t.worker, None, &six).is_ok());
+        let seven: Vec<Field> = (0..7).map(|i| f(&format!("l{i}"), "v")).collect();
+        assert!(set_fields(p, t.worker, None, &seven).is_err());
+        assert!(set_fields(p, t.worker, None, &[f(&"l".repeat(20), &"v".repeat(60))]).is_ok());
+        assert!(set_fields(p, t.worker, None, &[f(&"l".repeat(21), "v")]).is_err());
+        assert!(set_fields(p, t.worker, None, &[f("l", &"v".repeat(61))]).is_err());
+        assert!(set_fields(p, t.worker, None, &[f("", "v")]).is_err());
+        assert_eq!(design(p, t.card).fields.len(), 1);
+    }
+
+    #[test]
+    fn links_obey_their_limits_and_only_https_passes() {
+        let mut t = team();
+        let p = &mut t.project;
+        let ok = link("Docs", "https://example.com/a?b=1#c");
+        assert!(set_links(p, t.worker, None, std::slice::from_ref(&ok)).is_ok());
+        let five = vec![ok.clone(); 5];
+        assert!(set_links(p, t.worker, None, &five).is_err());
+        assert!(set_links(p, t.worker, None, &[link(&"l".repeat(31), "https://a.io")]).is_err());
+        for bad in [
+            "http://example.com",
+            "javascript:alert(1)",
+            "file:///C:/x",
+            "https://",
+            "https://exa mple.com",
+            "https://user:pw@example.com",
+            "https://example.com\\evil",
+            "https://example.com/\u{202E}",
+            "https://ex_ample.com",
+            "ftp://example.com",
+            "",
+        ] {
+            assert!(
+                set_links(p, t.worker, None, &[link("x", bad)]).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(design(p, t.card).links, [ok]);
+        assert_eq!(
+            link_host("https://Example.com:8080/x").as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn only_the_right_agents_change_badges_fields_and_links() {
+        let mut t = team();
+        let p = &mut t.project;
+        let one = [badge("x")];
+        assert!(set_badges(p, t.lead, Some(t.card), &one).is_ok());
+        assert!(set_badges(p, t.chief, Some(t.card), &one).is_ok());
+        let another = p.cards[1].id;
+        let why = set_links(p, t.worker, Some(another), &[]).unwrap_err();
+        assert!(why.contains("own card"), "{why}");
+        assert!(set_fields(p, t.other_lead, Some(t.card), &[]).is_err());
+        assert!(set_badges(p, t.lead, None, &one).is_err());
+        let why = set_badges(p, t.chief, Some(9999), &one).unwrap_err();
+        assert!(why.contains("no card"), "{why}");
+        assert!(set_badges(p, 9999, Some(t.card), &one).is_err());
     }
 }

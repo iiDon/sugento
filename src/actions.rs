@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::card_design::{Step, StepState};
+use crate::card_design::{Badge, Field, Link, Step, StepState};
 use crate::card_tools::Outcome;
 use crate::column_actions::Spec;
 
@@ -147,6 +147,24 @@ pub enum Action {
         index: usize,
         state: StepState,
     },
+    /// Up to 4 short badges on a task card. A worker may leave out `card`.
+    SetBadges {
+        #[serde(default)]
+        card: Option<u64>,
+        badges: Vec<Badge>,
+    },
+    /// Up to 6 label and value rows on a task card.
+    SetFields {
+        #[serde(default)]
+        card: Option<u64>,
+        fields: Vec<Field>,
+    },
+    /// Up to 4 https links on a task card.
+    SetLinks {
+        #[serde(default)]
+        card: Option<u64>,
+        links: Vec<Link>,
+    },
 }
 
 /// What an action did, as a short chip under the reply.
@@ -176,6 +194,9 @@ fn label(action: &Action) -> String {
         Action::RequestReview { card } => format!("asked for a review of card {card}"),
         Action::SetSteps { .. } => "set steps".into(),
         Action::UpdateStep { index, .. } => format!("updated step {index}"),
+        Action::SetBadges { .. } => "set badges".into(),
+        Action::SetFields { .. } => "set fields".into(),
+        Action::SetLinks { .. } => "set links".into(),
     }
 }
 

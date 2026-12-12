@@ -17,6 +17,9 @@ Actions:
 - {"do":"report","text":"..."}  send an important report to the one you report to
 - {"do":"ask_user","text":"..."}  a decision only the human can make; add "options":["...","..."] to offer fixed answers
 - {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed)
+- {"do":"set_badges","badges":[{"text":"...","tone":"info"}]}  up to 4 badges of 16 characters on a task card; tone: info, good, warn or bad; leads and the orchestrator add "card":N
+- {"do":"set_fields","fields":[{"label":"...","value":"..."}]}  up to 6 rows on a task card (label 20, value 60 characters)
+- {"do":"set_links","links":[{"label":"...","url":"https://..."}]}  up to 4 https links on a task card (label 30 characters); the user opens them
 
 Rules:
 - Messages reach you as `[from <address>] text`.

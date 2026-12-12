@@ -114,7 +114,10 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "request_review",
             "suggest_column",
             "set_steps",
-            "update_step"
+            "update_step",
+            "set_badges",
+            "set_fields",
+            "set_links"
         ]
     );
 
@@ -243,6 +246,9 @@ fn the_who_may_call_table() {
         (Tool::SuggestColumn, false, true, false),
         (Tool::SetSteps, true, true, true),
         (Tool::UpdateStep, true, true, true),
+        (Tool::SetBadges, true, true, true),
+        (Tool::SetFields, true, true, true),
+        (Tool::SetLinks, true, true, true),
         (Tool::AddRepo, true, false, false),
     ];
     assert_eq!(rows.len(), Tool::ALL.len());

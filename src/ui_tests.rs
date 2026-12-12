@@ -1792,3 +1792,69 @@ fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
     let agent = app.state.projects[0].agent(chief).unwrap();
     assert_eq!(agent.turn_user_entry, None);
 }
+
+/// A card shows the badges, fields and links its agent set, and a link only
+/// asks to open when clicked. Saves snapshots when SUGENTO_EVIDENCE names a
+/// folder.
+#[test]
+fn card_parts_show_and_a_link_opens_only_on_click() {
+    use crate::card_design::{Badge, Field, Link, Tone};
+    let mut app = demo_app();
+    let card = app.state.projects[0].cards[0].id;
+    app.state.projects[0].cards[0].design.badges = vec![
+        Badge {
+            text: "Tests pass".into(),
+            tone: Tone::Good,
+        },
+        Badge {
+            text: "Needs review".into(),
+            tone: Tone::Warn,
+        },
+    ];
+    app.state.projects[0].cards[0].design.fields = vec![Field {
+        label: "Branch".into(),
+        value: "card-badges-161".into(),
+    }];
+    app.state.projects[0].cards[0].design.links = vec![Link {
+        label: "Pull request".into(),
+        url: "https://example.com/pr/1".into(),
+    }];
+    for (name, width, height) in [
+        ("card-parts-wide", 1600.0, 1100.0),
+        ("card-parts-normal", 2600.0, 1400.0),
+        ("card-parts-narrow", 2000.0, 1100.0),
+    ] {
+        let size = iced::Size::new(width, height);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        assert!(screen.find("Tests pass").is_ok());
+        assert!(screen.find("Branch:").is_ok());
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+            snap.matches_image(std::path::Path::new(&dir).join(name))
+                .expect("save the image");
+        }
+        if width == 2600.0 {
+            assert!(screen.find("Pull request (example.com)").is_ok());
+            // Looking at the card opens nothing.
+            assert!(
+                !screen
+                    .into_messages()
+                    .any(|m| matches!(m, Message::OpenLink(..)))
+            );
+        }
+    }
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(2600.0, 1400.0),
+        app.view(),
+    );
+    screen
+        .click("Pull request (example.com)")
+        .expect("click the link");
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::OpenLink(c, 0) if *c == card))
+    );
+}

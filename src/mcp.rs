@@ -329,12 +329,15 @@ pub enum Tool {
     /// The steps on a task card.
     SetSteps,
     UpdateStep,
+    SetBadges,
+    SetFields,
+    SetLinks,
     /// Orchestrator only: make a new repo.
     AddRepo,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 21] = [
+    pub const ALL: [Tool; 24] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -355,6 +358,9 @@ impl Tool {
         Tool::SuggestColumn,
         Tool::SetSteps,
         Tool::UpdateStep,
+        Tool::SetBadges,
+        Tool::SetFields,
+        Tool::SetLinks,
         Tool::AddRepo,
     ];
 
@@ -380,6 +386,9 @@ impl Tool {
             Tool::SuggestColumn => "suggest_column",
             Tool::SetSteps => "set_steps",
             Tool::UpdateStep => "update_step",
+            Tool::SetBadges => "set_badges",
+            Tool::SetFields => "set_fields",
+            Tool::SetLinks => "set_links",
             Tool::AddRepo => "add_repo",
         }
     }
@@ -410,6 +419,9 @@ impl Tool {
             Tool::SuggestColumn => Some(Verb::SuggestColumn),
             Tool::SetSteps => Some(Verb::SetSteps),
             Tool::UpdateStep => Some(Verb::UpdateStep),
+            Tool::SetBadges => Some(Verb::SetBadges),
+            Tool::SetFields => Some(Verb::SetFields),
+            Tool::SetLinks => Some(Verb::SetLinks),
             Tool::AddRepo => Some(Verb::AddRepo),
         }
     }
@@ -583,6 +595,42 @@ impl Tool {
                     "state": step_state(),
                 }),
                 json!(["index", "state"]),
+            ),
+            Tool::SetBadges => (
+                "Set up to 4 badges (16 characters each) shown on a task card. A worker may leave out `card`.",
+                json!({
+                    "card": {"type": "integer"},
+                    "badges": {"type": "array", "maxItems": 4, "items": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}, "tone": {"type": "string", "enum": ["info", "good", "warn", "bad"]}},
+                        "required": ["text"],
+                    }},
+                }),
+                json!(["badges"]),
+            ),
+            Tool::SetFields => (
+                "Set up to 6 label and value rows (label 20, value 60 characters) shown on a task card. A worker may leave out `card`.",
+                json!({
+                    "card": {"type": "integer"},
+                    "fields": {"type": "array", "maxItems": 6, "items": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}, "value": {"type": "string"}},
+                        "required": ["label", "value"],
+                    }},
+                }),
+                json!(["fields"]),
+            ),
+            Tool::SetLinks => (
+                "Set up to 4 links (label 30 characters, https addresses only) shown on a task card. A worker may leave out `card`.",
+                json!({
+                    "card": {"type": "integer"},
+                    "links": {"type": "array", "maxItems": 4, "items": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}, "url": {"type": "string"}},
+                        "required": ["label", "url"],
+                    }},
+                }),
+                json!(["links"]),
             ),
             Tool::AddRepo => (
                 "Make a new repo and add it to the project. The user may be asked first.",
