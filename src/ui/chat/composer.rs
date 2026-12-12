@@ -266,8 +266,11 @@ pub fn suggestion_for<'a>(app: &App, agent: &'a Agent) -> Option<&'a str> {
     if !app.input.is_empty() || !app.images.is_empty() || question::pending(agent).is_some() {
         return None;
     }
-    if let Some((thread, words)) = &agent.suggestion {
-        return (*thread == app.open_thread()).then_some(words.as_str());
+    // A suggestion for another thread is not shown here; the fallback is.
+    if let Some((thread, words)) = &agent.suggestion
+        && *thread == app.open_thread()
+    {
+        return Some(words.as_str());
     }
     let waiting = app
         .project()

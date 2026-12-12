@@ -3910,6 +3910,12 @@ fn a_suggestion_shows_only_in_its_own_thread_and_dies_on_send_hold_or_a_new_turn
         crate::ui::chat::suggestion_for(&app, agent),
         Some("About the card")
     );
+    // The other thread's suggestion does not hide the board fallback.
+    let agent = app.state.projects[0].agent(id).unwrap();
+    assert_eq!(
+        crate::ui::chat::suggestion_for(&app, agent),
+        Some("What needs me?")
+    );
     suggest(&mut app, id, model::Thread::General, "Go on");
     let agent = app.state.projects[0].agent(id).unwrap();
     assert_eq!(crate::ui::chat::suggestion_for(&app, agent), Some("Go on"));
