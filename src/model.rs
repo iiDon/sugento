@@ -715,6 +715,12 @@ pub struct Repo {
     /// said yes to. Any difference (changed, added, removed) asks again.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub claude_approved: std::collections::BTreeMap<String, String>,
+    /// The GitHub repo, `owner/name`, that every `gh` call for this repo is
+    /// pinned to. Recorded by the app (from the remote the first time it saw
+    /// the repo, or when it made the repo); never read from the repo's config
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
 }
 
 /// A column a lead asked the orchestrator for.

@@ -3116,6 +3116,258 @@ fn ended_cards_images() {
     }
 }
 
+// ---- quote and reply (#30) ----
+
+/// The Quote button of an agent's message puts a chip over the message box;
+/// Send gives the agent `> ` lines before the text, and the chat shows the
+/// quote with a bar, without the `> ` signs. Saves snapshots when
+/// SUGENTO_EVIDENCE names a folder.
+#[test]
+fn a_quote_goes_from_message_to_chip_to_prompt_to_bar() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.state.projects[0].agents[1].transcript.clear();
+    app.state.projects[0].agents[1].busy = false;
+    app.state.projects[0].agents[1].push(model::Who::Agent, "The login page is ready for review");
+    app.selected = Some(lead);
+    let snap = |app: &mut App, name: &str| {
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            let size = iced::Size::new(1024.0, 768.0);
+            let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+            let shot = screen.snapshot(&crate::style::theme()).expect("snapshot");
+            shot.matches_image(std::path::Path::new(&dir).join(name))
+                .expect("evidence");
+        }
+    };
+    snap(&mut app, "quote-1-button");
+    // Click Quote on the message.
+    let _ = interact_units(&mut app, |screen| {
+        screen.click("Quote").expect("the Quote button");
+    });
+    assert_eq!(app.quote_here(), Some("The login page is ready for review"));
+    // The chip shows the words over the box, and can be removed.
+    let _ = interact_units(&mut app, |screen| {
+        screen
+            .find("The login page is ready for review")
+            .expect("the chip words");
+    });
+    snap(&mut app, "quote-2-chip");
+    app.input = "Please merge it".to_owned();
+    let _ = app.update(Message::Send);
+    assert_eq!(app.quote_here(), None, "the chip is used up");
+    let sent = app.state.projects[0].agents[1]
+        .transcript
+        .iter()
+        .rev()
+        .find(|e| e.who == model::Who::User)
+        .expect("the sent message")
+        .text
+        .clone();
+    assert_eq!(
+        sent,
+        "> The login page is ready for review\n\nPlease merge it"
+    );
+    // In the chat the user's message has the quote above it and no `> `.
+    let size = iced::Size::new(1024.0, 768.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    screen.find("Please merge it").expect("the user's words");
+    screen
+        .find(|c: Candidate<'_>| match c {
+            Candidate::Text { content, .. } => content.starts_with("> ").then_some(()),
+            _ => None,
+        })
+        .expect_err("no raw quote signs");
+    drop(screen);
+    snap(&mut app, "quote-3-sent");
+}
+
+#[test]
+fn the_quote_chip_is_removed_by_its_button() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    let _ = app.update(Message::QuoteWords("some words".to_owned()));
+    assert!(app.quote_here().is_some());
+    let _ = app.update(Message::RemoveQuote);
+    assert_eq!(app.quote_here(), None);
+}
+
+#[test]
+fn a_quote_does_not_follow_the_user_to_another_chat() {
+    let mut app = demo_app();
+    let (one, two) = (
+        app.state.projects[0].agents[0].id,
+        app.state.projects[0].agents[1].id,
+    );
+    app.selected = Some(one);
+    let _ = app.update(Message::QuoteWords("from the first chat".to_owned()));
+    let _ = app.update(Message::SelectAgent(two));
+    assert_eq!(app.quote_here(), None);
+    app.input = "Hello".to_owned();
+    let _ = app.update(Message::Send);
+    let sent = app.state.projects[0].agents[1]
+        .transcript
+        .iter()
+        .rev()
+        .find(|e| e.who == model::Who::User)
+        .expect("the sent message")
+        .text
+        .clone();
+    assert_eq!(sent, "Hello");
+    // Another thread of the same chat hides it too.
+    let _ = app.update(Message::QuoteWords("x".to_owned()));
+    let card = app.state.projects[0].cards[0].id;
+    let _ = app.update(Message::OpenThread(model::Thread::Card(card)));
+    assert_eq!(app.quote_here(), None);
+    // Back where it was made, and it is there again; a project switch hides it.
+    let _ = app.update(Message::OpenThread(model::Thread::General));
+    assert_eq!(app.quote_here(), Some("x"));
+    // (The demo's projects are copies, so the second needs its own key.)
+    app.state.projects[1].key = crate::model::fresh_key();
+    app.state.current = Some(1);
+    assert_eq!(app.quote_here(), None);
+    app.state.current = Some(0);
+    // A quote left behind by another path (ChatWith, OpenAgent) is never sent.
+    app.selected = Some(one);
+    app.input = "Hi".to_owned();
+    let _ = app.update(Message::Send);
+    let first = app.state.projects[0].agents[0]
+        .transcript
+        .iter()
+        .rev()
+        .find(|e| e.who == model::Who::User)
+        .expect("sent")
+        .text
+        .clone();
+    assert_eq!(first, "Hi");
+}
+
+#[test]
+fn a_queued_message_keeps_its_quote_and_shows_no_raw_signs() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.state.projects[0].agents[1].busy = true;
+    app.selected = Some(lead);
+    let _ = app.update(Message::QuoteWords("old words".to_owned()));
+    app.input = "later".to_owned();
+    let _ = app.update(Message::Hold);
+    assert_eq!(app.quote_here(), None);
+    let held = &app.state.projects[0].agents[1].held;
+    assert_eq!(held.last().unwrap().text, "> old words\n\nlater");
+    let size = iced::Size::new(1024.0, 768.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    screen.find("later").expect("the preview shows the words");
+    screen
+        .find(|c: Candidate<'_>| match c {
+            Candidate::Text { content, .. } => content.starts_with("> ").then_some(()),
+            _ => None,
+        })
+        .expect_err("no raw quote signs");
+}
+
+#[test]
+fn the_map_button_has_a_name_and_toggles_the_map() {
+    let mut app = demo_app();
+    let before = app.state.show_map;
+    interact_sized(&mut app, iced::Size::new(2000.0, 900.0), |screen| {
+        click_nth(screen, "Map", 0)
+    });
+    assert_ne!(app.state.show_map, before, "a click on Map toggles it");
+}
+
+#[test]
+fn the_welcome_demo_button_renders() {
+    let mut app = test_app();
+    app.state.projects.clear();
+    app.state.current = None;
+    interact(&mut app, |screen| {
+        assert!(screen.find("Watch the demo").is_ok());
+        // The icon takes room left of the text: padding 18 + icon 15 + gap 8.
+        let text = screen.find("Watch the demo").unwrap().bounds();
+        let button = screen.find(move |c: Candidate<'_>| match c {
+            Candidate::Container { bounds, .. }
+                if bounds.width < 400.0
+                    && bounds.contains(text.center())
+                    && text.x - bounds.x > 35.0 =>
+            {
+                Some(bounds)
+            }
+            _ => None,
+        });
+        assert!(
+            button.is_ok(),
+            "the demo button leaves room for its play icon"
+        );
+    });
+}
+
+// "Settings" is also on the side list, so the checks use names only the
+// header has.
+const HEADER_LABELS: [&str; 3] = ["Map", "Fit", "Refresh"];
+
+#[test]
+fn the_header_buttons_have_names_when_there_is_room() {
+    let mut app = demo_app();
+    interact_sized(&mut app, iced::Size::new(2200.0, 900.0), |screen| {
+        for word in HEADER_LABELS {
+            assert!(screen.find(word).is_ok(), "{word} is shown");
+        }
+    });
+}
+
+#[test]
+fn the_header_drops_its_names_when_tight_and_never_clips() {
+    let mut app = demo_app();
+    let mut wide = 0;
+    for width in (700..=2200).step_by(100) {
+        let width = width as f32;
+        interact_sized(&mut app, iced::Size::new(width, 900.0), |screen| {
+            let mut seen = 0;
+            for word in HEADER_LABELS {
+                if let Ok(found) = screen.find(word) {
+                    let b = found.bounds();
+                    assert!(
+                        b.x >= 0.0 && b.x + b.width <= width,
+                        "{word} is cut off at width {width}"
+                    );
+                    seen += 1;
+                }
+            }
+            // All the names go together: never some of them.
+            assert!(
+                seen == 0 || seen == HEADER_LABELS.len(),
+                "{seen} names at {width}"
+            );
+            if seen == 0 {
+                wide += 1;
+            }
+        });
+    }
+    assert!(wide > 0, "a narrow window shows icons only");
+}
+
+/// Saves the header and the welcome screen as images when SUGENTO_EVIDENCE
+/// names a folder.
+#[test]
+fn icon_names_images() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let save = |app: &App, size: iced::Size, name: &str| {
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    let app = demo_app();
+    save(&app, iced::Size::new(2200.0, 500.0), "header-wide");
+    save(&app, iced::Size::new(760.0, 500.0), "header-compact");
+    let mut empty = test_app();
+    empty.state.projects.clear();
+    empty.state.current = None;
+    save(&empty, iced::Size::new(1000.0, 600.0), "welcome");
+}
+
 #[test]
 fn the_ring_does_not_follow_when_another_button_takes_its_place() {
     use crate::focus::button;

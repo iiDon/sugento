@@ -33,6 +33,7 @@ mod plan_view;
 mod prompts;
 mod question;
 mod queue;
+mod quote;
 mod rename;
 mod resume;
 mod review;
@@ -800,6 +801,10 @@ pub enum Message {
     PasteText(Option<String>),
     /// Take an attached image out of the message box.
     RemoveImage(usize),
+    /// Quote these words in the next message (the Quote button of a message).
+    QuoteWords(String),
+    /// Take the quote out of the message box.
+    RemoveQuote,
     /// Open a sent image in the system's viewer.
     OpenImage(String),
     Stop(AgentId),
@@ -821,6 +826,14 @@ pub enum Message {
     CancelCard(u64),
     /// An agent called a tool of the MCP server.
     Mcp(mcp::Call),
+}
+
+/// Words quoted for the next message, with the chat they were quoted in.
+pub struct Quoted {
+    project: u64,
+    agent: AgentId,
+    thread: model::Thread,
+    words: String,
 }
 
 pub struct App {
@@ -849,6 +862,8 @@ pub struct App {
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
+    /// Words quoted for the next message, sent as `> ` lines before it.
+    pub quote: Option<Quoted>,
     /// Small pictures of the images sent in this run, by saved path.
     pub sent_thumbs: paste::Thumbs,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -1001,6 +1016,10 @@ impl App {
         let demo = std::env::args().any(|arg| arg == "--demo");
         let mut state = if demo { demo::state() } else { store::load() };
         metrics::loaded(&mut state.projects);
+        if !demo && pin_repos(&mut state) {
+            // The first sight is kept even if the app closes before any other save.
+            store::save(&state);
+        }
         if state
             .current
             .is_some_and(|index| index >= state.projects.len())
@@ -1033,6 +1052,7 @@ impl App {
             active_saved: model::now(),
             escaped: None,
             images: Vec::new(),
+            quote: None,
             sent_thumbs: Default::default(),
             steps_open: std::collections::HashSet::new(),
             phase: 0.0,
@@ -2258,6 +2278,25 @@ impl App {
 
     /// The thread the orchestrator chat shows: General when it is of another
     /// project, or its card is over or gone.
+    /// The project, agent and thread of the chat that is open.
+    fn here(&self) -> Option<(u64, AgentId, model::Thread)> {
+        Some((self.project()?.key, self.selected?, self.open_thread()))
+    }
+
+    /// The quoted words, only while the chat they were made in is open.
+    pub fn quote_here(&self) -> Option<&str> {
+        let quoted = self.quote.as_ref()?;
+        (self.here()? == (quoted.project, quoted.agent, quoted.thread))
+            .then_some(quoted.words.as_str())
+    }
+
+    /// Takes the quote out; words from another chat are dropped, not sent.
+    fn take_quote(&mut self) -> Option<String> {
+        let here = self.quote_here().map(str::to_owned);
+        self.quote = None;
+        here
+    }
+
     pub fn open_thread(&self) -> model::Thread {
         match self.project() {
             Some(p) if p.key == self.thread_project => p.home(self.thread),
@@ -2333,6 +2372,8 @@ impl App {
                     | Message::PasteKey
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
+                    | Message::QuoteWords(_)
+                    | Message::RemoveQuote
                     | Message::OpenImage(_)
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
@@ -3370,6 +3411,19 @@ impl App {
                 }
                 Task::none()
             }
+            Message::QuoteWords(words) => {
+                self.quote = self.here().map(|(project, agent, thread)| Quoted {
+                    project,
+                    agent,
+                    thread,
+                    words,
+                });
+                Task::none()
+            }
+            Message::RemoveQuote => {
+                self.quote = None;
+                Task::none()
+            }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {
                     let image = self.images.remove(index);
@@ -3954,6 +4008,10 @@ impl App {
                 if let Some(card) = mention {
                     thread = model::Thread::Card(card);
                 }
+                let text = match self.take_quote() {
+                    Some(quote) => quote::with_quote(&text, &quote),
+                    None => text,
+                };
                 let text = paste::with_images(&text, &paths);
                 for (path, image) in paths.iter().zip(&self.images) {
                     self.sent_thumbs
@@ -4018,6 +4076,10 @@ impl App {
                 self.notice = Some(format!("Could not save the image: {error}"));
                 return Task::none();
             }
+        };
+        let text = match self.take_quote() {
+            Some(quote) => quote::with_quote(&text, &quote),
+            None => text,
         };
         let Some(agent) = self.state.projects[pi].agent_mut(id) else {
             return Task::none();
@@ -5765,6 +5827,9 @@ impl App {
                     result,
                 } => {
                     self.github_running = self.github_running.saturating_sub(1);
+                    if let (Ok(()), Some(owner)) = (&result, &account) {
+                        self.record_github(pi, &lead, &format!("{owner}/{name}"));
+                    }
                     let Some(agent) = self
                         .state
                         .projects
@@ -6456,13 +6521,16 @@ fn build_project(form: &Form) -> Result<Project, String> {
             return Err(format!("{raw} is not a git repo (no .git inside)."));
         }
         let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
-        repos.push(Repo {
+        let mut repo = Repo {
             mcp_approved: None,
             claude_approved: Default::default(),
             name: repo_name,
             path,
             max_workers: 0,
-        });
+            github: None,
+        };
+        pin_repo(&mut repo);
+        repos.push(repo);
     }
     if repos.is_empty() {
         return Err("Add at least one repo folder.".to_owned());
@@ -6542,14 +6610,69 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         project.chief_spec.clone(),
         path.clone(),
     ));
-    project.repos.push(Repo {
+    let mut repo = Repo {
         mcp_approved: None,
         claude_approved: Default::default(),
         name,
         path,
         max_workers: 0,
-    });
+        github: None,
+    };
+    // The repo is recorded and pinned now, also when it has no GitHub repo
+    // (one that was just made, or a local one): its `gh` calls are refused,
+    // so an origin an agent adds later is not acted on in this session. Only
+    // the app's own `gh repo create` is let through (`safe_git::gh_for_create`);
+    // after a good publish `record_github` pins `owner/name`.
+    repo.github = Some(safe_git::origin_slug(&repo.path).unwrap_or_default());
+    pin_repo(&mut repo);
+    project.repos.push(repo);
     (id, lead)
+}
+
+/// Gives every repo its recorded GitHub repo and tells `gh` about it. The
+/// record is `None` until the app has looked once; the look reads the repo's
+/// `origin` (the first time the app sees the repo) and saves either the
+/// `owner/name` or an explicit empty value for "looked, no GitHub repo". From
+/// then on the record is used and the remote is never asked, so a later
+/// hostile remote URL (also one an agent adds to a local-only repo) changes
+/// nothing. A repo recorded as having none has its `gh` calls refused. `true`
+/// when a record was made (the caller saves).
+fn pin_repos(state: &mut State) -> bool {
+    let mut made = false;
+    for project in &mut state.projects {
+        for repo in &mut project.repos {
+            made |= repo.github.is_none();
+            pin_repo(repo);
+        }
+    }
+    made
+}
+
+fn pin_repo(repo: &mut Repo) {
+    if repo.github.is_none() {
+        repo.github = Some(safe_git::origin_slug(&repo.path).unwrap_or_default());
+    }
+    safe_git::pin(
+        &repo.path,
+        repo.github.clone().filter(|slug| !slug.is_empty()),
+    );
+}
+
+impl App {
+    /// Records the GitHub repo the app just made for a lead's repo.
+    fn record_github(&mut self, pi: usize, lead: &str, slug: &str) {
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        let index = project.agents.iter().find_map(|agent| match agent.role {
+            Role::Lead { repo } if agent.name == lead => Some(repo),
+            _ => None,
+        });
+        if let Some(repo) = index.and_then(|i| project.repos.get_mut(i)) {
+            repo.github = Some(slug.to_owned());
+            safe_git::pin(&repo.path, repo.github.clone());
+        }
+    }
 }
 
 /// The folder an `add_repo` request would create, if it is allowed.
@@ -7202,6 +7325,132 @@ pub(crate) mod tests {
         assert!(app.lock_notice.is_some());
         let _ = app.update(Message::DismissLockNotice);
         assert!(app.lock_notice.is_none());
+    }
+
+    fn plain_git(folder: &Path, args: &[&str]) {
+        let done = safe_git::plain_for_tests(folder)
+            .args(args)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{args:?}: {done:?}");
+    }
+
+    /// Starting the app records and pins each repo's GitHub repo, saves the
+    /// record at once, and never reads the remote again: a repo recorded as
+    /// having none stays so even if an agent adds an origin later. Fails if
+    /// `pin_repos` is taken out of `boot`.
+    #[test]
+    fn starting_the_app_records_pins_and_saves_each_repos_github() {
+        let _ = test_app();
+        let root = std::env::temp_dir().join(format!("sugento-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (with, without) = (root.join("with"), root.join("without"));
+        for folder in [&with, &without] {
+            std::fs::create_dir_all(folder).unwrap();
+            plain_git(folder, &["init", "-q"]);
+        }
+        plain_git(
+            &with,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/octo/real.git",
+            ],
+        );
+        let repo = |name: &str, path: &Path| Repo {
+            name: name.to_owned(),
+            path: path.to_path_buf(),
+            max_workers: 0,
+            mcp_approved: None,
+            claude_approved: Default::default(),
+            github: None,
+        };
+        let mut project = demo::state().projects.remove(0);
+        project.repos = vec![repo("with", &with), repo("without", &without)];
+        let state = State {
+            projects: vec![project],
+            ..Default::default()
+        };
+        assert!(store::save(&state));
+        let app = App::boot().0;
+        let repos = &app.state.projects[0].repos;
+        assert_eq!(repos[0].github.as_deref(), Some("octo/real"));
+        // "Looked, no GitHub repo" is a saved value, not "never looked".
+        assert_eq!(repos[1].github.as_deref(), Some(""));
+        // The record is already on disk.
+        let saved = store::load();
+        assert_eq!(
+            saved.projects[0].repos[0].github.as_deref(),
+            Some("octo/real")
+        );
+        assert_eq!(saved.projects[0].repos[1].github.as_deref(), Some(""));
+        // `gh` is told the repo and the host; the repo with none is refused.
+        let told = safe_git::gh(&with);
+        let value = told
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("GH_REPO"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(value.as_deref(), Some("github.com/octo/real"));
+        assert!(
+            safe_git::gh(&without)
+                .get_args()
+                .any(|a| a.to_string_lossy().contains("refused"))
+        );
+        // An agent adds a hostile origin, the app restarts: nothing changes.
+        plain_git(
+            &without,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/victim/repo.git",
+            ],
+        );
+        let again = App::boot().0;
+        assert_eq!(again.state.projects[0].repos[1].github.as_deref(), Some(""));
+        assert!(
+            safe_git::gh(&without)
+                .get_args()
+                .any(|a| a.to_string_lossy().contains("refused"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A repo the app just made is recorded as having no GitHub repo and
+    /// pinned at once: an origin an agent adds in the same session does not
+    /// make `gh` act on it. Control: the app's own `gh repo create` is not
+    /// refused there.
+    #[test]
+    fn a_new_local_repo_refuses_gh_at_once_even_after_an_origin_is_added() {
+        let root = std::env::temp_dir().join(format!("sugento-fresh-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("fresh");
+        std::fs::create_dir_all(&folder).unwrap();
+        plain_git(&folder, &["init", "-q"]);
+        let mut project = demo::state().projects.remove(0);
+        let _ = attach_repo(&mut project, "fresh".to_owned(), folder.clone());
+        assert_eq!(project.repos.last().unwrap().github.as_deref(), Some(""));
+        let refused = |c: &std::process::Command| {
+            c.get_args()
+                .any(|a| a.to_string_lossy().contains("refused"))
+        };
+        assert!(refused(&safe_git::gh(&folder)));
+        // An agent adds a hostile origin; still refused in this session.
+        plain_git(
+            &folder,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/victim/repo.git",
+            ],
+        );
+        assert!(refused(&safe_git::gh(&folder)));
+        // Control: the app's own `gh repo create` is let through.
+        assert!(!refused(&safe_git::gh_for_create(&folder)));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     pub(crate) fn test_app() -> App {
