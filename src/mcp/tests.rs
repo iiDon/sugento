@@ -1602,30 +1602,24 @@ fn a_turn_that_starts_without_the_server_closes_the_live_process_after_it() {
 }
 
 #[test]
-fn a_second_failure_to_connect_moves_the_agent_to_the_usual_runner_with_one_notice() {
+fn a_failure_to_connect_moves_the_agent_to_the_usual_runner_with_one_log_line() {
     let (mut app, folder) = app("twice");
     app.state.projects[0].live_session = true;
     let worker = team(&mut app).1;
-    for round in 1..=3 {
+    for round in 1..=2 {
         // Like `start`, but the tool says "not connected" by itself.
         app.state.projects[0].deliver(worker, "user", "go");
         let _ = app.after_change(0);
         let number = app.turns[&(0, worker)].number;
-        if round < 3 {
-            // The first two turns use a live session.
-            assert!(app.lives.contains_key(&(0, worker)), "round {round}");
+        if round == 1 {
+            assert!(app.lives.contains_key(&(0, worker)));
             let _ = app.on_run(0, worker, number, RunEvent::Tools(false));
         } else {
-            // The third does not: one process per message for this agent.
+            // One process per message for this agent from now on.
             assert!(!app.lives.contains_key(&(0, worker)));
-        }
-        if round == 1 {
-            assert!(!app.notice.as_ref().unwrap().contains("one process"));
-        }
-        if round == 2 {
-            assert!(app.notice.as_ref().unwrap().contains("one process"));
         }
         let _ = app.on_run(0, worker, number, RunEvent::Finished { error: None });
     }
+    assert_eq!(app.live_lines.len(), 1);
     let _ = std::fs::remove_dir_all(folder);
 }
