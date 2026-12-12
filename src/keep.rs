@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -427,13 +427,31 @@ pub fn blocker(worktree: &Path, branch: &str) -> Option<String> {
     if same(Path::new(top.trim())) != same(worktree) || same(worktree).is_none() {
         return unknown();
     }
+    if let Some(why) = unfinished(worktree) {
+        return Some(why);
+    }
+    // Tracked files that changed. Untracked ones are looked for below.
     let Ok(changes) = git(
         worktree,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &["status", "--porcelain=v1", "--untracked-files=no"],
     ) else {
         return unknown();
     };
-    let files = changes.lines().filter(|line| !line.is_empty()).count() as u64;
+    // Untracked files, hidden only by a `.gitignore` in the tree. The repo's
+    // own `core.excludesFile` and `.git/info/exclude` are not honoured: a
+    // worker could hide its work there. (The user's global ignore is not
+    // either, which only keeps more folders.)
+    let Ok(untracked) = git(
+        worktree,
+        &["ls-files", "--others", "--exclude-per-directory=.gitignore"],
+    ) else {
+        return unknown();
+    };
+    let files = changes
+        .lines()
+        .chain(untracked.lines())
+        .filter(|line| !line.is_empty())
+        .count() as u64;
     if files > 0 {
         return Some(format!(
             "{} not saved or not committed",
@@ -457,16 +475,46 @@ pub fn blocker(worktree: &Path, branch: &str) -> Option<String> {
     }
     // Not the same: say how far ahead it is, as far as git can tell.
     let ahead = |args: &[&str]| -> Option<u64> { git(worktree, args).ok()?.trim().parse().ok() };
-    let n = match &remote {
-        Some(id) => ahead(&["rev-list", "--count", &format!("{id}..HEAD")]),
-        None => None,
+    if remote.is_none() {
+        return Some("its branch is not on the remote".to_owned());
     }
-    .or_else(|| ahead(&["rev-list", "--count", "HEAD", "--not", "--remotes"]));
+    let n = remote
+        .as_ref()
+        .and_then(|id| ahead(&["rev-list", "--count", &format!("{id}..HEAD")]))
+        .or_else(|| ahead(&["rev-list", "--count", "HEAD", "--not", "--remotes"]));
     Some(match n {
         Some(n) if n > 0 => count(n, "unpushed commit", "unpushed commits"),
-        _ if remote.is_none() => "its branch is not on the remote".to_owned(),
         _ => "HEAD is not the remote branch".to_owned(),
     })
+}
+
+/// A stash entry, or a merge, rebase, cherry-pick or revert that is not
+/// finished: work that `status` does not show.
+fn unfinished(worktree: &Path) -> Option<String> {
+    let unknown = || Some("could not be checked".to_owned());
+    // Stash entries are shared by all worktrees of the repo.
+    match git(worktree, &["rev-parse", "--verify", "-q", "refs/stash"]) {
+        Ok(_) => return Some("there are stash entries".to_owned()),
+        // `-q` makes a missing ref a plain failure with no message.
+        Err(error) if !error.trim().is_empty() => return unknown(),
+        Err(_) => {}
+    }
+    let Ok(dir) = git(worktree, &["rev-parse", "--absolute-git-dir"]) else {
+        return unknown();
+    };
+    let dir = PathBuf::from(dir.trim());
+    for (name, what) in [
+        ("MERGE_HEAD", "a merge is not finished"),
+        ("rebase-merge", "a rebase is not finished"),
+        ("rebase-apply", "a rebase is not finished"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick is not finished"),
+        ("REVERT_HEAD", "a revert is not finished"),
+    ] {
+        if dir.join(name).exists() {
+            return Some(what.to_owned());
+        }
+    }
+    None
 }
 
 /// Removes the worker's folder when, and only when, it is inside the worktrees
@@ -740,6 +788,78 @@ mod tests {
         assert!(why.starts_with("kept: 1 file"), "{why}");
         assert!(tree.exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn kept(work: &Path, tree: &Path) -> String {
+        let why = remove_if_clean(work, tree, "wt").unwrap_err();
+        assert!(tree.exists(), "the folder must stay: {why}");
+        why
+    }
+
+    #[test]
+    fn a_branch_not_on_the_remote_keeps_the_folder() {
+        let (root, work, tree) = worktree("rm-nobranch");
+        git(&tree, &["push", "-q", "origin", "--delete", "wt"]).unwrap();
+        assert_eq!(kept(&work, &tree), "kept: its branch is not on the remote");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unreachable_remote_keeps_the_folder() {
+        let (root, work, tree) = worktree("rm-unreachable");
+        let gone = root.join("no-such-remote").to_string_lossy().into_owned();
+        git(&tree, &["remote", "set-url", "origin", &gone]).unwrap();
+        assert_eq!(kept(&work, &tree), "kept: the remote could not be reached");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_file_hidden_only_by_the_repos_excludes_file_blocks_removal() {
+        let (root, work, tree) = worktree("rm-excludes");
+        std::fs::write(root.join("hide"), "secret.txt\n").unwrap();
+        git(
+            &work,
+            &[
+                "config",
+                "core.excludesFile",
+                &root.join("hide").to_string_lossy(),
+            ],
+        )
+        .unwrap();
+        std::fs::write(tree.join("secret.txt"), "x").unwrap();
+        // Git's own view says the tree is clean.
+        assert!(git(&tree, &["status", "--porcelain"]).unwrap().is_empty());
+        assert!(kept(&work, &tree).starts_with("kept: 1 file"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stash_entry_keeps_the_folder() {
+        let (root, work, tree) = worktree("rm-stash");
+        std::fs::write(tree.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&tree, &["stash"]).unwrap();
+        assert_eq!(kept(&work, &tree), "kept: there are stash entries");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unfinished_merge_rebase_or_cherry_pick_keeps_the_folder() {
+        for (marker, why) in [
+            ("MERGE_HEAD", "a merge is not finished"),
+            ("CHERRY_PICK_HEAD", "a cherry-pick is not finished"),
+            ("rebase-merge", "a rebase is not finished"),
+        ] {
+            let (root, work, tree) = worktree(&format!("rm-op-{marker}"));
+            let dir = git(&tree, &["rev-parse", "--absolute-git-dir"]).unwrap();
+            let marker = PathBuf::from(dir.trim()).join(marker);
+            if marker.ends_with("rebase-merge") {
+                std::fs::create_dir(&marker).unwrap();
+            } else {
+                std::fs::write(&marker, "0000\n").unwrap();
+            }
+            assert_eq!(kept(&work, &tree), format!("kept: {why}"));
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]
