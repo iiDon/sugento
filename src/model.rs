@@ -716,6 +716,14 @@ pub struct Repo {
     /// again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
+    /// Extra repo-relative folders to copy into a new worker folder (each must
+    /// be git-ignored). `target` is added by the app when there is a
+    /// `Cargo.toml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seed_folders: Vec<String>,
+    /// The user switched seeding new worker folders off for this repo.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seed_off: bool,
 }
 
 /// A column a lead asked the orchestrator for.

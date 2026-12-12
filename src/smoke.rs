@@ -45,6 +45,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                 repo.clone(),
                 worktree.clone(),
                 branch.clone(),
+                Vec::new(),
             ))
         });
     let mut code = 0;

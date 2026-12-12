@@ -42,7 +42,15 @@ async fn finish(program: &str, mut command: Command, args: &[&str]) -> Result<St
 }
 
 /// Makes a separate folder for one branch, so a worker has its own copy.
-pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> Result<(), String> {
+///
+/// A new folder is then seeded with `seed` (repo-relative build folders, see
+/// `seed.rs`). That is bounded by a timeout and never makes this fail.
+pub async fn add_worktree(
+    repo: PathBuf,
+    worktree: PathBuf,
+    branch: String,
+    seed: Vec<String>,
+) -> Result<(), String> {
     if worktree.exists() {
         return Ok(());
     }
@@ -71,7 +79,31 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
             None => error,
         });
     }
+    seed_new_folder(&repo, &worktree, seed).await;
     Ok(())
+}
+
+/// Copies the build folders into a folder that was just made. One log line
+/// per folder; a problem here never stops the worker.
+async fn seed_new_folder(repo: &Path, worktree: &Path, seed: Vec<String>) {
+    if seed.is_empty() {
+        return;
+    }
+    let mut checked = Vec::new();
+    for rel in seed {
+        // `check-ignore` says yes (exit 0) only for a path git ignores.
+        let ignored = run_git(repo, &["check-ignore", "-q", "--", &format!("{rel}/")])
+            .await
+            .is_ok();
+        checked.push((rel, ignored));
+    }
+    let (repo, worktree) = (repo.to_path_buf(), worktree.to_path_buf());
+    let lines = tokio::task::spawn_blocking(move || crate::seed::run(&repo, &worktree, &checked))
+        .await
+        .unwrap_or_default();
+    for line in lines {
+        eprintln!("sugento: {line}");
+    }
 }
 
 /// Takes away a worktree this call just made (no files in it yet). When git

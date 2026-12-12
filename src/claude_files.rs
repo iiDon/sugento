@@ -1739,6 +1739,8 @@ mod tests {
         Repo {
             name: "r".to_owned(),
             path: path.to_path_buf(),
+            seed_folders: Vec::new(),
+            seed_off: false,
             max_workers: 0,
             github: None,
             mcp_approved: None,

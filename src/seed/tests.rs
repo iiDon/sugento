@@ -1,0 +1,421 @@
+use super::*;
+use std::fs;
+
+/// A folder under the system temp folder, deleted when the test ends.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("sugento-seed-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Temp(path)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn plenty(_: &Path) -> Option<u64> {
+    Some(u64::MAX / 2)
+}
+
+fn little(_: &Path) -> Option<u64> {
+    Some(1000)
+}
+
+fn env() -> Env {
+    Env {
+        free_bytes: plenty,
+        margin: 0,
+        deadline: Instant::now() + Duration::from_secs(60),
+        quiet: Duration::from_secs(20),
+    }
+}
+
+/// Writes a file whose time is `age` seconds ago.
+fn put(dir: &Path, name: &str, text: &str, age: u64) {
+    let path = dir.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(age))
+        .unwrap();
+}
+
+/// A link (a junction on Windows) from `link` to `to`. False if not allowed.
+fn make_link(link: &Path, to: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(to, link).is_ok()
+    }
+}
+
+#[test]
+fn validate_takes_only_clean_paths_inside_the_repo() {
+    let repo = Temp::new("validate");
+    let root = &repo.0;
+    assert_eq!(validate(root, "target").unwrap(), PathBuf::from("target"));
+    assert_eq!(
+        validate(root, "./a/b").unwrap(),
+        PathBuf::from("a").join("b")
+    );
+    for bad in [
+        "",
+        "  ",
+        "..",
+        "../x",
+        "a/../../x",
+        "a/..",
+        ".git",
+        ".git/hooks",
+        ".GIT",
+        "/etc",
+        "C:\\Windows",
+        "C:/x",
+        "\\\\server\\share",
+    ] {
+        assert!(validate(root, bad).is_err(), "{bad:?} should be refused");
+    }
+}
+
+#[test]
+fn validate_refuses_a_link_that_leaves_the_repo() {
+    let repo = Temp::new("link-repo");
+    let outside = Temp::new("link-outside");
+    put(&outside.0, "secret.txt", "x", 100);
+    if !make_link(&repo.0.join("target"), &outside.0) {
+        eprintln!("no link allowed here; skipped");
+        return;
+    }
+    assert!(validate(&repo.0, "target").is_err());
+    assert!(validate(&repo.0, "target/debug").is_err());
+}
+
+#[test]
+fn a_non_empty_destination_is_skipped_and_left_alone() {
+    let main = Temp::new("nonempty-main");
+    let tree = Temp::new("nonempty-tree");
+    put(&main.0, "target/a.txt", "from main", 100);
+    put(&tree.0, "target/mine.txt", "mine", 100);
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(
+        matches!(out, Outcome::Skipped(ref l) if l.contains("not empty")),
+        "{out:?}"
+    );
+    assert!(!tree.0.join("target/a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(tree.0.join("target/mine.txt")).unwrap(),
+        "mine"
+    );
+    // An empty folder is fine.
+    fs::remove_file(tree.0.join("target/mine.txt")).unwrap();
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+}
+
+#[test]
+fn low_disk_is_skipped_with_one_line() {
+    let main = Temp::new("disk-main");
+    let tree = Temp::new("disk-tree");
+    put(&main.0, "target/a.txt", &"x".repeat(5000), 100);
+    let mut low = env();
+    low.free_bytes = little;
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &low,
+    );
+    let Outcome::Skipped(line) = out else {
+        panic!("should skip");
+    };
+    assert!(
+        line.contains("too little free space") && !line.contains('\n'),
+        "{line}"
+    );
+    assert!(!tree.0.join("target").exists());
+    // The margin counts too: room for the files only is not enough.
+    let mut tight = env();
+    tight.free_bytes = |_| Some(6000);
+    tight.margin = 2000;
+    assert!(matches!(
+        seed_one(
+            std::slice::from_ref(&main.0),
+            &tree.0,
+            Path::new("target"),
+            &tight
+        ),
+        Outcome::Skipped(_)
+    ));
+}
+
+#[test]
+fn a_copy_that_runs_out_of_time_is_skipped_and_removed() {
+    let main = Temp::new("time-main");
+    let tree = Temp::new("time-tree");
+    put(&main.0, "target/a.txt", "a", 100);
+    put(&main.0, "target/b/c.txt", "c", 100);
+    let mut late = env();
+    late.deadline = Instant::now();
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &late,
+    );
+    assert!(
+        matches!(out, Outcome::Skipped(ref l) if l.contains("too long")),
+        "{out:?}"
+    );
+    assert!(!tree.0.join("target").exists());
+}
+
+#[test]
+fn the_newest_finished_copy_is_the_source_and_a_busy_one_is_not() {
+    let main = Temp::new("pick-main");
+    let old = Temp::new("pick-old");
+    let recent = Temp::new("pick-recent");
+    let busy = Temp::new("pick-busy");
+    let tree = Temp::new("pick-tree");
+    put(&main.0, "target/who.txt", "main", 7200);
+    put(&old.0, "target/who.txt", "old", 3600);
+    put(&recent.0, "target/who.txt", "recent", 600);
+    // A build is writing here right now: newest of all, but not finished.
+    put(&busy.0, "target/who.txt", "busy", 0);
+    let places = [
+        main.0.clone(),
+        old.0.clone(),
+        recent.0.clone(),
+        busy.0.clone(),
+    ];
+    let out = seed_one(&places, &tree.0, Path::new("target"), &env());
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(tree.0.join("target/who.txt")).unwrap(),
+        "recent"
+    );
+    // The copy keeps the file time (cargo compares times).
+    let age = SystemTime::now()
+        .duration_since(
+            fs::metadata(tree.0.join("target/who.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(age > Duration::from_secs(500), "{age:?}");
+}
+
+#[test]
+fn only_a_busy_copy_means_nothing_is_copied() {
+    let main = Temp::new("busy-main");
+    let tree = Temp::new("busy-tree");
+    put(&main.0, "target/a.txt", "a", 1);
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(
+        matches!(out, Outcome::Skipped(ref l) if l.contains("no finished")),
+        "{out:?}"
+    );
+    assert!(!tree.0.join("target").exists());
+}
+
+#[test]
+fn links_in_the_source_are_not_copied() {
+    let main = Temp::new("links-main");
+    let outside = Temp::new("links-outside");
+    let tree = Temp::new("links-tree");
+    put(&main.0, "target/a.txt", "a", 100);
+    put(&outside.0, "secret.txt", "secret", 100);
+    if !make_link(&main.0.join("target/escape"), &outside.0) {
+        eprintln!("no link allowed here; skipped");
+        return;
+    }
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert!(tree.0.join("target/a.txt").is_file());
+    assert!(!tree.0.join("target/escape").exists());
+    // The outside folder is untouched.
+    assert!(outside.0.join("secret.txt").is_file());
+}
+
+#[test]
+fn a_destination_under_a_link_is_refused() {
+    let main = Temp::new("destlink-main");
+    let outside = Temp::new("destlink-outside");
+    let tree = Temp::new("destlink-tree");
+    put(&main.0, "target/a.txt", "a", 100);
+    if !make_link(&tree.0.join("target"), &outside.0) {
+        eprintln!("no link allowed here; skipped");
+        return;
+    }
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(
+        matches!(out, Outcome::Skipped(ref l) if l.contains("link")),
+        "{out:?}"
+    );
+    assert!(fs::read_dir(&outside.0).unwrap().next().is_none());
+}
+
+#[test]
+fn target_is_suggested_for_a_cargo_repo_unless_switched_off() {
+    let dir = Temp::new("suggest");
+    let mut repo = Repo {
+        name: "r".into(),
+        path: dir.0.clone(),
+        max_workers: 0,
+        seed_folders: Vec::new(),
+        seed_off: false,
+        github: None,
+        mcp_approved: None,
+        claude_approved: Default::default(),
+    };
+    assert!(folders_for(&repo).is_empty());
+    fs::write(dir.0.join("Cargo.toml"), "").unwrap();
+    assert_eq!(folders_for(&repo), ["target"]);
+    repo.seed_folders = vec!["node_modules".into(), "target".into()];
+    assert_eq!(folders_for(&repo), ["node_modules", "target"]);
+    repo.seed_off = true;
+    assert!(folders_for(&repo).is_empty());
+}
+
+/// Runs cargo in `dir` with the app's own build settings out of the way.
+fn cargo(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("cargo")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("CARGO_INCREMENTAL")
+        .output()
+        .expect("cargo runs");
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "cargo {args:?}: {text}");
+    text
+}
+
+/// What `seedprobe` prints when run from `dir`.
+fn run_out(dir: &Path) -> String {
+    let out = std::process::Command::new("cargo")
+        .args(["run", "-q"])
+        .current_dir(dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .expect("cargo runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// The point of the whole feature: copied build files save work, but a file
+/// edited in the new folder is never taken from the seed as if unchanged.
+#[test]
+fn an_edited_file_is_never_fresh_from_the_seed() {
+    let main = Temp::new("cargo-main");
+    let tree = Temp::new("cargo-tree");
+    fs::write(
+        main.0.join("Cargo.toml"),
+        "[package]\nname = \"seedprobe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    put(
+        &main.0,
+        "src/main.rs",
+        "fn main() { println!(\"original\"); }\n",
+        100,
+    );
+    cargo(&main.0, &["build"]);
+
+    // A new folder: the same sources, new file times, as a git checkout has.
+    fs::copy(main.0.join("Cargo.toml"), tree.0.join("Cargo.toml")).unwrap();
+    fs::copy(main.0.join("Cargo.lock"), tree.0.join("Cargo.lock")).unwrap();
+    fs::create_dir_all(tree.0.join("src")).unwrap();
+    fs::copy(main.0.join("src/main.rs"), tree.0.join("src/main.rs")).unwrap();
+    let mut quiet = env();
+    quiet.quiet = Duration::ZERO;
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &quiet,
+    );
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+
+    // Edit a source file in the new folder (a different length, a new time).
+    fs::write(
+        tree.0.join("src/main.rs"),
+        "fn main() { println!(\"edited in the new folder\"); }\n",
+    )
+    .unwrap();
+    let log = cargo(&tree.0, &["build", "-v"]);
+    assert!(
+        log.lines().any(|l| l.contains("Compiling seedprobe")),
+        "the edited crate must be compiled again:\n{log}"
+    );
+    assert!(
+        !log.lines().any(|l| l.contains("Fresh seedprobe")),
+        "the edited crate was reported Fresh:\n{log}"
+    );
+    assert_eq!(run_out(&tree.0), "edited in the new folder");
+    // The source folder was not touched by the copy or the build.
+    assert_eq!(run_out(&main.0), "original");
+}
+
+/// Measurement helper, run by hand: seeds `SEED_TO` from `SEED_FROM` (both
+/// worker folders) with the real limits and prints the outcome.
+#[test]
+#[ignore]
+fn measure_seed_by_hand() {
+    let (Ok(from), Ok(to)) = (std::env::var("SEED_FROM"), std::env::var("SEED_TO")) else {
+        return;
+    };
+    let mut real = Env::real();
+    real.quiet = Duration::ZERO;
+    let started = Instant::now();
+    let out = seed_one(
+        &[PathBuf::from(from)],
+        Path::new(&to),
+        Path::new("target"),
+        &real,
+    );
+    eprintln!("seed outcome: {out:?} in {:?}", started.elapsed());
+}
