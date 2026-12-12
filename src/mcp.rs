@@ -152,6 +152,7 @@ impl Drop for Pass {
 }
 
 /// The app's side of the server.
+#[derive(Clone)]
 pub struct Server {
     port: u16,
     folder: PathBuf,
@@ -354,6 +355,10 @@ pub enum Tool {
     SetFields,
     SetLinks,
     SetStatusLine,
+    SetProgress,
+    SetNote,
+    SetEmoji,
+    SetAccent,
     /// Orchestrator only: the status report card for the user.
     SetStatus,
     /// Orchestrator only: make a new repo.
@@ -361,7 +366,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 26] = [
+    pub const ALL: [Tool; 30] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -386,6 +391,10 @@ impl Tool {
         Tool::SetFields,
         Tool::SetLinks,
         Tool::SetStatusLine,
+        Tool::SetProgress,
+        Tool::SetNote,
+        Tool::SetEmoji,
+        Tool::SetAccent,
         Tool::SetStatus,
         Tool::AddRepo,
     ];
@@ -416,6 +425,10 @@ impl Tool {
             Tool::SetFields => "set_fields",
             Tool::SetLinks => "set_links",
             Tool::SetStatusLine => "set_status_line",
+            Tool::SetProgress => "set_progress",
+            Tool::SetNote => "set_note",
+            Tool::SetEmoji => "set_emoji",
+            Tool::SetAccent => "set_accent",
             Tool::SetStatus => "set_status",
             Tool::AddRepo => "add_repo",
         }
@@ -451,6 +464,10 @@ impl Tool {
             Tool::SetFields => Some(Verb::SetFields),
             Tool::SetLinks => Some(Verb::SetLinks),
             Tool::SetStatusLine => Some(Verb::SetStatusLine),
+            Tool::SetProgress => Some(Verb::SetProgress),
+            Tool::SetNote => Some(Verb::SetNote),
+            Tool::SetEmoji => Some(Verb::SetEmoji),
+            Tool::SetAccent => Some(Verb::SetAccent),
             Tool::SetStatus => Some(Verb::StatusReport),
             Tool::AddRepo => Some(Verb::AddRepo),
         }
@@ -470,8 +487,8 @@ impl Tool {
                 json!([]),
             ),
             Tool::Send => (
-                "Send a message to another agent by address (or to `user`). It is delivered at once.",
-                json!({"to": {"type": "string"}, "text": {"type": "string"}}),
+                "Send a message to another agent by address (or to `user`). It is delivered at once; a busy agent reads it when its running step ends, unless `now` is true (only when it cannot wait: it cuts the agent's current step; honoured only from the orchestrator to anyone and from a lead to its own workers, ignored otherwise).",
+                json!({"to": {"type": "string"}, "text": {"type": "string"}, "now": {"type": "boolean"}}),
                 json!(["to", "text"]),
             ),
             Tool::ReportDone => (
@@ -667,6 +684,26 @@ impl Tool {
                 json!({"card": {"type": "integer"}, "text": {"type": "string"}}),
                 json!(["text"]),
             ),
+            Tool::SetProgress => (
+                "Set how far a task is, as a whole number of percent from 0 to 100. Send `percent: null` to clear the bar. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "percent": {"type": ["integer", "null"], "minimum": 0, "maximum": 100}}),
+                json!(["percent"]),
+            ),
+            Tool::SetNote => (
+                "Set a short note shown when the task card is opened (at most 40 words, 280 characters, one line). Empty text clears it. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "text": {"type": "string"}}),
+                json!(["text"]),
+            ),
+            Tool::SetEmoji => (
+                "Set exactly one emoji shown before a task card's title. Empty text clears it. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "emoji": {"type": "string"}}),
+                json!(["emoji"]),
+            ),
+            Tool::SetAccent => (
+                "Set the accent colour of a task card, one of a fixed list. Send `accent: null` to clear it. Red, orange and green are not allowed: the app uses them for how a task is going. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "accent": {"type": ["string", "null"], "enum": ["blue", "violet", "pink", "teal", "grey", null]}}),
+                json!(["accent"]),
+            ),
             Tool::SetStatus => (
                 "Tell the user how it is going, as one status card in your chat: a headline (at most 10 words) and a few items. Orchestrator only.",
                 json!({
@@ -715,7 +752,15 @@ impl Tool {
             .ok_or("`arguments` must be an object.")?;
         let known = self.listing()["inputSchema"]["properties"].clone();
         if let Some(extra) = given.keys().find(|key| known.get(key.as_str()).is_none()) {
-            return Err(format!("`{}` has no argument `{extra}`.", self.name()));
+            let names: Vec<&str> = known
+                .as_object()
+                .map(|all| all.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            return Err(format!(
+                "`{}` has no argument `{extra}`. Its arguments: {}.",
+                self.name(),
+                names.join(", ")
+            ));
         }
         // The board and card tools have the block's names and fields.
         if !matches!(
@@ -724,7 +769,15 @@ impl Tool {
         ) {
             // Read exactly as in the block, so the two cannot drift apart.
             let mut call = given.clone();
-            call.retain(|_, value| !value.is_null() && value.as_str() != Some(""));
+            // The four look tools keep `null` and empty text: they are how
+            // a part is cleared, and a missing key must stay an error.
+            let look = matches!(
+                self,
+                Tool::SetProgress | Tool::SetNote | Tool::SetEmoji | Tool::SetAccent
+            );
+            if !look {
+                call.retain(|_, value| !value.is_null() && value.as_str() != Some(""));
+            }
             // `set_status` is the block's `status_report`.
             let verb = if self == Tool::SetStatus {
                 "status_report"
@@ -758,6 +811,7 @@ impl Tool {
             Tool::Send => Some(Action::Tell {
                 to: needed("to")?.to_owned(),
                 text: needed("text")?.to_owned(),
+                now: given.get("now").and_then(Value::as_bool).unwrap_or(false),
             }),
             Tool::ReportDone => {
                 let failed = match needed("outcome")? {
@@ -1208,13 +1262,15 @@ impl crate::App {
         }
         let wanted = action.clone();
         let (result, task) = match self.apply_action(&caller, action) {
-            Ok(crate::Applied(started)) => {
+            Ok(crate::Applied(started, said)) => {
                 let changed = self.after_change(owner.project);
                 let task = Task::batch(started.into_iter().chain([changed]));
                 let result = if self.save_failed.get() {
                     Err("It was done, but could not be saved. Do not repeat it.".to_owned())
                 } else if call.tool == Tool::Ask {
                     Ok("Asked. The answer will arrive as a message.".to_owned())
+                } else if let Some(said) = said {
+                    Ok(format!("Done. {said}"))
                 } else {
                     Ok("Done.".to_owned())
                 };
