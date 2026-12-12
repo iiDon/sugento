@@ -3428,7 +3428,7 @@ fn toolbar_snapshots() {
         return;
     };
     let mut app = demo_app();
-    let mut shot = |app: &App, name: &str, hover: Option<f32>| {
+    let shot = |app: &App, name: &str, hover: Option<f32>| {
         let size = iced::Size::new(1100.0, 300.0);
         let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
         if let Some(x) = hover {
