@@ -1535,7 +1535,7 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
         ("keep.rs", "\"remote\",\"add\"", 1),
         // The app seed's detached worktree, and its test fixtures.
         ("managed_seed.rs", "\"worktree\",\"add\"", 1),
-        ("managed_seed/tests.rs", "\"worktree\",\"add\"", 1),
+        ("managed_seed/tests.rs", "\"worktree\",\"add\"", 2),
         ("managed_seed/tests.rs", "[\"add\",\".\"]", 3),
         ("keep.rs", "\"worktree\",\"add\"", 1),
         ("keep.rs", "[\"add\",\"-A\"]", 1), // a test fixture on plain git

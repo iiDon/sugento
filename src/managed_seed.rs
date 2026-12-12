@@ -652,10 +652,8 @@ pub fn refresh(
                     &current.to_string_lossy(),
                 ],
             );
-            if back.is_ok() {
-                if let Some(m) = &old_marker {
-                    let _ = write_json(&folder.join("finished.json"), m);
-                }
+            if let (true, Some(m)) = (back.is_ok(), &old_marker) {
+                let _ = write_json(&folder.join("finished.json"), m);
             }
         }
         remove_part(repo, &folder, "next");
