@@ -5654,6 +5654,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 saved_row(settings, Setting::LeadCheck, stepper(project.lead_check_minutes.to_string(), Message::LeadCheck)),
             ),
             setting(
+                "Quiet minutes before a worker is nudged",
+                "A worker with an unfinished task that sits idle this long is reminded. A worker that stays lost is passed up, one step per this many minutes: team lead, orchestrator, you. A worker you stopped is never nudged.",
+                saved_row(settings, Setting::QuietMinutes, stepper(project.quiet_minutes.to_string(), Message::QuietMinutes)),
+            ),
+            setting(
                 "Decisions",
                 "Ask me: agents bring decisions to you. Autopilot: they decide, review and merge by themselves, and ask only before something that cannot be undone.",
                 saved_row(settings, Setting::Mode, mode_picker(project.mode)),

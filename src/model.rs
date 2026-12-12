@@ -778,6 +778,10 @@ pub struct Project {
     /// Minutes between a lead's checks on its workers. 0 is off.
     #[serde(default = "crate::heartbeat::default_lead_minutes")]
     pub lead_check_minutes: u32,
+    /// Quiet minutes before a worker is nudged, and before each step up of
+    /// a lost worker (lead, orchestrator, user).
+    #[serde(default = "crate::resume::default_quiet_minutes")]
+    pub quiet_minutes: u32,
     /// The board's columns, in board order. Empty until a new project's
     /// columns are set up. Saved as `lanes`, as earlier versions did.
     #[serde(rename = "lanes", default = "default_columns")]
@@ -1627,6 +1631,7 @@ mod lane_tests {
             max_fix: 3,
             chief_check_minutes: crate::heartbeat::default_chief_minutes(),
             lead_check_minutes: crate::heartbeat::default_lead_minutes(),
+            quiet_minutes: crate::resume::default_quiet_minutes(),
             columns,
             bad_column_sets: 0,
             profile: Profile::Auto,

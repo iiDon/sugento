@@ -529,6 +529,7 @@ pub enum Row {
     Parallel,
     ChiefCheck,
     LeadCheck,
+    QuietMinutes,
     Mode,
     Access,
     Tools,
@@ -560,6 +561,7 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
         Message::Parallel(_) => Row::Parallel,
         Message::ChiefCheck(_) => Row::ChiefCheck,
         Message::LeadCheck(_) => Row::LeadCheck,
+        Message::QuietMinutes(_) => Row::QuietMinutes,
         Message::SetMode(_) => Row::Mode,
         Message::ToggleAccess => Row::Access,
         Message::ToggleProjectTools => Row::Tools,
@@ -673,6 +675,8 @@ pub enum Message {
     ChiefCheck(i32),
     /// Change how often the leads check their workers.
     LeadCheck(i32),
+    /// Change how long a worker may be quiet before it is nudged.
+    QuietMinutes(i32),
     /// A lead's check, with the repo's issues from GitHub.
     HeartbeatIssues(
         usize,
@@ -3151,6 +3155,11 @@ impl App {
             }),
             Message::LeadCheck(step) => self.edit_project(|p| {
                 p.lead_check_minutes = (p.lead_check_minutes as i32 + step).clamp(0, 120) as u32;
+            }),
+            Message::QuietMinutes(step) => self.edit_project(|p| {
+                p.quiet_minutes = (p.quiet_minutes as i32 + step)
+                    .clamp(resume::MIN_QUIET as i32, resume::MAX_QUIET as i32)
+                    as u32;
             }),
             Message::HeartbeatIssues(pi, id, found, issues) => {
                 self.heartbeat_issues(pi, id, found, issues)
@@ -6713,6 +6722,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
+        quiet_minutes: crate::resume::default_quiet_minutes(),
         // The orchestrator sets them up from the first prompt.
         columns: Vec::new(),
         bad_column_sets: 0,

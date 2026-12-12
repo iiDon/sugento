@@ -391,6 +391,7 @@ pub fn state() -> State {
         max_fix: 3,
         chief_check_minutes: crate::heartbeat::default_chief_minutes(),
         lead_check_minutes: crate::heartbeat::default_lead_minutes(),
+        quiet_minutes: crate::resume::default_quiet_minutes(),
         columns: crate::model::default_columns(),
         bad_column_sets: 0,
         profile: Default::default(),

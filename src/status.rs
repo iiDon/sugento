@@ -324,6 +324,9 @@ impl State {
             State::NeedsAnswer { .. } => "Needs you".to_owned(),
             State::StoppedByUser => "Stopped by you".to_owned(),
             State::Lost { boss } if boss.is_empty() => "Lost: no reply to reminders".to_owned(),
+            State::Lost { boss } if boss == "you" => {
+                "Lost: no reply to reminders. You act next".to_owned()
+            }
             State::Lost { boss } => format!("Lost: no reply to reminders. {boss} acts next"),
             State::WaitingFor { name, since: 0 } => format!("Waiting for {name}"),
             State::WaitingFor { name, since } => {
@@ -417,6 +420,12 @@ fn agent_facts<'a>(project: &'a Project, agent: &'a Agent) -> Facts<'a> {
             Role::Chief => "the orchestrator",
             _ => boss.name.as_str(),
         });
+    // A lost worker is passed up: the lead, the orchestrator, then the user.
+    let boss = match agent.resume.escalated {
+        0 => boss,
+        1 => "the orchestrator",
+        _ => "you",
+    };
     Facts {
         boss,
         running: agent.busy,
