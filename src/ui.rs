@@ -605,6 +605,34 @@ fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
         .into()
 }
 
+/// A header button: the icon alone when the bar is tight, else with a short
+/// name. Its hover text is kept either way.
+fn header_button<'a>(
+    which: Icon,
+    label: &'static str,
+    tint: Color,
+    compact: bool,
+    message: Message,
+    hint: &'a str,
+) -> El<'a> {
+    let face = if compact {
+        button(center(icon(which, 16.0, tint))).width(32)
+    } else {
+        button(
+            container(labeled(which, label, tint))
+                .center_y(Fill)
+                .padding([0, 8]),
+        )
+    };
+    tip(
+        face.height(32)
+            .padding(0)
+            .style(ghost(true))
+            .on_press(message),
+        hint,
+    )
+}
+
 /// A button with an icon and a label.
 fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
     row![icon(which, 15.0, tint), text(label).size(13)]
@@ -2061,7 +2089,8 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 .map(|repo| 50.0 + repo.name.chars().count() as f32 * 8.0)
                 .sum::<f32>()
     };
-    let fixed = 640.0 + project.name.chars().count() as f32 * 10.0;
+    // Six named buttons need about 320 px more than six bare icons.
+    let fixed = 960.0 + project.name.chars().count() as f32 * 10.0;
     let compact = width < fixed;
     let page = |which: Icon, label: &'static str, page: Page| -> El<'a> {
         let go = button(if compact {
@@ -2123,8 +2152,12 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     };
     let map_tint = if app.state.show_map { VIOLET } else { MUTED };
     bar(row![
-        tip(
-            icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
+        header_button(
+            Icon::PanelLeft,
+            "Projects",
+            MUTED,
+            compact,
+            Message::TogglePane(Side::Left),
             "Show or hide the projects"
         ),
         if compact {
@@ -2150,40 +2183,48 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         repos,
         update,
         // Show or hide the map with the orchestrator and team leads.
-        tip(
-            button(
-                container(if compact {
-                    row![icon(Icon::Map, 16.0, map_tint)]
-                } else {
-                    labeled(Icon::Map, "Map", map_tint)
-                })
-                .center_y(Fill)
-                .padding([0, 8])
-            )
-            .height(32)
-            .padding(0)
-            .style(ghost(true))
-            .on_press(Message::ToggleMap),
+        header_button(
+            Icon::Map,
+            "Map",
+            map_tint,
+            compact,
+            Message::ToggleMap,
             if app.state.show_map {
                 "Hide the team map: plain board"
             } else {
                 "Show the team map"
             }
         ),
-        tip(
-            icon_button(Icon::Fit, Message::FitBoard),
+        header_button(
+            Icon::Fit,
+            "Fit",
+            MUTED,
+            compact,
+            Message::FitBoard,
             "Fit the boards in the window"
         ),
-        tip(
-            icon_button(Icon::Refresh, Message::RefreshAll),
+        header_button(
+            Icon::Refresh,
+            "Refresh",
+            MUTED,
+            compact,
+            Message::RefreshAll,
             "Check GitHub and look for updates"
         ),
-        tip(
-            icon_button(Icon::Settings, Message::OpenSettings),
+        header_button(
+            Icon::Settings,
+            "Settings",
+            MUTED,
+            compact,
+            Message::OpenSettings,
             "Project settings"
         ),
-        tip(
-            icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
+        header_button(
+            Icon::PanelRight,
+            "Chat",
+            MUTED,
+            compact,
+            Message::TogglePane(Side::Right),
             "Show or hide the chat"
         ),
     ]
