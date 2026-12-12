@@ -1,4 +1,4 @@
-﻿//! The task queue: a lead plans its tasks once, and the app starts each one
+//! The task queue: a lead plans its tasks once, and the app starts each one
 //! when it may. Tasks are known by their GitHub issue number, per repo.
 
 use std::collections::HashSet;
@@ -382,12 +382,12 @@ pub fn live_card(project: &Project, repo: usize, issue: u64) -> Option<&Card> {
         .find(|c| c.repo == repo && c.issue == Some(issue) && live(project, c))
 }
 
-/// The card of the unmerged task on this branch, if there is one.
-pub fn live_branch<'a>(project: &'a Project, repo: usize, branch: &str) -> Option<&'a Card> {
+/// The card of the unmerged task that the spawn with this print started.
+pub fn live_spawn(project: &Project, repo: usize, print: u64) -> Option<&Card> {
     project
         .cards
         .iter()
-        .find(|c| c.repo == repo && c.branch == branch && live(project, c))
+        .find(|c| c.repo == repo && c.marks.spawn == Some(print) && live(project, c))
 }
 
 /// The refusal for an issue a worker already has.

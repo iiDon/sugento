@@ -73,6 +73,8 @@ pub struct Marks {
     pub history: Vec<Entry>,
     /// The user put it away: off the board, still found in the archive.
     pub archived: bool,
+    /// Which `spawn` call started the card, so a replay after a restart finds it.
+    pub spawn: Option<u64>,
 }
 
 /// Data saved by an earlier version marked the cancel of an ended card on the
