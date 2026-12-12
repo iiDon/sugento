@@ -1,0 +1,2 @@
+AFTER: "1 with a problem · nothing needs you"  and the card stays in its working column with "Problem: The pull request has a merge conflict."
+(asserted by test a_fixable_problem_is_not_a_decision_for_the_user)

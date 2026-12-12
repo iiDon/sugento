@@ -1,0 +1,3 @@
+Header with a card whose PR has a merge conflict
+
+BEFORE: "1 with a problem · nothing needs you"  while the needs-you column holds that card
