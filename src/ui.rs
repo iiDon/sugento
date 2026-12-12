@@ -5829,8 +5829,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             saved_row(settings, Setting::Access, switch(project.full_access, Message::ToggleAccess)),
         )]
         .push(setting(
-            "Live Claude session (experimental)",
-            "On: Claude agents keep one process open and answer faster. Off: a new process for each message. Any problem falls back to the usual way. Turns that use Sugento's tools still start a new process.",
+            "Live Claude session",
+            "On: Claude agents keep one process open and answer faster. Off: a new process for each message. Any problem falls back to the usual way.",
             saved_row(settings, Setting::Live, switch(project.live_session, Message::ToggleLiveSession)),
         ))
         .extend(app.has_tools().then(|| {

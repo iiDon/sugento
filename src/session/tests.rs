@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::Provider;
+use iced::futures::StreamExt;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
@@ -609,9 +610,24 @@ fn an_interrupt_with_no_result_closes_the_process_instead_of_hanging() {
 fn an_interrupt_that_is_answered_does_not_close_the_process() {
     runtime().block_on(async {
         let live = started(0);
-        live.set_cut_wait(Duration::from_secs(1));
+        let wait = Duration::from_secs(3);
+        live.set_cut_wait(wait);
         live.send("slow job", true, None).unwrap();
-        until_busy(&live).await;
+        // The fake says "child" once its tool call runs and it waits for the
+        // Interrupt; a slow start (a process spawn under load) is not the
+        // answer being late.
+        let mut events = Box::pin(live.events());
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), events.next())
+                .await
+                .expect("the turn did not start")
+            {
+                Some(RunEvent::Text(text)) if text.starts_with("child") => break,
+                Some(_) => {}
+                None => panic!("the turn ended"),
+            }
+        }
+        let cut_at = Instant::now();
         assert!(live.interrupt());
         // Answered (a slow machine may take a while), then past the time limit.
         for _ in 0..400 {
@@ -621,7 +637,12 @@ fn an_interrupt_that_is_answered_does_not_close_the_process() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!live.0.cut.load(Ordering::SeqCst), "no answer");
-        tokio::time::sleep(Duration::from_millis(1300)).await;
+        // Past the time limit, counted from the Interrupt, however late the
+        // answer came.
+        tokio::time::sleep(
+            (cut_at + wait + Duration::from_millis(300)).saturating_duration_since(Instant::now()),
+        )
+        .await;
         assert!(!live.is_over());
         assert_eq!(texts(&one(&live, "next").await).len(), 1);
         live.halt();
@@ -971,7 +992,7 @@ pub(crate) mod token {
 
     pub(crate) struct Fixture {
         /// The file that lets a held "slow" turn of the fake go on.
-        release: std::path::PathBuf,
+        pub(crate) release: std::path::PathBuf,
         pub(crate) server: Server,
         pub(crate) live: Live,
         pub(crate) attach: Attach,
