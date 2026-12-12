@@ -4865,3 +4865,24 @@ fn a_slow_tick_still_starts_the_github_poll() {
     let again = app.update(Message::Tick);
     assert_eq!(again.units(), 0, "and does not start twice");
 }
+
+#[test]
+fn a_step_pop_keeps_the_fast_tick_until_it_ends() {
+    let mut app = test_app();
+    settled(&mut app);
+    app.ticks = 100;
+    assert!(!app.animating());
+    app.step_pops.insert((1, 0), 0.0);
+    assert!(app.card_motion() && app.animating());
+    // While the pop runs, each real tick is one fast step.
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.ticks, 101);
+    // It ends by itself, then the tick is slow again.
+    for _ in 0..60 {
+        let _ = app.update(Message::Tick);
+    }
+    assert!(!app.card_motion() && !app.animating());
+    let before = app.ticks;
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.ticks - before, SLOW_STEPS);
+}
