@@ -1,4 +1,4 @@
-//! The message box of the chat: one-click starters, the attached images, the
+//! The message box of the chat: the ghost suggestion, the attached images, the
 //! words being written, and Stop and Send.
 //!
 //! Enter sends (while the agent works, that steers it), Shift+Enter starts a
@@ -66,12 +66,22 @@ fn at_edge(editor: &Content, older: bool) -> bool {
     }
 }
 
-/// The keys of the message box: Enter sends, a paste is handled by the app, so
+/// The keys of the message box: Tab takes the ghost text, Enter sends, a paste is handled by the app, so
 /// an image can be attached, and Up or Down may recall. Every other key does
 /// its usual job.
-fn keys(press: KeyPress, busy: bool, recalls: impl Fn(bool) -> bool) -> Option<Binding<Message>> {
+fn keys(
+    press: KeyPress,
+    busy: bool,
+    ghost: Option<&str>,
+    recalls: impl Fn(bool) -> bool,
+) -> Option<Binding<Message>> {
     let plain = press.modifiers.is_empty();
     match press.key {
+        // Tab takes the ghost text of an empty box. Any other time it is left
+        // alone, so it moves the keyboard focus on (see `focus.rs`).
+        Key::Named(Named::Tab) if plain && ghost.is_some() => {
+            return ghost.map(|words| Binding::Custom(Message::Input(words.to_owned())));
+        }
         // While the agent works, Ctrl+Enter holds the message instead of steering.
         Key::Named(Named::Enter) if busy && press.modifiers.control() => {
             return Some(Binding::Custom(Message::Hold));
@@ -247,6 +257,27 @@ fn mention_picker<'a>(app: &'a App, is_chief: bool) -> El<'a> {
     Row::with_children(buttons).spacing(6).wrap().into()
 }
 
+/// What the empty box suggests: the agent's own `suggest`, shown in the
+/// thread it was made for; else, in the orchestrator's chat, "What needs me?"
+/// while something waits for the user. `None` otherwise (and once the user
+/// writes, attaches an image or has a question to answer), so Tab keeps
+/// moving the keyboard focus.
+pub fn suggestion_for<'a>(app: &App, agent: &'a Agent) -> Option<&'a str> {
+    if !app.input.is_empty() || !app.images.is_empty() || question::pending(agent).is_some() {
+        return None;
+    }
+    // A suggestion for another thread is not shown here; the fallback is.
+    if let Some((thread, words)) = &agent.suggestion
+        && *thread == app.open_thread()
+    {
+        return Some(words.as_str());
+    }
+    let waiting = app
+        .project()
+        .is_some_and(|p| crate::status::needs_you_count(p, None) > 0);
+    (agent.role == Role::Chief && waiting).then_some("What needs me?")
+}
+
 pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     let is_chief = agent.role == Role::Chief;
     let hint = match agent.role {
@@ -254,29 +285,19 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         Role::Lead { .. } => "Message this team lead…",
         Role::Worker { .. } => "Message this worker…",
     };
-    // One-click starters, so an empty box is never a dead end.
-    let starters: &[&str] = if is_chief {
-        &["What needs me?", "Status report", "Plan a feature: "]
-    } else {
-        &["What are you doing?", "What is blocking you?"]
-    };
-    let starters = Row::with_children(starters.iter().map(|&label| {
-        button(text(label.trim_end_matches(": ")).size(12))
-            .padding([5, 10])
-            .style(ghost(true))
-            .on_press(Message::Input(label.to_owned()))
-            .into()
-    }))
-    .spacing(6);
+    // The ghost text: what the agent proposed, or else a question from the
+    // board. Only an empty box shows it.
+    let hint_ghost: Option<&'a str> = suggestion_for(app, agent);
     // Stop and Send sit inside the box.
     let editor = iced::widget::text_editor(&app.editor)
-        .placeholder(match question::pending(agent) {
-            Some(_) => "Type your answer…",
-            None => hint,
+        .placeholder(match (question::pending(agent), hint_ghost) {
+            (Some(_), _) => "Type your answer…",
+            (None, Some(words)) => words,
+            (None, None) => hint,
         })
         .on_action(Message::Edit)
         .key_binding(move |press| {
-            keys(press, agent.busy, |older| {
+            keys(press, agent.busy, hint_ghost, |older| {
                 at_edge(&app.editor, older) && recall(agent, &app.input, older).is_some()
             })
         })
@@ -290,7 +311,9 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
             look.value = TEXT;
             look
         });
-    let (tips, ink) = if !agent.busy {
+    let (tips, ink) = if hint_ghost.is_some() && !agent.busy {
+        ("Tab takes the suggestion  ·  Enter sends", MUTED)
+    } else if !agent.busy {
         ("Enter sends  ·  Shift+Enter: new line", MUTED)
     } else if app.stop_armed(agent.id) {
         ("Press Esc again to stop", ORANGE)
@@ -366,7 +389,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     if !agent.held.is_empty() {
         all = all.push(held(agent));
     }
-    all.push(starters).push(picker).push(composer).into()
+    all.push(picker).push(composer).into()
 }
 
 #[cfg(test)]
@@ -411,11 +434,32 @@ mod tests {
     }
 
     fn pressed(key: KeyPress) -> Option<Binding<Message>> {
-        keys(key, false, |_| false)
+        keys(key, false, None, |_| false)
     }
 
     fn pressed_while_busy(key: KeyPress) -> Option<Binding<Message>> {
-        keys(key, true, |_| false)
+        keys(key, true, None, |_| false)
+    }
+
+    fn tab() -> KeyPress {
+        press(Key::Named(Named::Tab), Code::Tab, Modifiers::empty(), "\t")
+    }
+
+    #[test]
+    fn tab_takes_the_ghost_text_only_when_there_is_one() {
+        let taken = keys(tab(), false, Some("Go on"), |_| false);
+        assert!(matches!(taken, Some(Binding::Custom(Message::Input(t))) if t == "Go on"));
+        // No ghost text: the key is not ours, so it moves the focus on.
+        assert!(!matches!(
+            keys(tab(), false, None, |_| false),
+            Some(Binding::Custom(_))
+        ));
+        // Shift+Tab always walks the focus back.
+        let back = press(Key::Named(Named::Tab), Code::Tab, Modifiers::SHIFT, "");
+        assert!(!matches!(
+            keys(back, false, Some("Go on"), |_| false),
+            Some(Binding::Custom(_))
+        ));
     }
 
     #[test]
@@ -455,7 +499,7 @@ mod tests {
 
     #[test]
     fn up_recalls_only_when_it_may() {
-        let binding = keys(up(), false, |older| older);
+        let binding = keys(up(), false, None, |older| older);
         assert!(matches!(
             binding,
             Some(Binding::Custom(Message::Recall(true)))

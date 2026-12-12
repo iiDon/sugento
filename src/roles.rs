@@ -43,6 +43,7 @@ pub enum Verb {
     SetFields,
     SetLinks,
     SetStatusLine,
+    Suggest,
     AddRepo,
     /// Any change to the board's columns.
     Columns,
@@ -70,6 +71,7 @@ impl Verb {
             Action::SetFields { .. } => Self::SetFields,
             Action::SetLinks { .. } => Self::SetLinks,
             Action::SetStatusLine { .. } => Self::SetStatusLine,
+            Action::Suggest { .. } => Self::Suggest,
             Action::AddRepo { .. } => Self::AddRepo,
             Action::SetColumns { .. }
             | Action::AddColumn { .. }
@@ -102,7 +104,7 @@ use Reach::{No, OwnCard, OwnRepo, Yes};
 
 /// Columns: orchestrator, team lead, worker.
 #[rustfmt::skip]
-pub const MAY: [(Verb, [Reach; 3]); 21] = [
+pub const MAY: [(Verb, [Reach; 3]); 22] = [
     (Verb::Tell,       [Yes, Yes,     Yes]),
     (Verb::AskUser,    [Yes, Yes,     Yes]),
     (Verb::Report,     [No,  Yes,     OwnCard]),
@@ -115,6 +117,7 @@ pub const MAY: [(Verb, [Reach; 3]); 21] = [
     (Verb::SetFields,  [Yes, OwnRepo, OwnCard]),
     (Verb::SetLinks,   [Yes, OwnRepo, OwnCard]),
     (Verb::SetStatusLine,  [Yes, OwnRepo, OwnCard]),
+    (Verb::Suggest,    [Yes, Yes,     Yes]),
     (Verb::AddRepo,    [Yes, No,      No]),
     (Verb::Columns,    [Yes, No,      No]),
     (Verb::SuggestColumn, [No, Yes,   No]),
@@ -212,6 +215,7 @@ mod tests {
             (Verb::SetFields, Yes, OwnRepo, OwnCard),
             (Verb::SetLinks, Yes, OwnRepo, OwnCard),
             (Verb::SetStatusLine, Yes, OwnRepo, OwnCard),
+            (Verb::Suggest, Yes, Yes, Yes),
             (Verb::AddRepo, Yes, No, No),
             (Verb::Columns, Yes, No, No),
             (Verb::SuggestColumn, No, Yes, No),

@@ -4200,6 +4200,14 @@ impl App {
                 }
                 self.images.clear();
                 self.input.clear();
+                if let Some(agent) = self
+                    .state
+                    .current
+                    .and_then(|i| self.state.projects.get_mut(i))
+                    .and_then(|p| p.agent_mut(id))
+                {
+                    agent.suggestion = None;
+                }
                 if let Some(id) = self.selected {
                     self.chat_rows.show_mine(id);
                 }
@@ -4257,6 +4265,7 @@ impl App {
             return Task::none();
         };
         agent.hold(text, thread, paths);
+        agent.suggestion = None;
         self.images.clear();
         self.input.clear();
         self.editor = iced::widget::text_editor::Content::new();
@@ -5035,6 +5044,8 @@ impl App {
             agent.in_flight = true;
             agent.turn_thread = agent.reply_thread;
             agent.cut_thread = agent.turn_thread;
+            // A new turn proposes again, or the box has no suggestion.
+            agent.suggestion = None;
             // Started by a message of the user, or only by mail?
             let mark = agent.turn_mark;
             // A resend is the same turn again: it keeps its starter.
@@ -5706,6 +5717,11 @@ impl App {
                 }
                 ask_user(project, from, &text, options);
                 route_to_card(project, from, &shown);
+            }
+            Action::Suggest { text } => {
+                let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
+                let one_line: String = card_design::clean(&text).chars().take(200).collect();
+                agent.suggestion = (!one_line.is_empty()).then_some((agent.turn_thread, one_line));
             }
             Action::StatusReport(report) => {
                 let agent = project.agent_mut(from).ok_or("Unknown agent.")?;
@@ -7957,6 +7973,29 @@ pub(crate) mod tests {
                 .projects
                 .iter()
                 .all(|p| p.profile == model::Profile::NotCoder)
+        );
+    }
+
+    #[test]
+    fn the_suggest_action_makes_one_short_line_for_the_turns_thread() {
+        let (mut app, _, worker) = merged_app();
+        let long = format!("Line one\n\u{202e}line two {}", "x".repeat(300));
+        let suggest = |text: &str| Action::Suggest { text: text.into() };
+        let _ = app.apply_actions(0, worker, vec![suggest(&long)]);
+        let agent = app.state.projects[0].agent(worker).unwrap();
+        let (thread, words) = agent.suggestion.clone().expect("a suggestion");
+        assert_eq!(thread, agent.turn_thread);
+        assert!(!words.contains('\n') && !words.contains('\u{202e}'));
+        assert!(words.starts_with("Line one line two"));
+        assert_eq!(words.chars().count(), 200);
+        // Empty text clears it.
+        let _ = app.apply_actions(0, worker, vec![suggest("  ")]);
+        assert!(
+            app.state.projects[0]
+                .agent(worker)
+                .unwrap()
+                .suggestion
+                .is_none()
         );
     }
 

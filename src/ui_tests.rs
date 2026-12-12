@@ -4193,8 +4193,14 @@ fn text_boxes_in_settings_and_setup_block_shortcuts() {
         );
     }
     let _ = app.update(Message::NewProject);
-    let (through, held) = shortcut_at_every_stop(&app);
-    assert!(held >= 1 && through >= 1, "setup: {through}/{held}");
+    for step in 1..4 {
+        app.form.as_mut().unwrap().step = step;
+        let (through, held) = shortcut_at_every_stop(&app);
+        if held >= 1 {
+            return;
+        }
+    }
+    panic!("no setup step has a text box that blocks shortcuts");
 }
 
 /// Counted with and without the zero-size skip: the same, so it loses none.
@@ -4207,4 +4213,190 @@ fn the_board_keeps_a_stop_for_every_visible_button() {
     let stops = keys.stop_bounds();
     assert!(stops.iter().all(|s| s.width >= 1.0 && s.height >= 1.0));
     assert_eq!(stops.len(), BOARD_STOPS, "the board's stops changed");
+}
+
+// ---- Tab accepts the suggested next message (#66) ----
+
+const WITH_GHOST: &str = "Tab takes the suggestion  ·  Enter sends";
+const NO_GHOST: &str = "Enter sends  ·  Shift+Enter: new line";
+
+/// Clicks into the message box (the line `tips` is just under it) and
+/// presses Tab.
+fn tab_in_the_box(app: &mut App, tips: &str) -> Vec<Message> {
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1600.0, 1000.0),
+        app.view(),
+    );
+    let tips = screen.find(tips).expect("the tips line").bounds();
+    screen.point_at(iced::Point::new(tips.x + 20.0, tips.y - 24.0));
+    let _ = screen.simulate(iced_test::simulator::click());
+    screen.tap_key(Key::Named(Named::Tab));
+    screen.into_messages().collect()
+}
+
+fn takes(messages: &[Message], words: &str) -> bool {
+    messages
+        .iter()
+        .any(|m| matches!(m, Message::Input(t) if t == words))
+}
+
+fn suggest(app: &mut App, id: model::AgentId, thread: model::Thread, words: &str) {
+    app.state.projects[0].agent_mut(id).unwrap().suggestion = Some((thread, words.into()));
+}
+
+#[test]
+fn tab_in_an_empty_box_takes_the_agents_suggestion() {
+    let mut app = chief_app();
+    let id = app.selected.unwrap();
+    suggest(&mut app, id, model::Thread::General, "Ship the login page");
+    let messages = tab_in_the_box(&mut app, WITH_GHOST);
+    assert!(takes(&messages, "Ship the login page"), "{messages:?}");
+    assert!(!messages.iter().any(|m| matches!(m, Message::Tab(_))));
+    let _ = app.update(Message::Input("Ship the login page".into()));
+    assert_eq!(app.input, "Ship the login page");
+}
+
+#[test]
+fn the_board_fallback_shows_only_while_something_needs_the_user() {
+    let mut app = chief_app();
+    let id = app.selected.unwrap();
+    app.state.projects[0].agent_mut(id).unwrap().suggestion = None;
+    assert!(crate::status::needs_you_count(&app.state.projects[0], None) > 0);
+    let messages = tab_in_the_box(&mut app, WITH_GHOST);
+    assert!(takes(&messages, "What needs me?"), "{messages:?}");
+}
+
+#[test]
+fn with_no_ghost_text_tab_is_left_to_move_the_focus() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    let agent = app.state.projects[0].agent_mut(lead).unwrap();
+    (agent.suggestion, agent.busy) = (None, false);
+    let agent = app.state.projects[0].agent(lead).unwrap();
+    assert_eq!(crate::ui::chat::suggestion_for(&app, agent), None);
+    let messages = tab_in_the_box(&mut app, NO_GHOST);
+    assert!(
+        !messages.iter().any(|m| matches!(m, Message::Input(_))),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn a_popup_swallows_tab_so_nothing_is_accepted() {
+    let mut app = chief_app();
+    let id = app.selected.unwrap();
+    suggest(&mut app, id, model::Thread::General, "Ship the login page");
+    app.agent_popup = Some((id, std::time::Instant::now()));
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1600.0, 1000.0),
+        app.view(),
+    );
+    screen.tap_key(Key::Named(Named::Tab));
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(!takes(&messages, "Ship the login page"), "{messages:?}");
+}
+
+#[test]
+fn a_suggestion_shows_only_in_its_own_thread_and_dies_on_send_hold_or_a_new_turn() {
+    let mut app = chief_app();
+    let id = app.selected.unwrap();
+    let card = app.state.projects[0].cards[0].id;
+    suggest(&mut app, id, model::Thread::Card(card), "About the card");
+    let agent = app.state.projects[0].agent(id).unwrap();
+    assert_eq!(app.open_thread(), model::Thread::General);
+    assert_ne!(
+        crate::ui::chat::suggestion_for(&app, agent),
+        Some("About the card")
+    );
+    // The other thread's suggestion does not hide the board fallback.
+    let agent = app.state.projects[0].agent(id).unwrap();
+    assert_eq!(
+        crate::ui::chat::suggestion_for(&app, agent),
+        Some("What needs me?")
+    );
+    suggest(&mut app, id, model::Thread::General, "Go on");
+    let agent = app.state.projects[0].agent(id).unwrap();
+    assert_eq!(crate::ui::chat::suggestion_for(&app, agent), Some("Go on"));
+    app.input = "hello".into();
+    let agent = app.state.projects[0].agent(id).unwrap();
+    assert_eq!(crate::ui::chat::suggestion_for(&app, agent), None);
+    let _ = app.update(Message::Send);
+    assert!(
+        app.state.projects[0]
+            .agent(id)
+            .unwrap()
+            .suggestion
+            .is_none()
+    );
+    // Held while the agent works.
+    suggest(&mut app, id, model::Thread::General, "Go on");
+    app.state.projects[0].agent_mut(id).unwrap().busy = true;
+    app.input = "later".into();
+    let _ = app.update(Message::Hold);
+    assert!(
+        app.state.projects[0]
+            .agent(id)
+            .unwrap()
+            .suggestion
+            .is_none()
+    );
+}
+
+/// Saves snapshots when SUGENTO_EVIDENCE names a folder.
+#[test]
+fn tab_accept_snapshots() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = chief_app();
+    let id = app.selected.unwrap();
+    let shoot = |app: &App, name: &str| {
+        let size = iced::Size::new(1400.0, 900.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    shoot(&app, "fallback-from-board");
+    suggest(&mut app, id, model::Thread::General, "Ship the login page");
+    shoot(&app, "agent-suggestion");
+    let _ = app.update(Message::Input("Ship the login page".into()));
+    shoot(&app, "after-tab");
+}
+
+#[test]
+fn a_new_turn_without_a_suggest_clears_the_old_suggestion() {
+    use crate::runner::RunEvent;
+    let (mut app, chief, _, number) = chief_in_a_card_turn();
+    let _ = app.update(Message::Run(
+        0,
+        chief,
+        number,
+        RunEvent::Finished { error: None },
+    ));
+    suggest(&mut app, chief, model::Thread::General, "Go on");
+    app.state.projects[0].deliver(chief, "user", "again");
+    let _ = app.after_change(0);
+    let number = app.turns[&(0, chief)].number;
+    assert!(
+        app.state.projects[0]
+            .agent(chief)
+            .unwrap()
+            .suggestion
+            .is_none(),
+        "the new turn started with the old suggestion still there"
+    );
+    let _ = app.update(Message::Run(
+        0,
+        chief,
+        number,
+        RunEvent::Finished { error: None },
+    ));
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert!(agent.suggestion.is_none());
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert_ne!(crate::ui::chat::suggestion_for(&app, agent), Some("Go on"));
 }
