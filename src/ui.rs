@@ -2455,7 +2455,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         } else {
             (room_w / needed).min(room_h / tall).min(1.0)
         };
-        app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.5, 2.0));
+        app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.2, 2.0));
         let share = (width - (boards_count - 1.0) * GAP) / boards_count;
         // A board is as wide as its columns need at least, and stops growing
         // once they are wide enough.
