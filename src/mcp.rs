@@ -105,15 +105,35 @@ fn tick() -> u64 {
     EPOCH.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// The longest one `bind` spends taking in waiting connections. What still
-/// waits after that goes to the normal accept loop.
+/// The longest `bind` (or any change of a token) spends marking the queue of
+/// the door. A full backlog may refuse the mark; it is tried again until then.
 const DRAIN_LIMIT: Duration = Duration::from_millis(250);
 
-/// Takes in the connections that wait at the door and stamps them with the
-/// count of now. Set once the server runs. `bind` calls it first, so a
-/// request that a client sent before the next turn's message, and that the
-/// accept loop has not reached yet, is stamped as the earlier turn's (#350).
-type Drain = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+/// Marks, in the queue of waiting connections, the point where a token
+/// changed (the count it changed to). The accept thread takes the connections
+/// in the order they arrived, so every connection taken in before a mark was
+/// waiting when the token changed, and is of the earlier turn (#350, #363).
+/// Set once the server runs.
+type Drain = Arc<Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>;
+
+/// The marks that were sent and are not yet taken in, by the address of the
+/// connection that makes the mark; and how many connections were taken in.
+#[derive(Default)]
+struct Marks {
+    pending: Mutex<HashMap<std::net::SocketAddr, (u64, std::net::TcpStream)>>,
+    accepted: AtomicU64,
+}
+
+/// Counts a change of a token and marks it at the door. Called with the lock
+/// of the tokens held, so the marks come in the order of the counts.
+fn changed(drain: &Drain) -> u64 {
+    let count = tick();
+    let mark = drain.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(mark) = mark {
+        mark(count);
+    }
+    count
+}
 
 /// A live token: whose it is, the role it had when the turn started, whether
 /// the tool has asked for our tools with it, and the count of its last change.
@@ -140,17 +160,9 @@ impl Pass {
     /// else: the entry of the token now names this owner and role. Called
     /// under the session's lock, before the message is written.
     pub fn bind(&self, owner: Owner, role: Role) {
-        let drain = self
-            .drain
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(drain) = drain {
-            drain();
-        }
         let mut tokens = lock(&self.tokens);
-        let changed = tick();
-        tokens.insert(self.attach.token.clone(), (owner, role, false, changed));
+        let count = changed(&self.drain);
+        tokens.insert(self.attach.token.clone(), (owner, role, false, count));
     }
 
     /// The turn is over: a tool call with the token is refused until the next
@@ -159,9 +171,9 @@ impl Pass {
     /// leave it without tools. The file stays; the token is the process's.
     pub fn unbind(&self) {
         let mut tokens = lock(&self.tokens);
-        if let Some((owner, _, _, changed)) = tokens.get_mut(&self.attach.token) {
+        if let Some((owner, _, _, count)) = tokens.get_mut(&self.attach.token) {
             owner.turn = IDLE;
-            *changed = tick();
+            *count = changed(&self.drain);
         }
     }
 
@@ -192,6 +204,7 @@ pub struct Server {
     folder: PathBuf,
     tokens: Tokens,
     drain: Drain,
+    marks: Arc<Marks>,
     /// Where Codex keeps its config; see `use_codex_home`.
     codex_home: Option<PathBuf>,
 }
@@ -220,6 +233,7 @@ impl Server {
             folder,
             tokens: Tokens::default(),
             drain: Drain::default(),
+            marks: Arc::default(),
             codex_home: None,
         };
         Ok((server, listener))
@@ -233,6 +247,7 @@ impl Server {
             folder: self.folder.clone(),
             tokens: self.tokens.clone(),
             drain: self.drain.clone(),
+            marks: self.marks.clone(),
         };
         iced::stream::channel(32, async move |calls| accept(listener, door, calls).await)
     }
@@ -326,8 +341,8 @@ impl Server {
         };
         file.write_all(text.as_bytes())?;
         let mut tokens = lock(&self.tokens);
-        let changed = tick();
-        tokens.insert(token, (owner, role, false, changed));
+        let count = changed(&self.drain);
+        tokens.insert(token, (owner, role, false, count));
         Ok(pass)
     }
 
@@ -980,96 +995,107 @@ struct Door {
     folder: PathBuf,
     tokens: Tokens,
     drain: Drain,
+    marks: Arc<Marks>,
 }
 
-/// Stops the accept thread when the server's stream is dropped.
-struct Stop(Arc<std::sync::atomic::AtomicBool>);
+/// Stops the accept thread when the server's stream is dropped: the flag is
+/// set and the blocked `accept` is woken by a connection to its own port.
+struct Stop(Arc<std::sync::atomic::AtomicBool>, u16);
 
 impl Drop for Stop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect_timeout(
+            &(Ipv4Addr::LOCALHOST, self.1).into(),
+            Duration::from_millis(100),
+        );
     }
 }
 
-/// How long the accept thread rests when nothing waits.
-const REST: Duration = Duration::from_millis(1);
-
 async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
-    // The accept thread and `bind` share the one socket. Both must never
-    // block: the socket is non-blocking.
-    let waiting = listener
-        .try_clone()
-        .and_then(|clone| clone.set_nonblocking(true).map(|()| clone));
-    let (Ok(waiting), Ok(())) = (waiting, listener.set_nonblocking(true)) else {
+    // The thread below is the only one that takes connections in, and it
+    // waits in `accept` for them: an idle app costs nothing.
+    if listener.set_nonblocking(false).is_err() {
         log(&door.folder, "server did not start");
         return;
-    };
+    }
     let busy = Arc::new(());
     let runtime = tokio::runtime::Handle::current();
     let start = {
         let (door, runtime, busy) = (door.clone(), runtime.clone(), busy.clone());
-        Arc::new(Mutex::new(
-            move |stream: std::net::TcpStream, calls: mpsc::Sender<Call>| {
-                // Stamped first, whatever follows: this is the turn the
-                // connection is of.
-                let seen = EPOCH.load(Ordering::SeqCst);
-                // A runaway client must not pile up tasks without end.
-                if Arc::strong_count(&busy) > 64 {
+        move |stream: std::net::TcpStream, calls: mpsc::Sender<Call>, seen: u64| {
+            // A runaway client must not pile up tasks without end.
+            if Arc::strong_count(&busy) > 64 {
+                return;
+            }
+            let Ok(()) = stream.set_nonblocking(true) else {
+                return;
+            };
+            let _inside = runtime.enter();
+            let Ok(stream) = TcpStream::from_std(stream) else {
+                return;
+            };
+            let (door, busy) = (door.clone(), busy.clone());
+            runtime.spawn(async move {
+                handle(stream, &door, calls, seen).await;
+                drop(busy);
+            });
+        }
+    };
+    // Marks a change of a token in the queue of the door (see `Drain`). The
+    // lock is held from the connect until the mark is written down, so the
+    // thread cannot take the mark in before it is known as one.
+    let mark = {
+        let (marks, folder) = (door.marks.clone(), door.folder.clone());
+        let address: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, door.port).into();
+        move |count: u64| {
+            let until = std::time::Instant::now() + DRAIN_LIMIT;
+            loop {
+                let mut pending = marks.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Ok(client) =
+                    std::net::TcpStream::connect_timeout(&address, Duration::from_millis(50))
+                {
+                    if let Ok(local) = client.local_addr() {
+                        pending.insert(local, (count, client));
+                    }
                     return;
                 }
-                let Ok(()) = stream.set_nonblocking(true) else {
+                drop(pending);
+                if std::time::Instant::now() >= until {
+                    log(&folder, "the door was full: a change was not marked");
                     return;
-                };
-                let _inside = runtime.enter();
-                let Ok(stream) = TcpStream::from_std(stream) else {
-                    return;
-                };
-                let (door, busy) = (door.clone(), busy.clone());
-                runtime.spawn(async move {
-                    handle(stream, &door, calls, seen).await;
-                    drop(busy);
-                });
-            },
-        ))
-    };
-    let drain = {
-        let (start, calls) = (start.clone(), calls.clone());
-        let waiting = waiting
-            .try_clone()
-            .and_then(|w| w.set_nonblocking(true).map(|()| w));
-        move || {
-            let Ok(waiting) = &waiting else { return };
-            // Not blocking: it ends when nothing waits. A flood cannot hold
-            // the next turn back: after the limit the rest is left to the
-            // accept thread.
-            let until = std::time::Instant::now() + DRAIN_LIMIT;
-            while std::time::Instant::now() < until {
-                let Ok((stream, _)) = waiting.accept() else {
-                    break;
-                };
-                let start = start.lock().unwrap_or_else(PoisonError::into_inner);
-                start(stream, calls.clone());
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
     };
-    *door.drain.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(drain));
+    *door.drain.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(mark));
     // A thread of its own takes the connections in, so a busy app (or a
-    // handler that is slow) cannot let the kernel's backlog fill: a client
-    // that waits outside the backlog could not be told from one of the next
-    // turn (#363).
+    // handler that is slow) cannot let the kernel's backlog fill (#363).
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _stop = Stop(stop.clone());
+    let _stop = Stop(stop.clone(), door.port);
     let thread = {
-        let calls = calls.clone();
+        let (marks, calls) = (door.marks.clone(), calls.clone());
+        let mut seen = EPOCH.load(Ordering::SeqCst);
         move || {
-            while !stop.load(Ordering::SeqCst) {
-                match waiting.accept() {
-                    Ok((stream, _)) => {
-                        let start = start.lock().unwrap_or_else(PoisonError::into_inner);
-                        start(stream, calls.clone());
-                    }
-                    Err(_) => std::thread::sleep(REST),
+            loop {
+                let accepted = listener.accept();
+                if stop.load(Ordering::SeqCst) {
+                    return;
                 }
+                let Ok((stream, peer)) = accepted else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                marks.accepted.fetch_add(1, Ordering::SeqCst);
+                let mut pending = marks.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some((count, _client)) = pending.remove(&peer) {
+                    // A mark: what comes after it is of the new count.
+                    seen = count;
+                    continue;
+                }
+                drop(pending);
+                start(stream, calls.clone(), seen);
             }
         }
     };
