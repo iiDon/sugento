@@ -524,6 +524,7 @@ mod tests {
         let mut missing = Default::default();
         crate::status::check_folders(&mut p, &seen, &mut missing, 1000);
         crate::status::check_folders(&mut p, &seen, &mut missing, 5000);
+        p.refresh_cards();
         let card = card(&p, id);
         assert!(card.closed && !card.needs_user);
         assert_ne!(card.kind, Kind::NeedsYou);
@@ -549,6 +550,10 @@ mod tests {
         );
         let agent = p.agent(worker).unwrap();
         assert!(!agent.busy && agent.inbox.is_empty());
+        // A user stop wins: the cancelled worker cannot be reopened.
+        p.agent_mut(worker).unwrap().stopped_by_user = true;
+        let why = reopen(&mut p, lead, id, None, "again").unwrap_err();
+        assert!(why.contains("only the user"), "{why}");
         let chief = p.chief().unwrap().id;
         let (mut q, id, _, _) = team();
         assert!(finish(&mut q, chief, id, Outcome::Cancelled, None, "x").is_ok());

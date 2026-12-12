@@ -8305,7 +8305,6 @@ pub(crate) mod tests {
         let why = queue::spawn_refusal(project, 0, 7).unwrap();
         assert!(why.contains(&worker), "{why}");
         // A cancelled task frees the issue again.
-        let card = project.cards[0].id;
         let project = &mut app.state.projects[0];
         project.cards[0].marks.ended = Some(card_tools::Ended {
             outcome: card_tools::Outcome::Cancelled,
@@ -8313,8 +8312,41 @@ pub(crate) mod tests {
             column: 0,
             cancelled_issue: false,
         });
-        let _ = card;
         assert!(queue::spawn_refusal(project, 0, 7).is_none());
+    }
+
+    #[test]
+    fn spawn_refusal_covers_an_idle_holder_but_not_another_repo_or_a_merged_card() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let worker = project.cards[0].worker;
+        // Idle: not busy, nothing to do, still holds the issue.
+        project.agent_mut(worker).unwrap().busy = false;
+        assert!(queue::spawn_refusal(project, 0, 7).is_some());
+        // The same number in another repo is a different issue.
+        assert!(queue::spawn_refusal(project, 1, 7).is_none());
+        // A merged card no longer holds it.
+        project.cards[0].merged = true;
+        assert!(queue::spawn_refusal(project, 0, 7).is_none());
+    }
+
+    #[test]
+    fn cancelling_halts_the_running_turn_of_the_worker() {
+        let (mut app, card, worker) = merged_app();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        app.state.projects[0].deliver(worker, "user", "go");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, worker)));
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Cancelled,
+            column: None,
+            summary: "not needed".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        assert!(!app.turns.contains_key(&(0, worker)));
+        assert!(!app.state.projects[0].agent(worker).unwrap().busy);
     }
 
     #[test]
