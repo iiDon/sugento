@@ -4634,4 +4634,16 @@ fn a_pop_is_dropped_when_its_card_loses_the_step() {
     app.steps_dirty = true;
     let _ = app.update(Message::Tick);
     assert!(!app.card_motion());
+    // A removed card leaves no pop either.
+    app.state.projects[0].cards[0].design.steps = vec![step(StepState::Doing)];
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    app.state.projects[0].cards[0].design.steps[0].state = StepState::Done;
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    assert!(app.card_motion());
+    app.state.projects[0].cards.remove(0);
+    app.steps_dirty = true;
+    let _ = app.update(Message::Tick);
+    assert!(!app.card_motion());
 }

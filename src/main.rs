@@ -1085,6 +1085,8 @@ pub struct App {
     step_pops: HashMap<(u64, usize), f32>,
     /// Set when a step was set or changed (and once at the start); only
     /// then does a tick look at the cards' steps.
+    /// `card_design::apply` is the only code that writes steps, and both
+    /// places that call it set this.
     steps_dirty: bool,
     /// How many times the cards' steps were scanned (tests only).
     #[cfg(test)]
