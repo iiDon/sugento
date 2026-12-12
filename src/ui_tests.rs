@@ -2849,3 +2849,45 @@ fn ended_cards_images() {
             .expect("save the image");
     }
 }
+
+#[test]
+fn the_map_button_has_a_name_and_toggles_the_map() {
+    let mut app = demo_app();
+    let before = app.state.show_map;
+    interact_sized(&mut app, iced::Size::new(2000.0, 900.0), |screen| {
+        click_nth(screen, "Map", 0)
+    });
+    assert_ne!(app.state.show_map, before, "a click on Map toggles it");
+}
+
+#[test]
+fn the_welcome_demo_button_renders() {
+    let mut app = test_app();
+    app.state.projects.clear();
+    app.state.current = None;
+    interact(&mut app, |screen| {
+        assert!(screen.find("Watch the demo").is_ok());
+    });
+}
+
+/// Saves the header and the welcome screen as images when SUGENTO_EVIDENCE
+/// names a folder.
+#[test]
+fn icon_names_images() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let save = |app: &App, size: iced::Size, name: &str| {
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    let app = demo_app();
+    save(&app, iced::Size::new(1600.0, 500.0), "header-wide");
+    save(&app, iced::Size::new(760.0, 500.0), "header-compact");
+    let mut empty = test_app();
+    empty.state.projects.clear();
+    empty.state.current = None;
+    save(&empty, iced::Size::new(1000.0, 600.0), "welcome");
+}

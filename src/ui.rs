@@ -1201,7 +1201,7 @@ fn welcome(app: &App) -> El<'_> {
                 .padding([11, 18])
                 .style(solid(VIOLET))
                 .on_press(Message::NewProject),
-            button(labeled(Icon::Eye, "Watch the demo", MUTED))
+            button(labeled(Icon::Play, "Watch the demo", MUTED))
                 .padding([11, 18])
                 .style(ghost(true))
                 .on_press(Message::StartDemo),
@@ -1790,10 +1790,15 @@ fn archive_button<'a>(lane: u64, count: usize, open: bool) -> El<'a> {
 
 fn archive_search<'a>(app: &'a App) -> El<'a> {
     container(
-        text_input("Search the archive…", &app.archive_search)
-            .on_input(Message::ArchiveSearch)
-            .size(z(12.0))
-            .padding(z(8.0)),
+        row![
+            icon(Icon::Search, z(13.0), MUTED),
+            text_input("Search the archive…", &app.archive_search)
+                .on_input(Message::ArchiveSearch)
+                .size(z(12.0))
+                .padding(z(8.0)),
+        ]
+        .spacing(z(6.0))
+        .align_y(Center),
     )
     .height(z(SEARCH_H))
     .into()
@@ -2116,6 +2121,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         ),
         _ => Space::new().width(0).height(0).into(),
     };
+    let map_tint = if app.state.show_map { VIOLET } else { MUTED };
     bar(row![
         tip(
             icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
@@ -2145,12 +2151,15 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         update,
         // Show or hide the map with the orchestrator and team leads.
         tip(
-            button(center(icon(
-                Icon::Eye,
-                16.0,
-                if app.state.show_map { VIOLET } else { MUTED }
-            )))
-            .width(32)
+            button(
+                container(if compact {
+                    row![icon(Icon::Map, 16.0, map_tint)]
+                } else {
+                    labeled(Icon::Map, "Map", map_tint)
+                })
+                .center_y(Fill)
+                .padding([0, 8])
+            )
             .height(32)
             .padding(0)
             .style(ghost(true))
@@ -4176,7 +4185,8 @@ fn rich_table<'a>(table: table::Table) -> El<'a> {
 fn step_icon(line: &str) -> Icon {
     match line.split(' ').next().unwrap_or_default() {
         "Editing" | "Writing" => Icon::Code,
-        "Reading" | "Searching" => Icon::Eye,
+        "Reading" => Icon::Eye,
+        "Searching" => Icon::Search,
         "Running" => Icon::Cpu,
         _ => Icon::Settings,
     }
@@ -5802,7 +5812,7 @@ fn model_picker<'a>(
 
     let words = app.model_search.trim().to_lowercase();
     let search = row![
-        icon(Icon::Eye, 14.0, MUTED),
+        icon(Icon::Search, 14.0, MUTED),
         text_input("Search models…", &app.model_search)
             .on_input(Message::ModelSearch)
             .padding(4)
