@@ -48,7 +48,7 @@ fn outcome_color(outcome: Outcome) -> Color {
 
 fn status_color(state: &Status) -> Color {
     match state {
-        Status::NeedsAnswer { .. } => RED,
+        Status::NeedsAnswer { .. } | Status::LostToUser => RED,
         Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
         Status::Ended(outcome) => outcome_color(*outcome),
@@ -3806,6 +3806,10 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
             } else {
                 format!("It did not answer its reminders. {boss} acts next; nothing for you to do.")
             },
+            Next::Chat,
+        ),
+        Status::LostToUser => say(
+            "It did not answer its reminders, and nobody else acted. Write to it to wake it, or take the task over.",
             Next::Chat,
         ),
         Status::StoppedByUser => say(

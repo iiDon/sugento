@@ -611,20 +611,37 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
         }
         // Lost and told, and nobody answered for another quiet spell: pass it
         // up one level. Nothing is started; a stopped agent never gets here.
-        if agent.resume.lost
-            && agent.resume.told
-            && agent.resume.escalated < 2
-            && !agent.busy
-            && agent.inbox.is_empty()
-            && unfinished
-            && agent.resume.told_at > 0
-            && now.saturating_sub(agent.resume.told_at) >= limit
-        {
-            agent.resume.escalated += 1;
-            agent.resume.told_at = now;
-            up.push((agent.id, agent.resume.escalated));
-            relabel = true;
-            continue;
+        if agent.resume.lost && agent.resume.told && agent.resume.escalated < 2 {
+            // Saved before the time was kept: the spell starts now.
+            if agent.resume.told_at == 0 {
+                agent.resume.told_at = now;
+            }
+            let since = agent.resume.told_at;
+            if !agent.busy
+                && agent.inbox.is_empty()
+                && unfinished
+                && now.saturating_sub(since) >= limit
+            {
+                // Somebody wrote to the worker or moved its card since the
+                // last level was told: it is not silent, so the spell starts
+                // over and nobody new is told.
+                let acted = agent
+                    .transcript
+                    .iter()
+                    .any(|e| matches!(e.who, Who::From(_)) && e.at > since)
+                    || project.cards.iter().any(|card| {
+                        card.worker == agent.id
+                            && (card.updated > since
+                                || card.marks.history.last().is_some_and(|e| e.at > since))
+                    });
+                agent.resume.told_at = now;
+                if !acted {
+                    agent.resume.escalated += 1;
+                    up.push((agent.id, agent.resume.escalated));
+                }
+                relabel = true;
+                continue;
+            }
         }
         let spent = agent.resume.nudges >= MAX_NUDGES;
         // Every reminder went unanswered: one more quiet spell and it is
@@ -1661,5 +1678,75 @@ mod tests {
         tick(&mut project, now + 60, 0);
         assert_eq!(project.agent(id).unwrap().resume.nudges, 2);
         assert_eq!(default_quiet_minutes() * 60, IDLE_LIMIT as u32);
+    }
+
+    #[test]
+    fn a_lead_that_acted_gets_no_message_to_the_orchestrator() {
+        let (mut project, id, now) = just_lost();
+        // The lead moves the card during the spell.
+        let card = project.cards.iter_mut().find(|c| c.worker == id).unwrap();
+        card.updated = now + 5;
+        tick(&mut project, now + IDLE_LIMIT, 0);
+        assert_eq!(chief_mail(&project), 0);
+        assert_eq!(project.agent(id).unwrap().resume.escalated, 0);
+        // Silence after that spell is passed up, once.
+        tick(&mut project, now + 2 * IDLE_LIMIT, 0);
+        assert_eq!(chief_mail(&project), 1);
+        // The orchestrator then writes to the worker: the user is not shown.
+        let agent = project.agent_mut(id).unwrap();
+        agent.push(Who::From("chief".to_owned()), "hi");
+        agent.transcript.last_mut().unwrap().at = now + 2 * IDLE_LIMIT + 5;
+        tick(&mut project, now + 3 * IDLE_LIMIT, 0);
+        assert_eq!(user_lines(&project), 0);
+    }
+
+    #[test]
+    fn lost_woken_then_quiet_again_does_not_repeat() {
+        let (mut project, id, now) = just_lost();
+        tick(&mut project, now + IDLE_LIMIT, 0);
+        assert_eq!(chief_mail(&project), 1);
+        // Woken by a turn, then quiet again with reminders spent.
+        started(&mut project, id, &[], &["[from lead] hi".to_owned()]);
+        quiet_rounds(&mut project, id, 2 * MAX_NUDGES + 4);
+        assert_eq!((lead_mail(&project, id), chief_mail(&project)), (1, 1));
+        assert_eq!(user_lines(&project), 0);
+    }
+
+    #[test]
+    fn an_old_save_with_no_time_starts_its_spell_on_load() {
+        let (mut project, id, now) = just_lost();
+        project.agent_mut(id).unwrap().resume.told_at = 0;
+        tick(&mut project, now + 50 * IDLE_LIMIT, 0);
+        assert_eq!(chief_mail(&project), 0);
+        tick(&mut project, now + 51 * IDLE_LIMIT, 0);
+        assert_eq!(chief_mail(&project), 1);
+    }
+
+    #[test]
+    fn lost_to_the_user_needs_you_until_the_user_writes_or_the_card_moves() {
+        let (mut project, id, now) = just_lost();
+        let before = crate::status::needs_you_count(&project, None);
+        tick(&mut project, now + IDLE_LIMIT, 0);
+        tick(&mut project, now + 2 * IDLE_LIMIT, 0);
+        assert_eq!(crate::status::needs_you_count(&project, None), before + 1);
+        let card = project.cards.iter().find(|c| c.worker == id).unwrap();
+        let state = crate::status::of_card(&project, card);
+        assert_eq!(state.kind(), crate::model::Kind::NeedsYou);
+        // Merged: never shown.
+        project
+            .cards
+            .iter_mut()
+            .find(|c| c.worker == id)
+            .unwrap()
+            .merged = true;
+        assert_eq!(crate::status::needs_you_count(&project, None), before);
+        project
+            .cards
+            .iter_mut()
+            .find(|c| c.worker == id)
+            .unwrap()
+            .merged = false;
+        user_wrote(project.agent_mut(id).unwrap());
+        assert_eq!(crate::status::needs_you_count(&project, None), before);
     }
 }
