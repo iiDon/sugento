@@ -389,6 +389,15 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
     fs::copy(main.0.join("Cargo.lock"), tree.0.join("Cargo.lock")).unwrap();
     fs::create_dir_all(tree.0.join("src")).unwrap();
     fs::copy(main.0.join("src/main.rs"), tree.0.join("src/main.rs")).unwrap();
+    // Not every system keeps the time in `fs::copy`: make them the same.
+    for name in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
+        let time = fs::metadata(main.0.join(name)).unwrap().modified().unwrap();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(tree.0.join(name))
+            .unwrap();
+        file.set_modified(time).unwrap();
+    }
     let mut quiet = env();
     quiet.quiet = Duration::ZERO;
     let out = seed_one(
