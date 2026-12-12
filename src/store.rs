@@ -298,6 +298,20 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_before_the_live_field_is_flipped_with_the_notice_once() {
+        let folder = temp_folder("liveold");
+        let path = folder.join("state.json");
+        std::fs::write(&path, include_str!("testdata/state-0.11.1.json")).unwrap();
+        assert!(!include_str!("testdata/state-0.11.1.json").contains("live_session"));
+        let state = load(&path);
+        assert!(state.projects.iter().all(|p| p.live_session));
+        assert!(state.live_default_applied && state.live_flip_said);
+        save_once(&path, &state);
+        assert!(!load(&path).live_flip_said, "said once");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn a_fresh_install_has_live_on_and_says_nothing() {
         let folder = temp_folder("livefresh");
         let state = load(&folder.join("state.json"));

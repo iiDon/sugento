@@ -7460,7 +7460,7 @@ fn live_fallback(
 ) {
     if off.insert(key) {
         // One short line: the first line of the reason only.
-        let why: String = why.lines().next().unwrap_or("").chars().take(120).collect();
+        let why: String = why.lines().next().unwrap_or("").chars().take(100).collect();
         let line = format!(
             "sugento: live session off for agent {}: {why}; one process per message",
             key.1
@@ -10499,7 +10499,8 @@ pub(crate) mod tests {
                 app.live_off.is_empty() && app.live_lines.is_empty(),
                 "{error}"
             );
-            assert!(!live.is_over() || app.lives.get(&(0, id)).is_none());
+            // The healthy process was not marked as gone by the fallback.
+            assert!(!live.timed_out());
         }
     }
 

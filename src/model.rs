@@ -1430,7 +1430,7 @@ impl State {
             return;
         }
         self.live_default_applied = true;
-        self.live_flip_said = self.projects.iter().any(|p| !p.live_session);
+        self.live_flip_said = !self.projects.is_empty();
         for project in &mut self.projects {
             project.live_session = true;
         }
