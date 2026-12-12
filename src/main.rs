@@ -5079,6 +5079,8 @@ impl App {
                 .as_ref()
                 .map(|_| (owner, project.agents[index].role.clone()));
             let live_connected = live.as_ref().is_some_and(|l| l.connected() == Some(true));
+            #[cfg(test)]
+            let waits_for = earlier.len();
             let events = match live {
                 Some(live) => {
                     use iced::futures::StreamExt;
@@ -5112,6 +5114,8 @@ impl App {
                     chat: brief,
                     #[cfg(test)]
                     prompt: said_prompt,
+                    #[cfg(test)]
+                    waits_for,
                 },
             );
             tasks.push(task);
@@ -6967,6 +6971,9 @@ struct Turn {
     /// All the turn was told, for tests that count the text sent.
     #[cfg(test)]
     prompt: String,
+    /// How many killed processes of this agent the turn waits for first.
+    #[cfg(test)]
+    waits_for: usize,
 }
 
 /// Why an agent's process is stopped.
@@ -9469,6 +9476,46 @@ pub(crate) mod tests {
         assert!(open[1..].iter().all(|live| !live.is_over()));
         assert!(!app.state.projects[0].agent(worker).unwrap().stopped_by_user);
         app.halt_all();
+    }
+
+    #[test]
+    fn a_turn_on_the_per_turn_runner_waits_for_the_killed_live_process_first() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        // Live sessions are off (they were switched off after the last turn).
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        assert!(!app.state.projects[0].live_session);
+        let live = session::tests::started(0);
+        app.lives.insert((0, worker), live.clone());
+        let _ = app.answer(worker, "go");
+        assert!(live.is_over() && app.lives.is_empty());
+        // The killed tree is listed, and the turn waits for it.
+        assert_eq!(app.turns[&(0, worker)].waits_for, 1);
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_turn_that_runs_alone_because_the_cap_is_full_also_waits() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker, open) = app_for_the_cap(true);
+        // This agent's own process does not fit any more (another model), so
+        // it is killed; the four others have a turn, so no new one is made.
+        let own = session::tests::started(0);
+        app.lives.insert((0, worker), own.clone());
+        let _ = app.answer(worker, "go");
+        assert!(own.is_over());
+        assert!(!app.lives.contains_key(&(0, worker)));
+        assert_eq!(app.turns[&(0, worker)].waits_for, 1);
+        open.iter().for_each(session::Live::halt);
     }
 
     #[test]
