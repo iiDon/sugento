@@ -328,6 +328,7 @@ fn target_is_suggested_for_a_cargo_repo_unless_switched_off() {
         seed_folders: Vec::new(),
         seed_off: false,
         seed_from_workers: false,
+        managed_seed: false,
         github: None,
         mcp_approved: None,
         claude_approved: Default::default(),
@@ -627,6 +628,7 @@ fn a_safe_mode_project_never_uses_worker_folders() {
         seed_folders: Vec::new(),
         seed_off: false,
         seed_from_workers: true,
+        managed_seed: false,
         github: None,
         mcp_approved: None,
         claude_approved: Default::default(),
@@ -889,6 +891,7 @@ fn measure_worker_start_by_hand() {
         let job = Job {
             folders,
             from_workers: false,
+            ..Default::default()
         };
         let began = Instant::now();
         let done = rt.block_on(crate::github::add_worktree(

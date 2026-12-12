@@ -734,6 +734,10 @@ pub struct Repo {
     /// only from the main checkout. Off unless the user asks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seed_from_workers: bool,
+    /// The user allowed the app to keep its own build of main for this repo
+    /// (see `managed_seed.rs`). Off until the consent box was accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_seed: bool,
 }
 
 /// A column a lead asked the orchestrator for.

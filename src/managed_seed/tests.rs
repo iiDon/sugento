@@ -1,0 +1,564 @@
+use super::*;
+use std::fs;
+use std::sync::Mutex;
+
+/// The seed build is one at a time in the whole app, so tests that build
+/// take turns.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A folder under the system temp folder, deleted when the test ends. Every
+/// test works only in its own; none touches the real data folder.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("sugento-mseed-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        // Git cannot use the `\\?\` form that Windows gives for a canonical path.
+        let real = path.canonicalize().unwrap();
+        let text = real.to_string_lossy().into_owned();
+        Temp(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = crate::safe_git::plain_for_tests(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// `root/repo` (a Rust repo with one commit that is also `origin/main`),
+/// `root/.sugento-worktrees`, and `root/data/seeds`.
+fn layout(label: &str) -> (Temp, PathBuf, PathBuf) {
+    let temp = Temp::new(label);
+    let repo = temp.0.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(temp.0.join(".sugento-worktrees")).unwrap();
+    let seeds = temp.0.join("data/seeds");
+    fs::create_dir_all(&seeds).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "lock one\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    (temp, repo, seeds)
+}
+
+fn commit_more(repo: &Path, n: usize, lock: &str) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..n {
+        let i = NEXT.fetch_add(1, Ordering::Relaxed);
+        fs::write(repo.join(format!("f{i}.txt")), format!("{i}")).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", &format!("more {i}")]);
+    }
+    fs::write(repo.join("Cargo.lock"), lock).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "lock"]);
+    git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+}
+
+fn plenty(_: &Path) -> Option<u64> {
+    Some(u64::MAX / 2)
+}
+fn little(_: &Path) -> Option<u64> {
+    Some(100)
+}
+fn plugged() -> bool {
+    false
+}
+fn unplugged() -> bool {
+    true
+}
+fn clock() -> u64 {
+    5_000_000
+}
+
+fn machine() -> Machine {
+    Machine {
+        free_bytes: plenty,
+        margin: 0,
+        on_battery: plugged,
+        now: clock,
+    }
+}
+
+/// A build that only writes a file into `target`.
+fn fake(cwd: &Path, _: &[Vec<String>], _: &AtomicBool) -> Result<(), String> {
+    fs::create_dir_all(cwd.join("target")).unwrap();
+    fs::write(cwd.join("target/built.txt"), "built").unwrap();
+    Ok(())
+}
+
+fn broken(_: &Path, _: &[Vec<String>], _: &AtomicBool) -> Result<(), String> {
+    Err("boom".to_owned())
+}
+
+fn go(repo: &Path, seeds: &Path, m: &Machine, build: Build) -> Report {
+    refresh(repo, seeds, &[], m, build, &AtomicBool::new(false))
+}
+
+// ---- consent -----------------------------------------------------------
+
+#[test]
+fn the_consent_box_shows_the_command_the_folder_and_the_disk_and_makes_nothing() {
+    let (_t, repo, seeds) = layout("consent");
+    let fresh = seeds.join("fresh");
+    let shown = consent(&repo, &fresh).unwrap();
+    assert_eq!(shown.command, "cargo build && cargo test --no-run");
+    assert_eq!(shown.folder, seed_folder(&fresh, &repo));
+    let text = shown.text();
+    assert!(
+        text.contains("cargo build && cargo test --no-run"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&shown.folder.join("current").display().to_string()),
+        "{text}"
+    );
+    assert!(text.contains("Expected disk"), "{text}");
+    assert!(text.contains("battery"), "{text}");
+    // Asking made no folder and ran nothing.
+    assert!(!fresh.exists());
+    // A repo with no known build command has nothing to allow.
+    let other = repo.parent().unwrap().join("plain");
+    fs::create_dir_all(&other).unwrap();
+    assert!(consent(&other, &seeds).is_none());
+}
+
+#[test]
+fn a_repo_is_off_until_it_was_allowed() {
+    let repo = crate::model::Repo {
+        name: "r".into(),
+        path: PathBuf::from("r"),
+        max_workers: 0,
+        mcp_approved: None,
+        claude_approved: Default::default(),
+        github: None,
+        seed_folders: Vec::new(),
+        seed_off: false,
+        seed_from_workers: false,
+        managed_seed: false,
+    };
+    assert!(!crate::seed::Job::for_repo(&repo, true).managed);
+    let on = crate::model::Repo {
+        managed_seed: true,
+        ..repo
+    };
+    assert!(crate::seed::Job::for_repo(&on, true).managed);
+}
+
+#[test]
+fn the_app_really_uses_the_test_data_folder() {
+    let own = Temp::new("own-data");
+    crate::store::TEST_FOLDER.with(|f| {
+        *f.borrow_mut() = Some(crate::store::TestFolder(own.0.join("data")));
+    });
+    let root = root().unwrap();
+    assert!(root.starts_with(&own.0), "{root:?}");
+    assert!(!root.to_string_lossy().contains("Sugento"));
+    crate::store::TEST_FOLDER.with(|f| {
+        if let Some(t) = f.borrow_mut().take() {
+            std::mem::forget(t);
+        }
+    });
+}
+
+// ---- refresh rule ------------------------------------------------------
+
+#[test]
+fn the_refresh_rule() {
+    let m = Marker {
+        commit: "a".into(),
+        lock: "L".into(),
+        finished: 1,
+        bytes: 1,
+    };
+    let long_ago = Attempt { at: 0, ok: true };
+    let now = 10_000;
+    assert_eq!(due(None, None, now, 0, ""), Some(Why::First));
+    assert_eq!(due(Some(&m), None, now, 0, "L"), None);
+    assert_eq!(due(Some(&m), None, now, MIN_COMMITS, "L"), None);
+    assert_eq!(
+        due(Some(&m), None, now, MIN_COMMITS + 1, "L"),
+        Some(Why::Moved(21))
+    );
+    assert_eq!(due(Some(&m), None, now, 0, "other"), Some(Why::Lockfile));
+    assert_eq!(
+        due(Some(&m), Some(&long_ago), now, 99, "L"),
+        Some(Why::Moved(99))
+    );
+    // At most once an hour, whatever the reason, also after a failure.
+    let recent = Attempt {
+        at: now - 10,
+        ok: false,
+    };
+    assert_eq!(due(None, Some(&recent), now, 0, ""), None);
+    assert_eq!(due(Some(&m), Some(&recent), now, 99, "other"), None);
+    let edge = Attempt {
+        at: now - MIN_GAP,
+        ok: false,
+    };
+    assert_eq!(
+        due(Some(&m), Some(&edge), now, 99, "L"),
+        Some(Why::Moved(99))
+    );
+}
+
+// ---- build, marker, swap -----------------------------------------------
+
+#[test]
+fn a_good_build_writes_the_marker_last_and_the_seed_is_then_a_source() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("build");
+    // Hooks of the repo must not run for the checkout.
+    let hooks = repo.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for hook in ["post-checkout", "post-commit", "post-merge", "post-rewrite"] {
+        fs::write(
+            hooks.join(hook),
+            "#!/bin/sh\necho ran > \"$(dirname \"$0\")/../hook-ran\"\n",
+        )
+        .unwrap();
+    }
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+    let report = go(&repo, &seeds, &machine(), &fake);
+    assert!(matches!(report, Report::Built(_)), "{report:?}");
+    let folder = seed_folder(&seeds, &repo);
+    let (current, marker) = finished_source(&repo, &seeds, &[]).unwrap();
+    assert_eq!(current, folder.join("current"));
+    assert_eq!(marker.commit, git(&repo, &["rev-parse", "HEAD"]));
+    assert!(current.join("target/built.txt").is_file());
+    assert!(current.join("Cargo.toml").is_file());
+    assert!(!folder.join("next").exists());
+    assert!(!repo.join(".git/hook-ran").exists(), "a repo hook ran");
+    // Detached: the seed does not hold a branch.
+    assert_eq!(
+        git(&current, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD"
+    );
+    // Not due again at once.
+    assert_eq!(go(&repo, &seeds, &machine(), &fake), Report::NotDue);
+}
+
+#[test]
+fn a_seed_with_no_marker_is_never_a_source() {
+    let (_t, repo, seeds) = layout("no-marker");
+    let folder = seed_folder(&seeds, &repo);
+    fs::create_dir_all(folder.join("current/target")).unwrap();
+    fs::write(folder.join("current/target/a"), "a").unwrap();
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+    // An unreadable marker is no marker.
+    fs::write(folder.join("finished.json"), "{not json").unwrap();
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+    fs::write(
+        folder.join("finished.json"),
+        r#"{"commit":"","lock":"","finished":1,"bytes":1}"#,
+    )
+    .unwrap();
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+}
+
+#[test]
+fn a_failed_build_keeps_the_old_seed_logs_one_line_and_does_not_loop() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("failed");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    let old = finished_source(&repo, &seeds, &[]).unwrap().1;
+    // Main moves a lot and the lockfile changes; an hour later it is due.
+    commit_more(&repo, 1, "lock two\n");
+    fn later() -> u64 {
+        5_000_000 + MIN_GAP + 1
+    }
+    let m = Machine {
+        now: later,
+        ..machine()
+    };
+    let report = go(&repo, &seeds, &m, &broken);
+    match &report {
+        Report::Failed(line) => assert!(
+            line.contains("old seed kept") && line.contains("boom"),
+            "{line}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let (current, marker) = finished_source(&repo, &seeds, &[]).unwrap();
+    assert_eq!(marker, old);
+    assert!(current.join("target/built.txt").is_file());
+    assert!(!seed_folder(&seeds, &repo).join("next").exists());
+    // No retry loop: the same moment asks nothing more.
+    assert_eq!(go(&repo, &seeds, &m, &broken), Report::NotDue);
+    // After the gap a good build replaces the old seed.
+    fn much_later() -> u64 {
+        5_000_000 + 2 * MIN_GAP + 5
+    }
+    let m = Machine {
+        now: much_later,
+        ..machine()
+    };
+    assert!(matches!(go(&repo, &seeds, &m, &fake), Report::Built(_)));
+    let new = finished_source(&repo, &seeds, &[]).unwrap().1;
+    assert_ne!(new.commit, old.commit);
+    assert_ne!(new.lock, old.lock);
+}
+
+#[test]
+fn main_moving_a_little_does_not_rebuild_but_a_lot_does() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("moved");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    fn later() -> u64 {
+        5_000_000 + MIN_GAP + 1
+    }
+    let m = Machine {
+        now: later,
+        ..machine()
+    };
+    commit_more(&repo, 3, "lock one\n");
+    assert_eq!(go(&repo, &seeds, &m, &fake), Report::NotDue);
+    commit_more(&repo, 20, "lock one\n");
+    assert!(matches!(go(&repo, &seeds, &m, &fake), Report::Built(_)));
+}
+
+#[test]
+fn battery_a_full_disk_and_a_second_build_each_skip() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("gates");
+    let m = Machine {
+        on_battery: unplugged,
+        ..machine()
+    };
+    match go(&repo, &seeds, &m, &fake) {
+        Report::Skipped(line) => assert!(line.contains("battery"), "{line}"),
+        other => panic!("{other:?}"),
+    }
+    let m = Machine {
+        free_bytes: little,
+        margin: 1000,
+        ..machine()
+    };
+    match go(&repo, &seeds, &m, &fake) {
+        Report::Skipped(line) => assert!(line.contains("disk"), "{line}"),
+        other => panic!("{other:?}"),
+    }
+    // Nothing ran, so nothing is finished and no attempt is on record.
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+    assert!(!seed_folder(&seeds, &repo).join("attempt.json").exists());
+    let held = OneAtATime::take().unwrap();
+    match go(&repo, &seeds, &machine(), &fake) {
+        Report::Skipped(line) => assert!(line.contains("another seed build"), "{line}"),
+        other => panic!("{other:?}"),
+    }
+    drop(held);
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+}
+
+#[test]
+fn turning_it_off_deletes_only_this_repos_seed() {
+    let _turn = turn();
+    let (t, repo, seeds) = layout("cleanup");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    let beside = seeds.join("another-repo-000000");
+    fs::create_dir_all(&beside).unwrap();
+    fs::write(beside.join("keep.txt"), "k").unwrap();
+    let outside = t.0.join("data/keep-too.txt");
+    fs::write(&outside, "k").unwrap();
+    delete(&repo, &seeds);
+    assert!(!seed_folder(&seeds, &repo).exists());
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+    assert!(beside.join("keep.txt").is_file());
+    assert!(outside.is_file());
+    // Git forgot the seed's worktree too.
+    assert!(!git(&repo, &["worktree", "list", "--porcelain"]).contains("current"));
+    // Deleting again, or a repo that never had one, is quiet.
+    delete(&repo, &seeds);
+}
+
+// ---- a worker folder is never the seed, by no path trick ---------------
+
+fn link(link: &Path, to: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(to, link).is_ok()
+    }
+}
+
+#[test]
+fn a_worker_folder_can_never_be_the_seeds_source_or_destination() {
+    let (t, repo, seeds) = layout("tricks");
+    let worktrees = t.0.join(".sugento-worktrees");
+    let worker = worktrees.join("w-One");
+    fs::create_dir_all(&worker).unwrap();
+    let good = seed_folder(&seeds, &repo);
+    assert!(check_folder(&repo, &good, std::slice::from_ref(&worker)).is_ok());
+
+    let mut tricks: Vec<(&str, PathBuf)> = vec![
+        ("the worker itself", worker.clone()),
+        ("dot dot", worktrees.join("x").join("..").join("w-One")),
+        (
+            "dot dot to the folder",
+            worktrees.join("w-One").join("sub").join(".."),
+        ),
+        ("upper case", worktrees.join("W-ONE")),
+        ("lower case", worktrees.join("w-one")),
+        ("inside the worker", worker.join("target")),
+        (
+            "inside a missing part of the worker",
+            worker.join("a").join("..").join("b"),
+        ),
+        ("the worktrees folder", worktrees.clone()),
+        ("around all workers", t.0.clone()),
+        ("the repo", repo.clone()),
+        ("inside the repo", repo.join("seeds")),
+    ];
+    // A link (a junction on Windows) to the worker, and one to its parent.
+    let to_worker = seeds.join("looks-fine");
+    if link(&to_worker, &worker) {
+        tricks.push(("a link to the worker", to_worker.clone()));
+        tricks.push(("below a link to the worker", to_worker.join("inner")));
+    }
+    let to_worktrees = seeds.join("looks-fine-too");
+    if link(&to_worktrees, &worktrees) {
+        tricks.push((
+            "below a link to the worktrees folder",
+            to_worktrees.join("w-two"),
+        ));
+    }
+    for (what, seed) in &tricks {
+        assert!(
+            check_folder(&repo, seed, std::slice::from_ref(&worker)).is_err(),
+            "{what}: {seed:?}"
+        );
+    }
+    // A worker git lists (not only one the app knows) counts too.
+    let listed = worktrees.join("listed");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &listed.to_string_lossy(),
+        ],
+    );
+    assert!(check_folder(&repo, &listed.join("x"), &[]).is_err());
+    assert!(check_folder(&repo, &good, &[]).is_ok());
+}
+
+#[test]
+fn a_seed_that_sits_where_a_worker_folder_is_is_not_used_as_a_source() {
+    let (t, repo, seeds) = layout("source");
+    let worker = t.0.join(".sugento-worktrees/w1");
+    // A "seeds folder" that is really the worktrees folder: the seed would be
+    // a worker's folder.
+    let evil_root = t.0.join(".sugento-worktrees");
+    let folder = seed_folder(&evil_root, &repo);
+    fs::create_dir_all(folder.join("current/target")).unwrap();
+    fs::write(folder.join("current/target/a"), "a").unwrap();
+    fs::write(
+        folder.join("finished.json"),
+        r#"{"commit":"abc","lock":"","finished":1,"bytes":1}"#,
+    )
+    .unwrap();
+    assert!(finished_source(&repo, &evil_root, std::slice::from_ref(&worker)).is_none());
+    // And a build is refused there too.
+    let _turn = turn();
+    match go(&repo, &evil_root, &machine(), &fake) {
+        Report::Skipped(line) => assert!(
+            line.contains("worker folder") || line.contains("worktrees"),
+            "{line}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(!seeds.join("x").exists());
+}
+
+#[test]
+fn a_new_worker_is_seeded_from_the_finished_app_seed_and_never_into_the_seed() {
+    let _turn = turn();
+    let (t, repo, seeds) = layout("use");
+    let worker = t.0.join(".sugento-worktrees/w-new");
+    fs::create_dir_all(&worker).unwrap();
+    let env = crate::seed::Env {
+        free_bytes: plenty,
+        margin: 0,
+        deadline: std::time::Instant::now() + Duration::from_secs(60),
+        quiet: Duration::from_secs(0),
+        cancel: std::sync::Arc::new(AtomicBool::new(false)),
+    };
+    let want = [("target".to_owned(), true)];
+    // No finished seed: one line, no copy, no crash.
+    let lines = crate::seed::run_with(&repo, &worker, &want, false, Some(&seeds), &env);
+    assert!(
+        lines.iter().any(|l| l.contains("not finished")),
+        "{lines:?}"
+    );
+    assert!(!worker.join("target").exists());
+    // After a build the worker gets the seed's target.
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    let lines = crate::seed::run_with(&repo, &worker, &want, false, Some(&seeds), &env);
+    assert!(lines.iter().any(|l| l.contains("done")), "{lines:?}");
+    assert_eq!(
+        fs::read_to_string(worker.join("target/built.txt")).unwrap(),
+        "built"
+    );
+    // A worker folder that IS the seed's folder is never seeded.
+    let current = seed_folder(&seeds, &repo).join("current");
+    let before = fs::read_dir(&current).unwrap().count();
+    let lines = crate::seed::run_with(&repo, &current, &want, false, Some(&seeds), &env);
+    assert!(lines.iter().any(|l| l.contains("skipped")), "{lines:?}");
+    assert_eq!(fs::read_dir(&current).unwrap().count(), before);
+}

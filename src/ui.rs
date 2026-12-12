@@ -5601,6 +5601,58 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 .size(12)
                 .color(MUTED),
         );
+        let seeds_root = crate::managed_seed::root().unwrap_or_default();
+        if !crate::managed_seed::commands(&repo.path).is_empty() {
+            repos = repos.push(
+                button(
+                    text(if repo.managed_seed {
+                        "App-built main for new workers: on"
+                    } else {
+                        "App-built main for new workers: off"
+                    })
+                    .size(13),
+                )
+                .padding([7, 12])
+                .style(ghost(repo.managed_seed))
+                .on_press(Message::RepoManagedSeed(index)),
+            );
+            if repo.managed_seed {
+                repos = repos.push(
+                    text(crate::managed_seed::status_line(&repo.path, &seeds_root))
+                        .size(12)
+                        .color(MUTED),
+                );
+            }
+            if let Some((_, consent_text)) =
+                settings.seed_consent.as_ref().filter(|(i, _)| *i == index)
+            {
+                repos = repos.push(
+                    container(
+                        column![
+                            text(
+                                "Let Sugento build main in the background to speed up new workers?"
+                            )
+                            .size(13)
+                            .font(bold()),
+                            text(consent_text.as_str()).size(12).color(MUTED),
+                            row![
+                                button(text("Allow").size(13).font(bold()))
+                                    .padding([7, 12])
+                                    .style(ghost(true))
+                                    .on_press(Message::ManagedSeedAllow(index)),
+                                button(text("Cancel").size(13))
+                                    .padding([7, 12])
+                                    .style(ghost(false))
+                                    .on_press(Message::ManagedSeedCancel),
+                            ]
+                            .spacing(8),
+                        ]
+                        .spacing(8),
+                    )
+                    .padding(12),
+                );
+            }
+        }
     }
     repos = repos.push(
         button(labeled(Icon::Plus, "Add a repo", MUTED))

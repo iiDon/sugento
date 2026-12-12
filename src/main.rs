@@ -22,6 +22,7 @@ mod heartbeat;
 mod icons;
 mod keep;
 mod lock;
+mod managed_seed;
 mod map;
 mod mcp;
 mod metrics;
@@ -80,6 +81,8 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// About one hour of ticks: how often the app seeds are looked at.
+const HOUR_TICKS: u64 = 109_000;
 /// A live process with no turn for this long is closed.
 const LIVE_IDLE: Duration = Duration::from_secs(10 * 60);
 /// At most this many live processes at once.
@@ -649,6 +652,8 @@ pub struct Settings {
     pub confirm_reset: bool,
     /// Which page of the settings is open.
     pub page: usize,
+    /// The repo (by index) whose consent box for the app seed is open.
+    pub seed_consent: Option<(usize, String)>,
 }
 
 /// Deletes the file of each image taken out of the box without being sent.
@@ -723,6 +728,11 @@ pub enum Message {
     RepoSeed(usize),
     /// Also seed from other worker folders, for one repo.
     RepoSeedWorkers(usize),
+    /// The app-managed seed: the switch (off asks first), and the box's
+    /// two answers.
+    RepoManagedSeed(usize),
+    ManagedSeedAllow(usize),
+    ManagedSeedCancel,
     FixTries(i32),
     /// The progress report interval, in steps of 5 minutes.
     ReportEvery(i32),
@@ -1487,6 +1497,9 @@ impl App {
             app.save();
         }
         app.sync_texts();
+        if !demo {
+            app.kick_managed_seeds();
+        }
         (app, Task::batch([serving, recovered, start, check]))
     }
 
@@ -1687,6 +1700,7 @@ impl App {
             column_names: BTreeMap::new(),
             confirm_reset: false,
             page: 0,
+            seed_consent: None,
         };
         change(&mut settings);
         let open = self.settings.replace(settings);
@@ -2427,7 +2441,8 @@ impl App {
         let mark = match &message {
             Message::RepoWorkers(index, _)
             | Message::RepoSeed(index)
-            | Message::RepoSeedWorkers(index) => self.repo_path(*index).map(Saved::Repo),
+            | Message::RepoSeedWorkers(index)
+            | Message::ManagedSeedAllow(index) => self.repo_path(*index).map(Saved::Repo),
             _ => saved_by(
                 &message,
                 self.settings.as_ref().is_some_and(|s| s.confirm_reset),
@@ -2701,6 +2716,9 @@ impl App {
                 }
                 self.phase = (self.phase + 0.01) % 1.0;
                 self.ticks += 1;
+                if !self.demo && self.ticks.is_multiple_of(HOUR_TICKS) {
+                    self.kick_managed_seeds();
+                }
                 self.grow_bars();
                 self.tick_steps();
                 self.pulses.retain(|pulse| pulse.at.elapsed() < PULSE);
@@ -3305,6 +3323,7 @@ impl App {
                     column_names: BTreeMap::new(),
                     confirm_reset: false,
                     page: 0,
+                    seed_consent: None,
                 });
                 Task::none()
             }
@@ -3423,6 +3442,60 @@ impl App {
                     repo.seed_from_workers = !repo.seed_from_workers;
                 }
             }),
+            Message::RepoManagedSeed(index) => {
+                let on = self
+                    .project()
+                    .and_then(|p| p.repos.get(index))
+                    .is_some_and(|r| r.managed_seed);
+                if !on {
+                    // Nothing runs until the box is accepted.
+                    // The text is made once, here: it looks at the disk.
+                    let text = self
+                        .project()
+                        .and_then(|p| p.repos.get(index))
+                        .zip(managed_seed::root())
+                        .and_then(|(repo, root)| managed_seed::consent(&repo.path, &root))
+                        .map(|consent| consent.text());
+                    if let (Some(settings), Some(text)) = (&mut self.settings, text) {
+                        settings.seed_consent = Some((index, text));
+                    }
+                    return Task::none();
+                }
+                let path = self.repo_path(index);
+                let task = self.edit_project(|p| {
+                    if let Some(repo) = p.repos.get_mut(index) {
+                        repo.managed_seed = false;
+                    }
+                });
+                if let (Some(path), Some(root)) = (path, managed_seed::root()) {
+                    std::thread::spawn(move || managed_seed::delete(&path, &root));
+                }
+                task
+            }
+            Message::ManagedSeedCancel => {
+                if let Some(settings) = &mut self.settings {
+                    settings.seed_consent = None;
+                }
+                Task::none()
+            }
+            Message::ManagedSeedAllow(index) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.seed_consent = None;
+                }
+                let found = self.project().and_then(|p| {
+                    let workers = p.cards.iter().map(|c| c.worktree.clone()).collect();
+                    p.repos.get(index).map(|r| (r.path.clone(), workers))
+                });
+                let task = self.edit_project(|p| {
+                    if let Some(repo) = p.repos.get_mut(index) {
+                        repo.managed_seed = true;
+                    }
+                });
+                if let Some((path, workers)) = found {
+                    managed_seed::kick(path, workers);
+                }
+                task
+            }
             Message::RepoSeed(index) => self.edit_project(|p| {
                 if let Some(repo) = p.repos.get_mut(index) {
                     repo.seed_off = !repo.seed_off;
@@ -4039,6 +4112,17 @@ impl App {
     }
 
     /// Changes a setting of the current project and saves at once.
+    /// Looks at the app seed of every repo that allowed one. Each look is a
+    /// background thread that mostly ends at once (see `managed_seed::due`).
+    fn kick_managed_seeds(&self) {
+        for project in &self.state.projects {
+            let workers: Vec<PathBuf> = project.cards.iter().map(|c| c.worktree.clone()).collect();
+            for repo in project.repos.iter().filter(|r| r.managed_seed) {
+                managed_seed::kick(repo.path.clone(), workers.clone());
+            }
+        }
+    }
+
     fn edit_project(&mut self, change: impl FnOnce(&mut Project)) -> Task<Message> {
         if let Some(project) = self
             .state
@@ -7096,6 +7180,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
             seed_folders: Vec::new(),
             seed_off: false,
             seed_from_workers: false,
+            managed_seed: false,
             max_workers: 0,
             github: None,
         };
@@ -7190,6 +7275,7 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         seed_folders: Vec::new(),
         seed_off: false,
         seed_from_workers: false,
+        managed_seed: false,
         max_workers: 0,
         github: None,
     };
@@ -7996,6 +8082,7 @@ pub(crate) mod tests {
             seed_folders: Vec::new(),
             seed_off: false,
             seed_from_workers: false,
+            managed_seed: false,
             max_workers: 0,
             mcp_approved: None,
             claude_approved: Default::default(),

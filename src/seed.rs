@@ -46,6 +46,8 @@ pub const QUIET: Duration = Duration::from_secs(20);
 pub struct Job {
     pub folders: Vec<String>,
     pub from_workers: bool,
+    /// The repo allowed the app's own build of main (see `managed_seed.rs`).
+    pub managed: bool,
 }
 
 impl Job {
@@ -56,6 +58,7 @@ impl Job {
         Job {
             folders: folders_for(repo),
             from_workers: allow_workers(repo.seed_from_workers, full_access),
+            managed: repo.managed_seed,
         }
     }
 }
@@ -580,7 +583,7 @@ fn points_back(candidate: &Path, common: &Path) -> bool {
 
 /// The worker folders git lists for `repo` (`git worktree list`, through
 /// `safe_git`), so only this repo's own folders are ever a source.
-fn listed_worktrees(repo: &Path) -> Vec<PathBuf> {
+pub(crate) fn listed_worktrees(repo: &Path) -> Vec<PathBuf> {
     let Ok(out) = crate::safe_git::command(repo)
         .args(["worktree", "list", "--porcelain"])
         .stdin(std::process::Stdio::null())
@@ -614,7 +617,8 @@ pub fn places(repo: &Path, from_workers: bool) -> Vec<PathBuf> {
             common_dir(&listed).is_some_and(|dir| dir == mine) && points_back(&listed, &mine);
         let plain = std::fs::symlink_metadata(&listed).is_ok_and(|m| m.is_dir() && !is_link(&m));
         let tmp = listed.file_name().is_some_and(is_tmp);
-        if same_repo && plain && !tmp && !same_folder(&listed, repo) {
+        let app_seed = crate::managed_seed::in_seed_area(&listed);
+        if same_repo && plain && !tmp && !app_seed && !same_folder(&listed, repo) {
             found.push(listed);
         }
     }
@@ -656,6 +660,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 /// The whole job for a new worker folder: checks each folder, copies, and
 /// returns the lines to log. Runs in the background thread of `start`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run(
     repo: &Path,
     worktree: &Path,
@@ -663,13 +668,39 @@ pub fn run(
     from_workers: bool,
     env: &Env,
 ) -> Vec<String> {
+    run_with(repo, worktree, ignored, from_workers, None, env)
+}
+
+/// `run`, and with `managed` (the app's seeds folder) the repo's finished app
+/// seed is one more source. No finished seed: one log line, the other
+/// sources still apply. A worker folder inside the seed area is never seeded.
+pub fn run_with(
+    repo: &Path,
+    worktree: &Path,
+    ignored: &[(String, bool)],
+    from_workers: bool,
+    managed: Option<&Path>,
+    env: &Env,
+) -> Vec<String> {
     let folder = match worktrees_folder(repo, worktree) {
         Ok(folder) => folder,
         Err(why) => return vec![format!("seed: skipped, {why}")],
     };
     sweep_old_tmps(&folder);
-    let places = places(repo, from_workers);
+    let mut places = places(repo, from_workers);
     let mut lines = Vec::new();
+    if let Some(root) = managed {
+        let seed = crate::managed_seed::seed_folder(root, repo);
+        if crate::managed_seed::fold(worktree).starts_with(crate::managed_seed::fold(&seed))
+            || crate::managed_seed::fold(&seed).starts_with(crate::managed_seed::fold(worktree))
+        {
+            return vec!["seed: skipped, the worker folder is the app seed's folder".to_owned()];
+        }
+        match crate::managed_seed::finished_source(repo, root, &[worktree.to_path_buf()]) {
+            Some((current, _)) => places.push(current),
+            None => lines.push("seed: the app seed is not finished, skipped it".to_owned()),
+        }
+    }
     for (rel, is_ignored) in ignored {
         if !is_ignored {
             lines.push(format!("seed {rel}: skipped, it is not git-ignored"));
@@ -742,11 +773,25 @@ pub async fn cancel_and_wait(worktree: &Path) {
 
 /// Runs the seed in the background and returns at once. `env.cancel` is
 /// replaced by the one of `active`. One log line per folder when it is over.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn start(
     repo: PathBuf,
     worktree: PathBuf,
     checked: Vec<(String, bool)>,
     from_workers: bool,
+    env: Env,
+    active: Arc<Active>,
+) {
+    start_with(repo, worktree, checked, from_workers, None, env, active);
+}
+
+/// `start`, with the app's seeds folder when the repo allowed the app seed.
+pub fn start_with(
+    repo: PathBuf,
+    worktree: PathBuf,
+    checked: Vec<(String, bool)>,
+    from_workers: bool,
+    managed: Option<PathBuf>,
     mut env: Env,
     active: Arc<Active>,
 ) {
@@ -756,7 +801,14 @@ pub fn start(
         let worktree = worktree.clone();
         move || {
             lower_priority();
-            for line in run(&repo, &worktree, &checked, from_workers, &env) {
+            for line in run_with(
+                &repo,
+                &worktree,
+                &checked,
+                from_workers,
+                managed.as_deref(),
+                &env,
+            ) {
                 eprintln!("sugento: {line}");
             }
             active.finished.store(true, Ordering::Relaxed);
