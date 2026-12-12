@@ -1798,7 +1798,7 @@ fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
 }
 
 #[test]
-fn a_reply_shows_a_quote_with_the_other_name_and_a_click_jumps() {
+fn a_reply_shows_a_quote_with_the_other_name() {
     let mut app = demo_app();
     let project = &mut app.state.projects[0];
     let lead = project.agents[1].id;
