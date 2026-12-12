@@ -18,17 +18,25 @@
 //!   no shared target folder.
 //! - Never into a folder that already holds something.
 //! - Skipped with one log line when the disk would be left with less than
-//!   `MARGIN` free, or when it takes longer than `TIMEOUT`.
+//!   `MARGIN` free, or when it takes longer than `LIMIT`.
+//! - The worker never waits for it. The copy runs in a background thread at
+//!   low priority, into a temporary folder next to the worker folders (so it
+//!   is never untracked work in the worker's repo and never blocks removing
+//!   the worker folder). It is renamed into place only if the destination is
+//!   still missing at that moment; if the worker made it first, the copy is
+//!   dropped. A stopped or removed worker ends the copy.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::model::Repo;
 
 /// Free space that must remain after the copy.
 pub const MARGIN: u64 = 4 << 30;
-/// The longest a new worker waits for its copy.
-pub const TIMEOUT: Duration = Duration::from_secs(45);
+/// The longest the background copy may run.
+pub const LIMIT: Duration = Duration::from_secs(300);
 /// A source with a file newer than this is thought to be still written to.
 pub const QUIET: Duration = Duration::from_secs(20);
 
@@ -159,6 +167,8 @@ pub struct Env {
     pub margin: u64,
     pub deadline: Instant,
     pub quiet: Duration,
+    /// Set when the worker is stopped or removed.
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl Env {
@@ -166,12 +176,19 @@ impl Env {
         Env {
             free_bytes,
             margin: MARGIN,
-            deadline: Instant::now() + TIMEOUT,
+            deadline: Instant::now() + LIMIT,
             quiet: QUIET,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
-    fn expired(&self) -> bool {
-        Instant::now() >= self.deadline
+    fn stop(&self) -> Option<Stop> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Some(Stop::Cancelled)
+        } else if Instant::now() >= self.deadline {
+            Some(Stop::Timeout)
+        } else {
+            None
+        }
     }
 }
 
@@ -180,6 +197,8 @@ impl Env {
 pub enum Outcome {
     Copied(String, u64),
     Skipped(String),
+    /// The copy was made, but the worker made the folder first.
+    Dropped(String),
 }
 
 /// What a walk found in a source folder.
@@ -190,6 +209,7 @@ struct Scan {
 
 enum Stop {
     Timeout,
+    Cancelled,
     Busy,
 }
 
@@ -199,8 +219,8 @@ fn scan(dir: &Path, env: &Env, into: &mut Scan) -> Result<(), Stop> {
         return Ok(());
     };
     for entry in entries.flatten() {
-        if env.expired() {
-            return Err(Stop::Timeout);
+        if let Some(stop) = env.stop() {
+            return Err(stop);
         }
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
@@ -293,8 +313,8 @@ fn copy_tree(
     std::fs::create_dir_all(to).map_err(|_| Stop::Busy)?;
     let entries = std::fs::read_dir(from).map_err(|_| Stop::Busy)?;
     for entry in entries.flatten() {
-        if env.expired() {
-            return Err(Stop::Timeout);
+        if let Some(stop) = env.stop() {
+            return Err(stop);
         }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -324,91 +344,75 @@ fn copy_tree(
             if !same {
                 return Err(Stop::Busy);
             }
-            // Not every platform's copy keeps the time.
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&target)
-                .map_err(|_| Stop::Busy)?;
-            file.set_modified(time).map_err(|_| Stop::Busy)?;
+            // Not every platform's copy keeps the time. A virus scanner may
+            // hold the new file for a moment: try a few times.
+            let mut stamped = false;
+            for _ in 0..10 {
+                let done = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&target)
+                    .and_then(|file| file.set_modified(time));
+                if done.is_ok() {
+                    stamped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if !stamped {
+                return Err(Stop::Busy);
+            }
         }
     }
     Ok(())
 }
 
-/// Start of the name of a folder waiting to be deleted.
-const TOMB: &str = ".seed-tomb-";
+/// Start of the name of the temporary folder a copy is made in.
+const TMP: &str = ".seed-tmp-";
 
-/// Moves a half-copied `dest` out of the way (a rename is instant) and deletes
-/// it in the background. If the rename is refused the folder is deleted at
-/// once, so a worker never sees a half-seeded folder.
-fn tomb(worktree: &Path, dest: &Path) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNT: AtomicU32 = AtomicU32::new(0);
-    let Some(parent) = worktree.parent() else {
-        let _ = std::fs::remove_dir_all(dest);
-        return;
-    };
-    let name = format!(
-        "{TOMB}{}-{}",
-        std::process::id(),
-        COUNT.fetch_add(1, Ordering::Relaxed)
-    );
-    let grave = parent.join(name);
-    if std::fs::rename(dest, &grave).is_ok() {
-        std::thread::spawn(move || {
-            let _ = std::fs::remove_dir_all(grave);
-        });
-    } else {
-        let _ = std::fs::remove_dir_all(dest);
-    }
+fn is_tmp(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with(TMP)
 }
 
-/// Deletes tombs an earlier run left behind (the app closed before the
-/// background delete finished). Runs in the background.
-fn sweep_tombs(worktree: &Path) {
-    let Some(parent) = worktree.parent().map(Path::to_path_buf) else {
+/// Deletes temporary folders that another run of the app left behind (it was
+/// closed before its copy ended). Ours, from this run, are never touched.
+fn sweep_old_tmps(parent: &Path) {
+    let ours = format!("{TMP}{}-", std::process::id());
+    let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
-    std::thread::spawn(move || {
-        let Ok(entries) = std::fs::read_dir(parent) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let is_tomb = entry.file_name().to_string_lossy().starts_with(TOMB);
-            if is_tomb && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| !is_link(&m)) {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if is_tmp(&name)
+            && !name.to_string_lossy().starts_with(&ours)
+            && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| !is_link(&m))
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
-    });
-}
-
-/// True when the folder is missing, or an empty folder.
-fn is_empty_or_missing(dir: &Path) -> bool {
-    match std::fs::read_dir(dir) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(_) => !dir.exists(),
     }
 }
 
 /// Seeds `worktree` with `rel` from the newest finished copy among `places`
-/// (the main checkout and the other worker folders). `rel` must already be
-/// checked with `validate` and found git-ignored.
+/// (see `places`). `rel` must already be checked with `validate` and found
+/// git-ignored. Meant to run in the background: the copy is made in a
+/// temporary folder and moved into place at the end.
 pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> Outcome {
+    use std::sync::atomic::AtomicU32;
+    static COUNT: AtomicU32 = AtomicU32::new(0);
     let name = rel.display().to_string();
     let skip = |why: &str| Outcome::Skipped(format!("seed {name}: skipped, {why}"));
-    // The destination must be real folders inside the worktree, and empty.
     let dest = worktree.join(rel);
     if !no_link_below(worktree, &dest) {
         return skip("the destination is, or is under, a link");
     }
-    if !is_empty_or_missing(&dest) {
-        return skip("the destination is not empty");
+    if std::fs::symlink_metadata(&dest).is_ok() {
+        return skip("the destination already exists");
     }
     let sources: Vec<PathBuf> = places.iter().filter(|p| *p != worktree).cloned().collect();
     let started = SystemTime::now();
     let (source, found) = match newest_finished(&sources, rel, env) {
         Ok(Some(found)) => found,
         Ok(None) => return skip("no finished copy to take from (nothing is built to make one)"),
+        Err(Stop::Cancelled) => return skip("the worker was stopped"),
         Err(_) => return skip("it took too long to look"),
     };
     let need = found.bytes;
@@ -417,20 +421,44 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
         Some(_) => return skip("the disk would be left with too little free space"),
         None => return skip("the free disk space is not known"),
     }
-    let result = copy_tree(&source, &source, &dest, env, started);
-    match result {
-        Ok(()) => Outcome::Copied(name, need),
-        Err(stop) => {
-            // Only what this call made: the folder was missing or empty.
-            // Never seen half-copied under the real name, and never deleted
-            // while the worker waits: renamed away, deleted in the background.
-            tomb(worktree, &dest);
-            match stop {
-                Stop::Timeout => skip("it took too long"),
-                Stop::Busy => skip("the source changed while it was copied"),
-            }
-        }
+    let Some(parent) = worktree.parent() else {
+        return skip("the worker folder has no parent folder");
+    };
+    let tmp = parent.join(format!(
+        "{TMP}{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = copy_tree(&source, &source, &tmp, env, started);
+    if let Err(stop) = result {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return match stop {
+            Stop::Timeout => skip("it took longer than the time limit"),
+            Stop::Cancelled => skip("the worker was stopped"),
+            Stop::Busy => skip("the source changed while it was copied"),
+        };
     }
+    // Into place only if the folder is still missing, the worker folder is
+    // still there and no link was put on the way.
+    let free_to_place = env.stop().is_none()
+        && worktree.is_dir()
+        && no_link_below(worktree, &dest)
+        && std::fs::symlink_metadata(&dest).is_err();
+    let placed = free_to_place
+        && dest
+            .parent()
+            .is_some_and(|up| std::fs::create_dir_all(up).is_ok())
+        && std::fs::rename(&tmp, &dest).is_ok();
+    if placed {
+        return Outcome::Copied(name, need);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if env.stop().is_some() {
+        return skip("the worker was stopped, or it took too long");
+    }
+    Outcome::Dropped(format!(
+        "seed {name}: dropped, the worker made the folder first"
+    ))
 }
 
 /// The places to take a folder from: the main checkout, and, only when
@@ -444,8 +472,7 @@ pub fn places(repo: &Path, from_workers: bool) -> Vec<PathBuf> {
         && let Ok(entries) = std::fs::read_dir(root)
     {
         for entry in entries.flatten() {
-            let tomb = entry.file_name().to_string_lossy().starts_with(TOMB);
-            if !tomb
+            if !is_tmp(&entry.file_name())
                 && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && !is_link(&m))
             {
                 found.push(entry.path());
@@ -489,15 +516,17 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 }
 
 /// The whole job for a new worker folder: checks each folder, copies, and
-/// returns the lines to log. Runs in a blocking thread.
+/// returns the lines to log. Runs in the background thread of `start`.
 pub fn run(
     repo: &Path,
     worktree: &Path,
     ignored: &[(String, bool)],
     from_workers: bool,
+    env: &Env,
 ) -> Vec<String> {
-    let env = Env::real();
-    sweep_tombs(worktree);
+    if let Some(parent) = worktree.parent() {
+        sweep_old_tmps(parent);
+    }
     let places = places(repo, from_workers);
     let mut lines = Vec::new();
     for (rel, is_ignored) in ignored {
@@ -512,14 +541,122 @@ pub fn run(
                 continue;
             }
         };
-        match seed_one(&places, worktree, &clean, &env) {
+        match seed_one(&places, worktree, &clean, env) {
             Outcome::Copied(name, bytes) => {
-                lines.push(format!("seed {name}: copied {} MB", bytes >> 20));
+                lines.push(format!("seed {name}: done, copied {} MB", bytes >> 20));
             }
-            Outcome::Skipped(line) => lines.push(line),
+            Outcome::Skipped(line) | Outcome::Dropped(line) => lines.push(line),
         }
     }
     lines
+}
+
+/// A seed in progress for one worker folder.
+pub struct Active {
+    cancel: Arc<AtomicBool>,
+    finished: AtomicBool,
+}
+
+static ACTIVE: Mutex<Vec<(PathBuf, Arc<Active>)>> = Mutex::new(Vec::new());
+
+fn active_list() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Arc<Active>)>> {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Notes that `worktree` is about to be seeded, so a later `cancel_and_wait`
+/// finds it. Call before returning to the worker.
+pub fn register(worktree: &Path) -> Arc<Active> {
+    let active = Arc::new(Active {
+        cancel: Arc::new(AtomicBool::new(false)),
+        finished: AtomicBool::new(false),
+    });
+    active_list().push((worktree.to_path_buf(), active.clone()));
+    active
+}
+
+impl Active {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// Ends the seed of `worktree`, if one runs, and waits (at most 10 s) for it
+/// to stop. Used when a worker is stopped or its folder is removed.
+pub async fn cancel_and_wait(worktree: &Path) {
+    let found: Vec<Arc<Active>> = active_list()
+        .iter()
+        .filter(|(path, _)| path == worktree)
+        .map(|(_, active)| active.clone())
+        .collect();
+    for active in &found {
+        active.cancel.store(true, Ordering::Relaxed);
+    }
+    for _ in 0..200 {
+        if found.iter().all(|a| a.finished.load(Ordering::Relaxed)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Runs the seed in the background and returns at once. `env.cancel` is
+/// replaced by the one of `active`. One log line per folder when it is over.
+pub fn start(
+    repo: PathBuf,
+    worktree: PathBuf,
+    checked: Vec<(String, bool)>,
+    from_workers: bool,
+    mut env: Env,
+    active: Arc<Active>,
+) {
+    env.cancel = active.cancel.clone();
+    let spawned = std::thread::Builder::new().name("seed".to_owned()).spawn({
+        let active = active.clone();
+        let worktree = worktree.clone();
+        move || {
+            lower_priority();
+            for line in run(&repo, &worktree, &checked, from_workers, &env) {
+                eprintln!("sugento: {line}");
+            }
+            active.finished.store(true, Ordering::Relaxed);
+            active_list().retain(|(_, a)| !Arc::ptr_eq(a, &active));
+        }
+    });
+    if spawned.is_err() {
+        active.finished.store(true, Ordering::Relaxed);
+        active_list().retain(|(_, a)| !Arc::ptr_eq(a, &active));
+    }
+}
+
+/// The copy should not slow the worker down: lowest disk and CPU priority
+/// for this thread where the system has such a thing.
+fn lower_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        };
+        // SAFETY: only changes the priority of the calling thread.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as _);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: only changes the nice value of the calling thread.
+        unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::setpriority(libc::PRIO_PROCESS as _, tid, 10);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // PRIO_DARWIN_THREAD (3) with PRIO_DARWIN_BG (0x1000): this thread only.
+        // SAFETY: only changes the priority of the calling thread.
+        unsafe {
+            libc::setpriority(3, 0, 0x1000);
+        }
+    }
 }
 
 #[cfg(test)]

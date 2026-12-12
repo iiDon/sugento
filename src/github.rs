@@ -79,33 +79,36 @@ pub async fn add_worktree(
             None => error,
         });
     }
-    seed_new_folder(&repo, &worktree, seed).await;
+    // The worker starts now; the copy runs on its own, in the background.
+    if !seed.folders.is_empty() {
+        let active = crate::seed::register(&worktree);
+        tokio::spawn(seed_new_folder(repo, worktree, seed, active));
+    }
     Ok(())
 }
 
-/// Copies the build folders into a folder that was just made. One log line
-/// per folder; a problem here never stops the worker.
-async fn seed_new_folder(repo: &Path, worktree: &Path, seed: crate::seed::Job) {
-    if seed.folders.is_empty() {
-        return;
-    }
+/// Copies the build folders into a folder that was just made, in the
+/// background (see `seed.rs`). One log line per folder; a problem here never
+/// stops the worker.
+async fn seed_new_folder(
+    repo: PathBuf,
+    worktree: PathBuf,
+    seed: crate::seed::Job,
+    active: std::sync::Arc<crate::seed::Active>,
+) {
     let mut checked = Vec::new();
     for rel in seed.folders {
+        if active.is_cancelled() {
+            break;
+        }
         // `check-ignore` says yes (exit 0) only for a path git ignores.
-        let ignored = run_git(repo, &["check-ignore", "-q", "--", &format!("{rel}/")])
+        let ignored = run_git(&repo, &["check-ignore", "-q", "--", &format!("{rel}/")])
             .await
             .is_ok();
         checked.push((rel, ignored));
     }
-    let (repo, worktree) = (repo.to_path_buf(), worktree.to_path_buf());
-    let lines = tokio::task::spawn_blocking(move || {
-        crate::seed::run(&repo, &worktree, &checked, seed.from_workers)
-    })
-    .await
-    .unwrap_or_default();
-    for line in lines {
-        eprintln!("sugento: {line}");
-    }
+    let env = crate::seed::Env::real();
+    crate::seed::start(repo, worktree, checked, seed.from_workers, env, active);
 }
 
 /// Takes away a worktree this call just made (no files in it yet). When git
@@ -178,6 +181,8 @@ fn is_reparse(meta: &std::fs::Metadata) -> bool {
 /// Removes a worker's folder once its pull request is merged. Git refuses
 /// when the folder still has unsaved work, and then it is simply kept.
 pub async fn remove_worktree(repo: PathBuf, worktree: PathBuf) {
+    // A copy still running for this folder ends first.
+    crate::seed::cancel_and_wait(&worktree).await;
     let path = worktree.display().to_string();
     let _ = run_git(&repo, &["worktree", "remove", &path]).await;
 }

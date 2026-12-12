@@ -34,6 +34,7 @@ fn env() -> Env {
         margin: 0,
         deadline: Instant::now() + Duration::from_secs(60),
         quiet: Duration::from_secs(20),
+        cancel: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -135,7 +136,7 @@ fn a_non_empty_destination_is_skipped_and_left_alone() {
         &env(),
     );
     assert!(
-        matches!(out, Outcome::Skipped(ref l) if l.contains("not empty")),
+        matches!(out, Outcome::Skipped(ref l) if l.contains("already exists")),
         "{out:?}"
     );
     assert!(!tree.0.join("target/a.txt").exists());
@@ -143,7 +144,7 @@ fn a_non_empty_destination_is_skipped_and_left_alone() {
         fs::read_to_string(tree.0.join("target/mine.txt")).unwrap(),
         "mine"
     );
-    // An empty folder is fine.
+    // Also an empty folder: it exists, so the worker may be using it.
     fs::remove_file(tree.0.join("target/mine.txt")).unwrap();
     let out = seed_one(
         std::slice::from_ref(&main.0),
@@ -151,7 +152,7 @@ fn a_non_empty_destination_is_skipped_and_left_alone() {
         Path::new("target"),
         &env(),
     );
-    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert!(matches!(out, Outcome::Skipped(_)), "{out:?}");
 }
 
 #[test]
@@ -620,9 +621,18 @@ fn a_safe_mode_project_never_uses_worker_folders() {
     assert!(!Job::for_repo(&repo, true).from_workers);
 }
 
-/// Waits (briefly) until `pred` holds.
+/// Names in `dir` that are leftovers of a copy.
+fn tmps(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".seed-tmp-"))
+        .collect()
+}
+
 fn soon(pred: impl Fn() -> bool) -> bool {
-    for _ in 0..200 {
+    for _ in 0..300 {
         if pred() {
             return true;
         }
@@ -631,46 +641,265 @@ fn soon(pred: impl Fn() -> bool) -> bool {
     pred()
 }
 
-#[test]
-fn a_failed_copy_is_never_seen_under_the_real_name_and_is_deleted_later() {
-    let (root, repo, _o, _n) = layout("tomb");
-    put(&root.0, ".sugento-worktrees/.seed-tomb-9-9/x", "x", 100);
-    let tree = root.0.join(".sugento-worktrees/w-fresh");
-    // A half-copied folder, as a cut copy leaves it.
-    for i in 0..20 {
-        put(&tree, &format!("target/d/f{i}.txt"), "data", 100);
-    }
-    tomb(&tree, &tree.join("target"));
-    // At once, the real name is gone: the worker never sees half a folder.
-    assert!(!tree.join("target").exists());
-    let worktrees = root.0.join(".sugento-worktrees");
-    // And a worker folder's tomb is never a source.
-    assert!(places(&repo, true).iter().all(|p| {
-        !p.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with(".seed-tomb-")
-    }));
-    // The leftovers are deleted in the background.
-    let tombs = || {
-        fs::read_dir(&worktrees)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            // `9-9` is the planted one that nobody sweeps in this test.
-            .filter(|n| n.starts_with(".seed-tomb-") && n != ".seed-tomb-9-9")
-            .count()
-    };
-    assert!(soon(|| tombs() == 0), "the tomb was not deleted");
+fn slow_disk(_: &Path) -> Option<u64> {
+    std::thread::sleep(Duration::from_millis(1500));
+    Some(u64::MAX / 2)
 }
 
 #[test]
-fn tombs_from_an_earlier_run_are_swept() {
-    let (root, repo, _o, _n) = layout("sweep");
+fn the_limit_is_five_minutes() {
+    assert_eq!(LIMIT, Duration::from_secs(300));
+    let real = Env::real();
+    let left = real.deadline - Instant::now();
+    assert!(left > Duration::from_secs(295) && left <= LIMIT);
+}
+
+#[test]
+fn the_worker_is_not_delayed_and_the_copy_lands_later() {
+    let (root, repo, _o, _n) = layout("nodelay");
+    put(&repo, "target/a.txt", "a", 100);
+    let tree = root.0.join(".sugento-worktrees/w-fresh");
+    fs::create_dir_all(&tree).unwrap();
+    let active = register(&tree);
+    let mut slow = env();
+    slow.free_bytes = slow_disk;
+    let began = Instant::now();
+    start(
+        repo.clone(),
+        tree.clone(),
+        vec![("target".to_owned(), true)],
+        false,
+        slow,
+        active.clone(),
+    );
+    // `start` returned at once although the job needs over a second.
+    assert!(
+        began.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(!tree.join("target").exists());
+    assert!(soon(|| tree.join("target/a.txt").is_file()), "never landed");
+    assert!(soon(|| active.finished.load(Ordering::Relaxed)));
+    // The temporary folder is gone.
+    assert!(tmps(&root.0.join(".sugento-worktrees")).is_empty());
+}
+
+/// A folder the worker makes while the copy runs (set by `worker_acts`).
+static WORKER_MADE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn worker_acts(_: &Path) -> Option<u64> {
+    if let Some(dir) = WORKER_MADE.lock().unwrap().take() {
+        fs::create_dir_all(dir).unwrap();
+    }
+    Some(u64::MAX / 2)
+}
+
+#[test]
+fn the_copy_is_renamed_in_only_if_the_destination_is_absent() {
+    let (root, repo, _o, _n) = layout("rename");
+    put(&repo, "target/a.txt", "from seed", 100);
+    // Absent at the end: renamed in, nothing left over.
+    let free = root.0.join(".sugento-worktrees/w-free");
+    fs::create_dir_all(&free).unwrap();
+    let out = seed_one(
+        std::slice::from_ref(&repo),
+        &free,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(free.join("target/a.txt")).unwrap(),
+        "from seed"
+    );
+    // The worker makes the folder (with its own file) while the copy runs.
+    let busy = root.0.join(".sugento-worktrees/w-busy");
+    fs::create_dir_all(&busy).unwrap();
+    *WORKER_MADE.lock().unwrap() = Some(busy.join("target"));
+    put(&busy, "mark.txt", "m", 100);
+    let mut env = env();
+    env.free_bytes = worker_acts;
+    // The worker's folder appears after the disk check, before the rename:
+    // the hook runs at the disk check, so it exists when the copy is done.
+    let out = seed_one(
+        std::slice::from_ref(&repo),
+        &busy,
+        Path::new("target"),
+        &env,
+    );
+    // Made before the copy started its work, so it is skipped or dropped; in
+    // both cases the worker's folder is left as the worker made it.
+    assert!(
+        matches!(out, Outcome::Dropped(_) | Outcome::Skipped(_)),
+        "{out:?}"
+    );
+    assert!(busy.join("target").is_dir());
+    assert!(!busy.join("target/a.txt").exists());
+    assert!(tmps(&root.0.join(".sugento-worktrees")).is_empty());
+}
+
+/// The worker makes its own folder while the copy is being made.
+#[test]
+fn a_folder_the_worker_makes_first_wins_and_the_copy_is_dropped() {
+    let (root, repo, _o, _n) = layout("dropped");
+    for i in 0..300 {
+        put(&repo, &format!("target/d/f{i}.txt"), &"x".repeat(2000), 100);
+    }
     let worktrees = root.0.join(".sugento-worktrees");
-    put(&worktrees, ".seed-tomb-1-1/x.txt", "x", 100);
     let tree = worktrees.join("w-fresh");
     fs::create_dir_all(&tree).unwrap();
-    let _ = run(&repo, &tree, &[("target".to_owned(), true)], false);
-    assert!(soon(|| !worktrees.join(".seed-tomb-1-1").exists()));
+    let watcher = {
+        let (worktrees, tree) = (worktrees.clone(), tree.clone());
+        std::thread::spawn(move || {
+            // As soon as the copy starts, the worker creates its folder.
+            for _ in 0..4000 {
+                if !tmps(&worktrees).is_empty() {
+                    let _ = fs::create_dir_all(tree.join("target"));
+                    let _ = fs::write(tree.join("target/own.txt"), "own");
+                    return;
+                }
+            }
+        })
+    };
+    let out = seed_one(
+        std::slice::from_ref(&repo),
+        &tree,
+        Path::new("target"),
+        &env(),
+    );
+    watcher.join().unwrap();
+    assert!(
+        matches!(out, Outcome::Dropped(ref l) if l.contains("dropped")),
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(tree.join("target/own.txt")).unwrap(),
+        "own"
+    );
+    assert!(!tree.join("target/d").exists());
+    assert!(tmps(&worktrees).is_empty());
+}
+
+#[test]
+fn a_stopped_worker_ends_the_copy_and_nothing_is_left() {
+    let (root, repo, _o, _n) = layout("cancel");
+    put(&repo, "target/a.txt", "a", 100);
+    let worktrees = root.0.join(".sugento-worktrees");
+    let tree = worktrees.join("w-fresh");
+    fs::create_dir_all(&tree).unwrap();
+    let active = register(&tree);
+    let mut slow = env();
+    slow.free_bytes = slow_disk;
+    start(
+        repo.clone(),
+        tree.clone(),
+        vec![("target".to_owned(), true)],
+        false,
+        slow,
+        active.clone(),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(cancel_and_wait(&tree));
+    assert!(active.finished.load(Ordering::Relaxed));
+    assert!(active.is_cancelled());
+    assert!(!tree.join("target").exists());
+    assert!(tmps(&worktrees).is_empty());
+}
+
+#[test]
+fn a_copy_that_runs_out_of_time_leaves_no_temporary_folder() {
+    let (root, repo, _o, _n) = layout("late");
+    put(&repo, "target/a.txt", "a", 100);
+    let tree = root.0.join(".sugento-worktrees/w-fresh");
+    fs::create_dir_all(&tree).unwrap();
+    let mut late = env();
+    late.deadline = Instant::now();
+    let out = seed_one(
+        std::slice::from_ref(&repo),
+        &tree,
+        Path::new("target"),
+        &late,
+    );
+    assert!(matches!(out, Outcome::Skipped(_)), "{out:?}");
+    assert!(!tree.join("target").exists());
+    assert!(tmps(&root.0.join(".sugento-worktrees")).is_empty());
+}
+
+#[test]
+fn old_temporary_folders_of_another_run_are_swept_and_ours_kept() {
+    let (root, repo, _o, _n) = layout("sweep2");
+    let worktrees = root.0.join(".sugento-worktrees");
+    put(&worktrees, ".seed-tmp-1-1/x.txt", "x", 100);
+    let ours = format!(".seed-tmp-{}-99999", std::process::id());
+    put(&worktrees, &format!("{ours}/x.txt"), "x", 100);
+    let tree = worktrees.join("w-fresh");
+    fs::create_dir_all(&tree).unwrap();
+    let _ = run(&repo, &tree, &[("target".to_owned(), true)], false, &env());
+    assert!(!worktrees.join(".seed-tmp-1-1").exists());
+    assert!(worktrees.join(&ours).exists());
+    // And such a folder is never offered as a source.
+    assert!(
+        places(&repo, true)
+            .iter()
+            .all(|p| !p.to_string_lossy().contains(".seed-tmp-"))
+    );
+}
+
+/// Measurement helper, run by hand: makes two worker folders of the git repo
+/// `SEED_REPO` (one without a seed, one with), prints how long `add_worktree`
+/// takes (the worker can start when it returns) and waits for the copy.
+#[test]
+#[ignore]
+fn measure_worker_start_by_hand() {
+    let Ok(repo) = std::env::var("SEED_REPO") else {
+        return;
+    };
+    let repo = PathBuf::from(repo);
+    let tag = std::process::id();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (label, folders) in [
+        ("without seed", Vec::new()),
+        ("with seed", vec!["target".to_owned()]),
+    ] {
+        let worktree = repo
+            .parent()
+            .unwrap()
+            .join(".sugento-worktrees")
+            .join(format!("measure-start-{tag}-{}", folders.len()));
+        let job = Job {
+            folders,
+            from_workers: false,
+        };
+        let began = Instant::now();
+        let done = rt.block_on(crate::github::add_worktree(
+            repo.clone(),
+            worktree.clone(),
+            format!("measure-start-{tag}-{}", job.folders.len()),
+            job,
+        ));
+        eprintln!(
+            "MEASURE {label}: add_worktree {:?} in {:?}",
+            done,
+            began.elapsed()
+        );
+        let began = Instant::now();
+        // Let the background copy run (the runtime polls it only here).
+        for _ in 0..6000 {
+            rt.block_on(tokio::time::sleep(Duration::from_millis(100)));
+            if worktree.join("target").exists() || label == "without seed" {
+                break;
+            }
+        }
+        eprintln!(
+            "MEASURE {label}: target present after {:?} more",
+            began.elapsed()
+        );
+    }
 }
