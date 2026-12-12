@@ -1699,3 +1699,69 @@ fn a_call_from_a_connection_older_than_the_last_bind_is_refused_when_carried_out
     assert!(run(u64::MAX).is_ok());
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_request_waiting_in_the_backlog_when_the_next_turn_binds_is_refused() {
+    let folder = folder("backlog");
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    let port = server.port;
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let stream = server.serve(listener);
+    // The handler blocks its thread, so the accept loop cannot run: whatever
+    // connects now waits in the backlog.
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stream.for_each(async |call| {
+                let _ = entered_tx.send(());
+                let _ = released.recv();
+                if let Some(reply) = call.take_reply() {
+                    let _ = reply.send(Ok(call.tool.name().to_owned()));
+                }
+            }));
+    });
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass(owner(1), role.clone()).unwrap();
+    let token = token_in(&pass.attach().config);
+    let call = rpc("tools/call", json!({"name": "whoami", "arguments": {}}));
+    // Without a started server there is nothing to empty yet; the first
+    // call starts the loop, then holds it.
+    let first = {
+        let (token, call) = (token.clone(), call.clone());
+        std::thread::spawn(move || post(port, &token, &call))
+    };
+    entered.recv().unwrap();
+    // Turn 1's late request: complete, sent, not yet accepted.
+    let mut late = Client::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\n\r\n{call}",
+        call.len()
+    );
+    late.write_all(request.as_bytes()).unwrap();
+    // Turn 2 starts: the waiting connection is stamped as turn 1's.
+    pass.unbind();
+    pass.bind(owner(2), role);
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let mut reply = String::new();
+    late.read_to_string(&mut reply).unwrap();
+    let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("over")
+    );
+    assert_eq!(first.join().unwrap().0, 200);
+    // A call made in turn 2 works.
+    let (_, reply) = post(port, &token, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+    drop(pass);
+    let _ = std::fs::remove_dir_all(folder);
+}

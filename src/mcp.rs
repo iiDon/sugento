@@ -105,6 +105,12 @@ fn tick() -> u64 {
     EPOCH.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+/// Takes in the connections that wait at the door and stamps them with the
+/// count of now. Set once the server runs. `bind` calls it first, so a
+/// request that a client sent before the next turn's message, and that the
+/// accept loop has not reached yet, is stamped as the earlier turn's (#350).
+type Drain = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 /// A live token: whose it is, the role it had when the turn started, whether
 /// the tool has asked for our tools with it, and the count of its last change.
 type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role, bool, u64)>>>;
@@ -118,6 +124,7 @@ fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role, bool, u
 pub struct Pass {
     attach: Attach,
     tokens: Tokens,
+    drain: Drain,
 }
 
 impl Pass {
@@ -129,6 +136,14 @@ impl Pass {
     /// else: the entry of the token now names this owner and role. Called
     /// under the session's lock, before the message is written.
     pub fn bind(&self, owner: Owner, role: Role) {
+        let drain = self
+            .drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(drain) = drain {
+            drain();
+        }
         let mut tokens = lock(&self.tokens);
         let changed = tick();
         tokens.insert(self.attach.token.clone(), (owner, role, false, changed));
@@ -171,6 +186,7 @@ pub struct Server {
     port: u16,
     folder: PathBuf,
     tokens: Tokens,
+    drain: Drain,
     /// Where Codex keeps its config; see `use_codex_home`.
     codex_home: Option<PathBuf>,
 }
@@ -198,6 +214,7 @@ impl Server {
             port: listener.local_addr()?.port(),
             folder,
             tokens: Tokens::default(),
+            drain: Drain::default(),
             codex_home: None,
         };
         Ok((server, listener))
@@ -210,6 +227,7 @@ impl Server {
             port: self.port,
             folder: self.folder.clone(),
             tokens: self.tokens.clone(),
+            drain: self.drain.clone(),
         };
         iced::stream::channel(32, async move |calls| accept(listener, door, calls).await)
     }
@@ -299,6 +317,7 @@ impl Server {
                 token: token.clone(),
             },
             tokens: self.tokens.clone(),
+            drain: self.drain.clone(),
         };
         file.write_all(text.as_bytes())?;
         let mut tokens = lock(&self.tokens);
@@ -902,9 +921,15 @@ struct Door {
     port: u16,
     folder: PathBuf,
     tokens: Tokens,
+    drain: Drain,
 }
 
 async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
+    // A second handle on the same socket, for `bind` to empty the backlog.
+    // It must never block: `bind` calls it.
+    let waiting = listener
+        .try_clone()
+        .and_then(|clone| clone.set_nonblocking(true).map(|()| clone));
     let listener = match tokio::net::TcpListener::from_std(listener) {
         Ok(listener) => listener,
         Err(error) => {
@@ -913,21 +938,48 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
         }
     };
     let busy = Arc::new(());
+    let runtime = tokio::runtime::Handle::current();
+    let start = {
+        let (door, runtime, busy) = (door.clone(), runtime.clone(), busy.clone());
+        Arc::new(Mutex::new(
+            move |stream: TcpStream, calls: mpsc::Sender<Call>| {
+                // A runaway client must not pile up tasks without end.
+                if Arc::strong_count(&busy) > 64 {
+                    return;
+                }
+                let seen = EPOCH.load(Ordering::SeqCst);
+                let (door, busy) = (door.clone(), busy.clone());
+                runtime.spawn(async move {
+                    handle(stream, &door, calls, seen).await;
+                    drop(busy);
+                });
+            },
+        ))
+    };
+    if let Ok(waiting) = waiting {
+        let (start, calls, runtime) = (start.clone(), calls.clone(), runtime.clone());
+        let drain = move || {
+            let _inside = runtime.enter();
+            // Not blocking: it ends when nothing waits.
+            while let Ok((stream, _)) = waiting.accept() {
+                let Ok(()) = stream.set_nonblocking(true) else {
+                    continue;
+                };
+                if let Ok(stream) = TcpStream::from_std(stream) {
+                    let start = start.lock().unwrap_or_else(PoisonError::into_inner);
+                    start(stream, calls.clone());
+                }
+            }
+        };
+        *door.drain.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(drain));
+    }
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        // A runaway client must not pile up tasks without end.
-        if Arc::strong_count(&busy) > 64 {
-            continue;
-        }
-        let seen = EPOCH.load(Ordering::SeqCst);
-        let (door, calls, busy) = (door.clone(), calls.clone(), busy.clone());
-        tokio::spawn(async move {
-            handle(stream, &door, calls, seen).await;
-            drop(busy);
-        });
+        let start = start.lock().unwrap_or_else(PoisonError::into_inner);
+        start(stream, calls.clone());
     }
 }
 
