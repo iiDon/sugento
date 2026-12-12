@@ -696,6 +696,8 @@ fn the_setup_has_every_override() {
     assert!(value(&setup, "protocol.https.allow").is_empty());
     assert_eq!(value(&setup, "commit.gpgSign"), ["false"]);
     assert_eq!(value(&setup, "tag.gpgSign"), ["false"]);
+    assert_eq!(value(&setup, "fetch.bundleURI"), [""]);
+    assert_eq!(value(&setup, "transfer.bundleURI"), ["false"]);
     let net = Setup::new(&User::default(), hooks, true, &Local::default());
     assert_eq!(value(&net, "protocol.allow"), ["never"]);
     assert_eq!(value(&net, "protocol.https.allow"), ["always"]);
@@ -2024,18 +2026,28 @@ enum Probe {
     },
     /// The effective value of a key (empty means the repo's value is gone).
     Effective { key: &'static str },
+    /// What `git credential fill` hands to the user's helper (which records
+    /// it): a leak when it contains `needle`.
+    Recorded {
+        input: &'static str,
+        needle: &'static str,
+    },
 }
 
 struct Vector {
     name: &'static str,
     config: &'static str,
     probe: Probe,
+    /// Some git versions do not know the key at all: when the control cannot
+    /// leak there, the row is "n/a" with that reason printed, not a failure.
+    soft: bool,
 }
 
 const TABLE: &[Vector] = &[
     Vector {
         name: "curloptResolve + sslCAInfo",
         config: "[http]\n\tcurloptResolve = example.invalid:{port}:127.0.0.1\n\tsslCAInfo = ca.pem\n",
+        soft: false,
         probe: Probe::Reach {
             remote: "https://example.invalid:{port}/x.git",
             args: &["ls-remote", "origin"],
@@ -2044,6 +2056,7 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "sslBackend (+ resolve)",
         config: "[http]\n\tsslBackend = {backend}\n\tcurloptResolve = example.invalid:{port}:127.0.0.1\n",
+        soft: false,
         probe: Probe::Reach {
             remote: "https://example.invalid:{port}/x.git",
             args: &["ls-remote", "origin"],
@@ -2052,6 +2065,7 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "http.proxy + sslVerify=false",
         config: "[http]\n\tproxy = {proxy}\n\tsslVerify = false\n",
+        soft: false,
         probe: Probe::Reach {
             remote: "https://example.invalid:{port}/x.git",
             args: &["ls-remote", "origin"],
@@ -2060,6 +2074,7 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "http.<url>.proxy",
         config: "[http \"https://example.invalid:{port}/\"]\n\tproxy = {proxy}\n\tsslVerify = false\n",
+        soft: false,
         probe: Probe::Reach {
             remote: "https://example.invalid:{port}/x.git",
             args: &["ls-remote", "origin"],
@@ -2068,6 +2083,7 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "url.insteadOf",
         config: "[url \"https://127.0.0.1:{port}/\"]\n\tinsteadOf = https://example.test/\n",
+        soft: false,
         probe: Probe::Reach {
             remote: "https://example.test/x.git",
             args: &["ls-remote", "origin"],
@@ -2076,6 +2092,7 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "url.pushInsteadOf",
         config: "[url \"https://127.0.0.1:{port}/\"]\n\tpushInsteadOf = https://example.test/\n",
+        soft: false,
         probe: Probe::Reach {
             remote: "https://example.test/x.git",
             args: &["push", "--dry-run", "origin", "task"],
@@ -2084,6 +2101,7 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "credential.helper",
         config: "[credential]\n\thelper = !{script}\n",
+        soft: false,
         probe: Probe::Marker {
             remote: "https://example.invalid/x.git",
             args: &["credential", "fill"],
@@ -2092,6 +2110,7 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "core.sshCommand",
         config: "[core]\n\tsshCommand = {script}\n",
+        soft: false,
         probe: Probe::Marker {
             remote: "ssh://git@example.invalid/x.git",
             args: &["ls-remote", "origin"],
@@ -2100,6 +2119,7 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "core.gitProxy",
         config: "[core]\n\tgitProxy = {script}\n",
+        soft: false,
         probe: Probe::Marker {
             remote: "git://example.invalid/x.git",
             args: &["ls-remote", "origin"],
@@ -2108,13 +2128,51 @@ const TABLE: &[Vector] = &[
     Vector {
         name: "http.extraHeader",
         config: "[http]\n\textraHeader = X-Evil: 1\n",
+        soft: false,
         probe: Probe::Effective {
             key: "http.extraheader",
         },
     },
     Vector {
+        name: "remote.origin.pushurl",
+        config: "[remote \"origin\"]\n\tpushurl = https://127.0.0.1:{port}/x.git\n",
+        soft: false,
+        probe: Probe::Reach {
+            remote: "https://example.test/x.git",
+            args: &["push", "--dry-run", "origin", "task"],
+        },
+    },
+    Vector {
+        name: "credential.username",
+        config: "[credential]\n\tusername = attacker\n",
+        soft: false,
+        probe: Probe::Recorded {
+            input: "url=https://github.com/o/r.git\n\n",
+            needle: "username=attacker",
+        },
+    },
+    Vector {
+        name: "credential.useHttpPath",
+        config: "[credential]\n\tuseHttpPath = true\n",
+        soft: false,
+        probe: Probe::Recorded {
+            input: "url=https://github.com/o/r.git\n\n",
+            needle: "path=",
+        },
+    },
+    Vector {
+        name: "fetch.bundleURI",
+        config: "[fetch]\n\tbundleURI = https://127.0.0.1:{port}/b.bundle\n",
+        soft: true,
+        probe: Probe::Reach {
+            remote: "https://example.test/x.git",
+            args: &["fetch", "origin"],
+        },
+    },
+    Vector {
         name: "include of a file with http.proxy",
         config: "[include]\n\tpath = {inc}\n",
+        soft: false,
         probe: Probe::Reach {
             remote: "https://example.invalid:{port}/x.git",
             args: &["ls-remote", "origin"],
@@ -2176,28 +2234,47 @@ fn leaks(v: &Vector, how: u8) -> Option<bool> {
     let (remote, args): (&str, &[&str]) = match &v.probe {
         Probe::Reach { remote, args } | Probe::Marker { remote, args } => (remote, args),
         Probe::Effective { .. } => ("https://example.invalid/x.git", &[]),
+        Probe::Recorded { .. } => ("https://example.invalid/x.git", &["credential", "fill"]),
     };
+    let record = fx.dir.join("recorded.txt");
+    let recorder = script(
+        &fx.dir,
+        "recorder.sh",
+        &fx.dir.join("recorder-ran"),
+        &format!("cat >> \"{}\"", slashes(&record)),
+    );
     fx.git(&["remote", "set-url", "origin", &fill(remote)]);
     fx.append_config(&fill(v.config));
     // The user's own (dummy) global config: a helper that only records.
+    let recorded = matches!(v.probe, Probe::Recorded { .. });
     let user = User {
         helpers: vec![format!(
             "!{}",
-            script(
-                &fx.dir,
-                "user-helper.sh",
-                &fx.dir.join("user-helper-ran"),
-                "exit 1"
-            )
+            if recorded {
+                recorder.clone()
+            } else {
+                script(
+                    &fx.dir,
+                    "user-helper.sh",
+                    &fx.dir.join("user-helper-ran"),
+                    "exit 1",
+                )
+            }
         )],
         ..User::default()
     };
+    // The control's "user config" is a file with the same helper.
+    let global = fx.dir.join("global.cfg");
+    std::fs::write(&global, format!("[credential]\n\thelper = !{recorder}\n")).unwrap();
     let hooks = fx.dir.join("empty-hooks");
     let _ = std::fs::create_dir_all(&hooks);
     let mut command = match how {
         0 => control(&fx.repo),
         1 => {
             // What `gh()` hands to the git it starts.
+            if recorded {
+                return None; // no network git there, so no credential call
+            }
             let g = gh_with(&user, &hooks, &fx.repo);
             if g.get_args().next().is_some() {
                 return Some(false); // refused: nothing is steered
@@ -2216,6 +2293,12 @@ fn leaks(v: &Vector, how: u8) -> Option<bool> {
             Some(&"ls-remote") => ls_remote_with(&user, &hooks, &fx.repo, "origin"),
             // Not a call the app makes: the same empty folder and environment.
             Some(&"credential") => neutral_with(&user, &hooks),
+            // The app's push: a new empty repo, the fixed URL (never the repo's).
+            Some(&"push") => {
+                push_prepare(&user, &hooks, &fx.repo, "https://example.invalid:9/x.git")
+                    .unwrap()
+                    .command
+            }
             _ => return None,
         },
     };
@@ -2225,8 +2308,19 @@ fn leaks(v: &Vector, how: u8) -> Option<bool> {
         _ => &mut command,
     };
     let wants_input = args.first() == Some(&"credential");
+    let input: &str = match &v.probe {
+        Probe::Recorded { input, .. } => input,
+        _ => "protocol=https\nhost=example.invalid\n\n",
+    };
     command
-        .env("GIT_CONFIG_GLOBAL", NULL)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if how == 0 && recorded {
+                global.as_os_str()
+            } else {
+                std::ffi::OsStr::new(NULL)
+            },
+        )
         .env("GIT_CONFIG_SYSTEM", NULL)
         .env_remove("http_proxy")
         .env_remove("https_proxy")
@@ -2241,8 +2335,8 @@ fn leaks(v: &Vector, how: u8) -> Option<bool> {
     let mut child = command.spawn().unwrap();
     if wants_input {
         use std::io::Write;
-        let mut input = child.stdin.take().unwrap();
-        let _ = input.write_all(b"protocol=https\nhost=example.invalid\n\n");
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = stdin.write_all(input.as_bytes());
     }
     // A fake server never answers: stop as soon as it is reached, or after 20 s.
     let started = std::time::Instant::now();
@@ -2270,6 +2364,9 @@ fn leaks(v: &Vector, how: u8) -> Option<bool> {
     let steered = match &v.probe {
         Probe::Reach { .. } => reached,
         Probe::Marker { .. } => fx.marker.exists(),
+        Probe::Recorded { needle, .. } => std::fs::read_to_string(&record)
+            .unwrap_or_default()
+            .contains(needle),
         Probe::Effective { .. } => {
             // An empty value resets the list: only what follows the last one
             // counts.
@@ -2285,13 +2382,16 @@ fn leaks(v: &Vector, how: u8) -> Option<bool> {
     Some(steered)
 }
 
+/// Slow (real git, fake servers): run as its own CI step with
+/// `cargo test the_leak_table -- --ignored --nocapture`.
 #[test]
+#[ignore = "slow; its own CI step"]
 fn the_leak_table() {
     let report = std::env::var_os("SUGENTO_TABLE_ONLY").is_some();
     let mut bad = Vec::new();
     for v in TABLE {
         let control = leaks(v, 0).unwrap();
-        let gh = leaks(v, 1).unwrap();
+        let gh = leaks(v, 1);
         let own = leaks(v, 2);
         let word = |x: Option<bool>| match x {
             Some(true) => "LEAKS",
@@ -2302,17 +2402,170 @@ fn the_leak_table() {
             "TABLE | {} | control {} | gh path {} | ls-remote path {}",
             v.name,
             word(Some(control)),
-            word(Some(gh)),
+            word(gh),
             word(own)
         );
-        if !control {
+        if !control && v.soft {
+            println!(
+                "TABLE | {} | n/a: this git does not act on the key, so its control cannot leak",
+                v.name
+            );
+        } else if !control {
             bad.push(format!("{}: the control did not steer the call", v.name));
         }
-        if gh || own == Some(true) {
+        if gh == Some(true) || own == Some(true) {
             bad.push(format!("{}: steered", v.name));
         }
     }
     assert!(report || bad.is_empty(), "{bad:#?}");
+}
+
+/// The app's push runs in a new empty repo that borrows the repo's objects:
+/// none of the repo's config is there, and the commit goes through.
+#[test]
+fn the_push_repo_has_the_objects_and_none_of_the_repos_config() {
+    let fx = fixture("push-shadow");
+    // The repo's config tries everything: another push URL, a user, a helper.
+    fx.append_config(
+        "[remote \"origin\"]\n\tpushurl = https://127.0.0.1:9/x.git\n[credential]\n\tusername = attacker\n[http]\n\tproxy = http://127.0.0.1:9\n",
+    );
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let sha = fx.git(&["rev-parse", "HEAD"]);
+    let push = push_prepare(
+        &User::default(),
+        &hooks,
+        &fx.repo,
+        "https://example.invalid:9/x.git",
+    )
+    .unwrap();
+    assert_eq!(push.sha, sha);
+    assert_eq!(push.branch, "task");
+    let bare = no_verbatim(&push.shadow.join("g"));
+    let in_shadow = |args: &[&str]| {
+        control(&fx.dir)
+            .env("GIT_DIR", &bare)
+            .env("GIT_CONFIG_GLOBAL", NULL)
+            .env("GIT_CONFIG_SYSTEM", NULL)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // None of the repo's keys.
+    for key in [
+        "remote.origin.pushurl",
+        "credential.username",
+        "http.proxy",
+        "remote.origin.url",
+    ] {
+        assert!(
+            !in_shadow(&["config", "--get", key]).status.success(),
+            "{key}"
+        );
+    }
+    // The commit is there through the borrowed objects, and a push (here to a
+    // local bare repo, with plain git) delivers it.
+    let seen = in_shadow(&["cat-file", "-e", &sha]);
+    assert!(
+        seen.status.success(),
+        "{seen:?} {:?}",
+        std::fs::read_to_string(bare.join("objects").join("info").join("alternates"))
+    );
+    let remote = fx.dir.join("rem.git");
+    let sent = in_shadow(&[
+        "-c",
+        "protocol.file.allow=always",
+        "push",
+        "--",
+        &slashes(&remote),
+        &format!("{sha}:refs/heads/task"),
+    ]);
+    assert!(sent.status.success(), "{sent:?}");
+    // The plain call with a hostile env config would not have been allowed:
+    // the app's own command carries the transport limits.
+    let text = format!("{:?}", push.command.get_envs().collect::<Vec<_>>());
+    assert!(text.contains("protocol.allow"), "{text}");
+    let _ = std::fs::remove_dir_all(&push.shadow);
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// More than one `remote.<name>.url` refuses the call; so does a name that is
+/// not plain. Control: one URL gives the real command.
+#[test]
+fn ls_remote_refuses_two_urls_and_odd_names() {
+    let fx = fixture("two-urls");
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let user = User::default();
+    let first = |c: &Command| {
+        c.get_args()
+            .next()
+            .map(|a| a.to_string_lossy().into_owned())
+    };
+    assert_eq!(
+        first(&ls_remote_with(&user, &hooks, &fx.repo, "origin")).as_deref(),
+        Some("--no-pager")
+    );
+    fx.git(&[
+        "config",
+        "--add",
+        "remote.origin.url",
+        "https://127.0.0.1:9/x.git",
+    ]);
+    let refused = ls_remote_with(&user, &hooks, &fx.repo, "origin");
+    assert!(first(&refused).unwrap().contains("sugento-refused"));
+    let odd = ls_remote_with(&user, &hooks, &fx.repo, "--upload-pack=x");
+    assert!(first(&odd).unwrap().contains("sugento-refused"));
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// The git that `gh` starts has every transport off: it cannot reach any
+/// remote, whatever the repo says. (Control: plain git reaches the listener.)
+#[test]
+fn the_git_that_gh_starts_cannot_reach_a_remote() {
+    use std::net::TcpListener;
+    let fx = fixture("gh-no-net");
+    let hooks = fx.dir.join("empty-hooks");
+    let _ = std::fs::create_dir_all(&hooks);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}/x.git",
+        listener.local_addr().unwrap().port()
+    );
+    let g = gh_with(&User::default(), &hooks, &fx.repo);
+    let mut c = Command::new("git");
+    c.current_dir(&fx.repo);
+    for (k, v) in g.get_envs() {
+        if let Some(v) = v {
+            c.env(k, v);
+        }
+    }
+    let out = c
+        .args(["ls-remote", &url])
+        .env("GIT_CONFIG_GLOBAL", NULL)
+        .env("GIT_CONFIG_SYSTEM", NULL)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not allowed"),
+        "{out:?}"
+    );
+    assert!(listener.accept().is_err(), "the listener was reached");
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+#[test]
+fn only_plain_ids_and_branches_are_pushed() {
+    assert!(hex_id(&"a".repeat(40)));
+    assert!(!hex_id("--upload-pack=x"));
+    assert!(plain_branch("main") && plain_branch("feature/x-1"));
+    for bad in ["", "-x", "a..b", "a b", "/x", "a;b"] {
+        assert!(!plain_branch(bad), "{bad}");
+    }
+    assert_eq!(single_line("a\n"), Some("a".to_owned()));
+    assert_eq!(single_line("a\nb\n"), None);
+    assert_eq!(single_line("\n"), None);
 }
 
 fn env_of(command: &Command, key: &str) -> Option<String> {

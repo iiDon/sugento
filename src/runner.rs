@@ -301,6 +301,14 @@ pub(crate) fn live_print(request: &TurnRequest) -> String {
             request.full_access,
             &request.plugins,
             repo_notes(&request.cwd),
+            // Whether Sugento's server is passed, and the repo's servers with
+            // it: never the paths or the token, which are the process's own.
+            request.mcp.as_ref().map(|attach| {
+                attach
+                    .project
+                    .as_ref()
+                    .and_then(|file| std::fs::read_to_string(file).ok())
+            }),
         )
     )
 }
