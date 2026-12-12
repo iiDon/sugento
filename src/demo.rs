@@ -159,6 +159,7 @@ fn add_states(project: &mut Project) {
             last_alert: String::new(),
             fix_attempts: 0,
             merged: false,
+            merged_at: 0,
             closed: false,
             reopen_issue: false,
             review: Default::default(),
@@ -382,6 +383,7 @@ pub fn state() -> State {
         reviewer_spec: None,
         full_access: false,
         sugento_tools_only: false,
+        live_session: false,
         next_id: 0,
         last_mail: 0,
         max_running: 5,
@@ -396,6 +398,7 @@ pub fn state() -> State {
         suggested: Vec::new(),
         mode: Default::default(),
         queue: Vec::new(),
+        decisions: Vec::new(),
     };
 
     let id = project.next();
@@ -591,6 +594,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             worker: worker_id,
             issue: Some(100 + card_id),
             merged: false,
+            merged_at: 0,
             closed: false,
             reopen_issue: false,
             review: Default::default(),

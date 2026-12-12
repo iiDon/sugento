@@ -917,6 +917,8 @@ fn only_this_folder_starts_git_or_gh() {
                 "update.rs",
                 "main.rs",
                 "runner/leftovers.rs",
+                // Test only: starts this test binary as the fake Claude.
+                "session/tests.rs",
                 "mcp/tests.rs",
                 "add_repo.rs",
             ];
@@ -1580,7 +1582,12 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
             }
         }
         for (at, _) in text.match_indices("\"commit\"") {
-            found.extend(commit_problem(&rel, &text[at..]));
+            // A git call has `commit` first in its argument list (`["commit",
+            // ...]`) or as `.arg("commit")`; a word in a longer list of
+            // strings (such as a list of banned words) is not a call.
+            if matches!(text[..at].chars().last(), Some('[' | '(')) {
+                found.extend(commit_problem(&rel, &text[at..]));
+            }
         }
     }
     assert!(found.is_empty(), "{found:#?}");
@@ -1622,6 +1629,14 @@ fn commit_problem(rel: &str, from: &str) -> Option<String> {
 /// The guard itself: stash and commit with file paths are caught.
 #[test]
 fn the_staging_guard_catches_commit_paths_and_stash() {
+    // A word list is not a git call (the check looks at what precedes it).
+    let call = |text: &str, at: &str| {
+        let i = text.find(at).unwrap();
+        matches!(text[..i].chars().last(), Some('[' | '('))
+    };
+    assert!(call("git(&w,&[\"commit\",\"x\"])", "\"commit\""));
+    assert!(call("c.arg(\"commit\")", "\"commit\""));
+    assert!(!call("&[\"ci\",\"commit\",\"branch\"]", "\"commit\""));
     let bad = |text: &str| commit_problem("x.rs", text).is_some();
     assert!(bad("\"commit\",\"-m\",\"x\",\"file.txt\"]"));
     assert!(bad("\"commit\",\"--\",\"file.txt\"]"));
