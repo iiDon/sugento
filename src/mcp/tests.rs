@@ -1673,3 +1673,29 @@ fn a_call_accepted_in_one_turn_and_read_in_the_next_is_refused() {
     drop(pass);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_call_from_a_connection_older_than_the_last_bind_is_refused_when_carried_out() {
+    let (mut app, folder) = app("accepted");
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let token = start(&mut app, chief);
+    let stamp = stamp_of(&app, &token);
+    let mut run = |accepted: u64| {
+        let (mut call, mut answer) = Call::new(
+            token.clone(),
+            "1".to_owned(),
+            Tool::Whoami,
+            json!({}),
+            stamp,
+        );
+        call.accepted = Some(accepted);
+        let _ = app.update(Message::Mcp(call));
+        answer.try_recv().unwrap().expect("an answer")
+    };
+    // Accepted before the token was bound for this turn: refused.
+    let why = run(0).unwrap_err();
+    assert!(why.contains("over"), "{why}");
+    // Accepted after the latest change: carried out.
+    assert!(run(u64::MAX).is_ok());
+    let _ = std::fs::remove_dir_all(folder);
+}
