@@ -2342,7 +2342,7 @@ fn gh_calls_name_the_recorded_repo_not_the_repos_remote() {
     pin(&fx.repo, Some("octo/real".to_owned()));
     assert_eq!(
         env_of(&gh(&fx.repo), "GH_REPO").as_deref(),
-        Some("octo/real")
+        Some("github.com/octo/real")
     );
     // A repo with no recorded GitHub repo has its gh calls refused.
     pin(&fx.repo, None);

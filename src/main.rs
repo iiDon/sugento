@@ -992,8 +992,9 @@ impl App {
         let demo = std::env::args().any(|arg| arg == "--demo");
         let mut state = if demo { demo::state() } else { store::load() };
         metrics::loaded(&mut state.projects);
-        if !demo {
-            pin_repos(&mut state);
+        if !demo && pin_repos(&mut state) {
+            // The first sight is kept even if the app closes before any other save.
+            store::save(&state);
         }
         if state
             .current
@@ -6474,32 +6475,45 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         max_workers: 0,
         github: None,
     };
-    // An existing clone is recorded now; a repo that was just made has no
-    // remote yet and is recorded when it is published.
-    if let Some(slug) = safe_git::origin_slug(&repo.path) {
-        repo.github = Some(slug);
+    // An existing clone is recorded and pinned now. A repo that was just
+    // made has no remote yet: it is recorded as having none, but not pinned,
+    // so `gh repo create` can run; it is pinned when it is published.
+    let slug = safe_git::origin_slug(&repo.path);
+    repo.github = Some(slug.clone().unwrap_or_default());
+    if slug.is_some() {
         pin_repo(&mut repo);
     }
     project.repos.push(repo);
     (id, lead)
 }
 
-/// Gives every repo its recorded GitHub repo and tells `gh` about it. A repo
-/// that has none yet is read once from its `origin` (the first time the app
-/// sees it); from then on the record is used and the remote is not asked, so a
-/// later hostile remote URL changes nothing. A repo without a github.com
-/// origin is pinned to nothing: `gh` calls in it are refused.
-fn pin_repos(state: &mut State) {
+/// Gives every repo its recorded GitHub repo and tells `gh` about it. The
+/// record is `None` until the app has looked once; the look reads the repo's
+/// `origin` (the first time the app sees the repo) and saves either the
+/// `owner/name` or an explicit empty value for "looked, no GitHub repo". From
+/// then on the record is used and the remote is never asked, so a later
+/// hostile remote URL (also one an agent adds to a local-only repo) changes
+/// nothing. A repo recorded as having none has its `gh` calls refused. `true`
+/// when a record was made (the caller saves).
+fn pin_repos(state: &mut State) -> bool {
+    let mut made = false;
     for project in &mut state.projects {
-        project.repos.iter_mut().for_each(pin_repo);
+        for repo in &mut project.repos {
+            made |= repo.github.is_none();
+            pin_repo(repo);
+        }
     }
+    made
 }
 
 fn pin_repo(repo: &mut Repo) {
     if repo.github.is_none() {
-        repo.github = safe_git::origin_slug(&repo.path);
+        repo.github = Some(safe_git::origin_slug(&repo.path).unwrap_or_default());
     }
-    safe_git::pin(&repo.path, repo.github.clone());
+    safe_git::pin(
+        &repo.path,
+        repo.github.clone().filter(|slug| !slug.is_empty()),
+    );
 }
 
 impl App {
@@ -7165,6 +7179,98 @@ pub(crate) mod tests {
         assert!(app.lock_notice.is_some());
         let _ = app.update(Message::DismissLockNotice);
         assert!(app.lock_notice.is_none());
+    }
+
+    fn plain_git(folder: &Path, args: &[&str]) {
+        let done = safe_git::plain_for_tests(folder)
+            .args(args)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{args:?}: {done:?}");
+    }
+
+    /// Starting the app records and pins each repo's GitHub repo, saves the
+    /// record at once, and never reads the remote again: a repo recorded as
+    /// having none stays so even if an agent adds an origin later. Fails if
+    /// `pin_repos` is taken out of `boot`.
+    #[test]
+    fn starting_the_app_records_pins_and_saves_each_repos_github() {
+        let _ = test_app();
+        let root = std::env::temp_dir().join(format!("sugento-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (with, without) = (root.join("with"), root.join("without"));
+        for folder in [&with, &without] {
+            std::fs::create_dir_all(folder).unwrap();
+            plain_git(folder, &["init", "-q"]);
+        }
+        plain_git(
+            &with,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/octo/real.git",
+            ],
+        );
+        let repo = |name: &str, path: &Path| Repo {
+            name: name.to_owned(),
+            path: path.to_path_buf(),
+            max_workers: 0,
+            mcp_approved: None,
+            claude_approved: Default::default(),
+            github: None,
+        };
+        let mut project = demo::state().projects.remove(0);
+        project.repos = vec![repo("with", &with), repo("without", &without)];
+        let state = State {
+            projects: vec![project],
+            ..Default::default()
+        };
+        assert!(store::save(&state));
+        let app = App::boot().0;
+        let repos = &app.state.projects[0].repos;
+        assert_eq!(repos[0].github.as_deref(), Some("octo/real"));
+        // "Looked, no GitHub repo" is a saved value, not "never looked".
+        assert_eq!(repos[1].github.as_deref(), Some(""));
+        // The record is already on disk.
+        let saved = store::load();
+        assert_eq!(
+            saved.projects[0].repos[0].github.as_deref(),
+            Some("octo/real")
+        );
+        assert_eq!(saved.projects[0].repos[1].github.as_deref(), Some(""));
+        // `gh` is told the repo and the host; the repo with none is refused.
+        let told = safe_git::gh(&with);
+        let value = told
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("GH_REPO"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(value.as_deref(), Some("github.com/octo/real"));
+        assert!(
+            safe_git::gh(&without)
+                .get_args()
+                .any(|a| a.to_string_lossy().contains("refused"))
+        );
+        // An agent adds a hostile origin, the app restarts: nothing changes.
+        plain_git(
+            &without,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/victim/repo.git",
+            ],
+        );
+        let again = App::boot().0;
+        assert_eq!(again.state.projects[0].repos[1].github.as_deref(), Some(""));
+        assert!(
+            safe_git::gh(&without)
+                .get_args()
+                .any(|a| a.to_string_lossy().contains("refused"))
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     pub(crate) fn test_app() -> App {

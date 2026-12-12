@@ -1054,7 +1054,8 @@ pub fn gh(folder: &Path) -> Command {
     }
     let mut command = gh_with(user(), &hooks_dir(), folder);
     if let Some(Some(slug)) = pinned {
-        command.env("GH_REPO", slug);
+        // With the host, so the pin cannot land on another one.
+        command.env("GH_REPO", format!("github.com/{slug}"));
     }
     command
 }
