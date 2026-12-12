@@ -4062,3 +4062,149 @@ fn the_named_buttons_of_a_wide_header_respond_and_show_the_result() {
     });
     assert!(said, "the result is by the Refresh button");
 }
+
+// ---- Shortcuts: other layouts, AltGr, typed work, text boxes ----
+
+fn key_event(
+    key: Key,
+    physical: iced::keyboard::key::Physical,
+    modifiers: iced::keyboard::Modifiers,
+) -> iced::Event {
+    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        modified_key: key.clone(),
+        key,
+        physical_key: physical,
+        location: iced::keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    })
+}
+
+#[test]
+fn shortcuts_work_on_an_arabic_layout_and_not_with_altgr() {
+    use crate::shortcuts::Shortcut as S;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Physical};
+    let app = demo_app();
+    // The Arabic letter on the N key, and so on: the place of the key counts.
+    for (letter, code, want) in [
+        ("ى", Code::KeyN, S::NewProject),
+        ("و", Code::Comma, S::Settings),
+        ("١", Code::Digit1, S::Boards),
+        ("٢", Code::Digit2, S::Plan),
+        ("ظ", Code::Slash, S::Help),
+    ] {
+        let mut keys = Keys::new(app.view());
+        keys.send(&[key_event(
+            Key::Character(letter.into()),
+            Physical::Code(code),
+            Modifiers::COMMAND,
+        )]);
+        assert!(
+            matches!(keys.messages.as_slice(), [Message::Shortcut(s)] if *s == want),
+            "{letter}: {:?}",
+            keys.messages
+        );
+    }
+    // AltGr is Ctrl+Alt: it types a character, so no shortcut.
+    let mut keys = Keys::new(app.view());
+    keys.send(&[key_event(
+        Key::Character("n".into()),
+        Physical::Code(Code::KeyN),
+        Modifiers::COMMAND | Modifiers::ALT,
+    )]);
+    assert!(keys.messages.is_empty());
+    // Ctrl+Shift+N is not ours either.
+    keys.send(&[key_event(
+        Key::Character("n".into()),
+        Physical::Code(Code::KeyN),
+        Modifiers::COMMAND | Modifiers::SHIFT,
+    )]);
+    assert!(keys.messages.is_empty());
+}
+
+#[test]
+fn a_shortcut_never_throws_away_typed_work() {
+    use crate::shortcuts::Shortcut as S;
+    let mut app = demo_app();
+    let _ = app.update(Message::NewProject);
+    let _ = app.update(Message::FormName("My shop".into()));
+    for shortcut in [S::NewProject, S::Settings, S::Boards, S::Plan] {
+        let _ = app.update(Message::Shortcut(shortcut));
+        assert_eq!(app.form.as_ref().map(|f| f.name.as_str()), Some("My shop"));
+        assert!(app.settings.is_none());
+    }
+    // An empty form can still be left with a shortcut.
+    let _ = app.update(Message::FormName(String::new()));
+    let _ = app.update(Message::Shortcut(S::Boards));
+    assert!(app.form.is_none());
+    // Settings text that was not saved stays too.
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::SetName("Other name".into()));
+    for shortcut in [S::NewProject, S::Settings, S::Boards, S::Plan] {
+        let _ = app.update(Message::Shortcut(shortcut));
+        assert_eq!(
+            app.settings.as_ref().map(|s| s.name.as_str()),
+            Some("Other name")
+        );
+        assert!(app.form.is_none());
+    }
+}
+
+#[test]
+fn the_list_shows_the_zoom_keys_that_work() {
+    let zoom = crate::shortcuts::list()
+        .into_iter()
+        .find(|(_, what)| what.starts_with("Zoom"))
+        .unwrap();
+    assert_eq!(zoom.0, "Ctrl++ / Ctrl+-");
+}
+
+/// Tab through every stop; at each, a shortcut key. Gives (stops that let
+/// it through, stops that did not): the buttons and the text boxes.
+fn shortcut_at_every_stop(app: &App) -> (usize, usize) {
+    let mut keys = Keys::new(app.view());
+    let total = keys.stops().0;
+    let (mut through, mut held) = (0, 0);
+    for _ in 0..total {
+        keys.tab(false);
+        keys.messages.clear();
+        keys.command_char("n");
+        if keys.messages.is_empty() {
+            held += 1;
+        } else {
+            through += 1;
+        }
+    }
+    (through, held)
+}
+
+#[test]
+fn text_boxes_in_settings_and_setup_block_shortcuts() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    for page in [0, 2] {
+        app.settings.as_mut().unwrap().page = page;
+        let (through, held) = shortcut_at_every_stop(&app);
+        assert!(
+            held >= 1 && through >= 5,
+            "settings page {page}: {through}/{held}"
+        );
+    }
+    let _ = app.update(Message::NewProject);
+    let (through, held) = shortcut_at_every_stop(&app);
+    assert!(held >= 1 && through >= 1, "setup: {through}/{held}");
+}
+
+/// Counted with and without the zero-size skip: the same, so it loses none.
+const BOARD_STOPS: usize = 69;
+
+#[test]
+fn the_board_keeps_a_stop_for_every_visible_button() {
+    let app = demo_app();
+    let mut keys = Keys::new(app.view());
+    let stops = keys.stop_bounds();
+    assert!(stops.iter().all(|s| s.width >= 1.0 && s.height >= 1.0));
+    assert_eq!(stops.len(), BOARD_STOPS, "the board's stops changed");
+}

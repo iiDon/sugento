@@ -24,23 +24,42 @@ pub enum Shortcut {
 }
 
 impl Shortcut {
-    /// The shortcut a key press makes, if any.
-    pub fn of(key: &Key, modifiers: keyboard::Modifiers) -> Option<Self> {
+    /// The shortcut a key press makes, if any. The letter on the key is
+    /// used when it is a plain ASCII one; on another layout (Arabic, Greek,
+    /// Russian...) the key's place on the keyboard is used instead, so the
+    /// shortcuts stay where a Latin keyboard has them.
+    pub fn of(
+        key: &Key,
+        physical: keyboard::key::Physical,
+        modifiers: keyboard::Modifiers,
+    ) -> Option<Self> {
+        use keyboard::key::{Code, Physical};
         if matches!(key, Key::Named(Named::F1)) && modifiers.is_empty() {
             return Some(Self::Help);
         }
+        // AltGr arrives as Ctrl+Alt: that is typing a character, not a shortcut.
         if !modifiers.command() || modifiers.alt() || modifiers.shift() {
             return None;
         }
-        match key {
-            Key::Character(c) => match c.as_str() {
-                "n" | "N" => Some(Self::NewProject),
-                "," => Some(Self::Settings),
-                "1" => Some(Self::Boards),
-                "2" => Some(Self::Plan),
-                "/" => Some(Self::Help),
-                _ => None,
-            },
+        let logical = match key {
+            Key::Character(c) if c.is_ascii() => Some(c.to_lowercase()),
+            _ => None,
+        };
+        let place = match (&logical, physical) {
+            (Some(c), _) => c.clone(),
+            (None, Physical::Code(Code::KeyN)) => "n".to_owned(),
+            (None, Physical::Code(Code::Comma)) => ",".to_owned(),
+            (None, Physical::Code(Code::Digit1)) => "1".to_owned(),
+            (None, Physical::Code(Code::Digit2)) => "2".to_owned(),
+            (None, Physical::Code(Code::Slash)) => "/".to_owned(),
+            _ => return None,
+        };
+        match place.as_str() {
+            "n" => Some(Self::NewProject),
+            "," => Some(Self::Settings),
+            "1" => Some(Self::Boards),
+            "2" => Some(Self::Plan),
+            "/" => Some(Self::Help),
             _ => None,
         }
     }
@@ -62,7 +81,8 @@ pub fn list() -> Vec<(String, &'static str)> {
         (format!("{m}+,"), "Open or close the settings"),
         (format!("{m}+1"), "Show the boards"),
         (format!("{m}+2"), "Show the plan and issues"),
-        (format!("{m}++ / {m}+-"), "Zoom in / out"),
+        // Zoom is Ctrl on every system, a Mac included.
+        ("Ctrl++ / Ctrl+-".to_owned(), "Zoom in / out"),
         ("F1 or ".to_owned() + m + "+/", "Show or hide this list"),
         (
             "Tab / Shift+Tab".to_owned(),
@@ -244,6 +264,7 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Listen<'_> {
         );
         let Event::Keyboard(keyboard::Event::KeyPressed {
             key,
+            physical_key,
             modifiers,
             repeat: false,
             ..
@@ -251,7 +272,7 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Listen<'_> {
         else {
             return;
         };
-        let Some(shortcut) = Shortcut::of(key, *modifiers) else {
+        let Some(shortcut) = Shortcut::of(key, *physical_key, *modifiers) else {
             return;
         };
         // The list may always be closed again; the rest wait for the popup.

@@ -506,6 +506,20 @@ pub struct Form {
     pub show_models: bool,
 }
 
+impl Form {
+    /// Did the user type or pick anything yet?
+    pub fn has_input(&self) -> bool {
+        let fresh = Form::default();
+        self.step > 0
+            || self.touched
+            || !self.name.is_empty()
+            || !self.first.is_empty()
+            || self.repos.iter().any(|r| !r.is_empty())
+            || self.repos.len() != fresh.repos.len()
+            || self.full_access
+    }
+}
+
 impl Default for Form {
     fn default() -> Self {
         Self {
@@ -1545,6 +1559,31 @@ impl App {
         let (agent, opened) = self.agent_popup?;
         let t = (opened.elapsed().as_secs_f32() / POPUP.as_secs_f32()).min(1.0);
         Some((agent, 1.0 - (1.0 - t).powi(3)))
+    }
+
+    /// Is there typed work a shortcut would throw away: a started
+    /// new-project form, or settings text not saved yet?
+    fn unsaved(&self) -> bool {
+        if self.form.as_ref().is_some_and(Form::has_input) {
+            return true;
+        }
+        let (Some(settings), Some(project)) = (&self.settings, self.project()) else {
+            return false;
+        };
+        settings.name != project.name
+            || settings.chief != project.chief_spec.label()
+            || settings.repo_names.iter().any(|(path, typed)| {
+                project
+                    .repos
+                    .iter()
+                    .any(|r| &r.path == path && &r.name != typed)
+            })
+            || settings.column_names.iter().any(|(id, typed)| {
+                project
+                    .columns
+                    .iter()
+                    .any(|c| c.id == *id && &c.name != typed)
+            })
     }
 
     /// Changes the project's models without opening the settings page.
@@ -2984,8 +3023,10 @@ impl App {
                 if shortcut == Shortcut::Help {
                     return self.update(Message::Help);
                 }
-                // Under a popup nothing else answers.
-                if self.help || self.popup.is_some() || self.agent_popup.is_some() {
+                // Under a popup nothing else answers, and typed work is never
+                // thrown away by a key.
+                if self.help || self.popup.is_some() || self.agent_popup.is_some() || self.unsaved()
+                {
                     return Task::none();
                 }
                 match shortcut {
