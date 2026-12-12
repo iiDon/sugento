@@ -329,12 +329,15 @@ pub enum Tool {
     /// The steps on a task card.
     SetSteps,
     UpdateStep,
+    SetStatusLine,
+    /// Orchestrator only: the status report card for the user.
+    SetStatus,
     /// Orchestrator only: make a new repo.
     AddRepo,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 21] = [
+    pub const ALL: [Tool; 23] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -355,6 +358,8 @@ impl Tool {
         Tool::SuggestColumn,
         Tool::SetSteps,
         Tool::UpdateStep,
+        Tool::SetStatusLine,
+        Tool::SetStatus,
         Tool::AddRepo,
     ];
 
@@ -380,6 +385,8 @@ impl Tool {
             Tool::SuggestColumn => "suggest_column",
             Tool::SetSteps => "set_steps",
             Tool::UpdateStep => "update_step",
+            Tool::SetStatusLine => "set_status_line",
+            Tool::SetStatus => "set_status",
             Tool::AddRepo => "add_repo",
         }
     }
@@ -410,6 +417,8 @@ impl Tool {
             Tool::SuggestColumn => Some(Verb::SuggestColumn),
             Tool::SetSteps => Some(Verb::SetSteps),
             Tool::UpdateStep => Some(Verb::UpdateStep),
+            Tool::SetStatusLine => Some(Verb::SetStatusLine),
+            Tool::SetStatus => Some(Verb::StatusReport),
             Tool::AddRepo => Some(Verb::AddRepo),
         }
     }
@@ -584,6 +593,28 @@ impl Tool {
                 }),
                 json!(["index", "state"]),
             ),
+            Tool::SetStatusLine => (
+                "Set the one plain line under a task card's title (at most 10 words, 80 characters). Empty text clears it. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "text": {"type": "string"}}),
+                json!(["text"]),
+            ),
+            Tool::SetStatus => (
+                "Tell the user how it is going, as one status card in your chat: a headline (at most 10 words) and a few items. Orchestrator only.",
+                json!({
+                    "headline": {"type": "string"},
+                    "items": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "state": {"type": "string", "enum": ["done", "started", "blocked", "needs_you", "info"]},
+                            "title": {"type": "string", "description": "At most 8 words."},
+                            "ref": {"type": "string", "description": "For example #12."},
+                        },
+                        "required": ["state", "title"],
+                    }},
+                    "note": {"type": "string", "description": "Optional, at most 30 words."},
+                }),
+                json!(["headline"]),
+            ),
             Tool::AddRepo => (
                 "Make a new repo and add it to the project. The user may be asked first.",
                 json!({
@@ -625,7 +656,13 @@ impl Tool {
             // Read exactly as in the block, so the two cannot drift apart.
             let mut call = given.clone();
             call.retain(|_, value| !value.is_null() && value.as_str() != Some(""));
-            call.insert("do".to_owned(), self.name().into());
+            // `set_status` is the block's `status_report`.
+            let verb = if self == Tool::SetStatus {
+                "status_report"
+            } else {
+                self.name()
+            };
+            call.insert("do".to_owned(), verb.into());
             return serde_json::from_value(Value::Object(call))
                 .map(Some)
                 .map_err(|why| format!("`{}`: {why}.", self.name()));

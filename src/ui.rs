@@ -1467,11 +1467,21 @@ const CARD_H: f32 = 151.0;
 const STEPS_H: f32 = 34.0;
 /// The line that shows a card is alive: activity and time in its column.
 const LIFE_H: f32 = 20.0;
+/// The plain line an agent sets under the title.
+const LINE_H: f32 = 18.0;
 
 /// A card with steps is taller by its progress part; a card still on its
 /// way, by its sign of life.
 fn card_h(item: &Card) -> f32 {
-    CARD_H + steps_h(item) + life_h(item)
+    CARD_H + steps_h(item) + life_h(item) + line_h(item)
+}
+
+fn line_h(item: &Card) -> f32 {
+    if item.design.status_line.is_empty() {
+        0.0
+    } else {
+        LINE_H
+    }
 }
 
 fn life_h(item: &Card) -> f32 {
@@ -3320,6 +3330,10 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         }
     };
     let mut body = column![container(top).padding(z(12.0)).height(Fill).clip(true)];
+    if !item.design.status_line.is_empty() {
+        let line = one_line(item.design.status_line.clone(), 12.0, MUTED);
+        body = body.push(container(line).padding([0.0, z(12.0)]).height(z(LINE_H)));
+    }
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(item, accent));
     }
