@@ -14,6 +14,7 @@ mod chatlog;
 mod claude_files;
 mod column_actions;
 mod demo;
+mod digest;
 mod events;
 mod github;
 mod heartbeat;
@@ -551,6 +552,8 @@ pub enum HeldAct {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// The Dismiss button of the away digest.
+    DismissDigest,
     /// The window's close button.
     Quit,
     /// Show one repo's board big (`Some`) or all boards (`None`).
@@ -811,6 +814,8 @@ pub struct App {
     pub thread: model::Thread,
     /// The key of the project `thread` belongs to: card ids are per project.
     pub thread_project: u64,
+    /// The away digest of each project, by project key, until dismissed.
+    pub digests: Vec<(u64, digest::Digest)>,
     /// The agent and time of a first Escape that waits for its second.
     escaped: Option<(AgentId, Instant)>,
     /// Images pasted into the message box, sent with the next message.
@@ -987,6 +992,7 @@ impl App {
             moving: None,
             thread: Default::default(),
             thread_project: 0,
+            digests: Vec::new(),
             escaped: None,
             images: Vec::new(),
             sent_thumbs: Default::default(),
@@ -1063,6 +1069,10 @@ impl App {
             mcp_shown: Default::default(),
             nudged: Default::default(),
         };
+        // Back after the app was closed for a while: say what changed.
+        if !demo {
+            app.note_presence();
+        }
         // Before any turn starts: the private place for the repo's CLAUDE.md
         // text, cleared of what a crash left.
         if let Some(folder) = store::folder().filter(|_| !demo) {
@@ -2059,6 +2069,19 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            message,
+            Message::Mouse(_)
+                | Message::Wheel(_)
+                | Message::Escape
+                | Message::Input(_)
+                | Message::Send
+                | Message::OpenCard(_)
+                | Message::OpenThread(_)
+        ) && !self.demo
+        {
+            self.note_presence();
+        }
         // "Saved" shows beside the control that saved, and only after it did.
         let mark = match &message {
             Message::RepoWorkers(index, _) => self.repo_path(*index).map(Saved::Repo),
@@ -2090,6 +2113,19 @@ impl App {
             }
         }
         task
+    }
+
+    /// The user did something. After a long quiet time, build the away
+    /// digest first. Nothing here starts an agent turn.
+    pub(crate) fn note_presence(&mut self) {
+        let (last, now) = (self.state.last_active, model::now());
+        if last == now {
+            return;
+        }
+        if digest::away(last, now) {
+            self.digests = digest::build_all(&self.state.projects, last);
+        }
+        self.state.last_active = now;
     }
 
     /// Drops typed names and the marker of repos that are no longer open.
@@ -2360,6 +2396,12 @@ impl App {
             }
             Message::Focus(repo) => {
                 self.focus = repo;
+                Task::none()
+            }
+            Message::DismissDigest => {
+                if let Some(key) = self.project().map(|p| p.key) {
+                    self.digests.retain(|(k, _)| *k != key);
+                }
                 Task::none()
             }
             Message::OpenCard(card) => {

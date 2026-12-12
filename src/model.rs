@@ -1355,6 +1355,9 @@ pub struct State {
     /// The user's answer to "developer or not"; `None` until asked.
     #[serde(default)]
     pub profile: Option<Profile>,
+    /// Unix seconds of the user's last input. 0 in files from before this.
+    #[serde(default)]
+    pub last_active: u64,
 }
 
 fn default_sidebar() -> f32 {
@@ -1381,6 +1384,7 @@ impl Default for State {
             chat: default_chat(),
             reduce_motion: false,
             profile: None,
+            last_active: 0,
         }
     }
 }
