@@ -4,7 +4,7 @@
 //! there is no network.
 
 use crate::tests::test_app;
-use crate::{App, Message, demo, model};
+use crate::{App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
 use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
@@ -3685,6 +3685,76 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
     assert_eq!(keys.stops().1, None);
 }
 
+/// The tool check at the start is over; nothing else moves.
+fn settled(app: &mut App) {
+    for tool in &mut app.tools {
+        tool.state = crate::setup::ToolState::Ready("ready".to_owned());
+    }
+}
+
+#[test]
+fn crossed_sees_a_count_that_was_jumped_over() {
+    // One step at a time it matches the plain remainder check.
+    assert!(crossed(6, 7, 30, 7));
+    assert!(!crossed(7, 8, 30, 7));
+    assert!(crossed(59, 60, 60, 0));
+    // A slow tick of 30 steps still passes each second-level mark once.
+    let hits = (0..10u64)
+        .filter(|n| crossed(n * 30, n * 30 + 30, 30, 7))
+        .count();
+    assert_eq!(hits, 10);
+    let hits = (0..10u64)
+        .filter(|n| crossed(n * 30, n * 30 + 30, 900, 45))
+        .count();
+    assert_eq!(hits, 1);
+    assert!(crossed(870, 900, 900, 0));
+    assert!(crossed(930, 960, 900, 45));
+}
+
+#[test]
+fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
+    // An idle app: after the first moments it ticks once a second, and each
+    // slow tick still counts a second of fast ticks.
+    let mut app = test_app();
+    settled(&mut app);
+    for _ in 0..5 {
+        let _ = app.update(Message::Tick);
+    }
+    assert!(!app.animating());
+    let before = app.ticks;
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.ticks - before, SLOW_STEPS);
+    assert_eq!(SLOW_TICK, TICK * SLOW_STEPS as u32);
+
+    // Working cards move on the screen: one fast tick at a time.
+    let mut busy = demo_app();
+    busy.demo = false;
+    busy.ticks = 100;
+    assert!(busy.animating());
+    let _ = busy.update(Message::Tick);
+    assert_eq!(busy.ticks, 101);
+}
+
+#[test]
+fn second_level_timers_still_fire_on_slow_ticks() {
+    // The once-a-second check (30 steps, offset 7) must be reached by a
+    // slow tick every time, however the ticks line up.
+    let mut seen = 0;
+    let mut at = 0u64;
+    for _ in 0..120 {
+        if crossed(at, at + SLOW_STEPS, 30, 7) {
+            seen += 1;
+        }
+        at += SLOW_STEPS;
+    }
+    assert_eq!(seen, 120);
+    // The five-minute usage read comes once per 9000 steps (300 s).
+    let reads = (0..300u64)
+        .filter(|n| crossed(n * SLOW_STEPS, (n + 1) * SLOW_STEPS, 9000, 45))
+        .count();
+    assert_eq!(reads, 1);
+}
+
 // ---- Keyboard shortcuts and the list ----
 
 impl Keys<'_> {
@@ -4607,6 +4677,66 @@ fn a_new_turn_without_a_suggest_clears_the_old_suggestion() {
     assert_ne!(crate::ui::chat::suggestion_for(&app, agent), Some("Go on"));
 }
 
+#[test]
+fn the_fast_tick_is_on_only_while_something_moves() {
+    let mut app = test_app();
+    assert!(app.animating(), "the start-up tool check spins");
+    settled(&mut app);
+    app.ticks = 100;
+    assert!(!app.animating());
+    // The update check spinner and its result fade are motion.
+    app.checking = true;
+    assert!(app.animating());
+    app.checking = false;
+    app.check_result_at = Some(std::time::Instant::now());
+    assert!(app.animating());
+    app.check_result_at = None;
+    assert!(!app.animating());
+    // A spark flying on the map is motion until it is gone.
+    app.pulses.push(crate::Pulse {
+        project: 0,
+        lead: 1,
+        down: true,
+        at: std::time::Instant::now(),
+    });
+    assert!(app.animating());
+}
+
+#[test]
+fn mixed_fast_and_slow_ticks_fire_each_timer_exactly_once() {
+    // Switching the rate back and forth never repeats or skips a mark.
+    let steps = [
+        1, 1, SLOW_STEPS, SLOW_STEPS, 1, SLOW_STEPS, 1, 1, 1, SLOW_STEPS,
+    ];
+    let (mut at, mut hits) = (0u64, 0u64);
+    for round in 0..200 {
+        let step = steps[round % steps.len()];
+        if crossed(at, at + step, 30, 7) {
+            hits += 1;
+        }
+        at += step;
+    }
+    // Marks at 7, 37, 67, ... up to `at`.
+    assert_eq!(hits, (at + 23) / 30);
+}
+
+#[test]
+fn a_slow_tick_closes_an_idle_live_process_once() {
+    let rt = crate::session::tests::runtime();
+    let _guard = rt.enter();
+    let mut app = test_app();
+    settled(&mut app);
+    let f = crate::session::tests::token::fixture("slow-idle", 0);
+    f.live
+        .pretend_idle(crate::LIVE_IDLE + std::time::Duration::from_secs(1));
+    app.lives.insert((0, 900), f.live.clone());
+    app.ticks = 100;
+    assert!(!app.animating());
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.ticks, 100 + SLOW_STEPS);
+    assert!(app.lives.is_empty() && f.live.is_over());
+}
+
 /// A step ticked done pops for a moment and then stops by itself; a board
 /// with nothing changing holds no running animation. With SUGENTO_EVIDENCE
 /// set, saves the start, middle and end.
@@ -4701,4 +4831,58 @@ fn a_pop_is_dropped_when_its_card_loses_the_step() {
     app.steps_dirty = true;
     let _ = app.update(Message::Tick);
     assert!(!app.card_motion());
+}
+
+#[test]
+fn a_slow_tick_still_starts_the_github_poll() {
+    use crate::model::Kind;
+    let mut app = demo_app();
+    settled(&mut app);
+    for project in &mut app.state.projects {
+        project
+            .cards
+            .retain(|c| !matches!(c.kind, Kind::Working | Kind::InReview) && c.pr.is_none());
+        project
+            .cards
+            .iter_mut()
+            .for_each(|c| c.review.running = false);
+        project.agents.iter_mut().for_each(|a| a.busy = false);
+    }
+    assert!(
+        app.state.projects[0].cards.iter().any(|c| c.repo == 0),
+        "a card to poll"
+    );
+    app.ticks = 100;
+    app.motion = Default::default();
+    app.step_pops.clear();
+    assert!(!app.animating());
+    // The poll is due inside this slow step, and not at the one before.
+    let period = app.poll_ticks();
+    app.ticks = period - SLOW_STEPS / 2;
+    let task = app.update(Message::Tick);
+    assert_eq!(app.ticks, period - SLOW_STEPS / 2 + SLOW_STEPS);
+    assert!(task.units() > 0, "the poll started");
+    let again = app.update(Message::Tick);
+    assert_eq!(again.units(), 0, "and does not start twice");
+}
+
+#[test]
+fn a_step_pop_keeps_the_fast_tick_until_it_ends() {
+    let mut app = test_app();
+    settled(&mut app);
+    app.ticks = 100;
+    assert!(!app.animating());
+    app.step_pops.insert((1, 0), 0.0);
+    assert!(app.card_motion() && app.animating());
+    // While the pop runs, each real tick is one fast step.
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.ticks, 101);
+    // It ends by itself, then the tick is slow again.
+    for _ in 0..60 {
+        let _ = app.update(Message::Tick);
+    }
+    assert!(!app.card_motion() && !app.animating());
+    let before = app.ticks;
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.ticks - before, SLOW_STEPS);
 }
