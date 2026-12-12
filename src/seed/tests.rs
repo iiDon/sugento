@@ -1,6 +1,11 @@
 use super::*;
 use std::fs;
 
+/// `seed_one` for a worker folder inside its worktrees folder (its parent).
+fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> Outcome {
+    super::seed_one(places, worktree.parent().unwrap(), worktree, rel, env)
+}
+
 /// A folder under the system temp folder, deleted when the test ends.
 struct Temp(PathBuf);
 
@@ -577,16 +582,34 @@ fn no_finished_copy_in_main_means_skip_with_one_line_and_no_build() {
 
 #[test]
 fn with_the_opt_in_the_newest_finished_worker_folder_is_used() {
-    let (root, repo, older, newer) = layout("optin");
+    let root = Temp::new("optin");
+    let (repo, older) = repo_with_worker(&root.0, "a");
+    let newer = root.0.join(".sugento-worktrees/a-w2");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "w2",
+            &newer.to_string_lossy(),
+        ],
+    );
     put(&repo, "target/who.txt", "main", 7200);
     put(&older, "target/who.txt", "old", 3600);
     put(&newer, "target/who.txt", "new", 600);
-    let busy = root.0.join(".sugento-worktrees/w-busy");
+    let busy = root.0.join(".sugento-worktrees/a-w3");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "w3", &busy.to_string_lossy()],
+    );
     put(&busy, "target/who.txt", "busy", 0);
     let tree = root.0.join(".sugento-worktrees/w-fresh");
     fs::create_dir_all(&tree).unwrap();
     let all = places(&repo, true);
-    assert!(all.contains(&repo) && all.contains(&older) && all.contains(&newer));
+    let has = |p: &Path| all.iter().any(|x| same_folder(x, p));
+    assert!(has(&repo) && has(&older) && has(&newer), "{all:?}");
     let out = seed_one(&all, &tree, Path::new("target"), &env());
     assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
     assert_eq!(
@@ -899,4 +922,147 @@ fn measure_worker_start_by_hand() {
             began.elapsed()
         );
     }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let done = crate::safe_git::plain_for_tests(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{args:?}: {done:?}");
+}
+
+/// A git repo `root/<name>` with one worker folder `root/.sugento-worktrees/<name>-w1`.
+fn repo_with_worker(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let repo = root.join(name);
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "m"]);
+    let worker = root.join(".sugento-worktrees").join(format!("{name}-w1"));
+    fs::create_dir_all(worker.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "w1",
+            &worker.to_string_lossy(),
+        ],
+    );
+    (repo, worker)
+}
+
+#[test]
+fn another_repos_worker_folders_are_never_a_source() {
+    let root = Temp::new("tworepos");
+    let (a, a_worker) = repo_with_worker(&root.0, "a");
+    let (b, b_worker) = repo_with_worker(&root.0, "b");
+    put(&a_worker, "target/who.txt", "a-worker", 600);
+    put(&b_worker, "target/who.txt", "b-worker", 600);
+    let same = |list: &[PathBuf], path: &Path| list.iter().any(|p| same_folder(p, path));
+    let for_a = places(&a, true);
+    assert!(same(&for_a, &a) && same(&for_a, &a_worker), "{for_a:?}");
+    assert!(!same(&for_a, &b) && !same(&for_a, &b_worker), "{for_a:?}");
+    let for_b = places(&b, true);
+    assert!(
+        same(&for_b, &b_worker) && !same(&for_b, &a_worker),
+        "{for_b:?}"
+    );
+    // Off by default: the main checkout only.
+    assert_eq!(places(&a, false).len(), 1);
+    // A new folder of repo A seeds from A's worker, never B's (B's is newer).
+    put(&b_worker, "target/who.txt", "b-worker", 100);
+    let fresh = root.0.join(".sugento-worktrees/a-fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    let out = seed_one(&places(&a, true), &fresh, Path::new("target"), &env());
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(fresh.join("target/who.txt")).unwrap(),
+        "a-worker"
+    );
+}
+
+#[test]
+fn a_worker_folder_that_is_not_in_the_worktrees_folder_is_refused() {
+    let (root, repo, _o, _n) = layout("badparent");
+    let worktrees = root.0.join(".sugento-worktrees");
+    fs::create_dir_all(root.0.join("elsewhere")).unwrap();
+    fs::create_dir_all(worktrees.join("w1/inner")).unwrap();
+    // Good: a folder directly inside the worktrees folder.
+    assert!(worktrees_folder(&repo, &worktrees.join("w-new")).is_ok());
+    for (what, bad) in [
+        ("another folder", root.0.join("elsewhere/w")),
+        ("the repo's own folder", repo.clone()),
+        ("an empty name", PathBuf::new()),
+        ("a dot", worktrees.join(".")),
+        ("a dotdot", worktrees.join("..")),
+        ("the worktrees folder itself", worktrees.clone()),
+        ("inside a worker folder", worktrees.join("w1/inner")),
+        ("a missing parent", root.0.join("nope/w")),
+        (
+            "the drive root",
+            PathBuf::from(std::path::MAIN_SEPARATOR_STR),
+        ),
+    ] {
+        assert!(worktrees_folder(&repo, &bad).is_err(), "{what}: {bad:?}");
+    }
+}
+
+#[test]
+fn a_refused_folder_means_one_line_and_nothing_is_made_or_deleted() {
+    let (root, repo, _o, _n) = layout("refuse-run");
+    put(&repo, "target/a.txt", "a", 100);
+    // An old temporary folder sits next to a folder that is NOT a worker folder.
+    let elsewhere = root.0.join("elsewhere");
+    put(&elsewhere, ".seed-tmp-1-1/x.txt", "x", 100);
+    let tree = elsewhere.join("w");
+    fs::create_dir_all(&tree).unwrap();
+    let lines = run(&repo, &tree, &[("target".to_owned(), true)], false, &env());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("not in the worktrees folder"),
+        "{lines:?}"
+    );
+    assert!(elsewhere.join(".seed-tmp-1-1/x.txt").is_file());
+    assert!(!tree.join("target").exists());
+    assert!(tmps(&elsewhere).len() == 1);
+}
+
+#[test]
+fn only_a_real_temporary_folder_is_ever_deleted() {
+    let (root, _repo, _o, _n) = layout("remove-tmp");
+    let folder = root.0.join(".sugento-worktrees");
+    // Not named like one.
+    put(&folder, "w1/x.txt", "x", 100);
+    assert!(!remove_tmp(&folder, &folder.join("w1")));
+    assert!(folder.join("w1/x.txt").exists());
+    // Named like one, but not directly in the folder.
+    put(&root.0, "elsewhere/.seed-tmp-1-1/x.txt", "x", 100);
+    assert!(!remove_tmp(
+        &folder,
+        &root.0.join("elsewhere/.seed-tmp-1-1")
+    ));
+    assert!(root.0.join("elsewhere/.seed-tmp-1-1/x.txt").exists());
+    // Named like one, but a worker folder (has a .git entry).
+    put(&folder, ".seed-tmp-2-2/.git", "gitdir: x", 100);
+    assert!(!remove_tmp(&folder, &folder.join(".seed-tmp-2-2")));
+    assert!(folder.join(".seed-tmp-2-2/.git").exists());
+    // A link with the name: not followed, not deleted.
+    let outside = Temp::new("remove-tmp-outside");
+    put(&outside.0, "keep.txt", "k", 100);
+    if make_link(&folder.join(".seed-tmp-3-3"), &outside.0) {
+        assert!(!remove_tmp(&folder, &folder.join(".seed-tmp-3-3")));
+        assert!(outside.0.join("keep.txt").exists());
+    }
+    // A real one goes.
+    put(&folder, ".seed-tmp-4-4/x.txt", "x", 100);
+    assert!(remove_tmp(&folder, &folder.join(".seed-tmp-4-4")));
+    assert!(!folder.join(".seed-tmp-4-4").exists());
 }

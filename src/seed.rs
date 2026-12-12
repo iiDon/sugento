@@ -373,20 +373,71 @@ fn is_tmp(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with(TMP)
 }
 
+/// The folder all worker folders of this repo live in, checked with the same
+/// rule as the removal of an empty new worktree (`remove_if_empty` in
+/// `github.rs`): the canonical parent of `worktree` must be the canonical
+/// `<repo's parent>/.sugento-worktrees`. A saved card can hold any path, so
+/// nothing is made or deleted next to a folder that fails this. Also refused:
+/// an empty or dot name, the worktrees folder itself, and a folder inside a
+/// worker folder.
+pub fn worktrees_folder(repo: &Path, worktree: &Path) -> Result<PathBuf, String> {
+    let name = worktree
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    match name.as_deref() {
+        None | Some("") | Some(".") | Some("..") => {
+            return Err("the worker folder has no usable name".to_owned());
+        }
+        _ => {}
+    }
+    let root = repo
+        .parent()
+        .map(|dir| dir.join(".sugento-worktrees"))
+        .and_then(|dir| dir.canonicalize().ok())
+        .ok_or("the worktrees folder is not there")?;
+    let parent = worktree
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok())
+        .ok_or("the worker folder has no parent folder")?;
+    if parent != root {
+        return Err("the worker folder is not in the worktrees folder".to_owned());
+    }
+    if worktree.canonicalize().is_ok_and(|w| w == root) {
+        return Err("the worker folder is the worktrees folder".to_owned());
+    }
+    // A worker folder is a folder git made: it has a `.git` entry. The
+    // worktrees folder itself must not be one.
+    if std::fs::symlink_metadata(root.join(".git")).is_ok() {
+        return Err("the worktrees folder is itself a worker folder".to_owned());
+    }
+    Ok(root)
+}
+
+/// Deletes one temporary folder of the seed, after checking that it is one:
+/// directly inside `folder`, named like one, not a link, not a worker folder.
+fn remove_tmp(folder: &Path, tmp: &Path) -> bool {
+    let named = tmp.file_name().is_some_and(is_tmp);
+    let inside = tmp.parent().is_some_and(|p| p == folder);
+    let plain = std::fs::symlink_metadata(tmp).is_ok_and(|m| m.is_dir() && !is_link(&m));
+    let worker = std::fs::symlink_metadata(tmp.join(".git")).is_ok();
+    if !(named && inside && plain && !worker) {
+        return false;
+    }
+    std::fs::remove_dir_all(tmp).is_ok()
+}
+
 /// Deletes temporary folders that another run of the app left behind (it was
 /// closed before its copy ended). Ours, from this run, are never touched.
-fn sweep_old_tmps(parent: &Path) {
+/// `folder` comes from `worktrees_folder`.
+fn sweep_old_tmps(folder: &Path) {
     let ours = format!("{TMP}{}-", std::process::id());
-    let Ok(entries) = std::fs::read_dir(parent) else {
+    let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if is_tmp(&name)
-            && !name.to_string_lossy().starts_with(&ours)
-            && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| !is_link(&m))
-        {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if is_tmp(&name) && !name.to_string_lossy().starts_with(&ours) {
+            remove_tmp(folder, &entry.path());
         }
     }
 }
@@ -395,7 +446,13 @@ fn sweep_old_tmps(parent: &Path) {
 /// (see `places`). `rel` must already be checked with `validate` and found
 /// git-ignored. Meant to run in the background: the copy is made in a
 /// temporary folder and moved into place at the end.
-pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> Outcome {
+pub fn seed_one(
+    places: &[PathBuf],
+    folder: &Path,
+    worktree: &Path,
+    rel: &Path,
+    env: &Env,
+) -> Outcome {
     use std::sync::atomic::AtomicU32;
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let name = rel.display().to_string();
@@ -407,7 +464,11 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
     if std::fs::symlink_metadata(&dest).is_ok() {
         return skip("the destination already exists");
     }
-    let sources: Vec<PathBuf> = places.iter().filter(|p| *p != worktree).cloned().collect();
+    let sources: Vec<PathBuf> = places
+        .iter()
+        .filter(|p| !same_folder(p, worktree))
+        .cloned()
+        .collect();
     let started = SystemTime::now();
     let (source, found) = match newest_finished(&sources, rel, env) {
         Ok(Some(found)) => found,
@@ -421,17 +482,14 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
         Some(_) => return skip("the disk would be left with too little free space"),
         None => return skip("the free disk space is not known"),
     }
-    let Some(parent) = worktree.parent() else {
-        return skip("the worker folder has no parent folder");
-    };
-    let tmp = parent.join(format!(
+    let tmp = folder.join(format!(
         "{TMP}{}-{}",
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
     let result = copy_tree(&source, &source, &tmp, env, started);
     if let Err(stop) = result {
-        let _ = std::fs::remove_dir_all(&tmp);
+        remove_tmp(folder, &tmp);
         return match stop {
             Stop::Timeout => skip("it took longer than the time limit"),
             Stop::Cancelled => skip("the worker was stopped"),
@@ -452,7 +510,7 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
     if placed {
         return Outcome::Copied(name, need);
     }
-    let _ = std::fs::remove_dir_all(&tmp);
+    remove_tmp(folder, &tmp);
     if env.stop().is_some() {
         return skip("the worker was stopped, or it took too long");
     }
@@ -461,22 +519,56 @@ pub fn seed_one(places: &[PathBuf], worktree: &Path, rel: &Path, env: &Env) -> O
     ))
 }
 
+/// True when both paths name the same existing folder.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The worker folders git lists for `repo` (`git worktree list`, through
+/// `safe_git`), so only this repo's own folders are ever a source.
+fn listed_worktrees(repo: &Path) -> Vec<PathBuf> {
+    let Ok(out) = crate::safe_git::command(repo)
+        .args(["worktree", "list", "--porcelain"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .collect()
+}
+
 /// The places to take a folder from: the main checkout, and, only when
-/// `from_workers`, every folder in the shared worktrees folder.
+/// `from_workers`, the worker folders of THIS repo (the worktrees git lists
+/// for it that sit in the shared worktrees folder; several repos share that
+/// folder, and another repo's build folder is never a source).
 pub fn places(repo: &Path, from_workers: bool) -> Vec<PathBuf> {
     let mut found = vec![repo.to_path_buf()];
     if !from_workers {
         return found;
     }
-    if let Some(root) = repo.parent().map(|d| d.join(".sugento-worktrees"))
-        && let Ok(entries) = std::fs::read_dir(root)
-    {
-        for entry in entries.flatten() {
-            if !is_tmp(&entry.file_name())
-                && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && !is_link(&m))
-            {
-                found.push(entry.path());
-            }
+    let Some(root) = repo
+        .parent()
+        .map(|d| d.join(".sugento-worktrees"))
+        .and_then(|d| d.canonicalize().ok())
+    else {
+        return found;
+    };
+    for listed in listed_worktrees(repo) {
+        let inside = listed
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| p == root);
+        let plain = std::fs::symlink_metadata(&listed).is_ok_and(|m| m.is_dir() && !is_link(&m));
+        let tmp = listed.file_name().is_some_and(is_tmp);
+        if inside && plain && !tmp && !same_folder(&listed, repo) {
+            found.push(listed);
         }
     }
     found
@@ -524,9 +616,11 @@ pub fn run(
     from_workers: bool,
     env: &Env,
 ) -> Vec<String> {
-    if let Some(parent) = worktree.parent() {
-        sweep_old_tmps(parent);
-    }
+    let folder = match worktrees_folder(repo, worktree) {
+        Ok(folder) => folder,
+        Err(why) => return vec![format!("seed: skipped, {why}")],
+    };
+    sweep_old_tmps(&folder);
     let places = places(repo, from_workers);
     let mut lines = Vec::new();
     for (rel, is_ignored) in ignored {
@@ -541,7 +635,7 @@ pub fn run(
                 continue;
             }
         };
-        match seed_one(&places, worktree, &clean, env) {
+        match seed_one(&places, &folder, worktree, &clean, env) {
             Outcome::Copied(name, bytes) => {
                 lines.push(format!("seed {name}: done, copied {} MB", bytes >> 20));
             }
