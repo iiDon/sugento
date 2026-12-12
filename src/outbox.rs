@@ -79,6 +79,37 @@ pub fn put_back(agent: &mut Agent) {
 }
 
 impl crate::App {
+    /// A spawn that ran before the app closed must not run again: drop it when
+    /// its issue or branch already has a live card. Mail is never dropped here.
+    fn without_repeated_spawns(&self, pi: usize, from: AgentId, found: Vec<Action>) -> Vec<Action> {
+        let project = &self.state.projects[pi];
+        let Some(Role::Lead { repo }) = project.agent(from).map(|a| a.role.clone()) else {
+            return found;
+        };
+        found
+            .into_iter()
+            .filter(|action| {
+                let Action::Spawn {
+                    title,
+                    branch,
+                    issue,
+                    ..
+                } = action
+                else {
+                    return true;
+                };
+                let by_issue =
+                    issue.is_some_and(|n| crate::queue::live_card(project, repo, n).is_some());
+                let name = crate::model::slug(
+                    branch
+                        .as_deref()
+                        .unwrap_or(&crate::card_design::clean(title)),
+                );
+                !by_issue && crate::queue::live_branch(project, repo, &name).is_none()
+            })
+            .collect()
+    }
+
     /// Finishes what was cut off when the app closed. Call once at the start.
     pub(crate) fn recover(&mut self) -> Task<crate::Message> {
         let mut tasks = Vec::new();
@@ -120,6 +151,7 @@ impl crate::App {
                     Some(agent) => agent.outbox.take(),
                     None => continue,
                 };
+                let found = self.without_repeated_spawns(pi, id, found);
                 tasks.extend(self.apply_actions(pi, id, found));
             }
             if changed {
@@ -325,6 +357,50 @@ mod tests {
         for agent in &state.projects[0].agents {
             assert!(agent.unsent.is_none());
             assert!(agent.outbox.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_restart_does_not_start_a_user_stopped_agent_from_old_mail() {
+        let (mut app, lead) = app_with_busy_lead();
+        let chief = app.state.projects[0].chief().unwrap().id;
+        let tell = format!(
+            "```sugento\n[{{\"do\":\"tell\",\"to\":\"{}\",\"text\":\"hi\"}}]\n```",
+            app.state.projects[0].agent(chief).unwrap().name
+        );
+        run(&mut app, lead, RunEvent::Text(tell));
+        app.state.projects[0]
+            .agent_mut(chief)
+            .unwrap()
+            .stopped_by_user = true;
+        let app = restart(&app);
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        assert!(!app.turns.contains_key(&(0, chief)));
+        assert!(agent.inbox.iter().any(|m| m.contains("hi")));
+    }
+
+    #[test]
+    fn a_spawn_replayed_after_a_restart_does_not_duplicate() {
+        for issue in ["7", "null"] {
+            let (mut app, lead) = app_with_busy_lead();
+            let spawn = format!(
+                "```sugento\n[{{\"do\":\"spawn\",\"title\":\"Fix it\",\"task\":\"t\",\"issue\":{issue}}}]\n```"
+            );
+            run(&mut app, lead, RunEvent::Text(spawn.clone()));
+            run(&mut app, lead, RunEvent::Finished { error: None });
+            let before = app.state.projects[0].cards.len();
+            // The same spawn is still waiting, as after a crash.
+            let mut crashed = crate::tests::test_app();
+            crashed.state =
+                serde_json::from_str(&serde_json::to_string(&app.state).unwrap()).unwrap();
+            let (found, _) = crate::actions::parse_calls(&spawn);
+            crashed.state.projects[0]
+                .agent_mut(lead)
+                .unwrap()
+                .outbox
+                .store(found);
+            let _ = crashed.recover();
+            assert_eq!(crashed.state.projects[0].cards.len(), before, "{issue}");
         }
     }
 }
