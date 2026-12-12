@@ -4275,9 +4275,12 @@ impl App {
         card: model::Held,
         steer: bool,
     ) -> Task<Message> {
-        let steered = steer && self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
-        if steered {
-            self.interrupt_for_message(pi, id);
+        let busy = steer && self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
+        let steered = busy && self.interrupt_for_message(pi, id);
+        if busy && !steered {
+            self.notice = Some(
+                "It could not be cut now; your message goes out when its step ends.".to_owned(),
+            );
         }
         self.put_held(pi, id, card);
         self.after_change_steering(pi, steered.then_some(id))
@@ -4491,9 +4494,7 @@ impl App {
         }
         // On the per-turn runner a busy agent does not make the user wait:
         // its turn is stopped and a new one starts right away.
-        if steered {
-            self.interrupt_for_message(pi, id);
-        }
+        let steered = steered && self.interrupt_for_message(pi, id);
         self.deliver_user(pi, id, text);
         if let Some(thread) = thread {
             self.file_message(id, thread);
@@ -4738,15 +4739,22 @@ impl App {
     /// The user has something new to say to a busy agent. With a live
     /// process the turn is cut and the process stays: the message then goes
     /// out as the next turn on it, after the one `result` of the cut turn
-    /// (one message, one turn, one result). Otherwise the turn is stopped.
-    /// Never a Stop: no mark, and a later Stop still wins.
-    fn interrupt_for_message(&mut self, pi: usize, id: AgentId) {
+    /// (one message, one turn, one result). Without any live process the
+    /// turn is stopped, as on main. With one, only a successful cut counts:
+    /// when the turn runs elsewhere (the process closed) or an earlier cut is
+    /// still open, nothing is done and the message waits for the end of the
+    /// turn; only a Stop halts a live process. True when the turn was cut or
+    /// stopped. Never a Stop: no mark, and a later Stop still wins.
+    fn interrupt_for_message(&mut self, pi: usize, id: AgentId) -> bool {
         let key = (pi, id);
+        if !self.lives.contains_key(&key) {
+            self.interrupt(pi, id);
+            return true;
+        }
         let cut = self.turns.contains_key(&key)
             && self.lives.get(&key).is_some_and(session::Live::interrupt);
         if !cut {
-            self.interrupt(pi, id);
-            return;
+            return false;
         }
         if let Some(turn) = self.turns.remove(&key) {
             drop(turn.pass);
@@ -4756,6 +4764,7 @@ impl App {
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             outbox::put_back(agent);
         }
+        true
     }
 
     /// Stops a turn because the user has something new to say.
@@ -5687,9 +5696,10 @@ impl App {
                         .is_some_and(|a| a.busy && sends_down(&caller.role, &a.role))
                         && self.turns.contains_key(&(pi, target))
                         && self.lives.contains_key(&(pi, target));
-                    if cut {
-                        self.interrupt_for_message(pi, target);
-                    }
+                    // Only a successful cut counts: if the interrupt itself
+                    // fails (the turn runs on the per-turn runner, or an
+                    // earlier cut is still open) nothing is done.
+                    let cut = cut && self.interrupt_for_message(pi, target);
                     said = Some(if cut {
                         "interrupted: its running step was cut; it reads your message next."
                     } else {
@@ -10018,6 +10028,123 @@ pub(crate) mod tests {
         );
         assert!(
             agent.inbox.iter().any(|m| m.contains("do it now")) || app.turns.contains_key(&(0, id))
+        );
+        app.halt_all();
+    }
+
+    fn told(app: &App, who: AgentId, word: &str) -> bool {
+        app.state.projects[0]
+            .agent(who)
+            .unwrap()
+            .notes
+            .iter()
+            .any(|n| n.contains(word))
+    }
+
+    fn now_tell(app: &App, to: AgentId, text: &str) -> Action {
+        Action::Tell {
+            to: app.state.projects[0].agent(to).unwrap().name.clone(),
+            text: text.to_owned(),
+            now: true,
+        }
+    }
+
+    #[test]
+    fn two_now_in_a_row_cut_once_and_the_second_is_queued_without_a_halt() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id, lead, live) = busy_live_worker();
+        let first = now_tell(&app, id, "first");
+        let _ = app.apply_actions(0, lead, vec![first]);
+        assert!(live.was_cut() && !app.turns.contains_key(&(0, id)));
+        assert!(told(&app, lead, "interrupted:"));
+        // The new turn is waiting for the cut turn's result (the process is
+        // still cut) and the agent is busy again.
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = true;
+        let second = now_tell(&app, id, "second");
+        let _ = app.apply_actions(0, lead, vec![second]);
+        assert!(!live.is_over(), "the second now halted the process");
+        assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        assert!(told(&app, lead, "queued:"));
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let at = |word: &str| agent.inbox.iter().position(|m| m.contains(word)).unwrap();
+        assert!(at("first") < at("second"));
+        app.halt_all();
+    }
+
+    #[test]
+    fn now_while_the_cut_is_still_open_halts_nothing() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let live = session::tests::started(0);
+        live.send("slow mute", true, None).unwrap();
+        assert!(live.interrupt());
+        app.lives.insert((0, id), live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        let number = app.turns[&(0, id)].number;
+        let tell = now_tell(&app, id, "again");
+        let _ = app.apply_actions(0, lead, vec![tell]);
+        assert!(!live.is_over() && app.lives.contains_key(&(0, id)));
+        assert_eq!(app.turns[&(0, id)].number, number);
+        assert!(told(&app, lead, "queued:") && !told(&app, lead, "interrupted:"));
+        app.halt_all();
+    }
+
+    #[test]
+    fn now_while_the_turn_runs_on_the_per_turn_runner_kills_nothing() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        // The process closed and the turn runs elsewhere; the closed entry is
+        // still listed until the turn ends.
+        let live = session::tests::started(0);
+        live.close();
+        app.lives.insert((0, id), live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        let number = app.turns[&(0, id)].number;
+        let tell = now_tell(&app, id, "now please");
+        let _ = app.apply_actions(0, lead, vec![tell]);
+        // The turn is untouched: not cut, not stopped, nothing ending.
+        assert_eq!(app.turns[&(0, id)].number, number);
+        assert!(app.ending.iter().all(|(key, _)| *key != (0, id)));
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.busy && !agent.stopped_by_user);
+        assert!(told(&app, lead, "queued:"));
+        assert!(agent.inbox.iter().any(|m| m.contains("now please")));
+        app.halt_all();
+    }
+
+    #[test]
+    fn the_users_send_now_that_cannot_cut_halts_nothing_and_queues() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let live = session::tests::started(0);
+        live.send("slow mute", true, None).unwrap();
+        assert!(live.interrupt());
+        app.lives.insert((0, id), live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        app.state.projects[0].agent_mut(id).unwrap().hold(
+            "do it now".to_owned(),
+            model::Thread::General,
+            Vec::new(),
+        );
+        let card = app.state.projects[0].agent(id).unwrap().held[0].id;
+        let number = app.turns[&(0, id)].number;
+        let _ = app.held(id, card, HeldAct::Steer);
+        assert!(!live.is_over() && app.lives.contains_key(&(0, id)));
+        assert_eq!(app.turns[&(0, id)].number, number);
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.busy && !agent.stopped_by_user);
+        assert!(agent.inbox.iter().any(|m| m.contains("do it now")));
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("could not be cut"))
         );
         app.halt_all();
     }
