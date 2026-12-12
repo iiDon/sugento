@@ -54,7 +54,10 @@ fn own(project: &Project) -> impl Iterator<Item = &BoardColumn> {
 /// not write code, who must not read "PR".
 fn check_known(name: &str, used: &str, plain: bool) -> Result<(), String> {
     let internal: &[&str] = if plain {
-        &["worker", "workers", "lead", "leads", "pr", "prs", "mr"]
+        &[
+            "worker", "workers", "lead", "leads", "pr", "prs", "mr", "merge", "ci", "commit",
+            "branch",
+        ]
     } else {
         &["worker", "workers", "lead", "leads"]
     };
@@ -1002,5 +1005,76 @@ mod tests {
         assert_eq!(lead.notes.len(), 1);
         assert!(lead.notes[0].contains("Building (working)"));
         assert!(project.chief().unwrap().notes.is_empty());
+    }
+
+    fn plan(names: [&str; 4]) -> Vec<Spec> {
+        let kinds = ["working", "review", "needs-user", "done"];
+        let mut specs: Vec<Spec> = names.iter().zip(kinds).map(|(n, k)| spec(n, k)).collect();
+        specs[2].meaning = "Waiting for your answer. Leaves when you reply.".to_owned();
+        specs
+    }
+
+    #[test]
+    fn a_developer_set_may_use_developer_words() {
+        let mut project = empty();
+        let specs = plan([
+            "Writing code",
+            "In review",
+            "Waiting for you",
+            "Merging the MR",
+        ]);
+        specs
+            .iter()
+            .for_each(|s| check_words(&s.name, &s.meaning, false).unwrap());
+        set(&mut project, &specs, false).unwrap();
+        assert_eq!(
+            names(&project),
+            [
+                "Writing code",
+                "In review",
+                "Waiting for you",
+                "Merging the MR"
+            ]
+        );
+        assert!(project.columns.iter().all(|c| !c.meaning.is_empty()));
+    }
+
+    #[test]
+    fn a_not_a_coder_set_uses_everyday_words_only() {
+        let mut project = empty();
+        let good = plan(["Being built", "Being checked", "Waiting for you", "Live"]);
+        set(&mut project, &good, true).unwrap();
+        assert_eq!(
+            names(&project),
+            ["Being built", "Being checked", "Waiting for you", "Live"]
+        );
+        // The developer names and meanings are refused with the reason.
+        let mut project = empty();
+        let bad = plan([
+            "Writing code",
+            "In review",
+            "Waiting for you",
+            "Merging the MR",
+        ]);
+        let why = set(&mut project, &bad, true).unwrap_err();
+        assert!(why.contains("MR"), "{why}");
+        let mut with_pr = good.clone();
+        with_pr[0].meaning = "Leaves when a PR is opened.".to_owned();
+        assert!(
+            set(&mut empty(), &with_pr, true)
+                .unwrap_err()
+                .contains("PR")
+        );
+    }
+
+    #[test]
+    fn a_not_a_coder_set_refuses_merge_ci_commit_and_branch() {
+        for word in ["merge", "CI", "Commit", "branch"] {
+            let mut specs = plan(["Being built", "Being checked", "Waiting for you", "Live"]);
+            specs[1].meaning = format!("Leaves when the {word} is done.");
+            let why = set(&mut empty(), &specs, true).unwrap_err();
+            assert!(why.contains(word), "{why}");
+            assert!(set(&mut empty(), &specs, false).is_ok());
+        }
     }
 }
