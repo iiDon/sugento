@@ -1615,10 +1615,8 @@ mod tests {
         assert_eq!(chief_mail(&project), 1);
         let json = serde_json::to_string(&project.agent(id).unwrap().resume).unwrap();
         project.agent_mut(id).unwrap().resume = serde_json::from_str(&json).unwrap();
-        project
-            .chief()
-            .map(|a| a.id)
-            .map(|c| project.agent_mut(c).unwrap().inbox.clear());
+        let chief = project.chief().unwrap().id;
+        project.agent_mut(chief).unwrap().inbox.clear();
         // Restart, much later: only the next level is said, nothing twice.
         tick(&mut project, now + 2 * IDLE_LIMIT, 0);
         tick(&mut project, now + 10 * IDLE_LIMIT, 0);
