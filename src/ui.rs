@@ -25,11 +25,11 @@ use crate::select::{self, Block, Kind, Mark, Painter, Texts};
 use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, Attention, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
-use crate::style::CLAUDE;
 use crate::style::{
-    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
-    column_color, ghost, input, line, mix, nav, panel, solid,
+    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, PINK, RED, SMALL, TEXT, VIOLET, bold,
+    card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
+use crate::style::{CARD_HOVER, CLAUDE};
 use crate::table::{self, Align};
 use crate::words;
 use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Settings, Side};
@@ -52,7 +52,10 @@ fn status_color(state: &Status) -> Color {
         Status::Failed(_) | Status::StoppedEarly(_) | Status::Paused { .. } => ORANGE,
         Status::Working { .. } | Status::WaitingForReview | Status::ChecksRunning { .. } => BLUE,
         Status::Ended(outcome) => outcome_color(*outcome),
-        Status::WaitingFor { .. } | Status::StoppedByUser | Status::Closed => MUTED,
+        Status::WaitingFor { .. }
+        | Status::Lost { .. }
+        | Status::StoppedByUser
+        | Status::Closed => MUTED,
         Status::Done { .. } | Status::Idle => GREEN,
     }
 }
@@ -130,6 +133,7 @@ pub fn view(app: &App) -> El<'_> {
             project,
             item,
             progress,
+            app.bar(item),
             app.popup_github.as_deref(),
             &app.popup_talk,
             app.cancel_ask,
@@ -326,6 +330,15 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     ]
     .spacing(10)
     .align_y(Center);
+    // Only a live session can end the turn and stay open.
+    if agent.busy && project.live_session && app.has_live_turn(agent.id) {
+        actions = actions.push(
+            button(labeled(Icon::Stop, "Interrupt", MUTED))
+                .padding([9, 12])
+                .style(ghost(true))
+                .on_press(Message::Interrupt(agent.id)),
+        );
+    }
     if agent.busy {
         actions = actions.push(
             button(labeled(Icon::Stop, "Stop", RED))
@@ -606,6 +619,92 @@ fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
         .style(ghost(true))
         .on_press(message)
         .into()
+}
+
+/// How a header button looks: bare at rest, lit under the mouse, darker while
+/// pressed, and tinted violet while its thing is on.
+pub(crate) fn toolbar_style(on: bool, status: button::Status) -> button::Style {
+    let fill = match (status, on) {
+        (button::Status::Pressed, _) => VIOLET.scale_alpha(0.3),
+        (button::Status::Hovered, true) => VIOLET.scale_alpha(0.24),
+        (button::Status::Hovered, false) => CARD_HOVER,
+        (_, true) => VIOLET.scale_alpha(0.15),
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(iced::Background::Color(fill)),
+        text_color: TEXT,
+        border: iced::Border {
+            color: if on {
+                VIOLET.scale_alpha(0.4)
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// What the refresh button says: busy, or how the last look went.
+pub(crate) fn refresh_words(app: &App) -> String {
+    if app.checking {
+        "Checking for updates…".to_owned()
+    } else if app.check_failed {
+        "Could not reach GitHub".to_owned()
+    } else if let Some(release) = &app.update {
+        format!("Update {} is ready", release.version)
+    } else if app.checked {
+        "You have the latest version".to_owned()
+    } else {
+        "Check GitHub and look for updates".to_owned()
+    }
+}
+
+/// A header button: the icon alone when the bar is tight, else with a short
+/// name. Its hover text is kept either way. It lights up under the mouse,
+/// darkens while pressed and is tinted while its thing is `on`; `busy` puts
+/// a spinner in place of the icon.
+fn header_button<'a>(
+    app: &App,
+    which: Icon,
+    label: &'static str,
+    state: (bool, bool),
+    compact: bool,
+    message: Message,
+    hint: impl text::IntoFragment<'a>,
+) -> El<'a> {
+    // Whether its thing is on, and whether it is busy (a spinner shows).
+    let (on, busy) = state;
+    let tint = if on { VIOLET } else { MUTED };
+    let glyph = |size: f32| -> El<'a> {
+        if busy {
+            spinner(app, VIOLET)
+        } else {
+            icon(which, size, tint)
+        }
+    };
+    let face = if compact {
+        button(center(glyph(16.0))).width(32)
+    } else {
+        button(
+            container(
+                row![glyph(15.0), text(label).size(13)]
+                    .spacing(8)
+                    .align_y(Center),
+            )
+            .center_y(Fill)
+            .padding([0, 8]),
+        )
+    };
+    tip(
+        face.height(32)
+            .padding(0)
+            .style(move |_, status| toolbar_style(on, status))
+            .on_press(message),
+        hint,
+    )
 }
 
 /// A button with an icon and a label.
@@ -1204,7 +1303,7 @@ fn welcome(app: &App) -> El<'_> {
                 .padding([11, 18])
                 .style(solid(VIOLET))
                 .on_press(Message::NewProject),
-            button(labeled(Icon::Eye, "Watch the demo", MUTED))
+            button(labeled(Icon::Play, "Watch the demo", MUTED))
                 .padding([11, 18])
                 .style(ghost(true))
                 .on_press(Message::StartDemo),
@@ -1485,6 +1584,53 @@ fn line_h(item: &Card) -> f32 {
     } else {
         LINE_H
     }
+}
+
+/// Height of the bar that shows percent done, on the open card.
+const PROGRESS_H: f32 = 20.0;
+
+/// The colour an agent chose for a card, from the fixed list.
+fn accent_color(accent: card_design::Accent) -> Color {
+    use card_design::Accent;
+    match accent {
+        Accent::Blue => BLUE,
+        Accent::Violet => VIOLET,
+        Accent::Pink => PINK,
+        Accent::Teal => Color::from_rgb(0.18, 0.78, 0.78),
+        Accent::Grey => Color::from_rgb(0.62, 0.64, 0.68),
+        Accent::Brown => Color::from_rgb(0.70, 0.52, 0.38),
+    }
+}
+
+/// A thin bar and "40%".
+fn progress_line<'a>(percent: u8, shown: f32, color: Color) -> El<'a> {
+    // The bar eases to the number; the number is always the true one.
+    let done = (shown.clamp(0.0, 100.0) * 10.0).round() as u16;
+    let bar = row![
+        container(Space::new())
+            .width(Length::FillPortion(done))
+            .height(z(4.0))
+            .style(panel(color, color, 2.0)),
+        container(Space::new())
+            .width(Length::FillPortion(1000 - done))
+            .height(z(4.0)),
+    ];
+    let bar = container(bar).width(Fill).style(panel(LINE, LINE, 2.0));
+    container(
+        row![
+            bar,
+            text(format!("{percent}%"))
+                .size(z(SMALL))
+                .color(MUTED)
+                .wrapping(text::Wrapping::None)
+        ]
+        .spacing(z(8.0))
+        .align_y(Center),
+    )
+    .padding([0.0, z(12.0)])
+    .height(z(PROGRESS_H))
+    .align_y(Center)
+    .into()
 }
 
 fn life_h(item: &Card) -> f32 {
@@ -1793,10 +1939,15 @@ fn archive_button<'a>(lane: u64, count: usize, open: bool) -> El<'a> {
 
 fn archive_search<'a>(app: &'a App) -> El<'a> {
     container(
-        text_input("Search the archive…", &app.archive_search)
-            .on_input(Message::ArchiveSearch)
-            .size(z(12.0))
-            .padding(z(8.0)),
+        row![
+            icon(Icon::Search, z(13.0), MUTED),
+            text_input("Search the archive…", &app.archive_search)
+                .on_input(Message::ArchiveSearch)
+                .size(z(12.0))
+                .padding(z(8.0)),
+        ]
+        .spacing(z(6.0))
+        .align_y(Center),
     )
     .height(z(SEARCH_H))
     .into()
@@ -2059,7 +2210,8 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 .map(|repo| 50.0 + repo.name.chars().count() as f32 * 8.0)
                 .sum::<f32>()
     };
-    let fixed = 640.0 + project.name.chars().count() as f32 * 10.0;
+    // Six named buttons need about 320 px more than six bare icons.
+    let fixed = 960.0 + project.name.chars().count() as f32 * 10.0;
     let compact = width < fixed;
     let page = |which: Icon, label: &'static str, page: Page| -> El<'a> {
         let go = button(if compact {
@@ -2119,10 +2271,31 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         ),
         _ => Space::new().width(0).height(0).into(),
     };
+    // The result of a look by hand shows by the button for a few seconds,
+    // only when there is room for it; the tooltip always has it.
+    let refresh_note: El<'a> =
+        if app.check_result_at.is_some() && !compact && width >= fixed + repos_width + 220.0 {
+            text(refresh_words(app))
+                .size(12)
+                .color(if app.check_failed { ORANGE } else { GREEN })
+                .wrapping(text::Wrapping::None)
+                .into()
+        } else {
+            Space::new().width(0).height(0).into()
+        };
     bar(row![
-        tip(
-            icon_button(Icon::PanelLeft, Message::TogglePane(Side::Left)),
-            "Show or hide the projects"
+        header_button(
+            app,
+            Icon::PanelLeft,
+            "Projects",
+            (app.state.sidebar_open, false),
+            compact,
+            Message::TogglePane(Side::Left),
+            if app.state.sidebar_open {
+                "Hide the projects"
+            } else {
+                "Show the projects"
+            }
         ),
         if compact {
             El::from(container(name).width(Fill).clip(true))
@@ -2147,38 +2320,59 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         repos,
         update,
         // Show or hide the map with the orchestrator and team leads.
-        tip(
-            button(center(icon(
-                Icon::Eye,
-                16.0,
-                if app.state.show_map { VIOLET } else { MUTED }
-            )))
-            .width(32)
-            .height(32)
-            .padding(0)
-            .style(ghost(true))
-            .on_press(Message::ToggleMap),
+        header_button(
+            app,
+            Icon::Map,
+            "Map",
+            (app.state.show_map, false),
+            compact,
+            Message::ToggleMap,
             if app.state.show_map {
                 "Hide the team map: plain board"
             } else {
                 "Show the team map"
             }
         ),
-        tip(
-            icon_button(Icon::Fit, Message::FitBoard),
+        header_button(
+            app,
+            Icon::Fit,
+            "Fit",
+            (false, false),
+            compact,
+            Message::FitBoard,
             "Fit the boards in the window"
         ),
-        tip(
-            icon_button(Icon::Refresh, Message::RefreshAll),
-            "Check GitHub and look for updates"
+        refresh_note,
+        header_button(
+            app,
+            Icon::Refresh,
+            "Refresh",
+            (app.checking, app.checking),
+            compact,
+            Message::RefreshAll,
+            refresh_words(app)
         ),
-        tip(
-            icon_button(Icon::Settings, Message::OpenSettings),
+        header_button(
+            app,
+            Icon::Settings,
+            "Settings",
+            (app.settings.is_some(), false),
+            compact,
+            Message::OpenSettings,
             "Project settings"
         ),
-        tip(
-            icon_button(Icon::PanelRight, Message::TogglePane(Side::Right)),
-            "Show or hide the chat"
+        header_button(
+            app,
+            Icon::PanelRight,
+            "Chat",
+            (app.state.chat_open, false),
+            compact,
+            Message::TogglePane(Side::Right),
+            if app.state.chat_open {
+                "Hide the chat"
+            } else {
+                "Show the chat"
+            }
         ),
     ]
     .spacing(if compact { 8 } else { 14 })
@@ -3151,17 +3345,26 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         .center_x(z(28.0))
         .center_y(z(28.0))
         .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 8.0));
+    let mut head = Row::new().spacing(z(10.0));
+    if let Some(chosen) = item.design.accent {
+        let color = accent_color(chosen);
+        head = head.push(
+            container(Space::new())
+                .width(z(4.0))
+                .height(Fill)
+                .style(panel(color, color, 2.0)),
+        );
+    }
+    head = head.push(avatar);
+    let title = if item.design.emoji.is_empty() {
+        item.title.clone()
+    } else {
+        format!("{} {}", item.design.emoji, item.title)
+    };
+    head = head.push(text(title).size(z(14.0)).font(bold()).width(Fill));
     let top = column![
         // Room for two lines of title, so every card is the same height.
-        container(
-            row![
-                avatar,
-                text(&item.title).size(z(14.0)).font(bold()).width(Fill)
-            ]
-            .spacing(z(10.0))
-        )
-        .height(z(38.0))
-        .clip(true),
+        container(head).height(z(38.0)).clip(true),
         // The branch on the left; the model doing the work on the right.
         row![
             container(
@@ -3597,6 +3800,14 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
             format!("Waiting for {name}. Nothing for you to do."),
             Next::Chat,
         ),
+        Status::Lost { boss } => (
+            if boss.is_empty() {
+                "It did not answer its reminders. Write to it to wake it.".to_owned()
+            } else {
+                format!("It did not answer its reminders. {boss} acts next; nothing for you to do.")
+            },
+            Next::Chat,
+        ),
         Status::StoppedByUser => say(
             "You stopped it before it finished. Press Retry to try again.",
             if has_worker { Next::Retry } else { Next::Chat },
@@ -3617,6 +3828,7 @@ fn card_popup<'a>(
     project: &'a Project,
     item: &'a Card,
     progress: f32,
+    bar: f32,
     github: Option<&str>,
     talk: &'a [(String, String)],
     cancel_ask: Option<u64>,
@@ -3650,9 +3862,18 @@ fn card_popup<'a>(
         ));
     }
     let head = row![
-        column![pills, text(&item.title).size(20).font(bold()),]
-            .spacing(10)
-            .width(Fill),
+        column![
+            pills,
+            text(if item.design.emoji.is_empty() {
+                item.title.clone()
+            } else {
+                format!("{} {}", item.design.emoji, item.title)
+            })
+            .size(20)
+            .font(bold()),
+        ]
+        .spacing(10)
+        .width(Fill),
         icon_button(Icon::Close, Message::ClosePopup),
     ]
     .spacing(12);
@@ -3769,6 +3990,17 @@ fn card_popup<'a>(
         .first()
         .filter(|entry| matches!(entry.who, Who::From(_)));
     let mut body = column![facts].spacing(16);
+    if let Some(percent) = item.design.progress {
+        let color = item.design.accent.map_or(accent, accent_color);
+        body = body.push(progress_line(percent, bar, color));
+    }
+    if !item.design.note.is_empty() {
+        body = body.push(
+            column![section("NOTE"), text(item.design.note.clone()).size(13)]
+                .spacing(8)
+                .padding([0, 10]),
+        );
+    }
     if let Some(entry) = brief {
         let cut: String = entry.text.chars().take(700).collect();
         body = body.push(hline()).push(
@@ -4179,7 +4411,8 @@ fn rich_table<'a>(table: table::Table) -> El<'a> {
 fn step_icon(line: &str) -> Icon {
     match line.split(' ').next().unwrap_or_default() {
         "Editing" | "Writing" => Icon::Code,
-        "Reading" | "Searching" => Icon::Eye,
+        "Reading" => Icon::Eye,
+        "Searching" => Icon::Search,
         "Running" => Icon::Cpu,
         _ => Icon::Settings,
     }
@@ -5539,6 +5772,11 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     .into(),
             ),
             setting(
+                "Progress report to you",
+                "In Autopilot, a short report on General every this many minutes while work runs, and after merges. Sugento builds it from the board, so it costs nothing. 0 turns it off.",
+                saved_row(settings, Setting::Report, stepper(project.report_minutes.to_string(), Message::ReportEvery)),
+            ),
+            setting(
                 "Self-fix tries",
                 "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
                 saved_row(settings, Setting::FixTries, stepper(project.max_fix.to_string(), Message::FixTries)),
@@ -5805,7 +6043,7 @@ fn model_picker<'a>(
 
     let words = app.model_search.trim().to_lowercase();
     let search = row![
-        icon(Icon::Eye, 14.0, MUTED),
+        icon(Icon::Search, 14.0, MUTED),
         text_input("Search models…", &app.model_search)
             .on_input(Message::ModelSearch)
             .padding(4)
