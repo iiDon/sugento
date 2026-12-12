@@ -3593,6 +3593,37 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
     assert_eq!(keys.stops().1, None);
 }
 
+#[test]
+fn a_lost_worker_card_says_who_acts_next() {
+    let mut app = demo_app();
+    let project = &mut app.state.projects[0];
+    let card = project
+        .cards
+        .iter()
+        .find(|c| c.pr.is_none() && !c.needs_user && !c.is_finished())
+        .map(|c| (c.worker, c.id))
+        .unwrap();
+    let agent = project.agent_mut(card.0).unwrap();
+    agent.busy = false;
+    agent.error.clear();
+    agent.stopped_by_user = false;
+    agent.resume = Default::default();
+    agent.resume.lost = true;
+    project.refresh_cards();
+    let lead = project
+        .parent_of(card.0)
+        .and_then(|id| project.agent(id))
+        .unwrap()
+        .name
+        .clone();
+    let sentence = format!("Lost: no reply to reminders. {lead} acts next");
+    let mut shown = false;
+    interact(&mut app, |screen| {
+        shown = screen.find(sentence.as_str()).is_ok()
+    });
+    assert!(shown, "the card shows: {sentence}");
+}
+
 // ---- Toolbar buttons that respond (issue #65) ----
 
 /// Clicks the `nth` header button and gives back the messages it made.
