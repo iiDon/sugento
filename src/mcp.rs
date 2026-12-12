@@ -17,6 +17,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -94,11 +95,31 @@ pub struct Owner {
     pub turn: u64,
 }
 
-/// A live token: whose it is, the role it had when the turn started, and
-/// whether the tool has asked for our tools with it.
-type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role, bool)>>>;
+/// Counts every bind, unbind and new token. A token remembers the count of its
+/// last change; a connection remembers the count when it was accepted. A call
+/// on a connection accepted before the token's last change is from an earlier
+/// turn, however late the server read it (#350).
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role, bool)>> {
+fn tick() -> u64 {
+    EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// The longest one `bind` spends taking in waiting connections. What still
+/// waits after that goes to the normal accept loop.
+const DRAIN_LIMIT: Duration = Duration::from_millis(250);
+
+/// Takes in the connections that wait at the door and stamps them with the
+/// count of now. Set once the server runs. `bind` calls it first, so a
+/// request that a client sent before the next turn's message, and that the
+/// accept loop has not reached yet, is stamped as the earlier turn's (#350).
+type Drain = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+/// A live token: whose it is, the role it had when the turn started, whether
+/// the tool has asked for our tools with it, and the count of its last change.
+type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role, bool, u64)>>>;
+
+fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role, bool, u64)>> {
     tokens.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -107,6 +128,7 @@ fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role, bool)>>
 pub struct Pass {
     attach: Attach,
     tokens: Tokens,
+    drain: Drain,
 }
 
 impl Pass {
@@ -118,7 +140,17 @@ impl Pass {
     /// else: the entry of the token now names this owner and role. Called
     /// under the session's lock, before the message is written.
     pub fn bind(&self, owner: Owner, role: Role) {
-        lock(&self.tokens).insert(self.attach.token.clone(), (owner, role, false));
+        let drain = self
+            .drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(drain) = drain {
+            drain();
+        }
+        let mut tokens = lock(&self.tokens);
+        let changed = tick();
+        tokens.insert(self.attach.token.clone(), (owner, role, false, changed));
     }
 
     /// The turn is over: a tool call with the token is refused until the next
@@ -126,8 +158,10 @@ impl Pass {
     /// `tools/list`, so the tool's own reconnect or a late request does not
     /// leave it without tools. The file stays; the token is the process's.
     pub fn unbind(&self) {
-        if let Some((owner, ..)) = lock(&self.tokens).get_mut(&self.attach.token) {
+        let mut tokens = lock(&self.tokens);
+        if let Some((owner, _, _, changed)) = tokens.get_mut(&self.attach.token) {
             owner.turn = IDLE;
+            *changed = tick();
         }
     }
 
@@ -157,6 +191,7 @@ pub struct Server {
     port: u16,
     folder: PathBuf,
     tokens: Tokens,
+    drain: Drain,
     /// Where Codex keeps its config; see `use_codex_home`.
     codex_home: Option<PathBuf>,
 }
@@ -184,6 +219,7 @@ impl Server {
             port: listener.local_addr()?.port(),
             folder,
             tokens: Tokens::default(),
+            drain: Drain::default(),
             codex_home: None,
         };
         Ok((server, listener))
@@ -196,6 +232,7 @@ impl Server {
             port: self.port,
             folder: self.folder.clone(),
             tokens: self.tokens.clone(),
+            drain: self.drain.clone(),
         };
         iced::stream::channel(32, async move |calls| accept(listener, door, calls).await)
     }
@@ -285,9 +322,12 @@ impl Server {
                 token: token.clone(),
             },
             tokens: self.tokens.clone(),
+            drain: self.drain.clone(),
         };
         file.write_all(text.as_bytes())?;
-        lock(&self.tokens).insert(token, (owner, role, false));
+        let mut tokens = lock(&self.tokens);
+        let changed = tick();
+        tokens.insert(token, (owner, role, false, changed));
         Ok(pass)
     }
 
@@ -296,12 +336,21 @@ impl Server {
         lock(&self.tokens).get(token).map(|(owner, ..)| *owner)
     }
 
+    /// Was the token changed (bound, unbound) after `accepted`, the count at
+    /// which a call's connection was accepted? A revoked token counts as
+    /// changed.
+    fn changed_since(&self, token: &Secret, accepted: u64) -> bool {
+        lock(&self.tokens)
+            .get(token)
+            .is_none_or(|(.., changed)| *changed > accepted)
+    }
+
     /// Did the tool ask for our tools with this token? For a tool that does
     /// not report which servers connected, that is the sign.
     pub fn listed(&self, token: &Secret) -> bool {
         lock(&self.tokens)
             .get(token)
-            .is_some_and(|(.., listed)| *listed)
+            .is_some_and(|(_, _, listed, _)| *listed)
     }
 
     pub(crate) fn log(&self, line: &str) {
@@ -867,6 +916,9 @@ pub struct Call {
     /// else's turn by the time the app carries it out, it is refused: a call
     /// of turn N never counts for turn N+1.
     stamp: Owner,
+    /// The count when the call's connection was accepted (see `EPOCH`);
+    /// `None` for a call made without the door.
+    accepted: Option<u64>,
 }
 
 impl Call {
@@ -885,6 +937,7 @@ impl Call {
             arguments,
             reply: Arc::new(Mutex::new(Some(reply))),
             stamp,
+            accepted: None,
         };
         (call, answer)
     }
@@ -926,9 +979,15 @@ struct Door {
     port: u16,
     folder: PathBuf,
     tokens: Tokens,
+    drain: Drain,
 }
 
 async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
+    // A second handle on the same socket, for `bind` to empty the backlog.
+    // It must never block: `bind` calls it.
+    let waiting = listener
+        .try_clone()
+        .and_then(|clone| clone.set_nonblocking(true).map(|()| clone));
     let listener = match tokio::net::TcpListener::from_std(listener) {
         Ok(listener) => listener,
         Err(error) => {
@@ -937,20 +996,54 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
         }
     };
     let busy = Arc::new(());
+    let runtime = tokio::runtime::Handle::current();
+    let start = {
+        let (door, runtime, busy) = (door.clone(), runtime.clone(), busy.clone());
+        Arc::new(Mutex::new(
+            move |stream: TcpStream, calls: mpsc::Sender<Call>| {
+                // A runaway client must not pile up tasks without end.
+                if Arc::strong_count(&busy) > 64 {
+                    return;
+                }
+                let seen = EPOCH.load(Ordering::SeqCst);
+                let (door, busy) = (door.clone(), busy.clone());
+                runtime.spawn(async move {
+                    handle(stream, &door, calls, seen).await;
+                    drop(busy);
+                });
+            },
+        ))
+    };
+    if let Ok(waiting) = waiting {
+        let (start, calls, runtime) = (start.clone(), calls.clone(), runtime.clone());
+        let drain = move || {
+            let _inside = runtime.enter();
+            // Not blocking: it ends when nothing waits.
+            // A flood cannot hold the next turn back: after the limit the
+            // rest is left to the normal loop.
+            let until = std::time::Instant::now() + DRAIN_LIMIT;
+            while std::time::Instant::now() < until {
+                let Ok((stream, _)) = waiting.accept() else {
+                    break;
+                };
+                let Ok(()) = stream.set_nonblocking(true) else {
+                    continue;
+                };
+                if let Ok(stream) = TcpStream::from_std(stream) {
+                    let start = start.lock().unwrap_or_else(PoisonError::into_inner);
+                    start(stream, calls.clone());
+                }
+            }
+        };
+        *door.drain.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(drain));
+    }
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        // A runaway client must not pile up tasks without end.
-        if Arc::strong_count(&busy) > 64 {
-            continue;
-        }
-        let (door, calls, busy) = (door.clone(), calls.clone(), busy.clone());
-        tokio::spawn(async move {
-            handle(stream, &door, calls).await;
-            drop(busy);
-        });
+        let start = start.lock().unwrap_or_else(PoisonError::into_inner);
+        start(stream, calls.clone());
     }
 }
 
@@ -1019,9 +1112,9 @@ async fn read(stream: &mut TcpStream) -> Result<Request, u16> {
     })
 }
 
-async fn handle(mut stream: TcpStream, door: &Door, calls: mpsc::Sender<Call>) {
+async fn handle(mut stream: TcpStream, door: &Door, calls: mpsc::Sender<Call>, seen: u64) {
     let (status, body) = match timeout(READ_LIMIT, read(&mut stream)).await {
-        Ok(Ok(request)) => answer(&request, door, calls).await,
+        Ok(Ok(request)) => answer(&request, door, calls, seen).await,
         Ok(Err(status)) => (status, None),
         Err(_) => (408, None),
     };
@@ -1042,7 +1135,12 @@ async fn handle(mut stream: TcpStream, door: &Door, calls: mpsc::Sender<Call>) {
 }
 
 /// Checks who is asking and answers: the HTTP status and the JSON reply.
-async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u16, Option<Value>) {
+async fn answer(
+    request: &Request,
+    door: &Door,
+    calls: mpsc::Sender<Call>,
+    seen: u64,
+) -> (u16, Option<Value>) {
     let local = [
         format!("127.0.0.1:{}", door.port),
         format!("localhost:{}", door.port),
@@ -1095,10 +1193,12 @@ async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u
         "ping" => Ok(json!({})),
         // Only what the role may call; the app checks again for each call.
         "tools/list" => {
-            let role = lock(&door.tokens).get_mut(&token).map(|(_, role, listed)| {
-                *listed = true;
-                role.clone()
-            });
+            let role = lock(&door.tokens)
+                .get_mut(&token)
+                .map(|(_, role, listed, _)| {
+                    *listed = true;
+                    role.clone()
+                });
             let tools: Vec<Value> = Tool::ALL
                 .into_iter()
                 .filter(|tool| role.as_ref().is_some_and(|r| tool.may(r).is_ok()))
@@ -1106,7 +1206,7 @@ async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u
                 .collect();
             Ok(json!({"tools": tools}))
         }
-        "tools/call" => call(params, token, id.to_string(), calls, &door.tokens).await,
+        "tools/call" => call(params, token, id.to_string(), calls, &door.tokens, seen).await,
         _ => Err((-32601, "Method not found.".to_owned())),
     };
     let reply = match result {
@@ -1127,10 +1227,16 @@ async fn call(
     id: String,
     mut calls: mpsc::Sender<Call>,
     tokens: &Tokens,
+    seen: u64,
 ) -> Result<Value, (i64, String)> {
     // Between the turns of a live session the token lists tools but acts
     // on nothing.
-    let stamp = lock(tokens).get(&token).map(|(owner, ..)| *owner);
+    // A connection accepted before the token's last bind is from an earlier
+    // turn, even if it was read after the bind.
+    let stamp = lock(tokens)
+        .get(&token)
+        .filter(|(.., changed)| *changed <= seen)
+        .map(|(owner, ..)| *owner);
     let Some(stamp) = stamp.filter(|owner| owner.turn != IDLE) else {
         let why = "This turn is over, so nothing was done.".to_owned();
         return Ok(outcome(Err(why)));
@@ -1146,7 +1252,8 @@ async fn call(
     if !arguments.is_object() {
         return Ok(outcome(Err("`arguments` must be an object.".to_owned())));
     }
-    let (call, answer) = Call::new(token, id, tool, arguments, stamp);
+    let (mut call, answer) = Call::new(token, id, tool, arguments, stamp);
+    call.accepted = Some(seen);
     let busy = || Err("Sugento is busy. Nothing was done; call again.".to_owned());
     let result = timeout(ANSWER_LIMIT, async {
         calls.send(call).await.ok()?;
@@ -1207,6 +1314,15 @@ impl crate::App {
         };
         // Taken in by an earlier turn, finished in a later one: refused.
         if call.stamp != owner {
+            return over();
+        }
+        // The token changed after the call's connection was accepted.
+        let stale = call.accepted.is_some_and(|seen| {
+            self.mcp
+                .as_ref()
+                .is_none_or(|s| s.changed_since(&call.token, seen))
+        });
+        if stale {
             return over();
         }
         let key = (owner.project, owner.agent);
