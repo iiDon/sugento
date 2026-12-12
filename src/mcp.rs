@@ -1210,13 +1210,15 @@ impl crate::App {
         }
         let wanted = action.clone();
         let (result, task) = match self.apply_action(&caller, action) {
-            Ok(crate::Applied(started)) => {
+            Ok(crate::Applied(started, said)) => {
                 let changed = self.after_change(owner.project);
                 let task = Task::batch(started.into_iter().chain([changed]));
                 let result = if self.save_failed.get() {
                     Err("It was done, but could not be saved. Do not repeat it.".to_owned())
                 } else if call.tool == Tool::Ask {
                     Ok("Asked. The answer will arrive as a message.".to_owned())
+                } else if let Some(said) = said {
+                    Ok(format!("Done. {said}"))
                 } else {
                     Ok("Done.".to_owned())
                 };

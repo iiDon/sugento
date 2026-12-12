@@ -95,7 +95,9 @@ fn fake_claude() {
         }
         assert_eq!(value["type"], "user");
         let prompt = value["message"]["content"].as_str().unwrap().to_owned();
-        if !prompt.contains("slow") {
+        // "slow job" and the like hang until interrupted; a bare "slow" is the
+        // token tests' turn, held by a release file inside `answer`.
+        if !prompt.contains("slow") || prompt == "slow" {
             answer(&mut out, &prompt, true);
             continue;
         }
@@ -114,7 +116,7 @@ fn fake_claude() {
         writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"child {}"}}]}},"session_id":"s1"}}"#, child.id()).unwrap();
         out.flush().unwrap();
         // Waits for an interrupt while the turn runs.
-        let Ok(next) = rx.recv_timeout(Duration::from_secs(5)) else {
+        let Ok(next) = rx.recv_timeout(Duration::from_secs(30)) else {
             answer(&mut out, &prompt, false);
             continue;
         };

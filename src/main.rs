@@ -5181,6 +5181,8 @@ impl App {
                 ));
             }
             let live_connected = live.as_ref().is_some_and(|l| l.connected() == Some(true));
+            #[cfg(test)]
+            let waits_for = earlier.len();
             let events = match live {
                 Some(live) => {
                     use iced::futures::StreamExt;
@@ -5214,6 +5216,8 @@ impl App {
                     chat: brief,
                     #[cfg(test)]
                     prompt: said_prompt,
+                    #[cfg(test)]
+                    waits_for,
                 },
             );
             tasks.push(task);
@@ -5593,7 +5597,13 @@ impl App {
                 break;
             };
             match self.apply_action(&caller, action) {
-                Ok(Applied(task)) => tasks.extend(task),
+                Ok(Applied(task, said)) => {
+                    tasks.extend(task);
+                    // One line to the sender, for its next turn.
+                    if let Some(said) = said {
+                        agent_note(&mut self.state.projects[pi], from, said);
+                    }
+                }
                 Err(refused) => {
                     let project = &mut self.state.projects[pi];
                     agent_note(project, from, &refused.why);
@@ -5620,11 +5630,12 @@ impl App {
         let from_name = sender.name.clone();
         let role = &caller.role;
         roles::may(role, Verb::of(&action))?;
+        let mut said: Option<&'static str> = None;
         match action {
             Action::Tell { to, text, now } => {
                 if to.trim().eq_ignore_ascii_case("user") {
                     ask_user(project, from, &text, Vec::new());
-                    return Ok(Applied(None));
+                    return Ok(Applied(None, None));
                 }
                 let target = project
                     .resolve(&to)
@@ -5670,14 +5681,20 @@ impl App {
                 // orchestrator to anyone, a lead to its own workers), and only
                 // when the target has a live turn to cut; otherwise it is a
                 // normal tell and waits for the end of its running turn.
-                if now
-                    && self.state.projects[pi]
+                if now {
+                    let cut = self.state.projects[pi]
                         .agent(target)
                         .is_some_and(|a| a.busy && sends_down(&caller.role, &a.role))
-                    && self.turns.contains_key(&(pi, target))
-                    && self.lives.contains_key(&(pi, target))
-                {
-                    self.interrupt_for_message(pi, target);
+                        && self.turns.contains_key(&(pi, target))
+                        && self.lives.contains_key(&(pi, target));
+                    if cut {
+                        self.interrupt_for_message(pi, target);
+                    }
+                    said = Some(if cut {
+                        "interrupted: its running step was cut; it reads your message next."
+                    } else {
+                        "queued: `now` only cuts a running live step, from the orchestrator or from a lead to its own workers; it reads your message when its step ends."
+                    });
                 }
             }
             Action::Report { text } => {
@@ -5782,7 +5799,7 @@ impl App {
                     return Err(queue::taken_note(project, card).into());
                 }
                 let task = self.start_worker(pi, from, repo, title, task, branch, model, issue);
-                return Ok(Applied(Some(task)));
+                return Ok(Applied(Some(task), None));
             }
             Action::Queue {
                 title,
@@ -5843,7 +5860,7 @@ impl App {
                 project.move_talk(from, entry, card)?;
             }
             Action::RequestReview { card } => {
-                return Ok(Applied(Some(self.request_review(pi, from, card)?)));
+                return Ok(Applied(Some(self.request_review(pi, from, card)?), None));
             }
             action @ (Action::SetSteps { .. }
             | Action::UpdateStep { .. }
@@ -5917,7 +5934,7 @@ impl App {
                 column_actions::tell_leads(project);
             }
         }
-        Ok(Applied(None))
+        Ok(Applied(None, said))
     }
 
     /// The orchestrator asked for a new repo: in `Ask me` the user approves
@@ -7027,8 +7044,9 @@ fn moved_path(old: &Path, new: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// An action that was carried out, with the work it started.
-struct Applied(Option<Task<Message>>);
+/// An action that was carried out, with the work it started and, when the
+/// sender should know how it went, one line about it.
+struct Applied(Option<Task<Message>>, Option<&'static str>);
 
 /// An action that was not carried out. The agent is told why.
 #[derive(Debug)]
@@ -7084,6 +7102,9 @@ struct Turn {
     /// All the turn was told, for tests that count the text sent.
     #[cfg(test)]
     prompt: String,
+    /// How many killed processes of this agent the turn waits for first.
+    #[cfg(test)]
+    waits_for: usize,
 }
 
 /// Why an agent's process is stopped.
@@ -9724,6 +9745,17 @@ pub(crate) mod tests {
         );
         let _ = app.apply_actions(0, lead, vec![tell("stop that, do this", true)]);
         assert!(live.was_cut() && !live.is_over());
+        // The sender is told, in one line, what happened.
+        let told = |app: &App, who: AgentId, word: &str| {
+            app.state.projects[0]
+                .agent(who)
+                .unwrap()
+                .notes
+                .iter()
+                .any(|n| n.contains(word))
+        };
+        assert!(told(&app, lead, "interrupted:"));
+        assert!(!told(&app, lead, "queued:"));
         assert!(!app.turns.contains_key(&(0, id)));
         let agent = app.state.projects[0].agent(id).unwrap();
         assert!(!agent.stopped_by_user && !agent.busy);
@@ -9788,6 +9820,9 @@ pub(crate) mod tests {
         let _ = app.apply_actions(0, worker, vec![tell]);
         assert!(!live.was_cut() && !live.is_over());
         assert_eq!(app.turns[&(0, lead)].number, number);
+        let notes = &app.state.projects[0].agent(worker).unwrap().notes;
+        assert!(notes.iter().any(|n| n.contains("queued:")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("interrupted:")));
         assert!(
             app.state.projects[0]
                 .agent(lead)
@@ -9888,6 +9923,103 @@ pub(crate) mod tests {
         assert!(server.owner(&attach.token).is_none());
         assert!(!files.0.exists() && !files.1.exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_turn_on_the_per_turn_runner_waits_for_the_killed_live_process_first() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        // Live sessions are off (they were switched off after the last turn).
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        assert!(!app.state.projects[0].live_session);
+        let live = session::tests::started(0);
+        app.lives.insert((0, worker), live.clone());
+        let _ = app.answer(worker, "go");
+        assert!(live.is_over() && app.lives.is_empty());
+        // The killed tree is listed, and the turn waits for it.
+        assert_eq!(app.turns[&(0, worker)].waits_for, 1);
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_turn_that_runs_alone_because_the_cap_is_full_also_waits() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker, open) = app_for_the_cap(true);
+        // This agent's own process does not fit any more (another model), so
+        // it is killed; the four others have a turn, so no new one is made.
+        let own = session::tests::started(0);
+        app.lives.insert((0, worker), own.clone());
+        let _ = app.answer(worker, "go");
+        assert!(own.is_over());
+        assert!(!app.lives.contains_key(&(0, worker)));
+        assert_eq!(app.turns[&(0, worker)].waits_for, 1);
+        open.iter().for_each(session::Live::halt);
+    }
+
+    #[test]
+    fn the_orchestrators_now_to_a_lead_with_a_live_turn_interrupts_and_says_so() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, _) = resumed_worker();
+        let chief = app.state.projects[0].chief().unwrap().id;
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let agent = app.state.projects[0].agent_mut(lead).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(lead, "go");
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert((0, lead), live.clone());
+        app.state.projects[0].agent_mut(lead).unwrap().busy = true;
+        let to = app.state.projects[0].agent(lead).unwrap().name.clone();
+        let tell = Action::Tell {
+            to,
+            text: "change of plan".to_owned(),
+            now: true,
+        };
+        let _ = app.apply_actions(0, chief, vec![tell]);
+        assert!(live.was_cut() && !live.is_over());
+        let notes = &app.state.projects[0].agent(chief).unwrap().notes;
+        assert!(
+            notes.iter().any(|n| n.contains("interrupted:")),
+            "{notes:?}"
+        );
+        app.halt_all();
+    }
+
+    #[test]
+    fn the_users_send_now_interrupts_a_live_turn_and_the_chat_says_so() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id, _, live) = busy_live_worker();
+        let _ = app.answer(id, "do it now");
+        let card = app.state.projects[0].agent(id).unwrap().held[0].id;
+        let _ = app.held(id, card, HeldAct::Steer);
+        // Cut (the new turn then starts as on any agent; this project has
+        // live sessions off, so that start closes the old process).
+        assert!(live.was_cut());
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(agent.held.is_empty());
+        assert!(
+            agent
+                .transcript
+                .iter()
+                .any(|e| e.text == "Interrupted to read your message.")
+        );
+        assert!(
+            agent.inbox.iter().any(|m| m.contains("do it now")) || app.turns.contains_key(&(0, id))
+        );
+        app.halt_all();
     }
 
     #[test]
