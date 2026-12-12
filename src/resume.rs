@@ -21,8 +21,8 @@ use crate::queue;
 const RETRY_EVERY: u64 = 600;
 /// A little extra, so the retry does not arrive just before the reset.
 const GRACE: u64 = 60;
-/// How long an agent with queued mail may sit idle. Fixed: the quiet-minutes
-/// setting only sets the reminders and the steps up of a lost worker.
+/// The quiet minutes of a new project, in seconds; tests step by this.
+#[cfg(test)]
 const IDLE_LIMIT: u64 = 600;
 /// The quiet minutes of a new project.
 pub fn default_quiet_minutes() -> u32 {
@@ -617,11 +617,7 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
                 agent.resume.told_at = now;
             }
             let since = agent.resume.told_at;
-            if !agent.busy
-                && agent.inbox.is_empty()
-                && unfinished
-                && now.saturating_sub(since) >= limit
-            {
+            if !agent.busy && unfinished && now.saturating_sub(since) >= limit {
                 // Somebody wrote to the worker or moved its card since the
                 // last level was told: it is not silent, so the spell starts
                 // over and nobody new is told.
@@ -657,13 +653,7 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
             agent.busy,
             &mut agent.resume.idle_since,
             now,
-            // Queued mail starts on the fixed limit; a reminder or a loss
-            // waits for the setting.
-            if agent.inbox.is_empty() {
-                limit
-            } else {
-                IDLE_LIMIT
-            },
+            limit,
         ) {
             if losing && !has_work {
                 // Nothing is started: only the card and the lead are told.
@@ -1764,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn the_setting_does_not_change_when_queued_mail_starts_a_turn() {
+    fn the_setting_also_sets_when_queued_mail_starts_a_turn() {
         let (mut project, id, _) = working();
         project.quiet_minutes = MIN_QUIET;
         // Only this worker may start something.
@@ -1775,8 +1765,24 @@ mod tests {
         agent.ready = true;
         agent.inbox.push_back("[from lead] hi".to_owned());
         assert!(!tick(&mut project, NOW, 0));
-        assert!(!tick(&mut project, NOW + 60, 0));
-        assert!(!tick(&mut project, NOW + IDLE_LIMIT - 1, 0));
-        assert!(tick(&mut project, NOW + IDLE_LIMIT, 0));
+        assert!(!tick(&mut project, NOW + 59, 0));
+        assert!(tick(&mut project, NOW + 60, 0));
+    }
+
+    #[test]
+    fn a_lost_worker_with_queued_mail_that_never_starts_still_escalates() {
+        let (mut project, id, now) = just_lost();
+        // Mail waits but no turn starts (for example, no free slot).
+        project
+            .agent_mut(id)
+            .unwrap()
+            .inbox
+            .push_back("[from lead] hi".to_owned());
+        project.agent_mut(id).unwrap().ready = false;
+        tick(&mut project, now + IDLE_LIMIT, 0);
+        assert_eq!(chief_mail(&project), 1);
+        tick(&mut project, now + 2 * IDLE_LIMIT, 0);
+        assert_eq!(user_lines(&project), 1);
+        assert_eq!(project.agent(id).unwrap().resume.escalated, 2);
     }
 }
