@@ -1062,6 +1062,12 @@ pub struct App {
     /// Steps just ticked done: how far their small pop has run (0 to 1).
     /// An entry is removed when it ends, so an idle board holds none.
     step_pops: HashMap<(u64, usize), f32>,
+    /// Set when a step was set or changed (and once at the start); only
+    /// then does a tick look at the cards' steps.
+    steps_dirty: bool,
+    /// How many times the cards' steps were scanned (tests only).
+    #[cfg(test)]
+    step_scans: usize,
     /// Where the board area is scrolled to, kept so zooming does not scroll.
     board_at: iced::widget::scrollable::AbsoluteOffset,
     /// What the middle showed at the last tick; when it changes, the board
@@ -1218,6 +1224,9 @@ impl App {
             bars: HashMap::new(),
             seen_steps: HashMap::new(),
             step_pops: HashMap::new(),
+            steps_dirty: true,
+            #[cfg(test)]
+            step_scans: 0,
             board_at: iced::widget::scrollable::AbsoluteOffset::default(),
             view_key: None,
             seen: HashMap::new(),
@@ -1706,6 +1715,22 @@ impl App {
     /// moves the running ones on; a pop ends by itself in about 0.3 s. A
     /// card seen for the first time pops nothing.
     fn tick_steps(&mut self) {
+        if self.steps_dirty {
+            self.steps_dirty = false;
+            self.scan_steps();
+        }
+        self.step_pops.retain(|(id, index), at| {
+            *at += 0.12;
+            *at < 1.0 && self.seen_steps.get(id).is_some_and(|s| *index < s.len())
+        });
+    }
+
+    /// Looks at every card's steps once, after a change.
+    fn scan_steps(&mut self) {
+        #[cfg(test)]
+        {
+            self.step_scans += 1;
+        }
         let mut now = HashMap::new();
         for card in self.state.projects.iter().flat_map(|p| &p.cards) {
             if card.design.steps.is_empty() {
@@ -1725,11 +1750,6 @@ impl App {
             now.insert(card.id, states);
         }
         self.seen_steps = now;
-        let seen = &self.seen_steps;
-        self.step_pops.retain(|(id, index), at| {
-            *at += 0.12;
-            *at < 1.0 && seen.get(id).is_some_and(|s| *index < s.len())
-        });
     }
 
     /// Eases every bar towards its card's percent; a bar that is not shown
@@ -6025,6 +6045,9 @@ impl App {
             | Action::SetEmoji(..)
             | Action::SetAccent(..)) => {
                 card_design::apply(project, from, &action)?;
+                if matches!(action, Action::SetSteps { .. } | Action::UpdateStep { .. }) {
+                    self.steps_dirty = true;
+                }
             }
             // A user who does not code must not read "PR" on the board.
             Action::SetColumns { columns } => {

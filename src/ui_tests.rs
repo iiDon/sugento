@@ -4219,7 +4219,14 @@ fn a_ticked_step_pops_and_then_the_board_is_still() {
             .expect("save the image");
     };
     snap_at(&app, "step-1-before");
+    // Many idle ticks scan nothing.
+    let scans = app.step_scans;
+    for _ in 0..20 {
+        let _ = app.update(Message::Tick);
+    }
+    assert_eq!(app.step_scans, scans, "an idle board does no step scan");
     app.state.projects[0].cards[n].design.steps[1].state = StepState::Done;
+    app.steps_dirty = true;
     let _ = app.update(Message::Tick);
     assert!(app.card_motion(), "a tick starts the pop");
     assert!(app.step_pop(id, 1) < 1.0);
@@ -4250,9 +4257,11 @@ fn a_pop_is_dropped_when_its_card_loses_the_step() {
     app.state.projects[0].cards[0].design.steps = vec![step(StepState::Doing)];
     let _ = app.update(Message::Tick);
     app.state.projects[0].cards[0].design.steps[0].state = StepState::Done;
+    app.steps_dirty = true;
     let _ = app.update(Message::Tick);
     assert!(app.card_motion());
     app.state.projects[0].cards[0].design.steps.clear();
+    app.steps_dirty = true;
     let _ = app.update(Message::Tick);
     assert!(!app.card_motion());
 }
