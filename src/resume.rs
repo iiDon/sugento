@@ -21,8 +21,8 @@ use crate::queue;
 const RETRY_EVERY: u64 = 600;
 /// A little extra, so the retry does not arrive just before the reset.
 const GRACE: u64 = 60;
-/// How long an agent with work may sit idle, unless the user says otherwise.
-#[cfg(test)]
+/// How long an agent with queued mail may sit idle. Fixed: the quiet-minutes
+/// setting only sets the reminders and the steps up of a lost worker.
 const IDLE_LIMIT: u64 = 600;
 /// The quiet minutes of a new project.
 pub fn default_quiet_minutes() -> u32 {
@@ -657,7 +657,13 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
             agent.busy,
             &mut agent.resume.idle_since,
             now,
-            limit,
+            // Queued mail starts on the fixed limit; a reminder or a loss
+            // waits for the setting.
+            if agent.inbox.is_empty() {
+                limit
+            } else {
+                IDLE_LIMIT
+            },
         ) {
             if losing && !has_work {
                 // Nothing is started: only the card and the lead are told.
@@ -1755,5 +1761,22 @@ mod tests {
         card.updated = now + 5;
         tick(&mut project, now + IDLE_LIMIT, 0);
         assert_eq!(chief_mail(&project), 1);
+    }
+
+    #[test]
+    fn the_setting_does_not_change_when_queued_mail_starts_a_turn() {
+        let (mut project, id, _) = working();
+        project.quiet_minutes = MIN_QUIET;
+        // Only this worker may start something.
+        for other in project.agents.iter_mut().filter(|a| a.id != id) {
+            other.ready = false;
+        }
+        let agent = project.agent_mut(id).unwrap();
+        agent.ready = true;
+        agent.inbox.push_back("[from lead] hi".to_owned());
+        assert!(!tick(&mut project, NOW, 0));
+        assert!(!tick(&mut project, NOW + 60, 0));
+        assert!(!tick(&mut project, NOW + IDLE_LIMIT - 1, 0));
+        assert!(tick(&mut project, NOW + IDLE_LIMIT, 0));
     }
 }
