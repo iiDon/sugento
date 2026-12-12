@@ -1517,7 +1517,10 @@ fn progress_note_emoji_and_accent_by_tool_follow_the_same_checks() {
         json!({"accent": "red"}),
     )
     .unwrap_err();
-    assert!(why.contains("blue, violet, pink, teal, grey"), "{why}");
+    assert!(
+        why.contains("blue, violet, pink, teal, grey, brown"),
+        "{why}"
+    );
     let still = app.state.projects[0]
         .cards
         .iter()

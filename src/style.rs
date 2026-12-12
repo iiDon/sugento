@@ -24,6 +24,7 @@ pub const BLUE: Color = Color::from_rgb(0.353, 0.635, 1.0);
 pub const RED: Color = Color::from_rgb(1.0, 0.42, 0.341);
 pub const ORANGE: Color = Color::from_rgb(0.961, 0.647, 0.141);
 pub const GREEN: Color = Color::from_rgb(0.239, 0.863, 0.518);
+pub const PINK: Color = Color::from_rgb(0.949, 0.435, 0.753);
 pub const VIOLET: Color = Color::from_rgb(0.545, 0.486, 0.965);
 /// The colour used for agents that run on Claude Code.
 pub const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);

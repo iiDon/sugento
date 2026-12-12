@@ -44,7 +44,15 @@ pub struct Design {
     /// Shown when the card is opened.
     pub note: String,
     pub emoji: String,
+    #[serde(deserialize_with = "lenient_accent")]
     pub accent: Option<Accent>,
+}
+
+/// A saved accent this version does not know (for example from another
+/// version) is dropped; it must never stop a project from loading.
+fn lenient_accent<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Accent>, D::Error> {
+    let name = Option::<String>::deserialize(from)?;
+    Ok(name.and_then(|name| Accent::parse(&name).ok()))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -102,12 +110,13 @@ pub enum Accent {
     Pink,
     Teal,
     Grey,
+    Brown,
 }
 
 impl Accent {
     /// Only colours the app does not use to say how a task is going: red,
     /// orange and green are left out on purpose.
-    pub const NAMES: &'static str = "blue, violet, pink, teal, grey";
+    pub const NAMES: &'static str = "blue, violet, pink, teal, grey, brown";
 
     pub fn parse(name: &str) -> Result<Self, String> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -116,6 +125,7 @@ impl Accent {
             "pink" => Ok(Self::Pink),
             "teal" => Ok(Self::Teal),
             "grey" | "gray" => Ok(Self::Grey),
+            "brown" => Ok(Self::Brown),
             _ => Err(format!(
                 "The accent must be one of: {}. Red, orange and green show how a task is going, so they are not allowed. Nothing changed.",
                 Self::NAMES

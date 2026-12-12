@@ -26,8 +26,8 @@ use crate::setup::{self, RepoCheck, Tool, ToolState};
 use crate::status::{self, Attention, State as Status};
 use crate::stream::{Row as LiveRow, State as RowState};
 use crate::style::{
-    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, RED, SMALL, TEXT, VIOLET, bold, card,
-    column_color, ghost, input, line, mix, nav, panel, solid,
+    BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, PINK, RED, SMALL, TEXT, VIOLET, bold,
+    card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::style::{CARD_HOVER, CLAUDE};
 use crate::table::{self, Align};
@@ -130,6 +130,7 @@ pub fn view(app: &App) -> El<'_> {
             project,
             item,
             progress,
+            app.bar(item),
             app.popup_github.as_deref(),
             &app.popup_talk,
             app.cancel_ask,
@@ -1571,7 +1572,7 @@ const LINE_H: f32 = 18.0;
 /// A card with steps is taller by its progress part; a card still on its
 /// way, by its sign of life.
 fn card_h(item: &Card) -> f32 {
-    CARD_H + steps_h(item) + progress_h(item) + parts_h(item) + life_h(item) + line_h(item)
+    CARD_H + steps_h(item) + parts_h(item) + life_h(item) + line_h(item)
 }
 
 fn line_h(item: &Card) -> f32 {
@@ -1582,16 +1583,8 @@ fn line_h(item: &Card) -> f32 {
     }
 }
 
-/// Height of the bar that shows percent done.
+/// Height of the bar that shows percent done, on the open card.
 const PROGRESS_H: f32 = 20.0;
-
-fn progress_h(item: &Card) -> f32 {
-    if item.design.progress.is_some() {
-        PROGRESS_H
-    } else {
-        0.0
-    }
-}
 
 /// The colour an agent chose for a card, from the fixed list.
 fn accent_color(accent: card_design::Accent) -> Color {
@@ -1599,22 +1592,24 @@ fn accent_color(accent: card_design::Accent) -> Color {
     match accent {
         Accent::Blue => BLUE,
         Accent::Violet => VIOLET,
-        Accent::Pink => Color::from_rgb(0.949, 0.435, 0.753),
+        Accent::Pink => PINK,
         Accent::Teal => Color::from_rgb(0.18, 0.78, 0.78),
         Accent::Grey => Color::from_rgb(0.62, 0.64, 0.68),
+        Accent::Brown => Color::from_rgb(0.70, 0.52, 0.38),
     }
 }
 
 /// A thin bar and "40%".
-fn progress_line<'a>(percent: u8, color: Color) -> El<'a> {
-    let done = u16::from(percent.min(100));
+fn progress_line<'a>(percent: u8, shown: f32, color: Color) -> El<'a> {
+    // The bar eases to the number; the number is always the true one.
+    let done = (shown.clamp(0.0, 100.0) * 10.0).round() as u16;
     let bar = row![
         container(Space::new())
             .width(Length::FillPortion(done))
             .height(z(4.0))
             .style(panel(color, color, 2.0)),
         container(Space::new())
-            .width(Length::FillPortion(100 - done))
+            .width(Length::FillPortion(1000 - done))
             .height(z(4.0)),
     ];
     let bar = container(bar).width(Fill).style(panel(LINE, LINE, 2.0));
@@ -3615,10 +3610,6 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(item, accent));
     }
-    if let Some(percent) = item.design.progress {
-        let color = item.design.accent.map_or(accent, accent_color);
-        body = body.push(progress_line(percent, color));
-    }
     if parts_h(item) > 0.0 {
         body = body.push(parts_view(item));
     }
@@ -3826,6 +3817,7 @@ fn card_popup<'a>(
     project: &'a Project,
     item: &'a Card,
     progress: f32,
+    bar: f32,
     github: Option<&str>,
     talk: &'a [(String, String)],
     cancel_ask: Option<u64>,
@@ -3989,7 +3981,7 @@ fn card_popup<'a>(
     let mut body = column![facts].spacing(16);
     if let Some(percent) = item.design.progress {
         let color = item.design.accent.map_or(accent, accent_color);
-        body = body.push(progress_line(percent, color));
+        body = body.push(progress_line(percent, bar, color));
     }
     if !item.design.note.is_empty() {
         body = body.push(
