@@ -4070,6 +4070,16 @@ impl App {
             }
             Message::FolderTidied(pi, card_id, title, folder, why) => {
                 self.tidying.remove(&folder);
+                // The folder is gone: a worker that waited for it must make
+                // it again (Retry does) before any turn starts in it.
+                if why.is_none()
+                    && let Some(project) = self.state.projects.get_mut(pi)
+                {
+                    for agent in project.agents.iter_mut().filter(|a| a.cwd == folder) {
+                        agent.ready = false;
+                        agent.error = "Its folder was removed. Retry makes it again.".to_owned();
+                    }
+                }
                 let Some(project) = self.state.projects.get_mut(pi) else {
                     return Task::none();
                 };
@@ -9148,6 +9158,36 @@ pub(crate) mod tests {
         app.state.projects[0].cards[0].merged = false;
         let _ = app.update(Message::Retry(id));
         assert!(!app.state.projects[0].agent(id).unwrap().busy);
+    }
+
+    #[test]
+    fn a_message_that_waited_does_not_start_a_turn_in_a_removed_folder() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        app.state.current = Some(0);
+        let (card, id) = {
+            let c = &app.state.projects[0].cards[0];
+            (c.id, c.worker)
+        };
+        app.state.projects[0].agent_mut(id).unwrap().ready = true;
+        let cwd = app.state.projects[0].agent(id).unwrap().cwd.clone();
+        app.tidying.insert(cwd.clone());
+        app.state.projects[0].deliver(id, "lead:web", "hello");
+        let _ = app.after_change(0);
+        assert!(!app.state.projects[0].agent(id).unwrap().busy);
+        // The folder was removed: the waiting message must not run there.
+        let _ = app.update(Message::FolderTidied(
+            0,
+            card,
+            "t".into(),
+            cwd.clone(),
+            None,
+        ));
+        let agent = app.state.projects[0].agent(id).unwrap();
+        assert!(!agent.busy && !agent.inbox.is_empty());
+        assert!(!agent.ready, "the folder has to be made again first");
+        assert!(!agent.error.is_empty(), "and the user is told");
+        assert!(!app.tidying.contains(&cwd));
     }
 
     #[test]
