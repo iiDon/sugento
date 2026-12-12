@@ -4989,6 +4989,12 @@ fn the_board_offset_survives_agent_updates_ticks_and_a_focus_change() {
     let _ = app.update(Message::Tick);
     let at = iced::widget::scrollable::AbsoluteOffset { x: 700.0, y: 90.0 };
     let _ = app.update(Message::BoardScrolled(at));
+    // The window says the same size again (it does this at the start and
+    // on some focus changes): on main this sent the board back to its
+    // resting place.
+    let task = app.update(Message::Resized(size));
+    assert_eq!(task.units(), 0, "no scroll task for a size that did not change");
+    assert_eq!((app.board_x(), app.board_at.y), (700.0, 90.0));
     let chief = app.state.projects[0].chief().expect("a chief").id;
     for event in [
         crate::RunEvent::Delta("working".into()),
@@ -5000,8 +5006,6 @@ fn the_board_offset_survives_agent_updates_ticks_and_a_focus_change() {
         let _ = app.update(Message::Frame);
         draw(&app, size);
     }
-    // The same window size again is no new size.
-    let _ = app.update(Message::Resized(size));
     let _ = app.update(Message::Focus(Some(0)));
     let _ = app.update(Message::Tick);
     assert_eq!((app.board_x(), app.board_at.y), (700.0, 90.0));
@@ -5030,6 +5034,14 @@ fn fit_puts_every_column_inside_the_view_at_any_size() {
                     app.state.board_zoom
                 );
                 assert_eq!(app.board_at, app.home(), "Fit rests the board");
+                // Map and column headers: top and bottom edge inside the view.
+                let (top, bottom, high) = app.board_rows.get();
+                let rest = app.home().y;
+                assert!(
+                    top >= rest && bottom <= rest + high,
+                    "{count} columns, chat {chat}, window {size:?}: rows {top}..{bottom} in {rest}..{}",
+                    rest + high
+                );
             }
         }
     }
@@ -5055,4 +5067,18 @@ fn fit_board_images() {
     shot(&app, "fit-1-before.png");
     let _ = app.update(Message::FitBoard);
     shot(&app, "fit-2-after.png");
+}
+
+#[test]
+fn the_offset_is_pulled_back_when_the_content_shrinks() {
+    let mut app = board_app(4, true);
+    let size = iced::Size::new(1600.0, 900.0);
+    draw(&app, size);
+    let _ = app.update(Message::BoardScrolled(iced::widget::scrollable::AbsoluteOffset {
+        x: 9000.0,
+        y: 0.0,
+    }));
+    draw(&app, size);
+    assert!(app.board_x() <= app.board_max_x.get());
+    assert!(app.board_x() < 9000.0, "the arrows and chips do not use a stale offset");
 }

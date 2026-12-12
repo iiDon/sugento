@@ -1075,6 +1075,13 @@ pub struct App {
     pub edges: std::cell::Cell<(bool, bool)>,
     /// The window size the board last got its resting place for.
     window: Option<iced::Size>,
+    /// The furthest the board view can scroll sideways, as worked out the
+    /// last time it was drawn. iced pulls the real offset back when the
+    /// content shrinks; this keeps our copy true.
+    pub board_max_x: std::cell::Cell<f32>,
+    /// The boards' top and bottom edge and the height of the view, in the
+    /// pixels of the scrolled area, as of the last draw.
+    pub board_rows: std::cell::Cell<(f32, f32, f32)>,
     /// A newer release, once one was found.
     pub update: Option<update::Release>,
     /// True while the update downloads.
@@ -1273,6 +1280,8 @@ impl App {
             fit: std::cell::Cell::new(1.0),
             edges: std::cell::Cell::new((false, false)),
             window: None,
+            board_max_x: std::cell::Cell::new(f32::MAX),
+            board_rows: std::cell::Cell::new((0.0, 0.0, 0.0)),
             usage: Vec::new(),
             update: None,
             updating: false,
@@ -1765,7 +1774,7 @@ impl App {
 
     /// How far the boards are scrolled sideways.
     pub fn board_x(&self) -> f32 {
-        self.board_at.x
+        self.board_at.x.min(self.board_max_x.get()).max(0.0)
     }
 
     /// True while something on the screen moves by the tick: a spinner, a
@@ -2887,18 +2896,26 @@ impl App {
                 }
                 if key != self.view_key {
                     // Another project, or the columns just appeared: the
-                    // board starts at its resting place. A page, a form or
-                    // a focus that came and went only rebuilt the board, so
-                    // it gets its old offset back.
-                    let fresh = match (self.view_key, key) {
-                        (Some(old), Some(new)) => old.0 != new.0 || old.5 != new.5,
-                        _ => true,
+                    // board starts at its resting place. A focus change
+                    // does not move it; coming back from a page, a form or
+                    // the settings gives it its old offset back.
+                    let (fresh, back) = match (self.view_key, key) {
+                        (Some(old), Some(new)) => (
+                            old.0 != new.0 || old.5 != new.5,
+                            // The board was replaced by a page, a form or
+                            // the settings, and is back.
+                            (!old.2 || old.3 || old.4) && new.2 && !new.3 && !new.4,
+                        ),
+                        _ => (true, false),
                     };
                     self.view_key = key;
                     if fresh {
                         self.board_at = self.home();
+                        tasks.push(iced::widget::operation::scroll_to(BOARD, self.home()));
+                    } else if back {
+                        self.board_at.x = self.board_x();
+                        tasks.push(iced::widget::operation::scroll_to(BOARD, self.board_at));
                     }
-                    tasks.push(iced::widget::operation::scroll_to(BOARD, self.board_at));
                 }
                 // A queued task may be free to start, say after a restart or
                 // when the user allows more workers.
