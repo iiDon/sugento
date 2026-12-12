@@ -9549,6 +9549,63 @@ pub(crate) mod tests {
         );
     }
 
+    /// An app with live sessions on and a worker that can start; `others`
+    /// live processes of other agents are open, each busy or idle.
+    fn app_for_the_cap(busy: bool) -> (App, AgentId, Vec<session::Live>) {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        app.state.projects[0].live_session = true;
+        let worker = app.state.projects[0].cards[0].worker;
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let mut open = Vec::new();
+        for (n, ago) in [(900, 400), (901, 300), (902, 200), (903, 100)] {
+            let live = session::tests::started(0);
+            if busy {
+                live.send("slow job", true, None).unwrap();
+            } else {
+                live.pretend_idle(Duration::from_secs(ago));
+            }
+            app.lives.insert((0, n), live.clone());
+            open.push(live);
+        }
+        (app, worker, open)
+    }
+
+    #[test]
+    fn a_fifth_agent_runs_alone_when_four_live_processes_have_a_turn() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker, open) = app_for_the_cap(true);
+        let _ = app.answer(worker, "go");
+        // It started, but without a live process: the four are untouched.
+        assert!(app.turns.contains_key(&(0, worker)));
+        assert_eq!(app.lives.len(), 4);
+        assert!(!app.lives.contains_key(&(0, worker)));
+        assert!(open.iter().all(|live| !live.is_over()));
+        open.iter().for_each(session::Live::halt);
+    }
+
+    #[test]
+    fn a_fifth_agent_takes_the_place_of_the_longest_idle_live_process() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker, open) = app_for_the_cap(false);
+        let _ = app.answer(worker, "go");
+        assert!(app.turns.contains_key(&(0, worker)));
+        assert_eq!(app.lives.len(), 4);
+        assert!(app.lives.contains_key(&(0, worker)));
+        // The one idle longest was closed, not by a Stop; the others stay.
+        assert!(!app.lives.contains_key(&(0, 900)) && open[0].is_over());
+        assert!(open[1..].iter().all(|live| !live.is_over()));
+        assert!(!app.state.projects[0].agent(worker).unwrap().stopped_by_user);
+        app.halt_all();
+    }
+
     #[test]
     fn the_heartbeat_reads_the_live_sessions_tree_for_a_live_turn() {
         let (mut app, id) = resumed_worker();

@@ -115,6 +115,11 @@ fn fake_claude() {
             answer(&mut out, &steer, true);
             continue;
         }
+        if prompt.contains("noecho") {
+            // The steer is taken but never echoed back (as when two are merged).
+            answer(&mut out, &format!("{prompt} + {steer}"), false);
+            continue;
+        }
         // Merged into the running turn: echoed, one answer, one `result`.
         echo_line(&mut out, &steer);
         answer(&mut out, &format!("{prompt} + {steer}"), false);
@@ -726,6 +731,32 @@ fn the_fallback_starts_only_after_the_killed_process_is_gone() {
             seen.load(Ordering::SeqCst),
             "it started before the tree was gone"
         );
+    });
+}
+
+#[test]
+fn a_steer_that_is_never_echoed_ends_the_turn_and_comes_back_once() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_steer_wait(Duration::from_millis(400));
+        live.send("slow noecho", true, None).unwrap();
+        until_busy(&live).await;
+        live.steer("merged away", true).unwrap();
+        let events =
+            tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
+                .await
+                .expect("the turn never ended");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        // Free again, not stuck busy, and the process is idle for the reaper.
+        assert!(live.idle_for().is_some());
+        assert_eq!(live.take_steers(), vec!["merged away".to_owned()]);
+        assert!(live.take_steers().is_empty(), "never twice");
+        let next = texts(&one(&live, "next").await);
+        assert!(next[0].ends_with("next"), "{next:?}");
+        live.halt();
     });
 }
 
