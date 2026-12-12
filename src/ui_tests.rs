@@ -4,7 +4,7 @@
 //! there is no network.
 
 use crate::tests::test_app;
-use crate::{App, Message, demo, model};
+use crate::{App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
 use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
@@ -3488,4 +3488,66 @@ fn a_named_button_keeps_its_ring_when_its_message_changes() {
     .into();
     keys = keys.redraw(swapped);
     assert_eq!(keys.stops().1, None);
+}
+
+#[test]
+fn crossed_sees_a_count_that_was_jumped_over() {
+    // One step at a time it matches the plain remainder check.
+    assert!(crossed(6, 7, 30, 7));
+    assert!(!crossed(7, 8, 30, 7));
+    assert!(crossed(59, 60, 60, 0));
+    // A slow tick of 30 steps still passes each second-level mark once.
+    let hits = (0..10u64)
+        .filter(|n| crossed(n * 30, n * 30 + 30, 30, 7))
+        .count();
+    assert_eq!(hits, 10);
+    let hits = (0..10u64)
+        .filter(|n| crossed(n * 30, n * 30 + 30, 900, 45))
+        .count();
+    assert_eq!(hits, 1);
+    assert!(crossed(870, 900, 900, 0));
+    assert!(crossed(930, 960, 900, 45));
+}
+
+#[test]
+fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
+    // An idle app: after the first moments it ticks once a second, and each
+    // slow tick still counts a second of fast ticks.
+    let mut app = test_app();
+    for _ in 0..5 {
+        let _ = app.update(Message::Tick);
+    }
+    assert!(!app.animating());
+    let before = app.ticks;
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.ticks - before, SLOW_STEPS);
+    assert_eq!(SLOW_TICK, TICK * SLOW_STEPS as u32);
+
+    // Working cards move on the screen: one fast tick at a time.
+    let mut busy = demo_app();
+    busy.demo = false;
+    busy.ticks = 100;
+    assert!(busy.animating());
+    let _ = busy.update(Message::Tick);
+    assert_eq!(busy.ticks, 101);
+}
+
+#[test]
+fn second_level_timers_still_fire_on_slow_ticks() {
+    // The once-a-second check (30 steps, offset 7) must be reached by a
+    // slow tick every time, however the ticks line up.
+    let mut seen = 0;
+    let mut at = 0u64;
+    for _ in 0..120 {
+        if crossed(at, at + SLOW_STEPS, 30, 7) {
+            seen += 1;
+        }
+        at += SLOW_STEPS;
+    }
+    assert_eq!(seen, 120);
+    // The five-minute usage read comes once per 9000 steps (300 s).
+    let reads = (0..300u64)
+        .filter(|n| crossed(n * SLOW_STEPS, (n + 1) * SLOW_STEPS, 9000, 45))
+        .count();
+    assert_eq!(reads, 1);
 }
