@@ -410,6 +410,10 @@ fn in_worktrees(repo: &Path, worktree: &Path) -> bool {
     inside && real
 }
 
+/// Files git ignores (build output, caches) do not block removal, by the
+/// rule fixed for #80: they can be made again, and a worker keeps nothing that
+/// matters in them. `git worktree remove` deletes them with the folder.
+///
 /// Why this worktree may not be removed now: it must be fully pushed (HEAD is
 /// the remote branch) and clean (nothing uncommitted, nothing untracked that
 /// git does not ignore). Checked at the moment of removal. Runs git: never
