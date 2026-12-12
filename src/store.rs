@@ -1,4 +1,4 @@
-﻿//! Saves and loads the app's data as one JSON file in the user's config folder.
+//! Saves and loads the app's data as one JSON file in the user's config folder.
 
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
