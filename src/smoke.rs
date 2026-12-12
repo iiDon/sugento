@@ -98,3 +98,93 @@ pub fn run(args: &[String]) -> Option<i32> {
     }
     Some(code)
 }
+
+/// `sugento --mail-once <write|read> <tell|mail> <folder>`: a headless check
+/// for a hard kill. `write` saves one tell (or one mail) the way the app does
+/// when a message arrives, prints `stored` and then waits to be killed. `read`
+/// is the next start: it loads the folder, finishes what was cut off, saves
+/// and prints how often the message is there. The folder must be one made for
+/// the test; the real data folder is refused. No agent program is started: the
+/// turns the app plans are dropped, and the search path is emptied.
+pub fn mail_once(args: &[String]) -> Option<i32> {
+    use crate::runner::RunEvent;
+    use crate::{App, Message};
+    let at = args.iter().position(|a| a == "--mail-once")?;
+    let (Some(phase), Some(kind), Some(home)) = (
+        args.get(at + 1),
+        args.get(at + 2),
+        args.get(at + 3).map(PathBuf::from),
+    ) else {
+        println!("mail-once: error: give write|read, tell|mail and a folder");
+        return Some(2);
+    };
+    if !home.to_string_lossy().contains("sugento-mail-once")
+        || !home.starts_with(std::env::temp_dir())
+    {
+        println!("mail-once: error: the folder must be a temp folder named sugento-mail-once*");
+        return Some(2);
+    }
+    let _ = std::fs::create_dir_all(&home);
+    // SAFETY: single-threaded start-up, before anything reads them.
+    unsafe {
+        std::env::set_var("SUGENTO_HOME", &home);
+        std::env::set_var("PATH", home.join("no-programs"));
+    }
+    let mut app = App::boot().0;
+    let tell = kind == "tell";
+    if phase == "write" {
+        let mut project = crate::demo::state().projects.remove(0);
+        for agent in &mut project.agents {
+            agent.busy = false;
+            agent.inbox.clear();
+            agent.cwd = Default::default();
+        }
+        let lead = project.lead_of(0)?.id;
+        app.state.projects = vec![project];
+        app.state.current = Some(0);
+        app.state.projects[0].deliver(lead, "user", "go");
+        let _ = app.after_change(0);
+        if tell {
+            let number = app.turns[&(0, lead)].number;
+            let block =
+                "```sugento\n[{\"do\":\"tell\",\"to\":\"chief\",\"text\":\"once-marker\"}]\n```";
+            let _ = app.update(Message::Run(
+                0,
+                lead,
+                number,
+                RunEvent::Text(block.to_owned()),
+            ));
+        } else {
+            app.state.projects[0].deliver(lead, "chief", "once-marker");
+            let _ = app.after_change(0);
+        }
+        println!("stored");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // Waits for the hard kill.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    let _ = app.recover();
+    let _ = app.after_change(0);
+    let project = &app.state.projects[0];
+    let seen = |id: u64| {
+        let agent = project.agent(id).unwrap();
+        let entries = agent
+            .transcript
+            .iter()
+            .filter(|e| e.text == "once-marker")
+            .count();
+        let unsent = agent.unsent.iter().flat_map(|(_, mail)| mail);
+        let waiting = agent.inbox.iter().chain(unsent);
+        let queued = waiting.filter(|m| m.ends_with("once-marker")).count();
+        (entries, queued)
+    };
+    let (who, (entries, queued)) = match tell {
+        true => ("chief", seen(project.chief()?.id)),
+        false => ("lead", seen(project.lead_of(0)?.id)),
+    };
+    println!("seen {who} entries={entries} queued={queued}");
+    Some(0)
+}

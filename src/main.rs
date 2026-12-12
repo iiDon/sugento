@@ -264,6 +264,10 @@ fn main() -> iced::Result {
     if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    #[cfg(debug_assertions)]
+    if let Some(code) = smoke::mail_once(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     update::tidy();
     // `sugento --path` prints where the app looks for git, gh and the
     // coding tools: for finding out why a tool shows as missing.
@@ -8999,6 +9003,36 @@ pub(crate) mod tests {
         let _ = app.pump(0, Some(id));
         assert!(!app.turns.contains_key(&(0, id)));
         assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        let ending = app.ending_of(0, id);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+    }
+
+    #[test]
+    fn mail_from_an_agent_wakes_an_idle_agent_but_never_a_stopped_one() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let id = app.state.projects[0].chief().unwrap().id;
+        let agent = app.state.projects[0].agent_mut(id).unwrap();
+        agent.busy = false;
+        agent.inbox.clear();
+        app.demo = false;
+        // Idle: mail from a lead starts its turn, nobody polls.
+        app.state.projects[0].deliver(id, "lead", "report");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, id)), "mail did not wake it");
+        let _ = app.update(Message::Stop(id));
+        // Stopped by the user: mail from another agent does not lift it.
+        app.state.projects[0].deliver(id, "lead", "more");
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        // The user's own word does.
+        resume::user_wrote(app.state.projects[0].agent_mut(id).unwrap());
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, id)));
+        let _ = app.update(Message::Stop(id));
         let ending = app.ending_of(0, id);
         runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
     }
