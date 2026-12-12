@@ -4224,7 +4224,7 @@ impl App {
     ) -> Task<Message> {
         let steered = steer && self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
         if steered {
-            self.interrupt(pi, id);
+            self.interrupt_for_message(pi, id);
         }
         self.put_held(pi, id, card);
         self.after_change_steering(pi, steered.then_some(id))
@@ -4428,7 +4428,7 @@ impl App {
         // new one starts right away with the message.
         let steered = self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
         if steered {
-            self.interrupt(pi, id);
+            self.interrupt_for_message(pi, id);
         }
         self.deliver_user(pi, id, text);
         if let Some(thread) = thread {
@@ -4668,6 +4668,29 @@ impl App {
             agent.outbox.clear();
             agent.resume.paused_until = 0;
             agent.push(Who::System, why);
+        }
+    }
+
+    /// The user has something new to say to a busy agent. With a live
+    /// process the turn is cut and the process stays: the message then goes
+    /// out as the next turn on it, after the one `result` of the cut turn
+    /// (one message, one turn, one result). Otherwise the turn is stopped.
+    /// Never a Stop: no mark, and a later Stop still wins.
+    fn interrupt_for_message(&mut self, pi: usize, id: AgentId) {
+        let key = (pi, id);
+        let cut = self.turns.contains_key(&key)
+            && self.lives.get(&key).is_some_and(session::Live::interrupt);
+        if !cut {
+            self.interrupt(pi, id);
+            return;
+        }
+        if let Some(turn) = self.turns.remove(&key) {
+            drop(turn.pass);
+            turn.handle.abort();
+        }
+        self.reset_turn(pi, id, "Interrupted to read your message.");
+        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+            outbox::put_back(agent);
         }
     }
 
@@ -9469,6 +9492,59 @@ pub(crate) mod tests {
         assert!(open[1..].iter().all(|live| !live.is_over()));
         assert!(!app.state.projects[0].agent(worker).unwrap().stopped_by_user);
         app.halt_all();
+    }
+
+    #[test]
+    fn a_message_to_a_busy_live_agent_cuts_the_turn_and_keeps_the_process() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let key = (0, id);
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert(key, live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        app.interrupt_for_message(0, id);
+        assert!(!app.turns.contains_key(&key));
+        assert!(app.lives.contains_key(&key) && !live.is_over());
+        let agent = app.state.projects[0].agent(id).unwrap();
+        // Not a Stop: the message that follows may start the agent at once.
+        assert!(!agent.busy && !agent.stopped_by_user && resume::may_start(agent));
+        assert!(
+            agent
+                .transcript
+                .iter()
+                .any(|e| e.text == "Interrupted to read your message.")
+        );
+        app.halt_all();
+    }
+
+    #[test]
+    fn without_a_live_turn_a_message_stops_the_turn_as_before() {
+        let (mut app, id) = resumed_worker();
+        app.interrupt_for_message(0, id);
+        assert!(!app.turns.contains_key(&(0, id)));
+        assert!(!app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        let ending = app.ending_of(0, id);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+    }
+
+    #[test]
+    fn a_user_stop_after_the_cut_kills_the_process_and_nothing_restarts() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, id) = resumed_worker();
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert((0, id), live.clone());
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        app.interrupt_for_message(0, id);
+        app.stop_by_user(0, id);
+        assert!(live.is_over() && app.lives.is_empty());
+        assert!(app.state.projects[0].agent(id).unwrap().stopped_by_user);
+        app.state.projects[0].deliver(id, "lead", "more");
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, id)));
     }
 
     #[test]

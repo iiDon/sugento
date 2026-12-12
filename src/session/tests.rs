@@ -626,6 +626,128 @@ fn the_fallback_starts_only_after_the_killed_process_is_gone() {
     });
 }
 
+#[test]
+fn a_message_that_cut_a_turn_goes_out_as_the_next_turn_on_the_same_process() {
+    runtime().block_on(async {
+        let live = started(0);
+        let first = texts(&one(&live, "hello").await)[0].clone();
+        live.send("slow job", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        // The user's message, as the app starts it right after the cut.
+        let events: Vec<RunEvent> = tokio::time::timeout(
+            Duration::from_secs(20),
+            turn(
+                live.clone(),
+                request("the new message"),
+                true,
+                None,
+                Tree::default(),
+                Vec::new(),
+            )
+            .collect(),
+        )
+        .await
+        .unwrap();
+        // One message, one turn, one result; the cut turn's result is not it.
+        let said = texts(&events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].ends_with("the new message"), "{said:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RunEvent::Finished { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        // The same process all along.
+        let pid = |t: &str| t.split_whitespace().nth(1).unwrap().to_owned();
+        assert_eq!(pid(&first), pid(&said[0]));
+        live.halt();
+    });
+}
+
+#[test]
+fn a_cut_with_no_result_sends_the_message_on_a_fresh_run_not_a_stop() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_millis(300));
+        live.send("slow mute", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let events: Vec<RunEvent> = tokio::time::timeout(
+            Duration::from_secs(20),
+            turn_with(
+                live.clone(),
+                request("the new message"),
+                true,
+                None,
+                Tree::default(),
+                Vec::new(),
+                move |_, _| {
+                    flag.store(true, Ordering::SeqCst);
+                    Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+                },
+            )
+            .collect(),
+        )
+        .await
+        .expect("the next turn hung");
+        assert!(ran.load(Ordering::SeqCst), "the message was not sent on");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        assert!(live.is_over());
+    });
+}
+
+#[test]
+fn a_stop_while_the_message_waits_for_the_cut_wins() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_secs(30));
+        live.send("slow mute", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let stream = turn_with(
+            live.clone(),
+            request("the new message"),
+            true,
+            None,
+            Tree::default(),
+            Vec::new(),
+            move |_, _| {
+                flag.store(true, Ordering::SeqCst);
+                Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+            },
+        );
+        let waiting = tokio::spawn(stream.collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        live.halt();
+        let events = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: Some(e) }) if e == "Stopped."
+        ));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "something started after the Stop"
+        );
+    });
+}
+
 /// A server and a live session that holds one token for its whole life.
 pub(crate) mod token {
     use super::*;

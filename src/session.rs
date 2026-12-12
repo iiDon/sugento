@@ -79,6 +79,8 @@ struct Shared {
     cut: AtomicBool,
     /// Counts the Interrupts, for their request ids and the time limit.
     interrupts: AtomicU64,
+    /// The process was closed because an Interrupt got no `result` in time.
+    timed_out: AtomicBool,
     /// How long an Interrupt may wait for its `result` before the process is
     /// closed.
     cut_wait: Mutex<Duration>,
@@ -126,6 +128,7 @@ impl Live {
             dead: AtomicBool::new(false),
             cut: AtomicBool::new(false),
             interrupts: AtomicU64::new(0),
+            timed_out: AtomicBool::new(false),
             cut_wait: Mutex::new(CUT_WAIT),
             last: Mutex::new(Instant::now()),
             files: Mutex::new(None),
@@ -201,6 +204,15 @@ impl Live {
         *lock(&self.0.last) = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
     }
 
+    /// Waits until the cut turn's `result` has come (or the process was
+    /// closed for want of it). True when the process can take the next message.
+    async fn settled(&self) -> bool {
+        while self.0.cut.load(Ordering::SeqCst) && !self.is_over() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        !self.0.timed_out.load(Ordering::SeqCst)
+    }
+
     /// For tests: a shorter wait for the `result` of an Interrupt.
     #[cfg(test)]
     pub(crate) fn set_cut_wait(&self, wait: Duration) {
@@ -255,6 +267,7 @@ impl Live {
                 {
                     // No answer: the process is closed, and the next message
                     // starts a new one that resumes the chat.
+                    live.0.timed_out.store(true, Ordering::SeqCst);
                     live.close();
                 }
             });
@@ -487,11 +500,19 @@ fn turn_with(
                 }));
             return none;
         }
-        let sent = match live.ready(&request).await {
-            Ok(()) => live.send(&request.prompt, allowed, bind.clone()),
-            // A Stop during the start is a Stop: nothing else starts.
-            Err(_) if live.is_halted() => Err(Refused::Stopped),
-            Err(_) => Err(Refused::Closed),
+        // A message that cut a running turn goes out after that turn's one
+        // `result`. If it never comes, the process is closed and the message
+        // runs on the per-turn runner, which resumes the chat.
+        let sent = if !live.settled().await {
+            live.unbind();
+            Err(Refused::Closed)
+        } else {
+            match live.ready(&request).await {
+                Ok(()) => live.send(&request.prompt, allowed, bind.clone()),
+                // A Stop during the start is a Stop: nothing else starts.
+                Err(_) if live.is_halted() => Err(Refused::Stopped),
+                Err(_) => Err(Refused::Closed),
+            }
         };
         let boxed: Pin<Box<dyn Stream<Item = RunEvent> + Send>> = match sent {
             Ok(()) => {
