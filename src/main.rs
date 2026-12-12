@@ -3254,6 +3254,10 @@ impl App {
                 Task::none()
             }
             Message::SelectAgent(id) => {
+                // A quote belongs to the chat it was made in.
+                if self.selected != Some(id) {
+                    self.quote = None;
+                }
                 self.selected = Some(id);
                 // Bring the chat into view if it was tucked away.
                 self.state.chat_open = true;
@@ -3261,6 +3265,9 @@ impl App {
             }
             Message::OpenThread(thread) => {
                 let before = std::mem::replace(&mut self.thread, thread);
+                if before != thread {
+                    self.quote = None;
+                }
                 self.thread_project = self.project().map_or(0, |p| p.key);
                 let current = self.state.current;
                 if let Some(project) = current.and_then(|at| self.state.projects.get_mut(at)) {

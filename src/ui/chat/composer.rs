@@ -128,19 +128,18 @@ fn quote_chip<'a>(words: &str) -> El<'a> {
         .padding(0)
         .style(ghost(true))
         .on_press(Message::RemoveQuote);
-    let bar = container(space().width(3).height(Fill)).style(panel(
-        crate::style::BLUE.scale_alpha(0.7),
-        Color::TRANSPARENT,
-        2.0,
-    ));
+    let cut = crate::quote::is_cut(words);
     container(
         row![
-            bar,
+            super::message::bar(),
             text(super::message::excerpt(words))
                 .size(12)
                 .color(MUTED)
                 .width(Fill)
                 .shaping(text::Shaping::Advanced),
+            text(if cut { "cut when sent" } else { "" })
+                .size(11)
+                .color(ORANGE),
             remove,
         ]
         .spacing(8)
@@ -164,7 +163,13 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
                 .style(ghost(true))
                 .on_press(Message::Held(agent.id, held.id, what))
         };
-        let preview = held.text.lines().next().unwrap_or("");
+        // A quote on top is not shown as raw `> ` lines.
+        let (quote, rest) = crate::quote::split_quote(&held.text);
+        let preview = match (rest.lines().next(), &quote) {
+            (Some(line), _) => line.to_owned(),
+            (None, Some(words)) => words.lines().next().unwrap_or("").to_owned(),
+            (None, None) => String::new(),
+        };
         let count = held.images.len();
         let mut line = row![text(preview).size(13).color(TEXT).width(Fill)].spacing(6);
         if count > 0 {

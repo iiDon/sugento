@@ -172,16 +172,19 @@ fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>) -> El<'a> {
             .color(MUTED)
             .shaping(text::Shaping::Advanced),
     );
-    let bar = container(Space::new().width(3).height(Fill)).style(panel(
-        BLUE.scale_alpha(0.7),
-        Color::TRANSPARENT,
-        2.0,
-    ));
+    let bar = bar();
     button(row![bar, said].spacing(8).height(iced::Shrink))
         .width(Fill)
         .padding([5, 8])
         .style(ghost(true))
         .on_press_maybe(target.map(|key| Message::Chat(Event::Jump(key))))
+        .into()
+}
+
+/// The blue bar at the side of a quote.
+pub fn bar<'a>() -> El<'a> {
+    container(Space::new().width(3).height(Fill))
+        .style(panel(BLUE.scale_alpha(0.7), Color::TRANSPARENT, 2.0))
         .into()
 }
 
@@ -200,11 +203,7 @@ fn copy_and_quote<'a>(words: &str) -> El<'a> {
 
 /// The quote inside a message the user sent: a bar and the start of the words.
 fn sent_strip<'a>(words: &str) -> El<'a> {
-    let bar = container(Space::new().width(3).height(Fill)).style(panel(
-        BLUE.scale_alpha(0.7),
-        Color::TRANSPARENT,
-        2.0,
-    ));
+    let bar = bar();
     row![
         bar,
         text(excerpt(words))

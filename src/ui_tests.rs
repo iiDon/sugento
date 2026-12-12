@@ -2928,3 +2928,54 @@ fn the_quote_chip_is_removed_by_its_button() {
     let _ = app.update(Message::RemoveQuote);
     assert_eq!(app.quote, None);
 }
+
+#[test]
+fn a_quote_does_not_follow_the_user_to_another_chat() {
+    let mut app = demo_app();
+    let (one, two) = (
+        app.state.projects[0].agents[0].id,
+        app.state.projects[0].agents[1].id,
+    );
+    app.selected = Some(one);
+    let _ = app.update(Message::QuoteWords("from the first chat".to_owned()));
+    let _ = app.update(Message::SelectAgent(two));
+    assert_eq!(app.quote, None);
+    app.input = "Hello".to_owned();
+    let _ = app.update(Message::Send);
+    let sent = app.state.projects[0].agents[1]
+        .transcript
+        .iter()
+        .rev()
+        .find(|e| e.who == model::Who::User)
+        .expect("the sent message")
+        .text
+        .clone();
+    assert_eq!(sent, "Hello");
+    // Another thread of the same chat clears it too.
+    let _ = app.update(Message::QuoteWords("x".to_owned()));
+    let _ = app.update(Message::OpenThread(model::Thread::Card(1)));
+    assert_eq!(app.quote, None);
+}
+
+#[test]
+fn a_queued_message_keeps_its_quote_and_shows_no_raw_signs() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.state.projects[0].agents[1].busy = true;
+    app.selected = Some(lead);
+    let _ = app.update(Message::QuoteWords("old words".to_owned()));
+    app.input = "later".to_owned();
+    let _ = app.update(Message::Hold);
+    assert_eq!(app.quote, None);
+    let held = &app.state.projects[0].agents[1].held;
+    assert_eq!(held.last().unwrap().text, "> old words\n\nlater");
+    let size = iced::Size::new(1024.0, 768.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    screen.find("later").expect("the preview shows the words");
+    screen
+        .find(|c: Candidate<'_>| match c {
+            Candidate::Text { content, .. } => content.starts_with("> ").then_some(()),
+            _ => None,
+        })
+        .expect_err("no raw quote signs");
+}
