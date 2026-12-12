@@ -65,11 +65,79 @@ pub async fn add_worktree(repo: PathBuf, worktree: PathBuf, branch: String) -> R
             .map_err(|second| format!("{first}\n{second}"))?;
     }
     if let Err(error) = run_git(&worktree, &["reset", "--hard", "-q"]).await {
-        // Do not leave an empty folder that the next start takes for done.
-        let _ = run_git(&repo, &["worktree", "remove", "--force", &path]).await;
-        return Err(error);
+        let kept = discard_new_worktree(&repo, &worktree).await;
+        return Err(match kept {
+            Some(line) => format!("{error}\n{line}"),
+            None => error,
+        });
     }
     Ok(())
+}
+
+/// Takes away a worktree this call just made (no files in it yet). When git
+/// itself is refused (a repo whose config cannot be read), what is left is
+/// cleaned by hand, but only a folder that holds nothing: inside the app's
+/// worktrees folder, not a link, and empty apart from git's own `.git` pointer
+/// file. Work in a folder always blocks removal. `Some(line)` says what was
+/// kept and why; the stale entry git keeps is dropped by the `worktree remove`
+/// at the start of the next `add_worktree`.
+async fn discard_new_worktree(repo: &Path, worktree: &Path) -> Option<String> {
+    let path = worktree.to_string_lossy().into_owned();
+    let _ = run_git(repo, &["worktree", "remove", "--force", &path]).await;
+    if !worktree.exists() {
+        return None;
+    }
+    let kept = match remove_if_empty(repo, worktree) {
+        Ok(()) => return None,
+        Err(why) => format!("The new folder {} was kept: {why}.", worktree.display()),
+    };
+    eprintln!("sugento: {kept}");
+    Some(kept)
+}
+
+fn remove_if_empty(repo: &Path, worktree: &Path) -> Result<(), String> {
+    let root = repo.parent().map(|dir| dir.join(".sugento-worktrees"));
+    let inside = match (root.and_then(|r| r.canonicalize().ok()), worktree.parent()) {
+        (Some(root), Some(parent)) => parent.canonicalize().is_ok_and(|p| p == root),
+        _ => false,
+    };
+    if !inside {
+        return Err("it is not in the worktrees folder".to_owned());
+    }
+    let meta = std::fs::symlink_metadata(worktree).map_err(|error| error.to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse(&meta) {
+        return Err("it is a link, not a folder".to_owned());
+    }
+    let mut pointer = None;
+    for entry in std::fs::read_dir(worktree).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let own = entry.file_name() == ".git"
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.is_file() && !is_reparse(&m));
+        if !own {
+            return Err("it holds files".to_owned());
+        }
+        pointer = Some(entry.path());
+    }
+    if let Some(file) = pointer {
+        std::fs::remove_file(file).map_err(|error| error.to_string())?;
+    }
+    // Never `remove_dir_all`: this fails if anything appeared meanwhile.
+    std::fs::remove_dir(worktree).map_err(|error| error.to_string())
+}
+
+fn is_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// The recent pull requests of the repo.
@@ -156,6 +224,60 @@ fn merge_args<'a>(number: &'a str, head: Option<&'a str>) -> Vec<&'a str> {
 mod tests {
     use super::*;
     use crate::model::Kind;
+
+    fn discard_setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("sugento-gh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, tree) = (
+            dir.join("not-a-repo"),
+            dir.join(".sugento-worktrees").join("t"),
+        );
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        (dir, repo, tree)
+    }
+
+    fn discard(repo: &Path, tree: &Path) -> Option<String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(discard_new_worktree(repo, tree))
+    }
+
+    /// Git cannot take the folder away (here: the repo is no repo at all): an
+    /// empty folder, with only git's `.git` pointer, is removed by hand.
+    #[test]
+    fn a_failed_fill_leaves_no_empty_worktree_even_when_git_refuses() {
+        let (dir, repo, tree) = discard_setup("empty");
+        std::fs::write(tree.join(".git"), "gitdir: nowhere").unwrap();
+        assert_eq!(discard(&repo, &tree), None);
+        assert!(!tree.exists(), "an empty worktree was left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Work in the folder always blocks removal, and a line says so.
+    #[test]
+    fn a_worktree_with_files_is_never_deleted_by_the_cleanup() {
+        let (dir, repo, tree) = discard_setup("files");
+        std::fs::write(tree.join(".git"), "gitdir: nowhere").unwrap();
+        std::fs::write(tree.join("work.txt"), "precious").unwrap();
+        let line = discard(&repo, &tree).expect("a line about the kept folder");
+        assert!(line.contains("kept"), "{line}");
+        assert!(tree.join("work.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder outside the app's worktrees folder is left alone, even empty.
+    #[test]
+    fn a_folder_outside_the_worktrees_folder_is_left_alone() {
+        let (dir, repo, _) = discard_setup("outside");
+        let other = dir.join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(discard(&repo, &other).is_some());
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_merge_after_a_review_is_pinned_to_its_commit() {
