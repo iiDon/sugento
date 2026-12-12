@@ -1,63 +1,111 @@
 //! A message written but not yet delivered survives a HARD kill of the app
-//! (the process is killed, nothing closes cleanly) and arrives once after the
-//! next start: not zero times, not twice. Uses the debug-only `--mail-once`
-//! switch (src/smoke.rs) with a temp data folder and no agent program. Debug
-//! builds only: the switch does not exist in a release build.
+//! (the process is killed, nothing closes cleanly) and arrives exactly once
+//! after the next start: not zero times, not twice. Uses the debug-only
+//! `--mail-once` switch (src/smoke.rs) with a temp data folder and no agent
+//! program. Debug builds only: the switch does not exist in a release build.
+//!
+//! Two kill points. `write-stored`: the action is saved, nothing is carried
+//! out yet. `write-applied`: the action was carried out and cleared. Taking
+//! the action out, carrying it out and saving it are one save, so there is no
+//! disk state in between: the file holds either the first or the second.
 
 #![cfg(debug_assertions)]
 
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
-fn run(phase: &str, kind: &str, home: &std::path::Path) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_sugento"))
-        .args(["--mail-once", phase, kind])
-        .arg(home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+/// A child that is killed when this goes away, also after a failed assert.
+struct Guard(Child);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
-fn read_line(child: &mut std::process::Child) -> String {
-    let mut line = String::new();
-    BufReader::new(child.stdout.as_mut().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    line.trim().to_owned()
+fn run(phase: &str, kind: &str, home: &std::path::Path) -> Guard {
+    Guard(
+        Command::new(env!("CARGO_BIN_EXE_sugento"))
+            .args(["--mail-once", phase, kind])
+            .arg(home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
 }
 
-fn once_after_a_hard_kill(kind: &str, who: &str) {
-    let home =
-        std::env::temp_dir().join(format!("sugento-mail-once-{kind}-{}", std::process::id()));
+/// The first line the child prints; fails after a minute instead of hanging.
+fn read_line(child: &mut Guard) -> String {
+    let out = child.0.stdout.take().unwrap();
+    let (send, got) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(out).read_line(&mut line);
+        let _ = send.send(line.trim().to_owned());
+    });
+    got.recv_timeout(Duration::from_secs(60))
+        .expect("no line from the app in 60 seconds")
+}
+
+fn once_after_a_hard_kill(kind: &str, phase: &str) {
+    let home = std::env::temp_dir().join(format!(
+        "sugento-mail-once-{kind}-{phase}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&home);
-    let mut writer = run("write", kind, &home);
+    let mut writer = run(phase, kind, &home);
     assert_eq!(read_line(&mut writer), "stored");
     // The process dies here, with no clean close.
-    writer.kill().unwrap();
-    writer.wait().unwrap();
-    // Each start finishes the cut-off work; a later start adds nothing.
+    writer.0.kill().unwrap();
+    writer.0.wait().unwrap();
+    // Every start finds the message exactly once: a lost one fails here too.
+    // Handed to the agent so far. At each start the message is in the chat once,
+    // and waiting or handed over exactly once in total: never lost, never twice.
+    let mut handed = 0;
     for start in 1..=3 {
         let mut reader = run("read", kind, &home);
         let line = read_line(&mut reader);
-        assert!(reader.wait().unwrap().success());
-        // `entries`: written in the chat once. `queued`: waiting to be read
-        // at most once (zero when the first start already handed it over).
-        let expected = format!("seen {who} entries=1 queued=");
-        assert!(line.starts_with(&expected), "start {start}: {line}");
-        let queued: u32 = line[expected.len()..].parse().unwrap();
-        assert!(queued <= 1, "start {start}: {line}");
+        assert!(reader.0.wait().unwrap().success());
+        let [entries, waiting, now, _left] = numbers(&line)[..] else {
+            panic!("{kind} {phase} start {start}: {line}");
+        };
+        let at = format!("{kind} {phase} start {start}: {line}");
+        assert_eq!(entries, 1, "{at}");
+        assert_eq!(waiting + handed, 1, "{at}");
+        handed += now;
     }
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn a_tell_survives_a_hard_kill_and_arrives_once() {
-    once_after_a_hard_kill("tell", "chief");
+fn a_tell_cut_before_it_was_carried_out_arrives_once() {
+    once_after_a_hard_kill("tell", "write-stored");
 }
 
 #[test]
-fn mail_survives_a_hard_kill_and_arrives_once() {
-    once_after_a_hard_kill("mail", "lead");
+fn a_tell_cut_after_it_was_carried_out_arrives_once() {
+    once_after_a_hard_kill("tell", "write-applied");
+}
+
+#[test]
+fn mail_cut_before_it_was_carried_out_arrives_once() {
+    once_after_a_hard_kill("mail", "write-stored");
+}
+
+#[test]
+fn mail_cut_after_it_was_carried_out_arrives_once() {
+    once_after_a_hard_kill("mail", "write-applied");
+}
+
+/// The numbers a start printed: `seen entries=E in_prompt=P handed=H queued=Q`.
+fn numbers(line: &str) -> Vec<u32> {
+    line.split_whitespace()
+        .skip(1)
+        .map(|part| part.split('=').nth(1).unwrap().parse().unwrap())
+        .collect()
 }

@@ -15,7 +15,16 @@ pub fn run(args: &[String]) -> Option<i32> {
     };
     let home = std::env::temp_dir().join(format!("sugento-check-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&home);
-    // SAFETY: single-threaded start-up, before anything reads it.
+    // SAFETY: single-threaded start-up, before anything reads them.
+    unsafe {
+        std::env::set_var("SUGENTO_HOME", &home);
+        std::env::set_var("PATH", home.join("no-programs"));
+    }
+    // Never the real data folder, whatever happens above.
+    if crate::store::folder().as_deref() != Some(home.as_path()) {
+        println!("mail-once: error: the data folder is not the test folder");
+        return Some(2);
+    }
     unsafe { std::env::set_var("SUGENTO_HOME", &home) };
     let worktree = home.join("worktree");
     // A name of its own, so a branch of the user is never touched. The test
@@ -115,7 +124,7 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
         args.get(at + 2),
         args.get(at + 3).map(PathBuf::from),
     ) else {
-        println!("mail-once: error: give write|read, tell|mail and a folder");
+        println!("mail-once: error: give write-stored|write-applied|read, tell|mail and a folder");
         return Some(2);
     };
     if !home.to_string_lossy().contains("sugento-mail-once")
@@ -130,9 +139,17 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
         std::env::set_var("SUGENTO_HOME", &home);
         std::env::set_var("PATH", home.join("no-programs"));
     }
+    // Never the real data folder, whatever happens above.
+    if crate::store::folder().as_deref() != Some(home.as_path()) {
+        println!("mail-once: error: the data folder is not the test folder");
+        return Some(2);
+    }
     let mut app = App::boot().0;
+    // `tell`: a lead tells the orchestrator. `mail`: the orchestrator tells the
+    // lead. Both go through the sender's outbox, like every action.
     let tell = kind == "tell";
-    if phase == "write" {
+    let marker = "once-marker";
+    if phase.starts_with("write") {
         let mut project = crate::demo::state().projects.remove(0);
         for agent in &mut project.agents {
             agent.busy = false;
@@ -140,25 +157,31 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
             agent.cwd = Default::default();
         }
         let lead = project.lead_of(0)?.id;
+        let chief = project.chief()?.id;
+        let (from, to) = if tell { (lead, chief) } else { (chief, lead) };
+        let to_name = project.agent(to)?.name.clone();
         app.state.projects = vec![project];
         app.state.current = Some(0);
-        app.state.projects[0].deliver(lead, "user", "go");
+        app.state.projects[0].deliver(from, "user", "go");
         let _ = app.after_change(0);
-        if tell {
-            let number = app.turns[&(0, lead)].number;
-            let block =
-                "```sugento\n[{\"do\":\"tell\",\"to\":\"chief\",\"text\":\"once-marker\"}]\n```";
+        let number = app.turns[&(0, from)].number;
+        let block = format!(
+            "```sugento\n[{{\"do\":\"tell\",\"to\":\"{to_name}\",\"text\":\"{marker}\"}}]\n```"
+        );
+        // The block is read: the action is saved, not yet carried out.
+        let _ = app.update(Message::Run(0, from, number, RunEvent::Text(block)));
+        if phase == "write-applied" {
+            // The turn ends: the action is carried out and cleared in one save.
             let _ = app.update(Message::Run(
                 0,
-                lead,
+                from,
                 number,
-                RunEvent::Text(block.to_owned()),
+                RunEvent::Finished { error: None },
             ));
-        } else {
-            app.state.projects[0].deliver(lead, "chief", "once-marker");
-            let _ = app.after_change(0);
         }
-        println!("stored");
+        let on_disk =
+            std::fs::read_to_string(home.join("state.json")).is_ok_and(|t| t.contains(marker));
+        println!("{}", if on_disk { "stored" } else { "NOT ON DISK" });
         use std::io::Write;
         let _ = std::io::stdout().flush();
         // Waits for the hard kill.
@@ -166,25 +189,51 @@ pub fn mail_once(args: &[String]) -> Option<i32> {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
     }
-    let _ = app.recover();
+    let _ = app.restart_cut_turns();
     let _ = app.after_change(0);
-    let project = &app.state.projects[0];
-    let seen = |id: u64| {
-        let agent = project.agent(id).unwrap();
-        let entries = agent
+    let receiver_id = {
+        let project = &app.state.projects[0];
+        if tell {
+            project.chief()?.id
+        } else {
+            project.lead_of(0)?.id
+        }
+    };
+    let count = |app: &App| {
+        let receiver = app.state.projects[0].agent(receiver_id).unwrap();
+        let entries = receiver
             .transcript
             .iter()
-            .filter(|e| e.text == "once-marker")
+            .filter(|e| e.text == marker)
             .count();
-        let unsent = agent.unsent.iter().flat_map(|(_, mail)| mail);
-        let waiting = agent.inbox.iter().chain(unsent);
-        let queued = waiting.filter(|m| m.ends_with("once-marker")).count();
-        (entries, queued)
+        let unsent = receiver.unsent.iter().flat_map(|(_, mail)| mail);
+        let waiting = receiver.inbox.iter().chain(unsent);
+        (entries, waiting.filter(|m| m.ends_with(marker)).count())
     };
-    let (who, (entries, queued)) = match tell {
-        true => ("chief", seen(project.chief()?.id)),
-        false => ("lead", seen(project.lead_of(0)?.id)),
-    };
-    println!("seen {who} entries={entries} queued={queued}");
+    // The fake agent: if a turn was planned for the receiver, its prompt holds
+    // `unsent`; the tool answers at once, so the prompt is handed over.
+    let (entries, in_prompt) = count(&app);
+    let mut handed = 0;
+    if let Some(turn) = app.turns.get(&(0, receiver_id)) {
+        let number = turn.number;
+        let held = app.state.projects[0]
+            .agent(receiver_id)
+            .unwrap()
+            .unsent
+            .clone();
+        handed = held
+            .iter()
+            .flat_map(|(_, mail)| mail)
+            .filter(|m| m.ends_with(marker))
+            .count();
+        let _ = app.update(Message::Run(
+            0,
+            receiver_id,
+            number,
+            RunEvent::Session("fake".to_owned()),
+        ));
+    }
+    let (entries, queued) = count(&app);
+    println!("seen entries={entries} in_prompt={in_prompt} handed={handed} queued={queued}");
     Some(0)
 }
