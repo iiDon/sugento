@@ -1088,9 +1088,7 @@ pub(crate) mod token {
     fn a_call_after_a_stop_is_refused_and_the_files_are_gone() {
         runtime().block_on(async {
             let f = fixture("stop", 0);
-            f.live
-                .send("slow", true, Some((owner(1), role())))
-                .unwrap();
+            f.live.send("slow", true, Some((owner(1), role()))).unwrap();
             assert_eq!(who(&f), Some(1));
             f.live.halt();
             assert_eq!(who(&f), None);
