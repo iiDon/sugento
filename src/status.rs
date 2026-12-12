@@ -145,12 +145,6 @@ pub fn derive(facts: &Facts) -> State {
             until: facts.paused_until,
         };
     }
-    // Never after the user's Stop, which has its own state.
-    if !stopped && facts.lost && facts.task {
-        return State::Lost {
-            boss: facts.boss.to_owned(),
-        };
-    }
     let waiting = |step: &str| State::Working {
         step: step.to_owned(),
         quiet: None,
@@ -177,6 +171,12 @@ pub fn derive(facts: &Facts) -> State {
             return waiting("Looking for the pull request");
         }
         return State::Done { ready: false };
+    }
+    // Below error, setup, queue, pull request and done: they say more.
+    if !stopped && facts.lost && facts.task {
+        return State::Lost {
+            boss: facts.boss.to_owned(),
+        };
     }
     let waits_for = || State::WaitingFor {
         name: facts.boss.to_owned(),
@@ -791,6 +791,38 @@ mod tests {
 
     fn stopped() -> State {
         State::StoppedEarly("It ended without saying it finished.".into())
+    }
+
+    #[test]
+    fn lost_says_less_than_a_failure_a_pull_request_or_a_stop() {
+        let lost = Facts {
+            lost: true,
+            boss: "web",
+            ..task()
+        };
+        assert!(matches!(derive(&lost), State::Lost { .. }));
+        let open = pr(|_| {});
+        let with_pr = Facts {
+            pr: Some(&open),
+            ..lost
+        };
+        assert!(matches!(derive(&with_pr), State::Done { ready: true }));
+        let with_error = Facts {
+            error: Some("boom"),
+            ..lost
+        };
+        assert!(matches!(derive(&with_error), State::Failed(_)));
+        let done = Facts {
+            done: true,
+            done_at: 0,
+            ..lost
+        };
+        assert!(matches!(derive(&done), State::Done { .. }));
+        let stopped = Facts {
+            stopped_by_user: true,
+            ..lost
+        };
+        assert_eq!(derive(&stopped), State::StoppedByUser);
     }
 
     #[test]

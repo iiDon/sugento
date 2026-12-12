@@ -73,6 +73,10 @@ pub struct Resume {
     /// Quiet after every reminder: its lead was told once. Ends when it
     /// starts a turn or the user writes. Never starts anything itself.
     pub lost: bool,
+    /// Its lead was told it is lost. Only the user writing to it, or the
+    /// card moving on (pull request, finished), clears this, so the lead
+    /// hears of it once per episode.
+    pub told: bool,
     /// Limits in a row that gave no reset time.
     pub tries: u32,
     /// Paused by a limit and no turn has gone well since.
@@ -114,6 +118,7 @@ pub fn user_wrote(agent: &mut Agent) {
     agent.resume.paused_until = 0;
     agent.resume.nudges = 0;
     agent.resume.lost = false;
+    agent.resume.told = false;
     agent.resume.tries = 0;
     agent.resume.restarts = 0;
     agent.resume.resent = false;
@@ -573,13 +578,18 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
                     // Never push on a worker that asked the user something.
                     && (!card.needs_user || agent.resume.failed)
             });
+        // The card moved on: the next quiet spell is a new episode.
+        if !unfinished {
+            agent.resume.lost = false;
+            agent.resume.told = false;
+        }
         let spent = agent.resume.nudges >= MAX_NUDGES;
         // Every reminder went unanswered: one more quiet spell and it is
         // lost. An agent that gave up (it has an error) already told its lead.
         let losing = agent.ready
             && unfinished
             && spent
-            && !agent.resume.lost
+            && !agent.resume.told
             && agent.inbox.is_empty()
             && agent.error.is_empty();
         let has_work = agent.ready && (!agent.inbox.is_empty() || (unfinished && !spent));
@@ -592,6 +602,7 @@ fn tick(project: &mut Project, now: u64, offset: i64) -> bool {
             if losing && !has_work {
                 // Nothing is started: only the card and the lead are told.
                 agent.resume.lost = true;
+                agent.resume.told = true;
                 lose.push(agent.id);
                 relabel = true;
                 continue;
@@ -1341,5 +1352,85 @@ mod tests {
         agent.resume.lost = true;
         user_wrote(agent);
         assert!(!agent.resume.lost);
+    }
+
+    /// A worker whose reminders are used up, ready to be lost.
+    fn spent_worker() -> (Project, AgentId, u64) {
+        let (mut project, id, card) = working();
+        project.agent_mut(id).unwrap().ready = true;
+        let lead = project.parent_of(id).unwrap();
+        project.agent_mut(lead).unwrap().inbox.clear();
+        quiet_rounds(&mut project, id, MAX_NUDGES);
+        (project, id, card)
+    }
+
+    #[test]
+    fn lost_then_a_turn_then_quiet_again_tells_the_lead_no_second_time() {
+        let (mut project, id, _) = spent_worker();
+        quiet_rounds(&mut project, id, MAX_NUDGES + 1);
+        assert!(project.agent(id).unwrap().resume.lost);
+        // Somebody else wakes it; it runs, then goes quiet again.
+        started(&mut project, id, &[], &["[from lead] hi".to_owned()]);
+        assert!(!project.agent(id).unwrap().resume.lost);
+        quiet_rounds(&mut project, id, MAX_NUDGES + 3);
+        let agent = project.agent(id).unwrap();
+        assert!(!agent.resume.lost, "not marked again");
+        assert!(agent.inbox.is_empty());
+        assert_eq!(lead_mail(&project, id), 1);
+        // The user writing starts a new episode.
+        user_wrote(project.agent_mut(id).unwrap());
+        quiet_rounds(&mut project, id, 2 * MAX_NUDGES + 2);
+        assert!(project.agent(id).unwrap().resume.lost);
+        assert_eq!(lead_mail(&project, id), 2);
+    }
+
+    #[test]
+    fn lost_and_told_are_saved() {
+        let (mut project, id, _) = spent_worker();
+        quiet_rounds(&mut project, id, MAX_NUDGES + 1);
+        let json = serde_json::to_string(&project.agent(id).unwrap().resume).unwrap();
+        let back: Resume = serde_json::from_str(&json).unwrap();
+        assert!(back.lost && back.told && back.nudges == MAX_NUDGES);
+    }
+
+    #[test]
+    fn cards_waiting_on_the_user_or_merged_are_never_lost() {
+        for merged in [false, true] {
+            let (mut project, id, card) = spent_worker();
+            let item = project.cards.iter_mut().find(|c| c.id == card).unwrap();
+            if merged {
+                item.merged = true;
+            } else {
+                item.needs_user = true;
+            }
+            quiet_rounds(&mut project, id, MAX_NUDGES + 3);
+            let agent = project.agent(id).unwrap();
+            assert!(!agent.resume.lost && !agent.resume.told);
+            assert_eq!(lead_mail(&project, id), 0);
+        }
+    }
+
+    #[test]
+    fn a_worker_with_no_lead_is_lost_and_nobody_is_told() {
+        let (mut project, id, _) = spent_worker();
+        let lead = project.parent_of(id).unwrap();
+        project.agents.retain(|a| a.id != lead);
+        assert!(project.parent_of(id).is_none());
+        quiet_rounds(&mut project, id, MAX_NUDGES + 1);
+        assert!(project.agent(id).unwrap().resume.lost);
+    }
+
+    #[test]
+    fn a_retry_after_giving_up_gets_its_reminders_again() {
+        let (mut project, id, _) = working();
+        project.agent_mut(id).unwrap().ready = true;
+        give_up(&mut project, id);
+        quiet_rounds(&mut project, id, 3);
+        assert!(!project.agent(id).unwrap().resume.lost);
+        // Retry is a message from the user.
+        user_wrote(project.agent_mut(id).unwrap());
+        project.agent_mut(id).unwrap().error.clear();
+        quiet_rounds(&mut project, id, 1);
+        assert_eq!(project.agent(id).unwrap().resume.nudges, 1);
     }
 }
