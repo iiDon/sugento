@@ -2,11 +2,10 @@
 
 use std::time::{Duration, Instant};
 
+use crate::focus::button;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text_editor::Action;
-use iced::widget::{
-    Column, Space, button, column, container, row, scrollable, sensor, stack, text,
-};
+use iced::widget::{Column, Space, column, container, row, scrollable, sensor, stack, text};
 use iced::{Center, Color, Fill, Size, Task};
 
 use super::filter::{self, Filter};

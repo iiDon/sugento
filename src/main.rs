@@ -16,6 +16,7 @@ mod column_actions;
 mod demo;
 mod digest;
 mod events;
+mod focus;
 mod github;
 mod heartbeat;
 mod icons;
@@ -662,6 +663,8 @@ pub enum Message {
     DismissLockNotice,
     /// The Esc key: closes whatever is open on top.
     Escape,
+    /// Tab (or Shift+Tab, `true`) moves the keyboard focus on.
+    Tab(bool),
     /// Mouse moves and buttons anywhere in the window: for dragging the
     /// board with the middle button and for resizing the side panes.
     Mouse(iced::mouse::Event),
@@ -1342,7 +1345,14 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let escape = iced::event::listen_with(|event, _status, _window| match event {
+        let escape = iced::event::listen_with(|event, status, _window| match event {
+            // Tab walks the focus through the buttons and inputs. A text box
+            // that took the key for itself is left alone.
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored => Some(Message::Tab(modifiers.shift())),
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 // A held key must not count as two presses.
@@ -2336,6 +2346,7 @@ impl App {
                     | Message::SelectProject(_)
                     | Message::SelectRepo(_, _)
                     | Message::Escape
+                    | Message::Tab(_)
             )
         {
             return Task::none();
@@ -2818,6 +2829,13 @@ impl App {
                     _ => {}
                 }
                 Task::none()
+            }
+            Message::Tab(back) => {
+                if back {
+                    iced::widget::operation::focus_previous()
+                } else {
+                    iced::widget::operation::focus_next()
+                }
             }
             Message::Escape => {
                 if self.agent_popup.is_some() {

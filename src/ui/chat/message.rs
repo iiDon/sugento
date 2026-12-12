@@ -1,8 +1,9 @@
 //! One message of the new chat: who said it to whom and when, what it answers,
 //! and its words.
 
+use crate::focus::button;
 use chrono::{DateTime, Local, TimeZone};
-use iced::widget::{Column, Space, button, column, container, image, row, space, text, tooltip};
+use iced::widget::{Column, Space, column, container, image, row, space, text, tooltip};
 use iced::{Center, Color, Fill, Font, Padding};
 
 use super::Event;
