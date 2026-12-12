@@ -295,8 +295,28 @@ fn start(app: &mut App, id: AgentId) -> Secret {
     Secret(token_in(&config))
 }
 
+/// Whose token it is now, as the door stamps a call; none once revoked.
+fn stamp_of(app: &App, token: &Secret) -> Owner {
+    let none = Owner {
+        project: 0,
+        agent: 0,
+        turn: 0,
+    };
+    app.mcp
+        .as_ref()
+        .and_then(|s| s.owner(token))
+        .unwrap_or(none)
+}
+
 fn ask(app: &mut App, token: &Secret, arguments: Value) -> Result<String, String> {
-    let (call, mut answer) = Call::new(token.clone(), "1".to_owned(), Tool::Whoami, arguments);
+    let stamp = stamp_of(app, token);
+    let (call, mut answer) = Call::new(
+        token.clone(),
+        "1".to_owned(),
+        Tool::Whoami,
+        arguments,
+        stamp,
+    );
     let _ = app.update(Message::Mcp(call));
     answer.try_recv().unwrap().expect("an answer")
 }
@@ -350,7 +370,14 @@ fn a_call_that_waits_while_the_user_presses_stop_is_refused() {
     let name = format!("{}-{number}.json", std::process::id());
     let config = app.mcp.as_ref().unwrap().folder.join(name);
     // It passed the door and now waits for the app.
-    let (call, mut answer) = Call::new(token.clone(), "1".to_owned(), Tool::Whoami, json!({}));
+    let stamp = stamp_of(&app, &token);
+    let (call, mut answer) = Call::new(
+        token.clone(),
+        "1".to_owned(),
+        Tool::Whoami,
+        json!({}),
+        stamp,
+    );
     let _ = app.update(Message::Stop(chief));
     assert_eq!(app.mcp.as_ref().unwrap().owner(&token), None);
     assert!(!config.exists());
@@ -366,7 +393,14 @@ fn the_token_ends_with_the_turn_and_a_late_call_is_dropped() {
     let chief = app.state.projects[0].chief().unwrap().id;
     let token = start(&mut app, chief);
     // The caller gave up: nothing is carried out.
-    let (call, answer) = Call::new(token.clone(), "1".to_owned(), Tool::Whoami, json!({}));
+    let stamp = stamp_of(&app, &token);
+    let (call, answer) = Call::new(
+        token.clone(),
+        "1".to_owned(),
+        Tool::Whoami,
+        json!({}),
+        stamp,
+    );
     drop(answer);
     assert!(call.take_reply().is_none());
 
@@ -385,7 +419,8 @@ fn tool(
     tool: Tool,
     arguments: Value,
 ) -> Result<String, String> {
-    let (call, mut answer) = Call::new(token.clone(), id.to_owned(), tool, arguments);
+    let stamp = stamp_of(app, token);
+    let (call, mut answer) = Call::new(token.clone(), id.to_owned(), tool, arguments, stamp);
     let _ = app.update(Message::Mcp(call));
     answer.try_recv().unwrap().expect("an answer")
 }
@@ -1461,5 +1496,136 @@ fn badges_fields_and_links_by_tool_follow_the_same_checks() {
     )
     .unwrap_err();
     assert!(why.contains("no card"), "{why}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn between_turns_the_door_lists_tools_but_refuses_every_call() {
+    let folder = folder("idle");
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    serving(&server, listener);
+    let port = server.port;
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass(owner(1), role.clone()).unwrap();
+    let token = token_in(&pass.attach().config);
+    let call = rpc("tools/call", json!({"name": "whoami", "arguments": {}}));
+    // Bound: the call reaches the app (the served handler names the tool).
+    let (_, reply) = post(port, &token, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+
+    pass.unbind();
+    // Between turns the tool's own reconnect still works...
+    let init = rpc("initialize", json!({"protocolVersion": "2025-03-26"}));
+    assert_eq!(post(port, &token, &init).0, 200);
+    let (status, reply) = post(port, &token, &rpc("ping", json!({})));
+    assert_eq!((status, reply["result"].is_object()), (200, true));
+    let (status, reply) = post(port, &token, &rpc("tools/list", json!({})));
+    assert_eq!(status, 200);
+    assert!(!reply["result"]["tools"].as_array().unwrap().is_empty());
+    // ...and only the call that acts is refused, before it reaches the app.
+    let (status, reply) = post(port, &token, &call);
+    assert_eq!(status, 200);
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("over")
+    );
+
+    // The next turn binds it again.
+    pass.bind(owner(2), role);
+    let (_, reply) = post(port, &token, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+    drop(pass);
+    // Revoked: nothing at all.
+    assert_eq!(post(port, &token, &init).0, 401);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_call_taken_in_by_an_earlier_turn_is_refused_in_a_later_one() {
+    let (mut app, folder) = app("stamp");
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let token = start(&mut app, chief);
+    let current = app.mcp.as_ref().unwrap().owner(&token).unwrap();
+    let mut call = |stamp: Owner| {
+        let (call, mut answer) = Call::new(
+            token.clone(),
+            "1".to_owned(),
+            Tool::Whoami,
+            json!({}),
+            stamp,
+        );
+        let _ = app.update(Message::Mcp(call));
+        answer.try_recv().unwrap().expect("an answer")
+    };
+    // Stamped with the owner it has now: carried out.
+    assert!(call(current).is_ok());
+    // Stamped by an earlier turn of the same process: refused.
+    let earlier = Owner {
+        turn: current.turn - 1,
+        ..current
+    };
+    let why = call(earlier).unwrap_err();
+    assert!(why.contains("over"), "{why}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_turn_that_starts_without_the_server_closes_the_live_process_after_it() {
+    let (mut app, folder) = app("retire");
+    let worker = team(&mut app).1;
+    start(&mut app, worker);
+    let live = crate::session::Live::new(&crate::runner::TurnRequest {
+        provider: crate::model::Provider::Claude,
+        model: "haiku".to_owned(),
+        effort: String::new(),
+        cwd: std::env::temp_dir(),
+        session: None,
+        prompt: String::new(),
+        full_access: false,
+        mcp: None,
+        plugins: Vec::new(),
+    });
+    app.lives.insert((0, worker), live.clone());
+    let number = app.turns[&(0, worker)].number;
+    let _ = app.on_run(0, worker, number, RunEvent::Tools(false));
+    // Still open while the turn runs.
+    assert!(app.lives.contains_key(&(0, worker)));
+    let _ = app.on_run(0, worker, number, RunEvent::Finished { error: None });
+    assert!(!app.lives.contains_key(&(0, worker)));
+    assert!(live.is_over());
+    // Not a Stop: no mark on the agent.
+    assert!(!app.state.projects[0].agent(worker).unwrap().stopped_by_user);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_second_failure_to_connect_moves_the_agent_to_the_usual_runner_with_one_notice() {
+    let (mut app, folder) = app("twice");
+    app.state.projects[0].live_session = true;
+    let worker = team(&mut app).1;
+    for round in 1..=3 {
+        // Like `start`, but the tool says "not connected" by itself.
+        app.state.projects[0].deliver(worker, "user", "go");
+        let _ = app.after_change(0);
+        let number = app.turns[&(0, worker)].number;
+        if round < 3 {
+            // The first two turns use a live session.
+            assert!(app.lives.contains_key(&(0, worker)), "round {round}");
+            let _ = app.on_run(0, worker, number, RunEvent::Tools(false));
+        } else {
+            // The third does not: one process per message for this agent.
+            assert!(!app.lives.contains_key(&(0, worker)));
+        }
+        if round == 1 {
+            assert!(!app.notice.as_ref().unwrap().contains("one process"));
+        }
+        if round == 2 {
+            assert!(app.notice.as_ref().unwrap().contains("one process"));
+        }
+        let _ = app.on_run(0, worker, number, RunEvent::Finished { error: None });
+    }
     let _ = std::fs::remove_dir_all(folder);
 }

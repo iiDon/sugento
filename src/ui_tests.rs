@@ -1797,6 +1797,272 @@ fn after_a_restart_an_old_message_does_not_start_the_first_mail_turn() {
     assert_eq!(agent.turn_user_entry, None);
 }
 
+// ---- Keyboard: Tab order, focus ring, Enter/Space on a focused button ----
+
+/// A screen the keyboard can drive. The simulator cannot move focus, so this
+/// builds the same kind of user interface by hand.
+struct Keys<'a> {
+    ui: iced_runtime::UserInterface<'a, Message, iced::Theme, iced::Renderer>,
+    renderer: iced::Renderer,
+    messages: Vec<Message>,
+    cursor: iced::mouse::Cursor,
+}
+
+impl<'a> Keys<'a> {
+    fn new(view: iced::Element<'a, Message>) -> Self {
+        use iced::advanced::renderer::Headless;
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+        let ui = iced_runtime::UserInterface::build(
+            view,
+            iced::Size::new(1024.0, 768.0),
+            iced_runtime::user_interface::Cache::default(),
+            &mut renderer,
+        );
+        Keys {
+            ui,
+            renderer,
+            messages: Vec::new(),
+            cursor: iced::mouse::Cursor::Unavailable,
+        }
+    }
+
+    /// The same screen after the app drew a new view; the widgets keep the
+    /// state they had, as in the real window.
+    fn redraw(mut self, view: iced::Element<'a, Message>) -> Self {
+        let cache = self.ui.into_cache();
+        self.ui = iced_runtime::UserInterface::build(
+            view,
+            iced::Size::new(1024.0, 768.0),
+            cache,
+            &mut self.renderer,
+        );
+        self
+    }
+
+    /// A left click at `x`, `y`.
+    fn click_at(&mut self, x: f32, y: f32) {
+        self.cursor = iced::mouse::Cursor::Available(iced::Point::new(x, y));
+        let events: Vec<iced::Event> = iced_test::simulator::click().collect();
+        self.send(&events);
+    }
+
+    fn send(&mut self, events: &[iced::Event]) {
+        self.ui.update(
+            events,
+            self.cursor,
+            &mut self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut self.messages,
+        );
+    }
+
+    /// A key with Ctrl held.
+    fn ctrl_key(&mut self, key: Named) {
+        let event = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: Key::Named(key),
+            modified_key: Key::Named(key),
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        });
+        self.send(&[event]);
+    }
+
+    /// What Message::Tab does in the real window: the focus operation runs
+    /// until it has no follow-up step.
+    fn tab(&mut self, back: bool) {
+        use iced::advanced::widget::Operation;
+        use iced::advanced::widget::operation::{Outcome, focusable};
+        let mut op: Box<dyn Operation<()>> = if back {
+            Box::new(focusable::focus_previous())
+        } else {
+            Box::new(focusable::focus_next())
+        };
+        loop {
+            self.ui.operate(&self.renderer, op.as_mut());
+            match op.finish() {
+                Outcome::Chain(next) => op = next,
+                _ => break,
+            }
+        }
+    }
+
+    fn key(&mut self, key: Named) {
+        let events: Vec<iced::Event> =
+            iced_test::simulator::tap_key(Key::Named(key), None).collect();
+        self.ui.update(
+            &events,
+            iced::mouse::Cursor::Unavailable,
+            &mut self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut self.messages,
+        );
+    }
+
+    /// Which stops (in Tab order) there are, and which one holds the focus.
+    fn stops(&mut self) -> (usize, Option<usize>) {
+        use iced::advanced::widget::{Id, Operation, operation::Focusable};
+        #[derive(Default)]
+        struct Probe {
+            total: usize,
+            at: Option<usize>,
+        }
+        impl Operation for Probe {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, _: iced::Rectangle, state: &mut dyn Focusable) {
+                if state.is_focused() {
+                    self.at = Some(self.total);
+                }
+                self.total += 1;
+            }
+        }
+        let mut probe = Probe::default();
+        self.ui.operate(&self.renderer, &mut probe);
+        (probe.total, probe.at)
+    }
+}
+
+#[test]
+fn tab_walks_the_buttons_of_the_board_and_back() {
+    let app = demo_app();
+    let mut keys = Keys::new(app.view());
+    let (total, at) = keys.stops();
+    assert!(total >= 5, "the board has few stops: {total}");
+    assert_eq!(at, None, "nothing is focused until Tab");
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0));
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(1));
+    keys.tab(true);
+    assert_eq!(keys.stops().1, Some(0));
+    // Back from the first stop leaves the ring; one more goes to the last.
+    keys.tab(true);
+    assert_eq!(keys.stops().1, None);
+    keys.tab(true);
+    assert_eq!(keys.stops().1, Some(total - 1));
+}
+
+#[test]
+fn enter_and_space_press_only_the_focused_button() {
+    use crate::focus::button;
+    let view = || -> iced::Element<'static, Message> {
+        iced::widget::column![
+            button("A").on_press(Message::FitBoard),
+            button("B").on_press(Message::ToggleMotion),
+            button("C"),
+        ]
+        .into()
+    };
+    let mut keys = Keys::new(view());
+    keys.key(Named::Enter);
+    assert!(keys.messages.is_empty(), "no focus, no press");
+    // C has no action, so it is not a stop.
+    assert_eq!(keys.stops().0, 2);
+    keys.tab(false);
+    keys.tab(false);
+    keys.key(Named::Enter);
+    keys.key(Named::Space);
+    assert_eq!(keys.messages.len(), 2);
+    assert!(
+        keys.messages
+            .iter()
+            .all(|m| matches!(m, Message::ToggleMotion))
+    );
+}
+
+#[test]
+fn a_click_drops_the_keyboard_focus_ring() {
+    use crate::focus::button;
+    let mut keys = Keys::new(button("A").on_press(Message::FitBoard).into());
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0));
+    let events = [iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+        iced::mouse::Button::Left,
+    ))];
+    keys.ui.update(
+        &events,
+        iced::mouse::Cursor::Unavailable,
+        &mut keys.renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut keys.messages,
+    );
+    assert_eq!(keys.stops().1, None);
+}
+
+#[test]
+fn tab_message_moves_focus_and_is_allowed_in_the_demo() {
+    let mut app = demo_app();
+    app.demo = true;
+    assert_eq!(app.update(Message::Tab(false)).units(), 1);
+    assert_eq!(app.update(Message::Tab(true)).units(), 1);
+}
+
+impl Keys<'_> {
+    /// Saves what the screen looks like now, as a PNG in `dir`.
+    fn save(&mut self, dir: &str, name: &str) {
+        use iced::advanced::renderer::Headless;
+        use iced::theme::Base;
+        let theme = crate::style::theme();
+        let base = theme.base();
+        self.ui.draw(
+            &mut self.renderer,
+            &theme,
+            &iced::advanced::renderer::Style {
+                text_color: base.text_color,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+        let size = iced::Size::new(2048u32, 1536u32);
+        let rgba = self.renderer.screenshot(size, 2.0, base.background_color);
+        let file = std::fs::File::create(std::path::Path::new(dir).join(format!("{name}.png")))
+            .expect("create the picture");
+        let mut encoder = png::Encoder::new(file, size.width, size.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&rgba))
+            .expect("write the picture");
+    }
+}
+
+/// Pictures for the pull request, only when SUGENTO_EVIDENCE names a folder:
+/// the focus ring on a toolbar button, on a card, and on the chat box.
+#[test]
+fn focus_ring_pictures() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = demo_app();
+    // Board: Tab to the first stop (a button), then on to a card.
+    let mut keys = Keys::new(app.view());
+    keys.tab(false);
+    keys.save(&dir, "focus-1-button");
+    for _ in 0..6 {
+        keys.tab(false);
+    }
+    keys.save(&dir, "focus-2-card");
+    drop(keys);
+    // Chat: the open agent's box.
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    let mut keys = Keys::new(app.view());
+    // Shift+Tab from nothing goes to the last stop: the chat box.
+    keys.tab(true);
+    keys.save(&dir, "focus-3-chat");
+}
+
 #[test]
 fn a_reply_shows_a_quote_with_the_other_name() {
     let mut app = demo_app();
@@ -2951,4 +3217,227 @@ fn icon_names_images() {
     empty.state.projects.clear();
     empty.state.current = None;
     save(&empty, iced::Size::new(1000.0, 600.0), "welcome");
+
+fn the_ring_does_not_follow_when_another_button_takes_its_place() {
+    use crate::focus::button;
+    let two = |first: Message, second: Message| -> iced::Element<'static, Message> {
+        iced::widget::column![button("X").on_press(first), button("Y").on_press(second)].into()
+    };
+    let mut keys = Keys::new(two(Message::FitBoard, Message::ToggleMotion));
+    keys.tab(false);
+    // The same screen again: the ring stays and Enter still presses.
+    keys = keys.redraw(two(Message::FitBoard, Message::ToggleMotion));
+    keys.key(Named::Enter);
+    assert!(matches!(keys.messages.as_slice(), [Message::FitBoard]));
+    keys.messages.clear();
+    // The first place now holds another button: no ring, Enter does nothing.
+    keys = keys.redraw(two(Message::ToggleMotion, Message::FitBoard));
+    assert_eq!(keys.stops().1, None);
+    keys.key(Named::Enter);
+    assert!(keys.messages.is_empty());
+}
+
+#[test]
+fn ctrl_enter_is_not_a_press_even_with_a_ring() {
+    use crate::focus::button;
+    let mut keys = Keys::new(button("A").on_press(Message::FitBoard).into());
+    keys.tab(false);
+    keys.ctrl_key(Named::Enter);
+    assert!(keys.messages.is_empty());
+    keys.key(Named::Enter);
+    assert_eq!(keys.messages.len(), 1);
+}
+
+#[test]
+fn tab_stays_in_a_popup() {
+    use crate::focus::{button, inert};
+    let board = |blocked| -> iced::Element<'static, Message> {
+        let under = iced::widget::column![
+            button("A").on_press(Message::FitBoard),
+            button("B").on_press(Message::ToggleMotion),
+        ];
+        iced::widget::stack![
+            inert(under.into(), blocked),
+            button("Close").on_press(Message::ClosePopup)
+        ]
+        .into()
+    };
+    assert_eq!(Keys::new(board(false)).stops().0, 3);
+    let mut keys = Keys::new(board(true));
+    assert_eq!(keys.stops().0, 1);
+    keys.tab(false);
+    keys.key(Named::Enter);
+    assert!(matches!(keys.messages.as_slice(), [Message::ClosePopup]));
+}
+
+#[test]
+fn space_and_enter_in_the_chat_box_press_no_button_and_send_once() {
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    let mut keys = Keys::new(app.view());
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0), "a button shows the ring");
+    // Tab on to the box (the last stop): the keyboard moves there.
+    let total = keys.stops().0;
+    for _ in 1..total {
+        keys.tab(false);
+    }
+    let (total, at) = keys.stops();
+    assert_eq!(at, Some(total - 1), "the box, the last stop, has it");
+    keys.messages.clear();
+    let typed: Vec<iced::Event> = iced_test::simulator::typewrite(" ").collect();
+    keys.send(&typed);
+    keys.key(Named::Space);
+    keys.key(Named::Enter);
+    let sends = keys
+        .messages
+        .iter()
+        .filter(|m| matches!(m, Message::Send))
+        .count();
+    assert_eq!(sends, 1, "{:?}", keys.messages);
+    assert!(
+        keys.messages
+            .iter()
+            .all(|m| matches!(m, Message::Send | Message::Edit(_))),
+        "only the box reacted: {:?}",
+        keys.messages
+    );
+}
+
+/// A widget that takes every key, like an input that is typed in.
+struct Eater;
+
+impl iced::advanced::Widget<Message, iced::Theme, iced::Renderer> for Eater {
+    fn size(&self) -> iced::Size<iced::Length> {
+        iced::Size::new(iced::Length::Shrink, iced::Length::Shrink)
+    }
+    fn layout(
+        &mut self,
+        _: &mut iced::advanced::widget::Tree,
+        _: &iced::Renderer,
+        _: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(iced::Size::new(10.0, 10.0))
+    }
+    fn draw(
+        &self,
+        _: &iced::advanced::widget::Tree,
+        _: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &iced::advanced::renderer::Style,
+        _: iced::advanced::Layout<'_>,
+        _: iced::advanced::mouse::Cursor,
+        _: &iced::Rectangle,
+    ) {
+    }
+    fn update(
+        &mut self,
+        _: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        _: iced::advanced::Layout<'_>,
+        _: iced::advanced::mouse::Cursor,
+        _: &iced::Renderer,
+        _: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        _: &iced::Rectangle,
+    ) {
+        if matches!(event, iced::Event::Keyboard(_)) {
+            shell.capture_event();
+        }
+    }
+}
+
+#[test]
+fn a_key_an_input_already_took_is_not_a_press() {
+    use crate::focus::button;
+    let screen = || -> iced::Element<'static, Message> {
+        iced::widget::row![
+            iced::Element::new(Eater),
+            button("A").on_press(Message::FitBoard)
+        ]
+        .into()
+    };
+    let mut keys = Keys::new(screen());
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0));
+    keys.key(Named::Enter);
+    keys.key(Named::Space);
+    assert!(keys.messages.is_empty(), "{:?}", keys.messages);
+}
+
+#[test]
+fn a_ringed_button_that_leaves_the_view_leaves_no_ring_behind() {
+    use crate::focus::button;
+    let mut keys = Keys::new(
+        iced::widget::column![
+            button("A").on_press(Message::FitBoard),
+            button("B").on_press(Message::ToggleMotion)
+        ]
+        .into(),
+    );
+    keys.tab(false);
+    keys = keys.redraw(button("B").on_press(Message::ToggleMotion).into());
+    assert_eq!(keys.stops().1, None);
+    keys.key(Named::Enter);
+    assert!(keys.messages.is_empty());
+    keys = keys.redraw(iced::widget::column![].into());
+    assert_eq!(keys.stops().0, 0);
+}
+
+#[test]
+fn a_popup_that_opens_takes_the_ring_and_the_keys_of_the_board() {
+    use crate::focus::{button, inert};
+    let screen = |popup: bool| -> iced::Element<'static, Message> {
+        let board = iced::widget::column![button("A").on_press(Message::FitBoard)];
+        let mut layers = iced::widget::Stack::new().push(inert(board.into(), popup));
+        if popup {
+            layers = layers.push(button("Close").on_press(Message::ClosePopup));
+        }
+        layers.into()
+    };
+    let mut keys = Keys::new(screen(false));
+    keys.tab(false);
+    assert_eq!(keys.stops().1, Some(0), "the board button has the ring");
+    keys = keys.redraw(screen(true));
+    keys.key(Named::Enter);
+    keys.key(Named::Space);
+    assert!(keys.messages.is_empty(), "{:?}", keys.messages);
+    // Closed again: the old ring is gone, so Enter still does nothing.
+    keys = keys.redraw(screen(false));
+    assert_eq!(keys.stops().1, None);
+    keys.key(Named::Enter);
+    assert!(keys.messages.is_empty());
+}
+
+#[test]
+fn a_named_button_keeps_its_ring_when_its_message_changes() {
+    use crate::focus::button;
+    let screen = |text: &str| -> iced::Element<'static, Message> {
+        iced::widget::column![
+            button("A")
+                .id("a")
+                .on_press(Message::Input(text.to_owned())),
+            button("B")
+                .id("b")
+                .on_press(Message::Input(text.to_owned())),
+        ]
+        .into()
+    };
+    let mut keys = Keys::new(screen("one"));
+    keys.tab(false);
+    keys.tab(false);
+    keys = keys.redraw(screen("two"));
+    assert_eq!(keys.stops().1, Some(1), "same button, new message");
+    keys.key(Named::Enter);
+    assert!(matches!(keys.messages.as_slice(), [Message::Input(t)] if t == "two"));
+    // The names swap places: the ring leaves, even with equal messages.
+    keys.messages.clear();
+    let swapped: iced::Element<'static, Message> = iced::widget::column![
+        button("B").id("b2").on_press(Message::Input("two".into())),
+        button("A").id("a").on_press(Message::Input("two".into())),
+    ]
+    .into();
+    keys = keys.redraw(swapped);
+    assert_eq!(keys.stops().1, None);
 }

@@ -30,6 +30,14 @@ fn fake_claude() {
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"rm x"}}}}]}},"session_id":"s1"}}"#).unwrap();
             writeln!(out, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"Permission denied","is_error":true}}]}},"session_id":"s1"}}"#).unwrap();
         }
+        if let Some(said) = prompt.strip_prefix("oops ") {
+            eprintln!("{said}");
+            std::process::exit(3);
+        }
+        if let Some(said) = prompt.strip_prefix("echo ") {
+            let quoted = serde_json::to_string(said).unwrap();
+            writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":{quoted}}}]}},"session_id":"s1"}}"#).unwrap();
+        }
         if prompt.contains("die") {
             std::process::exit(3);
         }
@@ -99,7 +107,7 @@ fn started(start_ms: u64) -> Live {
 }
 
 async fn one(live: &Live, prompt: &str) -> Vec<RunEvent> {
-    live.send(prompt, true).unwrap();
+    live.send(prompt, true, None).unwrap();
     tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
         .await
         .expect("the turn did not end")
@@ -189,8 +197,8 @@ fn a_denied_tool_does_not_stall_the_turn() {
 fn a_second_message_while_a_turn_runs_is_refused_not_lost() {
     runtime().block_on(async {
         let live = started(0);
-        live.send("first", true).unwrap();
-        assert_eq!(live.send("second", true), Err(Refused::Busy));
+        live.send("first", true, None).unwrap();
+        assert_eq!(live.send("second", true, None), Err(Refused::Busy));
         let events = live.events().collect::<Vec<_>>().await;
         assert!(matches!(events.last(), Some(RunEvent::Finished { .. })));
         // Free again.
@@ -205,7 +213,7 @@ fn a_stop_wins_and_nothing_is_sent_after_it() {
         let live = started(0);
         one(&live, "hi").await;
         live.halt();
-        assert_eq!(live.send("again", true), Err(Refused::Stopped));
+        assert_eq!(live.send("again", true, None), Err(Refused::Stopped));
         assert!(live.is_over());
         // The whole tree ends.
         for _ in 0..100 {
@@ -222,13 +230,13 @@ fn a_stop_wins_and_nothing_is_sent_after_it() {
 fn a_stop_while_a_message_is_queued_drops_it() {
     runtime().block_on(async {
         let live = started(0);
-        live.send("write me", true).unwrap();
+        live.send("write me", true, None).unwrap();
         live.halt();
         let events = live.events().collect::<Vec<_>>().await;
         // The turn ends with the process, never with a clean result of
         // a message that came after the stop.
         assert!(matches!(events.last(), Some(RunEvent::Finished { .. })));
-        assert_eq!(live.send("later", true), Err(Refused::Stopped));
+        assert_eq!(live.send("later", true, None), Err(Refused::Stopped));
     });
 }
 
@@ -243,7 +251,7 @@ fn a_stop_during_the_spawn_ends_the_process_at_once() {
         let child = other.0.tree.spawn(&mut fake("live", 0)).unwrap();
         other.halt();
         assert!(other.attach(child, None).is_err());
-        assert_eq!(other.send("x", true), Err(Refused::Stopped));
+        assert_eq!(other.send("x", true, None), Err(Refused::Stopped));
         assert!(other.ready(&request("")).await.is_err());
     });
 }
@@ -252,7 +260,7 @@ fn a_stop_during_the_spawn_ends_the_process_at_once() {
 fn a_user_stop_mark_refuses_the_message() {
     runtime().block_on(async {
         let live = started(0);
-        assert_eq!(live.send("hi", false), Err(Refused::NotAllowed));
+        assert_eq!(live.send("hi", false, None), Err(Refused::NotAllowed));
         // Refused for the mark only: the process is still good.
         assert_eq!(texts(&one(&live, "hi").await).len(), 1);
         live.halt();
@@ -274,7 +282,7 @@ fn a_process_that_dies_mid_turn_fails_the_turn_and_is_closed() {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(live.send("next", true), Err(Refused::Closed));
+        assert_eq!(live.send("next", true, None), Err(Refused::Closed));
     });
 }
 
@@ -351,7 +359,7 @@ fn send_to_first_output_per_turn_against_live() {
         let mut live_times = Vec::new();
         for _ in 0..3 {
             let sent = Instant::now();
-            live.send("hello", true).unwrap();
+            live.send("hello", true, None).unwrap();
             let mut events = Box::pin(live.events());
             while let Some(event) = events.next().await {
                 if matches!(event, RunEvent::Delta(_)) {
@@ -382,13 +390,422 @@ fn send_to_first_output_per_turn_against_live() {
 fn an_agent_that_may_not_start_gets_no_process_and_no_one_off_run() {
     runtime().block_on(async {
         let live = Live::new(&request("hi"));
-        let events: Vec<RunEvent> = turn(live.clone(), request("hi"), false, Tree::default())
+        let events: Vec<RunEvent> = turn(live.clone(), request("hi"), false, None, Tree::default())
             .collect()
             .await;
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], RunEvent::Finished { error: Some(_) }));
         // No process was started: nothing to write to.
         assert!(lock(&live.0.gate).writer.is_none());
-        assert_eq!(live.send("x", true), Err(Refused::Closed));
+        assert_eq!(live.send("x", true, None), Err(Refused::Closed));
     });
+}
+
+/// A server and a live session that holds one token for its whole life.
+mod token {
+    use super::*;
+    use crate::mcp::{Attach, Owner, Server};
+    use crate::model::Role;
+
+    fn owner(turn: u64) -> Owner {
+        Owner {
+            project: 0,
+            agent: 1,
+            turn,
+        }
+    }
+
+    fn role() -> Role {
+        Role::Worker { repo: 0, card: 1 }
+    }
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sugento-session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    struct Fixture {
+        server: Server,
+        live: Live,
+        attach: Attach,
+        bearer: String,
+    }
+
+    fn fixture(name: &str, start_ms: u64) -> Fixture {
+        let (server, _listener) = Server::bind(folder(name)).unwrap();
+        let pass = server.pass(owner(1), role()).unwrap();
+        let attach = pass.attach();
+        let text = std::fs::read_to_string(&attach.config).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let bearer = value["mcpServers"]["sugento"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("Bearer ")
+            .to_owned();
+        let live = Live::new(&TurnRequest {
+            mcp: Some(attach.clone()),
+            ..request("")
+        });
+        live.adopt(pass);
+        let child = live.0.tree.spawn(&mut fake("live", start_ms)).unwrap();
+        live.attach(child, None).unwrap();
+        Fixture {
+            server,
+            live,
+            attach,
+            bearer,
+        }
+    }
+
+    fn who(f: &Fixture) -> Option<u64> {
+        f.server
+            .owner(&f.attach.token)
+            .map(|o| o.turn)
+            .filter(|turn| *turn != crate::mcp::IDLE)
+    }
+
+    #[test]
+    fn a_call_between_turns_is_refused_and_each_turn_is_bound_to_its_own_number() {
+        runtime().block_on(async {
+            let f = fixture("between", 0);
+            assert_eq!(who(&f), Some(1));
+            for turn in 1..=3 {
+                f.live
+                    .send("hi", true, Some((owner(turn), role())))
+                    .unwrap();
+                // While the turn runs, the token is this turn's.
+                assert_eq!(who(&f), Some(turn));
+                f.live.events().collect::<Vec<_>>().await;
+                // Between turns: refused.
+                assert_eq!(who(&f), None);
+            }
+            f.live.halt();
+        });
+    }
+
+    #[test]
+    fn a_call_after_a_stop_is_refused_and_the_files_are_gone() {
+        runtime().block_on(async {
+            let f = fixture("stop", 0);
+            f.live.send("hi", true, Some((owner(1), role()))).unwrap();
+            assert_eq!(who(&f), Some(1));
+            f.live.halt();
+            assert_eq!(who(&f), None);
+            assert!(!f.attach.config.exists());
+            assert_eq!(
+                f.live.send("again", true, Some((owner(2), role()))),
+                Err(Refused::Stopped)
+            );
+            assert_eq!(who(&f), None);
+        });
+    }
+
+    #[test]
+    fn a_stop_between_the_bind_and_the_write_leaves_no_working_token() {
+        runtime().block_on(async {
+            let f = fixture("race", 300);
+            f.live.send("hi", true, Some((owner(1), role()))).unwrap();
+            f.live.halt();
+            assert_eq!(who(&f), None);
+            let events = f.live.events().collect::<Vec<_>>().await;
+            assert!(texts(&events).is_empty());
+            assert_eq!(
+                f.live.send("late", true, Some((owner(2), role()))),
+                Err(Refused::Stopped)
+            );
+            assert_eq!(who(&f), None);
+        });
+    }
+
+    #[test]
+    fn the_token_is_in_no_argument_or_variable_and_is_hidden_in_output() {
+        runtime().block_on(async {
+            let f = fixture("hidden", 0);
+            let request = TurnRequest {
+                mcp: Some(f.attach.clone()),
+                ..request("hi")
+            };
+            let (command, _files) = runner::live_command(&request).await;
+            let args: Vec<String> = command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(args.iter().all(|a| !a.contains(&f.bearer)));
+            let envs: Vec<String> = command
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    let v = v.map(|v| v.to_string_lossy().into_owned());
+                    format!("{}={}", k.to_string_lossy(), v.unwrap_or_default())
+                })
+                .collect();
+            assert!(envs.iter().all(|e| !e.contains(&f.bearer)));
+            // Output that repeats it (a tool echoing the config) is hidden.
+            f.live
+                .send(
+                    &format!("echo leaked {}", f.bearer),
+                    true,
+                    Some((owner(1), role())),
+                )
+                .unwrap();
+            let events = f.live.events().collect::<Vec<_>>().await;
+            let shown = texts(&events);
+            assert!(!shown.is_empty());
+            assert!(shown.iter().all(|t| !t.contains(&f.bearer)));
+            assert!(shown.iter().any(|t| t.contains("***")));
+            f.live.halt();
+        });
+    }
+
+    #[test]
+    fn no_token_file_is_left_when_the_process_dies() {
+        runtime().block_on(async {
+            let f = fixture("crash", 0);
+            f.live
+                .send("please die", true, Some((owner(1), role())))
+                .unwrap();
+            f.live.events().collect::<Vec<_>>().await;
+            for _ in 0..50 {
+                if !f.attach.config.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!f.attach.config.exists());
+            assert_eq!(who(&f), None);
+        });
+    }
+
+    #[test]
+    fn the_start_of_the_app_clears_a_token_file_left_by_a_crash() {
+        let dir = folder("sweep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let left = dir.join("999-1.json");
+        std::fs::write(&left, "{}").unwrap();
+        let (_server, _listener) = Server::bind(dir).unwrap();
+        assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_session_fits_the_next_turn_whatever_the_paths_but_not_a_turn_without_the_server() {
+        let (server, _listener) = Server::bind(folder("fits")).unwrap();
+        let first = server.pass(owner(1), role()).unwrap();
+        let second = server.pass(owner(2), role()).unwrap();
+        let with = |pass: &crate::mcp::Pass| TurnRequest {
+            mcp: Some(pass.attach()),
+            ..request("x")
+        };
+        let live = Live::new(&with(&first));
+        assert!(live.fits(&with(&second)));
+        assert!(!live.fits(&request("x")));
+    }
+
+    #[test]
+    fn a_turn_that_may_not_start_leaves_the_token_refused() {
+        runtime().block_on(async {
+            let f = fixture("notallowed", 0);
+            let events: Vec<_> = turn(
+                f.live.clone(),
+                TurnRequest {
+                    mcp: Some(f.attach.clone()),
+                    ..request("hi")
+                },
+                false,
+                Some((owner(2), role())),
+                Tree::default(),
+            )
+            .collect()
+            .await;
+            assert!(matches!(events[0], RunEvent::Finished { error: Some(_) }));
+            assert_eq!(who(&f), None);
+            f.live.halt();
+        });
+    }
+
+    #[test]
+    fn another_role_cannot_use_the_process() {
+        runtime().block_on(async {
+            let f = fixture("role", 0);
+            f.live.send("hi", true, Some((owner(1), role()))).unwrap();
+            f.live.events().collect::<Vec<_>>().await;
+            let other = Role::Lead { repo: 0 };
+            assert_eq!(
+                f.live.send("hi", true, Some((owner(2), other))),
+                Err(Refused::Closed)
+            );
+            // Nothing was bound for the refused turn.
+            assert_eq!(who(&f), None);
+            f.live.halt();
+        });
+    }
+
+    #[test]
+    fn the_error_text_of_a_dead_process_does_not_show_the_token() {
+        runtime().block_on(async {
+            let f = fixture("stderr", 0);
+            f.live
+                .send(
+                    &format!("oops {} was here", f.bearer),
+                    true,
+                    Some((owner(1), role())),
+                )
+                .unwrap();
+            let events = f.live.events().collect::<Vec<_>>().await;
+            let Some(RunEvent::Finished { error: Some(error) }) = events.last() else {
+                panic!("{events:?}");
+            };
+            assert!(error.contains("was here"), "{error}");
+            assert!(!error.contains(&f.bearer), "{error}");
+            assert!(error.contains("***"));
+        });
+    }
+
+    #[test]
+    fn a_stop_while_the_process_is_still_starting_leaves_nothing_running() {
+        runtime().block_on(async {
+            // The process is started (attached) but takes 600 ms to say anything.
+            let f = fixture("starting", 600);
+            let live = f.live.clone();
+            let turn_events = tokio::spawn({
+                let live = live.clone();
+                let request = TurnRequest {
+                    mcp: Some(f.attach.clone()),
+                    ..request("hi")
+                };
+                async move {
+                    turn(
+                        live,
+                        request,
+                        true,
+                        Some((owner(1), role())),
+                        Tree::default(),
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            live.halt();
+            let events = tokio::time::timeout(Duration::from_secs(20), turn_events)
+                .await
+                .expect("the turn did not end")
+                .unwrap();
+            // It never answered, and ended as a failed turn.
+            assert!(texts(&events).is_empty(), "{events:?}");
+            assert!(matches!(
+                events.last(),
+                Some(RunEvent::Finished { error: Some(_) })
+            ));
+            assert_eq!(who(&f), None);
+            assert!(!f.attach.config.exists());
+            for _ in 0..100 {
+                if f.live.0.tree.gone() && f.live.0.dead.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("the process was still running after the stop");
+        });
+    }
+
+    #[test]
+    fn a_stop_during_the_start_is_a_stop_and_nothing_else_runs() {
+        runtime().block_on(async {
+            let live = Live::new(&request("hi"));
+            live.halt();
+            let events: Vec<_> = turn(live.clone(), request("hi"), true, None, Tree::default())
+                .collect()
+                .await;
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(matches!(&events[0], RunEvent::Finished { error: Some(e) } if e == "Stopped."));
+        });
+    }
+}
+
+/// The proof run with the real tool: a few haiku tokens. Run it with
+/// `cargo test real_session -- --ignored --nocapture`. It checks that the
+/// CLI keeps using the config it read at start for a second turn, and that a
+/// call made while the token is unbound fails without stalling the turn.
+#[test]
+#[ignore = "uses the real claude tool and a few tokens"]
+fn real_session_keeps_its_token_and_a_refused_call_fails_cleanly() {
+    use crate::mcp::{Owner, Server};
+    use crate::model::Role;
+    use std::sync::atomic::AtomicUsize;
+    let folder = std::env::temp_dir().join(format!("sugento-real-live-{}", std::process::id()));
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    let owner = |turn| Owner {
+        project: 0,
+        agent: 1,
+        turn,
+    };
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass(owner(1), role.clone()).unwrap();
+    let request = TurnRequest {
+        model: "haiku".to_owned(),
+        mcp: Some(pass.attach()),
+        ..request("")
+    };
+    let live = Live::new(&request);
+    live.adopt(pass);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let serving = server.serve(listener);
+    runtime().block_on(async {
+        tokio::spawn(serving.for_each(move |call| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async move { call.answer(Ok("You are tester-4711.".to_owned())) }
+        }));
+        let ask = "Call the mcp__sugento__whoami tool once and reply with exactly what it says. \
+                   If the tool fails or is not allowed, reply with exactly: TOOL FAILED.";
+        let mut said = Vec::new();
+        for (n, bound) in [(1, true), (2, true), (3, false), (4, true)] {
+            let before = calls.load(Ordering::SeqCst);
+            let mut turn_request = request.clone();
+            turn_request.prompt = ask.to_owned();
+            let events: Vec<RunEvent> = tokio::time::timeout(
+                Duration::from_secs(180),
+                turn(
+                    live.clone(),
+                    turn_request,
+                    true,
+                    // Turn 3 is not bound: the token is refused, as between turns.
+                    bound.then(|| (owner(n), role.clone())),
+                    Tree::default(),
+                )
+                .collect(),
+            )
+            .await
+            .expect("the turn stalled");
+            let text = texts(&events).join(" ");
+            println!(
+                "turn {n}: bound={bound} calls={} connected={:?} text={text}",
+                calls.load(Ordering::SeqCst) - before,
+                live.connected()
+            );
+            assert!(matches!(
+                events.last(),
+                Some(RunEvent::Finished { error: None })
+            ));
+            said.push((text, calls.load(Ordering::SeqCst) - before));
+        }
+        live.halt();
+        assert!(
+            said[0].0.contains("tester-4711") && said[0].1 >= 1,
+            "{said:?}"
+        );
+        assert!(
+            said[1].0.contains("tester-4711") && said[1].1 >= 1,
+            "{said:?}"
+        );
+        assert_eq!(
+            said[2].1, 0,
+            "a call passed with the token unbound: {said:?}"
+        );
+        assert!(!said[2].0.contains("tester-4711"), "{said:?}");
+    });
+    let _ = std::fs::remove_dir_all(folder);
 }

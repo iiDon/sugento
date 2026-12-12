@@ -16,6 +16,7 @@ mod column_actions;
 mod demo;
 mod digest;
 mod events;
+mod focus;
 mod github;
 mod heartbeat;
 mod icons;
@@ -662,6 +663,8 @@ pub enum Message {
     DismissLockNotice,
     /// The Esc key: closes whatever is open on top.
     Escape,
+    /// Tab (or Shift+Tab, `true`) moves the keyboard focus on.
+    Tab(bool),
     /// Mouse moves and buttons anywhere in the window: for dragging the
     /// board with the middle button and for resizing the side panes.
     Mouse(iced::mouse::Event),
@@ -875,6 +878,7 @@ pub struct App {
     pulses: Vec<Pulse>,
     /// Runs `gh` for `add_repo`; tests give a fake one.
     gh: add_repo::Gh,
+    push: add_repo::Push,
     /// News from the threads that talk to GitHub for `add_repo`.
     repo_events: (
         std::sync::mpsc::Sender<add_repo::Event>,
@@ -957,6 +961,11 @@ pub struct App {
     turns: HashMap<(usize, AgentId), Turn>,
     /// The open Claude process of an agent, when live sessions are on.
     lives: HashMap<(usize, AgentId), session::Live>,
+    /// Turns in a row, by agent, whose live session started without Sugento's
+    /// tools.
+    live_failures: HashMap<(usize, AgentId), u8>,
+    /// Agents that use one process per message after two such turns.
+    live_off: std::collections::HashSet<(usize, AgentId)>,
     /// Processes of stopped turns that may not have ended yet.
     ending: Vec<((usize, AgentId), Tree)>,
     /// The app is closing: nothing new is started.
@@ -1041,6 +1050,7 @@ impl App {
             ticks: 0,
             pulses: Vec::new(),
             gh: add_repo::real_gh(),
+            push: add_repo::real_push(),
             repo_events: std::sync::mpsc::channel(),
             github_auto: 0,
             github_running: 0,
@@ -1084,6 +1094,8 @@ impl App {
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
             lives: HashMap::new(),
+            live_failures: HashMap::new(),
+            live_off: Default::default(),
             ending: Vec::new(),
             closing: false,
             reviews: Default::default(),
@@ -1333,7 +1345,14 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let escape = iced::event::listen_with(|event, _status, _window| match event {
+        let escape = iced::event::listen_with(|event, status, _window| match event {
+            // Tab walks the focus through the buttons and inputs. A text box
+            // that took the key for itself is left alone.
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored => Some(Message::Tab(modifiers.shift())),
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 // A held key must not count as two presses.
@@ -2327,6 +2346,7 @@ impl App {
                     | Message::SelectProject(_)
                     | Message::SelectRepo(_, _)
                     | Message::Escape
+                    | Message::Tab(_)
             )
         {
             return Task::none();
@@ -2810,6 +2830,13 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Tab(back) => {
+                if back {
+                    iced::widget::operation::focus_previous()
+                } else {
+                    iced::widget::operation::focus_next()
+                }
+            }
             Message::Escape => {
                 if self.agent_popup.is_some() {
                     self.agent_popup = None;
@@ -2975,6 +3002,8 @@ impl App {
                 for live in std::mem::take(&mut self.lives).into_values() {
                     live.close();
                 }
+                self.live_failures.clear();
+                self.live_off.clear();
                 self.edit_project(|p| p.live_session = !p.live_session)
             }
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
@@ -4825,16 +4854,24 @@ impl App {
                 .map(|(_, tree)| tree.clone())
                 .collect();
             let run_tree = tree.clone();
+            // Whether this turn has Sugento's tools, with a pass of its own or
+            // the live process's.
+            let tools = pass.is_some();
             // A live session only when switched on, for Claude, and when this
             // turn can use the open process; otherwise the usual per-turn
             // runner, which is also the fallback for any error.
             let live = if project.live_session
                 && request.provider == Provider::Claude
-                && request.mcp.is_none()
                 && earlier.is_empty()
+                && !self.live_off.contains(&(pi, id))
             {
                 match self.lives.get(&(pi, id)) {
-                    Some(open) if open.fits(&request) => Some(open.clone()),
+                    // The open process keeps its own token; this turn's is
+                    // not needed and is revoked here.
+                    Some(open) if open.fits(&request) => {
+                        drop(pass.take());
+                        Some(open.clone())
+                    }
                     stale => {
                         if stale.is_some()
                             && let Some(old) = self.lives.remove(&(pi, id))
@@ -4842,6 +4879,10 @@ impl App {
                             old.close();
                         }
                         let fresh = session::Live::new(&request);
+                        // The token and its files now belong to the process.
+                        if let Some(own) = pass.take() {
+                            fresh.adopt(own);
+                        }
                         self.lives.insert((pi, id), fresh.clone());
                         Some(fresh)
                     }
@@ -4853,10 +4894,15 @@ impl App {
                 None
             };
             let allowed = resume::may_start(&project.agents[index]);
+            let bind = request
+                .mcp
+                .as_ref()
+                .map(|_| (owner, project.agents[index].role.clone()));
+            let live_connected = live.as_ref().is_some_and(|l| l.connected() == Some(true));
             let events = match live {
                 Some(live) => {
                     use iced::futures::StreamExt;
-                    session::turn(live, request, allowed, run_tree).boxed()
+                    session::turn(live, request, allowed, bind, run_tree).boxed()
                 }
                 None => {
                     use iced::futures::StreamExt;
@@ -4874,7 +4920,9 @@ impl App {
                     tree,
                     instructions,
                     pass,
-                    connected: false,
+                    tools,
+                    retire_live: false,
+                    connected: live_connected,
                     used: Vec::new(),
                     answers: HashMap::new(),
                     sent: Some(Instant::now()),
@@ -5003,9 +5051,26 @@ impl App {
                 Task::none()
             }
             RunEvent::Tools(connected) => {
-                if turn.pass.is_some() {
+                if turn.tools {
                     turn.connected = connected;
+                    if connected {
+                        self.live_failures.remove(&(pi, id));
+                    }
                     if !connected {
+                        // A live process whose server is down would stay so
+                        // for every turn: it closes after this one.
+                        turn.retire_live = true;
+                        if self.lives.contains_key(&(pi, id)) {
+                            let failed = self.live_failures.entry((pi, id)).or_insert(0);
+                            *failed += 1;
+                            if *failed >= 2 && self.live_off.insert((pi, id)) {
+                                self.notice = Some(format!(
+                                    "{}: Sugento's tools did not connect twice in a live session; this agent now uses one process per message.",
+                                    agent.name
+                                ));
+                                return Task::none();
+                            }
+                        }
                         self.notice = Some(format!(
                             "{}: Sugento's tools did not connect; the action block is used.",
                             agent.name
@@ -5087,13 +5152,20 @@ impl App {
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message
                 // resumes the session. Not a Stop: no mark is set.
-                if failed && let Some(live) = self.lives.remove(&(pi, id)) {
+                if (failed || self.lives.get(&(pi, id)).is_some_and(|l| l.is_over()))
+                    && let Some(live) = self.lives.remove(&(pi, id))
+                {
                     live.close();
                 }
                 let mut broke = None;
                 let role = agent.role.clone();
                 let unsent = agent.unsent.take();
                 let turn = self.turns.remove(&(pi, id));
+                if turn.as_ref().is_some_and(|t| t.retire_live)
+                    && let Some(live) = self.lives.remove(&(pi, id))
+                {
+                    live.close();
+                }
                 let empty = turn
                     .as_ref()
                     .is_some_and(|t| t.empty && t.resumed && !t.output);
@@ -5764,7 +5836,8 @@ impl App {
             // local repo stays whatever GitHub says.
             self.github_running += 1;
             self.github_auto += u8::from(auto);
-            let (gh, events, folder) = (self.gh.clone(), self.repo_events.0.clone(), path.clone());
+            let (gh, push) = (self.gh.clone(), self.push.clone());
+            let (events, folder) = (self.repo_events.0.clone(), path.clone());
             let lead = lead.clone();
             std::thread::spawn(move || {
                 // Every GitHub repo is shown with its name and owner; without
@@ -5775,7 +5848,7 @@ impl App {
                     .unwrap_or_default();
                 let account = add_repo::account(&gh, folder.parent().unwrap_or(&folder));
                 let result = match &account {
-                    Ok(_) => add_repo::publish(&gh, &folder),
+                    Ok(owner) => add_repo::publish(&gh, &push, &folder, owner),
                     Err(why) => Err(format!("the GitHub account could not be read: {why}")),
                 };
                 let _ = events.send(add_repo::Event::Published {
@@ -6624,6 +6697,10 @@ struct Turn {
     tree: Tree,
     /// The turn's right to call the MCP server; dropped with the turn.
     pass: Option<mcp::Pass>,
+    /// The turn has Sugento's tools (its own pass, or a live process's).
+    tools: bool,
+    /// The live process closes when this turn ends (its tools did not connect).
+    retire_live: bool,
     /// The tool said Sugento's server is connected.
     connected: bool,
     /// What this turn did through tools.
@@ -8411,6 +8488,7 @@ pub(crate) mod tests {
         let chief = project.chief().unwrap().id;
         // The real `gh` never runs in tests.
         app.gh = fake_gh(Ok(String::new())).0;
+        app.push = ok_push();
         app.state.projects = vec![project];
         app.state.current = Some(0);
         (app, root, chief)
@@ -8982,6 +9060,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A push that sends nothing and says it worked.
+    fn ok_push() -> add_repo::Push {
+        std::sync::Arc::new(|_, _, _| Ok(()))
+    }
+
     type GhCalls = std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>;
 
     /// A `gh` that never runs anything: it logs its arguments and answers
@@ -9031,6 +9114,7 @@ pub(crate) mod tests {
         let (mut app, root, chief) = repo_app("gh", model::Mode::AskMe);
         let (gh, calls) = fake_gh(Ok(String::new()));
         app.gh = gh;
+        app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
         pump(&mut app, |app| has_card(app, chief));
         let agent = app.state.projects[0].agent(chief).unwrap();
@@ -9052,6 +9136,7 @@ pub(crate) mod tests {
     fn no_github_repo_when_the_account_cannot_be_read() {
         let (mut app, root, chief) = repo_app("gh-acct", model::Mode::AskMe);
         app.gh = std::sync::Arc::new(|_, _| Err("not logged in".to_owned()));
+        app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
         pump(&mut app, |app| has_card(app, chief));
         let agent = app.state.projects[0].agent(chief).unwrap();
@@ -9082,7 +9167,17 @@ pub(crate) mod tests {
         ] {
             let (mut app, root, chief) = repo_app(&format!("gh-{label}"), model::Mode::Autopilot);
             let (gh, calls) = fake_gh(made.clone());
+            let pushes: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
+                Default::default();
+            let log = pushes.clone();
+            let push: add_repo::Push = std::sync::Arc::new(move |_, owner, name| {
+                log.lock()
+                    .unwrap()
+                    .push((owner.to_owned(), name.to_owned()));
+                Ok(())
+            });
             app.gh = gh;
+            app.push = push;
             // Busy, so the news stays in the inbox for this test to read.
             app.state.projects[0].agent_mut(chief).unwrap().busy = true;
             let _ = app.apply_actions(0, chief, github_block(""));
@@ -9101,11 +9196,18 @@ pub(crate) mod tests {
                 ".",
                 "--remote",
                 "origin",
-                "--push",
                 "--",
                 "admin",
             ];
             assert_eq!(calls[1], exact, "{label}");
+            // The app pushes itself, to the account `gh` named, only after the
+            // repo was made.
+            let pushed = pushes.lock().unwrap().clone();
+            if made.is_ok() {
+                assert_eq!(pushed, [("octo".to_owned(), "admin".to_owned())], "{label}");
+            } else {
+                assert!(pushed.is_empty(), "{label}");
+            }
             let agent = app.state.projects[0].agent(chief).unwrap();
             // Nobody clicked, so the chat says what was made and under whom.
             let notice = &agent.transcript.last().unwrap().text;
@@ -9184,6 +9286,7 @@ pub(crate) mod tests {
             log.lock().unwrap().push(args.to_vec());
             Err("not logged in".to_owned())
         });
+        app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
         pump(&mut app, |app| app.github_running == 0);
         // Only the owner was asked; the local repo stays.
@@ -9207,6 +9310,7 @@ pub(crate) mod tests {
             let (mut app, root, chief) = repo_app("gh-cap", model::Mode::Autopilot);
             let (gh, calls) = fake_gh(Ok(String::new()));
             app.gh = gh;
+            app.push = ok_push();
             app.github_auto = made;
             app.github_running = u8::from(busy);
             let _ = app.apply_actions(0, chief, github_block(""));
