@@ -367,6 +367,11 @@ pub struct Agent {
     /// The user pressed Remove card once while its folder had unpushed work.
     #[serde(skip)]
     pub remove_warned: bool,
+    /// The next message the agent proposes; the empty box shows it as ghost
+    /// text, in the thread it was made for. Cleared when the user sends or
+    /// holds something, and when a new turn starts.
+    #[serde(skip)]
+    pub suggestion: Option<(Thread, String)>,
 }
 
 impl Agent {
@@ -440,6 +445,7 @@ impl Agent {
             turn_ended: 0,
             kept: String::new(),
             remove_warned: false,
+            suggestion: None,
         }
     }
 
@@ -1792,6 +1798,11 @@ pub struct Held {
     /// The images attached to it, saved as files. Old files have none.
     #[serde(default)]
     pub images: Vec<PathBuf>,
+    /// A plain message that waits for the end of the running turn (live
+    /// sessions): it goes out then, whatever happened to the turn, unlike a
+    /// card the user chose to hold.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 impl Agent {
@@ -1803,8 +1814,27 @@ impl Agent {
             text,
             thread,
             images,
+            auto: false,
         });
         id
+    }
+
+    /// Queues a plain message for the end of the running turn.
+    pub fn queue(&mut self, text: String, thread: Thread) -> u64 {
+        let id = self.hold(text, thread, Vec::new());
+        if let Some(held) = self.held.last_mut() {
+            held.auto = true;
+        }
+        id
+    }
+
+    /// Takes the queued plain messages out, oldest first; held cards stay.
+    pub fn unqueue(&mut self) -> Vec<Held> {
+        let (auto, kept) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|held| held.auto);
+        self.held = kept;
+        auto
     }
 
     /// Takes one held message out, if it is still there.

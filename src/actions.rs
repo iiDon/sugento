@@ -16,7 +16,14 @@ use crate::column_actions::Spec;
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Action {
     /// Send a message to another agent by address.
-    Tell { to: String, text: String },
+    Tell {
+        to: String,
+        text: String,
+        /// Urgent: a busy agent is interrupted and gets this as its next
+        /// turn. Without it the message waits for the end of the turn.
+        #[serde(default)]
+        now: bool,
+    },
     /// Leads only: start a worker on one task.
     Spawn {
         title: String,
@@ -165,6 +172,9 @@ pub enum Action {
         card: Option<u64>,
         links: Vec<Link>,
     },
+    /// One short message the user may send next; shown as ghost text in the
+    /// empty message box, and Tab accepts it. Empty clears it.
+    Suggest { text: String },
     /// The one plain line under a card's title. Empty clears it.
     SetStatusLine {
         #[serde(default)]
@@ -204,6 +214,7 @@ fn label(action: &Action) -> String {
         Action::SetFields { .. } => "set fields".into(),
         Action::SetLinks { .. } => "set links".into(),
         Action::SetStatusLine { .. } => "set status".into(),
+        Action::Suggest { .. } => "suggested a reply".into(),
     }
 }
 
