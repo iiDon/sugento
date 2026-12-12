@@ -640,6 +640,9 @@ fn end_turn(shared: &Shared, out: &mpsc::UnboundedSender<Out>, error: &mut Optio
     let _ = out.send(Out::TurnEnd(error.take()));
 }
 
+/// The longest the reader waits for the pipes to close after the process ended.
+const DRAIN: Duration = Duration::from_secs(5);
+
 /// Reads the output for the life of the process.
 async fn read(
     shared: Arc<Shared>,
@@ -651,7 +654,37 @@ async fn read(
     let mut lines = BufReader::new(stdout).lines();
     let mut pending = VecDeque::new();
     let mut error = None;
-    while let Ok(Some(mut line)) = lines.next_line().await {
+    // Set when the process ended while its children still held the pipe.
+    let mut status = None;
+    loop {
+        let next = if status.is_some() {
+            // The kill closes the pipe; a child that escaped it must not
+            // hold the session busy for ever.
+            match tokio::time::timeout(DRAIN, lines.next_line()).await {
+                Ok(line) => line,
+                Err(_) => {
+                    eprintln!(
+                        "live session: output still open {DRAIN:?} after the process ended; dropped"
+                    );
+                    break;
+                }
+            }
+        } else {
+            use iced::futures::future::{Either, select};
+            let read = std::pin::pin!(lines.next_line());
+            match select(read, std::pin::pin!(child.wait())).await {
+                Either::Left((line, _)) => line,
+                Either::Right((done, _)) => {
+                    // Died or was killed from outside: whatever it started
+                    // must not outlive it. A kill is safe to repeat.
+                    status = Some(done);
+                    shared.tree.kill();
+                    continue;
+                }
+            }
+        };
+        let Ok(Some(line)) = next else { break };
+        let mut line = line;
         if let Some(secret) = lock(&shared.secret).as_ref() {
             line = secret.hide(&line);
         }
@@ -682,15 +715,29 @@ async fn read(
         }
     }
     shared.dead.store(true, Ordering::SeqCst);
+    // The session is dead (nothing new starts on it), so this ends only
+    // this process's own tree. The tool ended by itself: its children go
+    // with it (#359).
+    shared.tree.kill();
     shared.busy.store(false, Ordering::SeqCst);
     // The process ended: its token and files go with it.
     drop(lock(&shared.pass).take());
-    let status = child.wait().await;
+    let status = match status {
+        Some(done) => done,
+        None => child.wait().await,
+    };
     let stderr = match stderr {
-        Some(handle) => handle.await.unwrap_or_default(),
+        Some(handle) => tokio::time::timeout(DRAIN, handle).await.map_or_else(
+            |_| {
+                eprintln!(
+                    "live session: stderr still open {DRAIN:?} after the process ended; dropped"
+                );
+                String::new()
+            },
+            Result::unwrap_or_default,
+        ),
         None => String::new(),
     };
-    shared.tree.release();
     let stderr = match lock(&shared.secret).as_ref() {
         Some(secret) => secret.hide(&stderr),
         None => stderr,
