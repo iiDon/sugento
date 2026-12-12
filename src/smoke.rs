@@ -14,6 +14,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         return Some(2);
     };
     let home = std::env::temp_dir().join(format!("sugento-check-{}", std::process::id()));
+    crate::store::assert_not_real_folder(&home);
     let _ = std::fs::create_dir_all(&home);
     // SAFETY: single-threaded start-up, before anything reads it.
     unsafe { std::env::set_var("SUGENTO_HOME", &home) };

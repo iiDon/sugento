@@ -16,7 +16,79 @@ pub fn folder() -> Option<PathBuf> {
     if let Some(own) = TEST_FOLDER.with(|own| own.borrow().as_ref().map(|own| own.0.clone())) {
         return Some(own);
     }
+    #[cfg(test)]
+    {
+        // Under test the default resolver never returns a real folder: a test
+        // must have its own folder (`test_app`) or set `SUGENTO_HOME`.
+        let home = std::env::var_os("SUGENTO_HOME")
+            .expect("a test reached the default data folder: give it its own folder");
+        let home = PathBuf::from(home);
+        assert_not_real_folder(&home);
+        Some(home)
+    }
+    #[cfg(not(test))]
     folder_in(std::env::var_os("SUGENTO_HOME"), dirs::config_dir())
+}
+
+/// Turns a path into a comparable one: the real path of its deepest existing
+/// part, plus the rest. Works for folders that do not exist yet.
+fn resolve(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    // Drop `.` and `..` first, so a dotted way to a folder that does not exist
+    // yet is still seen.
+    let mut at = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                at.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => at.push(other),
+        }
+    }
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&at) {
+            let mut out = real;
+            out.extend(rest.iter().rev());
+            return out;
+        }
+        match (at.parent().map(Path::to_path_buf), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Says why `folder` must not be written by a test: it is the real `Sugento`
+/// or `Sugento-dev` folder under `config`, or a parent of one.
+pub(crate) fn real_folder_problem(folder: &Path, config: &Path) -> Option<String> {
+    let norm = |path: &Path| resolve(path).to_string_lossy().to_lowercase();
+    let folder_text = norm(folder);
+    let folder_path = Path::new(&folder_text);
+    for name in ["Sugento", "Sugento-dev"] {
+        let real = norm(&config.join(name));
+        if Path::new(&real).starts_with(folder_path) {
+            return Some(format!(
+                "{} is the real {name} data folder or a parent of it",
+                folder.display()
+            ));
+        }
+    }
+    None
+}
+
+/// The one guard for every test and test-only path that writes app state:
+/// panics when `folder` is the real data folder (or a parent of it).
+pub(crate) fn assert_not_real_folder(folder: &Path) {
+    let Some(config) = dirs::config_dir() else {
+        return;
+    };
+    if let Some(problem) = real_folder_problem(folder, &config) {
+        panic!("refusing to use a real data folder: {problem}");
+    }
 }
 
 #[cfg(test)]
@@ -245,6 +317,38 @@ mod tests {
             Some(PathBuf::from("mine"))
         );
         assert_eq!(folder_in(None, None), None);
+    }
+
+    #[test]
+    fn guard_refuses_real_folders_and_their_parents() {
+        let config = std::env::temp_dir().join(format!("sugento-guard-{}", std::process::id()));
+        for name in ["Sugento", "Sugento-dev"] {
+            assert!(real_folder_problem(&config.join(name), &config).is_some());
+        }
+        // A parent of a real folder, and a dotted way to the same folder.
+        assert!(real_folder_problem(&config, &config).is_some());
+        assert!(
+            real_folder_problem(&config.join("x").join("..").join("Sugento"), &config).is_some()
+        );
+        // Own temp folders and siblings are fine.
+        assert!(real_folder_problem(&config.join("Sugento-test"), &config).is_none());
+        assert!(
+            real_folder_problem(&std::env::temp_dir().join("sugento-other"), &config).is_none()
+        );
+    }
+
+    /// Fails if a test resolves the real Sugento or Sugento-dev folder.
+    #[test]
+    fn no_test_resolves_a_real_data_folder() {
+        let config = dirs::config_dir().expect("a config folder");
+        // Both the plain resolver and a test's own folder must be away from it.
+        let _ = crate::tests::test_app();
+        let resolved = folder().expect("a test data folder");
+        assert_eq!(real_folder_problem(&resolved, &config), None);
+        assert_eq!(
+            real_folder_problem(&folder_in(None, Some(config.clone())).unwrap(), &config).is_some(),
+            true
+        );
     }
 
     /// A new, empty folder for one test.
