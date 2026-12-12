@@ -54,7 +54,10 @@ fn own(project: &Project) -> impl Iterator<Item = &BoardColumn> {
 /// not write code, who must not read "PR".
 fn check_known(name: &str, used: &str, plain: bool) -> Result<(), String> {
     let internal: &[&str] = if plain {
-        &["worker", "workers", "lead", "leads", "pr", "prs", "mr"]
+        &[
+            "worker", "workers", "lead", "leads", "pr", "prs", "mr", "merge", "ci", "commit",
+            "branch",
+        ]
     } else {
         &["worker", "workers", "lead", "leads"]
     };
@@ -1062,5 +1065,16 @@ mod tests {
                 .unwrap_err()
                 .contains("PR")
         );
+    }
+
+    #[test]
+    fn a_not_a_coder_set_refuses_merge_ci_commit_and_branch() {
+        for word in ["merge", "CI", "Commit", "branch"] {
+            let mut specs = plan(["Being built", "Being checked", "Waiting for you", "Live"]);
+            specs[1].meaning = format!("Leaves when the {word} is done.");
+            let why = set(&mut empty(), &specs, true).unwrap_err();
+            assert!(why.contains(word), "{why}");
+            assert!(set(&mut empty(), &specs, false).is_ok());
+        }
     }
 }
