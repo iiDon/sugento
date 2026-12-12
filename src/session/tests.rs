@@ -38,6 +38,17 @@ fn fake_claude() {
             let quoted = serde_json::to_string(said).unwrap();
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":{quoted}}}]}},"session_id":"s1"}}"#).unwrap();
         }
+        if prompt.contains("slow") {
+            // Held until the test creates the release file (it is taken
+            // away again), so the order does not depend on any delay. The
+            // long cap only ends a lost fake.
+            if let Ok(path) = std::env::var("FAKE_RELEASE") {
+                let end = Instant::now() + Duration::from_secs(60);
+                while std::fs::remove_file(&path).is_err() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
         if prompt.contains("die") {
             std::process::exit(3);
         }
@@ -426,7 +437,13 @@ mod token {
         dir
     }
 
+    fn release(name: &str) -> std::path::PathBuf {
+        folder(name).with_extension("release")
+    }
+
     struct Fixture {
+        /// The file that lets a held "slow" turn of the fake go on.
+        release: std::path::PathBuf,
         server: Server,
         live: Live,
         attach: Attach,
@@ -449,13 +466,17 @@ mod token {
             ..request("")
         });
         live.adopt(pass);
-        let child = live.0.tree.spawn(&mut fake("live", start_ms)).unwrap();
+        let mut command = fake("live", start_ms);
+        let release = release(name);
+        command.env("FAKE_RELEASE", &release);
+        let child = live.0.tree.spawn(&mut command).unwrap();
         live.attach(child, None).unwrap();
         Fixture {
             server,
             live,
             attach,
             bearer,
+            release,
         }
     }
 
@@ -466,6 +487,10 @@ mod token {
             .filter(|turn| *turn != crate::mcp::IDLE)
     }
 
+    // Flake #320 was a race in this test, not in the binding: the fake used
+    // to answer at once, so the end of the turn (which unbinds the token)
+    // could come before the check below. The binding itself is made under
+    // the session lock before the line is written.
     #[test]
     fn a_call_between_turns_is_refused_and_each_turn_is_bound_to_its_own_number() {
         runtime().block_on(async {
@@ -473,11 +498,17 @@ mod token {
             assert_eq!(who(&f), Some(1));
             for turn in 1..=3 {
                 f.live
-                    .send("hi", true, Some((owner(turn), role())))
+                    .send("slow", true, Some((owner(turn), role())))
                     .unwrap();
-                // While the turn runs, the token is this turn's.
+                // The fake holds the turn until released, so the end of
+                // the turn cannot come first: the token is this turn's.
                 assert_eq!(who(&f), Some(turn));
-                f.live.events().collect::<Vec<_>>().await;
+                std::fs::write(&f.release, "").unwrap();
+                // A release that did not reach the fake fails here, it
+                // does not pass slowly.
+                tokio::time::timeout(Duration::from_secs(20), f.live.events().collect::<Vec<_>>())
+                    .await
+                    .expect("the turn was not released");
                 // Between turns: refused.
                 assert_eq!(who(&f), None);
             }
