@@ -812,7 +812,7 @@ pub struct Call {
     /// Whose token it was when the call reached the door. If it is someone
     /// else's turn by the time the app carries it out, it is refused: a call
     /// of turn N never counts for turn N+1.
-    stamp: Option<Owner>,
+    stamp: Owner,
 }
 
 impl Call {
@@ -821,6 +821,7 @@ impl Call {
         id: String,
         tool: Tool,
         arguments: Value,
+        stamp: Owner,
     ) -> (Self, oneshot::Receiver<Result<String, String>>) {
         let (reply, answer) = oneshot::channel();
         let call = Call {
@@ -829,7 +830,7 @@ impl Call {
             tool,
             arguments,
             reply: Arc::new(Mutex::new(Some(reply))),
-            stamp: None,
+            stamp,
         };
         (call, answer)
     }
@@ -1091,8 +1092,7 @@ async fn call(
     if !arguments.is_object() {
         return Ok(outcome(Err("`arguments` must be an object.".to_owned())));
     }
-    let (mut call, answer) = Call::new(token, id, tool, arguments);
-    call.stamp = Some(stamp);
+    let (call, answer) = Call::new(token, id, tool, arguments, stamp);
     let busy = || Err("Sugento is busy. Nothing was done; call again.".to_owned());
     let result = timeout(ANSWER_LIMIT, async {
         calls.send(call).await.ok()?;
@@ -1152,7 +1152,7 @@ impl crate::App {
             return over();
         };
         // Taken in by an earlier turn, finished in a later one: refused.
-        if call.stamp.is_some_and(|stamp| stamp != owner) {
+        if call.stamp != owner {
             return over();
         }
         let key = (owner.project, owner.agent);

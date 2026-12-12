@@ -664,6 +664,54 @@ mod token {
     }
 
     #[test]
+    fn a_stop_while_the_process_is_still_starting_leaves_nothing_running() {
+        runtime().block_on(async {
+            // The process is started (attached) but takes 600 ms to say anything.
+            let f = fixture("starting", 600);
+            let live = f.live.clone();
+            let turn_events = tokio::spawn({
+                let live = live.clone();
+                let request = TurnRequest {
+                    mcp: Some(f.attach.clone()),
+                    ..request("hi")
+                };
+                async move {
+                    turn(
+                        live,
+                        request,
+                        true,
+                        Some((owner(1), role())),
+                        Tree::default(),
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            live.halt();
+            let events = tokio::time::timeout(Duration::from_secs(20), turn_events)
+                .await
+                .expect("the turn did not end")
+                .unwrap();
+            // It never answered, and ended as a failed turn.
+            assert!(texts(&events).is_empty(), "{events:?}");
+            assert!(matches!(
+                events.last(),
+                Some(RunEvent::Finished { error: Some(_) })
+            ));
+            assert_eq!(who(&f), None);
+            assert!(!f.attach.config.exists());
+            for _ in 0..100 {
+                if f.live.0.tree.gone() && f.live.0.dead.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("the process was still running after the stop");
+        });
+    }
+
+    #[test]
     fn a_stop_during_the_start_is_a_stop_and_nothing_else_runs() {
         runtime().block_on(async {
             let live = Live::new(&request("hi"));

@@ -957,6 +957,11 @@ pub struct App {
     turns: HashMap<(usize, AgentId), Turn>,
     /// The open Claude process of an agent, when live sessions are on.
     lives: HashMap<(usize, AgentId), session::Live>,
+    /// Turns in a row, by agent, whose live session started without Sugento's
+    /// tools.
+    live_failures: HashMap<(usize, AgentId), u8>,
+    /// Agents that use one process per message after two such turns.
+    live_off: std::collections::HashSet<(usize, AgentId)>,
     /// Processes of stopped turns that may not have ended yet.
     ending: Vec<((usize, AgentId), Tree)>,
     /// The app is closing: nothing new is started.
@@ -1084,6 +1089,8 @@ impl App {
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
             lives: HashMap::new(),
+            live_failures: HashMap::new(),
+            live_off: Default::default(),
             ending: Vec::new(),
             closing: false,
             reviews: Default::default(),
@@ -2975,6 +2982,8 @@ impl App {
                 for live in std::mem::take(&mut self.lives).into_values() {
                     live.close();
                 }
+                self.live_failures.clear();
+                self.live_off.clear();
                 self.edit_project(|p| p.live_session = !p.live_session)
             }
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
@@ -4834,6 +4843,7 @@ impl App {
             let live = if project.live_session
                 && request.provider == Provider::Claude
                 && earlier.is_empty()
+                && !self.live_off.contains(&(pi, id))
             {
                 match self.lives.get(&(pi, id)) {
                     // The open process keeps its own token; this turn's is
@@ -5023,10 +5033,24 @@ impl App {
             RunEvent::Tools(connected) => {
                 if turn.tools {
                     turn.connected = connected;
+                    if connected {
+                        self.live_failures.remove(&(pi, id));
+                    }
                     if !connected {
                         // A live process whose server is down would stay so
                         // for every turn: it closes after this one.
                         turn.retire_live = true;
+                        if self.lives.contains_key(&(pi, id)) {
+                            let failed = self.live_failures.entry((pi, id)).or_insert(0);
+                            *failed += 1;
+                            if *failed >= 2 && self.live_off.insert((pi, id)) {
+                                self.notice = Some(format!(
+                                    "{}: Sugento's tools did not connect twice in a live session; this agent now uses one process per message.",
+                                    agent.name
+                                ));
+                                return Task::none();
+                            }
+                        }
                         self.notice = Some(format!(
                             "{}: Sugento's tools did not connect; the action block is used.",
                             agent.name
