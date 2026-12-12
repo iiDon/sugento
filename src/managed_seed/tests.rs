@@ -886,7 +886,7 @@ fn a_slow_delete_never_holds_up_a_build_start_of_another_repo() {
     let during = || {
         // In the middle of the delete: the lock is free, another repo gets
         // its place at once, and this one is refused.
-        assert!(deleting().contains(&mine));
+        assert!(deleting().iter().any(|(i, _)| *i == mine));
         let got = claim(&other).expect("another repo was held up");
         assert!(
             claim(&mine).is_none(),
@@ -894,9 +894,9 @@ fn a_slow_delete_never_holds_up_a_build_start_of_another_repo() {
         );
         running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &got));
     };
-    delete_hooked(&repo, &seeds, Vec::new(), &during);
+    delete_hooked(&repo, &seeds, Vec::new(), &during, &|_, _| {});
     assert!(began.elapsed() < Duration::from_secs(10));
-    assert!(!deleting().contains(&mine));
+    assert!(!deleting().iter().any(|(i, _)| *i == mine));
     // After the delete the repo can build again.
     let again = claim(&mine).unwrap();
     running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &again));
@@ -1047,4 +1047,47 @@ fn the_consent_box_looks_at_the_disk_for_a_moment_only() {
     let began = std::time::Instant::now();
     assert!(consent(&repo, &seeds).is_some());
     assert!(began.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn a_start_during_a_delete_is_kept_and_runs_when_the_delete_ends() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("kept-start");
+    let mine = repo_id(&repo);
+    let ran: std::sync::Mutex<Vec<(PathBuf, Vec<PathBuf>)>> = Default::default();
+    let during = || {
+        let workers = [PathBuf::from("w1")];
+        assert!(claim_or_wait(&mine, Some((&repo, &[]))).is_none());
+        // A second one replaces the first: one run after the delete.
+        assert!(claim_or_wait(&mine, Some((&repo, &workers))).is_none());
+        assert!(
+            ran.lock().unwrap().is_empty(),
+            "ran before the delete ended"
+        );
+    };
+    let again = |path: PathBuf, workers: Vec<PathBuf>| ran.lock().unwrap().push((path, workers));
+    delete_hooked(&repo, &seeds, Vec::new(), &during, &again);
+    let ran = ran.lock().unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].0, repo);
+    assert_eq!(ran[0].1, vec![PathBuf::from("w1")]);
+}
+
+#[test]
+fn a_seed_whose_marker_is_gone_is_not_a_source_even_with_its_files_there() {
+    // The delete removes the marker before anything of `current`, so a seed
+    // that is half deleted looks exactly like this and is never used.
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("half");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    let folder = seed_folder(&seeds, &repo);
+    assert!(finished_source(&repo, &seeds, &[]).is_some());
+    std::fs::remove_file(folder.join("finished.json")).unwrap();
+    assert!(folder.join("current/target/built.txt").is_file());
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+    delete_hooked(&repo, &seeds, Vec::new(), &|| {}, &|_, _| {});
+    assert!(!folder.exists());
 }

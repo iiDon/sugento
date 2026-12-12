@@ -725,7 +725,7 @@ pub fn delete(repo: &Path, root: &Path) {
 /// under the lock, then the lock is let go: the recursive delete can take
 /// minutes and must not hold up `kick`, which runs on the UI thread.
 pub fn delete_after(repo: &Path, root: &Path, stopped: Vec<std::sync::Arc<AtomicBool>>) {
-    delete_hooked(repo, root, stopped, &|| {});
+    delete_hooked(repo, root, stopped, &|| {}, &kick);
 }
 
 fn delete_hooked(
@@ -733,6 +733,7 @@ fn delete_hooked(
     root: &Path,
     stopped: Vec<std::sync::Arc<AtomicBool>>,
     during: &dyn Fn(),
+    again: &dyn Fn(PathBuf, Vec<PathBuf>),
 ) {
     for _ in 0..150 {
         if !running()
@@ -749,26 +750,53 @@ fn delete_hooked(
         if hold.iter().any(|(i, _)| *i == id) {
             return;
         }
-        deleting().push(id.clone());
+        deleting().push((id.clone(), None));
     }
     during();
     delete_now(repo, root);
-    deleting().retain(|i| *i != id);
+    // A start that came during the delete was kept: it runs now.
+    let later = {
+        let mut list = deleting();
+        let at = list.iter().position(|(i, _)| *i == id);
+        at.and_then(|at| list.remove(at).1)
+    };
+    if let Some((path, workers)) = later {
+        again(path, workers);
+    }
 }
 
 /// Repos whose seed folder is being deleted now. Lock order: `running`, then
 /// this one.
-static DELETING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static DELETING: std::sync::Mutex<Vec<Deleting>> = std::sync::Mutex::new(Vec::new());
 
-fn deleting() -> std::sync::MutexGuard<'static, Vec<String>> {
+/// A repo being deleted, and the one start (repo, worker folders) that came
+/// meanwhile and waits for the end.
+type Deleting = (String, Option<(PathBuf, Vec<PathBuf>)>);
+
+fn deleting() -> std::sync::MutexGuard<'static, Vec<Deleting>> {
     DELETING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Takes the place of a build for `id`: `None` while its folder is being
 /// deleted. Never waits for a delete.
+#[cfg(test)]
 fn claim(id: &str) -> Option<std::sync::Arc<AtomicBool>> {
+    claim_or_wait(id, None)
+}
+
+/// `claim`; while the folder is being deleted the start is not dropped: `wait`
+/// is kept (the newest one) and run when the delete ends. Both are decided
+/// under the locks, so a start cannot fall between the end of a delete and
+/// the note of it.
+fn claim_or_wait(
+    id: &str,
+    wait: Option<(&Path, &[PathBuf])>,
+) -> Option<std::sync::Arc<AtomicBool>> {
     let mut list = running();
-    if deleting().iter().any(|i| i == id) {
+    if let Some(entry) = deleting().iter_mut().find(|(i, _)| i == id) {
+        if let Some((path, workers)) = wait {
+            entry.1 = Some((path.to_path_buf(), workers.to_vec()));
+        }
         return None;
     }
     let flag = std::sync::Arc::new(AtomicBool::new(false));
@@ -787,6 +815,8 @@ fn delete_now(repo: &Path, root: &Path) {
     if real.parent() != Some(real_root.as_path()) {
         return;
     }
+    // The marker goes first: a seed that is half deleted is never finished.
+    let _ = std::fs::remove_file(folder.join("finished.json"));
     remove_part(repo, &folder, "next");
     remove_part(repo, &folder, "old");
     remove_part(repo, &folder, "current");
@@ -952,7 +982,7 @@ pub fn kick(repo: PathBuf, workers: Vec<PathBuf>) {
         return;
     }
     let Some(root) = root() else { return };
-    let Some(cancel) = claim(&repo_id(&repo)) else {
+    let Some(cancel) = claim_or_wait(&repo_id(&repo), Some((&repo, &workers))) else {
         return;
     };
     let flag = cancel.clone();
