@@ -961,7 +961,7 @@ pub enum Message {
     TidyReady(usize, u64, Box<Tidy>),
     /// A folder was dealt with, for the card with this title: `Some(reason)`
     /// when it was kept.
-    FolderTidied(usize, u64, String, Option<String>),
+    FolderTidied(usize, u64, String, PathBuf, Option<String>),
     /// The folder of a card whose pull request merged was looked at.
     MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
@@ -1085,6 +1085,8 @@ pub struct App {
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
     pub cancel_ask: Option<u64>,
+    /// Worker folders being checked for removal: no reopen meanwhile.
+    pub tidying: std::collections::HashSet<PathBuf>,
     pub page: Page,
     /// The GitHub issues of each repo of the open project.
     pub issues: HashMap<usize, Vec<github::Issue>>,
@@ -1267,6 +1269,7 @@ impl App {
             last_frame: Instant::now(),
             model_search: String::new(),
             cancel_ask: None,
+            tidying: Default::default(),
             page: Page::Board,
             issues: HashMap::new(),
             plan: plan_cache::Plan::default(),
@@ -4016,6 +4019,7 @@ impl App {
                         title: card.title.clone(),
                         why: TidyWhy::UserCancel,
                         pr: None,
+                        seed_running: false,
                     };
                     tasks.push(self.start_tidy(pi, card.worker, card_id, tidy));
                 }
@@ -4055,16 +4059,17 @@ impl App {
                 if !wanted {
                     return Task::none();
                 }
-                let title = tidy.title.clone();
-                let work = tokio::task::spawn_blocking(move || {
-                    keep::remove_if_clean(&tidy.repo, &tidy.worktree, &tidy.branch, tidy.pr).err()
-                });
+                let (title, folder) = (tidy.title.clone(), tidy.worktree.clone());
+                // From here until it is done, no reopen may start a worker in it.
+                self.tidying.insert(folder.clone());
+                let work = tokio::task::spawn_blocking(move || tidy_now(&tidy));
                 Task::perform(work, move |done| {
                     let why = done.unwrap_or_else(|_| Some("kept: could not be checked".into()));
-                    Message::FolderTidied(pi, card_id, title.clone(), why)
+                    Message::FolderTidied(pi, card_id, title.clone(), folder.clone(), why)
                 })
             }
-            Message::FolderTidied(pi, card_id, title, why) => {
+            Message::FolderTidied(pi, card_id, title, folder, why) => {
+                self.tidying.remove(&folder);
                 let Some(project) = self.state.projects.get_mut(pi) else {
                     return Task::none();
                 };
@@ -6289,6 +6294,7 @@ impl App {
                             title: found.title.clone(),
                             why: TidyWhy::Cancelled,
                             pr: None,
+                            seed_running: false,
                         })
                     })
                     .flatten();
@@ -6303,6 +6309,15 @@ impl App {
                 column,
                 reason,
             } => {
+                // Its folder is being checked for removal right now.
+                let folder = project.cards.iter().find(|c| c.id == card);
+                if folder.is_some_and(|c| self.tidying.contains(&c.worktree)) {
+                    return Err(
+                        "Its folder is being removed right now; reopen it again in a moment."
+                            .to_owned()
+                            .into(),
+                    );
+                }
                 card_tools::reopen(project, from, card, column.as_deref(), &reason)?;
             }
             Action::MoveCard {
@@ -7047,6 +7062,7 @@ impl App {
                     title,
                     why: TidyWhy::Merged,
                     pr: Some(number),
+                    seed_running: false,
                 });
                 self.ship_card(pi, card_id);
                 if let Some(tidy) = tidy {
@@ -7069,7 +7085,8 @@ impl App {
         Task::future(async move {
             runner::tree::ended(earlier).await;
             // A copy still running for this folder ends first.
-            seed::cancel_and_wait(&tidy.worktree).await;
+            let mut tidy = tidy;
+            tidy.seed_running = !seed::cancel_and_wait(&tidy.worktree).await;
             Message::TidyReady(pi, card_id, tidy)
         })
     }
@@ -7209,6 +7226,17 @@ pub struct Tidy {
     why: TidyWhy,
     /// The pull request that merged.
     pr: Option<u64>,
+    /// A seed copy into the folder had not stopped when the wait ended.
+    seed_running: bool,
+}
+
+/// Checks and removes the folder of `tidy`; `Some(reason)` when it was kept.
+/// Runs git: not on the UI thread.
+fn tidy_now(tidy: &Tidy) -> Option<String> {
+    if tidy.seed_running {
+        return Some("kept: seed copy still running".to_owned());
+    }
+    keep::remove_if_clean(&tidy.repo, &tidy.worktree, &tidy.branch, tidy.pr).err()
 }
 
 impl Tidy {
@@ -8990,6 +9018,7 @@ pub(crate) mod tests {
             title: "t".into(),
             why,
             pr: None,
+            seed_running: false,
         };
         let cancelled = tidy(TidyWhy::Cancelled);
         // Not ended: nothing asked for it.
@@ -9022,6 +9051,62 @@ pub(crate) mod tests {
         assert!(!user.wanted(project, card));
         project.cards.retain(|c| c.id != card && c.id != card + 100);
         assert!(user.wanted(project, card));
+    }
+
+    #[test]
+    fn a_reopen_waits_while_the_folder_is_being_checked_for_removal() {
+        let mut app = queue_app(0);
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let (card, worker) = (project.cards[0].id, project.cards[0].worker);
+        let lead = project.lead_of(0).unwrap().id;
+        project.agent_mut(worker).unwrap().busy = false;
+        card_tools::finish(
+            project,
+            lead,
+            card,
+            card_tools::Outcome::Cancelled,
+            None,
+            "x",
+        )
+        .unwrap();
+        let folder = project.cards[0].worktree.clone();
+        let reopen = format!(
+            "```sugento\n[{{\"do\":\"reopen_card\",\"card\":{card},\"reason\":\"again\"}}]\n```"
+        );
+        app.tidying.insert(folder.clone());
+        let _ = app.apply_actions(0, lead, actions::parse(&reopen).0);
+        assert!(
+            app.state.projects[0].cards[0].marks.ended.is_some(),
+            "refused while the folder is being removed"
+        );
+        app.tidying.remove(&folder);
+        let _ = app.apply_actions(0, lead, actions::parse(&reopen).0);
+        assert!(app.state.projects[0].cards[0].marks.ended.is_none());
+    }
+
+    #[test]
+    fn a_seed_copy_still_running_keeps_the_folder() {
+        let root = std::env::temp_dir().join(format!("sugento-tidy-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tree = root.join(".sugento-worktrees").join("wt");
+        std::fs::create_dir_all(&tree).unwrap();
+        let tidy = Tidy {
+            repo: root.join("repo"),
+            worktree: tree.clone(),
+            branch: "b".into(),
+            title: "t".into(),
+            why: TidyWhy::Cancelled,
+            pr: None,
+            seed_running: true,
+        };
+        assert_eq!(
+            tidy_now(&tidy),
+            Some("kept: seed copy still running".to_owned())
+        );
+        assert!(tree.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

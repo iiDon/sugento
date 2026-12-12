@@ -405,8 +405,9 @@ fn in_worktrees(repo: &Path, worktree: &Path) -> bool {
         .parent()
         .and_then(|parent| parent.canonicalize().ok())
         .is_some_and(|parent| parent == root);
-    let real = std::fs::symlink_metadata(worktree)
-        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+    let real = std::fs::symlink_metadata(worktree).is_ok_and(|meta| {
+        meta.is_dir() && !meta.file_type().is_symlink() && !crate::github::is_reparse(&meta)
+    });
     inside && real
 }
 
@@ -446,17 +447,30 @@ pub fn blocker(worktree: &Path, branch: &str, merged_pr: Option<u64>) -> Option<
     // either, which only keeps more folders.)
     // An untracked `.gitignore` could hide itself and its whole folder (a
     // `*` in it), so such a file is itself unsaved work, and is not obeyed.
-    let Ok(ignores) = git(
+    // Not counted: one inside a folder the tracked rules already ignore
+    // (pytest, mypy, ruff and venv write their own). With `--directory` git
+    // lists such a folder as one entry (ending in `/`) and does not look
+    // inside it, so `target/` and `node_modules/` are not walked.
+    let Ok(ignored) = git(
         worktree,
-        &["ls-files", "--others", "--", ":(glob)**/.gitignore"],
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-per-directory=.gitignore",
+            "--directory",
+        ],
     ) else {
         return unknown();
     };
-    if ignores.lines().any(|line| !line.is_empty()) {
-        let n = ignores.lines().filter(|line| !line.is_empty()).count() as u64;
+    let hiding = ignored
+        .lines()
+        .filter(|line| !line.ends_with('/') && line.rsplit('/').next() == Some(".gitignore"))
+        .count() as u64;
+    if hiding > 0 {
         return Some(format!(
             "{} not saved or not committed",
-            count(n, "file", "files")
+            count(hiding, "file", "files")
         ));
     }
     let Ok(untracked) = git(
@@ -941,6 +955,20 @@ mod tests {
     }
 
     #[test]
+    fn tools_own_gitignore_in_an_ignored_folder_does_not_block() {
+        let (root, work, tree) = worktree("rm-pytest");
+        std::fs::write(tree.join(".gitignore"), "ignored\n.pytest_cache/\n").unwrap();
+        commit(&tree, "ignore the cache");
+        git(&tree, &["push", "-q", "origin", "wt"]).unwrap();
+        std::fs::create_dir(tree.join(".pytest_cache")).unwrap();
+        std::fs::write(tree.join(".pytest_cache").join(".gitignore"), "*\n").unwrap();
+        std::fs::write(tree.join(".pytest_cache").join("README.md"), "x").unwrap();
+        assert_eq!(remove_if_clean(&work, &tree, "wt", None), Ok(()));
+        assert!(!tree.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_sibling_folder_and_a_link_are_never_removed() {
         let (root, work, tree) = worktree("rm-sibling");
         let sibling = root.join("sibling");
@@ -956,6 +984,20 @@ mod tests {
         {
             let link = root.join(".sugento-worktrees").join("link");
             std::os::unix::fs::symlink(&sibling, &link).unwrap();
+            assert!(remove_if_clean(&work, &link, "wt", None).is_err());
+            assert!(sibling.exists());
+        }
+        #[cfg(windows)]
+        {
+            // A junction needs no special right, unlike a symbolic link.
+            let link = root.join(".sugento-worktrees").join("junction");
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&sibling)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
             assert!(remove_if_clean(&work, &link, "wt", None).is_err());
             assert!(sibling.exists());
         }

@@ -722,8 +722,9 @@ impl Active {
 }
 
 /// Ends the seed of `worktree`, if one runs, and waits (at most 10 s) for it
-/// to stop. Used when a worker is stopped or its folder is removed.
-pub async fn cancel_and_wait(worktree: &Path) {
+/// to stop. Used when a worker is stopped or its folder is removed. False when
+/// a copy has not stopped by then: it may still write into the folder.
+pub async fn cancel_and_wait(worktree: &Path) -> bool {
     let found: Vec<Arc<Active>> = active_list()
         .iter()
         .filter(|(path, _)| path == worktree)
@@ -734,10 +735,11 @@ pub async fn cancel_and_wait(worktree: &Path) {
     }
     for _ in 0..200 {
         if found.iter().all(|a| a.finished.load(Ordering::Relaxed)) {
-            return;
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    found.iter().all(|a| a.finished.load(Ordering::Relaxed))
 }
 
 /// Runs the seed in the background and returns at once. `env.cancel` is

@@ -164,7 +164,7 @@ fn remove_if_empty(repo: &Path, worktree: &Path) -> Result<(), String> {
     std::fs::remove_dir(worktree).map_err(|error| error.to_string())
 }
 
-fn is_reparse(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
