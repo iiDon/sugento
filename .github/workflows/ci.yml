@@ -3,6 +3,13 @@ on:
   push:
     branches: [main]
   pull_request:
+    # ready_for_review starts the full run when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
+# A newer push to the same PR branch cancels the older run.
+# Pushes to main are never cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     # Run the same steps on Windows, macOS and Linux.
@@ -10,11 +17,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        # Draft PRs get Linux only. Ready PRs and main get all three, so the
+        # protected-branch rule still sees all three job names before merge.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.draft && '["ubuntu-22.04"]' || '["windows-latest","macos-latest","ubuntu-22.04"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Build cache: cargo registry and target, keyed on Cargo.lock, the Rust version and the OS.
       - uses: Swatinem/rust-cache@v2
       # Check the code formatting. Only once is enough, so Windows only.
       - name: Check formatting
