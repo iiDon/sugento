@@ -3217,7 +3217,9 @@ fn icon_names_images() {
     empty.state.projects.clear();
     empty.state.current = None;
     save(&empty, iced::Size::new(1000.0, 600.0), "welcome");
+}
 
+#[test]
 fn the_ring_does_not_follow_when_another_button_takes_its_place() {
     use crate::focus::button;
     let two = |first: Message, second: Message| -> iced::Element<'static, Message> {
