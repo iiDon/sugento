@@ -1313,12 +1313,41 @@ fn inside_repo(dir: &str, repo: &Path) -> Option<String> {
     } else {
         repo.join(path)
     };
-    // A real folder is checked after links are resolved; one that is not
-    // there yet, as written (it has no `..`, so it cannot climb).
-    let checked = full.canonicalize().unwrap_or(full);
+    // Only a real folder, after links are resolved: a missing one could
+    // later be a link that points outside the repo.
+    let checked = full.canonicalize().ok().filter(|p| p.is_dir())?;
     let (real, root) = (comparable(&checked), comparable(repo));
     let inside = real == root || real.starts_with(&format!("{root}/"));
     inside.then(|| shown_path(&checked))
+}
+
+/// Said above the extra folders in the box.
+const FOLDERS_NOTE: &str = "Extra folders are folders of your main copy of the repo, not of the \
+    agent's working copy.";
+
+/// A repo on a network share: its paths cannot be passed on safely.
+fn is_unc(repo: &Path) -> bool {
+    let text = repo.to_string_lossy();
+    text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\"))
+}
+
+/// Whether `pattern` (with `*` for any text) matches `text`.
+fn glob(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, tail)) => text.strip_prefix(head).is_some_and(|rest| {
+            (0..=rest.len())
+                .filter(|&i| rest.is_char_boundary(i))
+                .any(|i| glob(tail, &rest[i..]))
+        }),
+    }
+}
+
+/// Whether a tool name (lower case) of a deny or ask rule could match
+/// Sugento's own tools: by name, by a prefix, or by a wildcard.
+fn hits_sugento_tools(tool: &str) -> bool {
+    let ours = format!("mcp__{}", crate::mcp::NAME);
+    tool.starts_with(&ours) || glob(tool, &ours) || glob(tool, &format!("{ours}__report"))
 }
 
 /// A path as given to the CLI: without the `\\?\` start Windows adds.
@@ -1379,18 +1408,32 @@ fn parse_permissions(
                     "a `permissions.{kind}` entry is too long or has a control character"
                 ));
             }
+            if text != text.trim() {
+                return Err(format!(
+                    "a `permissions.{kind}` entry has a space at its start or end"
+                ));
+            }
             let mut text = text.to_owned();
             if kind == "additionalDirectories" {
+                if is_unc(repo) {
+                    return Err(
+                        "extra folders are not passed for a repo on a network share (UNC path)"
+                            .to_owned(),
+                    );
+                }
                 // The checked absolute path is what is shown and passed.
                 text = inside_repo(&text, repo).ok_or_else(|| {
-                    format!("the extra folder `{text}` is outside the repo folder: refused")
+                    format!("the extra folder `{text}` is not a real folder inside the repo folder: refused")
                 })?;
+                if text.chars().any(char::is_control) || first_hidden(&text).is_some() {
+                    return Err("an extra folder path has a hidden character: refused".to_owned());
+                }
+                if !lines.iter().any(|l| l == FOLDERS_NOTE) {
+                    lines.push(FOLDERS_NOTE.to_owned());
+                }
             }
             let tool = text.split('(').next().unwrap_or("").to_ascii_lowercase();
-            if kind != "allow"
-                && kind != "additionalDirectories"
-                && tool.starts_with("mcp__sugento")
-            {
+            if kind != "allow" && kind != "additionalDirectories" && hits_sugento_tools(&tool) {
                 return Err(format!(
                     "the {kind} rule `{text}` would stop Sugento's own tools: refused"
                 ));
@@ -2321,6 +2364,7 @@ mod tests {
             {"type": "command", "command": command}]}]}})
         .to_string();
         let dir = with_settings(label, &text);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::create_dir_all(dir.join(".claude/hooks")).unwrap();
         std::fs::write(
             dir.join(".claude/hooks/check.sh"),
@@ -2781,6 +2825,7 @@ mod tests {
     fn permissions_ask(label: &str, permissions: &str) -> (PathBuf, Ask) {
         let text = format!(r#"{{"permissions": {permissions}}}"#);
         let dir = with_settings(label, &text);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
         let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
             panic!("expected a question");
         };
@@ -2948,9 +2993,102 @@ mod tests {
         assert!(ask.approvals.contains_key("settings.json"));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn extra_folders_must_be_real_folders_and_say_whose_copy() {
+        let (dir, ask) = permissions_ask("perm-missing", r#"{"additionalDirectories": ["nope"]}"#);
+        assert!(!ask.approvals.contains_key("settings.json"));
+        assert!(ask.lines.concat().contains("not a real folder"));
+        std::fs::write(dir.join("afile"), "x").unwrap();
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"permissions": {"additionalDirectories": ["afile"]}}"#,
+        )
+        .unwrap();
+        let Load::Unapproved(ask) = check(&dir, &BTreeMap::new(), "sugplug") else {
+            panic!("expected a question");
+        };
+        assert!(!ask.approvals.contains_key("settings.json"));
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, ask) = permissions_ask("perm-docs", r#"{"additionalDirectories": ["docs"]}"#);
+        let shown = ask.lines.concat();
+        assert!(shown.contains("main copy of the repo, not of the agent's working copy"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn indirect_matches_of_sugento_tools_and_odd_rule_text_are_refused() {
+        for kind in ["deny", "ask"] {
+            for rule in [
+                "*",
+                "mcp__*",
+                "mcp__s*",
+                "mcp*",
+                "mcp__sugento*",
+                "mcp__*gento",
+                "mcp__*__report",
+                "mcp__sugento__report",
+                "*(x)",
+            ] {
+                let (dir, ask) =
+                    permissions_ask("perm-glob", &format!(r#"{{"{kind}": ["{rule}"]}}"#));
+                assert!(
+                    !ask.approvals.contains_key("settings.json"),
+                    "{kind} {rule}"
+                );
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        for rule in [" Bash(rm *)", "Bash(rm *) ", "\tBash"] {
+            let (dir, ask) = permissions_ask("perm-space", &format!(r#"{{"deny": ["{rule}"]}}"#));
+            assert!(!ask.approvals.contains_key("settings.json"), "{rule:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Other tools stay fine.
+        for rule in ["Bash(rm *)", "mcp__other__x", "mcp__github*", "Edit"] {
+            let (dir, ask) = permissions_ask("perm-fine", &format!(r#"{{"deny": ["{rule}"]}}"#));
+            assert!(ask.approvals.contains_key("settings.json"), "{rule}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn hidden_characters_in_rules_and_folders_are_refused_like_in_hook_commands() {
+        for permissions in [
+            "{\"deny\": [\"Bash(a)\\u202e\"]}",
+            "{\"ask\": [\"Bash(a)\\u2066\"]}",
+            "{\"allow\": [\"Bash(a)\\u00ad\"]}",
+            "{\"additionalDirectories\": [\"docs\\u200b\"]}",
+            "{\"additionalDirectories\": [\"do\\u202ecs\"]}",
+        ] {
+            let (dir, ask) = permissions_ask("perm-hidden", permissions);
+            assert!(
+                !ask.approvals.contains_key("settings.json"),
+                "{permissions}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_repo_on_a_network_share_gets_no_extra_folders() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"additionalDirectories": ["docs"]}"#).unwrap();
+        for repo in [r"\\?\UNC\server\share\repo", r"\\server\share\repo"] {
+            assert!(is_unc(Path::new(repo)), "{repo}");
+            let why = parse_permissions(&value, Path::new(repo)).unwrap_err();
+            assert!(why.contains("network share"), "{why}");
+        }
+        assert!(!is_unc(Path::new(r"\\?\C:\repo")));
+        assert!(!is_unc(Path::new("/home/x/repo")));
+        // Rules alone are fine there.
+        let rules: serde_json::Value = serde_json::from_str(r#"{"deny": ["Edit"]}"#).unwrap();
+        assert!(parse_permissions(&rules, Path::new(r"\\server\share\r")).is_ok());
+    }
     #[test]
     fn a_folder_inside_the_repo_by_full_path_is_allowed() {
         let dir = repo("perm-inside");
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
         let inside = dir
             .canonicalize()
             .unwrap()
