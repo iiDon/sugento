@@ -2504,3 +2504,55 @@ fn a_brief_stays_small_however_much_the_card_and_project_hold() {
     println!("brief size: {} chars", text.chars().count());
     assert!(text.chars().count() <= 4500, "{}", text.chars().count());
 }
+
+/// Closes the app and starts it again on the same saved file.
+fn restarted(app: &mut App) -> App {
+    let _ = app.update(Message::Quit);
+    App::boot().0
+}
+
+#[test]
+fn a_restart_after_a_busy_session_shows_no_false_digest() {
+    let mut app = digest_app(LONG_AGO);
+    // Changes the user saw while working: cards changed 10 minutes ago, and
+    // the user has been active up to now.
+    let seen = model::now() - 600;
+    for card in &mut app.state.projects[0].cards {
+        card.updated = seen;
+    }
+    // Work for a while: input keeps the saved time current.
+    app.state.last_active = model::now() - 30;
+    app.note_presence();
+    let again = restarted(&mut app);
+    assert!(again.digests.is_empty(), "{:?}", again.digests);
+    assert!(again.state.last_active >= model::now() - 5);
+}
+
+#[test]
+fn a_restart_after_a_long_absence_shows_what_changed() {
+    let mut app = digest_app(LONG_AGO);
+    let gone = model::now() - 3 * 3600;
+    app.state.last_active = gone;
+    // Cards changed after the user left; the file holds the old time.
+    for card in &mut app.state.projects[0].cards {
+        card.updated = gone - 1;
+    }
+    app.state.projects[0].cards[0].merged = true;
+    app.state.projects[0].cards[0].merged_at = gone + 60;
+    app.state.projects[0].cards[0].updated = gone + 60;
+    app.active_saved = 0;
+    assert!(crate::store::save(&app.state));
+    let again = restarted(&mut app);
+    // The Quit above saved the in-memory time (`gone`), so the file is as set.
+    let key = again.state.projects[0].key;
+    let lines: Vec<_> = again
+        .digests
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, d)| d.shown())
+        .unwrap_or_default();
+    assert!(
+        lines.iter().any(|l| l.text.starts_with("Merged:")),
+        "{lines:?}"
+    );
+}
