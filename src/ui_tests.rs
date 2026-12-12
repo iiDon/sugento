@@ -4993,7 +4993,11 @@ fn the_board_offset_survives_agent_updates_ticks_and_a_focus_change() {
     // on some focus changes): on main this sent the board back to its
     // resting place.
     let task = app.update(Message::Resized(size));
-    assert_eq!(task.units(), 0, "no scroll task for a size that did not change");
+    assert_eq!(
+        task.units(),
+        0,
+        "no scroll task for a size that did not change"
+    );
     assert_eq!((app.board_x(), app.board_at.y), (700.0, 90.0));
     let chief = app.state.projects[0].chief().expect("a chief").id;
     for event in [
@@ -5074,11 +5078,13 @@ fn the_offset_is_pulled_back_when_the_content_shrinks() {
     let mut app = board_app(4, true);
     let size = iced::Size::new(1600.0, 900.0);
     draw(&app, size);
-    let _ = app.update(Message::BoardScrolled(iced::widget::scrollable::AbsoluteOffset {
-        x: 9000.0,
-        y: 0.0,
-    }));
+    let _ = app.update(Message::BoardScrolled(
+        iced::widget::scrollable::AbsoluteOffset { x: 9000.0, y: 0.0 },
+    ));
     draw(&app, size);
     assert!(app.board_x() <= app.board_max_x.get());
-    assert!(app.board_x() < 9000.0, "the arrows and chips do not use a stale offset");
+    assert!(
+        app.board_x() < 9000.0,
+        "the arrows and chips do not use a stale offset"
+    );
 }
