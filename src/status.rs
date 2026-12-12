@@ -482,7 +482,8 @@ fn card_facts<'a>(project: &'a Project, card: &'a Card) -> Facts<'a> {
 /// an agent: nobody is working on it.
 pub fn stalled(project: &Project, card: &Card) -> bool {
     let state = of_card(project, card);
-    card.kind == Kind::NeedsYou || state.is_problem()
+    // A rate-limit pause is no problem to chase: it retries by itself.
+    card.kind == Kind::NeedsYou || (state.is_problem() && !matches!(state, State::Paused { .. }))
 }
 
 pub fn of_card(project: &Project, card: &Card) -> State {

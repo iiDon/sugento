@@ -414,6 +414,16 @@ fn action(project: &Project, card: &Card, name: &str) -> Option<Finding> {
             None
         };
     };
+    if pr.state == "CLOSED" && status::stalled(project, card) {
+        // Told once: the key holds the pull request.
+        return Some(finding(
+            format!("closed:{}:{}", card.id, pr.number),
+            format!(
+                "PR #{} of {name} on \"{}\" was closed without merging; restart the task or end the card",
+                pr.number, card.title
+            ),
+        ));
+    }
     if pr.state != "OPEN" {
         return None;
     }
@@ -1260,7 +1270,8 @@ mod tests {
                     pr(p, Kind::NeedsYou, "", 0);
                     p.cards[0].pr.as_mut().unwrap().state = "CLOSED".to_owned();
                 },
-                false,
+                // Nobody works on it and the user is not asked: the lead is.
+                true,
             ),
         ];
         for (name, change, wakes) in cases {
@@ -1272,6 +1283,28 @@ mod tests {
             let wake = watch.wake((0, lead.id), &found, free(&lead), true);
             assert_eq!(wake, wakes, "{name}: {found:?}");
         }
+    }
+
+    #[test]
+    fn a_closed_pr_is_told_to_the_lead_once() {
+        let mut project = small();
+        pr(&mut project, Kind::Working, "", 0);
+        project.cards[0].pr.as_mut().unwrap().state = "CLOSED".to_owned();
+        project.agents[2].error = "x".to_owned();
+        let found = cards(&project, 0, 1000 + 300, 5);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].text.contains("closed without merging"));
+        // The same key the next time: told once.
+        assert_eq!(cards(&project, 0, 1000 + 900, 5)[0].key, found[0].key);
+    }
+
+    #[test]
+    fn a_paused_worker_gets_no_idle_nudge() {
+        let mut project = small();
+        project.cards[0].kind = Kind::Working;
+        project.agents[2].error = "limit".to_owned();
+        project.agents[2].resume.paused_until = crate::model::now() + 3600;
+        assert!(cards(&project, 0, 1000 + 300, 5).is_empty());
     }
 
     #[test]
