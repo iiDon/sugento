@@ -2556,3 +2556,18 @@ fn a_restart_after_a_long_absence_shows_what_changed() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn a_cards_status_line_shows_on_the_board() {
+    let mut app = test_app();
+    app.state = demo::state();
+    app.state.current = Some(0);
+    for card in &mut app.state.projects[0].cards {
+        card.design.status_line = "Waiting on the build".to_owned();
+    }
+    let mut shown = false;
+    interact(&mut app, |screen| {
+        shown = screen.find("Waiting on the build").is_ok();
+    });
+    assert!(shown, "the status line is not on the board");
+}

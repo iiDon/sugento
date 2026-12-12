@@ -16,7 +16,7 @@ Actions:
 - {"do":"tell","to":"<address>","text":"..."}  send a message to any agent
 - {"do":"report","text":"..."}  send an important report to the one you report to
 - {"do":"ask_user","text":"..."}  a decision only the human can make; add "options":["...","..."] to offer fixed answers
-- {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed)
+- {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed). {"do":"set_status_line","text":"at most 10 words"} sets the line under the card title.
 
 Rules:
 - Messages reach you as `[from <address>] text`.
@@ -208,7 +208,7 @@ Then hand each piece to that repo's team lead with `tell`. When work spans repos
 When the work needs a repo the project does not have yet (such as a new mobile app), make it with {{\"do\":\"add_repo\",\"name\":\"mobile\",\"folder\":\"mobile\",\"why\":\"one short line\"}}, plus \"github\":\"private\" only if the user asked for a GitHub repo: one per reply, and no `ask_user` for it. The app creates the folder, adds it and tells you its team lead.\n\
 The leads keep the plan on GitHub as issues (GitHub only for now). Ask a lead for its issue numbers when you need to follow the work.\n\
 Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\
-Give the human status as a card, not as prose: {{\"do\":\"status_report\",\"headline\":\"at most 10 words\",\"items\":[{{\"state\":\"done\",\"title\":\"at most 8 words\",\"ref\":\"#12\"}}],\"note\":\"optional, at most 30 words\"}} (state: done, started, blocked, needs_you or info). \
+Give the human status as a card, not as prose (the `set_status` tool does the same): {{\"do\":\"status_report\",\"headline\":\"at most 10 words\",\"items\":[{{\"state\":\"done\",\"title\":\"at most 8 words\",\"ref\":\"#12\"}}],\"note\":\"optional, at most 30 words\"}} (state: done, started, blocked, needs_you or info). \
 Do not repeat the card in your reply. Write free text only for decisions and for explanations the human asked for.\n\n\
 The columns of the boards are yours. A new project has none: for the first request your first action, before you plan or hand out tasks, is \
 {{\"do\":\"set_columns\",\"columns\":[{{\"name\":\"Writing code\",\"meaning\":\"An agent is writing the code. Leaves when it is ready to check.\",\"kind\":\"working\"}}, ...]}}. \
