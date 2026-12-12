@@ -114,7 +114,11 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "request_review",
             "suggest_column",
             "set_steps",
-            "update_step"
+            "update_step",
+            "set_badges",
+            "set_fields",
+            "set_links",
+            "set_status_line"
         ]
     );
 
@@ -243,6 +247,11 @@ fn the_who_may_call_table() {
         (Tool::SuggestColumn, false, true, false),
         (Tool::SetSteps, true, true, true),
         (Tool::UpdateStep, true, true, true),
+        (Tool::SetBadges, true, true, true),
+        (Tool::SetFields, true, true, true),
+        (Tool::SetLinks, true, true, true),
+        (Tool::SetStatusLine, true, true, true),
+        (Tool::SetStatus, true, false, false),
         (Tool::AddRepo, true, false, false),
     ];
     assert_eq!(rows.len(), Tool::ALL.len());
@@ -588,6 +597,18 @@ fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
     assert!(why.contains("add_column"), "{why}");
     let rename = json!({"column": "Testing", "name": "QA"});
     tool(&mut app, &token, "3", Tool::RenameColumn, rename).unwrap();
+    let report = json!({"headline": "Two done", "items": [{"state": "done", "title": "Page", "ref": "#12"}]});
+    tool(&mut app, &token, "3a", Tool::SetStatus, report).unwrap();
+    let chat = &app.state.projects[0].agent(chief).unwrap().transcript;
+    let sent = chat
+        .iter()
+        .rev()
+        .find_map(|entry| entry.report.as_ref())
+        .unwrap();
+    assert_eq!(sent.headline, "Two done");
+    assert_eq!(sent.items.len(), 1);
+    let bare = json!({"headline": " "});
+    assert!(tool(&mut app, &token, "3b", Tool::SetStatus, bare).is_err());
     tool(
         &mut app,
         &token,
@@ -627,6 +648,17 @@ fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
         mine.design.steps[0].state,
         crate::card_design::StepState::Done
     );
+    let report = json!({"headline": "All fine"});
+    assert!(tool(&mut app, &token, "3c", Tool::SetStatus, report).is_err());
+    let status = json!({"text": "  Writing\ntests "});
+    tool(&mut app, &token, "4", Tool::SetStatusLine, status).unwrap();
+    let long = json!({"text": "x".repeat(500)});
+    assert!(tool(&mut app, &token, "5", Tool::SetStatusLine, long).is_err());
+    let theirs = json!({"card": other, "text": "mine now"});
+    assert!(tool(&mut app, &token, "6", Tool::SetStatusLine, theirs).is_err());
+    let cards = &app.state.projects[0].cards;
+    let mine = cards.iter().find(|c| c.id == card).unwrap();
+    assert_eq!(mine.design.status_line, "Writing tests");
     // Showing steps is no last word.
     end(&mut app, worker, "");
     assert!(app.state.projects[0].agent(worker).unwrap().silent);
@@ -1361,5 +1393,73 @@ fn request_review_refuses_another_repo_no_pr_and_the_demo() {
     let why = app.request_review(0, lead, card).unwrap_err();
     assert!(why.contains("demo"), "{why}");
     assert!(app.reviews.looking.is_empty());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn badges_fields_and_links_by_tool_follow_the_same_checks() {
+    let (mut app, folder) = app("design-parts");
+    let (lead, worker, card) = team(&mut app);
+    let other = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id != card)
+        .unwrap()
+        .id;
+    let token = start(&mut app, worker);
+    let badges = json!({"badges": [{"text": "Tests pass", "tone": "good"}, {"text": "x"}]});
+    tool(&mut app, &token, "1", Tool::SetBadges, badges).unwrap();
+    let fields = json!({"fields": [{"label": "Branch", "value": "main"}]});
+    tool(&mut app, &token, "2", Tool::SetFields, fields.clone()).unwrap();
+    let ok = json!({"links": [{"label": "PR", "url": "https://example.com/pr/1"}]});
+    tool(&mut app, &token, "3", Tool::SetLinks, ok).unwrap();
+    // A bad address, too many badges and another worker's card are refused.
+    let bad = json!({"links": [{"label": "PR", "url": "https://example.com/?a=1\"x"}]});
+    assert!(tool(&mut app, &token, "4", Tool::SetLinks, bad).is_err());
+    let six =
+        json!({"badges": (0..5).map(|i| json!({"text": format!("b{i}")})).collect::<Vec<_>>()});
+    assert!(tool(&mut app, &token, "5", Tool::SetBadges, six).is_err());
+    for (id, tool_, args) in [
+        ("6", Tool::SetFields, json!({"card": other, "fields": []})),
+        ("7", Tool::SetBadges, json!({"card": other, "badges": []})),
+        ("8", Tool::SetLinks, json!({"card": other, "links": []})),
+    ] {
+        let why = tool(&mut app, &token, id, tool_, args).unwrap_err();
+        assert!(why.contains("own card"), "{why}");
+    }
+    let design = |app: &App, id: u64| {
+        app.state.projects[0]
+            .cards
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .design
+            .clone()
+    };
+    let mine = design(&app, card);
+    assert_eq!(
+        (mine.badges.len(), mine.fields.len(), mine.links.len()),
+        (2, 1, 1)
+    );
+    assert!(design(&app, other).badges.is_empty());
+    // A lead of the repo may change a card of its repo; an unknown card is a clear error.
+    let token = start(&mut app, lead);
+    tool(
+        &mut app,
+        &token,
+        "1",
+        Tool::SetFields,
+        json!({"card": card, "fields": []}),
+    )
+    .unwrap();
+    let why = tool(
+        &mut app,
+        &token,
+        "2",
+        Tool::SetFields,
+        json!({"card": 99999, "fields": []}),
+    )
+    .unwrap_err();
+    assert!(why.contains("no card"), "{why}");
     let _ = std::fs::remove_dir_all(folder);
 }

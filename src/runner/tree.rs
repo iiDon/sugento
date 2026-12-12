@@ -184,6 +184,11 @@ impl Tree {
         Ok(child)
     }
 
+    /// Whether both handles are the same tree.
+    pub fn same(&self, other: &Tree) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Ends the whole tree and returns at once; `ended` tells when it is
     /// gone. Nothing can be spawned in it afterwards.
     pub fn kill(&self) {

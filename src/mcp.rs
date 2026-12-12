@@ -329,12 +329,18 @@ pub enum Tool {
     /// The steps on a task card.
     SetSteps,
     UpdateStep,
+    SetBadges,
+    SetFields,
+    SetLinks,
+    SetStatusLine,
+    /// Orchestrator only: the status report card for the user.
+    SetStatus,
     /// Orchestrator only: make a new repo.
     AddRepo,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 21] = [
+    pub const ALL: [Tool; 26] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -355,6 +361,11 @@ impl Tool {
         Tool::SuggestColumn,
         Tool::SetSteps,
         Tool::UpdateStep,
+        Tool::SetBadges,
+        Tool::SetFields,
+        Tool::SetLinks,
+        Tool::SetStatusLine,
+        Tool::SetStatus,
         Tool::AddRepo,
     ];
 
@@ -380,6 +391,11 @@ impl Tool {
             Tool::SuggestColumn => "suggest_column",
             Tool::SetSteps => "set_steps",
             Tool::UpdateStep => "update_step",
+            Tool::SetBadges => "set_badges",
+            Tool::SetFields => "set_fields",
+            Tool::SetLinks => "set_links",
+            Tool::SetStatusLine => "set_status_line",
+            Tool::SetStatus => "set_status",
             Tool::AddRepo => "add_repo",
         }
     }
@@ -410,6 +426,11 @@ impl Tool {
             Tool::SuggestColumn => Some(Verb::SuggestColumn),
             Tool::SetSteps => Some(Verb::SetSteps),
             Tool::UpdateStep => Some(Verb::UpdateStep),
+            Tool::SetBadges => Some(Verb::SetBadges),
+            Tool::SetFields => Some(Verb::SetFields),
+            Tool::SetLinks => Some(Verb::SetLinks),
+            Tool::SetStatusLine => Some(Verb::SetStatusLine),
+            Tool::SetStatus => Some(Verb::StatusReport),
             Tool::AddRepo => Some(Verb::AddRepo),
         }
     }
@@ -584,6 +605,64 @@ impl Tool {
                 }),
                 json!(["index", "state"]),
             ),
+            Tool::SetBadges => (
+                "Set up to 4 badges (16 characters each) shown on a task card. A worker may leave out `card`.",
+                json!({
+                    "card": {"type": "integer"},
+                    "badges": {"type": "array", "maxItems": 4, "items": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}, "tone": {"type": "string", "enum": ["info", "good", "warn", "bad"]}},
+                        "required": ["text"],
+                    }},
+                }),
+                json!(["badges"]),
+            ),
+            Tool::SetFields => (
+                "Set up to 6 label and value rows (label 20, value 60 characters) shown on a task card. A worker may leave out `card`.",
+                json!({
+                    "card": {"type": "integer"},
+                    "fields": {"type": "array", "maxItems": 6, "items": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}, "value": {"type": "string"}},
+                        "required": ["label", "value"],
+                    }},
+                }),
+                json!(["fields"]),
+            ),
+            Tool::SetLinks => (
+                "Set up to 4 links (label 30 characters, https addresses only) shown on a task card. A worker may leave out `card`.",
+                json!({
+                    "card": {"type": "integer"},
+                    "links": {"type": "array", "maxItems": 4, "items": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}, "url": {"type": "string"}},
+                        "required": ["label", "url"],
+                    }},
+                }),
+                json!(["links"]),
+            ),
+            Tool::SetStatusLine => (
+                "Set the one plain line under a task card's title (at most 10 words, 80 characters). Empty text clears it. A worker may leave out `card`.",
+                json!({"card": {"type": "integer"}, "text": {"type": "string"}}),
+                json!(["text"]),
+            ),
+            Tool::SetStatus => (
+                "Tell the user how it is going, as one status card in your chat: a headline (at most 10 words) and a few items. Orchestrator only.",
+                json!({
+                    "headline": {"type": "string"},
+                    "items": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "state": {"type": "string", "enum": ["done", "started", "blocked", "needs_you", "info"]},
+                            "title": {"type": "string", "description": "At most 8 words."},
+                            "ref": {"type": "string", "description": "For example #12."},
+                        },
+                        "required": ["state", "title"],
+                    }},
+                    "note": {"type": "string", "description": "Optional, at most 30 words."},
+                }),
+                json!(["headline"]),
+            ),
             Tool::AddRepo => (
                 "Make a new repo and add it to the project. The user may be asked first.",
                 json!({
@@ -625,7 +704,13 @@ impl Tool {
             // Read exactly as in the block, so the two cannot drift apart.
             let mut call = given.clone();
             call.retain(|_, value| !value.is_null() && value.as_str() != Some(""));
-            call.insert("do".to_owned(), self.name().into());
+            // `set_status` is the block's `status_report`.
+            let verb = if self == Tool::SetStatus {
+                "status_report"
+            } else {
+                self.name()
+            };
+            call.insert("do".to_owned(), verb.into());
             return serde_json::from_value(Value::Object(call))
                 .map(Some)
                 .map_err(|why| format!("`{}`: {why}.", self.name()));

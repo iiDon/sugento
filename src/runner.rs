@@ -65,6 +65,9 @@ pub enum RunEvent {
     /// The token count the tool reported. `running_total` says it covers the
     /// whole chat, not only this turn.
     Usage { tokens: Tokens, running_total: bool },
+    /// Claude's `result` line said `num_turns: 0` with no text: after a
+    /// `--resume` the prompt was dropped. The app decides whether to resend.
+    Empty,
     /// The turn ended. `error` is set when it failed.
     Finished { error: Option<String> },
 }
@@ -245,6 +248,63 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     })
 }
 
+/// What a live process keeps for its whole life: the repo's notes file and the
+/// approved plugin, settings and hook copies. Removed with the process.
+pub(crate) struct LiveFiles {
+    _notes: Option<NotesFile>,
+    _plugins: Vec<crate::claude_files::PluginDir>,
+    _settings: Option<crate::claude_files::SettingsFile>,
+    _hooks: Option<crate::claude_files::PluginDir>,
+    /// Said to the user when something approved could not be passed.
+    pub notice: Option<String>,
+}
+
+/// The command of a live Claude session (one process for many messages),
+/// built by `claude_command` like a turn's, so every strict flag, approved
+/// file and setting source is the same. The messages come in on standard
+/// input as stream-json lines, and each one is replayed on output.
+pub(crate) async fn live_command(request: &TurnRequest) -> (Command, LiveFiles) {
+    let notes = notes_for(&request.cwd).await;
+    let written = crate::claude_files::write_all(&request.plugins);
+    let folders: Vec<PathBuf> = written.plugins.iter().map(|p| p.0.clone()).collect();
+    let (_, mut command) = command_with(
+        request,
+        notes.as_ref().map(|n| n.0.as_path()),
+        &folders,
+        written.settings.as_ref().map(|f| f.0.as_path()),
+    );
+    command.args(["--input-format", "stream-json", "--replay-user-messages"]);
+    // Nobody could answer a permission prompt: a tool outside the allowed
+    // ones is denied at once, not waited for.
+    if request.mcp.is_none() {
+        command.args(["--permission-prompts", "none"]);
+    }
+    let files = LiveFiles {
+        _notes: notes,
+        _plugins: written.plugins,
+        _settings: written.settings,
+        _hooks: written.hooks,
+        notice: written.notice,
+    };
+    (command, files)
+}
+
+/// What is fixed when a live process starts. A turn whose request has another
+/// one cannot use that process.
+pub(crate) fn live_print(request: &TurnRequest) -> String {
+    format!(
+        "{:?}",
+        (
+            &request.model,
+            &request.effort,
+            &request.cwd,
+            request.full_access,
+            &request.plugins,
+            repo_notes(&request.cwd),
+        )
+    )
+}
+
 /// An MCP config with no servers, for turns that get no Sugento server.
 const EMPTY_MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
 
@@ -410,7 +470,7 @@ fn claude_command(
     for folder in plugins {
         command.arg("--plugin-dir").arg(folder);
     }
-    // The repo's approved hooks and env, in Sugento's own private file. Only
+    // The repo's approved hooks, env and permission rules, in Sugento's own private file. Only
     // that: `--setting-sources` above stays `user`. The path is all that
     // is passed: no token, no text of the file.
     if let Some(file) = settings {
@@ -663,7 +723,15 @@ fn read_line(line: &str, running: &mut Running) {
     }
 }
 
-fn read_claude(
+/// A successful `result` that ran no turn and said nothing.
+fn is_empty_result(value: &Value) -> bool {
+    value["type"] == "result"
+        && value["is_error"] != true
+        && value["num_turns"].as_u64() == Some(0)
+        && value["result"].as_str().is_none_or(|t| t.trim().is_empty())
+}
+
+pub(crate) fn read_claude(
     line: &str,
     value: &Value,
     pending: &mut VecDeque<RunEvent>,
@@ -681,6 +749,9 @@ fn read_claude(
                 .any(|s| s["name"] == mcp::NAME && s["status"] == "connected")
         });
         pending.push_back(RunEvent::Tools(connected));
+    }
+    if is_empty_result(value) {
+        pending.push_back(RunEvent::Empty);
     }
     if let Some(tokens) = metrics::claude_usage(value) {
         pending.push_back(RunEvent::Usage {
@@ -1413,6 +1484,38 @@ mod tests {
             }
         }
         (pending.into(), error)
+    }
+
+    #[test]
+    fn only_a_result_with_no_turns_and_no_text_is_empty() {
+        let empty = |line: &str| {
+            claude_events(&[line])
+                .0
+                .iter()
+                .any(|e| matches!(e, RunEvent::Empty))
+        };
+        assert!(empty(
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","session_id":"s1"}"#
+        ));
+        assert!(empty(
+            r#"{"type":"result","is_error":false,"num_turns":0,"session_id":"s1"}"#
+        ));
+        // A normal turn, a turn with text, an error and an older tool are not.
+        assert!(!empty(
+            r#"{"type":"result","is_error":false,"num_turns":1,"result":"","session_id":"s1"}"#
+        ));
+        assert!(!empty(
+            r#"{"type":"result","is_error":false,"num_turns":0,"result":"hi","session_id":"s1"}"#
+        ));
+        assert!(!empty(
+            r#"{"type":"result","is_error":true,"num_turns":0,"result":"","session_id":"s1"}"#
+        ));
+        assert!(!empty(
+            r#"{"type":"result","is_error":false,"result":"","session_id":"s1"}"#
+        ));
+        assert!(!empty(
+            r#"{"type":"system","subtype":"init","num_turns":0}"#
+        ));
     }
 
     #[test]
