@@ -39,8 +39,15 @@ fn fake_claude() {
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":{quoted}}}]}},"session_id":"s1"}}"#).unwrap();
         }
         if prompt.contains("slow") {
-            // A turn that is still running when the test looks at its token.
-            std::thread::sleep(Duration::from_millis(1500));
+            // Held until the test creates the release file (it is taken
+            // away again), so the order does not depend on any delay. The
+            // long cap only ends a lost fake.
+            if let Ok(path) = std::env::var("FAKE_RELEASE") {
+                let end = Instant::now() + Duration::from_secs(60);
+                while std::fs::remove_file(&path).is_err() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
         }
         if prompt.contains("die") {
             std::process::exit(3);
@@ -430,6 +437,10 @@ mod token {
         dir
     }
 
+    fn release(name: &str) -> std::path::PathBuf {
+        folder(name).with_extension("release")
+    }
+
     struct Fixture {
         server: Server,
         live: Live,
@@ -453,7 +464,9 @@ mod token {
             ..request("")
         });
         live.adopt(pass);
-        let child = live.0.tree.spawn(&mut fake("live", start_ms)).unwrap();
+        let mut command = fake("live", start_ms);
+        command.env("FAKE_RELEASE", release(name));
+        let child = live.0.tree.spawn(&mut command).unwrap();
         live.attach(child, None).unwrap();
         Fixture {
             server,
@@ -479,10 +492,10 @@ mod token {
                 f.live
                     .send("slow", true, Some((owner(turn), role())))
                     .unwrap();
-                // While the turn runs (the fake holds it for a while, so
-                // the end of the turn cannot come first), the token is
-                // this turn's.
+                // The fake holds the turn until released, so the end of
+                // the turn cannot come first: the token is this turn's.
                 assert_eq!(who(&f), Some(turn));
+                std::fs::write(release("between"), "").unwrap();
                 f.live.events().collect::<Vec<_>>().await;
                 // Between turns: refused.
                 assert_eq!(who(&f), None);
