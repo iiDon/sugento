@@ -500,6 +500,10 @@ impl Setup {
             set("protocol.https.allow", "always");
             set("protocol.ssh.allow", "always");
         }
+        // Bundle downloads do not go through `protocol.allow`: a repo's
+        // `fetch.bundleURI` would reach any host on a fetch.
+        set("fetch.bundleURI", "");
+        set("transfer.bundleURI", "false");
         set("maintenance.auto", "false");
         set("gc.auto", "0");
         // git-lfs is never started by the app's own calls (see the top).
@@ -950,19 +954,27 @@ fn ls_remote_with(user: &User, hooks: &Path, folder: &Path, remote: &str) -> Com
         "config",
         "--local",
         "--no-includes",
-        "--get",
+        "--get-all",
         &format!("remote.{remote}.url"),
     ]);
+    // Exactly one URL; `pushurl` is never looked at.
     let url = match read.output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-        _ => return refused(folder, "no-remote-url"),
+        Ok(out) if out.status.success() => single_line(&String::from_utf8_lossy(&out.stdout)),
+        _ => None,
     };
-    if url.is_empty() {
-        return refused(folder, "no-remote-url");
-    }
+    let Some(url) = url else {
+        return refused(folder, "no-single-remote-url");
+    };
     let mut command = neutral_with(user, hooks);
     command.args(["ls-remote", "--", &url]);
     command
+}
+
+/// The one non-empty line of `text`; `None` for none or for more than one.
+fn single_line(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    lines.next().is_none().then(|| first.to_owned())
 }
 
 /// A git for a network call, run in an empty folder of the app's: no repo, so
@@ -1002,8 +1014,179 @@ fn gh_with(user: &User, hooks: &Path, folder: &Path) -> Command {
     };
     let mut command = Command::new("gh");
     command.current_dir(folder);
-    Setup::new(user, &hooks, true, &local).apply(&mut command);
+    // No network for the git that `gh` starts: the calls of the app that go
+    // through `gh` use the API only, and a push is made by the app itself
+    // (`push_first_commit`). With every transport off no repo setting can
+    // send a credential anywhere.
+    Setup::new(user, &hooks, false, &local).apply(&mut command);
     command
+}
+
+/// A push that is ready to run: the command and the folders to remove after.
+struct Push {
+    command: Command,
+    shadow: PathBuf,
+    sha: String,
+    branch: String,
+}
+
+/// Windows gives `\\?\C:\x` for a canonical path; git does not take that.
+fn no_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn hex_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A branch name that is safe as a command argument.
+fn plain_branch(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with(['-', '/', '.'])
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+fn local_line(folder: &Path, args: &[&str]) -> Result<String, String> {
+    let out = command(folder)
+        .args(args)
+        .output()
+        .map_err(|error| format!("Could not start git: {error}."))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    single_line(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "git gave no answer".to_owned())
+}
+
+/// Pushes the repo's current commit to `url` (https only) without reading any
+/// of the repo's config: the call runs in a new empty bare repo of the app's
+/// own, whose `objects/info/alternates` names the repo's objects folder. Only
+/// the commit id and the branch name come from the repo.
+fn push_prepare(user: &User, hooks: &Path, folder: &Path, url: &str) -> Result<Push, String> {
+    let sha = local_line(folder, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let branch = local_line(folder, &["symbolic-ref", "--short", "HEAD"])?;
+    if !hex_id(&sha) || !plain_branch(&branch) {
+        return Err("the repo's current commit or branch cannot be pushed".to_owned());
+    }
+    let common = local_line(folder, &["rev-parse", "--git-common-dir"])?;
+    let objects = folder.join(common).join("objects");
+    let objects = std::fs::canonicalize(&objects).map_err(|error| error.to_string())?;
+    let shadow = fresh_private();
+    let bare = no_verbatim(&shadow.join("g"));
+    let env_ok = env_config_works();
+    let mut init = neutral_with(user, hooks);
+    init.args(["init", "-q", "--bare", "--template="])
+        .arg(&bare);
+    let done = init.output().map_err(|error| error.to_string())?;
+    if !done.status.success() {
+        let _ = std::fs::remove_dir_all(&shadow);
+        return Err(String::from_utf8_lossy(&done.stderr).trim().to_owned());
+    }
+    let alternates = bare.join("objects").join("info");
+    let wrote = std::fs::create_dir_all(&alternates).and_then(|()| {
+        let text = objects.to_string_lossy().replace('\\', "/");
+        let text = text.strip_prefix("//?/").unwrap_or(&text).to_owned();
+        std::fs::write(alternates.join("alternates"), format!("{text}\n"))
+    });
+    if let Err(error) = wrote {
+        let _ = std::fs::remove_dir_all(&shadow);
+        return Err(error.to_string());
+    }
+    // The user's own helpers apply; `gh` is the helper for github.com, as it
+    // is for the git that `gh` itself starts.
+    let mut setup = Setup::new(user, hooks, true, &Local::default());
+    setup.config.push((
+        "credential.https://github.com.helper".to_owned(),
+        "!gh auth git-credential".to_owned(),
+    ));
+    let mut command = build(hooks, &setup, env_ok);
+    if let Some(above) = hooks.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", above);
+    }
+    command.env("GIT_DIR", &bare);
+    command
+        .args(["push", "--", url])
+        .arg(format!("{sha}:refs/heads/{branch}"));
+    Ok(Push {
+        command,
+        shadow,
+        sha,
+        branch,
+    })
+}
+
+/// How long the push may take.
+const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Pushes the first commit of a new GitHub repo, `https://github.com/<owner>/
+/// <name>.git`, and records it in the repo as pushed (remote-tracking branch
+/// and upstream). No repo config takes part in the push.
+pub fn push_first_commit(folder: &Path, owner: &str, name: &str) -> Result<(), String> {
+    for part in [owner, name] {
+        crate::add_repo::github_name(part)?;
+    }
+    let url = format!("https://github.com/{owner}/{name}.git");
+    let mut push = push_prepare(user(), &hooks_dir(), folder, &url)?;
+    let result = run_push(&mut push.command);
+    let _ = std::fs::remove_dir_all(&push.shadow);
+    result?;
+    // Local bookkeeping in the repo, so the work shows as pushed.
+    let branch = &push.branch;
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let merge = format!("refs/heads/{branch}");
+    let _ = command(folder)
+        .args(["update-ref", &tracking, &push.sha])
+        .output();
+    for (key, value) in [
+        (format!("branch.{branch}.remote"), "origin".to_owned()),
+        (format!("branch.{branch}.merge"), merge),
+    ] {
+        let _ = command(folder)
+            .args(["config", "--local", &key, &value])
+            .output();
+    }
+    Ok(())
+}
+
+fn run_push(command: &mut Command) -> Result<(), String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start git: {error}."))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < PUSH_WAIT => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "the push took longer than {} seconds",
+                    PUSH_WAIT.as_secs()
+                ));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
 }
 
 /// For the tests of other modules, whose fixtures push to local remotes: plain

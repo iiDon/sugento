@@ -1,8 +1,9 @@
 //! Everything drawn on screen: the project list, the map with its boards,
 //! the chat, the card popup, the settings page and the new-project form.
 
+use crate::focus::button;
 use iced::widget::{
-    Column, Row, Space, button, canvas, center, column, container, mouse_area, opaque, row, rule,
+    Column, Row, Space, canvas, center, column, container, mouse_area, opaque, row, rule,
     scrollable, space, stack, text, text_input,
 };
 use iced::{Center, Color, Element, Fill, Length, Padding};
@@ -140,8 +141,10 @@ pub fn view(app: &App) -> El<'_> {
     });
     // Always the same outer shape, with or without a popup on top, so the
     // board keeps its place when a popup opens or closes.
-    let mut layers = iced::widget::Stack::new().push(base);
-    if let Some(top) = popup.or(manage) {
+    let top = popup.or(manage);
+    // Under a popup the keyboard stays in the popup: Tab skips the board.
+    let mut layers = iced::widget::Stack::new().push(crate::focus::inert(base, top.is_some()));
+    if let Some(top) = top {
         layers = layers.push(top);
     }
     layers.into()

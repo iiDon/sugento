@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 
+use crate::focus::button;
 use iced::Center;
-use iced::widget::{Row, button, container, row, text};
+use iced::widget::{Row, container, row, text};
 
 use super::{El, dot, status_color};
 use crate::model::{Agent, Project, Thread};
