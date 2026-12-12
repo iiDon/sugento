@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::Provider;
+use iced::futures::StreamExt;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
@@ -20,12 +21,22 @@ fn fake_claude() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    if mode == "sleeper" {
+        // A tool's child process: lives until it is killed.
+        std::thread::sleep(Duration::from_secs(20));
+        return;
+    }
     std::thread::sleep(Duration::from_millis(start));
     let mut out = std::io::stdout();
     let pid = std::process::id();
-    let answer = |out: &mut std::io::Stdout, prompt: &str| {
-        let quoted = serde_json::to_string(prompt).unwrap();
+    let echo_line = |out: &mut std::io::Stdout, text: &str| {
+        let quoted = serde_json::to_string(text).unwrap();
         writeln!(out, r#"{{"type":"user","message":{{"role":"user","content":{quoted}}},"session_id":"s1","isReplay":true}}"#).unwrap();
+    };
+    let answer = |out: &mut std::io::Stdout, prompt: &str, echo: bool| {
+        if echo {
+            echo_line(out, prompt);
+        }
         if prompt.contains("deny") {
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"rm x"}}}}]}},"session_id":"s1"}}"#).unwrap();
             writeln!(out, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"Permission denied","is_error":true}}]}},"session_id":"s1"}}"#).unwrap();
@@ -38,11 +49,22 @@ fn fake_claude() {
             let quoted = serde_json::to_string(said).unwrap();
             writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":{quoted}}}]}},"session_id":"s1"}}"#).unwrap();
         }
+        if prompt.contains("slow") {
+            // Held until the test creates the release file (it is taken
+            // away again), so the order does not depend on any delay. The
+            // long cap only ends a lost fake.
+            if let Ok(path) = std::env::var("FAKE_RELEASE") {
+                let end = Instant::now() + Duration::from_secs(60);
+                while std::fs::remove_file(&path).is_err() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
         if prompt.contains("die") {
             std::process::exit(3);
         }
         writeln!(out, r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"po"}}}},"session_id":"s1"}}"#).unwrap();
-        writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"pid {pid}"}}]}},"session_id":"s1"}}"#).unwrap();
+        writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"pid {pid} {prompt}"}}]}},"session_id":"s1"}}"#).unwrap();
         writeln!(out, "{RESULT}").unwrap();
         out.flush().unwrap();
     };
@@ -54,14 +76,69 @@ fn fake_claude() {
         for line in stdin.lock().lines() {
             all.push_str(&line.unwrap());
         }
-        answer(&mut out, &all);
+        answer(&mut out, &all, true);
         return;
     }
-    for line in stdin.lock().lines() {
-        let line = line.unwrap();
+    // Lines are read on a thread of their own, so a slow turn can see an
+    // interrupt that comes while it runs.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in stdin.lock().lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    while let Ok(line) = rx.recv() {
         let value: Value = serde_json::from_str(&line).unwrap();
+        if value["type"] == "control_request" {
+            continue;
+        }
         assert_eq!(value["type"], "user");
-        answer(&mut out, value["message"]["content"].as_str().unwrap());
+        let prompt = value["message"]["content"].as_str().unwrap().to_owned();
+        // "slow job" and the like hang until interrupted; a bare "slow" is the
+        // token tests' turn, held by a release file inside `answer`.
+        if !prompt.contains("slow") || prompt == "slow" {
+            answer(&mut out, &prompt, true);
+            continue;
+        }
+        // What the real tool does (recorded with claude 2.1.341 on haiku):
+        // the message is echoed first.
+        echo_line(&mut out, &prompt);
+        // Like a tool call: a child process that runs for the whole turn.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::tests::fake_claude", "--nocapture"])
+            .env("SUGENTO_FAKE_CLAUDE", "sleeper")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(out, r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"child {}"}}]}},"session_id":"s1"}}"#, child.id()).unwrap();
+        out.flush().unwrap();
+        // Waits for an interrupt while the turn runs.
+        let Ok(next) = rx.recv_timeout(Duration::from_secs(30)) else {
+            answer(&mut out, &prompt, false);
+            continue;
+        };
+        let next: Value = serde_json::from_str(&next).unwrap();
+        if next["type"] == "control_request" {
+            if prompt.contains("mute") {
+                // No answer at all, and the tool call keeps running.
+                continue;
+            }
+            // The tool call is cancelled, as the real tool does.
+            let _ = child.kill();
+            let _ = child.wait();
+            // `control_response` first, then the one `result` of the cut turn.
+            let id = next["request_id"].as_str().unwrap();
+            writeln!(out, r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"still_queued":[]}}}}}}"#).unwrap();
+            writeln!(out, r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1","num_turns":1}}"#).unwrap();
+            out.flush().unwrap();
+            continue;
+        }
+        // No other line is expected while a turn runs: it just goes on.
+        answer(&mut out, &prompt, false);
     }
 }
 
@@ -91,7 +168,7 @@ fn request(prompt: &str) -> TurnRequest {
     }
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -99,7 +176,7 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-fn started(start_ms: u64) -> Live {
+pub(crate) fn started(start_ms: u64) -> Live {
     let live = Live::new(&request(""));
     let child = live.0.tree.spawn(&mut fake("live", start_ms)).unwrap();
     live.attach(child, None).unwrap();
@@ -107,6 +184,8 @@ fn started(start_ms: u64) -> Live {
 }
 
 async fn one(live: &Live, prompt: &str) -> Vec<RunEvent> {
+    // After an Interrupt the next message waits for the cut turn's result.
+    live.settled().await;
     live.send(prompt, true, None).unwrap();
     tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
         .await
@@ -147,7 +226,12 @@ fn three_messages_are_one_process_and_each_turn_ends_once() {
                     .any(|e| matches!(e, RunEvent::Session(s) if s == "s1"))
             );
             assert!(events.iter().any(|e| matches!(e, RunEvent::Delta(_))));
-            pids.push(texts(&events));
+            pids.push(
+                texts(&events)
+                    .iter()
+                    .map(|t| t.split_whitespace().nth(1).unwrap().to_owned())
+                    .collect::<Vec<_>>(),
+            );
         }
         assert_eq!(pids[0], pids[1]);
         assert_eq!(pids[1], pids[2]);
@@ -390,9 +474,16 @@ fn send_to_first_output_per_turn_against_live() {
 fn an_agent_that_may_not_start_gets_no_process_and_no_one_off_run() {
     runtime().block_on(async {
         let live = Live::new(&request("hi"));
-        let events: Vec<RunEvent> = turn(live.clone(), request("hi"), false, None, Tree::default())
-            .collect()
-            .await;
+        let events: Vec<RunEvent> = turn(
+            live.clone(),
+            request("hi"),
+            false,
+            None,
+            Tree::default(),
+            Vec::new(),
+        )
+        .collect()
+        .await;
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], RunEvent::Finished { error: Some(_) }));
         // No process was started: nothing to write to.
@@ -401,13 +492,477 @@ fn an_agent_that_may_not_start_gets_no_process_and_no_one_off_run() {
     });
 }
 
+async fn until_busy(live: &Live) {
+    for _ in 0..100 {
+        if live.0.busy.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn an_interrupt_ends_the_turn_and_the_process_answers_the_next_message() {
+    runtime().block_on(async {
+        let live = started(0);
+        let first = texts(&one(&live, "hello").await)[0].clone();
+        assert!(!live.interrupt(), "nothing runs, nothing to cut");
+        live.send("slow job", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        // The next message: the cut turn's result is not its end.
+        let events = one(&live, "next").await;
+        let said = texts(&events);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].ends_with("next"), "{said:?}");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        // The same process all along.
+        let pid = |t: &str| t.split_whitespace().nth(1).unwrap().to_owned();
+        assert_eq!(pid(&first), pid(&said[0]));
+        assert!(!live.is_over());
+        live.halt();
+    });
+}
+
+#[test]
+fn a_stop_after_an_interrupt_still_wins() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.send("slow job", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        live.halt();
+        assert_eq!(live.send("again", true, None), Err(Refused::Stopped));
+        assert!(live.is_over());
+    });
+}
+
+#[test]
+fn idle_time_is_counted_from_the_last_turn_and_not_while_one_runs() {
+    runtime().block_on(async {
+        let live = started(0);
+        one(&live, "hi").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(live.idle_for().unwrap() >= Duration::from_millis(100));
+        live.send("slow job", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.idle_for().is_none());
+        assert!(live.interrupt());
+        assert!(live.idle_for().is_none());
+        one(&live, "again").await;
+        assert!(live.idle_for().unwrap() < Duration::from_millis(100));
+        live.halt();
+    });
+}
+
+#[test]
+fn a_turn_waits_for_the_killed_process_before_it_starts() {
+    runtime().block_on(async {
+        let live = Live::new(&request("hi"));
+        let old = Tree::default();
+        let hold = runner::tree::pretend_stopping(&old);
+        let mut events = Box::pin(turn(
+            live.clone(),
+            request("hi"),
+            false,
+            None,
+            Tree::default(),
+            vec![old],
+        ));
+        let started = Instant::now();
+        let waiting = tokio::time::timeout(Duration::from_millis(200), events.next()).await;
+        assert!(waiting.is_err(), "it did not wait");
+        drop(hold);
+        let first = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+        assert!(matches!(
+            first,
+            Ok(Some(RunEvent::Finished { error: Some(_) }))
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    });
+}
+
+#[test]
+fn an_interrupt_with_no_result_closes_the_process_instead_of_hanging() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_millis(300));
+        live.send("slow mute", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        for _ in 0..100 {
+            if live.is_over() && live.0.tree.gone() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(live.is_over() && live.0.tree.gone());
+        // Over: it is idle for the reaper, and the app starts a new process.
+        assert!(live.idle_for().is_some());
+        assert!(!live.fits(&request("x")));
+    });
+}
+
+#[test]
+fn an_interrupt_that_is_answered_does_not_close_the_process() {
+    runtime().block_on(async {
+        let live = started(0);
+        let wait = Duration::from_secs(3);
+        live.set_cut_wait(wait);
+        live.send("slow job", true, None).unwrap();
+        // The fake says "child" once its tool call runs and it waits for the
+        // Interrupt; a slow start (a process spawn under load) is not the
+        // answer being late.
+        let mut events = Box::pin(live.events());
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), events.next())
+                .await
+                .expect("the turn did not start")
+            {
+                Some(RunEvent::Text(text)) if text.starts_with("child") => break,
+                Some(_) => {}
+                None => panic!("the turn ended"),
+            }
+        }
+        let cut_at = Instant::now();
+        assert!(live.interrupt());
+        // Answered (a slow machine may take a while), then past the time limit.
+        for _ in 0..400 {
+            if !live.0.cut.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!live.0.cut.load(Ordering::SeqCst), "no answer");
+        // Past the time limit, counted from the Interrupt, however late the
+        // answer came.
+        tokio::time::sleep(
+            (cut_at + wait + Duration::from_millis(300)).saturating_duration_since(Instant::now()),
+        )
+        .await;
+        assert!(!live.is_over());
+        assert_eq!(texts(&one(&live, "next").await).len(), 1);
+        live.halt();
+    });
+}
+
+#[test]
+fn the_fallback_starts_only_after_the_killed_process_is_gone() {
+    runtime().block_on(async {
+        let live = started(0);
+        // A process that ended: the message cannot be sent.
+        live.0.dead.store(true, Ordering::SeqCst);
+        let seen = Arc::new(AtomicBool::new(false));
+        let (flag, tree) = (seen.clone(), live.tree());
+        let mut events = Box::pin(turn_with(
+            live.clone(),
+            request("hi"),
+            true,
+            None,
+            Tree::default(),
+            Vec::new(),
+            move |_, _| {
+                flag.store(tree.gone(), Ordering::SeqCst);
+                Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+            },
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+        assert!(matches!(
+            first,
+            Ok(Some(RunEvent::Finished { error: None }))
+        ));
+        assert!(
+            seen.load(Ordering::SeqCst),
+            "it started before the tree was gone"
+        );
+    });
+}
+
+#[test]
+fn a_message_that_cut_a_turn_goes_out_as_the_next_turn_on_the_same_process() {
+    runtime().block_on(async {
+        let live = started(0);
+        let first = texts(&one(&live, "hello").await)[0].clone();
+        live.send("slow job", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        // The user's message, as the app starts it right after the cut.
+        let events: Vec<RunEvent> = tokio::time::timeout(
+            Duration::from_secs(20),
+            turn(
+                live.clone(),
+                request("the new message"),
+                true,
+                None,
+                Tree::default(),
+                Vec::new(),
+            )
+            .collect(),
+        )
+        .await
+        .unwrap();
+        // One message, one turn, one result; the cut turn's result is not it.
+        let said = texts(&events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].ends_with("the new message"), "{said:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RunEvent::Finished { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        // The same process all along.
+        let pid = |t: &str| t.split_whitespace().nth(1).unwrap().to_owned();
+        assert_eq!(pid(&first), pid(&said[0]));
+        live.halt();
+    });
+}
+
+#[test]
+fn a_cut_with_no_result_sends_the_message_on_a_fresh_run_not_a_stop() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_millis(300));
+        live.send("slow mute", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let events: Vec<RunEvent> = tokio::time::timeout(
+            Duration::from_secs(20),
+            turn_with(
+                live.clone(),
+                request("the new message"),
+                true,
+                None,
+                Tree::default(),
+                Vec::new(),
+                move |_, _| {
+                    flag.store(true, Ordering::SeqCst);
+                    Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+                },
+            )
+            .collect(),
+        )
+        .await
+        .expect("the next turn hung");
+        assert!(ran.load(Ordering::SeqCst), "the message was not sent on");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        assert!(live.is_over());
+    });
+}
+
+#[test]
+fn a_stop_while_the_message_waits_for_the_cut_wins() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_secs(30));
+        live.send("slow mute", true, None).unwrap();
+        until_busy(&live).await;
+        assert!(live.interrupt());
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let stream = turn_with(
+            live.clone(),
+            request("the new message"),
+            true,
+            None,
+            Tree::default(),
+            Vec::new(),
+            move |_, _| {
+                flag.store(true, Ordering::SeqCst);
+                Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+            },
+        );
+        let waiting = tokio::spawn(stream.collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        live.halt();
+        let events = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: Some(e) }) if e == "Stopped."
+        ));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "something started after the Stop"
+        );
+    });
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// The pid of the tool call's child, from the turn's own output.
+async fn child_of_the_turn(live: &Live) -> u32 {
+    let mut events = Box::pin(live.events());
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(20), events.next())
+        .await
+        .expect("no output")
+    {
+        if let RunEvent::Text(text) = event
+            && let Some(pid) = text.strip_prefix("child ")
+        {
+            return pid.trim().parse().unwrap();
+        }
+    }
+    panic!("the turn had no child");
+}
+
+async fn gone_within(pid: u32, secs: u64) -> bool {
+    for _ in 0..secs * 20 {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[test]
+fn an_urgent_cut_leaves_no_child_process_of_the_cut_step() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.send("slow job", true, None).unwrap();
+        let pid = child_of_the_turn(&live).await;
+        assert!(pid_alive(pid));
+        assert!(live.interrupt());
+        assert!(
+            gone_within(pid, 10).await,
+            "the child of the cut step runs on"
+        );
+        // The process itself is still there for the next turn.
+        assert_eq!(texts(&one(&live, "next").await).len(), 1);
+        live.halt();
+    });
+}
+
+#[test]
+fn a_cut_that_gets_no_answer_still_leaves_no_child_process() {
+    runtime().block_on(async {
+        let live = started(0);
+        live.set_cut_wait(Duration::from_millis(300));
+        live.send("slow mute", true, None).unwrap();
+        let pid = child_of_the_turn(&live).await;
+        assert!(live.interrupt());
+        // The whole tree is killed after the time limit, the child with it.
+        assert!(gone_within(pid, 15).await, "the child survived the close");
+        assert!(live.is_over());
+    });
+}
+
+#[test]
+fn a_send_while_the_cut_is_open_is_refused_and_binds_no_token() {
+    use token::{fixture, owner, role, who};
+    runtime().block_on(async {
+        let f = fixture("cutbind", 0);
+        f.live
+            .send("slow job", true, Some((owner(1), role())))
+            .unwrap();
+        until_busy(&f.live).await;
+        assert!(f.live.interrupt());
+        // The cut turn may still run: the next turn is not bound yet.
+        assert_eq!(
+            f.live.send("next", true, Some((owner(2), role()))),
+            Err(Refused::Busy)
+        );
+        assert_eq!(who(&f), None);
+        // Once the cut turn's result is in, it is.
+        assert!(f.live.settled().await);
+        f.live.send("next", true, Some((owner(2), role()))).unwrap();
+        assert_eq!(who(&f), Some(2));
+        f.live.halt();
+    });
+}
+
+#[test]
+fn after_a_cut_with_no_answer_the_fallback_turn_gets_a_new_token() {
+    use token::{fixture, owner, role};
+    runtime().block_on(async {
+        let f = fixture("fresh", 0);
+        f.live.set_cut_wait(Duration::from_millis(300));
+        f.live
+            .send("slow mute", true, Some((owner(1), role())))
+            .unwrap();
+        until_busy(&f.live).await;
+        assert!(f.live.interrupt());
+        // The closed process took its token; the app gives one for this turn.
+        let made = Arc::new(AtomicBool::new(false));
+        let (flag, server) = (made.clone(), f.server.clone());
+        f.live.set_fresh(Box::new(move || {
+            flag.store(true, Ordering::SeqCst);
+            server.pass(owner(2), role()).ok()
+        }));
+        let seen = Arc::new(Mutex::new(None));
+        let slot = seen.clone();
+        let events: Vec<RunEvent> = tokio::time::timeout(
+            Duration::from_secs(20),
+            turn_with(
+                f.live.clone(),
+                TurnRequest {
+                    mcp: Some(f.attach.clone()),
+                    ..request("the new message")
+                },
+                true,
+                Some((owner(2), role())),
+                Tree::default(),
+                Vec::new(),
+                move |request, _| {
+                    *slot.lock().unwrap() = request.mcp.clone();
+                    Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+                },
+            )
+            .collect(),
+        )
+        .await
+        .expect("the next turn hung");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        assert!(made.load(Ordering::SeqCst));
+        let attach = seen.lock().unwrap().clone().expect("the turn had no tools");
+        // A new token, not the revoked one.
+        assert_ne!(attach.token, f.attach.token);
+        assert!(f.server.owner(&f.attach.token).is_none());
+    });
+}
+
 /// A server and a live session that holds one token for its whole life.
-mod token {
+pub(crate) mod token {
     use super::*;
     use crate::mcp::{Attach, Owner, Server};
     use crate::model::Role;
 
-    fn owner(turn: u64) -> Owner {
+    pub(crate) fn owner(turn: u64) -> Owner {
         Owner {
             project: 0,
             agent: 1,
@@ -415,7 +970,7 @@ mod token {
         }
     }
 
-    fn role() -> Role {
+    pub(crate) fn role() -> Role {
         Role::Worker { repo: 0, card: 1 }
     }
 
@@ -426,14 +981,25 @@ mod token {
         dir
     }
 
-    struct Fixture {
-        server: Server,
-        live: Live,
-        attach: Attach,
+    /// Not made with `folder`: that one wipes the folder of the server, and
+    /// the token's file with it.
+    fn release(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "sugento-session-{name}-{}.release",
+            std::process::id()
+        ))
+    }
+
+    pub(crate) struct Fixture {
+        /// The file that lets a held "slow" turn of the fake go on.
+        pub(crate) release: std::path::PathBuf,
+        pub(crate) server: Server,
+        pub(crate) live: Live,
+        pub(crate) attach: Attach,
         bearer: String,
     }
 
-    fn fixture(name: &str, start_ms: u64) -> Fixture {
+    pub(crate) fn fixture(name: &str, start_ms: u64) -> Fixture {
         let (server, _listener) = Server::bind(folder(name)).unwrap();
         let pass = server.pass(owner(1), role()).unwrap();
         let attach = pass.attach();
@@ -449,23 +1015,31 @@ mod token {
             ..request("")
         });
         live.adopt(pass);
-        let child = live.0.tree.spawn(&mut fake("live", start_ms)).unwrap();
+        let mut command = fake("live", start_ms);
+        let release = release(name);
+        command.env("FAKE_RELEASE", &release);
+        let child = live.0.tree.spawn(&mut command).unwrap();
         live.attach(child, None).unwrap();
         Fixture {
             server,
             live,
             attach,
             bearer,
+            release,
         }
     }
 
-    fn who(f: &Fixture) -> Option<u64> {
+    pub(crate) fn who(f: &Fixture) -> Option<u64> {
         f.server
             .owner(&f.attach.token)
             .map(|o| o.turn)
             .filter(|turn| *turn != crate::mcp::IDLE)
     }
 
+    // Flake #320 was a race in this test, not in the binding: the fake used
+    // to answer at once, so the end of the turn (which unbinds the token)
+    // could come before the check below. The binding itself is made under
+    // the session lock before the line is written.
     #[test]
     fn a_call_between_turns_is_refused_and_each_turn_is_bound_to_its_own_number() {
         runtime().block_on(async {
@@ -473,11 +1047,17 @@ mod token {
             assert_eq!(who(&f), Some(1));
             for turn in 1..=3 {
                 f.live
-                    .send("hi", true, Some((owner(turn), role())))
+                    .send("slow", true, Some((owner(turn), role())))
                     .unwrap();
-                // While the turn runs, the token is this turn's.
+                // The fake holds the turn until released, so the end of
+                // the turn cannot come first: the token is this turn's.
                 assert_eq!(who(&f), Some(turn));
-                f.live.events().collect::<Vec<_>>().await;
+                std::fs::write(&f.release, "").unwrap();
+                // A release that did not reach the fake fails here, it
+                // does not pass slowly.
+                tokio::time::timeout(Duration::from_secs(20), f.live.events().collect::<Vec<_>>())
+                    .await
+                    .expect("the turn was not released");
                 // Between turns: refused.
                 assert_eq!(who(&f), None);
             }
@@ -616,6 +1196,7 @@ mod token {
                 false,
                 Some((owner(2), role())),
                 Tree::default(),
+                Vec::new(),
             )
             .collect()
             .await;
@@ -682,6 +1263,7 @@ mod token {
                         true,
                         Some((owner(1), role())),
                         Tree::default(),
+                        Vec::new(),
                     )
                     .collect::<Vec<_>>()
                     .await
@@ -716,9 +1298,16 @@ mod token {
         runtime().block_on(async {
             let live = Live::new(&request("hi"));
             live.halt();
-            let events: Vec<_> = turn(live.clone(), request("hi"), true, None, Tree::default())
-                .collect()
-                .await;
+            let events: Vec<_> = turn(
+                live.clone(),
+                request("hi"),
+                true,
+                None,
+                Tree::default(),
+                Vec::new(),
+            )
+            .collect()
+            .await;
             assert_eq!(events.len(), 1, "{events:?}");
             assert!(matches!(&events[0], RunEvent::Finished { error: Some(e) } if e == "Stopped."));
         });
@@ -775,6 +1364,7 @@ fn real_session_keeps_its_token_and_a_refused_call_fails_cleanly() {
                     // Turn 3 is not bound: the token is refused, as between turns.
                     bound.then(|| (owner(n), role.clone())),
                     Tree::default(),
+                    Vec::new(),
                 )
                 .collect(),
             )

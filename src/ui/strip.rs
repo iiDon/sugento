@@ -51,6 +51,7 @@ fn group(state: &State) -> Option<Group> {
         State::Failed(_)
         | State::StoppedEarly(_)
         | State::Paused { .. }
+        | State::Lost { .. }
         | State::WaitingFor { .. } => Some(Group::Blocked),
         State::WaitingForReview | State::ChecksRunning { .. } => Some(Group::InReview),
         State::Working { step, .. } if step == "Looking for the pull request" => {

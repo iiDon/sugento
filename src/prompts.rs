@@ -13,10 +13,10 @@ The app reads your reply. To make something happen, END your reply with ONE fenc
 ```
 
 Actions:
-- {"do":"tell","to":"<address>","text":"..."}  send a message to any agent
+- {"do":"tell","to":"<address>","text":"..."}  send a message to any agent; a busy agent reads it when its running step ends. Add "now":true only when it cannot wait: it cuts the agent's current step. It works only downward (the orchestrator to anyone, a lead to its own workers); from anyone else it is ignored and the message waits.
 - {"do":"report","text":"..."}  send an important report to the one you report to
 - {"do":"ask_user","text":"..."}  a decision only the human can make; add "options":["...","..."] to offer fixed answers
-- {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed). {"do":"set_status_line","text":"at most 10 words"} sets the line under the card title.
+- {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed). {"do":"set_status_line","text":"at most 10 words"} sets the line under the card title. {"do":"suggest","text":"one short message the user could send you next"} shows it as grey text in the user's empty message box (Tab accepts it); send it when your reply ends on a clear next step. {"do":"set_progress","percent":40} (0 to 100; "percent":null clears), {"do":"set_note","text":"at most 40 words, one line"} shown when the card is opened, {"do":"set_emoji","emoji":"🔧"} exactly one emoji, {"do":"set_accent","accent":"blue"} one of blue, violet, pink, teal, grey, brown (null clears; no red, orange or green).
 - {"do":"set_badges","badges":[{"text":"...","tone":"info"}]}  up to 4 badges of 16 characters on a task card; tone: info, good, warn or bad; leads and the orchestrator add "card":N
 - {"do":"set_fields","fields":[{"label":"...","value":"..."}]}  up to 6 rows on a task card (label 20, value 60 characters)
 - {"do":"set_links","links":[{"label":"...","url":"https://..."}]}  up to 4 https links on a task card (label 30 characters); the user opens them
@@ -345,6 +345,7 @@ Show your progress on your card, so it never looks stuck: before you start, set 
 If only a check or a review is left, report done now. Do not send the same news again with `tell` or `report`.\n\
 If you could not finish, do not use `done`: send one `report` that starts with \"failed:\" and says why, then end your turn. \"failed\" means only that you could not finish.\n\
 If you are sent more work after `done`, push it, answer the sender once with `tell`, and end your turn.\n\
+Never force push, on any branch. Merge main in; do not rebase pushed work.\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {peers}.\n\
 {ask_leads}\
 {lfs}\
@@ -478,6 +479,9 @@ mod tests {
             }
             assert!(lead.contains("no worker or queued task already exists"));
             assert!(worker.contains("Report done exactly once"));
+            assert!(worker.contains(
+                "Never force push, on any branch. Merge main in; do not rebase pushed work."
+            ));
             assert!(worker.contains("what you did, what you found, what is left"));
             assert!(worker.contains("the PR number. Then end your turn."));
             let Role::Worker { card, .. } = each_role(&project)[2].role else {

@@ -68,6 +68,16 @@ impl Outbox {
     }
 }
 
+/// Names a `spawn` call by what it says, the same on every run of the app.
+pub fn spawn_print(title: &str, task: &str, branch: Option<&str>, issue: Option<u64>) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let parts = [title, task, branch.unwrap_or(""), &format!("{issue:?}")];
+    for byte in parts.join("\u{1f}").bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 /// Puts a prompt the tool never got back in front of what waits now.
 pub fn put_back(agent: &mut Agent) {
     if let Some((notes, mail)) = agent.unsent.take() {
@@ -79,6 +89,49 @@ pub fn put_back(agent: &mut Agent) {
 }
 
 impl crate::App {
+    /// A spawn that ran before the app closed must not run again: drop it when
+    /// a live card was started by the very same call, and tell the lead. An
+    /// issue that is taken is refused later, by `apply_action`. Mail stays.
+    fn without_repeated_spawns(
+        &mut self,
+        pi: usize,
+        from: AgentId,
+        found: Vec<Action>,
+    ) -> Vec<Action> {
+        let project = &mut self.state.projects[pi];
+        let Some(Role::Lead { repo }) = project.agent(from).map(|a| a.role.clone()) else {
+            return found;
+        };
+        let mut kept = Vec::new();
+        for action in found {
+            let holder = match &action {
+                Action::Spawn {
+                    title,
+                    task,
+                    branch,
+                    issue,
+                    ..
+                } => crate::queue::live_spawn(
+                    project,
+                    repo,
+                    spawn_print(title, task, branch.as_deref(), *issue),
+                )
+                .map(|card| (card.id, card.branch.clone())),
+                _ => None,
+            };
+            match holder {
+                Some((card, branch)) => {
+                    let note = format!(
+                        "A `spawn` saved before the restart was not run again: card {card} (branch `{branch}`) already holds it."
+                    );
+                    crate::agent_note(project, from, &note);
+                }
+                None => kept.push(action),
+            }
+        }
+        kept
+    }
+
     /// Finishes what was cut off when the app closed. Call once at the start.
     pub(crate) fn recover(&mut self) -> Task<crate::Message> {
         let mut tasks = Vec::new();
@@ -120,6 +173,7 @@ impl crate::App {
                     Some(agent) => agent.outbox.take(),
                     None => continue,
                 };
+                let found = self.without_repeated_spawns(pi, id, found);
                 tasks.extend(self.apply_actions(pi, id, found));
             }
             if changed {
@@ -326,5 +380,95 @@ mod tests {
             assert!(agent.unsent.is_none());
             assert!(agent.outbox.pending.is_empty());
         }
+    }
+
+    #[test]
+    fn a_restart_does_not_start_a_user_stopped_agent_from_old_mail() {
+        let (mut app, lead) = app_with_busy_lead();
+        let chief = app.state.projects[0].chief().unwrap().id;
+        let tell = format!(
+            "```sugento\n[{{\"do\":\"tell\",\"to\":\"{}\",\"text\":\"hi\"}}]\n```",
+            app.state.projects[0].agent(chief).unwrap().name
+        );
+        run(&mut app, lead, RunEvent::Text(tell));
+        app.state.projects[0]
+            .agent_mut(chief)
+            .unwrap()
+            .stopped_by_user = true;
+        let app = restart(&app);
+        let agent = app.state.projects[0].agent(chief).unwrap();
+        assert!(!app.turns.contains_key(&(0, chief)));
+        assert!(agent.inbox.iter().any(|m| m.contains("hi")));
+    }
+
+    /// The app as after a crash: `spawn` ran, and its entry is still waiting.
+    fn replay_of(app: &App, lead: AgentId, spawn: &str) -> App {
+        let mut crashed = crate::tests::test_app();
+        crashed.state = serde_json::from_str(&serde_json::to_string(&app.state).unwrap()).unwrap();
+        let (found, _) = crate::actions::parse_calls(spawn);
+        let agent = crashed.state.projects[0].agent_mut(lead).unwrap();
+        agent.outbox.store(found);
+        let _ = crashed.recover();
+        crashed
+    }
+
+    fn spawn_text(title: &str, issue: &str) -> String {
+        format!(
+            "```sugento\n[{{\"do\":\"spawn\",\"title\":\"{title}\",\"task\":\"t\",\"issue\":{issue}}}]\n```"
+        )
+    }
+
+    #[test]
+    fn a_spawn_replayed_after_a_restart_does_not_duplicate() {
+        for issue in ["7", "null"] {
+            let (mut app, lead) = app_with_busy_lead();
+            let spawn = spawn_text("Fix it", issue);
+            run(&mut app, lead, RunEvent::Text(spawn.clone()));
+            run(&mut app, lead, RunEvent::Finished { error: None });
+            let before = app.state.projects[0].cards.len();
+            let crashed = replay_of(&app, lead, &spawn);
+            assert_eq!(crashed.state.projects[0].cards.len(), before, "{issue}");
+        }
+    }
+
+    #[test]
+    fn a_replay_of_a_spawn_whose_branch_got_a_suffix_is_dropped_with_a_note() {
+        let (mut app, lead) = app_with_busy_lead();
+        // A first card owns `fix-it`, so the second run gets `fix-it-<id>`.
+        let first = spawn_text("Fix it", "null");
+        let second = spawn_text("Fix it", "9");
+        run(&mut app, lead, RunEvent::Text(first.clone()));
+        run(&mut app, lead, RunEvent::Text(second.clone()));
+        run(&mut app, lead, RunEvent::Finished { error: None });
+        let cards = &app.state.projects[0].cards;
+        assert!(cards.last().unwrap().branch.starts_with("fix-it-"));
+        let before = cards.len();
+        let crashed = replay_of(&app, lead, &second);
+        let project = &crashed.state.projects[0];
+        assert_eq!(project.cards.len(), before);
+        let held = project.cards.last().unwrap();
+        let lead = project.agent(lead).unwrap();
+        let said = |text: &str| {
+            lead.transcript
+                .iter()
+                .filter(|e| e.text.contains(text))
+                .count()
+        };
+        assert_eq!(
+            said(&format!("card {} (branch `{}`)", held.id, held.branch)),
+            1
+        );
+    }
+
+    #[test]
+    fn a_spawn_that_never_ran_is_not_dropped_for_a_card_with_the_same_title() {
+        let (mut app, lead) = app_with_busy_lead();
+        run(&mut app, lead, RunEvent::Text(spawn_text("Fix it", "null")));
+        run(&mut app, lead, RunEvent::Finished { error: None });
+        let before = app.state.projects[0].cards.len();
+        // Same title, different task: another call, so it runs.
+        let other = spawn_text("Fix it", "12");
+        let crashed = replay_of(&app, lead, &other);
+        assert_eq!(crashed.state.projects[0].cards.len(), before + 1);
     }
 }

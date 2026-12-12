@@ -1365,11 +1365,13 @@ fn vector_lfsconfig_url_is_not_contacted() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        // A host that never answers: wait a little for the connection, then
-        // stop the call.
+        // A host that never answers. The call either connects (and then hangs
+        // on the silent host) or ends on its own, so wait for one of those.
+        // On a busy machine git and git-lfs can take far longer than a few
+        // seconds to start; the long cap only guards against a hang.
         let began = std::time::Instant::now();
         let mut contacted = false;
-        while began.elapsed() < std::time::Duration::from_secs(10) {
+        while began.elapsed() < std::time::Duration::from_secs(180) {
             if listener.accept().is_ok() {
                 contacted = true;
                 break;
