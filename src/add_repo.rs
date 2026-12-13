@@ -51,6 +51,17 @@ pub enum Event {
         request: Request,
         account: Result<String, String>,
     },
+    /// The new folder and its git repo are made (or not): the number is the
+    /// folder's fingerprint.
+    Created {
+        /// The project's `key`, not its place in the list.
+        project: u64,
+        chief: AgentId,
+        request: Request,
+        auto: bool,
+        path: std::path::PathBuf,
+        result: Result<u64, String>,
+    },
     /// The private GitHub repo was made, or not.
     Published {
         project: usize,
