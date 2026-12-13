@@ -890,6 +890,9 @@ pub enum Message {
     Updated(Result<(), String>),
     /// The subscriptions' usage was read.
     Usage(Vec<usage::ToolUsage>),
+    /// A repo's Git LFS answer was found in the background: workers that
+    /// waited for it can start.
+    LfsKnown,
     /// Turn reading the subscriptions' usage on or off.
     ToggleUsage,
     /// Switch between the chat view and the one it replaces.
@@ -3210,6 +3213,10 @@ impl App {
                     }
                 }
             }
+            Message::LfsKnown => {
+                let all = (0..self.state.projects.len()).map(|pi| self.pump(pi, None));
+                Task::batch(all.collect::<Vec<_>>())
+            }
             Message::Usage(usage) => {
                 self.usage = usage;
                 Task::none()
@@ -5511,6 +5518,17 @@ impl App {
                 let why = format!("Its folder is missing: {}", agent.cwd.display());
                 project.agents[index].error = why;
                 continue;
+            }
+            // A worker's prompt says whether its repo uses Git LFS. That is
+            // looked up in the background; the turn waits (its mail stays in
+            // the inbox) until the answer is there and starts then.
+            if let Some(repo) = prompts::lfs_repo(project, agent) {
+                if prompts::lfs_claim(&repo) {
+                    tasks.push(lfs_look(repo.clone()));
+                }
+                if prompts::lfs_answer(&repo).is_none() {
+                    continue;
+                }
             }
             let steered = first == Some(index);
             // The interrupted agent only takes back the place it just had.
@@ -7951,6 +7969,16 @@ fn opening_in(
     (text, version)
 }
 
+/// Looks at a repo for Git LFS off the window thread; `LfsKnown` follows.
+fn lfs_look(repo: std::path::PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            let _ = tokio::task::spawn_blocking(move || prompts::lfs_scan(&repo)).await;
+        },
+        |()| Message::LfsKnown,
+    )
+}
+
 const NO_TOOLS: &str = "You have no Sugento tools in this turn: use the `sugento` block.\n\n";
 
 fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[String]) -> String {
@@ -8683,8 +8711,9 @@ pub(crate) mod tests {
             let line = format!("PR #5 merged; {why}");
             assert_eq!(project.agent(worker).unwrap().kept, line);
             assert!(!project.agent(worker).unwrap().busy);
+            // Shipped at once; the kept folder is only a note on it.
             assert_eq!(project.cards[0].label, line);
-            assert_eq!(project.cards[0].kind, Kind::Working);
+            assert_eq!(project.cards[0].kind, Kind::Shipped);
         }
 
         let (mut app, card, worker) = merged_app();
@@ -10266,6 +10295,58 @@ pub(crate) mod tests {
         assert!(listed);
         runner::tree::tests::runtime().block_on(runner::tree::ended(app.ending_of(0, worker)));
         assert!(tree.gone());
+    }
+
+    #[test]
+    fn a_worker_waits_for_a_slow_lfs_answer_without_holding_the_window() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0]
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Worker { .. }))
+            .unwrap()
+            .id;
+        let Role::Worker { repo, .. } = app.state.projects[0].agent(worker).unwrap().role else {
+            panic!("not a worker");
+        };
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-pump-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        app.state.projects[0].repos[repo].path = dir.clone();
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        app.demo = false;
+        // Git takes 600 ms here.
+        prompts::LFS_SLOW.lock().unwrap().push((dir.clone(), 600));
+        app.state.projects[0].deliver(worker, "lead", "go");
+        let started = std::time::Instant::now();
+        let _ = app.pump(0, None);
+        let _ = app.pump(0, None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(!app.turns.contains_key(&(0, worker)), "started too early");
+        assert!(
+            !app.state.projects[0]
+                .agent(worker)
+                .unwrap()
+                .inbox
+                .is_empty()
+        );
+        // The answer arrives (this is what the background task does).
+        assert!(prompts::lfs_scan(&dir));
+        let _ = app.update(Message::LfsKnown);
+        assert!(app.turns.contains_key(&(0, worker)), "did not start");
+        let turn = app.last_turn;
+        let _ = app.update(Message::LfsKnown);
+        assert_eq!(app.last_turn, turn, "started twice");
+        let _ = app.update(Message::Stop(worker));
+        let ending = app.ending_of(0, worker);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
