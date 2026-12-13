@@ -141,6 +141,19 @@ fn plain(args: &[&str], folder: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Builds a command on a blocking thread. `command`, `gh` and the like run
+/// `git config` and read files, and `user()` runs git once: none of that may
+/// happen while iced polls an async task on the window thread (#378).
+pub async fn built<T: Send + 'static>(make: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(make).await {
+        Ok(done) => done,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => panic!("a command could not be built: {error}"),
+        },
+    }
+}
+
 fn user() -> &'static User {
     static USER: OnceLock<User> = OnceLock::new();
     USER.get_or_init(|| {
