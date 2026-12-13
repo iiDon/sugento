@@ -1091,3 +1091,56 @@ fn a_seed_whose_marker_is_gone_is_not_a_source_even_with_its_files_there() {
     delete_hooked(&repo, &seeds, Vec::new(), &|| {}, &|_, _| {});
     assert!(!folder.exists());
 }
+
+#[test]
+fn turning_off_works_from_the_repo_path_alone() {
+    let (_t, repo, _seeds) = layout("turn-off");
+    set_allowed(&repo, true);
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    running().push((repo_id(&repo), flag.clone()));
+    // No seeds folder known: nothing is deleted, but it is off and stopped.
+    turn_off(&repo, None);
+    assert!(!allowed(&repo));
+    assert!(flag.load(Ordering::Relaxed));
+    running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
+}
+
+#[test]
+fn a_swap_waits_for_a_copy_that_reads_the_seed_and_new_copies_wait_for_the_swap() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("readers");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    let first = finished_source(&repo, &seeds, &[]).unwrap().1;
+    commit_more(&repo, 1, "lock two\n");
+    fn later() -> u64 {
+        5_000_000 + MIN_GAP + 1
+    }
+    let m = Machine {
+        now: later,
+        ..machine()
+    };
+    // A copy is in flight when the next build is ready to swap in.
+    let reading = read_guard(&repo).expect("no swap runs yet");
+    let (repo2, seeds2) = (repo.clone(), seeds.clone());
+    let swapper = std::thread::spawn(move || go(&repo2, &seeds2, &m, &fake));
+    std::thread::sleep(Duration::from_millis(2500));
+    let (current, marker) = finished_source(&repo, &seeds, &[]).unwrap();
+    assert_eq!(marker, first, "swapped under a copy that was reading");
+    assert!(current.join("target/built.txt").is_file());
+    drop(reading);
+    let report = swapper.join().unwrap();
+    assert!(matches!(report, Report::Built(_)), "{report:?}");
+    assert_ne!(
+        finished_source(&repo, &seeds, &[]).unwrap().1.commit,
+        first.commit
+    );
+    assert!(!seed_folder(&seeds, &repo).join("old").exists());
+    // During a swap no copy starts.
+    let held = begin_swap(&repo, &AtomicBool::new(false), Duration::from_secs(1)).unwrap();
+    assert!(read_guard(&repo).is_none());
+    drop(held);
+    assert!(read_guard(&repo).is_some());
+}

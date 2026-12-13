@@ -742,7 +742,13 @@ pub fn run_with(
     sweep_old_tmps(&folder);
     let mut places = places(repo, from_workers);
     let mut lines = Vec::new();
+    // Held until the copies are over: the app seed is not swapped meanwhile.
+    let mut _reading = None;
     if let Some(root) = managed {
+        _reading = crate::managed_seed::read_guard(repo);
+        if _reading.is_none() {
+            lines.push("seed: the app seed is being replaced, skipped it".to_owned());
+        }
         let seed = crate::managed_seed::seed_folder(root, repo);
         if crate::managed_seed::fold(worktree).starts_with(crate::managed_seed::fold(&seed))
             || crate::managed_seed::fold(&seed).starts_with(crate::managed_seed::fold(worktree))
@@ -753,8 +759,12 @@ pub fn run_with(
         // the user's own edits and builds); the finished app seed is, and other
         // worker folders only when the user opted in to them.
         places.retain(|p| !same_folder(p, repo));
-        match crate::managed_seed::finished_source(repo, root, &[worktree.to_path_buf()]) {
+        let found = _reading.as_ref().and_then(|_| {
+            crate::managed_seed::finished_source(repo, root, &[worktree.to_path_buf()])
+        });
+        match found {
             Some((current, _)) => places.push(current),
+            None if _reading.is_none() => {}
             None => lines.push("seed: the app seed is not finished, skipped it".to_owned()),
         }
         if places.is_empty() {

@@ -34,6 +34,8 @@ pub const MIN_COMMITS: u64 = 20;
 pub const MIN_GAP: u64 = 3600;
 /// The most one seed may hold.
 pub const CAP: u64 = 30 << 30;
+/// The longest a swap waits for the copies that read the seed.
+const SWAP_WAIT: Duration = Duration::from_secs(600);
 /// The longest one build may run.
 pub const BUILD_LIMIT: Duration = Duration::from_secs(3 * 3600);
 
@@ -652,7 +654,12 @@ pub fn refresh(
     if cancel.load(Ordering::Relaxed) || !(machine.allowed)(repo) {
         return fail("the app seed was switched off".to_owned());
     }
-    // Swap. The old seed is set aside, not deleted, and is put back if the
+    // Swap. First the copies that read the seed end, and no new one starts
+    // until the swap is over; `old` is then deleted with nobody reading.
+    let Some(_swap) = begin_swap(repo, cancel, SWAP_WAIT) else {
+        return fail("a copy is still reading the seed, the swap was not made".to_owned());
+    };
+    // The old seed is set aside, not deleted, and is put back if the
     // new one cannot be moved in. Nothing is lost when a file is locked.
     let current = folder.join("current");
     let old = folder.join("old");
@@ -777,6 +784,76 @@ fn deleting() -> std::sync::MutexGuard<'static, Vec<Deleting>> {
     DELETING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Copies that read the finished seed now, by repo id; and the repos whose
+/// seed is being swapped. A swap waits for the readers and no reader starts
+/// during it, so a copy never sees a folder change under it.
+type Readers = Vec<(String, usize, bool)>;
+
+static READERS: std::sync::Mutex<Readers> = std::sync::Mutex::new(Vec::new());
+
+fn readers() -> std::sync::MutexGuard<'static, Readers> {
+    READERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A worker's copy from the seed is under way; it ends with the guard.
+pub struct ReadGuard(String);
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = readers().iter_mut().find(|(i, _, _)| *i == self.0) {
+            entry.1 = entry.1.saturating_sub(1);
+        }
+    }
+}
+
+/// `None` while the seed is being swapped. Take it before looking for the
+/// source and keep it until the copy is over.
+pub fn read_guard(repo: &Path) -> Option<ReadGuard> {
+    let id = repo_id(repo);
+    let mut list = readers();
+    match list.iter_mut().find(|(i, _, _)| *i == id) {
+        Some((_, _, true)) => return None,
+        Some(entry) => entry.1 += 1,
+        None => list.push((id.clone(), 1, false)),
+    }
+    Some(ReadGuard(id))
+}
+
+struct SwapGuard(String);
+
+impl Drop for SwapGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = readers().iter_mut().find(|(i, _, _)| *i == self.0) {
+            entry.2 = false;
+        }
+    }
+}
+
+/// Waits (until `cancel`, or `wait` is over) for the copies that read the
+/// seed to end, then keeps new ones out until the guard is dropped.
+fn begin_swap(repo: &Path, cancel: &AtomicBool, wait: Duration) -> Option<SwapGuard> {
+    let id = repo_id(repo);
+    let began = std::time::Instant::now();
+    loop {
+        {
+            let mut list = readers();
+            if !list.iter().any(|(i, _, _)| *i == id) {
+                list.push((id.clone(), 0, false));
+            }
+            if let Some(entry) = list.iter_mut().find(|(i, _, _)| *i == id)
+                && entry.1 == 0
+            {
+                entry.2 = true;
+                return Some(SwapGuard(id));
+            }
+        }
+        if cancel.load(Ordering::Relaxed) || began.elapsed() > wait {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Takes the place of a build for `id`: `None` while its folder is being
 /// deleted. Never waits for a delete.
 #[cfg(test)]
@@ -830,6 +907,18 @@ fn delete_now(repo: &Path, root: &Path) {
     }
     // Empty now, or `remove_dir` refuses: never a recursive delete here.
     let _ = std::fs::remove_dir(&folder);
+}
+
+/// The switch turned off, as far as it can be done from the repo path alone:
+/// the setting is dropped and a running build is stopped at once; with the
+/// seeds folder known, the seed is deleted in the background afterwards.
+pub fn turn_off(repo: &Path, root: Option<PathBuf>) {
+    set_allowed(repo, false);
+    let stopped = switch_off(repo);
+    if let Some(root) = root {
+        let repo = repo.to_path_buf();
+        std::thread::spawn(move || delete_after(&repo, &root, stopped));
+    }
 }
 
 /// Size and age for the Settings line.

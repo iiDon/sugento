@@ -5610,8 +5610,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 .size(12)
                 .color(MUTED),
         );
-        let seeds_root = crate::managed_seed::root().unwrap_or_default();
-        if !crate::managed_seed::commands(&repo.path).is_empty() {
+        let seed_info = settings.seed_info.get(index).cloned().unwrap_or_default();
+        if seed_info.offered {
             repos = repos.push(
                 button(
                     text(if repo.managed_seed {
@@ -5626,11 +5626,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 .on_press(Message::RepoManagedSeed(index)),
             );
             if repo.managed_seed {
-                repos = repos.push(
-                    text(crate::managed_seed::status_line(&repo.path, &seeds_root))
-                        .size(12)
-                        .color(MUTED),
-                );
+                repos = repos.push(text(seed_info.status.clone()).size(12).color(MUTED));
             }
             if let Some((_, consent_text)) =
                 settings.seed_consent.as_ref().filter(|(i, _)| *i == index)

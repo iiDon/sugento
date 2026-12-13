@@ -653,6 +653,14 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
 }
 
 /// The text fields of the settings page, until the user saves them.
+/// One repo's app seed line in the settings.
+#[derive(Default, Clone)]
+pub struct SeedInfo {
+    /// A build command is known for the repo.
+    pub offered: bool,
+    pub status: String,
+}
+
 pub struct Settings {
     pub name: String,
     pub chief: String,
@@ -674,6 +682,9 @@ pub struct Settings {
     pub page: usize,
     /// The repo (by index) whose consent box for the app seed is open.
     pub seed_consent: Option<(usize, String)>,
+    /// What the repo rows show about the app seed, by repo index, looked up
+    /// when the page opens and now and then, never when it is drawn.
+    pub seed_info: Vec<SeedInfo>,
 }
 
 /// Deletes the file of each image taken out of the box without being sent.
@@ -1752,6 +1763,7 @@ impl App {
             confirm_reset: false,
             page: 0,
             seed_consent: None,
+            seed_info: Vec::new(),
         };
         change(&mut settings);
         let open = self.settings.replace(settings);
@@ -2884,6 +2896,11 @@ impl App {
                     tasks.push(self.resume_tick());
                 }
                 // About twice a minute: are the cards' folders still there?
+                // Every few seconds while the settings are open: a build may
+                // have ended since the page was drawn last.
+                if crossed(before, ticks, 150, 20) && !self.demo && self.settings.is_some() {
+                    self.refresh_seed_info();
+                }
                 if crossed(before, ticks, 900, 45) && !self.demo && !self.looking {
                     tasks.push(self.look_at_folders());
                 }
@@ -3471,6 +3488,7 @@ impl App {
                     confirm_reset: false,
                     page: 0,
                     seed_consent: None,
+                    seed_info: Vec::new(),
                 });
                 Task::none()
             }
@@ -3614,12 +3632,11 @@ impl App {
                         repo.managed_seed = false;
                     }
                 });
-                if let (Some(path), Some(root)) = (path, managed_seed::root()) {
+                if let Some(path) = path {
                     // Stops a running build first; it can never put the seed back.
-                    managed_seed::set_allowed(&path, false);
-                    let stopped = managed_seed::switch_off(&path);
-                    std::thread::spawn(move || managed_seed::delete_after(&path, &root, stopped));
+                    managed_seed::turn_off(&path, managed_seed::root());
                 }
+                self.refresh_seed_info();
                 task
             }
             Message::ManagedSeedCancel => {
@@ -3645,6 +3662,7 @@ impl App {
                     managed_seed::set_allowed(&path, true);
                     managed_seed::kick(path, workers);
                 }
+                self.refresh_seed_info();
                 task
             }
             Message::SeedFolderTyped(index, text) => {
@@ -4379,6 +4397,31 @@ impl App {
                 column_actions::changed_by_user(p);
             }
         })
+    }
+
+    /// Looks up the app seed lines of the settings page (files are read here,
+    /// not while drawing).
+    fn refresh_seed_info(&mut self) {
+        let root = managed_seed::root().unwrap_or_default();
+        let info: Vec<SeedInfo> = self
+            .project()
+            .map(|p| {
+                p.repos
+                    .iter()
+                    .map(|repo| SeedInfo {
+                        offered: !managed_seed::commands(&repo.path).is_empty(),
+                        status: if repo.managed_seed {
+                            managed_seed::status_line(&repo.path, &root)
+                        } else {
+                            String::new()
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(settings) = &mut self.settings {
+            settings.seed_info = info;
+        }
     }
 
     /// Looks at the app seed of every repo that allowed one. Each look is a
