@@ -515,6 +515,13 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
     }
     if seen.looking {
         seen.given_up += 1;
+        if seen.given_up >= LFS_RETRIES {
+            eprintln!(
+                "Git LFS check of {} hung {} times; it is not looked at again this run.",
+                repo.display(),
+                seen.given_up
+            );
+        }
     }
     seen.looking = true;
     seen.began = Some(std::time::Instant::now());
