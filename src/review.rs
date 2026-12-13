@@ -246,7 +246,9 @@ pub fn fix_task(card: &mut Card, max_fix: u32, found: &str) -> Option<String> {
 // ---- GitHub ---------------------------------------------------------------
 
 async fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = tokio::process::Command::from(crate::safe_git::gh(dir));
+    let dir = dir.to_path_buf();
+    let base = crate::safe_git::built(move || crate::safe_git::gh(&dir)).await;
+    let mut command = tokio::process::Command::from(base);
     command
         .args(args)
         .stdin(Stdio::null())

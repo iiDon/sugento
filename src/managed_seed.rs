@@ -65,8 +65,9 @@ pub fn root() -> Option<PathBuf> {
 
 /// A stable folder name for a repo: its name and a hash of its path.
 pub fn repo_id(repo: &Path) -> String {
-    let full = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    let hash = Sha256::digest(full.to_string_lossy().to_lowercase().as_bytes());
+    // Only the text of the path: this runs on the window thread too, and
+    // must never touch the disk.
+    let hash = Sha256::digest(repo.to_string_lossy().to_lowercase().as_bytes());
     let name: String = repo
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -623,6 +624,11 @@ pub fn refresh(
         remove_part(repo, &folder, "next");
         Report::Failed(format!("managed seed: build failed, old seed kept: {why}"))
     };
+    // The setting is asked before every git step and every cargo start.
+    let off = || cancel.load(Ordering::Relaxed) || !(machine.allowed)(repo);
+    if off() {
+        return fail("the app seed was switched off".to_owned());
+    }
     remove_part(repo, &folder, "next");
     let next = folder.join("next");
     let next_text = next.to_string_lossy().into_owned();
@@ -641,8 +647,14 @@ pub fn refresh(
     }
     // Files are written only after git read the config from inside the folder
     // (the same order the app uses for a worker's folder).
+    if off() {
+        return fail("the app seed was switched off".to_owned());
+    }
     if let Err(e) = git(&next, &["reset", "--hard", "-q"]) {
         return fail(e);
+    }
+    if off() {
+        return fail("the app seed was switched off".to_owned());
     }
     if let Err(e) = build(&next, &commands, cancel) {
         return fail(e);
@@ -663,6 +675,9 @@ pub fn refresh(
     // new one cannot be moved in. Nothing is lost when a file is locked.
     let current = folder.join("current");
     let old = folder.join("old");
+    if off() {
+        return fail("the app seed was switched off".to_owned());
+    }
     remove_part(repo, &folder, "old");
     let had_old = std::fs::symlink_metadata(&current).is_ok();
     if had_old {
@@ -680,6 +695,21 @@ pub fn refresh(
         }
     }
     let _ = std::fs::remove_file(folder.join("finished.json"));
+    if off() {
+        // Put the old seed back; the new build is dropped.
+        if had_old {
+            let _ = git(
+                repo,
+                &[
+                    "worktree",
+                    "move",
+                    &old.to_string_lossy(),
+                    &current.to_string_lossy(),
+                ],
+            );
+        }
+        return fail("the app seed was switched off".to_owned());
+    }
     if let Err(e) = git(
         repo,
         &["worktree", "move", &next_text, &current.to_string_lossy()],
@@ -742,13 +772,13 @@ fn delete_hooked(
     during: &dyn Fn(),
     again: &dyn Fn(PathBuf, Vec<PathBuf>),
 ) {
-    for _ in 0..150 {
-        if !running()
-            .iter()
-            .any(|(_, f)| stopped.iter().any(|s| std::sync::Arc::ptr_eq(s, f)))
-        {
-            break;
-        }
+    // No time limit: a build that was told to stop ends (the process tree is
+    // killed), and only then is its folder deleted. This runs on a thread of
+    // its own, never the window thread.
+    while running()
+        .iter()
+        .any(|(_, f)| stopped.iter().any(|s| std::sync::Arc::ptr_eq(s, f)))
+    {
         std::thread::sleep(Duration::from_millis(200));
     }
     let id = repo_id(repo);
@@ -921,6 +951,15 @@ pub fn turn_off(repo: &Path, root: Option<PathBuf>) {
     }
 }
 
+/// The start-up pass: the seed of every repo that has the switch off is
+/// deleted (a delete that a crash or a quit cut short). Run on a thread of
+/// its own.
+pub fn clean_off(repos: Vec<PathBuf>, root: &Path) {
+    for repo in repos {
+        delete_after(&repo, root, Vec::new());
+    }
+}
+
 /// Size and age for the Settings line.
 pub fn status_line(repo: &Path, root: &Path) -> String {
     let folder = seed_folder(root, repo);
@@ -945,6 +984,10 @@ pub fn status_line(repo: &Path, root: &Path) -> String {
 /// Runs each command in turn in `cwd` with the rules of an agent's start.
 pub fn run_build(cwd: &Path, commands: &[Vec<String>], cancel: &AtomicBool) -> Result<(), String> {
     for words in commands {
+        // Switched off between two commands: the next one is not started.
+        if cancel.load(Ordering::Relaxed) {
+            return Err("the app seed was switched off".to_owned());
+        }
         let Some((program, args)) = words.split_first() else {
             continue;
         };

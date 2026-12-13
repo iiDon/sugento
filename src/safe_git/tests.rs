@@ -2630,3 +2630,116 @@ fn only_a_plain_github_address_gives_a_slug() {
         assert_eq!(github_slug(url).as_deref(), want, "{url}");
     }
 }
+
+/// What a fake git prints for each config read of the user's settings.
+fn fake_user_git(args: &[&str], _folder: &Path) -> Option<String> {
+    let scope = args[1];
+    match (args[3], args[4], scope) {
+        ("--get", "core.sshCommand", "--system") => Some("ssh -i sys\n".to_owned()),
+        ("--get", "core.askPass", "--global") => Some("askme\n".to_owned()),
+        ("--get-regexp", r"^credential\.", "--system") => {
+            Some("credential.helper sysh\n".to_owned())
+        }
+        ("--get-regexp", r"^credential\.", "--global") => {
+            Some("credential.helper gh\ncredential.https://x.com.helper urlh\n".to_owned())
+        }
+        ("--get-regexp", r"^https?\.", "--global") => Some("http.proxy p:1\n".to_owned()),
+        _ => None,
+    }
+}
+
+/// The same keys, scopes and parsing as before: `--system` first for the
+/// lists, `--global` first for single values.
+#[test]
+fn the_user_read_keeps_its_keys_scopes_and_parsing() {
+    let calls = std::sync::Mutex::new(Vec::new());
+    let user = read_user_with(&|args, folder| {
+        calls.lock().unwrap().push(args.join(" "));
+        fake_user_git(args, folder)
+    });
+    assert_eq!(user.ssh.as_deref(), Some("ssh -i sys"));
+    assert_eq!(user.ask_pass.as_deref(), Some("askme"));
+    assert_eq!(user.helpers, ["sysh", "gh"]);
+    assert_eq!(
+        user.url_helpers,
+        [(
+            "credential.https://x.com.helper".to_owned(),
+            "urlh".to_owned()
+        )]
+    );
+    assert_eq!(user.http, [("http.proxy".to_owned(), "p:1".to_owned())]);
+    let calls = calls.into_inner().unwrap();
+    let want = [
+        "config --system --includes --get-regexp ^credential\\.",
+        "config --global --includes --get-regexp ^credential\\.",
+        "config --system --includes --get-regexp ^https?\\.",
+        "config --global --includes --get-regexp ^https?\\.",
+        "config --global --includes --get core.sshCommand",
+        "config --system --includes --get core.sshCommand",
+        "config --global --includes --get core.askPass",
+    ];
+    assert_eq!(calls, want);
+}
+
+/// A sleeping git (stands for a 10 s one) must not hold the caller up: the
+/// prefetch returns at once and the value is there once the read is done.
+#[test]
+fn the_prefetch_returns_at_once_while_a_slow_git_reads() {
+    let cell: std::sync::Arc<OnceLock<User>> = Default::default();
+    let started = std::time::Instant::now();
+    let background = cell.clone();
+    std::thread::spawn(move || {
+        let _ = background.set(read_user_with(&|args, folder| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fake_user_git(args, folder)
+        }));
+    });
+    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    assert!(cell.get().is_none());
+    while cell.get().is_none() && started.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(cell.get().unwrap().ask_pass.as_deref(), Some("askme"));
+}
+
+/// A builder called on a thread marked as the UI thread panics (tests).
+#[test]
+fn a_builder_on_the_ui_thread_is_caught() {
+    let caught = std::thread::spawn(|| {
+        // This thread plays the UI thread; the mark is the first one set.
+        mark_ui_thread();
+        std::panic::catch_unwind(|| not_on_ui_thread()).is_err()
+    })
+    .join()
+    .unwrap();
+    // Another test may have set the mark first; then this thread is not it.
+    assert!(caught || UI_THREAD.get().is_some());
+    // Other threads are never caught.
+    not_on_ui_thread();
+}
+
+/// #378: iced polls an app's async tasks on the window thread. Building a
+/// command runs `git config` (once, and per call), so it has to happen on a
+/// blocking thread: polling the future must return at once.
+#[test]
+fn building_a_command_never_blocks_the_polling_thread() {
+    use iced::futures::FutureExt;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut slow = Box::pin(super::built(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            7
+        }));
+        let start = std::time::Instant::now();
+        assert!(slow.as_mut().now_or_never().is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "the first poll waited for the slow build: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(slow.await, 7);
+    });
+}

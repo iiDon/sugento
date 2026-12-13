@@ -1144,3 +1144,45 @@ fn a_swap_waits_for_a_copy_that_reads_the_seed_and_new_copies_wait_for_the_swap(
     drop(held);
     assert!(read_guard(&repo).is_some());
 }
+
+#[test]
+fn the_start_up_pass_deletes_the_seed_of_a_repo_that_is_off() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("startup");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    assert!(finished_source(&repo, &seeds, &[]).is_some());
+    clean_off(vec![repo.clone()], &seeds);
+    assert!(!seed_folder(&seeds, &repo).exists());
+    assert!(finished_source(&repo, &seeds, &[]).is_none());
+}
+
+#[test]
+fn the_delete_waits_for_a_stopped_build_however_long_it_takes() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("long-wait");
+    let folder = seed_folder(&seeds, &repo);
+    fs::create_dir_all(folder.join("next")).unwrap();
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    running().push((repo_id(&repo), flag.clone()));
+    let stopped = switch_off(&repo);
+    let ender = {
+        let flag = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            // The build was told to stop and takes its time to end.
+            assert!(flag.load(Ordering::Relaxed));
+            running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
+        })
+    };
+    let began = std::time::Instant::now();
+    delete_after(&repo, &seeds, stopped);
+    assert!(
+        began.elapsed() >= Duration::from_millis(1400),
+        "did not wait"
+    );
+    assert!(!folder.exists());
+    ender.join().unwrap();
+}

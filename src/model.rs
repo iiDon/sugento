@@ -582,7 +582,7 @@ impl Kind {
 }
 
 /// What GitHub says about a pull request. The board trusts this, not the agents.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrInfo {
     pub number: u64,
     pub branch: String,
@@ -1335,8 +1335,19 @@ impl Project {
                     format!("{} ({note})", ended.summary)
                 };
                 (Kind::Shipped, label)
-            } else if card.merged && !card.closed {
-                let note = &card.marks.folder;
+            } else if !card.closed
+                && (card.merged || card.pr.as_ref().is_some_and(|pr| pr.state == "MERGED"))
+            {
+                // A merged pull request ships its card at once. A kept
+                // folder is only a note on it.
+                let kept = self
+                    .agent(card.worker)
+                    .map_or("", |worker| worker.kept.as_str());
+                let note = if card.marks.folder.is_empty() {
+                    kept
+                } else {
+                    &card.marks.folder
+                };
                 let label = if note.is_empty() {
                     "Merged".to_owned()
                 } else {
@@ -1350,13 +1361,7 @@ impl Project {
                     status::State::Working { step, .. } => step.clone(),
                     other => other.text(crate::resume::local_offset()),
                 };
-                // A merged pull request is never a decision for the user, and
-                // its card never goes back to work: it is Shipped.
-                let merged = card.pr.as_ref().is_some_and(|pr| pr.state == "MERGED");
-                match state.kind() {
-                    Kind::NeedsYou if merged => (Kind::Shipped, "Merged".to_owned()),
-                    kind => (kind, label),
-                }
+                (state.kind(), label)
             };
             // A plain line from the app wins over the state's words.
             let worker = self

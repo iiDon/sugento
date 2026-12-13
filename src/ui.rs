@@ -1421,7 +1421,7 @@ pub(crate) fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
 /// What the header of the column for questions counts, on the boards of
 /// `repos`: questions for the user, problems, and cards the user stopped.
 /// The first is the same number as in the sidebar.
-fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
+fn call_counts(project: &Project, repos: &[usize]) -> [usize; 2] {
     // The orchestrator is in no repo: it counts when every board is shown.
     let needs = if repos.len() == project.repos.len() {
         status::needs_you_count(project, None)
@@ -1431,39 +1431,39 @@ fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
             .map(|&repo| status::needs_you_count(project, Some(repo)))
             .sum()
     };
-    let (mut problems, mut stopped) = (0, 0);
+    let mut stopped = 0;
     for card in &project.cards {
         if card.is_over() || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
             continue;
         }
-        let state = status::of_card(project, card);
-        problems += usize::from(state.attention() == Some(Attention::Problem));
-        stopped += usize::from(state == Status::StoppedByUser);
+        stopped += usize::from(status::of_card(project, card) == Status::StoppedByUser);
     }
-    [needs, problems, stopped]
+    [needs, stopped]
 }
 
 /// What a column's header counts besides its cards. With one column for
 /// questions it says the same as the sidebar; with several, each says its
 /// own problems and stopped cards.
 fn header_counts(project: &Project, repos: &[usize], column: &BoardColumn) -> [usize; 3] {
-    if column.kind != Lane::NeedsYou {
-        return [0; 3];
-    }
     let of_kind = project.columns.iter().filter(|c| c.kind == column.kind);
-    if of_kind.count() < 2 {
-        return call_counts(project, repos);
-    }
+    let single = of_kind.count() < 2;
     let [mut needs, mut problems, mut stopped] = [0; 3];
+    if column.kind == Lane::NeedsYou && single {
+        let [n, s] = call_counts(project, repos);
+        (needs, stopped) = (n, s);
+    }
     for card in &project.cards {
         let here = project.column_for(card).is_some_and(|c| c.id == column.id);
         if card.merged || !here || !repos.contains(&card.repo) {
             continue;
         }
         let state = status::of_card(project, card);
-        needs += usize::from(state.needs_you());
+        // A problem is counted in the column its card sits in.
         problems += usize::from(state.attention() == Some(Attention::Problem));
-        stopped += usize::from(state == Status::StoppedByUser);
+        if column.kind == Lane::NeedsYou && !single {
+            needs += usize::from(state.needs_you());
+            stopped += usize::from(state == Status::StoppedByUser);
+        }
     }
     [needs, problems, stopped]
 }
@@ -7041,11 +7041,16 @@ mod tests {
             crate::question::ask(agent, id, "Which one?", Vec::new());
         }
         project.refresh_cards();
-        let [needs, problems, _] = call_counts(&project, &all);
+        let [needs, _] = call_counts(&project, &all);
         assert_eq!(needs, status::needs_you_count(&project, None));
-        assert_eq!((needs, problems > 0), (2, true));
+        assert_eq!(needs, 2);
+        // A problem an agent can fix is counted in the column it sits in.
+        let broken_card = project.cards.iter().find(|c| c.worker == broken).unwrap();
+        let column = project.column_for(broken_card).unwrap();
+        assert_ne!(column.kind, Lane::NeedsYou);
+        assert!(header_counts(&project, &all, column)[1] >= 1);
         for &repo in &all {
-            let [needs, ..] = call_counts(&project, &[repo]);
+            let [needs, _] = call_counts(&project, &[repo]);
             assert_eq!(needs, status::needs_you_count(&project, Some(repo)));
         }
     }

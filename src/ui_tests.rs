@@ -4497,7 +4497,7 @@ fn text_boxes_in_settings_and_setup_block_shortcuts() {
 }
 
 /// Counted with and without the zero-size skip: the same, so it loses none.
-const BOARD_STOPS: usize = 69;
+const BOARD_STOPS: usize = 68;
 
 #[test]
 fn the_board_keeps_a_stop_for_every_visible_button() {
@@ -4948,6 +4948,40 @@ fn seed_folders_are_added_and_removed_in_settings() {
     });
     let _ = app.update(Message::SeedFolderRemove(0, 0));
     assert!(list(&app).is_empty());
+}
+
+/// #369 evidence: the header and the columns with a merge-conflict card.
+/// Writes one image when `SUGENTO_EVIDENCE` names a folder.
+#[test]
+fn problem_card_header_image() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = demo_app();
+    let project = &mut app.state.projects[0];
+    for agent in &mut project.agents {
+        agent.needs_user = false;
+        agent.error.clear();
+        agent.resume = Default::default();
+    }
+    let index = project.cards.iter().position(|c| !c.merged).unwrap();
+    let card = &mut project.cards[index];
+    card.done = false;
+    card.finished = Some(false);
+    card.marks.placed = None;
+    card.pr = Some(model::PrInfo {
+        number: 7,
+        state: "OPEN".into(),
+        mergeable: "CONFLICTING".into(),
+        ..Default::default()
+    });
+    project.refresh_cards();
+    let size = iced::Size::new(1600.0, 1000.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+    let name = std::env::var("SUGENTO_EVIDENCE_NAME").unwrap_or_else(|_| "after".into());
+    snap.matches_image(std::path::Path::new(&dir).join(name))
+        .expect("save the image");
 }
 
 /// A demo app with `count` columns, the map on, and the chat open or shut.
