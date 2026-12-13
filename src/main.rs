@@ -676,8 +676,9 @@ pub struct Settings {
     pub seed_typed: BTreeMap<usize, String>,
     /// The reset button was pressed once; the next press resets.
     pub confirm_reset: bool,
-    /// Bytes the worker build folders hold; None until counted.
-    pub build_bytes: Option<u64>,
+    /// Bytes the build folders of ended workers hold; None until counted,
+    /// Some(None) when the count failed.
+    pub build_bytes: Option<Option<u64>>,
     /// 'Free now' was pressed once; the next press frees.
     pub confirm_free: bool,
     /// What the last 'Free now' did.
@@ -991,11 +992,11 @@ pub enum Message {
     /// when it was kept.
     FolderTidied(usize, u64, String, PathBuf, Option<String>),
     /// Bytes the worker build folders hold (counted in the background).
-    BuildUsage(u64),
+    BuildUsage(Option<u64>),
     /// The 'Free now' button.
     FreeBuild,
     /// Bytes freed by 'Free now', and why a folder was not cleaned.
-    BuildFreed(u64, Option<String>),
+    BuildFreed(u64, Option<String>, Vec<PathBuf>),
     /// The folder of a card whose pull request merged was looked at.
     MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
@@ -1014,6 +1015,13 @@ pub struct Quoted {
 
 /// Repo path, worker folder, seed off, seed folder names.
 type BuildJob = (PathBuf, PathBuf, bool, Vec<String>);
+
+/// An ended card's build job, with who ran it.
+struct Ended {
+    job: BuildJob,
+    worker: AgentId,
+    card: u64,
+}
 
 pub struct App {
     pub state: State,
@@ -1136,6 +1144,8 @@ pub struct App {
     pub cancel_ask: Option<u64>,
     /// Worker folders being checked for removal: no reopen meanwhile.
     pub tidying: std::collections::HashSet<PathBuf>,
+    /// 'Free now' is running: a second press does nothing.
+    pub freeing: bool,
     pub page: Page,
     /// The GitHub issues of each repo of the open project.
     pub issues: HashMap<usize, Vec<github::Issue>>,
@@ -1329,6 +1339,7 @@ impl App {
             model_search: String::new(),
             cancel_ask: None,
             tidying: Default::default(),
+            freeing: false,
             page: Page::Board,
             issues: HashMap::new(),
             plan: plan_cache::Plan::default(),
@@ -4307,6 +4318,9 @@ impl App {
                 Task::none()
             }
             Message::FreeBuild => {
+                if self.freeing {
+                    return Task::none();
+                }
                 let Some(settings) = &mut self.settings else {
                     return Task::none();
                 };
@@ -4314,10 +4328,13 @@ impl App {
                     return Task::none();
                 }
                 settings.confirm_free = false;
-                settings.free_note = "Freeing…".to_owned();
                 self.free_build_now()
             }
-            Message::BuildFreed(bytes, why) => {
+            Message::BuildFreed(bytes, why, folders) => {
+                for folder in &folders {
+                    self.tidying.remove(folder);
+                }
+                self.freeing = false;
                 if let Some(settings) = &mut self.settings {
                     settings.free_note = match why {
                         Some(why) => format!("Freed {} MB. Not all: {why}", bytes >> 20),
@@ -4353,14 +4370,13 @@ impl App {
         }
     }
 
-    // see `BuildJob`
     /// Worker folders of ended cards in the open project whose build output
     /// may go now: no turn, no seed copy, no live card shares the folder.
-    fn ended_build_folders(&self, pi: usize) -> Vec<BuildJob> {
+    fn ended_build_folders(&self, pi: usize) -> Vec<Ended> {
         let Some(project) = self.state.projects.get(pi) else {
             return Vec::new();
         };
-        let mut found: Vec<BuildJob> = Vec::new();
+        let mut found: Vec<Ended> = Vec::new();
         for card in &project.cards {
             let ended = card.merged || card.marks.ended.is_some();
             let busy = project
@@ -4380,52 +4396,48 @@ impl App {
                 || shared
                 || self.tidying.contains(&card.worktree)
                 || seed::running(&card.worktree)
-                || found.iter().any(|f| f.1 == card.worktree)
+                || found.iter().any(|f| f.job.1 == card.worktree)
             {
                 continue;
             }
-            found.push((
-                repo.path.clone(),
-                card.worktree.clone(),
-                repo.seed_off,
-                repo.seed_folders.clone(),
-            ));
-        }
-        found
-    }
-
-    /// Counts the worker build folders in the background (not per redraw).
-    fn count_build_folders(&self) -> Task<Message> {
-        let Some(pi) = self.state.current else {
-            return Task::none();
-        };
-        let Some(project) = self.state.projects.get(pi) else {
-            return Task::none();
-        };
-        let mut list: Vec<BuildJob> = Vec::new();
-        for card in &project.cards {
-            if let Some(repo) = project.repos.get(card.repo)
-                && !list.iter().any(|l| l.1 == card.worktree)
-            {
-                list.push((
+            found.push(Ended {
+                job: (
                     repo.path.clone(),
                     card.worktree.clone(),
                     repo.seed_off,
                     repo.seed_folders.clone(),
-                ));
-            }
+                ),
+                worker: card.worker,
+                card: card.id,
+            });
         }
+        found
+    }
+
+    /// Counts the build folders of ended workers in the background (not per
+    /// redraw). `None` in the message means the count failed.
+    fn count_build_folders(&self) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let list: Vec<BuildJob> = self
+            .ended_build_folders(pi)
+            .into_iter()
+            .map(|e| e.job)
+            .collect();
         if self.demo || list.is_empty() {
             return Task::none();
         }
         Task::future(async move {
             let bytes = tokio::task::spawn_blocking(move || build_clean::usage(&list)).await;
-            Message::BuildUsage(bytes.unwrap_or(0))
+            Message::BuildUsage(bytes.ok())
         })
     }
 
-    /// 'Free now': the same checked removal, for ended cards only.
-    fn free_build_now(&self) -> Task<Message> {
+    /// 'Free now': the same checked removal, for ended cards only. The
+    /// folders are marked in `tidying` until `BuildFreed`, like the normal
+    /// cleanup, so no retry, reopen or new turn starts in them meanwhile.
+    fn free_build_now(&mut self) -> Task<Message> {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
@@ -4433,11 +4445,32 @@ impl App {
             return Task::none();
         }
         let list = self.ended_build_folders(pi);
+        if list.is_empty() {
+            if let Some(settings) = &mut self.settings {
+                settings.free_note = "Nothing to free.".to_owned();
+            }
+            return Task::none();
+        }
+        if let Some(settings) = &mut self.settings {
+            settings.free_note = "Freeing…".to_owned();
+        }
+        self.freeing = true;
+        let mut earlier = Vec::new();
+        for e in &list {
+            self.tidying.insert(e.job.1.clone());
+            earlier.extend(self.ending_of(pi, e.worker));
+            earlier.extend(self.reviews.ending_of(pi, e.card));
+        }
+        let folders: Vec<PathBuf> = list.iter().map(|e| e.job.1.clone()).collect();
+        let jobs: Vec<BuildJob> = list.into_iter().map(|e| e.job).collect();
         Task::future(async move {
+            // A worker that just stopped: its programs end first.
+            runner::tree::ended(earlier).await;
             let done = tokio::task::spawn_blocking(move || {
                 let (mut freed, mut why) = (0, Vec::new());
-                for (repo, tree, off, names) in list {
+                for (repo, tree, off, names) in jobs {
                     let folders = seed::folders_from(&repo, off, &names);
+                    // `clean` looks again (seed copy, links, git) before it deletes.
                     match build_clean::clean(&repo, &tree, &folders) {
                         Ok(n) => freed += n,
                         Err(e) => why.push(e),
@@ -4447,8 +4480,8 @@ impl App {
             })
             .await;
             match done {
-                Ok((freed, why)) => Message::BuildFreed(freed, why),
-                Err(_) => Message::BuildFreed(0, Some("the check failed".into())),
+                Ok((freed, why)) => Message::BuildFreed(freed, why, folders),
+                Err(_) => Message::BuildFreed(0, Some("the check failed".into()), folders),
             }
         })
     }
@@ -9678,6 +9711,48 @@ pub(crate) mod tests {
         app.state.projects[0].cards[0].merged = false;
         let _ = app.update(Message::Retry(id));
         assert!(!app.state.projects[0].agent(id).unwrap().busy);
+    }
+
+    /// An app whose first card is ended and whose repo is `repo`, in a temp folder.
+    fn ended_app() -> (App, AgentId, PathBuf) {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        app.state.current = Some(0);
+        let id = app.state.projects[0].cards[0].worker;
+        let cwd = app.state.projects[0].agent(id).unwrap().cwd.clone();
+        app.state.projects[0].cards[0].merged = true;
+        (app, id, cwd)
+    }
+
+    #[test]
+    fn free_now_skips_a_worker_with_a_turn_running() {
+        let (mut app, id, cwd) = ended_app();
+        assert!(app.ended_build_folders(0).iter().any(|e| e.job.1 == cwd));
+        app.state.projects[0].agent_mut(id).unwrap().busy = true;
+        assert!(app.ended_build_folders(0).is_empty());
+        app.state.projects[0].agent_mut(id).unwrap().busy = false;
+        app.state.projects[0].agent_mut(id).unwrap().in_flight = true;
+        assert!(app.ended_build_folders(0).is_empty());
+    }
+
+    #[test]
+    fn free_now_marks_folders_so_no_turn_or_reopen_starts_and_runs_once() {
+        let (mut app, id, cwd) = ended_app();
+        app.state.projects[0].agent_mut(id).unwrap().ready = true;
+        app.settings = None;
+        let _ = app.free_build_now();
+        assert!(app.freeing);
+        assert!(app.tidying.contains(&cwd), "folder is marked in use");
+        // A turn does not start while it runs.
+        app.state.projects[0].deliver(id, "lead:web", "hello");
+        let _ = app.after_change(0);
+        assert!(!app.state.projects[0].agent(id).unwrap().busy);
+        // A second press is ignored.
+        let _ = app.update(Message::FreeBuild);
+        assert!(app.tidying.contains(&cwd));
+        // The end releases the folder.
+        let _ = app.update(Message::BuildFreed(0, None, vec![cwd.clone()]));
+        assert!(!app.freeing && !app.tidying.contains(&cwd));
     }
 
     #[test]

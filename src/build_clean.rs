@@ -95,12 +95,29 @@ pub fn clean(repo: &Path, worktree: &Path, folders: &[String]) -> Result<u64, St
         return Err("a seed copy is running there".to_owned());
     }
     let list = checked(repo, worktree, folders)?;
+    let root = worktree
+        .canonicalize()
+        .map_err(|e| format!("folder: {e}"))?;
     let (mut freed, mut failed) = (0, Vec::new());
     for dir in list {
         let bytes = size(&dir);
-        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-        eprintln!("sugento: removing build folder {}", canonical.display());
-        match std::fs::remove_dir_all(&canonical) {
+        // Look once more, right before the delete: it must still be a real
+        // folder inside the worker folder. The checked path is deleted, never
+        // a freshly resolved one; std does not follow links inside it.
+        let still_plain = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !is_link(&m))
+            && dir.canonicalize().is_ok_and(|c| c.starts_with(&root));
+        if !still_plain {
+            failed.push(format!(
+                "{}: changed while checking, left alone",
+                dir.display()
+            ));
+            continue;
+        }
+        eprintln!(
+            "sugento: removing build folder {}",
+            dir.canonicalize().unwrap_or_else(|_| dir.clone()).display()
+        );
+        match std::fs::remove_dir_all(&dir) {
             Ok(()) => freed += bytes,
             Err(e) => failed.push(format!("{}: {e}", dir.display())),
         }
