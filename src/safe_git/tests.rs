@@ -2686,7 +2686,9 @@ fn the_prefetch_returns_at_once_while_a_slow_git_reads() {
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let (reading, entered) = std::sync::mpsc::channel::<()>();
     let background = cell.clone();
-    std::thread::spawn(move || {
+    // The real prefetch path: it must hand the work to its own thread. A
+    // prefetch that ran the work inline would never return, and this fails.
+    prefetch_with(move || {
         let _ = background.set(read_user_with(&|args, folder| {
             let _ = reading.send(());
             let _ = gate.recv_timeout(std::time::Duration::from_secs(20));

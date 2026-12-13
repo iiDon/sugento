@@ -783,6 +783,8 @@ pub enum Message {
     /// Undo of a repo, again once its stopped lead is gone, in project `.0`.
     /// The project is named by its key: its index may have changed.
     UndoAfter(u64, AgentId),
+    /// Finished repo folders an earlier run left unrecorded, found at start.
+    HalfMade(Vec<add_repo::Pending>),
     /// The folder picked for a repo (project, repo).
     FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
@@ -1245,9 +1247,6 @@ impl App {
                 question::adopt(project);
             }
         }
-        if !demo {
-            recover_repos(&mut state);
-        }
         for project in &mut state.projects {
             project.ensure_columns();
         }
@@ -1569,9 +1568,14 @@ impl App {
         }
         app.sync_texts();
         let origins = origin_task(unrecorded);
+        let half_made = if demo {
+            Task::none()
+        } else {
+            recover_task(&app.state)
+        };
         (
             app,
-            Task::batch([serving, recovered, start, check, origins]),
+            Task::batch([serving, recovered, start, check, origins, half_made]),
         )
     }
 
@@ -3767,6 +3771,14 @@ impl App {
             },
             Message::ChangeFolder(repo) => self.pick_folder_for(repo),
             Message::UndoRepo(lead) => self.undo_repo(lead),
+            Message::HalfMade(found) => {
+                let changed = adopt_recovered(&mut self.state, found);
+                if changed.is_empty() {
+                    return Task::none();
+                }
+                self.save();
+                Task::batch(changed.into_iter().map(|pi| self.after_change(pi)))
+            }
             Message::UndoAfter(key, lead) => {
                 // The project may have been deleted meanwhile.
                 let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
@@ -6762,7 +6774,8 @@ impl App {
                 } => {
                     // Handled now (adopted or not): no start has to look again.
                     if let Some(dir) = store::folder() {
-                        add_repo::clear_pending(&dir, &path);
+                        let path = path.clone();
+                        std::thread::spawn(move || add_repo::clear_pending(&dir, &path));
                     }
                     // The project is found by its key: the list may have
                     // changed while the folder was being made.
@@ -7848,22 +7861,44 @@ impl App {
     }
 }
 
-/// At start: folders an earlier run was making when it closed. A finished one
-/// becomes a repo of its project (a local one, no GitHub); the rest are
-/// settled by `add_repo::recover`.
-fn recover_repos(state: &mut model::State) {
+/// At start: settles folders an earlier run was making when it closed, on a
+/// background thread (it reads files). The finished ones come back as
+/// `Message::HalfMade`. Nothing is deleted.
+fn recover_task(state: &model::State) -> Task<Message> {
     let Some(dir) = store::folder() else {
-        return;
+        return Task::none();
     };
-    for pending in add_repo::recover(&dir) {
-        let Some(project) = state.projects.iter_mut().find(|p| p.key == pending.project) else {
+    let parents: Vec<(u64, PathBuf)> = state
+        .projects
+        .iter()
+        .filter_map(|p| Some((p.key, p.repos.first()?.path.parent()?.to_path_buf())))
+        .collect();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || add_repo::recover(&dir, &parents))
+                .await
+                .unwrap_or_default()
+        },
+        Message::HalfMade,
+    )
+}
+
+/// A finished folder found at start becomes a repo of its project (a local
+/// one, no GitHub). Gives back the projects that changed.
+fn adopt_recovered(state: &mut model::State, found: Vec<add_repo::Pending>) -> Vec<usize> {
+    let mut changed = Vec::new();
+    for pending in found {
+        let Some(pi) = state.projects.iter().position(|p| p.key == pending.project) else {
             continue;
         };
+        let project = &mut state.projects[pi];
         if project.repos.iter().any(|r| r.path == pending.path) {
             continue;
         }
         attach_repo(project, pending.repo, pending.path, Some(String::new()));
+        changed.push(pi);
     }
+    changed
 }
 
 /// The folder an `add_repo` request would create, if it is allowed.
@@ -12122,14 +12157,16 @@ pub(crate) mod tests {
                 print: Some(print),
             },
         );
+        let parents = vec![(app.state.projects[0].key, root.clone())];
+        let found = add_repo::recover(&dir, &parents);
         let mut state = std::mem::take(&mut app.state);
         let before = state.projects[0].repos.len();
-        recover_repos(&mut state);
+        assert_eq!(adopt_recovered(&mut state, found.clone()), vec![0]);
         assert_eq!(state.projects[0].repos.len(), before + 1);
         assert_eq!(state.projects[0].repos.last().unwrap().path, path);
-        // Settled: a second start finds nothing to do.
-        recover_repos(&mut state);
-        assert_eq!(state.projects[0].repos.len(), before + 1);
+        // Settled: nothing more is found, and a repeat adds nothing.
+        assert!(add_repo::recover(&dir, &parents).is_empty());
+        assert!(adopt_recovered(&mut state, found).is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -193,12 +193,17 @@ fn check_not_on(marked: Option<&std::thread::ThreadId>) {
 /// Starts reading the user's git settings on a background thread, so the
 /// first `command()` finds them ready. Call it first thing at app start.
 pub fn prefetch() {
+    prefetch_with(|| {
+        user();
+        env_config_works();
+    });
+}
+
+/// `prefetch` with its work passed in (a slow fake one in tests).
+fn prefetch_with(work: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new()
         .name("git-user-prefetch".into())
-        .spawn(|| {
-            user();
-            env_config_works();
-        });
+        .spawn(work);
 }
 
 /// The user's git settings, read with `git config` (about 8 reads).
