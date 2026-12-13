@@ -13,12 +13,16 @@ use crate::model::PrInfo;
 use crate::plan_cache::Trouble;
 
 async fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
-    finish("gh", Command::from(crate::safe_git::gh(dir)), args).await
+    let dir = dir.to_path_buf();
+    let command = crate::safe_git::built(move || crate::safe_git::gh(&dir)).await;
+    finish("gh", Command::from(command), args).await
 }
 
 /// Like `run`, for `git`: repo config and hooks are switched off.
 async fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    finish("git", Command::from(crate::safe_git::command(dir)), args).await
+    let dir = dir.to_path_buf();
+    let command = crate::safe_git::built(move || crate::safe_git::command(&dir)).await;
+    finish("git", Command::from(command), args).await
 }
 
 async fn finish(program: &str, mut command: Command, args: &[&str]) -> Result<String, String> {

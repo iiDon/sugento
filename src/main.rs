@@ -45,6 +45,7 @@ mod select;
 mod session;
 mod setup;
 mod shortcuts;
+mod slow;
 #[cfg(debug_assertions)]
 mod smoke;
 mod status;
@@ -1216,6 +1217,10 @@ pub struct App {
 
 impl App {
     fn boot() -> (Self, Task<Message>) {
+        slow::timed("boot", String::new(), Self::boot_timed)
+    }
+
+    fn boot_timed() -> (Self, Task<Message>) {
         let demo = std::env::args().any(|arg| arg == "--demo");
         let mut state = if demo { demo::state() } else { store::load() };
         metrics::loaded(&mut state.projects);
@@ -1669,7 +1674,7 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        ui::view(self)
+        slow::timed("view", String::new(), || ui::view(self))
     }
 
     fn save(&self) {
@@ -2540,6 +2545,11 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let label = slow::label(&message);
+        slow::timed("update", label, || self.update_timed(message))
+    }
+
+    fn update_timed(&mut self, message: Message) -> Task<Message> {
         if matches!(
             message,
             Message::Mouse(_)

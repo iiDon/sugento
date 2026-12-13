@@ -2712,4 +2712,29 @@ fn a_builder_on_the_ui_thread_is_caught() {
     assert!(caught || UI_THREAD.get().is_some());
     // Other threads are never caught.
     not_on_ui_thread();
+
+/// #378: iced polls an app's async tasks on the window thread. Building a
+/// command runs `git config` (once, and per call), so it has to happen on a
+/// blocking thread: polling the future must return at once.
+#[test]
+fn building_a_command_never_blocks_the_polling_thread() {
+    use iced::futures::FutureExt;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut slow = Box::pin(super::built(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            7
+        }));
+        let start = std::time::Instant::now();
+        assert!(slow.as_mut().now_or_never().is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "the first poll waited for the slow build: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(slow.await, 7);
+    });
 }
