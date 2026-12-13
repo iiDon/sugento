@@ -4982,6 +4982,7 @@ fn problem_card_header_image() {
     let name = std::env::var("SUGENTO_EVIDENCE_NAME").unwrap_or_else(|_| "after".into());
     snap.matches_image(std::path::Path::new(&dir).join(name))
         .expect("save the image");
+}
 
 /// A demo app with `count` columns, the map on, and the chat open or shut.
 fn board_app(count: usize, chat: bool) -> App {
