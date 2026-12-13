@@ -1121,7 +1121,7 @@ fn a_running_turn_keeps_its_thread_when_mail_routes_a_card() {
         0,
         chief,
         number,
-        RunEvent::Text("still talking".into()),
+        crate::RunEvent::Text("still talking".into()),
     ));
     let agent = app.state.projects[0].agent(chief).unwrap();
     let said = agent
@@ -4220,10 +4220,11 @@ fn the_fit_and_settings_buttons_respond() {
     click_toolbar(&mut app, 4);
     assert!(app.settings.is_some(), "settings opened");
     let mut app = demo_app();
-    app.fit.set(0.5);
     app.state.board_zoom = 1.0;
     click_toolbar(&mut app, 2);
-    assert_eq!(app.state.board_zoom, 0.5, "the board was fitted");
+    // The window works out the fit while it is drawn.
+    assert_ne!(app.state.board_zoom, 1.0, "the board was fitted");
+    assert_eq!(app.state.board_zoom, app.fit.get());
 }
 
 #[test]
@@ -4981,4 +4982,142 @@ fn problem_card_header_image() {
     let name = std::env::var("SUGENTO_EVIDENCE_NAME").unwrap_or_else(|_| "after".into());
     snap.matches_image(std::path::Path::new(&dir).join(name))
         .expect("save the image");
+
+/// A demo app with `count` columns, the map on, and the chat open or shut.
+fn board_app(count: usize, chat: bool) -> App {
+    let mut app = demo_app();
+    app.state.show_map = true;
+    app.state.chat_open = chat;
+    app.panes = [1.0, if chat { 1.0 } else { 0.0 }];
+    let project = &mut app.state.projects[0];
+    project.repos.truncate(1);
+    while project.columns.len() < count {
+        let id = project.new_column_id();
+        let mut column = project.columns[0].clone();
+        column.id = id;
+        column.name = format!("Extra {id}");
+        column.by_user = true;
+        project.columns.push(column);
+    }
+    project.columns.truncate(count);
+    for column in &mut project.columns {
+        column.shown = true;
+        column.folded = Some(false);
+    }
+    app
+}
+
+/// Draws the screen once, so the boards work out their fit and edges.
+fn draw(app: &App, size: iced::Size) {
+    let _screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+}
+
+#[test]
+fn the_board_offset_survives_agent_updates_ticks_and_a_focus_change() {
+    let mut app = board_app(4, true);
+    let size = iced::Size::new(1600.0, 900.0);
+    draw(&app, size);
+    let _ = app.update(Message::Resized(size));
+    // The first tick shows the board for the first time.
+    let _ = app.update(Message::Tick);
+    let at = iced::widget::scrollable::AbsoluteOffset { x: 700.0, y: 90.0 };
+    let _ = app.update(Message::BoardScrolled(at));
+    // The window says the same size again (it does this at the start and
+    // on some focus changes): on main this sent the board back to its
+    // resting place.
+    let task = app.update(Message::Resized(size));
+    assert_eq!(
+        task.units(),
+        0,
+        "no scroll task for a size that did not change"
+    );
+    assert_eq!((app.board_x(), app.board_at.y), (700.0, 90.0));
+    let chief = app.state.projects[0].chief().expect("a chief").id;
+    for event in [
+        crate::RunEvent::Delta("working".into()),
+        crate::RunEvent::Text("done a part".into()),
+        crate::RunEvent::Tool("Editing main.rs".into()),
+    ] {
+        let _ = app.update(Message::Run(0, chief, 1, event));
+        let _ = app.update(Message::Tick);
+        let _ = app.update(Message::Frame);
+        draw(&app, size);
+    }
+    let _ = app.update(Message::Focus(Some(0)));
+    let _ = app.update(Message::Tick);
+    assert_eq!((app.board_x(), app.board_at.y), (700.0, 90.0));
+}
+
+#[test]
+fn fit_puts_every_column_inside_the_view_at_any_size() {
+    for chat in [true, false] {
+        for count in [4, 8] {
+            for size in [
+                iced::Size::new(1400.0, 800.0),
+                iced::Size::new(1600.0, 900.0),
+                iced::Size::new(2560.0, 1300.0),
+            ] {
+                let mut app = board_app(count, chat);
+                draw(&app, size);
+                let _ = app.update(Message::BoardScrolled(
+                    iced::widget::scrollable::AbsoluteOffset { x: 123.0, y: 45.0 },
+                ));
+                let _ = app.update(Message::FitBoard);
+                draw(&app, size);
+                assert_eq!(
+                    app.edges.get(),
+                    (false, false),
+                    "{count} columns, chat {chat}, window {size:?}: zoom {}",
+                    app.state.board_zoom
+                );
+                assert_eq!(app.board_at, app.home(), "Fit rests the board");
+                // Map and column headers: top and bottom edge inside the view.
+                let (top, bottom, high) = app.board_rows.get();
+                let rest = app.home().y;
+                assert!(
+                    top >= rest && bottom <= rest + high,
+                    "{count} columns, chat {chat}, window {size:?}: rows {top}..{bottom} in {rest}..{}",
+                    rest + high
+                );
+            }
+        }
+    }
+}
+
+/// Saves the Fit before and after at the user's layout (map on, chat open)
+/// when SUGENTO_EVIDENCE names a folder. The headless window cannot run a
+/// scroll task, so the pictures show the zoom and the width, not the offset.
+#[test]
+fn fit_board_images() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let size = iced::Size::new(1600.0, 900.0);
+    let mut app = board_app(4, true);
+    let mut shot = |app: &App, name: &str| {
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+        snap.matches_image(std::path::Path::new(&dir).join(name))
+            .expect("save the image");
+    };
+    app.state.board_zoom = 1.0;
+    shot(&app, "fit-1-before.png");
+    let _ = app.update(Message::FitBoard);
+    shot(&app, "fit-2-after.png");
+}
+
+#[test]
+fn the_offset_is_pulled_back_when_the_content_shrinks() {
+    let mut app = board_app(4, true);
+    let size = iced::Size::new(1600.0, 900.0);
+    draw(&app, size);
+    let _ = app.update(Message::BoardScrolled(
+        iced::widget::scrollable::AbsoluteOffset { x: 9000.0, y: 0.0 },
+    ));
+    draw(&app, size);
+    assert!(app.board_x() <= app.board_max_x.get());
+    assert!(
+        app.board_x() < 9000.0,
+        "the arrows and chips do not use a stale offset"
+    );
 }
