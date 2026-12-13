@@ -889,6 +889,9 @@ pub enum Message {
     Updated(Result<(), String>),
     /// The subscriptions' usage was read.
     Usage(Vec<usage::ToolUsage>),
+    /// A repo's Git LFS answer was found in the background: workers that
+    /// waited for it can start.
+    LfsKnown,
     /// Turn reading the subscriptions' usage on or off.
     ToggleUsage,
     /// Switch between the chat view and the one it replaces.
@@ -3200,6 +3203,10 @@ impl App {
                     }
                 }
             }
+            Message::LfsKnown => {
+                let all = (0..self.state.projects.len()).map(|pi| self.pump(pi, None));
+                Task::batch(all.collect::<Vec<_>>())
+            }
             Message::Usage(usage) => {
                 self.usage = usage;
                 Task::none()
@@ -5501,6 +5508,17 @@ impl App {
                 let why = format!("Its folder is missing: {}", agent.cwd.display());
                 project.agents[index].error = why;
                 continue;
+            }
+            // A worker's prompt says whether its repo uses Git LFS. That is
+            // looked up in the background; the turn waits (its mail stays in
+            // the inbox) until the answer is there and starts then.
+            if let Some(repo) = prompts::lfs_repo(project, agent) {
+                if prompts::lfs_claim(&repo) {
+                    tasks.push(lfs_look(repo.clone()));
+                }
+                if prompts::lfs_answer(&repo).is_none() {
+                    continue;
+                }
             }
             let steered = first == Some(index);
             // The interrupted agent only takes back the place it just had.
@@ -7939,6 +7957,16 @@ fn opening_in(
         text.push_str(NO_TOOLS);
     }
     (text, version)
+}
+
+/// Looks at a repo for Git LFS off the window thread; `LfsKnown` follows.
+fn lfs_look(repo: std::path::PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            let _ = tokio::task::spawn_blocking(move || prompts::lfs_scan(&repo)).await;
+        },
+        |()| Message::LfsKnown,
+    )
 }
 
 const NO_TOOLS: &str = "You have no Sugento tools in this turn: use the `sugento` block.\n\n";

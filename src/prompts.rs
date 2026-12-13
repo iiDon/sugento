@@ -356,27 +356,117 @@ Extra action for you:\n\
     )
 }
 
-/// Does the repo send files through Git LFS? The top `.gitattributes` is read
-/// as a plain file; the ones in folders are found with `git ls-files`. The
-/// answer is kept for a minute, because the prompt is built often.
+/// Does the repo send files through Git LFS? Only the answer that was found
+/// ahead of time is read here (see `lfs_claim` and `lfs_scan`): the git call
+/// behind it ran on the window thread once and froze the window when git was
+/// slow (#378). Unknown counts as no; a turn is not started before it is known.
 fn uses_lfs(repo: &std::path::Path) -> bool {
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    static SEEN: OnceLock<Mutex<Vec<(std::path::PathBuf, Instant, bool)>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
-    if !cfg!(test)
-        && let Ok(list) = seen.lock()
-        && let Some((_, _, answer)) = list
-            .iter()
-            .find(|(path, at, _)| path == repo && at.elapsed() < Duration::from_secs(60))
-    {
-        return *answer;
+    lfs_answer(repo).unwrap_or(false)
+}
+
+fn says_lfs(file: &std::path::Path) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|text| text.lines().any(|l| l.contains("filter=lfs")))
+}
+
+struct LfsSeen {
+    repo: std::path::PathBuf,
+    /// When the last look ended; none until one did.
+    at: Option<std::time::Instant>,
+    answer: bool,
+    looking: bool,
+}
+
+static LFS_SEEN: std::sync::Mutex<Vec<LfsSeen>> = std::sync::Mutex::new(Vec::new());
+
+/// Slow stand-ins for the git call, by repo: tests only.
+#[cfg(test)]
+pub static LFS_SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The repo of a worker, whose prompt says whether it uses LFS.
+pub fn lfs_repo(project: &Project, agent: &Agent) -> Option<std::path::PathBuf> {
+    match agent.role {
+        Role::Worker { repo, .. } => project.repos.get(repo).map(|r| r.path.clone()),
+        _ => None,
     }
-    let says_lfs = |file: &std::path::Path| {
-        std::fs::read_to_string(file)
-            .is_ok_and(|text| text.lines().any(|l| l.contains("filter=lfs")))
+}
+
+/// The last known answer, however old. None until a look has ended. (In
+/// tests an unknown repo is looked at here, unless a test made git slow.)
+pub fn lfs_answer(repo: &std::path::Path) -> Option<bool> {
+    #[cfg(test)]
+    if !LFS_SLOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(path, _)| path == repo)
+    {
+        return Some(lfs_look(repo));
+    }
+    LFS_SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|s| s.repo == repo && s.at.is_some())
+        .map(|s| s.answer)
+}
+
+/// Should the caller start a look at this repo now? True at most once at a
+/// time per repo, and only when nothing is known yet or the answer is more
+/// than a minute old. The caller then runs `lfs_scan` off the window thread.
+pub fn lfs_claim(repo: &std::path::Path) -> bool {
+    let mut list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match list.iter().position(|s| s.repo == repo) {
+        Some(i) => i,
+        None => {
+            list.push(LfsSeen {
+                repo: repo.to_path_buf(),
+                at: None,
+                answer: false,
+                looking: false,
+            });
+            list.len() - 1
+        }
     };
-    let answer = says_lfs(&repo.join(".gitattributes")) || {
+    let seen = &mut list[at];
+    let stale = seen
+        .at
+        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60));
+    if seen.looking || !stale {
+        return false;
+    }
+    seen.looking = true;
+    true
+}
+
+/// Looks at the repo (slow when git is) and keeps the answer. Run it on a
+/// thread of its own, after `lfs_claim` said yes.
+pub fn lfs_scan(repo: &std::path::Path) -> bool {
+    let answer = lfs_look(repo);
+    let mut list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|s| s.repo != repo);
+    list.push(LfsSeen {
+        repo: repo.to_path_buf(),
+        at: Some(std::time::Instant::now()),
+        answer,
+        looking: false,
+    });
+    answer
+}
+
+fn lfs_look(repo: &std::path::Path) -> bool {
+    #[cfg(test)]
+    let slow = LFS_SLOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(path, _)| path == repo)
+        .map(|(_, ms)| *ms);
+    #[cfg(test)]
+    if let Some(ms) = slow {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    says_lfs(&repo.join(".gitattributes")) || {
         let listed = crate::safe_git::command(repo)
             .args(["ls-files", "-z", "--", "*.gitattributes"])
             .output()
@@ -388,12 +478,7 @@ fn uses_lfs(repo: &std::path::Path) -> bool {
             .split(|byte| *byte == 0)
             .filter(|name| !name.is_empty())
             .any(|name| says_lfs(&repo.join(String::from_utf8_lossy(name).as_ref())))
-    };
-    if let Ok(mut list) = seen.lock() {
-        list.retain(|(path, _, _)| path != repo);
-        list.push((repo.to_path_buf(), Instant::now(), answer));
     }
-    answer
 }
 
 /// Tells a team lead how many workers it may run at the same time.
