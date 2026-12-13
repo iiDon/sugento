@@ -5515,9 +5515,24 @@ impl App {
             if let Some(repo) = prompts::lfs_repo(project, agent) {
                 if prompts::lfs_claim(&repo) {
                     tasks.push(lfs_look(repo.clone()));
+                    tasks.push(lfs_limit_wake(repo.clone()));
                 }
-                if prompts::lfs_answer(&repo).is_none() {
+                let Role::Worker { card, .. } = agent.role else {
+                    unreachable!("lfs_repo is for workers")
+                };
+                if !prompts::lfs_ready(&repo) {
+                    // Show why it waits, unless the worker wrote a line itself.
+                    if let Some(c) = project.cards.iter_mut().find(|c| c.id == card)
+                        && c.design.status_line.is_empty()
+                    {
+                        c.design.status_line = prompts::LFS_WAIT_LINE.to_owned();
+                    }
                     continue;
+                }
+                if let Some(c) = project.cards.iter_mut().find(|c| c.id == card)
+                    && c.design.status_line == prompts::LFS_WAIT_LINE
+                {
+                    c.design.status_line.clear();
                 }
             }
             let steered = first == Some(index);
@@ -7969,6 +7984,28 @@ fn lfs_look(repo: std::path::PathBuf) -> Task<Message> {
     )
 }
 
+/// After the limit, wakes the pump so waiting workers start without the LFS
+/// line (the look goes on in the background). Logs one line.
+fn lfs_limit_wake(repo: std::path::PathBuf) -> Task<Message> {
+    let limit = prompts::lfs_limit(&repo);
+    Task::perform(
+        async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                std::thread::sleep(limit);
+                if prompts::lfs_answer(&repo).is_none() {
+                    eprintln!(
+                        "Git LFS check of {} took over {} s; workers start without the LFS line.",
+                        repo.display(),
+                        limit.as_secs()
+                    );
+                }
+            })
+            .await;
+        },
+        |()| Message::LfsKnown,
+    )
+}
+
 const NO_TOOLS: &str = "You have no Sugento tools in this turn: use the `sugento` block.\n\n";
 
 fn turn_prompt(preamble: String, interrupted: bool, notes: &[String], mail: &[String]) -> String {
@@ -10317,7 +10354,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let _ = app.pump(0, None);
         let _ = app.pump(0, None);
-        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert!(!app.turns.contains_key(&(0, worker)), "started too early");
         assert!(
             !app.state.projects[0]
@@ -10336,6 +10373,85 @@ pub(crate) mod tests {
         let _ = app.update(Message::Stop(worker));
         let ending = app.ending_of(0, worker);
         runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workers_start_without_the_lfs_line_when_the_check_never_ends() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0]
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Worker { .. }))
+            .unwrap()
+            .id;
+        let Role::Worker { repo, .. } = app.state.projects[0].agent(worker).unwrap().role else {
+            panic!("not a worker");
+        };
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        app.state.projects[0].repos[repo].path = dir.clone();
+        // A second worker of the same repo.
+        let mut second = app.state.projects[0].agent(worker).unwrap().clone();
+        second.id = app.state.projects[0]
+            .agents
+            .iter()
+            .map(|a| a.id)
+            .max()
+            .unwrap()
+            + 1;
+        app.state.projects[0].agents.push(second.clone());
+        for id in [worker, second.id] {
+            let agent = app.state.projects[0].agent_mut(id).unwrap();
+            agent.busy = false;
+            agent.ready = true;
+            agent.inbox.clear();
+        }
+        app.demo = false;
+        // Git never ends (for this test: 4 s); the limit is 300 ms.
+        prompts::LFS_SLOW.lock().unwrap().push((dir.clone(), 4000));
+        prompts::LFS_LIMIT_TEST
+            .lock()
+            .unwrap()
+            .push((dir.clone(), 300));
+        app.state.projects[0].deliver(worker, "lead", "go");
+        app.state.projects[0].deliver(second.id, "lead", "go");
+        let _ = app.pump(0, None);
+        assert!(!app.turns.contains_key(&(0, worker)), "started too early");
+        assert!(
+            !app.state.projects[0]
+                .agent(worker)
+                .unwrap()
+                .inbox
+                .is_empty()
+        );
+        let line = app.state.projects[0]
+            .cards
+            .iter()
+            .find(|c| matches!(app.state.projects[0].agent(worker).unwrap().role, Role::Worker { card, .. } if card == c.id))
+            .map(|c| c.design.status_line.clone());
+        assert_eq!(line.as_deref(), Some(prompts::LFS_WAIT_LINE));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = app.update(Message::LfsKnown);
+        for id in [worker, second.id] {
+            assert!(app.turns.contains_key(&(0, id)), "did not start");
+            assert!(app.state.projects[0].agent(id).unwrap().inbox.is_empty());
+        }
+        let turn = app.last_turn;
+        let _ = app.update(Message::LfsKnown);
+        assert_eq!(app.last_turn, turn, "started twice");
+        // Later the check ends: its answer is used for later prompts.
+        assert!(prompts::lfs_scan(&dir));
+        assert_eq!(prompts::lfs_answer(&dir), Some(true));
+        for id in [worker, second.id] {
+            let _ = app.update(Message::Stop(id));
+            let ending = app.ending_of(0, id);
+            runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

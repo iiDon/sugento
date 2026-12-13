@@ -374,6 +374,49 @@ struct LfsSeen {
     at: Option<std::time::Instant>,
     answer: bool,
     looking: bool,
+    /// When the look in progress began (waiting workers count from here).
+    began: Option<std::time::Instant>,
+}
+
+/// How long workers wait for the first look at a repo.
+pub const LFS_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The card line while a worker waits for the look.
+pub const LFS_WAIT_LINE: &str = "Checking the repo for Git LFS...";
+
+/// Shorter limits by repo: tests only.
+#[cfg(test)]
+pub static LFS_LIMIT_TEST: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The wait limit for a repo (shortened by tests).
+pub fn lfs_limit(repo: &std::path::Path) -> std::time::Duration {
+    #[cfg(test)]
+    if let Some((_, ms)) = LFS_LIMIT_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(path, _)| path == repo)
+    {
+        return std::time::Duration::from_millis(*ms);
+    }
+    let _ = repo;
+    LFS_LIMIT
+}
+
+/// May a worker of this repo start now? Yes when the answer is known, or
+/// when the first look has run longer than the limit (the prompt then has no
+/// LFS line, and a later answer is used for later prompts).
+pub fn lfs_ready(repo: &std::path::Path) -> bool {
+    if lfs_answer(repo).is_some() {
+        return true;
+    }
+    let list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = lfs_limit(repo);
+    list.iter()
+        .find(|s| s.repo == repo)
+        .and_then(|s| s.began)
+        .is_some_and(|t| t.elapsed() >= limit)
 }
 
 static LFS_SEEN: std::sync::Mutex<Vec<LfsSeen>> = std::sync::Mutex::new(Vec::new());
@@ -424,6 +467,7 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
                 at: None,
                 answer: false,
                 looking: false,
+                began: None,
             });
             list.len() - 1
         }
@@ -436,21 +480,32 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
         return false;
     }
     seen.looking = true;
+    seen.began = Some(std::time::Instant::now());
     true
 }
 
 /// Looks at the repo (slow when git is) and keeps the answer. Run it on a
 /// thread of its own, after `lfs_claim` said yes.
 pub fn lfs_scan(repo: &std::path::Path) -> bool {
+    // If the look panics, the guard still ends it: the flag is cleared and
+    // "no" is kept for a minute, so waiting workers go on.
+    struct Ends<'a>(&'a std::path::Path, Option<bool>);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            let mut list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|s| s.repo != self.0);
+            list.push(LfsSeen {
+                repo: self.0.to_path_buf(),
+                at: Some(std::time::Instant::now()),
+                answer: self.1.unwrap_or(false),
+                looking: false,
+                began: None,
+            });
+        }
+    }
+    let mut ends = Ends(repo, None);
     let answer = lfs_look(repo);
-    let mut list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|s| s.repo != repo);
-    list.push(LfsSeen {
-        repo: repo.to_path_buf(),
-        at: Some(std::time::Instant::now()),
-        answer,
-        looking: false,
-    });
+    ends.1 = Some(answer);
     answer
 }
 
