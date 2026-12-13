@@ -143,7 +143,54 @@ fn plain(args: &[&str], folder: &Path) -> Option<String> {
 
 fn user() -> &'static User {
     static USER: OnceLock<User> = OnceLock::new();
-    USER.get_or_init(|| {
+    USER.get_or_init(read_user)
+}
+
+static UI_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
+/// Marks the calling thread as the one that draws the window. Every builder
+/// here runs git (config reads) while it builds, so none may be called on it.
+pub fn mark_ui_thread() {
+    let _ = UI_THREAD.set(std::thread::current().id());
+}
+
+/// Debug builds: a builder called on the UI thread panics in tests and is
+/// logged once in the app. Release builds do nothing.
+fn not_on_ui_thread() {
+    if cfg!(debug_assertions) && UI_THREAD.get() == Some(&std::thread::current().id()) {
+        assert!(
+            !cfg!(test),
+            "a safe_git builder was called on the UI thread"
+        );
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!(
+                "safe_git: a command was built on the UI thread (it runs git):\n{}",
+                std::backtrace::Backtrace::force_capture()
+            );
+        });
+    }
+}
+
+/// Starts reading the user's git settings on a background thread, so the
+/// first `command()` finds them ready. Call it first thing at app start.
+pub fn prefetch() {
+    let _ = std::thread::Builder::new()
+        .name("git-user-prefetch".into())
+        .spawn(|| {
+            user();
+            env_config_works();
+        });
+}
+
+/// The user's git settings, read with `git config` (about 8 reads).
+fn read_user() -> User {
+    read_user_with(&plain)
+}
+
+/// `read_user` with the git runner passed in (a fake one in tests).
+fn read_user_with(plain: &dyn Fn(&[&str], &Path) -> Option<String>) -> User {
+    {
         let here = std::env::temp_dir();
         // `--includes`: values from included files count too.
         let one = |key: &str| {
@@ -183,7 +230,7 @@ fn user() -> &'static User {
             ask_pass: one("core.askPass"),
             url_helpers,
         }
-    })
+    }
 }
 
 /// From `--get-regexp` output (`key value` per line) to the plain helpers and
@@ -858,6 +905,7 @@ fn collect(
 }
 
 fn make(folder: &Path) -> Command {
+    not_on_ui_thread();
     let user = user();
     let hooks = hooks_dir();
     let env_ok = env_config_works();
@@ -935,6 +983,7 @@ pub fn command(folder: &Path) -> Command {
 /// the ref names. A failure is treated by the caller as "unknown".
 #[cfg_attr(test, allow(dead_code))]
 pub fn ls_remote(folder: &Path, remote: &str) -> Command {
+    not_on_ui_thread();
     ls_remote_with(user(), &hooks_dir(), folder, remote)
 }
 
@@ -1055,11 +1104,13 @@ fn github_slug(url: &str) -> Option<String> {
 /// The `gh` for the app's own `gh repo create` in a folder that has no GitHub
 /// repo yet: not pinned and not refused, because the call makes the repo.
 pub fn gh_for_create(folder: &Path) -> Command {
+    not_on_ui_thread();
     gh_with(user(), &hooks_dir(), folder)
 }
 
 /// A `gh` command with the same environment, because `gh` runs git itself.
 pub fn gh(folder: &Path) -> Command {
+    not_on_ui_thread();
     let pinned = pins().lock().ok().and_then(|map| map.get(folder).cloned());
     if let Some(None) = pinned {
         // No recorded GitHub repo for this folder: nothing is asked of `gh`.
@@ -1211,6 +1262,7 @@ const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// <name>.git`, and records it in the repo as pushed (remote-tracking branch
 /// and upstream). No repo config takes part in the push.
 pub fn push_first_commit(folder: &Path, owner: &str, name: &str) -> Result<(), String> {
+    not_on_ui_thread();
     for part in [owner, name] {
         crate::add_repo::github_name(part)?;
     }
