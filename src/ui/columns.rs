@@ -390,6 +390,7 @@ pub(super) fn around<'a>(
 ) -> El<'a> {
     let view = app.board_x();
     let (left, right) = board::hidden(&spans, view, width);
+    app.edges.set((left, right));
     let folded = lanes.iter().any(|l| l.folded);
     let top: El<'a> = if left || right || folded {
         chips(app, project, repos, lanes, &spans, width)
