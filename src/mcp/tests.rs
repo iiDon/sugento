@@ -2104,11 +2104,14 @@ fn a_connection_taken_in_just_before_a_bind_is_not_stamped_after_it() {
 
 #[test]
 fn a_change_the_full_door_refuses_to_mark_is_still_written_down() {
-    // A port nobody listens on refuses every mark, like a full door.
-    let closed = {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.local_addr().unwrap()
-    };
+    // A port nobody listens on refuses every mark, like a full door. The
+    // socket stays bound (never listening) for the whole test, so no other
+    // test can get the port.
+    let holder = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    holder
+        .bind(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+        .unwrap();
+    let closed = holder.local_addr().unwrap().as_socket().unwrap();
     let marks = Marks::default();
     let began = std::time::Instant::now();
     assert!(!write_mark(&marks, closed, 42, Duration::from_millis(30)));
@@ -2118,4 +2121,5 @@ fn a_change_the_full_door_refuses_to_mark_is_still_written_down() {
     assert!(!write_mark(&marks, closed, 7, Duration::from_millis(30)));
     assert_eq!(marks.unmarked.load(Ordering::SeqCst), 42);
     assert!(marks.pending.lock().unwrap().is_empty());
+    drop(holder);
 }
