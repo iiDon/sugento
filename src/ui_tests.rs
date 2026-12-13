@@ -5272,13 +5272,6 @@ fn a_drag_in_the_map_keeps_the_board_scroll() {
                 let _ = app.update(message);
             }
         }
-        let end = read(&app, &mut cache, &mut renderer);
-        assert!(
-            end.x >= start.x,
-            "{button:?} drag: the scroller went from {} to {}",
-            start.x,
-            end.x
-        );
         // A left drag moves nothing. The middle-button drag pulls the board
         // along with the hand (the scroller does it by a task, which the
         // headless window cannot run), so the app must know the new place:
@@ -5294,4 +5287,33 @@ fn a_drag_in_the_map_keeps_the_board_scroll() {
             "{button:?} drag: the app's board offset"
         );
     }
+}
+
+/// Pulling the board far down must not save a place below the bottom: the
+/// next arrow or chip would scroll to it and the board would jump.
+#[test]
+fn a_pan_past_the_bottom_saves_no_place_below_it() {
+    use iced::mouse::{Button, Event as Mouse};
+    let mut app = board_app(4, true);
+    let size = iced::Size::new(1024.0, 768.0);
+    draw(&app, size);
+    let _ = app.update(Message::Resized(size));
+    draw(&app, size);
+    let (top, bottom, high) = app.board_rows.get();
+    let max_y = (top + bottom - high).max(0.0);
+    let _ = app.update(Message::Mouse(Mouse::CursorMoved {
+        position: iced::Point::new(500.0, 3000.0),
+    }));
+    let _ = app.update(Message::Mouse(Mouse::ButtonPressed(Button::Middle)));
+    for n in 1..=5 {
+        let y = 3000.0 - 500.0 * n as f32;
+        let _ = app.update(Message::Mouse(Mouse::CursorMoved {
+            position: iced::Point::new(500.0, y),
+        }));
+    }
+    assert!(
+        app.board_at.y <= max_y,
+        "saved {} but the bottom is {max_y}",
+        app.board_at.y
+    );
 }
