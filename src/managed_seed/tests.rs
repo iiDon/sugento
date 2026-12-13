@@ -1186,3 +1186,58 @@ fn the_delete_waits_for_a_stopped_build_however_long_it_takes() {
     assert!(!folder.exists());
     ender.join().unwrap();
 }
+
+#[test]
+fn off_then_on_again_while_the_stopped_build_ends_deletes_nothing() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("off-on-delete");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    running().push((repo_id(&repo), flag.clone()));
+    set_allowed(&repo, false);
+    let stopped = switch_off(&repo);
+    // The user switches on again before the stopped build has cleaned up.
+    set_allowed(&repo, true);
+    let ender = {
+        let flag = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
+        })
+    };
+    delete_after(&repo, &seeds, stopped);
+    ender.join().unwrap();
+    assert!(
+        finished_source(&repo, &seeds, &[]).is_some(),
+        "a seed that is on was deleted"
+    );
+    set_allowed(&repo, false);
+}
+
+#[test]
+fn a_repo_in_two_projects_is_cleaned_only_when_off_in_both() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("two-projects");
+    let other = repo.parent().unwrap().join("other-repo");
+    let all = [
+        (repo.clone(), false),
+        (repo.clone(), true),
+        (other.clone(), false),
+        (other.clone(), false),
+    ];
+    assert_eq!(off_repos(&all), vec![other.clone()]);
+    // And even if it were handed over, the delete asks the setting again.
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    set_allowed(&repo, true);
+    clean_off(vec![repo.clone()], &seeds);
+    assert!(finished_source(&repo, &seeds, &[]).is_some());
+    set_allowed(&repo, false);
+    clean_off(off_repos(&[(repo.clone(), false)]), &seeds);
+    assert!(!seed_folder(&seeds, &repo).exists());
+}

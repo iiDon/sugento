@@ -4544,14 +4544,14 @@ impl App {
         let Some(root) = managed_seed::root() else {
             return;
         };
-        let off: Vec<PathBuf> = self
+        let all: Vec<(PathBuf, bool)> = self
             .state
             .projects
             .iter()
             .flat_map(|p| &p.repos)
-            .filter(|r| !r.managed_seed)
-            .map(|r| r.path.clone())
+            .map(|r| (r.path.clone(), r.managed_seed))
             .collect();
+        let off = managed_seed::off_repos(&all);
         std::thread::spawn(move || {
             managed_seed::clean_off(off, &root);
         });

@@ -787,6 +787,12 @@ fn delete_hooked(
         if hold.iter().any(|(i, _)| *i == id) {
             return;
         }
+        // Switched on again meanwhile (by any project that holds the repo):
+        // the seed is wanted, nothing is deleted. Asked under the lock, right
+        // before the delete is marked.
+        if allowed(repo) {
+            return;
+        }
         deleting().push((id.clone(), None));
     }
     during();
@@ -951,10 +957,27 @@ pub fn turn_off(repo: &Path, root: Option<PathBuf>) {
     }
 }
 
+/// From every (repo path, switch) of every project: the repos that are off
+/// in all of them, once each. A repo held by two projects, on in one, is not
+/// in the list.
+pub fn off_repos(all: &[(PathBuf, bool)]) -> Vec<PathBuf> {
+    let mut off: Vec<PathBuf> = Vec::new();
+    for (path, _) in all.iter().filter(|(_, on)| !on) {
+        let id = repo_id(path);
+        let held_on = all.iter().any(|(p, on)| *on && repo_id(p) == id);
+        if !held_on && !off.iter().any(|p| repo_id(p) == id) {
+            off.push(path.clone());
+        }
+    }
+    off
+}
+
 /// The start-up pass: the seed of every repo that has the switch off is
 /// deleted (a delete that a crash or a quit cut short). Run on a thread of
 /// its own.
 pub fn clean_off(repos: Vec<PathBuf>, root: &Path) {
+    // `delete_after` asks `allowed` once more for each, so a repo that is on
+    // in another project is never deleted here.
     for repo in repos {
         delete_after(&repo, root, Vec::new());
     }
@@ -1107,6 +1130,14 @@ fn low_priority(command: &mut std::process::Command) {
     let _ = command;
 }
 
+struct Unlisted(std::sync::Arc<AtomicBool>);
+
+impl Drop for Unlisted {
+    fn drop(&mut self) {
+        running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &self.0));
+    }
+}
+
 /// Starts one try in the background and returns at once. Logs one line.
 pub fn kick(repo: PathBuf, workers: Vec<PathBuf>) {
     // The repo's setting as it is now, not as a caller saw it earlier.
@@ -1121,8 +1152,9 @@ pub fn kick(repo: PathBuf, workers: Vec<PathBuf>) {
     let spawned = std::thread::Builder::new()
         .name("managed-seed".to_owned())
         .spawn(move || {
+            // Leaves the list even if the build panics: a delete waits on it.
+            let _listed = Unlisted(flag.clone());
             let report = refresh(&repo, &root, &workers, &Machine::real(), &run_build, &flag);
-            running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
             match report {
                 Report::Skipped(line) | Report::Failed(line) | Report::Built(line) => {
                     eprintln!("sugento: {line}");
