@@ -5122,3 +5122,176 @@ fn the_offset_is_pulled_back_when_the_content_shrinks() {
         "the arrows and chips do not use a stale offset"
     );
 }
+
+/// The real offset of the board's scroller, read like an operation would.
+struct ReadBoard(std::sync::Arc<std::sync::Mutex<Option<iced::Vector>>>);
+
+impl iced::advanced::widget::Operation for ReadBoard {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        _bounds: iced::Rectangle,
+        _content: iced::Rectangle,
+        translation: iced::Vector,
+        _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&iced::advanced::widget::Id::new(crate::BOARD)) {
+            *self.0.lock().unwrap() = Some(translation);
+        }
+    }
+}
+
+/// One step on the real board screen: the screen is built from the app and
+/// the widgets' kept state, the operation and the events go to it, and the
+/// messages it made come back.
+fn board_step(
+    app: &App,
+    size: iced::Size,
+    cache: &mut iced_runtime::user_interface::Cache,
+    renderer: &mut iced::Renderer,
+    operation: Option<&mut dyn iced::advanced::widget::Operation>,
+    events: &[iced::Event],
+    cursor: iced::mouse::Cursor,
+) -> Vec<Message> {
+    let mut ui =
+        iced_runtime::UserInterface::build(app.view(), size, std::mem::take(cache), renderer);
+    let mut messages = Vec::new();
+    if let Some(operation) = operation {
+        ui.operate(renderer, operation);
+    }
+    ui.update(
+        events,
+        cursor,
+        renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    *cache = ui.into_cache();
+    messages
+}
+
+/// #397: a drag that starts in the map (press, moves from right to left,
+/// release) must leave the board's sideways scroll alone. The real board
+/// scroller runs; every message it makes goes back to the app.
+#[test]
+fn a_drag_in_the_map_keeps_the_board_scroll() {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::Id;
+    use iced::advanced::widget::operation::scrollable::scroll_to;
+    use iced::mouse::{Button, Event as Mouse};
+    let size = iced::Size::new(1024.0, 768.0);
+    for button in [Button::Left, Button::Middle] {
+        let mut app = board_app(4, true);
+        draw(&app, size);
+        let _ = app.update(Message::Resized(size));
+        let _ = app.update(Message::Tick);
+        draw(&app, size);
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+        let mut cache = iced_runtime::user_interface::Cache::default();
+        let none = iced::mouse::Cursor::Unavailable;
+        let mut op = scroll_to::<()>(
+            Id::new(crate::BOARD),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: Some(400.0),
+                y: Some(90.0),
+            },
+        );
+        let _ = board_step(
+            &app,
+            size,
+            &mut cache,
+            &mut renderer,
+            Some(&mut op),
+            &[],
+            none,
+        );
+        let mut read = |app: &App, cache: &mut _, renderer: &mut _| {
+            let cell = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let mut op = ReadBoard(cell.clone());
+            let _ = board_step(app, size, cache, renderer, Some(&mut op), &[], none);
+            let value = *cell.lock().unwrap();
+            value.expect("the board scroller")
+        };
+        let start = read(&app, &mut cache, &mut renderer);
+        assert_eq!(start.x, 400.0, "the board is scrolled right");
+        // The scroller says where it is, like it does after a real wheel turn.
+        let _ = app.update(Message::BoardScrolled(
+            iced::widget::scrollable::AbsoluteOffset {
+                x: start.x,
+                y: start.y,
+            },
+        ));
+        let y = 200.0;
+        let mut events = vec![
+            iced::Event::Mouse(Mouse::CursorMoved {
+                position: iced::Point::new(900.0, y),
+            }),
+            iced::Event::Mouse(Mouse::ButtonPressed(button)),
+        ];
+        for n in 0..8 {
+            events.push(iced::Event::Mouse(Mouse::CursorMoved {
+                position: iced::Point::new(900.0 - 60.0 * n as f32, y),
+            }));
+        }
+        events.push(iced::Event::Mouse(Mouse::ButtonReleased(button)));
+        let mut at = iced::Point::new(900.0, y);
+        for event in events {
+            if let iced::Event::Mouse(Mouse::CursorMoved { position }) = &event {
+                at = *position;
+            }
+            let cursor = iced::mouse::Cursor::Available(at);
+            let mut messages = board_step(
+                &app,
+                size,
+                &mut cache,
+                &mut renderer,
+                None,
+                std::slice::from_ref(&event),
+                cursor,
+            );
+            // The app's own mouse subscription sees the same event.
+            if let iced::Event::Mouse(e) = event
+                && matches!(
+                    e,
+                    Mouse::CursorMoved { .. }
+                        | Mouse::ButtonReleased(_)
+                        | Mouse::ButtonPressed(Button::Middle)
+                )
+            {
+                messages.push(Message::Mouse(e));
+            }
+            for message in messages {
+                let _ = app.update(message);
+            }
+        }
+        let end = read(&app, &mut cache, &mut renderer);
+        assert!(
+            end.x >= start.x,
+            "{button:?} drag: the scroller went from {} to {}",
+            start.x,
+            end.x
+        );
+        // A left drag moves nothing. The middle-button drag pulls the board
+        // along with the hand (the scroller does it by a task, which the
+        // headless window cannot run), so the app must know the new place:
+        // a later scroll_to with its old one would throw the board back.
+        let want = if button == Button::Middle {
+            (start.x + 7.0 * 60.0).min(app.board_max_x.get())
+        } else {
+            start.x
+        };
+        assert_eq!(
+            app.board_x(),
+            want,
+            "{button:?} drag: the app's board offset"
+        );
+    }
+}
