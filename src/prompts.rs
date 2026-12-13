@@ -442,6 +442,17 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
 /// Looks at the repo (slow when git is) and keeps the answer. Run it on a
 /// thread of its own, after `lfs_claim` said yes.
 pub fn lfs_scan(repo: &std::path::Path) -> bool {
+    // If the look panics, the claim is given back so a later pump tries again.
+    struct Release<'a>(&'a std::path::Path);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            let mut list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = list.iter_mut().find(|s| s.repo == self.0) {
+                s.looking = false;
+            }
+        }
+    }
+    let _release = Release(repo);
     let answer = lfs_look(repo);
     let mut list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     list.retain(|s| s.repo != repo);
