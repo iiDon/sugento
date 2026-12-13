@@ -3373,7 +3373,13 @@ impl App {
                             None => {}
                         }
                         if self.panning {
-                            // Dragging pulls the board along with the hand.
+                            // Dragging pulls the board along with the hand. The
+                            // scroller does not tell the app about a scroll task,
+                            // so keep the offset here: a later scroll_to with the
+                            // old one would throw the board back.
+                            self.board_at.x =
+                                (self.board_x() - dx).clamp(0.0, self.board_max_x.get());
+                            self.board_at.y = (self.board_at.y - dy).max(0.0);
                             return iced::widget::operation::scroll_by(
                                 BOARD,
                                 iced::widget::scrollable::AbsoluteOffset { x: -dx, y: -dy },
