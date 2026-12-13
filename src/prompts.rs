@@ -376,10 +376,15 @@ struct LfsSeen {
     looking: bool,
     /// When the look in progress began (waiting workers count from here).
     began: Option<std::time::Instant>,
+    /// How many hung looks were given up on (at most `LFS_RETRIES`).
+    given_up: u8,
 }
 
 /// How long workers wait for the first look at a repo.
 pub const LFS_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many times a hung look is given up on and started again, per repo.
+pub const LFS_RETRIES: u8 = 2;
 
 /// The card line while a worker waits for the look.
 pub const LFS_WAIT_LINE: &str = "Checking the repo for Git LFS...";
@@ -487,6 +492,7 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
                 answer: false,
                 looking: false,
                 began: None,
+                given_up: 0,
             });
             list.len() - 1
         }
@@ -500,8 +506,15 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
     let hung = seen
         .began
         .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(120));
+    // Each give-up leaves a stuck git behind, so only a few are allowed.
+    if seen.looking && hung && seen.given_up >= LFS_RETRIES {
+        return false;
+    }
     if (seen.looking && !hung) || !stale {
         return false;
+    }
+    if seen.looking {
+        seen.given_up += 1;
     }
     seen.looking = true;
     seen.began = Some(std::time::Instant::now());
@@ -524,6 +537,7 @@ pub fn lfs_scan(repo: &std::path::Path) -> bool {
                 answer: self.1.unwrap_or(false),
                 looking: false,
                 began: None,
+                given_up: 0,
             });
         }
     }
@@ -719,6 +733,20 @@ mod tests {
             seen.began = Some(std::time::Instant::now() - std::time::Duration::from_secs(121));
         }
         assert!(lfs_claim(&dir), "a hung look must not block forever");
+        // Only LFS_RETRIES give-ups: a stuck repo does not add a stuck git for ever.
+        for _ in 1..LFS_RETRIES {
+            let mut list = LFS_SEEN.lock().unwrap();
+            let seen = list.iter_mut().find(|s| s.repo == dir).unwrap();
+            seen.began = Some(std::time::Instant::now() - std::time::Duration::from_secs(121));
+            drop(list);
+            assert!(lfs_claim(&dir));
+        }
+        {
+            let mut list = LFS_SEEN.lock().unwrap();
+            let seen = list.iter_mut().find(|s| s.repo == dir).unwrap();
+            seen.began = Some(std::time::Instant::now() - std::time::Duration::from_secs(121));
+        }
+        assert!(!lfs_claim(&dir), "the retries are used up");
         LFS_SEEN.lock().unwrap().retain(|s| s.repo != dir);
     }
 
