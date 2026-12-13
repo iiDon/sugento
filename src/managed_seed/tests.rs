@@ -1099,7 +1099,7 @@ fn turning_off_works_from_the_repo_path_alone() {
     let flag = std::sync::Arc::new(AtomicBool::new(false));
     running().push((repo_id(&repo), flag.clone()));
     // No seeds folder known: nothing is deleted, but it is off and stopped.
-    turn_off(&repo, None);
+    turn_off(&repo, None, false);
     assert!(!allowed(&repo));
     assert!(flag.load(Ordering::Relaxed));
     running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
@@ -1239,5 +1239,38 @@ fn a_repo_in_two_projects_is_cleaned_only_when_off_in_both() {
     assert!(finished_source(&repo, &seeds, &[]).is_some());
     set_allowed(&repo, false);
     clean_off(off_repos(&[(repo.clone(), false)]), &seeds);
+    assert!(!seed_folder(&seeds, &repo).exists());
+}
+
+#[test]
+fn turning_off_in_one_project_leaves_another_project_that_is_still_on() {
+    let _turn = turn();
+    let (_t, repo, seeds) = layout("two-on");
+    assert!(matches!(
+        go(&repo, &seeds, &machine(), &fake),
+        Report::Built(_)
+    ));
+    set_allowed(&repo, true);
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    running().push((repo_id(&repo), flag.clone()));
+    // Project B turns it off; project A still has it on.
+    turn_off(&repo, Some(seeds.clone()), true);
+    assert!(allowed(&repo), "A's setting was cleared");
+    assert!(!flag.load(Ordering::Relaxed), "A's build was stopped");
+    running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        finished_source(&repo, &seeds, &[]).is_some(),
+        "A's seed was deleted"
+    );
+    // When no project has it on, the same call stops and deletes.
+    turn_off(&repo, Some(seeds.clone()), false);
+    assert!(!allowed(&repo));
+    for _ in 0..100 {
+        if !seed_folder(&seeds, &repo).exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(!seed_folder(&seeds, &repo).exists());
 }

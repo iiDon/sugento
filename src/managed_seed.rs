@@ -946,9 +946,15 @@ fn delete_now(repo: &Path, root: &Path) {
 }
 
 /// The switch turned off, as far as it can be done from the repo path alone:
-/// the setting is dropped and a running build is stopped at once; with the
+/// the setting is dropped and a running build is stopped at once (unless
+/// another project still has it on: then nothing is done); with the
 /// seeds folder known, the seed is deleted in the background afterwards.
-pub fn turn_off(repo: &Path, root: Option<PathBuf>) {
+pub fn turn_off(repo: &Path, root: Option<PathBuf>, on_elsewhere: bool) {
+    // The seed is kept per repo path, not per project: while another project
+    // still has the switch on, its setting, its build and its seed stay.
+    if on_elsewhere {
+        return;
+    }
     set_allowed(repo, false);
     let stopped = switch_off(repo);
     if let Some(root) = root {

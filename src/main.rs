@@ -3722,7 +3722,15 @@ impl App {
                 });
                 if let Some(path) = path {
                     // Stops a running build first; it can never put the seed back.
-                    managed_seed::turn_off(&path, managed_seed::root());
+                    // Another project may hold the same repo with the switch on.
+                    let id = managed_seed::repo_id(&path);
+                    let on_elsewhere = self
+                        .state
+                        .projects
+                        .iter()
+                        .flat_map(|p| &p.repos)
+                        .any(|r| r.managed_seed && managed_seed::repo_id(&r.path) == id);
+                    managed_seed::turn_off(&path, managed_seed::root(), on_elsewhere);
                 }
                 Task::batch([task, self.seed_info_task()])
             }
