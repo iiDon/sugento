@@ -664,6 +664,35 @@ mod tests {
     }
 
     #[test]
+    fn a_late_lfs_answer_puts_the_pull_line_into_later_prompts() {
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        let mut project = demo();
+        let worker = project
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Worker { .. }))
+            .cloned()
+            .unwrap();
+        let Role::Worker { repo, .. } = worker.role else {
+            panic!("not a worker");
+        };
+        project.repos[repo].path = dir.clone();
+        LFS_SLOW.lock().unwrap().push((dir.clone(), 50));
+        LFS_LIMIT_TEST.lock().unwrap().push((dir.clone(), 1));
+        // The check has not ended and the limit is over: the first prompt has no LFS line.
+        assert!(lfs_claim(&dir));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(lfs_ready(&dir));
+        assert!(!build(&project, &worker, "").contains("git lfs pull"));
+        // The check ends later: the next prompt has it.
+        assert!(lfs_scan(&dir));
+        assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_gitattributes_in_a_folder_counts() {
         let dir = std::env::temp_dir().join(format!("sugento-lfs-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
