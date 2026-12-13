@@ -22,9 +22,9 @@ const MINUTE_TICKS: u64 = 60_000 / 33;
 
 /// Calls per simulated minute that the app may not exceed (set from the
 /// measurement after the fix; see the PR).
-const BUDGET_TOTAL: usize = 1500;
-const BUDGET_GH_PR_LIST: usize = 14;
-const BUDGET_KEEP: usize = 1200;
+const BUDGET_TOTAL: usize = 60;
+const BUDGET_GH_PR_LIST: usize = 7;
+const BUDGET_KEEP: usize = 40;
 
 const STUB: &str = r#"
 use std::io::Write;

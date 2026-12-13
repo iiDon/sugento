@@ -85,6 +85,13 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// The least time between two `gh pr list` starts for one repo: 10 seconds.
+/// The timer asks every 5 seconds while something happens; an answer that
+/// is younger than 10 seconds says the same, and GitHub allows 5,000 asks an
+/// hour for all repos together.
+const POLL_GAP: u64 = 10_000 / 33;
+/// How long a kept folder goes without a new look when nothing happened: 5 minutes.
+const KEPT_SWEEP: u64 = 300_000 / 33;
 /// How many fast ticks one slow tick stands for. While nothing moves on the
 /// screen the app ticks about once a second, and `ticks` still counts in fast
 /// steps, so every timer that counts ticks keeps its length in seconds.
@@ -1116,6 +1123,14 @@ pub struct App {
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
     last_frame: Instant,
+    /// Per repo `(project, repo)`: the tick of the last `gh pr list` start and
+    /// whether it is still running (#395). Behind a lock because `poll_repo`
+    /// only borrows the app.
+    poll_gate: std::sync::Mutex<HashMap<(usize, usize), (u64, bool)>>,
+    /// Per merged card `(project, card)`: the tick and the time of the last
+    /// look at its folder, so a kept folder is not looked at on every answer
+    /// from GitHub (#395).
+    kept_looks: HashMap<(usize, u64), (u64, u64)>,
     /// The words typed into the model search.
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
@@ -1312,6 +1327,8 @@ impl App {
             check_failed: false,
             check_result_at: None,
             last_frame: Instant::now(),
+            poll_gate: Default::default(),
+            kept_looks: HashMap::new(),
             model_search: String::new(),
             cancel_ask: None,
             tidying: Default::default(),
@@ -4092,8 +4109,12 @@ impl App {
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
             Message::Worktree(pi, card_id, result) => self.on_worktree(pi, card_id, result),
             Message::PollGithub => self.poll_all(),
-            Message::Prs(pi, repo, Ok(prs)) => self.on_prs(pi, repo, &prs),
-            Message::Prs(_, _, Err(error)) => {
+            Message::Prs(pi, repo, Ok(prs)) => {
+                self.poll_done(pi, repo);
+                self.on_prs(pi, repo, &prs)
+            }
+            Message::Prs(pi, repo, Err(error)) => {
+                self.poll_done(pi, repo);
                 self.notice = Some(format!("GitHub: {error}"));
                 Task::none()
             }
@@ -7160,6 +7181,17 @@ impl App {
             .get(pi)
             .and_then(|project| project.repos.get(repo))
             .map(|r| r.path.clone());
+        // One `gh pr list` per repo at a time, and at most one every
+        // `POLL_GAP` ticks: the answer for the same repo is the same anyway,
+        // and a burst of turn ends must not become a burst of processes.
+        if path.is_some() {
+            let mut gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = gate.entry((pi, repo)).or_insert((0, false));
+            if entry.1 || (entry.0 != 0 && self.ticks.saturating_sub(entry.0) < POLL_GAP) {
+                return Task::none();
+            }
+            *entry = (self.ticks.max(1), true);
+        }
         match path {
             Some(path) => Task::perform(github::list_prs(path), move |result| {
                 Message::Prs(pi, repo, result)
@@ -7177,6 +7209,14 @@ impl App {
             .filter(|repo| project.cards.iter().any(|c| c.repo == *repo))
             .map(|repo| self.poll_repo(pi, repo));
         Task::batch(tasks)
+    }
+
+    /// The `gh pr list` of this repo came back.
+    fn poll_done(&self, pi: usize, repo: usize) {
+        let mut gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = gate.get_mut(&(pi, repo)) {
+            entry.1 = false;
+        }
     }
 
     fn poll_all(&self) -> Task<Message> {
@@ -7247,6 +7287,21 @@ impl App {
             let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
                 continue;
             };
+            // A folder that was kept is looked at again only when something
+            // happened: its worker's turn ended (the card ended, new work), or
+            // the slow sweep is due. The first look is at the start.
+            if let (Some(agent), Some(&(at, when))) = (
+                project.agent(card.worker),
+                self.kept_looks.get(&(pi, card_id)),
+            ) {
+                if !agent.kept.is_empty()
+                    && agent.turn_ended <= when
+                    && self.ticks.saturating_sub(at) < KEPT_SWEEP
+                {
+                    continue;
+                }
+            }
+            self.kept_looks.insert((pi, card_id), (self.ticks, model::now()));
             let (folder, branch) = (card.worktree.clone(), card.branch.clone());
             let others = other_branches(project, card);
             let prs = prs.to_vec();
