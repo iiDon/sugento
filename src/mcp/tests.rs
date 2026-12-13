@@ -1979,3 +1979,143 @@ fn a_flood_in_the_backlog_does_not_hold_bind_longer_than_the_limit() {
     drop(pass);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_flood_of_connections_beyond_the_backlog_cannot_carry_a_late_call_into_the_next_turn() {
+    let folder = folder("backlogflood");
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    let port = server.port;
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let stream = server.serve(listener);
+    // The handler blocks the runtime's thread: only the accept thread of its
+    // own can take connections in now.
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stream.for_each(async |call| {
+                let _ = entered_tx.send(());
+                let _ = released.recv();
+                if let Some(reply) = call.take_reply() {
+                    let _ = reply.send(Ok(call.tool.name().to_owned()));
+                }
+            }));
+    });
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass(owner(1), role.clone()).unwrap();
+    let token = token_in(&pass.attach().config);
+    let call = rpc("tools/call", json!({"name": "whoami", "arguments": {}}));
+    let first = {
+        let (token, call) = (token.clone(), call.clone());
+        std::thread::spawn(move || post(port, &token, &call))
+    };
+    entered.recv().unwrap();
+    // Turn 1's late calls: far more connections than any backlog holds.
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\n\r\n{call}",
+        call.len()
+    );
+    // A refused connect (a full backlog on a loaded machine) is a call that
+    // never got in: it is skipped.
+    let mut late: Vec<Client> = (0..1500)
+        .filter_map(|_| {
+            let mut client = Client::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
+            client.write_all(request.as_bytes()).ok()?;
+            Some(client)
+        })
+        .collect();
+    pass.unbind();
+    pass.bind(owner(2), role);
+    // One release frees the runtime for the first call; one is kept for the
+    // new turn's call.
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    first.join().unwrap();
+    // Every late call was refused or dropped; none was carried out.
+    let mut refused = 0;
+    for client in &mut late {
+        let mut reply = String::new();
+        let _ = client.read_to_string(&mut reply);
+        if let Some((_, body)) = reply.split_once("\r\n\r\n") {
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["result"]["isError"], true, "{body}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+    // The new turn's call works.
+    let (_, reply) = post(port, &token, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+    drop(pass);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_connection_taken_in_just_before_a_bind_is_not_stamped_after_it() {
+    let folder = folder("gap");
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    serving(&server, listener);
+    let port = server.port;
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass(owner(1), role.clone()).unwrap();
+    let token = token_in(&pass.attach().config);
+    let call = rpc("tools/call", json!({"name": "whoami", "arguments": {}}));
+    assert_eq!(post(port, &token, &rpc("ping", json!({}))).0, 200);
+    // Holding the marks stops the accept thread right after it took a
+    // connection out of the kernel and before it stamped it: the gap.
+    let hold = server.marks.pending.lock().unwrap();
+    let before = server.marks.accepted.load(Ordering::SeqCst);
+    let mut late = Client::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\n\r\n{call}",
+        call.len()
+    );
+    late.write_all(request.as_bytes()).unwrap();
+    while server.marks.accepted.load(Ordering::SeqCst) == before {
+        std::thread::yield_now();
+    }
+    std::thread::scope(|scope| {
+        // The next turn binds inside the gap.
+        scope.spawn(|| {
+            pass.unbind();
+            pass.bind(owner(2), role.clone());
+        });
+        // The change holds the tokens while it waits to mark the door.
+        while server.tokens.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        drop(hold);
+    });
+    let mut reply = String::new();
+    late.read_to_string(&mut reply).unwrap();
+    let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    // A call of turn 2 works.
+    let (_, reply) = post(port, &token, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+    drop(pass);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_change_the_full_door_refuses_to_mark_is_still_written_down() {
+    // A port nobody listens on refuses every mark, like a full door.
+    let closed = {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap()
+    };
+    let marks = Marks::default();
+    let began = std::time::Instant::now();
+    assert!(!write_mark(&marks, closed, 42, Duration::from_millis(30)));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(marks.unmarked.load(Ordering::SeqCst), 42);
+    // A later, smaller count never lowers it.
+    assert!(!write_mark(&marks, closed, 7, Duration::from_millis(30)));
+    assert_eq!(marks.unmarked.load(Ordering::SeqCst), 42);
+    assert!(marks.pending.lock().unwrap().is_empty());
+}
