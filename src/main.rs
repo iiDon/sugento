@@ -60,10 +60,10 @@ mod thread_brief;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
-#[cfg(test)]
-mod volume_tests;
 mod update;
 mod usage;
+#[cfg(test)]
+mod volume_tests;
 mod words;
 
 use std::collections::{BTreeMap, HashMap};
@@ -92,6 +92,18 @@ const TICK: Duration = Duration::from_millis(33);
 const POLL_GAP: u64 = 10_000 / 33;
 /// How long a kept folder goes without a new look when nothing happened: 5 minutes.
 const KEPT_SWEEP: u64 = 300_000 / 33;
+/// A `gh pr list` that has run this long (2 minutes) is taken as lost: its
+/// flag is released so one hung call cannot stop a repo's polling.
+const POLL_LOST: u64 = 120_000 / 33;
+
+/// The last look at a merged card's folder: tick, time, and the other open
+/// pull request it found (the folder was kept because of it).
+#[derive(Clone, Copy)]
+struct KeptLook {
+    tick: u64,
+    time: u64,
+    other_pr: Option<u64>,
+}
 /// How many fast ticks one slow tick stands for. While nothing moves on the
 /// screen the app ticks about once a second, and `ticks` still counts in fast
 /// steps, so every timer that counts ticks keeps its length in seconds.
@@ -1123,14 +1135,15 @@ pub struct App {
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
     last_frame: Instant,
-    /// Per repo `(project, repo)`: the tick of the last `gh pr list` start and
-    /// whether it is still running (#395). Behind a lock because `poll_repo`
+    /// Per repo `(project, repo)`: the tick of the last `gh pr list` start,
+    /// whether it is still running, and whether a poll was asked for while the
+    /// gate was shut, so it runs as soon as the gate opens (#395). Behind a lock because `poll_repo`
     /// only borrows the app.
-    poll_gate: std::sync::Mutex<HashMap<(usize, usize), (u64, bool)>>,
+    poll_gate: std::sync::Mutex<HashMap<(usize, usize), (u64, bool, bool)>>,
     /// Per merged card `(project, card)`: the tick and the time of the last
     /// look at its folder, so a kept folder is not looked at on every answer
     /// from GitHub (#395).
-    kept_looks: HashMap<(usize, u64), (u64, u64)>,
+    kept_looks: HashMap<(usize, u64), KeptLook>,
     /// The words typed into the model search.
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
@@ -2998,6 +3011,9 @@ impl App {
                 // then every five minutes.
                 if crossed(before, ticks, 9000, 45) && !self.demo && self.state.show_usage {
                     tasks.push(Task::perform(usage::fetch(), Message::Usage));
+                }
+                if !self.demo {
+                    tasks.push(self.poll_wanted());
                 }
                 if crossed(before, ticks, self.poll_ticks(), 0) && !self.demo {
                     tasks.push(self.poll_all());
@@ -5344,6 +5360,16 @@ impl App {
 
     /// What the agent shows and keeps once its turn is over.
     fn reset_turn(&mut self, pi: usize, id: AgentId, why: &str) {
+        // A stopped turn is news for a kept folder: look at it again.
+        let cards: Vec<u64> = self.state.projects[pi]
+            .cards
+            .iter()
+            .filter(|c| c.worker == id)
+            .map(|c| c.id)
+            .collect();
+        for card in cards {
+            self.kept_looks.remove(&(pi, card));
+        }
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.busy = false;
             agent.in_flight = false;
@@ -7186,11 +7212,14 @@ impl App {
         // and a burst of turn ends must not become a burst of processes.
         if path.is_some() {
             let mut gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = gate.entry((pi, repo)).or_insert((0, false));
-            if entry.1 || (entry.0 != 0 && self.ticks.saturating_sub(entry.0) < POLL_GAP) {
+            let entry = gate.entry((pi, repo)).or_insert((0, false, false));
+            let age = self.ticks.saturating_sub(entry.0);
+            let running = entry.1 && age < POLL_LOST;
+            if running || (entry.0 != 0 && age < POLL_GAP) {
+                entry.2 = true;
                 return Task::none();
             }
-            *entry = (self.ticks.max(1), true);
+            *entry = (self.ticks.max(1), true, false);
         }
         match path {
             Some(path) => Task::perform(github::list_prs(path), move |result| {
@@ -7217,6 +7246,19 @@ impl App {
         if let Some(entry) = gate.get_mut(&(pi, repo)) {
             entry.1 = false;
         }
+    }
+
+    /// Runs the polls that were held back by the gate, once it allows.
+    fn poll_wanted(&self) -> Task<Message> {
+        let wanted: Vec<(usize, usize)> = {
+            let gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.iter().filter(|(_, e)| e.2).map(|(k, _)| *k).collect()
+        };
+        Task::batch(
+            wanted
+                .into_iter()
+                .map(|(pi, repo)| self.poll_repo(pi, repo)),
+        )
     }
 
     fn poll_all(&self) -> Task<Message> {
@@ -7290,18 +7332,30 @@ impl App {
             // A folder that was kept is looked at again only when something
             // happened: its worker's turn ended (the card ended, new work), or
             // the slow sweep is due. The first look is at the start.
-            if let (Some(agent), Some(&(at, when))) = (
+            if let (Some(agent), Some(last)) = (
                 project.agent(card.worker),
                 self.kept_looks.get(&(pi, card_id)),
             ) {
+                // The other pull request that held the folder is over.
+                let other_over = last
+                    .other_pr
+                    .is_some_and(|n| prs.iter().any(|pr| pr.number == n && pr.state != "OPEN"));
                 if !agent.kept.is_empty()
-                    && agent.turn_ended <= when
-                    && self.ticks.saturating_sub(at) < KEPT_SWEEP
+                    && agent.turn_ended < last.time
+                    && !other_over
+                    && self.ticks.saturating_sub(last.tick) < KEPT_SWEEP
                 {
                     continue;
                 }
             }
-            self.kept_looks.insert((pi, card_id), (self.ticks, model::now()));
+            self.kept_looks.insert(
+                (pi, card_id),
+                KeptLook {
+                    tick: self.ticks,
+                    time: model::now(),
+                    other_pr: None,
+                },
+            );
             let (folder, branch) = (card.worktree.clone(), card.branch.clone());
             let others = other_branches(project, card);
             let prs = prs.to_vec();
@@ -7367,6 +7421,9 @@ impl App {
                     .any(|n| n.starts_with("[from ") && !n.starts_with("[from system]"));
             facts.fresh_task = keep::fresh_task(sent, agent.turn_ended, now);
             facts.busy = agent.busy;
+        }
+        if let Some(last) = self.kept_looks.get_mut(&(pi, card_id)) {
+            last.other_pr = found.other_pr;
         }
         let why = keep::reason(found.pr.number, facts);
         if let Some(card) = project.cards.iter_mut().find(|c| c.id == card_id) {

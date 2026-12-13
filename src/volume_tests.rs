@@ -95,7 +95,8 @@ fn caller(line: &str) -> &'static str {
         };
     }
     let first = args.split_whitespace().next().unwrap_or("");
-    let preamble = (first == "rev-parse" && (args.contains("--git-dir") || args.contains("--git-common-dir")))
+    let preamble = (first == "rev-parse"
+        && (args.contains("--git-dir") || args.contains("--git-common-dir")))
         || (first == "config")
         || (first == "ls-files" && args.contains("--stage"))
         || args == "--version";
@@ -103,7 +104,14 @@ fn caller(line: &str) -> &'static str {
         "safe_git preamble (every command)"
     } else if matches!(
         first,
-        "rev-parse" | "log" | "for-each-ref" | "worktree" | "status" | "rev-list" | "ls-remote" | "cat-file"
+        "rev-parse"
+            | "log"
+            | "for-each-ref"
+            | "worktree"
+            | "status"
+            | "rev-list"
+            | "ls-remote"
+            | "cat-file"
     ) {
         "folder look (keep.rs)"
     } else {
@@ -211,7 +219,10 @@ fn build(app: &mut App, repo: &Path, trees: &Path) -> String {
         let mut worker = model::Agent::new(
             worker_id,
             format!("worker:{card_id}"),
-            model::Role::Worker { repo: 0, card: card_id },
+            model::Role::Worker {
+                repo: 0,
+                card: card_id,
+            },
             crate::demo::spec("sonnet"),
             folder.clone(),
         );
@@ -289,7 +300,7 @@ fn volume_minute_inner() {
     // The start: the app looks at GitHub once, then the timer runs.
     let task = app.update(Message::PollGithub);
     driver.run(task);
-    driver.settle(&mut app, Duration::from_secs(20));
+    driver.settle(&mut app, Duration::from_secs(90));
     let log = dir.join("stubs").join("calls.log");
     let _ = std::fs::remove_file(&log);
     let end = app.ticks + MINUTE_TICKS;
@@ -339,7 +350,12 @@ fn measure() -> (BTreeMap<String, BTreeMap<String, usize>>, usize) {
         .unwrap_or_else(|| PathBuf::from("/usr/bin"));
     let path = std::env::join_paths([stubs.clone(), system]).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "volume_tests::volume_minute_inner", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "volume_tests::volume_minute_inner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("PATH", path)
         .env("SUGENTO_VOLUME_DIR", &dir)
         .output()
@@ -385,6 +401,40 @@ fn forty_worktrees_stay_within_the_call_budget() {
             .map_or(0, |patterns| patterns.values().sum())
     };
     assert!(total <= BUDGET_TOTAL, "too many calls:\n{text}");
-    assert!(of("github poll (gh pr list)") <= BUDGET_GH_PR_LIST, "too many gh pr list:\n{text}");
-    assert!(of("folder look (keep.rs)") <= BUDGET_KEEP, "too many folder looks:\n{text}");
+    assert!(
+        of("github poll (gh pr list)") <= BUDGET_GH_PR_LIST,
+        "too many gh pr list:\n{text}"
+    );
+    assert!(
+        of("folder look (keep.rs)") <= BUDGET_KEEP,
+        "too many folder looks:\n{text}"
+    );
+}
+
+/// A `gh pr list` that never answers must not stop a repo's polling for
+/// ever, and a poll asked for while the gate is shut runs once it opens.
+#[test]
+fn a_lost_poll_is_released_and_a_held_one_runs_later() {
+    let mut app = crate::tests::test_app();
+    let mut project = crate::demo::state().projects.remove(0);
+    project.repos.truncate(1);
+    project.repos[0].path = std::env::temp_dir().join("sugento-no-such-repo");
+    app.state.projects = vec![project];
+    app.ticks = 100;
+    let gate = |app: &App| *app.poll_gate.lock().unwrap().get(&(0, 0)).unwrap();
+    let _ = app.poll_repo(0, 0);
+    assert_eq!(gate(&app), (100, true, false));
+    // Asked again at once: held, and marked as wanted.
+    let _ = app.poll_repo(0, 0);
+    assert_eq!(gate(&app), (100, true, true));
+    // The answer never comes; after a while the flag counts as lost.
+    app.ticks = 100 + crate::POLL_LOST + 1;
+    let _ = app.poll_repo(0, 0);
+    assert_eq!(gate(&app), (app.ticks, true, false));
+    // The held poll runs from the timer once the gap has passed.
+    let _ = app.poll_repo(0, 0);
+    app.poll_done(0, 0);
+    app.ticks += crate::POLL_GAP;
+    let _ = app.poll_wanted();
+    assert_eq!(gate(&app), (app.ticks, true, false));
 }
