@@ -1013,6 +1013,28 @@ pub struct Quoted {
     words: String,
 }
 
+/// Folders being cleaned, counted: two jobs (the normal cleanup and 'Free now')
+/// may hold the same folder, and it is free only when the last one lets go.
+#[derive(Default)]
+pub struct InUse(std::collections::HashMap<PathBuf, usize>);
+
+impl InUse {
+    pub fn insert(&mut self, folder: PathBuf) {
+        *self.0.entry(folder).or_insert(0) += 1;
+    }
+    pub fn remove(&mut self, folder: &PathBuf) {
+        if let Some(n) = self.0.get_mut(folder) {
+            *n -= 1;
+            if *n == 0 {
+                self.0.remove(folder);
+            }
+        }
+    }
+    pub fn contains(&self, folder: &PathBuf) -> bool {
+        self.0.contains_key(folder)
+    }
+}
+
 /// Repo path, worker folder, seed off, seed folder names.
 type BuildJob = (PathBuf, PathBuf, bool, Vec<String>);
 
@@ -1143,7 +1165,7 @@ pub struct App {
     /// The card whose Cancel button was clicked once and waits for a yes.
     pub cancel_ask: Option<u64>,
     /// Worker folders being checked for removal: no reopen meanwhile.
-    pub tidying: std::collections::HashSet<PathBuf>,
+    pub tidying: InUse,
     /// 'Free now' is running: a second press does nothing.
     pub freeing: bool,
     pub page: Page,
@@ -4425,8 +4447,11 @@ impl App {
             .into_iter()
             .map(|e| e.job)
             .collect();
-        if self.demo || list.is_empty() {
+        if self.demo {
             return Task::none();
+        }
+        if list.is_empty() {
+            return Task::done(Message::BuildUsage(Some(0)));
         }
         Task::future(async move {
             let bytes = tokio::task::spawn_blocking(move || build_clean::usage(&list)).await;
@@ -9722,6 +9747,20 @@ pub(crate) mod tests {
         let cwd = app.state.projects[0].agent(id).unwrap().cwd.clone();
         app.state.projects[0].cards[0].merged = true;
         (app, id, cwd)
+    }
+
+    #[test]
+    fn a_folder_held_by_two_jobs_stays_marked_until_both_end() {
+        let mut marks = InUse::default();
+        let f = PathBuf::from("w1");
+        marks.insert(f.clone());
+        marks.insert(f.clone());
+        marks.remove(&f);
+        assert!(marks.contains(&f), "the other job still deletes");
+        marks.remove(&f);
+        assert!(!marks.contains(&f));
+        marks.remove(&f);
+        assert!(!marks.contains(&f));
     }
 
     #[test]
