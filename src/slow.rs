@@ -36,7 +36,11 @@ fn watch(what: &str, name: &str, start: Instant) {
                     && told_idle != Some(end)
                 {
                     told_idle = Some(end);
-                    eprintln!("IDLE: no update or view for {} ms; the last was {label}\n{}", end.elapsed().as_millis(), stack::dump());
+                    eprintln!(
+                        "IDLE: no update or view for {} ms; the last was {label}\n{}",
+                        end.elapsed().as_millis(),
+                        stack::dump()
+                    );
                 }
                 let now = RUNNING.lock().ok().and_then(|n| n.clone());
                 if let Some((what, since)) = now
@@ -44,7 +48,11 @@ fn watch(what: &str, name: &str, start: Instant) {
                     && told != Some(since)
                 {
                     told = Some(since);
-                    eprintln!("STUCK: {what} has run {} ms and not returned\n{}", since.elapsed().as_millis(), stack::dump());
+                    eprintln!(
+                        "STUCK: {what} has run {} ms and not returned\n{}",
+                        since.elapsed().as_millis(),
+                        stack::dump()
+                    );
                 }
             }
         });
@@ -100,7 +108,10 @@ pub fn timed<T>(what: &str, name: String, call: impl FnOnce() -> T) -> T {
 /// How many calls were slow so far, and the worst one in ms.
 #[allow(dead_code)]
 pub fn stats() -> (u64, u64) {
-    (SLOW.load(Ordering::Relaxed), WORST_MS.load(Ordering::Relaxed))
+    (
+        SLOW.load(Ordering::Relaxed),
+        WORST_MS.load(Ordering::Relaxed),
+    )
 }
 
 /// The start of a value's Debug text (60 characters at most), cheap even for
@@ -163,7 +174,11 @@ mod stack {
             SymSetOptions(0x2 | 0x40); // undecorated names, load any pdb
             SymInitialize(process, path.as_ptr(), 1);
             SymRefreshModuleList(process);
-            let thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id);
+            let thread = OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                id,
+            );
             if thread.is_null() {
                 return "no thread handle".into();
             }
@@ -172,7 +187,10 @@ mod stack {
             context.ContextFlags = CONTEXT_ALL_AMD64;
             let got = GetThreadContext(thread, &mut context);
             let err = windows_sys::Win32::Foundation::GetLastError();
-            out.push_str(&format!("  ctx ok={got} err={err} rip={:#x}\n", context.Rip));
+            out.push_str(&format!(
+                "  ctx ok={got} err={err} rip={:#x}\n",
+                context.Rip
+            ));
             if got != 0 {
                 let mut frame: STACKFRAME64 = std::mem::zeroed();
                 frame.AddrPC.Offset = context.Rip;
@@ -214,7 +232,10 @@ mod stack {
                     buf.info.MaxNameLen = 255;
                     let mut shift = 0u64;
                     if SymFromAddr(process, pc, &mut shift, &mut buf.info) != 0 {
-                        let name = std::slice::from_raw_parts(buf.info.Name.as_ptr().cast::<u8>(), buf.info.NameLen as usize);
+                        let name = std::slice::from_raw_parts(
+                            buf.info.Name.as_ptr().cast::<u8>(),
+                            buf.info.NameLen as usize,
+                        );
                         out.push_str(&format!("  {}\n", String::from_utf8_lossy(name)));
                     } else {
                         out.push_str(&format!("  {pc:#x}\n"));
