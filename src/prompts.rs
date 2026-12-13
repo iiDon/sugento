@@ -328,11 +328,7 @@ fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
             other_leads.join(", ")
         )
     };
-    let known = project.repos.get(repo).map(|r| lfs_answer(&r.path));
-    let lfs = if known == Some(None) {
-        // The check took too long: say so instead of staying silent.
-        "This repo may use Git LFS (the app could not check in time). If a file looks like a short pointer file (it starts with `version https://git-lfs`), run `git lfs pull` in your folder before you read or change it.\n"
-    } else if known == Some(Some(true)) {
+    let lfs = if project.repos.get(repo).is_some_and(|r| uses_lfs(&r.path)) {
         "This repo uses Git LFS. The app's own git does not download LFS files, so they are pointer files in your folder until you run `git lfs pull` there; run it before you read or change them.\n"
     } else {
         ""
@@ -364,7 +360,6 @@ Extra action for you:\n\
 /// ahead of time is read here (see `lfs_claim` and `lfs_scan`): the git call
 /// behind it ran on the window thread once and froze the window when git was
 /// slow (#378). Unknown counts as no; a turn is not started before it is known.
-#[cfg(test)]
 fn uses_lfs(repo: &std::path::Path) -> bool {
     lfs_answer(repo).unwrap_or(false)
 }
@@ -431,6 +426,20 @@ static LFS_SEEN: std::sync::Mutex<Vec<LfsSeen>> = std::sync::Mutex::new(Vec::new
 pub static LFS_SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// A stub git that never ends until a test lets it go: tests only.
+#[cfg(test)]
+pub type LfsGate = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+#[cfg(test)]
+pub static LFS_GATE: std::sync::Mutex<Vec<(std::path::PathBuf, LfsGate)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Lets the stub git of a repo end.
+#[cfg(test)]
+pub fn lfs_release(gate: &LfsGate) {
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+}
+
 /// The repo of a worker, whose prompt says whether it uses LFS.
 pub fn lfs_repo(project: &Project, agent: &Agent) -> Option<std::path::PathBuf> {
     match agent.role {
@@ -448,6 +457,11 @@ pub fn lfs_answer(repo: &std::path::Path) -> Option<bool> {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|(path, _)| path == repo)
+        && !LFS_GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(path, _)| path == repo)
     {
         return Some(lfs_look(repo));
     }
@@ -522,6 +536,27 @@ fn lfs_look(repo: &std::path::Path) -> bool {
         .iter()
         .find(|(path, _)| path == repo)
         .map(|(_, ms)| *ms);
+    #[cfg(test)]
+    let gate = LFS_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(path, _)| path == repo)
+        .map(|(_, g)| g.clone());
+    #[cfg(test)]
+    if let Some(gate) = gate {
+        let mut open = gate.0.lock().unwrap();
+        while !*open {
+            let (guard, timeout) = gate
+                .1
+                .wait_timeout(open, std::time::Duration::from_secs(30))
+                .unwrap();
+            open = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
     #[cfg(test)]
     if let Some(ms) = slow {
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -684,15 +719,13 @@ mod tests {
             panic!("not a worker");
         };
         project.repos[repo].path = dir.clone();
-        LFS_SLOW.lock().unwrap().push((dir.clone(), 50));
+        LFS_SLOW.lock().unwrap().push((dir.clone(), 5));
         LFS_LIMIT_TEST.lock().unwrap().push((dir.clone(), 1));
-        // The check has not ended and the limit is over: the first prompt has the hedged line.
+        // The check has not ended and the limit is over: the first prompt has no LFS line at all.
         assert!(lfs_claim(&dir));
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(lfs_ready(&dir));
-        let unsure = build(&project, &worker, "");
-        assert!(unsure.contains("may use Git LFS") && unsure.contains("git lfs pull"));
-        assert!(!unsure.contains("This repo uses Git LFS"));
+        assert!(!build(&project, &worker, "").contains("Git LFS"));
         // The check ends later: the next prompt has it.
         assert!(lfs_scan(&dir));
         assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
