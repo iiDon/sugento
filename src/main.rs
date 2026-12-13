@@ -10206,6 +10206,12 @@ pub(crate) mod tests {
         let _ = app.apply_actions(0, from, found);
     }
 
+    /// Asks, then waits for the background folder work to be taken in.
+    fn ask_and_wait(app: &mut App, from: AgentId) {
+        ask_for_repo(app, from);
+        pump(app, |app| added_lead(app).is_some());
+    }
+
     fn open_question(app: &App, chief: AgentId) -> u64 {
         let agent = app.state.projects[0].agent(chief).unwrap();
         question::pending(agent).expect("an approval card").1.id
@@ -10219,7 +10225,9 @@ pub(crate) mod tests {
     fn autopilot_adds_a_repo_and_undo_takes_it_back() {
         let (mut app, root, chief) = repo_app("auto", model::Mode::Autopilot);
         let repos = app.state.projects[0].repos.len();
-        ask_for_repo(&mut app, chief);
+        // Busy, so the news stays in the inbox for this test to read.
+        app.state.projects[0].agent_mut(chief).unwrap().busy = true;
+        ask_and_wait(&mut app, chief);
         let project = &app.state.projects[0];
         assert_eq!(project.repos.len(), repos + 1);
         assert_eq!(project.repos[repos].path, root.join("admin"));
@@ -10247,7 +10255,7 @@ pub(crate) mod tests {
     #[test]
     fn removing_a_repo_keeps_the_other_typed_names_and_saved_marks() {
         let (mut app, root, chief) = repo_app("typed", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         let lead = added_lead(&app).unwrap();
         let repos = |app: &App| app.state.projects[0].repos.clone();
         let before = repos(&app);
@@ -10286,7 +10294,7 @@ pub(crate) mod tests {
         let before = app.state.projects[0].repos.clone();
         let _ = app.update(Message::OpenSettings);
         let _ = app.update(Message::SetRepoName(0, "typed".into()));
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         assert!(app.state.projects[0].repos.len() > before.len());
         let settings = app.settings.as_ref().unwrap();
         assert_eq!(settings.repo_names[&before[0].path], "typed");
@@ -10302,7 +10310,7 @@ pub(crate) mod tests {
     #[test]
     fn removing_a_middle_repo_keeps_both_neighbours_typed_names() {
         let (mut app, root, chief) = repo_app("middle", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         while app.state.projects[0].repos.len() < 3 {
             let mut extra = app.state.projects[0].repos[0].clone();
             extra.path = root.join(format!("extra{}", app.state.projects[0].repos.len()));
@@ -10348,7 +10356,7 @@ pub(crate) mod tests {
     #[test]
     fn undo_keeps_a_folder_that_got_files() {
         let (mut app, root, chief) = repo_app("files", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         let work = root.join("admin").join("work.txt");
         std::fs::write(&work, "kept").unwrap();
         let lead = added_lead(&app).unwrap();
@@ -10361,7 +10369,7 @@ pub(crate) mod tests {
     #[test]
     fn undo_after_a_stop_finds_its_project_by_key() {
         let (mut app, root, chief) = repo_app("key", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         let lead = added_lead(&app).unwrap();
         let key = app.state.projects[0].key;
         // Another project in front: the index of ours changed.
@@ -11742,7 +11750,7 @@ pub(crate) mod tests {
     #[test]
     fn undo_waits_while_the_repo_has_tasks() {
         let (mut app, root, chief) = repo_app("tasks", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         let lead = added_lead(&app).unwrap();
         let repo = app.state.projects[0].repos.len() - 1;
         let mut card = demo::state().projects.remove(0).cards.remove(0);
@@ -11781,6 +11789,7 @@ pub(crate) mod tests {
         ask_for_repo(&mut app, chief);
         let question = open_question(&app, chief);
         let _ = app.choose(chief, question, 0);
+        pump(&mut app, |app| added_lead(app).is_some());
         assert!(root.join("admin").join("README.md").is_file());
         assert!(added_lead(&app).is_some());
         let _ = std::fs::remove_dir_all(root);
@@ -11811,7 +11820,7 @@ pub(crate) mod tests {
 
     /// Picks up the GitHub threads' news until `done` holds.
     fn pump(app: &mut App, done: impl Fn(&App) -> bool) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             let _ = app.take_repo_events();
             if done(app) {
                 return;
@@ -11907,8 +11916,9 @@ pub(crate) mod tests {
             // Busy, so the news stays in the inbox for this test to read.
             app.state.projects[0].agent_mut(chief).unwrap().busy = true;
             let _ = app.apply_actions(0, chief, github_block(""));
+            pump(&mut app, |app| added_lead(app).is_some());
             assert!(root.join("admin").join(".git").is_dir());
-            pump(&mut app, |app| app.github_running == 0);
+            pump(&mut app, |app| added_lead(app).is_some() && app.github_running == 0);
             assert_eq!(app.github_auto, 1);
             let calls = calls.lock().unwrap();
             // The owner is read first, then the repo is made.
@@ -12014,7 +12024,7 @@ pub(crate) mod tests {
         });
         app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
-        pump(&mut app, |app| app.github_running == 0);
+        pump(&mut app, |app| added_lead(app).is_some() && app.github_running == 0);
         // Only the owner was asked; the local repo stays.
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert!(added_lead(&app).is_some());
