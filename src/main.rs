@@ -10702,6 +10702,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_worker_started_through_the_pump_with_a_known_lfs_answer_gets_the_pull_line() {
+        let (mut app, dir, ids, gate) = lfs_gate_app("known");
+        prompts::lfs_release(&gate);
+        assert!(prompts::lfs_scan(&dir));
+        app.state.projects[0].deliver(ids[0], "lead", "go");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, ids[0])), "did not start");
+        let project = &app.state.projects[0];
+        let agent = project.agent(ids[0]).unwrap();
+        let (text, _) = instructions_for(project, agent, false);
+        assert!(text.contains("run `git lfs pull`"), "{text}");
+        let _ = app.update(Message::Stop(ids[0]));
+        let ending = app.ending_of(0, ids[0]);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_stop_while_waiting_for_the_lfs_check_clears_the_card_line() {
         let (mut app, dir, ids, _gate) = lfs_gate_app("stop");
         // A long limit here: the worker stays waiting.

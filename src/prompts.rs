@@ -495,7 +495,12 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
     let stale = seen
         .at
         .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60));
-    if seen.looking || !stale {
+    // A look that has run for minutes is hung: it is given up on, so a new
+    // one can start (the old one may still end and store its answer).
+    let hung = seen
+        .began
+        .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(120));
+    if (seen.looking && !hung) || !stale {
         return false;
     }
     seen.looking = true;
@@ -701,6 +706,20 @@ mod tests {
         .unwrap();
         assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hung_look_is_given_up_on_so_a_new_one_can_start() {
+        let dir = std::path::PathBuf::from("hung-look-repo-that-does-not-exist");
+        assert!(lfs_claim(&dir));
+        assert!(!lfs_claim(&dir), "one look at a time");
+        {
+            let mut list = LFS_SEEN.lock().unwrap();
+            let seen = list.iter_mut().find(|s| s.repo == dir).unwrap();
+            seen.began = Some(std::time::Instant::now() - std::time::Duration::from_secs(121));
+        }
+        assert!(lfs_claim(&dir), "a hung look must not block forever");
+        LFS_SEEN.lock().unwrap().retain(|s| s.repo != dir);
     }
 
     #[test]
