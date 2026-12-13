@@ -64,7 +64,8 @@ pub enum Event {
     },
     /// The private GitHub repo was made, or not.
     Published {
-        project: usize,
+        /// The project's `key`, not its place in the list.
+        project: u64,
         chief: AgentId,
         lead: String,
         /// The GitHub repo's name and the account it was made under.
@@ -387,6 +388,104 @@ pub fn create(path: &Path, project: &str) -> Result<u64, String> {
     filled
 }
 
+/// A folder being made, kept on disk until the app has recorded its repo, so
+/// a close in the middle never leaves a folder nobody knows about.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    /// The project's `key`.
+    pub project: u64,
+    /// The project's name: it is the text of the folder's README.
+    pub name: String,
+    /// The repo's name, for adopting the folder.
+    pub repo: String,
+    pub path: PathBuf,
+    /// The folder's fingerprint, once the folder and its commit are done.
+    #[serde(default)]
+    pub print: Option<u64>,
+}
+
+static PENDING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pending_file(dir: &Path) -> PathBuf {
+    dir.join("pending-repos.json")
+}
+
+fn read_pending(dir: &Path) -> Vec<Pending> {
+    std::fs::read(pending_file(dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_pending(dir: &Path, list: &[Pending]) {
+    let file = pending_file(dir);
+    if list.is_empty() {
+        let _ = std::fs::remove_file(file);
+    } else if let Ok(bytes) = serde_json::to_vec(list) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(file, bytes);
+    }
+}
+
+/// Records (or updates) a folder that is being made.
+pub fn note_pending(dir: &Path, pending: Pending) {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = read_pending(dir);
+    list.retain(|p| p.path != pending.path);
+    list.push(pending);
+    write_pending(dir, &list);
+}
+
+/// Forgets a folder: its repo is recorded, or it was not made.
+pub fn clear_pending(dir: &Path, path: &Path) {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = read_pending(dir);
+    list.retain(|p| p.path != path);
+    write_pending(dir, &list);
+}
+
+/// At start: settles the folders an earlier run left half-made. A finished
+/// folder (unchanged since its fingerprint) is given back to be adopted. An
+/// unfinished one is deleted only if it holds nothing but what `create` makes
+/// (`README.md` with its exact text, `.git`); any other folder is left alone.
+/// Runs no program.
+pub fn recover(dir: &Path) -> Vec<Pending> {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let list = read_pending(dir);
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let mut adopt = Vec::new();
+    for pending in list {
+        if !pending.path.is_dir() {
+            continue;
+        }
+        if pending.print.is_some() && fingerprint(&pending.path) == pending.print {
+            adopt.push(pending);
+            continue;
+        }
+        let only_ours = std::fs::read_dir(&pending.path).is_ok_and(|entries| {
+            entries.flatten().all(|e| {
+                let name = e.file_name();
+                name == ".git"
+                    || (name == "README.md"
+                        && std::fs::read_to_string(e.path())
+                            .is_ok_and(|text| text == format!("# {}\n", pending.name)))
+            })
+        });
+        let plain =
+            std::fs::symlink_metadata(pending.path.join(".git")).map_or(true, |m| m.is_dir());
+        if only_ours && plain {
+            if let Ok(real) = pending.path.canonicalize() {
+                eprintln!("add_repo: removing the half-made folder {}", real.display());
+                let _ = std::fs::remove_dir_all(real);
+            }
+        }
+    }
+    write_pending(dir, &[]);
+    adopt
+}
+
 /// A number made from every name and byte in a folder, `.git` included. None
 /// when something cannot be read or is a link.
 fn fingerprint(folder: &Path) -> Option<u64> {
@@ -459,6 +558,58 @@ pub(crate) mod tests {
             why: String::new(),
             github: false,
         }
+    }
+
+    fn pending(root: &Path, name: &str, print: Option<u64>) -> Pending {
+        Pending {
+            project: 1,
+            name: "Proj".to_owned(),
+            repo: name.to_owned(),
+            path: root.join(name),
+            print,
+        }
+    }
+
+    #[test]
+    fn a_half_made_folder_is_cleared_at_start_but_never_one_with_foreign_files() {
+        let root = std::env::temp_dir().join(format!("sugento-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data");
+        // Only what `create` makes: README with its exact text, and `.git`.
+        let ours = pending(&root, "ours", None);
+        std::fs::create_dir_all(ours.path.join(".git")).unwrap();
+        std::fs::write(ours.path.join("README.md"), "# Proj\n").unwrap();
+        // Someone's own files are in this one.
+        let theirs = pending(&root, "theirs", None);
+        std::fs::create_dir_all(&theirs.path).unwrap();
+        std::fs::write(theirs.path.join("README.md"), "# Proj\n").unwrap();
+        std::fs::write(theirs.path.join("notes.txt"), "mine").unwrap();
+        note_pending(&dir, ours.clone());
+        note_pending(&dir, theirs.clone());
+        assert!(recover(&dir).is_empty());
+        assert!(!ours.path.exists());
+        assert!(theirs.path.join("notes.txt").exists());
+        assert!(recover(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_finished_folder_is_given_back_only_while_unchanged() {
+        let root = std::env::temp_dir().join(format!("sugento-pending2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data");
+        let path = root.join("done");
+        std::fs::create_dir_all(&root).unwrap();
+        let print = create(&path, "Proj").unwrap();
+        let record = pending(&root, "done", Some(print));
+        note_pending(&dir, record.clone());
+        assert_eq!(recover(&dir), vec![record.clone()]);
+        // Changed since: not adopted, and not deleted.
+        std::fs::write(path.join("extra.txt"), "x").unwrap();
+        note_pending(&dir, record);
+        assert!(recover(&dir).is_empty());
+        assert!(path.join("extra.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1245,6 +1245,9 @@ impl App {
                 question::adopt(project);
             }
         }
+        if !demo {
+            recover_repos(&mut state);
+        }
         for project in &mut state.projects {
             project.ensure_columns();
         }
@@ -6757,6 +6760,10 @@ impl App {
                     path,
                     result,
                 } => {
+                    // Handled now (adopted or not): no start has to look again.
+                    if let Some(dir) = store::folder() {
+                        add_repo::clear_pending(&dir, &path);
+                    }
                     // The project is found by its key: the list may have
                     // changed while the folder was being made.
                     let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
@@ -6773,7 +6780,7 @@ impl App {
                     changed.push(pi);
                 }
                 add_repo::Event::Published {
-                    project: pi,
+                    project: key,
                     chief,
                     lead,
                     name,
@@ -6781,6 +6788,10 @@ impl App {
                     result,
                 } => {
                     self.github_running = self.github_running.saturating_sub(1);
+                    // By key: the list may have changed while GitHub worked.
+                    let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
+                        continue;
+                    };
                     if let (Ok(()), Some(owner)) = (&result, &account) {
                         self.record_github(pi, &lead, &format!("{owner}/{name}"));
                     }
@@ -6877,8 +6888,30 @@ impl App {
             self.repo_events.0.clone(),
             request.clone(),
         );
+        // Written before the folder exists, so a close in the middle is found
+        // at the next start (`recover_repos`).
+        let dir = store::folder();
         std::thread::spawn(move || {
+            let mut pending = add_repo::Pending {
+                project: key,
+                name: name.clone(),
+                repo: request.name.clone(),
+                path: path.clone(),
+                print: None,
+            };
+            if let Some(dir) = &dir {
+                add_repo::note_pending(dir, pending.clone());
+            }
             let result = add_repo::create(&path, &name);
+            if let Some(dir) = &dir {
+                match &result {
+                    Ok(print) => {
+                        pending.print = Some(*print);
+                        add_repo::note_pending(dir, pending);
+                    }
+                    Err(_) => add_repo::clear_pending(dir, &path),
+                }
+            }
             let _ = events.send(add_repo::Event::Created {
                 project: key,
                 chief,
@@ -6902,6 +6935,7 @@ impl App {
         print: u64,
     ) -> Result<(), String> {
         let project = &mut self.state.projects[pi];
+        let key = project.key;
         let name = request.name.clone();
         // Just made: it has no origin, so no look at git is needed.
         let (id, lead) = attach_repo(project, name.clone(), path.clone(), Some(String::new()));
@@ -6925,7 +6959,7 @@ impl App {
                     Err(why) => Err(format!("the GitHub account could not be read: {why}")),
                 };
                 let _ = events.send(add_repo::Event::Published {
-                    project: pi,
+                    project: key,
                     chief,
                     lead,
                     name,
@@ -7811,6 +7845,24 @@ impl App {
             repo.github = Some(slug.to_owned());
             safe_git::pin(&repo.path, repo.github.clone());
         }
+    }
+}
+
+/// At start: folders an earlier run was making when it closed. A finished one
+/// becomes a repo of its project (a local one, no GitHub); the rest are
+/// settled by `add_repo::recover`.
+fn recover_repos(state: &mut model::State) {
+    let Some(dir) = store::folder() else {
+        return;
+    };
+    for pending in add_repo::recover(&dir) {
+        let Some(project) = state.projects.iter_mut().find(|p| p.key == pending.project) else {
+            continue;
+        };
+        if project.repos.iter().any(|r| r.path == pending.path) {
+            continue;
+        }
+        attach_repo(project, pending.repo, pending.path, Some(String::new()));
     }
 }
 
@@ -12009,6 +12061,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_publish_result_for_a_removed_project_is_saved_nowhere() {
+        let (mut app, root, chief) = repo_app("gh-gone", model::Mode::Autopilot);
+        let mut other = app.state.projects[0].clone();
+        other.key = app.state.projects[0].key.wrapping_add(1000);
+        let gone = app.state.projects[0].key;
+        for project in &mut app
+            .state
+            .projects
+            .iter_mut()
+            .chain(std::iter::once(&mut other))
+        {
+            attach_repo(
+                project,
+                "admin".to_owned(),
+                root.join("admin"),
+                Some(String::new()),
+            );
+        }
+        // The project is removed while its publish is in flight; another
+        // project (with an `admin` lead too) now sits at its old place.
+        app.state.projects = vec![other];
+        app.github_running = 1;
+        app.repo_events
+            .0
+            .send(add_repo::Event::Published {
+                project: gone,
+                chief,
+                lead: "lead:admin".to_owned(),
+                name: "admin".to_owned(),
+                account: Some("octo".to_owned()),
+                result: Ok(()),
+            })
+            .unwrap();
+        let _ = app.take_repo_events();
+        assert_eq!(app.github_running, 0);
+        assert!(
+            app.state.projects[0]
+                .repos
+                .iter()
+                .all(|r| r.github != Some("octo/admin".to_owned()))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_finished_when_the_app_closed_is_adopted_at_start() {
+        let (mut app, root, _chief) = repo_app("adopt", model::Mode::Autopilot);
+        let dir = store::folder().unwrap();
+        let path = root.join("late");
+        let project = app.state.projects[0].name.clone();
+        let print = add_repo::create(&path, &project).unwrap();
+        add_repo::note_pending(
+            &dir,
+            add_repo::Pending {
+                project: app.state.projects[0].key,
+                name: project,
+                repo: "late".to_owned(),
+                path: path.clone(),
+                print: Some(print),
+            },
+        );
+        let mut state = std::mem::take(&mut app.state);
+        let before = state.projects[0].repos.len();
+        recover_repos(&mut state);
+        assert_eq!(state.projects[0].repos.len(), before + 1);
+        assert_eq!(state.projects[0].repos.last().unwrap().path, path);
+        // Settled: a second start finds nothing to do.
+        recover_repos(&mut state);
+        assert_eq!(state.projects[0].repos.len(), before + 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn one_publish_ending_does_not_free_the_other() {
         let (mut app, root, chief) = repo_app("gh-two", model::Mode::Autopilot);
         app.github_running = 2;
@@ -12016,7 +12141,7 @@ pub(crate) mod tests {
             app.repo_events
                 .0
                 .send(add_repo::Event::Published {
-                    project: 0,
+                    project: app.state.projects[0].key,
                     chief,
                     lead: "lead:admin".to_owned(),
                     name: "admin".to_owned(),
@@ -12040,7 +12165,7 @@ pub(crate) mod tests {
         app.repo_events
             .0
             .send(add_repo::Event::Published {
-                project: 0,
+                project: app.state.projects[0].key,
                 chief,
                 lead: "lead:admin".to_owned(),
                 name: "admin".to_owned(),

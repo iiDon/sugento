@@ -2682,18 +2682,26 @@ fn the_user_read_keeps_its_keys_scopes_and_parsing() {
 #[test]
 fn the_prefetch_returns_at_once_while_a_slow_git_reads() {
     let cell: std::sync::Arc<OnceLock<User>> = Default::default();
-    let started = std::time::Instant::now();
+    // The fake git waits for a signal, so "slow" is an event, not a clock.
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (reading, entered) = std::sync::mpsc::channel::<()>();
     let background = cell.clone();
     std::thread::spawn(move || {
         let _ = background.set(read_user_with(&|args, folder| {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = reading.send(());
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(20));
             fake_user_git(args, folder)
         }));
     });
-    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    // Git is inside its read and still waiting: the caller was not held up.
+    entered
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap();
     assert!(cell.get().is_none());
-    while cell.get().is_none() && started.elapsed() < std::time::Duration::from_secs(20) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    drop(release);
+    let limit = std::time::Instant::now();
+    while cell.get().is_none() && limit.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::yield_now();
     }
     assert_eq!(cell.get().unwrap().ask_pass.as_deref(), Some("askme"));
 }
@@ -2701,16 +2709,15 @@ fn the_prefetch_returns_at_once_while_a_slow_git_reads() {
 /// A builder called on a thread marked as the UI thread panics (tests).
 #[test]
 fn a_builder_on_the_ui_thread_is_caught() {
-    let caught = std::thread::spawn(|| {
-        // This thread plays the UI thread; the mark is the first one set.
-        mark_ui_thread();
-        std::panic::catch_unwind(|| not_on_ui_thread()).is_err()
-    })
-    .join()
-    .unwrap();
-    // Another test may have set the mark first; then this thread is not it.
-    assert!(caught || UI_THREAD.get().is_some());
-    // Other threads are never caught.
+    // This thread is the marked one for this check (the global mark may
+    // belong to another test, so the helper gets its own).
+    let me = std::thread::current().id();
+    assert!(std::panic::catch_unwind(|| check_not_on(Some(&me))).is_err());
+    // Other threads, and no mark at all, are never caught.
+    std::thread::spawn(move || check_not_on(Some(&me)))
+        .join()
+        .unwrap();
+    check_not_on(None);
     not_on_ui_thread();
 }
 

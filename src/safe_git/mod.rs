@@ -170,7 +170,12 @@ pub fn mark_ui_thread() {
 /// Debug builds: a builder called on the UI thread panics in tests and is
 /// logged once in the app. Release builds do nothing.
 fn not_on_ui_thread() {
-    if cfg!(debug_assertions) && UI_THREAD.get() == Some(&std::thread::current().id()) {
+    check_not_on(UI_THREAD.get());
+}
+
+/// The check itself, with the marked thread given, so a test can use its own.
+fn check_not_on(marked: Option<&std::thread::ThreadId>) {
+    if cfg!(debug_assertions) && marked == Some(&std::thread::current().id()) {
         assert!(
             !cfg!(test),
             "a safe_git builder was called on the UI thread"
