@@ -36,7 +36,7 @@ fn watch(what: &str, name: &str, start: Instant) {
                     && told_idle != Some(end)
                 {
                     told_idle = Some(end);
-                    eprintln!("IDLE: no update or view for {} ms; the last was {label}", end.elapsed().as_millis());
+                    eprintln!("IDLE: no update or view for {} ms; the last was {label}\n{}", end.elapsed().as_millis(), stack::dump());
                 }
                 let now = RUNNING.lock().ok().and_then(|n| n.clone());
                 if let Some((what, since)) = now
@@ -44,7 +44,7 @@ fn watch(what: &str, name: &str, start: Instant) {
                     && told != Some(since)
                 {
                     told = Some(since);
-                    eprintln!("STUCK: {what} has run {} ms and not returned", since.elapsed().as_millis());
+                    eprintln!("STUCK: {what} has run {} ms and not returned\n{}", since.elapsed().as_millis(), stack::dump());
                 }
             }
         });
@@ -63,6 +63,7 @@ static WORST_MS: AtomicU64 = AtomicU64::new(0);
 pub fn timed<T>(what: &str, name: String, call: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     if enabled() {
+        stack::note_main();
         if let Ok(mut last) = LAST_END.lock() {
             if let Some((end, before)) = last.as_ref()
                 && start.duration_since(*end) > Duration::from_millis(500)
@@ -123,4 +124,115 @@ pub fn label(value: &dyn std::fmt::Debug) -> String {
     let mut cut = Cut(String::new());
     let _ = std::fmt::write(&mut cut, format_args!("{value:?}"));
     cut.0
+}
+
+/// Debug builds on Windows: the window thread's stack, printed by the
+/// watchdog when that thread has been away from update/view for seconds.
+#[cfg(all(windows, debug_assertions))]
+mod stack {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::Debug::*;
+    use windows_sys::Win32::System::Threading::*;
+
+    pub static MAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    pub fn note_main() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if MAIN.load(Relaxed) == 0 {
+            // SAFETY: plain query of the calling thread's id.
+            MAIN.store(unsafe { GetCurrentThreadId() }, Relaxed);
+        }
+    }
+
+    pub fn dump() -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        let id = MAIN.load(Relaxed);
+        if id == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        // SAFETY: the thread is suspended while its context is read, then
+        // resumed; every buffer is local and sized as the API wants.
+        unsafe {
+            let process: HANDLE = GetCurrentProcess();
+            let dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.display().to_string()))
+                .unwrap_or_default();
+            let path: Vec<u8> = dir.bytes().chain(std::iter::once(0)).collect();
+            SymSetOptions(0x2 | 0x40); // undecorated names, load any pdb
+            SymInitialize(process, path.as_ptr(), 1);
+            SymRefreshModuleList(process);
+            let thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id);
+            if thread.is_null() {
+                return "no thread handle".into();
+            }
+            SuspendThread(thread);
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.ContextFlags = CONTEXT_ALL_AMD64;
+            let got = GetThreadContext(thread, &mut context);
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            out.push_str(&format!("  ctx ok={got} err={err} rip={:#x}\n", context.Rip));
+            if got != 0 {
+                let mut frame: STACKFRAME64 = std::mem::zeroed();
+                frame.AddrPC.Offset = context.Rip;
+                frame.AddrPC.Mode = AddrModeFlat;
+                frame.AddrFrame.Offset = context.Rbp;
+                frame.AddrFrame.Mode = AddrModeFlat;
+                frame.AddrStack.Offset = context.Rsp;
+                frame.AddrStack.Mode = AddrModeFlat;
+                let mut pcs = [0u64; 40];
+                let mut n = 0;
+                while n < 40 {
+                    let ok = StackWalk64(
+                        0x8664,
+                        process,
+                        thread,
+                        &mut frame,
+                        (&mut context as *mut CONTEXT).cast(),
+                        None,
+                        Some(SymFunctionTableAccess64),
+                        Some(SymGetModuleBase64),
+                        None,
+                    );
+                    if ok == 0 || frame.AddrPC.Offset == 0 {
+                        break;
+                    }
+                    pcs[n] = frame.AddrPC.Offset;
+                    n += 1;
+                }
+                ResumeThread(thread);
+                CloseHandle(thread);
+                for &pc in &pcs[..n] {
+                    #[repr(C)]
+                    struct Buf {
+                        info: SYMBOL_INFO,
+                        name: [u8; 256],
+                    }
+                    let mut buf: Buf = std::mem::zeroed();
+                    buf.info.SizeOfStruct = std::mem::size_of::<SYMBOL_INFO>() as u32;
+                    buf.info.MaxNameLen = 255;
+                    let mut shift = 0u64;
+                    if SymFromAddr(process, pc, &mut shift, &mut buf.info) != 0 {
+                        let name = std::slice::from_raw_parts(buf.info.Name.as_ptr().cast::<u8>(), buf.info.NameLen as usize);
+                        out.push_str(&format!("  {}\n", String::from_utf8_lossy(name)));
+                    } else {
+                        out.push_str(&format!("  {pc:#x}\n"));
+                    }
+                }
+            } else {
+                ResumeThread(thread);
+                CloseHandle(thread);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(not(all(windows, debug_assertions)))]
+mod stack {
+    pub fn note_main() {}
+    pub fn dump() -> String {
+        String::new()
+    }
 }
