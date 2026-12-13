@@ -109,10 +109,10 @@ pub fn silent_exits(project: &Project, repo: usize, now: u64) -> Vec<u64> {
         .iter()
         .filter(|card| {
             card.repo == repo
-                && card.kind == Kind::NeedsYou
-                && now >= card.updated + SETTLE
+                && crate::status::stalled(project, card)
                 && project.agent(card.worker).is_some_and(|a| {
-                    a.silent
+                    now >= card.updated.max(a.turn_ended) + SETTLE
+                        && a.silent
                         && a.ready
                         && !a.busy
                         && a.inbox.is_empty()

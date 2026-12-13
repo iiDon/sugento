@@ -8673,8 +8673,9 @@ pub(crate) mod tests {
             let line = format!("PR #5 merged; {why}");
             assert_eq!(project.agent(worker).unwrap().kept, line);
             assert!(!project.agent(worker).unwrap().busy);
+            // Shipped at once; the kept folder is only a note on it.
             assert_eq!(project.cards[0].label, line);
-            assert_eq!(project.cards[0].kind, Kind::Working);
+            assert_eq!(project.cards[0].kind, Kind::Shipped);
         }
 
         let (mut app, card, worker) = merged_app();
