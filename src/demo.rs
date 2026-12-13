@@ -13,7 +13,7 @@ use crate::model::{
     Agent, Card, Kind, ModelSpec, PrInfo, Project, Provider, Repo, Role, State, Who, now,
 };
 
-fn spec(model: &str) -> ModelSpec {
+pub(crate) fn spec(model: &str) -> ModelSpec {
     ModelSpec {
         provider: Provider::Claude,
         model: model.to_owned(),

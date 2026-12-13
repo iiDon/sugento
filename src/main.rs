@@ -60,6 +60,8 @@ mod thread_brief;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
+#[cfg(test)]
+mod volume_tests;
 mod update;
 mod usage;
 mod words;
