@@ -28,6 +28,8 @@ mod metrics;
 mod model;
 mod outbox;
 mod paste;
+#[cfg(test)]
+mod perf_tests;
 mod plan_cache;
 mod plan_view;
 mod prompts;
