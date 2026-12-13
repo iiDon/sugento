@@ -1421,7 +1421,7 @@ pub(crate) fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
 /// What the header of the column for questions counts, on the boards of
 /// `repos`: questions for the user, problems, and cards the user stopped.
 /// The first is the same number as in the sidebar.
-fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
+fn call_counts(project: &Project, repos: &[usize]) -> [usize; 2] {
     // The orchestrator is in no repo: it counts when every board is shown.
     let needs = if repos.len() == project.repos.len() {
         status::needs_you_count(project, None)
@@ -1431,39 +1431,39 @@ fn call_counts(project: &Project, repos: &[usize]) -> [usize; 3] {
             .map(|&repo| status::needs_you_count(project, Some(repo)))
             .sum()
     };
-    let (mut problems, mut stopped) = (0, 0);
+    let mut stopped = 0;
     for card in &project.cards {
         if card.is_over() || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
             continue;
         }
-        let state = status::of_card(project, card);
-        problems += usize::from(state.attention() == Some(Attention::Problem));
-        stopped += usize::from(state == Status::StoppedByUser);
+        stopped += usize::from(status::of_card(project, card) == Status::StoppedByUser);
     }
-    [needs, problems, stopped]
+    [needs, stopped]
 }
 
 /// What a column's header counts besides its cards. With one column for
 /// questions it says the same as the sidebar; with several, each says its
 /// own problems and stopped cards.
 fn header_counts(project: &Project, repos: &[usize], column: &BoardColumn) -> [usize; 3] {
-    if column.kind != Lane::NeedsYou {
-        return [0; 3];
-    }
     let of_kind = project.columns.iter().filter(|c| c.kind == column.kind);
-    if of_kind.count() < 2 {
-        return call_counts(project, repos);
-    }
+    let single = of_kind.count() < 2;
     let [mut needs, mut problems, mut stopped] = [0; 3];
+    if column.kind == Lane::NeedsYou && single {
+        let [n, s] = call_counts(project, repos);
+        (needs, stopped) = (n, s);
+    }
     for card in &project.cards {
         let here = project.column_for(card).is_some_and(|c| c.id == column.id);
         if card.merged || !here || !repos.contains(&card.repo) {
             continue;
         }
         let state = status::of_card(project, card);
-        needs += usize::from(state.needs_you());
+        // A problem is counted in the column its card sits in.
         problems += usize::from(state.attention() == Some(Attention::Problem));
-        stopped += usize::from(state == Status::StoppedByUser);
+        if column.kind == Lane::NeedsYou && !single {
+            needs += usize::from(state.needs_you());
+            stopped += usize::from(state == Status::StoppedByUser);
+        }
     }
     [needs, problems, stopped]
 }
@@ -2455,7 +2455,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         } else {
             (room_w / needed).min(room_h / tall).min(1.0)
         };
-        app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.5, 2.0));
+        app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.2, 2.0));
         let share = (width - (boards_count - 1.0) * GAP) / boards_count;
         // A board is as wide as its columns need at least, and stops growing
         // once they are wide enough.
@@ -2464,7 +2464,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let width = boards_count * board_width + (boards_count - 1.0) * GAP;
         // Lanes take the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
-        let room = size.height / z(1.0) - 2.0 * PAD - map::HEIGHT - 6.0;
+        let room = (size.height - 2.0 * PAD) / z(1.0) - map::HEIGHT - 6.0;
         let lane_h = room.floor().max(MIN_LANE_H);
         let boards = Row::with_children(
             shown
@@ -2490,6 +2490,14 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // some empty room, so the view can be dragged freely, but not far.
         let spare = ((size.width - 2.0 * PAD - z(width)) / 2.0).max(0.0);
         let (slack_x, slack_y) = crate::SLACK;
+        // How far the view can scroll, and where the boards lie in it.
+        app.board_max_x
+            .set((2.0 * (PAD + slack_x + spare) + z(width) - size.width).max(0.0));
+        app.board_rows.set((
+            PAD + slack_y,
+            PAD + slack_y + z(map::HEIGHT + 6.0 + lane_h),
+            size.height,
+        ));
         let content = edge_fades(app, stack![content, effects].into());
         let boards = scrollable(container(content).padding(Padding {
             top: PAD + slack_y,
@@ -3149,6 +3157,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill)
         .height(Fill);
         let content = stack![lanes, effects].width(wide).height(Fill);
+        app.board_max_x.set((wide - size.width).max(0.0));
         let boards = scrollable(edge_fades(app, content.into()))
             .id(BOARD)
             .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
@@ -6984,11 +6993,16 @@ mod tests {
             crate::question::ask(agent, id, "Which one?", Vec::new());
         }
         project.refresh_cards();
-        let [needs, problems, _] = call_counts(&project, &all);
+        let [needs, _] = call_counts(&project, &all);
         assert_eq!(needs, status::needs_you_count(&project, None));
-        assert_eq!((needs, problems > 0), (2, true));
+        assert_eq!(needs, 2);
+        // A problem an agent can fix is counted in the column it sits in.
+        let broken_card = project.cards.iter().find(|c| c.worker == broken).unwrap();
+        let column = project.column_for(broken_card).unwrap();
+        assert_ne!(column.kind, Lane::NeedsYou);
+        assert!(header_counts(&project, &all, column)[1] >= 1);
         for &repo in &all {
-            let [needs, ..] = call_counts(&project, &[repo]);
+            let [needs, _] = call_counts(&project, &[repo]);
             assert_eq!(needs, status::needs_you_count(&project, Some(repo)));
         }
     }

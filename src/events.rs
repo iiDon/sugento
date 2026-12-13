@@ -139,9 +139,9 @@ fn found(project: &Project, repo: usize, prs: &[PrInfo], now: u64) -> Vec<(u64, 
                 && crate::resume::may_start(worker)
                 // One finished by its report alone: the lead has that report.
                 && (card.done || !card.is_finished())
-                && (card.kind == Kind::NeedsYou
+                && (crate::status::stalled(project, card)
                     || card.done && card.kind == Kind::Ready)
-                && (card.done || now >= card.updated + SETTLE) =>
+                && (card.done || now >= card.updated.max(worker.turn_ended) + SETTLE) =>
             {
                 Event::NoPr {
                     worker: worker.name.clone(),
@@ -362,8 +362,11 @@ mod tests {
     fn a_turn_without_a_pr_is_told_once_it_is_sure() {
         let mut project = project();
         // Still working.
+        project.agents[2].busy = true;
         after_poll(&mut project, 0, &[], 2000);
+        project.agents[2].busy = false;
         project.cards[0].kind = Kind::NeedsYou;
+        project.agents[2].turn_ended = 1000;
         // Just stopped: an older poll may be the one that answered.
         after_poll(&mut project, 0, &[], 1000 + SETTLE - 1);
         // There is a pull request after all.

@@ -896,7 +896,7 @@ pub enum Message {
     /// Show or hide the map with the orchestrator and team leads.
     ToggleMap,
     /// The window got a new size.
-    Resized,
+    Resized(iced::Size),
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -1070,6 +1070,18 @@ pub struct App {
     /// The board zoom at which every board fits the window, as worked out
     /// the last time the boards were drawn.
     pub fit: std::cell::Cell<f32>,
+    /// Whether boards are cut off at the left and at the right of the view,
+    /// as worked out the last time the boards were drawn.
+    pub edges: std::cell::Cell<(bool, bool)>,
+    /// The window size the board last got its resting place for.
+    window: Option<iced::Size>,
+    /// The furthest the board view can scroll sideways, as worked out the
+    /// last time it was drawn. iced pulls the real offset back when the
+    /// content shrinks; this keeps our copy true.
+    pub board_max_x: std::cell::Cell<f32>,
+    /// The boards' top and bottom edge and the height of the view, in the
+    /// pixels of the scrolled area, as of the last draw.
+    pub board_rows: std::cell::Cell<(f32, f32, f32)>,
     /// A newer release, once one was found.
     pub update: Option<update::Release>,
     /// True while the update downloads.
@@ -1266,6 +1278,10 @@ impl App {
             grabbed: None,
             ctrl: false,
             fit: std::cell::Cell::new(1.0),
+            edges: std::cell::Cell::new((false, false)),
+            window: None,
+            board_max_x: std::cell::Cell::new(f32::MAX),
+            board_rows: std::cell::Cell::new((0.0, 0.0, 0.0)),
             usage: Vec::new(),
             update: None,
             updating: false,
@@ -1596,7 +1612,7 @@ impl App {
             },
             // A new window size: the board view goes back to its resting
             // place, so the boards stay where they belong.
-            iced::Event::Window(iced::window::Event::Resized(_)) => Some(Message::Resized),
+            iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::Resized(size)),
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::Ctrl(mods.control()))
             }
@@ -1758,7 +1774,7 @@ impl App {
 
     /// How far the boards are scrolled sideways.
     pub fn board_x(&self) -> f32 {
-        self.board_at.x
+        self.board_at.x.min(self.board_max_x.get()).max(0.0)
     }
 
     /// True while something on the screen moves by the tick: a spinner, a
@@ -2741,7 +2757,7 @@ impl App {
                     | Message::RefreshAll
                     | Message::UpdateNow
                     | Message::Updated(_)
-                    | Message::Resized
+                    | Message::Resized(_)
                     | Message::ModelSearch(_)
                     | Message::Plan(_)
                     | Message::ToggleOlder(_)
@@ -2879,9 +2895,27 @@ impl App {
                     tasks.push(self.update(Message::FitBoard));
                 }
                 if key != self.view_key {
+                    // Another project, or the columns just appeared: the
+                    // board starts at its resting place. A focus change
+                    // does not move it; coming back from a page, a form or
+                    // the settings gives it its old offset back.
+                    let (fresh, back) = match (self.view_key, key) {
+                        (Some(old), Some(new)) => (
+                            old.0 != new.0 || old.5 != new.5,
+                            // The board was replaced by a page, a form or
+                            // the settings, and is back.
+                            (!old.2 || old.3 || old.4) && new.2 && !new.3 && !new.4,
+                        ),
+                        _ => (true, false),
+                    };
                     self.view_key = key;
-                    self.board_at = self.home();
-                    tasks.push(iced::widget::operation::scroll_to(BOARD, self.home()));
+                    if fresh {
+                        self.board_at = self.home();
+                        tasks.push(iced::widget::operation::scroll_to(BOARD, self.home()));
+                    } else if back {
+                        self.board_at.x = self.board_x();
+                        tasks.push(iced::widget::operation::scroll_to(BOARD, self.board_at));
+                    }
                 }
                 // A queued task may be free to start, say after a restart or
                 // when the user allows more workers.
@@ -2998,7 +3032,7 @@ impl App {
                 if self.ctrl && lines != 0.0 {
                     let step = if lines > 0.0 { 10 } else { -10 };
                     let percent = (self.state.board_zoom * 100.0).round() as i32 + step;
-                    self.state.board_zoom = percent.clamp(50, 200) as f32 / 100.0;
+                    self.state.board_zoom = percent.clamp(20, 200) as f32 / 100.0;
                     self.save();
                     return iced::widget::operation::scroll_to(BOARD, self.board_at);
                 }
@@ -3025,6 +3059,7 @@ impl App {
             Message::FitBoard => {
                 self.state.board_zoom = self.fit.get();
                 self.save();
+                self.board_at = self.home();
                 iced::widget::operation::scroll_to(BOARD, self.home())
             }
             Message::ShowPage(page) => {
@@ -3186,7 +3221,12 @@ impl App {
                     Task::none()
                 }
             }
-            Message::Resized => {
+            Message::Resized(size) => {
+                // The same size again (some systems say it on a focus or a
+                // state change) is no reason to move the board.
+                if self.window.replace(size) == Some(size) {
+                    return Task::none();
+                }
                 self.board_at = self.home();
                 iced::widget::operation::scroll_to(BOARD, self.home())
             }
@@ -8633,8 +8673,9 @@ pub(crate) mod tests {
             let line = format!("PR #5 merged; {why}");
             assert_eq!(project.agent(worker).unwrap().kept, line);
             assert!(!project.agent(worker).unwrap().busy);
+            // Shipped at once; the kept folder is only a note on it.
             assert_eq!(project.cards[0].label, line);
-            assert_eq!(project.cards[0].kind, Kind::Working);
+            assert_eq!(project.cards[0].kind, Kind::Shipped);
         }
 
         let (mut app, card, worker) = merged_app();

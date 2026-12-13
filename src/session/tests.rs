@@ -914,7 +914,12 @@ fn a_send_while_the_cut_is_open_is_refused_and_binds_no_token() {
         assert_eq!(who(&f), None);
         // Once the cut turn's result is in, it is.
         assert!(f.live.settled().await);
-        f.live.send("next", true, Some((owner(2), role()))).unwrap();
+        // The product guarantee is in `send`: it binds under the `gate` lock
+        // before it writes the line and returns Ok, so a successful send
+        // means the token is bound. A bare "slow" is held until released, so
+        // the end of the turn (which unbinds the token) cannot come before
+        // this check, which then sees exactly that binding.
+        f.live.send("slow", true, Some((owner(2), role()))).unwrap();
         assert_eq!(who(&f), Some(2));
         f.live.halt();
     });
@@ -1086,7 +1091,10 @@ pub(crate) mod token {
     fn a_call_after_a_stop_is_refused_and_the_files_are_gone() {
         runtime().block_on(async {
             let f = fixture("stop", 0);
-            f.live.send("hi", true, Some((owner(1), role()))).unwrap();
+            // "slow", not "hi": the fake answers "hi" at once and the end of
+            // that turn unbinds the token, so the check below could lose the
+            // same race as the cut/bind test. A held turn keeps it bound.
+            f.live.send("slow", true, Some((owner(1), role()))).unwrap();
             assert_eq!(who(&f), Some(1));
             f.live.halt();
             assert_eq!(who(&f), None);
