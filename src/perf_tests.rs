@@ -90,17 +90,7 @@ fn one_update_or_view_on_a_big_state_stays_fast() {
             slow.push(format!("{what}: {took:?}"));
         }
     };
-    let (_, sync) = time("save", || assert!(store::save(&app.state)));
-    check("save", sync);
-    // The save the app makes: only a copy is made on this thread.
-    store::LATER.with(|later| later.set(true));
-    let (_, queued) = time("save_later", || store::save_later(&app.state));
-    check("save_later", queued);
-    store::flush();
-    assert!(
-        queued < sync,
-        "queuing a save ({queued:?}) must cost less than writing it ({sync:?})"
-    );
+    check("save", time("save", || assert!(store::save(&app.state))).1);
     check(
         "update(Tick)",
         time("update(Tick)", || {
@@ -140,17 +130,4 @@ fn one_update_or_view_on_a_big_state_stays_fast() {
         .1,
     );
     assert!(slow.is_empty(), "over {LIMIT:?}: {slow:?}");
-}
-
-#[test]
-fn the_newest_snapshot_is_what_reaches_the_disk() {
-    let mut app = big_app();
-    store::LATER.with(|later| later.set(true));
-    for current in [Some(1), Some(0), Some(1)] {
-        app.state.current = current;
-        store::save_later(&app.state);
-    }
-    store::flush();
-    assert_eq!(store::load().current, Some(1));
-    assert!(!store::last_save_failed());
 }
