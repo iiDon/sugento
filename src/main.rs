@@ -6748,20 +6748,24 @@ impl App {
                     changed.push(pi);
                 }
                 add_repo::Event::Created {
-                    project: pi,
+                    project: key,
                     chief,
                     request,
                     auto,
                     path,
                     result,
                 } => {
-                    if self.state.projects.get(pi).is_none() {
+                    // The project is found by its key: the list may have
+                    // changed while the folder was being made.
+                    let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
+                        self.release_github(&request, auto);
                         continue;
-                    }
+                    };
                     let made = result.and_then(|print| {
                         self.repo_created(pi, chief, &request, auto, path, print)
                     });
                     if let Err(why) = made {
+                        self.release_github(&request, auto);
                         self.tell_repo_refused(pi, chief, &why);
                     }
                     changed.push(pi);
@@ -6828,6 +6832,14 @@ impl App {
         Task::batch(changed.into_iter().map(|pi| self.after_change(pi)))
     }
 
+    /// Gives back the GitHub slot `create_repo` took, when the repo was not made.
+    fn release_github(&mut self, request: &add_repo::Request, auto: bool) {
+        if request.github {
+            self.github_running = self.github_running.saturating_sub(1);
+            self.github_auto = self.github_auto.saturating_sub(u8::from(auto));
+        }
+    }
+
     /// Tells the orchestrator a repo request was refused and wakes it.
     fn tell_repo_refused(&mut self, pi: usize, chief: AgentId, why: &str) {
         let project = &mut self.state.projects[pi];
@@ -6850,6 +6862,14 @@ impl App {
         let project = &self.state.projects[pi];
         // Checked again: things may have changed while the user decided.
         let path = plan_repo(project, request)?;
+        // The GitHub slot is taken now, not when the folder is ready: a
+        // second request must see it at once (given back if the work fails).
+        let key = project.key;
+        if request.github {
+            self.github_running += 1;
+            self.github_auto += u8::from(auto);
+        }
+        let project = &self.state.projects[pi];
         let (name, events, request) = (
             project.name.clone(),
             self.repo_events.0.clone(),
@@ -6858,7 +6878,7 @@ impl App {
         std::thread::spawn(move || {
             let result = add_repo::create(&path, &name);
             let _ = events.send(add_repo::Event::Created {
-                project: pi,
+                project: key,
                 chief,
                 request,
                 auto,
@@ -6887,8 +6907,6 @@ impl App {
         let remote = if request.github {
             // Off this thread, so a slow network never freezes the app. The
             // local repo stays whatever GitHub says.
-            self.github_running += 1;
-            self.github_auto += u8::from(auto);
             let (gh, push) = (self.gh.clone(), self.push.clone());
             let (events, folder) = (self.repo_events.0.clone(), path.clone());
             let lead = lead.clone();
@@ -7708,6 +7726,8 @@ fn pin_repos(state: &mut State) -> Vec<PathBuf> {
     for project in &mut state.projects {
         for repo in &mut project.repos {
             if repo.github.is_none() {
+                // Refused until the first look is back.
+                safe_git::pin(&repo.path, None);
                 unrecorded.push(repo.path.clone());
             } else {
                 safe_git::pin(
@@ -8569,6 +8589,15 @@ pub(crate) mod tests {
                 .iter()
                 .all(|r| r.github.is_none())
         );
+        // Until the look is back, both folders are pinned to none: `gh` is refused.
+        for folder in [&with, &without] {
+            let command = safe_git::gh(folder);
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, ["--sugento-refused-no-recorded-github-repo"]);
+        }
         let found = look_origins(vec![with.clone(), without.clone()]);
         assert!(app.origins_known(found));
         app.save();
@@ -12065,6 +12094,59 @@ pub(crate) mod tests {
             assert_eq!(calls.lock().unwrap().len(), 1);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn three_github_requests_in_one_reply_make_one_with_a_limit_of_one() {
+        let (mut app, root, chief) = repo_app("gh-three", model::Mode::Autopilot);
+        let (gh, _calls) = fake_gh(Ok(String::new()));
+        app.gh = gh;
+        app.push = ok_push();
+        app.state.projects[0].agent_mut(chief).unwrap().busy = true;
+        let items: Vec<String> = ["ra", "rb", "rc"]
+            .iter()
+            .map(|n| format!("{{\"do\":\"add_repo\",\"name\":\"{n}\",\"github\":\"private\"}}"))
+            .collect();
+        let block = format!("```sugento\n[{}]\n```", items.join(","));
+        let (found, errors) = actions::parse(&block);
+        assert!(errors.is_empty());
+        let _ = app.apply_actions(0, chief, found);
+        // The slot is taken at once, before any folder is ready.
+        assert_eq!((app.github_running, app.github_auto), (1, 1));
+        pump(&mut app, |app| app.github_running == 0);
+        let made = ["ra", "rb", "rc"]
+            .iter()
+            .filter(|n| root.join(n).join(".git").is_dir())
+            .count();
+        assert_eq!(made, 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_made_after_its_project_moved_lands_in_the_right_project() {
+        let (mut app, root, chief) = repo_app("moved", model::Mode::Autopilot);
+        app.state.projects[0].agent_mut(chief).unwrap().busy = true;
+        let key = app.state.projects[0].key;
+        ask_for_repo(&mut app, chief);
+        // Another project in front, before the folder is taken in.
+        let mut other = demo::state().projects.remove(0);
+        other.key = key + 1;
+        let others = other.repos.len();
+        app.state.projects.insert(0, other);
+        pump(&mut app, |app| {
+            app.state.projects[1].resolve("lead:admin").is_some()
+        });
+        assert!(app.state.projects[0].resolve("lead:admin").is_none());
+        assert_eq!(app.state.projects[0].repos.len(), others);
+        // A project gone meanwhile: nothing lands anywhere.
+        let (mut app2, root2, chief2) = repo_app("gone", model::Mode::Autopilot);
+        ask_for_repo(&mut app2, chief2);
+        app2.state.projects.clear();
+        let _ = app2.take_repo_events();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = app2.take_repo_events();
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
     }
 
     #[test]

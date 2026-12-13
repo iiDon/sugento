@@ -54,7 +54,8 @@ pub enum Event {
     /// The new folder and its git repo are made (or not): the number is the
     /// folder's fingerprint.
     Created {
-        project: usize,
+        /// The project's `key`, not its place in the list.
+        project: u64,
         chief: AgentId,
         request: Request,
         auto: bool,
