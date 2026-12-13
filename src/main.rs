@@ -10288,6 +10288,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_worker_waits_for_a_slow_lfs_answer_without_holding_the_window() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0]
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Worker { .. }))
+            .unwrap()
+            .id;
+        let Role::Worker { repo, .. } = app.state.projects[0].agent(worker).unwrap().role else {
+            panic!("not a worker");
+        };
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-pump-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        app.state.projects[0].repos[repo].path = dir.clone();
+        let agent = app.state.projects[0].agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        app.demo = false;
+        // Git takes 600 ms here.
+        prompts::LFS_SLOW.lock().unwrap().push((dir.clone(), 600));
+        app.state.projects[0].deliver(worker, "lead", "go");
+        let started = std::time::Instant::now();
+        let _ = app.pump(0, None);
+        let _ = app.pump(0, None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(!app.turns.contains_key(&(0, worker)), "started too early");
+        assert!(
+            !app.state.projects[0]
+                .agent(worker)
+                .unwrap()
+                .inbox
+                .is_empty()
+        );
+        // The answer arrives (this is what the background task does).
+        assert!(prompts::lfs_scan(&dir));
+        let _ = app.update(Message::LfsKnown);
+        assert!(app.turns.contains_key(&(0, worker)), "did not start");
+        let turn = app.last_turn;
+        let _ = app.update(Message::LfsKnown);
+        assert_eq!(app.last_turn, turn, "started twice");
+        let _ = app.update(Message::Stop(worker));
+        let ending = app.ending_of(0, worker);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pump_does_not_restart_what_the_user_stopped() {
         let mut app = test_app();
         app.demo = true;
