@@ -8,6 +8,7 @@
 mod actions;
 mod add_repo;
 mod board;
+mod build_clean;
 mod card_design;
 mod card_tools;
 mod chatlog;
@@ -675,6 +676,12 @@ pub struct Settings {
     pub seed_typed: BTreeMap<usize, String>,
     /// The reset button was pressed once; the next press resets.
     pub confirm_reset: bool,
+    /// Bytes the worker build folders hold; None until counted.
+    pub build_bytes: Option<u64>,
+    /// 'Free now' was pressed once; the next press frees.
+    pub confirm_free: bool,
+    /// What the last 'Free now' did.
+    pub free_note: String,
     /// Which page of the settings is open.
     pub page: usize,
 }
@@ -983,6 +990,12 @@ pub enum Message {
     /// A folder was dealt with, for the card with this title: `Some(reason)`
     /// when it was kept.
     FolderTidied(usize, u64, String, PathBuf, Option<String>),
+    /// Bytes the worker build folders hold (counted in the background).
+    BuildUsage(u64),
+    /// The 'Free now' button.
+    FreeBuild,
+    /// Bytes freed by 'Free now', and why a folder was not cleaned.
+    BuildFreed(u64, Option<String>),
     /// The folder of a card whose pull request merged was looked at.
     MergedChecked(usize, u64, Box<Merged>),
     /// Cancel a task: the first click asks, the second one does it.
@@ -998,6 +1011,9 @@ pub struct Quoted {
     thread: model::Thread,
     words: String,
 }
+
+/// Repo path, worker folder, seed off, seed folder names.
+type BuildJob = (PathBuf, PathBuf, bool, Vec<String>);
 
 pub struct App {
     pub state: State,
@@ -1769,6 +1785,9 @@ impl App {
             column_names: BTreeMap::new(),
             seed_typed: BTreeMap::new(),
             confirm_reset: false,
+            build_bytes: None,
+            confirm_free: false,
+            free_note: String::new(),
             page: 0,
         };
         change(&mut settings);
@@ -3492,9 +3511,12 @@ impl App {
                     column_names: BTreeMap::new(),
                     seed_typed: BTreeMap::new(),
                     confirm_reset: false,
+                    build_bytes: None,
+                    confirm_free: false,
+                    free_note: String::new(),
                     page: 0,
                 });
-                Task::none()
+                self.count_build_folders()
             }
             Message::CloseSettings => {
                 self.settings = None;
@@ -4179,6 +4201,11 @@ impl App {
                     .repos
                     .get(card.repo)
                     .map(|repo| repo.path.clone());
+                let (seed_off, seed_list) = self.state.projects[pi]
+                    .repos
+                    .get(card.repo)
+                    .map(|r| (r.seed_off, r.seed_folders.clone()))
+                    .unwrap_or_default();
                 let mut tasks = vec![self.after_change(pi)];
                 if let Some(repo) = repo.filter(|_| !self.demo) {
                     let tidy = Tidy {
@@ -4189,6 +4216,8 @@ impl App {
                         why: TidyWhy::UserCancel,
                         pr: None,
                         seed_running: false,
+                        seed_off,
+                        seed_list,
                     };
                     tasks.push(self.start_tidy(pi, card.worker, card_id, tidy));
                 }
@@ -4271,6 +4300,32 @@ impl App {
                 }
                 self.after_change(pi)
             }
+            Message::BuildUsage(bytes) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.build_bytes = Some(bytes);
+                }
+                Task::none()
+            }
+            Message::FreeBuild => {
+                let Some(settings) = &mut self.settings else {
+                    return Task::none();
+                };
+                if !std::mem::replace(&mut settings.confirm_free, true) {
+                    return Task::none();
+                }
+                settings.confirm_free = false;
+                settings.free_note = "Freeing…".to_owned();
+                self.free_build_now()
+            }
+            Message::BuildFreed(bytes, why) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.free_note = match why {
+                        Some(why) => format!("Freed {} MB. Not all: {why}", bytes >> 20),
+                        None => format!("Freed {} MB.", bytes >> 20),
+                    };
+                }
+                self.count_build_folders()
+            }
             Message::RemoveChecked(pi, card_id, has_work) => {
                 if !has_work {
                     return self.dismiss(pi, card_id);
@@ -4296,6 +4351,94 @@ impl App {
             }
             Message::MergedChecked(pi, card_id, found) => self.on_merged(pi, card_id, *found),
         }
+    }
+
+    // see `BuildJob`
+    /// Worker folders of ended cards in the open project whose build output
+    /// may go now: no turn, no seed copy, no live card shares the folder.
+    fn ended_build_folders(&self, pi: usize) -> Vec<BuildJob> {
+        let Some(project) = self.state.projects.get(pi) else {
+            return Vec::new();
+        };
+        let mut found: Vec<BuildJob> = Vec::new();
+        for card in &project.cards {
+            let ended = card.merged || card.marks.ended.is_some();
+            let busy = project.agent(card.worker).is_some_and(|a| a.busy || a.in_flight);
+            let shared = project.cards.iter().any(|c| {
+                c.id != card.id
+                    && c.worktree == card.worktree
+                    && !c.merged
+                    && c.marks.ended.is_none()
+            });
+            let Some(repo) = project.repos.get(card.repo) else {
+                continue;
+            };
+            if !ended
+                || busy
+                || shared
+                || self.tidying.contains(&card.worktree)
+                || seed::running(&card.worktree)
+                || found.iter().any(|f| f.1 == card.worktree)
+            {
+                continue;
+            }
+            found.push((repo.path.clone(), card.worktree.clone(), repo.seed_off, repo.seed_folders.clone()));
+        }
+        found
+    }
+
+    /// Counts the worker build folders in the background (not per redraw).
+    fn count_build_folders(&self) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let Some(project) = self.state.projects.get(pi) else {
+            return Task::none();
+        };
+        let mut list: Vec<BuildJob> = Vec::new();
+        for card in &project.cards {
+            if let Some(repo) = project.repos.get(card.repo)
+                && !list.iter().any(|l| l.1 == card.worktree)
+            {
+                list.push((repo.path.clone(), card.worktree.clone(), repo.seed_off, repo.seed_folders.clone()));
+            }
+        }
+        if self.demo || list.is_empty() {
+            return Task::none();
+        }
+        Task::future(async move {
+            let bytes = tokio::task::spawn_blocking(move || build_clean::usage(&list)).await;
+            Message::BuildUsage(bytes.unwrap_or(0))
+        })
+    }
+
+    /// 'Free now': the same checked removal, for ended cards only.
+    fn free_build_now(&self) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        if self.demo {
+            return Task::none();
+        }
+        let list = self.ended_build_folders(pi);
+        Task::future(async move {
+            let done = tokio::task::spawn_blocking(move || {
+                let (mut freed, mut why) = (0, Vec::new());
+                for (repo, tree, off, names) in list {
+                    let folders = seed::folders_from(&repo, off, &names);
+                    match build_clean::clean(&repo, &tree, &folders) {
+                        Ok(n) => freed += n,
+                        Err(e) => why.push(e),
+                    }
+                }
+                (freed, (!why.is_empty()).then(|| why.join("; ")))
+            })
+            .await;
+            match done {
+                Ok((freed, why)) => Message::BuildFreed(freed, why),
+                Err(_) => Message::BuildFreed(0, Some("the check failed".into())),
+            }
+        })
     }
 
     fn edit_settings(&mut self, change: impl FnOnce(&mut Settings)) -> Task<Message> {
@@ -6501,6 +6644,8 @@ impl App {
                             why: TidyWhy::Cancelled,
                             pr: None,
                             seed_running: false,
+                            seed_off: project.repos.get(found.repo)?.seed_off,
+                            seed_list: project.repos.get(found.repo)?.seed_folders.clone(),
                         })
                     })
                     .flatten();
@@ -7334,6 +7479,8 @@ impl App {
                     why: TidyWhy::Merged,
                     pr: Some(number),
                     seed_running: false,
+                    seed_off: repo.seed_off,
+                    seed_list: repo.seed_folders.clone(),
                 });
                 self.ship_card(pi, card_id);
                 if let Some(tidy) = tidy {
@@ -7499,6 +7646,10 @@ pub struct Tidy {
     pr: Option<u64>,
     /// A seed copy into the folder had not stopped when the wait ended.
     seed_running: bool,
+    /// The repo's seed settings (see `seed::folders_from`); the list itself is
+    /// made on the thread that cleans, as it looks at the disk.
+    seed_off: bool,
+    seed_list: Vec<String>,
 }
 
 /// Checks and removes the folder of `tidy`; `Some(reason)` when it was kept.
@@ -7507,7 +7658,16 @@ fn tidy_now(tidy: &Tidy) -> Option<String> {
     if tidy.seed_running {
         return Some("kept: seed copy still running".to_owned());
     }
-    keep::remove_if_clean(&tidy.repo, &tidy.worktree, &tidy.branch, tidy.pr).err()
+    let kept = keep::remove_if_clean(&tidy.repo, &tidy.worktree, &tidy.branch, tidy.pr).err()?;
+    // The folder stays, but its ignored build output goes.
+    match build_clean::clean(
+        &tidy.repo,
+        &tidy.worktree,
+        &seed::folders_from(&tidy.repo, tidy.seed_off, &tidy.seed_list),
+    ) {
+        Ok(_) => Some(kept),
+        Err(why) => Some(format!("{kept}; build output kept: {why}")),
+    }
 }
 
 impl Tidy {
@@ -9386,6 +9546,8 @@ pub(crate) mod tests {
             why,
             pr: None,
             seed_running: false,
+            seed_off: false,
+            seed_list: vec!["target".into()],
         };
         let cancelled = tidy(TidyWhy::Cancelled);
         // Not ended: nothing asked for it.
@@ -9467,6 +9629,8 @@ pub(crate) mod tests {
             why: TidyWhy::Cancelled,
             pr: None,
             seed_running: true,
+            seed_off: true,
+            seed_list: vec![],
         };
         assert_eq!(
             tidy_now(&tidy),

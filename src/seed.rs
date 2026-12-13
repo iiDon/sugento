@@ -69,11 +69,16 @@ pub fn allow_workers(opted_in: bool, full_access: bool) -> bool {
 /// The folders to copy for `repo`: its own list, plus `target` when the repo
 /// has a `Cargo.toml`, unless the user switched seeding off for this repo.
 pub fn folders_for(repo: &Repo) -> Vec<String> {
-    if repo.seed_off {
+    folders_from(&repo.path, repo.seed_off, &repo.seed_folders)
+}
+
+/// Same, from the parts of a repo (touches the disk: not on the window thread).
+pub fn folders_from(path: &Path, seed_off: bool, seed_folders: &[String]) -> Vec<String> {
+    if seed_off {
         return Vec::new();
     }
-    let mut list = repo.seed_folders.clone();
-    if repo.path.join("Cargo.toml").is_file() && !list.iter().any(|f| f == "target") {
+    let mut list = seed_folders.to_vec();
+    if path.join("Cargo.toml").is_file() && !list.iter().any(|f| f == "target") {
         list.push("target".to_owned());
     }
     list
@@ -755,6 +760,13 @@ static ACTIVE: Mutex<Vec<(PathBuf, Arc<Active>)>> = Mutex::new(Vec::new());
 
 fn active_list() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Arc<Active>)>> {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Does a seed copy into `worktree` run now?
+pub fn running(worktree: &Path) -> bool {
+    active_list()
+        .iter()
+        .any(|(path, a)| path == worktree && !a.finished.load(Ordering::Relaxed))
 }
 
 /// Notes that `worktree` is about to be seeded, so a later `cancel_and_wait`

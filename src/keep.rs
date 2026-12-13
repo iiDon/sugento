@@ -102,7 +102,7 @@ thread_local! {
     static REAL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     git_with(folder, args, &[])
 }
 
@@ -393,7 +393,7 @@ fn count(n: u64, one: &str, many: &str) -> String {
 
 /// Is this folder directly inside the `.sugento-worktrees` folder next to the
 /// repo, and a real folder (not a link)? Nothing else is ever removed.
-fn in_worktrees(repo: &Path, worktree: &Path) -> bool {
+pub(crate) fn in_worktrees(repo: &Path, worktree: &Path) -> bool {
     let Some(root) = repo
         .parent()
         .map(|dir| dir.join(".sugento-worktrees"))

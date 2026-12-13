@@ -5718,6 +5718,25 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             .style(ghost(true))
             .on_press(Message::LanesReset),
     );
+    let used = match settings.build_bytes {
+        Some(b) => format!("Worker build folders use {:.1} GB", b as f64 / (1u64 << 30) as f64),
+        None => "Counting worker build folders…".to_owned(),
+    };
+    let free_label = if settings.confirm_free {
+        "Click again: build folders of ended tasks are deleted"
+    } else {
+        "Free now"
+    };
+    lanes = lanes.push(text(used).size(13).color(MUTED));
+    lanes = lanes.push(
+        button(labeled(Icon::Refresh, free_label, MUTED))
+            .padding([7, 12])
+            .style(ghost(true))
+            .on_press(Message::FreeBuild),
+    );
+    if !settings.free_note.is_empty() {
+        lanes = lanes.push(text(settings.free_note.clone()).size(13).color(MUTED));
+    }
 
     let delete_label = if settings.confirm_delete {
         "Click again to remove"
