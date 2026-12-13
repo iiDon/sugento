@@ -11957,7 +11957,9 @@ pub(crate) mod tests {
             let _ = app.apply_actions(0, chief, github_block(""));
             pump(&mut app, |app| added_lead(app).is_some());
             assert!(root.join("admin").join(".git").is_dir());
-            pump(&mut app, |app| added_lead(app).is_some() && app.github_running == 0);
+            pump(&mut app, |app| {
+                added_lead(app).is_some() && app.github_running == 0
+            });
             assert_eq!(app.github_auto, 1);
             let calls = calls.lock().unwrap();
             // The owner is read first, then the repo is made.
@@ -12063,7 +12065,9 @@ pub(crate) mod tests {
         });
         app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
-        pump(&mut app, |app| added_lead(app).is_some() && app.github_running == 0);
+        pump(&mut app, |app| {
+            added_lead(app).is_some() && app.github_running == 0
+        });
         // Only the owner was asked; the local repo stays.
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert!(added_lead(&app).is_some());
