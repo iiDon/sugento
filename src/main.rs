@@ -804,6 +804,8 @@ pub enum Message {
     /// Undo of a repo, again once its stopped lead is gone, in project `.0`.
     /// The project is named by its key: its index may have changed.
     UndoAfter(u64, AgentId),
+    /// Finished repo folders an earlier run left unrecorded, found at start.
+    HalfMade(Vec<add_repo::Pending>),
     /// The folder picked for a repo (project, repo).
     FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
@@ -1598,9 +1600,14 @@ impl App {
         }
         app.sync_texts();
         let origins = origin_task(unrecorded);
+        let half_made = if demo {
+            Task::none()
+        } else {
+            recover_task(&app.state)
+        };
         (
             app,
-            Task::batch([serving, recovered, start, check, origins]),
+            Task::batch([serving, recovered, start, check, origins, half_made]),
         )
     }
 
@@ -3807,6 +3814,14 @@ impl App {
             },
             Message::ChangeFolder(repo) => self.pick_folder_for(repo),
             Message::UndoRepo(lead) => self.undo_repo(lead),
+            Message::HalfMade(found) => {
+                let changed = adopt_recovered(&mut self.state, found);
+                if changed.is_empty() {
+                    return Task::none();
+                }
+                self.save();
+                Task::batch(changed.into_iter().map(|pi| self.after_change(pi)))
+            }
             Message::UndoAfter(key, lead) => {
                 // The project may have been deleted meanwhile.
                 let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
@@ -6831,6 +6846,11 @@ impl App {
                     path,
                     result,
                 } => {
+                    // Handled now (adopted or not): no start has to look again.
+                    if let Some(dir) = store::folder() {
+                        let path = path.clone();
+                        std::thread::spawn(move || add_repo::clear_pending(&dir, &path));
+                    }
                     // The project is found by its key: the list may have
                     // changed while the folder was being made.
                     let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
@@ -6847,7 +6867,7 @@ impl App {
                     changed.push(pi);
                 }
                 add_repo::Event::Published {
-                    project: pi,
+                    project: key,
                     chief,
                     lead,
                     name,
@@ -6855,6 +6875,10 @@ impl App {
                     result,
                 } => {
                     self.github_running = self.github_running.saturating_sub(1);
+                    // By key: the list may have changed while GitHub worked.
+                    let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
+                        continue;
+                    };
                     if let (Ok(()), Some(owner)) = (&result, &account) {
                         self.record_github(pi, &lead, &format!("{owner}/{name}"));
                     }
@@ -6951,8 +6975,31 @@ impl App {
             self.repo_events.0.clone(),
             request.clone(),
         );
+        // Written before the folder exists, so a close in the middle is found
+        // at the next start (`recover_repos`).
+        let dir = store::folder();
         std::thread::spawn(move || {
+            let mut pending = add_repo::Pending {
+                project: key,
+                name: name.clone(),
+                repo: request.name.clone(),
+                path: path.clone(),
+                print: None,
+                run: std::process::id(),
+            };
+            if let Some(dir) = &dir {
+                add_repo::note_pending(dir, pending.clone());
+            }
             let result = add_repo::create(&path, &name);
+            if let Some(dir) = &dir {
+                match &result {
+                    Ok(print) => {
+                        pending.print = Some(*print);
+                        add_repo::note_pending(dir, pending);
+                    }
+                    Err(_) => add_repo::clear_pending(dir, &path),
+                }
+            }
             let _ = events.send(add_repo::Event::Created {
                 project: key,
                 chief,
@@ -6976,6 +7023,15 @@ impl App {
         print: u64,
     ) -> Result<(), String> {
         let project = &mut self.state.projects[pi];
+        // A folder the project already has (the start-up recovery may have
+        // adopted it first) is never added twice.
+        if project.repos.iter().any(|r| r.path == path) {
+            return Err(format!(
+                "{} is already a repo of this project.",
+                path.display()
+            ));
+        }
+        let key = project.key;
         let name = request.name.clone();
         // Just made: it has no origin, so no look at git is needed.
         let (id, lead) = attach_repo(project, name.clone(), path.clone(), Some(String::new()));
@@ -6999,7 +7055,7 @@ impl App {
                     Err(why) => Err(format!("the GitHub account could not be read: {why}")),
                 };
                 let _ = events.send(add_repo::Event::Published {
-                    project: pi,
+                    project: key,
                     chief,
                     lead,
                     name,
@@ -7951,6 +8007,46 @@ impl App {
             safe_git::pin(&repo.path, repo.github.clone());
         }
     }
+}
+
+/// At start: settles folders an earlier run was making when it closed, on a
+/// background thread (it reads files). The finished ones come back as
+/// `Message::HalfMade`. Nothing is deleted.
+fn recover_task(state: &model::State) -> Task<Message> {
+    let Some(dir) = store::folder() else {
+        return Task::none();
+    };
+    let parents: Vec<(u64, PathBuf)> = state
+        .projects
+        .iter()
+        .filter_map(|p| Some((p.key, p.repos.first()?.path.parent()?.to_path_buf())))
+        .collect();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || add_repo::recover(&dir, &parents))
+                .await
+                .unwrap_or_default()
+        },
+        Message::HalfMade,
+    )
+}
+
+/// A finished folder found at start becomes a repo of its project (a local
+/// one, no GitHub). Gives back the projects that changed.
+fn adopt_recovered(state: &mut model::State, found: Vec<add_repo::Pending>) -> Vec<usize> {
+    let mut changed = Vec::new();
+    for pending in found {
+        let Some(pi) = state.projects.iter().position(|p| p.key == pending.project) else {
+            continue;
+        };
+        let project = &mut state.projects[pi];
+        if project.repos.iter().any(|r| r.path == pending.path) {
+            continue;
+        }
+        attach_repo(project, pending.repo, pending.path, Some(String::new()));
+        changed.push(pi);
+    }
+    changed
 }
 
 /// The folder an `add_repo` request would create, if it is allowed.
@@ -12335,6 +12431,107 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_publish_result_for_a_removed_project_is_saved_nowhere() {
+        let (mut app, root, chief) = repo_app("gh-gone", model::Mode::Autopilot);
+        let mut other = app.state.projects[0].clone();
+        other.key = app.state.projects[0].key.wrapping_add(1000);
+        let gone = app.state.projects[0].key;
+        for project in &mut app
+            .state
+            .projects
+            .iter_mut()
+            .chain(std::iter::once(&mut other))
+        {
+            attach_repo(
+                project,
+                "admin".to_owned(),
+                root.join("admin"),
+                Some(String::new()),
+            );
+        }
+        // The project is removed while its publish is in flight; another
+        // project (with an `admin` lead too) now sits at its old place.
+        app.state.projects = vec![other];
+        app.github_running = 1;
+        app.repo_events
+            .0
+            .send(add_repo::Event::Published {
+                project: gone,
+                chief,
+                lead: "lead:admin".to_owned(),
+                name: "admin".to_owned(),
+                account: Some("octo".to_owned()),
+                result: Ok(()),
+            })
+            .unwrap();
+        let _ = app.take_repo_events();
+        assert_eq!(app.github_running, 0);
+        assert!(
+            app.state.projects[0]
+                .repos
+                .iter()
+                .all(|r| r.github != Some("octo/admin".to_owned()))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_finished_when_the_app_closed_is_adopted_at_start() {
+        let (mut app, root, _chief) = repo_app("adopt", model::Mode::Autopilot);
+        let dir = store::folder().unwrap();
+        let path = root.join("late");
+        let project = app.state.projects[0].name.clone();
+        let print = add_repo::create(&path, &project).unwrap();
+        add_repo::note_pending(
+            &dir,
+            add_repo::Pending {
+                project: app.state.projects[0].key,
+                name: project,
+                repo: "late".to_owned(),
+                path: path.clone(),
+                print: Some(print),
+                run: 0,
+            },
+        );
+        let parents = vec![(app.state.projects[0].key, root.clone())];
+        let found = add_repo::recover(&dir, &parents);
+        let mut state = std::mem::take(&mut app.state);
+        let before = state.projects[0].repos.len();
+        assert_eq!(adopt_recovered(&mut state, found.clone()), vec![0]);
+        assert_eq!(state.projects[0].repos.len(), before + 1);
+        assert_eq!(state.projects[0].repos.last().unwrap().path, path);
+        // Settled: nothing more is found, and a repeat adds nothing.
+        assert!(add_repo::recover(&dir, &parents).is_empty());
+        assert!(adopt_recovered(&mut state, found).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_already_adopted_is_not_added_twice() {
+        let (mut app, root, chief) = repo_app("twice", model::Mode::Autopilot);
+        let path = root.join("admin");
+        let print = add_repo::create(&path, "P").unwrap();
+        let before = app.state.projects[0].repos.len();
+        attach_repo(
+            &mut app.state.projects[0],
+            "admin".to_owned(),
+            path.clone(),
+            Some(String::new()),
+        );
+        let made = app.repo_created(
+            0,
+            chief,
+            &add_repo::tests::request("admin"),
+            false,
+            path,
+            print,
+        );
+        assert!(made.is_err());
+        assert_eq!(app.state.projects[0].repos.len(), before + 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn one_publish_ending_does_not_free_the_other() {
         let (mut app, root, chief) = repo_app("gh-two", model::Mode::Autopilot);
         app.github_running = 2;
@@ -12342,7 +12539,7 @@ pub(crate) mod tests {
             app.repo_events
                 .0
                 .send(add_repo::Event::Published {
-                    project: 0,
+                    project: app.state.projects[0].key,
                     chief,
                     lead: "lead:admin".to_owned(),
                     name: "admin".to_owned(),
@@ -12366,7 +12563,7 @@ pub(crate) mod tests {
         app.repo_events
             .0
             .send(add_repo::Event::Published {
-                project: 0,
+                project: app.state.projects[0].key,
                 chief,
                 lead: "lead:admin".to_owned(),
                 name: "admin".to_owned(),
