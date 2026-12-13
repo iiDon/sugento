@@ -71,3 +71,5 @@ strip = "symbols"
 iced_test = "=0.14.0"
 iced_runtime = "=0.14.0"
 png = "0.18"
+# A socket that is bound but never listening: a port that refuses for sure.
+socket2 = "0.6"
