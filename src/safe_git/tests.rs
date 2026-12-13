@@ -1529,7 +1529,7 @@ fn include_targets_are_resolved_from_the_file_that_names_them() {
 #[test]
 fn nothing_but_the_readme_is_staged_by_the_app() {
     // (file, text, how many times)
-    let allowed: [(&str, &str, usize); 9] = [
+    let allowed: [(&str, &str, usize); 11] = [
         ("add_repo.rs", "[\"add\",\"README.md\"]", 1),
         ("github.rs", "\"worktree\",\"add\"", 2),
         ("keep.rs", "\"remote\",\"add\"", 1),
@@ -1539,6 +1539,8 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
         ("keep.rs", "[\"add\",\"big.bin\"]", 1), // a test fixture
         ("keep.rs", "[\"add\",\"real.bin\"]", 1), // a test fixture
         ("prompts.rs", "[\"add\",\"-A\"]", 1),  // a test fixture
+        ("build_clean.rs", "[\"add\",\".\"]", 1), // a test fixture
+        ("build_clean.rs", "\"worktree\",\"add\"", 1), // a test fixture
     ];
     fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
