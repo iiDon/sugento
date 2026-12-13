@@ -2455,7 +2455,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         } else {
             (room_w / needed).min(room_h / tall).min(1.0)
         };
-        app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.5, 2.0));
+        app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.2, 2.0));
         let share = (width - (boards_count - 1.0) * GAP) / boards_count;
         // A board is as wide as its columns need at least, and stops growing
         // once they are wide enough.
@@ -2464,7 +2464,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let width = boards_count * board_width + (boards_count - 1.0) * GAP;
         // Lanes take the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
-        let room = size.height / z(1.0) - 2.0 * PAD - map::HEIGHT - 6.0;
+        let room = (size.height - 2.0 * PAD) / z(1.0) - map::HEIGHT - 6.0;
         let lane_h = room.floor().max(MIN_LANE_H);
         let boards = Row::with_children(
             shown
@@ -2490,6 +2490,14 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // some empty room, so the view can be dragged freely, but not far.
         let spare = ((size.width - 2.0 * PAD - z(width)) / 2.0).max(0.0);
         let (slack_x, slack_y) = crate::SLACK;
+        // How far the view can scroll, and where the boards lie in it.
+        app.board_max_x
+            .set((2.0 * (PAD + slack_x + spare) + z(width) - size.width).max(0.0));
+        app.board_rows.set((
+            PAD + slack_y,
+            PAD + slack_y + z(map::HEIGHT + 6.0 + lane_h),
+            size.height,
+        ));
         let content = edge_fades(app, stack![content, effects].into());
         let boards = scrollable(container(content).padding(Padding {
             top: PAD + slack_y,
@@ -3149,6 +3157,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill)
         .height(Fill);
         let content = stack![lanes, effects].width(wide).height(Fill);
+        app.board_max_x.set((wide - size.width).max(0.0));
         let boards = scrollable(edge_fades(app, content.into()))
             .id(BOARD)
             .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
