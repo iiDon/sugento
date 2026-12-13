@@ -25,7 +25,9 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
 /// present, not a link, inside the folder, ignored by git and with nothing
 /// tracked in them. A refused name gives `Err` with the reason.
 fn checked(repo: &Path, worktree: &Path, folders: &[String]) -> Result<Vec<PathBuf>, String> {
-    let root = worktree.canonicalize().map_err(|e| format!("folder: {e}"))?;
+    let root = worktree
+        .canonicalize()
+        .map_err(|e| format!("folder: {e}"))?;
     if repo.canonicalize().is_ok_and(|r| r == root) {
         return Err("it is the main checkout".to_owned());
     }
@@ -42,7 +44,10 @@ fn checked(repo: &Path, worktree: &Path, folders: &[String]) -> Result<Vec<PathB
         if is_link(&meta) || !meta.is_dir() {
             return Err(format!("{name:?} is a link or not a folder"));
         }
-        if !full.canonicalize().is_ok_and(|c| c.starts_with(&root) && c != root) {
+        if !full
+            .canonicalize()
+            .is_ok_and(|c| c.starts_with(&root) && c != root)
+        {
             return Err(format!("{name:?} is not inside the folder"));
         }
         let rel_text = rel.to_string_lossy().replace('\\', "/");
@@ -120,9 +125,7 @@ pub fn usage(worktrees: &[(PathBuf, PathBuf, bool, Vec<String>)]) -> u64 {
                 .into_iter()
                 .map(move |n| tree.join(n))
         })
-        .filter(|dir| {
-            std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m))
-        })
+        .filter(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m)))
         .map(|dir| size(&dir))
         .sum()
 }
@@ -151,7 +154,10 @@ mod tests {
         sh(&repo, &["commit", "-q", "-m", "one"]);
         let work = base.join(".sugento-worktrees").join("w1");
         std::fs::create_dir_all(work.parent().unwrap()).unwrap();
-        sh(&repo, &["worktree", "add", "-q", work.to_str().unwrap(), "-b", "w1"]);
+        sh(
+            &repo,
+            &["worktree", "add", "-q", work.to_str().unwrap(), "-b", "w1"],
+        );
         std::fs::create_dir_all(work.join("target/debug")).unwrap();
         std::fs::write(work.join("target/debug/big"), vec![0u8; 1000]).unwrap();
         std::fs::write(work.join("notes.txt"), "mine").unwrap();

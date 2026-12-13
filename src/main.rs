@@ -4363,7 +4363,9 @@ impl App {
         let mut found: Vec<BuildJob> = Vec::new();
         for card in &project.cards {
             let ended = card.merged || card.marks.ended.is_some();
-            let busy = project.agent(card.worker).is_some_and(|a| a.busy || a.in_flight);
+            let busy = project
+                .agent(card.worker)
+                .is_some_and(|a| a.busy || a.in_flight);
             let shared = project.cards.iter().any(|c| {
                 c.id != card.id
                     && c.worktree == card.worktree
@@ -4382,7 +4384,12 @@ impl App {
             {
                 continue;
             }
-            found.push((repo.path.clone(), card.worktree.clone(), repo.seed_off, repo.seed_folders.clone()));
+            found.push((
+                repo.path.clone(),
+                card.worktree.clone(),
+                repo.seed_off,
+                repo.seed_folders.clone(),
+            ));
         }
         found
     }
@@ -4400,7 +4407,12 @@ impl App {
             if let Some(repo) = project.repos.get(card.repo)
                 && !list.iter().any(|l| l.1 == card.worktree)
             {
-                list.push((repo.path.clone(), card.worktree.clone(), repo.seed_off, repo.seed_folders.clone()));
+                list.push((
+                    repo.path.clone(),
+                    card.worktree.clone(),
+                    repo.seed_off,
+                    repo.seed_folders.clone(),
+                ));
             }
         }
         if self.demo || list.is_empty() {
