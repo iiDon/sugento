@@ -328,7 +328,11 @@ fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
             other_leads.join(", ")
         )
     };
-    let lfs = if project.repos.get(repo).is_some_and(|r| uses_lfs(&r.path)) {
+    let known = project.repos.get(repo).map(|r| lfs_answer(&r.path));
+    let lfs = if known == Some(None) {
+        // The check took too long: say so instead of staying silent.
+        "This repo may use Git LFS (the app could not check in time). If a file looks like a short pointer file (it starts with `version https://git-lfs`), run `git lfs pull` in your folder before you read or change it.\n"
+    } else if known == Some(Some(true)) {
         "This repo uses Git LFS. The app's own git does not download LFS files, so they are pointer files in your folder until you run `git lfs pull` there; run it before you read or change them.\n"
     } else {
         ""
@@ -360,6 +364,7 @@ Extra action for you:\n\
 /// ahead of time is read here (see `lfs_claim` and `lfs_scan`): the git call
 /// behind it ran on the window thread once and froze the window when git was
 /// slow (#378). Unknown counts as no; a turn is not started before it is known.
+#[cfg(test)]
 fn uses_lfs(repo: &std::path::Path) -> bool {
     lfs_answer(repo).unwrap_or(false)
 }
@@ -681,11 +686,13 @@ mod tests {
         project.repos[repo].path = dir.clone();
         LFS_SLOW.lock().unwrap().push((dir.clone(), 50));
         LFS_LIMIT_TEST.lock().unwrap().push((dir.clone(), 1));
-        // The check has not ended and the limit is over: the first prompt has no LFS line.
+        // The check has not ended and the limit is over: the first prompt has the hedged line.
         assert!(lfs_claim(&dir));
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(lfs_ready(&dir));
-        assert!(!build(&project, &worker, "").contains("git lfs pull"));
+        let unsure = build(&project, &worker, "");
+        assert!(unsure.contains("may use Git LFS") && unsure.contains("git lfs pull"));
+        assert!(!unsure.contains("This repo uses Git LFS"));
         // The check ends later: the next prompt has it.
         assert!(lfs_scan(&dir));
         assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
