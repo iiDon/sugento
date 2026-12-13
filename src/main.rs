@@ -443,6 +443,7 @@ fn main() -> iced::Result {
         .antialiasing(true)
         .scale_factor(App::scale)
         .run();
+    store::flush();
     // Every end passes here, so the log says why even when nothing else did.
     if !demo {
         match &result {
@@ -1651,7 +1652,8 @@ impl App {
 
     fn save(&self) {
         if !self.demo {
-            self.save_failed.set(!store::save(&self.state));
+            store::save_later(&self.state);
+            self.save_failed.set(store::last_save_failed());
         }
     }
 
@@ -4075,6 +4077,7 @@ impl App {
             Message::Quit => {
                 store::log_exit("clean quit");
                 self.save();
+                store::flush();
                 self.halt_all();
                 exit_when_ended()
             }
