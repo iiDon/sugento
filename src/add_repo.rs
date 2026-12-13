@@ -402,6 +402,9 @@ pub struct Pending {
     /// The folder's fingerprint, once the folder and its commit are done.
     #[serde(default)]
     pub print: Option<u64>,
+    /// The app run that wrote it: a start only settles earlier runs' records.
+    #[serde(default)]
+    pub run: u32,
 }
 
 static PENDING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -452,7 +455,10 @@ pub fn clear_pending(dir: &Path, path: &Path) {
 /// in. Runs no program; it reads files, so it is for a background thread.
 pub fn recover(dir: &Path, parents: &[(u64, PathBuf)]) -> Vec<Pending> {
     let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let list = read_pending(dir);
+    // Records of this run belong to folders being made right now: they stay.
+    let (own, list): (Vec<_>, Vec<_>) = read_pending(dir)
+        .into_iter()
+        .partition(|p| p.run == std::process::id());
     if list.is_empty() {
         return Vec::new();
     }
@@ -474,7 +480,7 @@ pub fn recover(dir: &Path, parents: &[(u64, PathBuf)]) -> Vec<Pending> {
                 && fingerprint(&pending.path) == pending.print
         })
         .collect();
-    write_pending(dir, &[]);
+    write_pending(dir, &own);
     adopt
 }
 
@@ -559,7 +565,25 @@ pub(crate) mod tests {
             repo: name.to_owned(),
             path: root.join(name),
             print,
+            run: 0,
         }
+    }
+
+    #[test]
+    fn a_record_of_this_run_is_not_settled_at_start() {
+        let root = std::env::temp_dir().join(format!("sugento-pending3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data");
+        let path = root.join("now");
+        std::fs::create_dir_all(&root).unwrap();
+        let print = create(&path, "Proj").unwrap();
+        let mut record = pending(&root, "now", Some(print));
+        record.run = std::process::id();
+        note_pending(&dir, record.clone());
+        assert!(recover(&dir, &[(1, root.clone())]).is_empty());
+        // Still on file, for a start after a close in the middle.
+        assert_eq!(read_pending(&dir), vec![record]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

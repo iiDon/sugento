@@ -6911,6 +6911,7 @@ impl App {
                 repo: request.name.clone(),
                 path: path.clone(),
                 print: None,
+                run: std::process::id(),
             };
             if let Some(dir) = &dir {
                 add_repo::note_pending(dir, pending.clone());
@@ -6948,6 +6949,14 @@ impl App {
         print: u64,
     ) -> Result<(), String> {
         let project = &mut self.state.projects[pi];
+        // A folder the project already has (the start-up recovery may have
+        // adopted it first) is never added twice.
+        if project.repos.iter().any(|r| r.path == path) {
+            return Err(format!(
+                "{} is already a repo of this project.",
+                path.display()
+            ));
+        }
         let key = project.key;
         let name = request.name.clone();
         // Just made: it has no origin, so no look at git is needed.
@@ -12155,6 +12164,7 @@ pub(crate) mod tests {
                 repo: "late".to_owned(),
                 path: path.clone(),
                 print: Some(print),
+                run: 0,
             },
         );
         let parents = vec![(app.state.projects[0].key, root.clone())];
@@ -12167,6 +12177,31 @@ pub(crate) mod tests {
         // Settled: nothing more is found, and a repeat adds nothing.
         assert!(add_repo::recover(&dir, &parents).is_empty());
         assert!(adopt_recovered(&mut state, found).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_already_adopted_is_not_added_twice() {
+        let (mut app, root, chief) = repo_app("twice", model::Mode::Autopilot);
+        let path = root.join("admin");
+        let print = add_repo::create(&path, "P").unwrap();
+        let before = app.state.projects[0].repos.len();
+        attach_repo(
+            &mut app.state.projects[0],
+            "admin".to_owned(),
+            path.clone(),
+            Some(String::new()),
+        );
+        let made = app.repo_created(
+            0,
+            chief,
+            &add_repo::tests::request("admin"),
+            false,
+            path,
+            print,
+        );
+        assert!(made.is_err());
+        assert_eq!(app.state.projects[0].repos.len(), before + 1);
         let _ = std::fs::remove_dir_all(root);
     }
 
