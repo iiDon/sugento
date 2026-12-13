@@ -599,7 +599,15 @@ fn with_the_opt_in_the_newest_finished_worker_folder_is_used() {
         &repo,
         &["worktree", ADD, "-q", "-b", "w3", &busy.to_string_lossy()],
     );
+    // Busy for good: a time in the future always counts as "being written",
+    // however long the git calls above and below take on a loaded machine.
     put(&busy, "target/who.txt", "busy", 0);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(busy.join("target/who.txt"))
+        .unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(86_400))
+        .unwrap();
     let tree = root.0.join(".sugento-worktrees/w-fresh");
     fs::create_dir_all(&tree).unwrap();
     let all = places(&repo, true);

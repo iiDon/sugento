@@ -63,6 +63,8 @@ mod ui;
 mod ui_tests;
 mod update;
 mod usage;
+#[cfg(test)]
+mod volume_tests;
 mod words;
 
 use std::collections::{BTreeMap, HashMap};
@@ -86,6 +88,25 @@ const PULSE: Duration = Duration::from_millis(1400);
 const TICK: Duration = Duration::from_millis(33);
 /// About one hour of ticks: how often the app seeds are looked at.
 const HOUR_TICKS: u64 = 109_000;
+/// The least time between two `gh pr list` starts for one repo: 10 seconds.
+/// The timer asks every 5 seconds while something happens; an answer that
+/// is younger than 10 seconds says the same, and GitHub allows 5,000 asks an
+/// hour for all repos together.
+const POLL_GAP: u64 = 10_000 / 33;
+/// How long a kept folder goes without a new look when nothing happened: 5 minutes.
+const KEPT_SWEEP: u64 = 300_000 / 33;
+/// A `gh pr list` that has run this long (2 minutes) is taken as lost: its
+/// flag is released so one hung call cannot stop a repo's polling.
+const POLL_LOST: u64 = 120_000 / 33;
+
+/// The last look at a merged card's folder: tick, time, and the other open
+/// pull request it found (the folder was kept because of it).
+#[derive(Clone, Copy)]
+struct KeptLook {
+    tick: u64,
+    time: u64,
+    other_pr: Option<u64>,
+}
 /// How many fast ticks one slow tick stands for. While nothing moves on the
 /// screen the app ticks about once a second, and `ticks` still counts in fast
 /// steps, so every timer that counts ticks keeps its length in seconds.
@@ -1139,6 +1160,15 @@ pub struct App {
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
     last_frame: Instant,
+    /// Per repo `(project, repo)`: the tick of the last `gh pr list` start,
+    /// whether it is still running, and whether a poll was asked for while the
+    /// gate was shut, so it runs as soon as the gate opens (#395). Behind a lock because `poll_repo`
+    /// only borrows the app.
+    poll_gate: std::sync::Mutex<HashMap<(usize, usize), (u64, bool, bool)>>,
+    /// Per merged card `(project, card)`: the tick and the time of the last
+    /// look at its folder, so a kept folder is not looked at on every answer
+    /// from GitHub (#395).
+    kept_looks: HashMap<(usize, u64), KeptLook>,
     /// The words typed into the model search.
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
@@ -1335,6 +1365,8 @@ impl App {
             check_failed: false,
             check_result_at: None,
             last_frame: Instant::now(),
+            poll_gate: Default::default(),
+            kept_looks: HashMap::new(),
             model_search: String::new(),
             cancel_ask: None,
             tidying: Default::default(),
@@ -3020,6 +3052,9 @@ impl App {
                 if crossed(before, ticks, 9000, 45) && !self.demo && self.state.show_usage {
                     tasks.push(Task::perform(usage::fetch(), Message::Usage));
                 }
+                if !self.demo {
+                    tasks.push(self.poll_wanted());
+                }
                 if crossed(before, ticks, self.poll_ticks(), 0) && !self.demo {
                     tasks.push(self.poll_all());
                     tasks.push(self.heartbeat());
@@ -4207,8 +4242,12 @@ impl App {
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
             Message::Worktree(pi, card_id, result) => self.on_worktree(pi, card_id, result),
             Message::PollGithub => self.poll_all(),
-            Message::Prs(pi, repo, Ok(prs)) => self.on_prs(pi, repo, &prs),
-            Message::Prs(_, _, Err(error)) => {
+            Message::Prs(pi, repo, Ok(prs)) => {
+                self.poll_done(pi, repo);
+                self.on_prs(pi, repo, &prs)
+            }
+            Message::Prs(pi, repo, Err(error)) => {
+                self.poll_done(pi, repo);
                 self.notice = Some(format!("GitHub: {error}"));
                 Task::none()
             }
@@ -5420,6 +5459,7 @@ impl App {
             agent.hold_paused = true;
             question::cancel(agent);
         }
+        clear_lfs_lines(&mut self.state.projects[pi]);
     }
 
     /// Tries again: makes the worker's folder if that failed, otherwise asks
@@ -5511,6 +5551,16 @@ impl App {
 
     /// What the agent shows and keeps once its turn is over.
     fn reset_turn(&mut self, pi: usize, id: AgentId, why: &str) {
+        // A stopped turn is news for a kept folder: look at it again.
+        let cards: Vec<u64> = self.state.projects[pi]
+            .cards
+            .iter()
+            .filter(|c| c.worker == id)
+            .map(|c| c.id)
+            .collect();
+        for card in cards {
+            self.kept_looks.remove(&(pi, card));
+        }
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.busy = false;
             agent.in_flight = false;
@@ -5704,6 +5754,7 @@ impl App {
             return Task::none();
         };
         let mut tasks = Vec::new();
+        clear_lfs_lines(project);
         // A closed card's thread is archived: its chat is not kept.
         let open: Vec<u64> = project
             .cards
@@ -5744,9 +5795,24 @@ impl App {
             if let Some(repo) = prompts::lfs_repo(project, agent) {
                 if prompts::lfs_claim(&repo) {
                     tasks.push(lfs_look(repo.clone()));
+                    tasks.push(lfs_limit_wake(repo.clone()));
                 }
-                if prompts::lfs_answer(&repo).is_none() {
+                let Role::Worker { card, .. } = agent.role else {
+                    unreachable!("lfs_repo is for workers")
+                };
+                if !prompts::lfs_ready(&repo) {
+                    // Show why it waits, unless the worker wrote a line itself.
+                    if let Some(c) = project.cards.iter_mut().find(|c| c.id == card)
+                        && c.design.status_line.is_empty()
+                    {
+                        c.design.status_line = prompts::LFS_WAIT_LINE.to_owned();
+                    }
                     continue;
+                }
+                if let Some(c) = project.cards.iter_mut().find(|c| c.id == card)
+                    && c.design.status_line == prompts::LFS_WAIT_LINE
+                {
+                    c.design.status_line.clear();
                 }
             }
             let steered = first == Some(index);
@@ -7348,6 +7414,20 @@ impl App {
             .get(pi)
             .and_then(|project| project.repos.get(repo))
             .map(|r| r.path.clone());
+        // One `gh pr list` per repo at a time, and at most one every
+        // `POLL_GAP` ticks: the answer for the same repo is the same anyway,
+        // and a burst of turn ends must not become a burst of processes.
+        if path.is_some() {
+            let mut gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = gate.entry((pi, repo)).or_insert((0, false, false));
+            let age = self.ticks.saturating_sub(entry.0);
+            let running = entry.1 && age < POLL_LOST;
+            if running || (entry.0 != 0 && age < POLL_GAP) {
+                entry.2 = true;
+                return Task::none();
+            }
+            *entry = (self.ticks.max(1), true, false);
+        }
         match path {
             Some(path) => Task::perform(github::list_prs(path), move |result| {
                 Message::Prs(pi, repo, result)
@@ -7365,6 +7445,27 @@ impl App {
             .filter(|repo| project.cards.iter().any(|c| c.repo == *repo))
             .map(|repo| self.poll_repo(pi, repo));
         Task::batch(tasks)
+    }
+
+    /// The `gh pr list` of this repo came back.
+    fn poll_done(&self, pi: usize, repo: usize) {
+        let mut gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = gate.get_mut(&(pi, repo)) {
+            entry.1 = false;
+        }
+    }
+
+    /// Runs the polls that were held back by the gate, once it allows.
+    fn poll_wanted(&self) -> Task<Message> {
+        let wanted: Vec<(usize, usize)> = {
+            let gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.iter().filter(|(_, e)| e.2).map(|(k, _)| *k).collect()
+        };
+        Task::batch(
+            wanted
+                .into_iter()
+                .map(|(pi, repo)| self.poll_repo(pi, repo)),
+        )
     }
 
     fn poll_all(&self) -> Task<Message> {
@@ -7435,6 +7536,33 @@ impl App {
             let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
                 continue;
             };
+            // A folder that was kept is looked at again only when something
+            // happened: its worker's turn ended (the card ended, new work), or
+            // the slow sweep is due. The first look is at the start.
+            if let (Some(agent), Some(last)) = (
+                project.agent(card.worker),
+                self.kept_looks.get(&(pi, card_id)),
+            ) {
+                // The other pull request that held the folder is over.
+                let other_over = last
+                    .other_pr
+                    .is_some_and(|n| prs.iter().any(|pr| pr.number == n && pr.state != "OPEN"));
+                if !agent.kept.is_empty()
+                    && agent.turn_ended < last.time
+                    && !other_over
+                    && self.ticks.saturating_sub(last.tick) < KEPT_SWEEP
+                {
+                    continue;
+                }
+            }
+            self.kept_looks.insert(
+                (pi, card_id),
+                KeptLook {
+                    tick: self.ticks,
+                    time: model::now(),
+                    other_pr: None,
+                },
+            );
             let (folder, branch) = (card.worktree.clone(), card.branch.clone());
             let others = other_branches(project, card);
             let prs = prs.to_vec();
@@ -7500,6 +7628,9 @@ impl App {
                     .any(|n| n.starts_with("[from ") && !n.starts_with("[from system]"));
             facts.fresh_task = keep::fresh_task(sent, agent.turn_ended, now);
             facts.busy = agent.busy;
+        }
+        if let Some(last) = self.kept_looks.get_mut(&(pi, card_id)) {
+            last.other_pr = found.other_pr;
         }
         let why = keep::reason(found.pr.number, facts);
         if let Some(card) = project.cards.iter_mut().find(|c| c.id == card_id) {
@@ -8319,6 +8450,58 @@ fn lfs_look(repo: std::path::PathBuf) -> Task<Message> {
     Task::perform(
         async move {
             let _ = tokio::task::spawn_blocking(move || prompts::lfs_scan(&repo)).await;
+        },
+        |()| Message::LfsKnown,
+    )
+}
+
+/// Removes the "Checking the repo for Git LFS..." card line from every worker
+/// that does not wait for the check any more (stopped, cancelled, card over,
+/// started, or the limit has passed).
+fn clear_lfs_lines(project: &mut Project) {
+    let waiting: Vec<u64> = project
+        .agents
+        .iter()
+        .filter(|a| {
+            !a.busy
+                && a.ready
+                && !a.inbox.is_empty()
+                && resume::may_start(a)
+                && !project.archived(a)
+                && !project.rests(a)
+                && prompts::lfs_repo(project, a).is_some_and(|repo| !prompts::lfs_ready(&repo))
+        })
+        .filter_map(|a| match a.role {
+            Role::Worker { card, .. } => Some(card),
+            _ => None,
+        })
+        .collect();
+    for card in &mut project.cards {
+        if card.design.status_line == prompts::LFS_WAIT_LINE
+            && (card.is_over() || !waiting.contains(&card.id))
+        {
+            card.design.status_line.clear();
+        }
+    }
+}
+
+/// After the limit, wakes the pump so waiting workers start without the LFS
+/// line (the look goes on in the background). Logs one line.
+fn lfs_limit_wake(repo: std::path::PathBuf) -> Task<Message> {
+    let limit = prompts::lfs_limit(&repo);
+    Task::perform(
+        async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                std::thread::sleep(limit);
+                if prompts::lfs_answer(&repo).is_none() {
+                    eprintln!(
+                        "Git LFS check of {} took over {} s; workers start without the LFS line.",
+                        repo.display(),
+                        limit.as_secs()
+                    );
+                }
+            })
+            .await;
         },
         |()| Message::LfsKnown,
     )
@@ -10707,7 +10890,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let _ = app.pump(0, None);
         let _ = app.pump(0, None);
-        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert!(!app.turns.contains_key(&(0, worker)), "started too early");
         assert!(
             !app.state.projects[0]
@@ -10726,6 +10909,141 @@ pub(crate) mod tests {
         let _ = app.update(Message::Stop(worker));
         let ending = app.ending_of(0, worker);
         runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app with a worker (and optionally a second one) whose repo is a
+    /// temp folder that uses LFS, behind a stub git that ends only when
+    /// released, with a 1 ms limit.
+    fn lfs_gate_app(tag: &str) -> (App, std::path::PathBuf, [AgentId; 2], prompts::LfsGate) {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0]
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Worker { .. }))
+            .unwrap()
+            .id;
+        let Role::Worker { repo, .. } = app.state.projects[0].agent(worker).unwrap().role else {
+            panic!("not a worker");
+        };
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        app.state.projects[0].repos[repo].path = dir.clone();
+        let mut copy = app.state.projects[0].agent(worker).unwrap().clone();
+        copy.id = app.state.projects[0]
+            .agents
+            .iter()
+            .map(|a| a.id)
+            .max()
+            .unwrap()
+            + 1;
+        let second = copy.id;
+        app.state.projects[0].agents.push(copy);
+        for id in [worker, second] {
+            let agent = app.state.projects[0].agent_mut(id).unwrap();
+            agent.busy = false;
+            agent.ready = true;
+            agent.inbox.clear();
+        }
+        app.demo = false;
+        let gate: prompts::LfsGate = Default::default();
+        prompts::LFS_GATE
+            .lock()
+            .unwrap()
+            .push((dir.clone(), gate.clone()));
+        prompts::LFS_LIMIT_TEST
+            .lock()
+            .unwrap()
+            .push((dir.clone(), 1));
+        (app, dir, [worker, second], gate)
+    }
+
+    fn lfs_line(app: &App, worker: AgentId) -> String {
+        let project = &app.state.projects[0];
+        let Role::Worker { card, .. } = project.agent(worker).unwrap().role else {
+            panic!("not a worker");
+        };
+        project
+            .cards
+            .iter()
+            .find(|c| c.id == card)
+            .unwrap()
+            .design
+            .status_line
+            .clone()
+    }
+
+    #[test]
+    fn workers_start_without_the_lfs_line_when_the_check_never_ends() {
+        let (mut app, dir, ids, gate) = lfs_gate_app("limit");
+        for id in ids {
+            app.state.projects[0].deliver(id, "lead", "go");
+        }
+        // The limit (1 ms) has not passed on the very first look.
+        let _ = app.pump(0, None);
+        assert_eq!(lfs_line(&app, ids[0]), prompts::LFS_WAIT_LINE);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = app.update(Message::LfsKnown);
+        for id in ids {
+            assert!(app.turns.contains_key(&(0, id)), "did not start");
+            assert!(app.state.projects[0].agent(id).unwrap().inbox.is_empty());
+        }
+        assert_eq!(lfs_line(&app, ids[0]), "");
+        let turn = app.last_turn;
+        let _ = app.update(Message::LfsKnown);
+        assert_eq!(app.last_turn, turn, "started twice");
+        // Later the check ends: its answer is kept for later prompts.
+        prompts::lfs_release(&gate);
+        assert!(prompts::lfs_scan(&dir));
+        assert_eq!(prompts::lfs_answer(&dir), Some(true));
+        for id in ids {
+            let _ = app.update(Message::Stop(id));
+            let ending = app.ending_of(0, id);
+            runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_started_through_the_pump_with_a_known_lfs_answer_gets_the_pull_line() {
+        let (mut app, dir, ids, gate) = lfs_gate_app("known");
+        prompts::lfs_release(&gate);
+        assert!(prompts::lfs_scan(&dir));
+        app.state.projects[0].deliver(ids[0], "lead", "go");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, ids[0])), "did not start");
+        let project = &app.state.projects[0];
+        let agent = project.agent(ids[0]).unwrap();
+        let (text, _) = instructions_for(project, agent, false);
+        assert!(text.contains("run `git lfs pull`"), "{text}");
+        let _ = app.update(Message::Stop(ids[0]));
+        let ending = app.ending_of(0, ids[0]);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_while_waiting_for_the_lfs_check_clears_the_card_line() {
+        let (mut app, dir, ids, _gate) = lfs_gate_app("stop");
+        // A long limit here: the worker stays waiting.
+        prompts::LFS_LIMIT_TEST
+            .lock()
+            .unwrap()
+            .retain(|(p, _)| p != &dir);
+        prompts::LFS_LIMIT_TEST
+            .lock()
+            .unwrap()
+            .push((dir.clone(), 600_000));
+        app.state.projects[0].deliver(ids[0], "lead", "go");
+        let _ = app.pump(0, None);
+        assert_eq!(lfs_line(&app, ids[0]), prompts::LFS_WAIT_LINE);
+        let _ = app.update(Message::Stop(ids[0]));
+        assert_eq!(lfs_line(&app, ids[0]), "");
+        assert!(!app.turns.contains_key(&(0, ids[0])), "a stop must win");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

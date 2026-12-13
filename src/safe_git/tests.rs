@@ -920,6 +920,7 @@ fn only_this_folder_starts_git_or_gh() {
                 // Test only: starts this test binary as the fake Claude.
                 "session/tests.rs",
                 "mcp/tests.rs",
+                "volume_tests.rs",
                 "add_repo.rs",
             ];
             let hidden = text.lines().any(|line| {

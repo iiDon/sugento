@@ -198,6 +198,13 @@ pub(crate) fn is_reparse(meta: &std::fs::Metadata) -> bool {
 
 /// The recent pull requests of the repo.
 pub async fn list_prs(repo: PathBuf) -> Result<Vec<PrInfo>, String> {
+    // A hung call ends here: the future is dropped and the process killed.
+    tokio::time::timeout(Duration::from_secs(60), list_prs_now(repo))
+        .await
+        .unwrap_or_else(|_| Err("`gh pr list` took too long".to_owned()))
+}
+
+async fn list_prs_now(repo: PathBuf) -> Result<Vec<PrInfo>, String> {
     let text = run(
         &repo,
         &[
