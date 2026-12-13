@@ -365,6 +365,9 @@ fn expand(folder: &str) -> String {
 
 fn main() -> iced::Result {
     fix_path();
+    // Reads the user's git settings in the background, so no UI-thread call
+    // finds the read still to do (a slow git would freeze the window).
+    safe_git::prefetch();
     // Debug builds only: see src/smoke.rs.
     #[cfg(debug_assertions)]
     if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
@@ -427,6 +430,8 @@ fn main() -> iced::Result {
             before(info);
         }));
     }
+    // The window is drawn from this thread; safe_git checks it in debug builds.
+    safe_git::mark_ui_thread();
     let result = iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
@@ -801,6 +806,8 @@ pub enum Message {
     FormCreateStart,
     CheckTools,
     ToolsChecked(Vec<(&'static str, setup::ToolState)>),
+    /// The first look at the `origin` of repos that had no record yet.
+    OriginsLooked(Vec<(PathBuf, String)>),
     StartDemo,
     ExitDemo,
     DismissLockNotice,
@@ -1217,10 +1224,12 @@ impl App {
         let demo = std::env::args().any(|arg| arg == "--demo");
         let mut state = if demo { demo::state() } else { store::load() };
         metrics::loaded(&mut state.projects);
-        if !demo && pin_repos(&mut state) {
-            // The first sight is kept even if the app closes before any other save.
-            store::save(&state);
-        }
+        // Repos with no record yet are looked at off the UI thread, below.
+        let mut unrecorded = if demo {
+            Vec::new()
+        } else {
+            pin_repos(&mut state)
+        };
         if state
             .current
             .is_some_and(|index| index >= state.projects.len())
@@ -1504,7 +1513,16 @@ impl App {
                     .unwrap_or_default();
                 form.repos = vec![repo];
                 app.form = Some(form);
-                app.create_project();
+                let _ = app.create_project();
+                // Its repos are looked at below like any unrecorded one.
+                unrecorded.extend(
+                    app.state
+                        .projects
+                        .iter()
+                        .flat_map(|p| p.repos.iter())
+                        .filter(|r| r.github.is_none())
+                        .map(|r| r.path.clone()),
+                );
             }
             if let Some(text) = option("--say") {
                 app.input = text;
@@ -1545,7 +1563,11 @@ impl App {
             app.save();
         }
         app.sync_texts();
-        (app, Task::batch([serving, recovered, start, check]))
+        let origins = origin_task(unrecorded);
+        (
+            app,
+            Task::batch([serving, recovered, start, check, origins]),
+        )
     }
 
     /// Zoom of the whole window. Set `SUGENTO_SCALE=0.8` to fit more on screen.
@@ -3734,12 +3756,10 @@ impl App {
                 },
                 Message::RepoAdded,
             ),
-            Message::RepoAdded(path) => {
-                if let Some(path) = path {
-                    self.add_repo(path);
-                }
-                Task::none()
-            }
+            Message::RepoAdded(path) => match path {
+                Some(path) => self.add_repo(path),
+                None => Task::none(),
+            },
             Message::ChangeFolder(repo) => self.pick_folder_for(repo),
             Message::UndoRepo(lead) => self.undo_repo(lead),
             Message::UndoAfter(key, lead) => {
@@ -3814,18 +3834,25 @@ impl App {
                     .as_ref()
                     .map(|form| form.first.trim().to_owned())
                     .unwrap_or_default();
-                self.create_project();
+                let looking = self.create_project();
                 if self.form.is_none() && !first.is_empty() {
                     self.input = first;
-                    return self.send();
+                    return Task::batch([looking, self.send()]);
                 }
-                Task::none()
+                looking
             }
             Message::CheckTools => {
                 for tool in &mut self.tools {
                     tool.state = setup::ToolState::Checking;
                 }
                 Task::perform(setup::check_all(), Message::ToolsChecked)
+            }
+            Message::OriginsLooked(found) => {
+                if self.origins_known(found) {
+                    // The first sight is kept even if the app closes before any other save.
+                    self.save();
+                }
+                Task::none()
             }
             Message::ToolsChecked(found) => {
                 for (key, state) in found {
@@ -3902,10 +3929,7 @@ impl App {
                 self.form = None;
                 Task::none()
             }
-            Message::FormCreate => {
-                self.create_project();
-                Task::none()
-            }
+            Message::FormCreate => self.create_project(),
             Message::SelectAgent(id) => {
                 self.selected = Some(id);
                 // Bring the chat into view if it was tucked away.
@@ -4402,13 +4426,13 @@ impl App {
     }
 
     /// Adds a repo, with its own team lead, to the current project.
-    fn add_repo(&mut self, path: PathBuf) {
+    fn add_repo(&mut self, path: PathBuf) -> Task<Message> {
         let Some(project) = self
             .state
             .current
             .and_then(|pi| self.state.projects.get_mut(pi))
         else {
-            return;
+            return Task::none();
         };
         let problem = if !path.join(".git").exists() {
             Some("That folder is not a git repo (no .git inside).")
@@ -4421,10 +4445,10 @@ impl App {
             if let Some(settings) = &mut self.settings {
                 settings.error = Some(problem.to_owned());
             }
-            return;
+            return Task::none();
         }
         let name = rename::default_name(&path, project.repos.iter().map(|r| r.name.as_str()));
-        let (_, lead) = attach_repo(project, name.clone(), path);
+        let (_, lead) = attach_repo(project, name.clone(), path.clone(), None);
         if let Some(chief) = project.chief().map(|a| a.id) {
             agent_note(
                 project,
@@ -4436,6 +4460,7 @@ impl App {
             settings.error = None;
         }
         self.save();
+        origin_task(vec![path])
     }
 
     /// Opens the folder picker for one repo, unless its workers are busy.
@@ -4610,17 +4635,18 @@ impl App {
 
     /// Checks the form and, if it is fine, makes the project with its
     /// orchestrator and one team lead per repo.
-    fn create_project(&mut self) {
+    fn create_project(&mut self) -> Task<Message> {
         let Some(form) = &mut self.form else {
-            return;
+            return Task::none();
         };
         let mut project = match build_project(form) {
             Ok(project) => project,
             Err(error) => {
                 form.error = Some(error);
-                return;
+                return Task::none();
             }
         };
+        let paths = project.repos.iter().map(|r| r.path.clone()).collect();
         project.profile = self.state.profile.unwrap_or_default();
         let chief_id = project.chief().map(|a| a.id);
         self.state.projects.push(project);
@@ -4628,6 +4654,7 @@ impl App {
         self.selected = chief_id;
         self.form = None;
         self.save();
+        origin_task(paths)
     }
 
     /// Whether the next Escape stops this agent: one was just pressed.
@@ -6720,6 +6747,29 @@ impl App {
                     }
                     changed.push(pi);
                 }
+                add_repo::Event::Created {
+                    project: key,
+                    chief,
+                    request,
+                    auto,
+                    path,
+                    result,
+                } => {
+                    // The project is found by its key: the list may have
+                    // changed while the folder was being made.
+                    let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
+                        self.release_github(&request, auto);
+                        continue;
+                    };
+                    let made = result.and_then(|print| {
+                        self.repo_created(pi, chief, &request, auto, path, print)
+                    });
+                    if let Err(why) = made {
+                        self.release_github(&request, auto);
+                        self.tell_repo_refused(pi, chief, &why);
+                    }
+                    changed.push(pi);
+                }
                 add_repo::Event::Published {
                     project: pi,
                     chief,
@@ -6782,6 +6832,14 @@ impl App {
         Task::batch(changed.into_iter().map(|pi| self.after_change(pi)))
     }
 
+    /// Gives back the GitHub slot `create_repo` took, when the repo was not made.
+    fn release_github(&mut self, request: &add_repo::Request, auto: bool) {
+        if request.github {
+            self.github_running = self.github_running.saturating_sub(1);
+            self.github_auto = self.github_auto.saturating_sub(u8::from(auto));
+        }
+    }
+
     /// Tells the orchestrator a repo request was refused and wakes it.
     fn tell_repo_refused(&mut self, pi: usize, chief: AgentId, why: &str) {
         let project = &mut self.state.projects[pi];
@@ -6791,8 +6849,9 @@ impl App {
         }
     }
 
-    /// Makes the folder and the git repo, adds it with its team lead, and
-    /// tells the user and the orchestrator.
+    /// Makes the folder and the git repo (off the UI thread: it runs git),
+    /// and then, in `repo_created`, adds it with its team lead and tells the
+    /// user and the orchestrator.
     fn create_repo(
         &mut self,
         pi: usize,
@@ -6800,21 +6859,54 @@ impl App {
         request: &add_repo::Request,
         auto: bool,
     ) -> Result<(), String> {
-        let project = &mut self.state.projects[pi];
+        let project = &self.state.projects[pi];
         // Checked again: things may have changed while the user decided.
-        let made = plan_repo(project, request).and_then(|path| {
-            let print = add_repo::create(&path, &project.name)?;
-            Ok((path, print))
+        let path = plan_repo(project, request)?;
+        // The GitHub slot is taken now, not when the folder is ready: a
+        // second request must see it at once (given back if the work fails).
+        let key = project.key;
+        if request.github {
+            self.github_running += 1;
+            self.github_auto += u8::from(auto);
+        }
+        let project = &self.state.projects[pi];
+        let (name, events, request) = (
+            project.name.clone(),
+            self.repo_events.0.clone(),
+            request.clone(),
+        );
+        std::thread::spawn(move || {
+            let result = add_repo::create(&path, &name);
+            let _ = events.send(add_repo::Event::Created {
+                project: key,
+                chief,
+                request,
+                auto,
+                path,
+                result,
+            });
         });
-        let (path, print) = made?;
+        Ok(())
+    }
+
+    /// The folder and git repo are made: adds the repo with its team lead.
+    fn repo_created(
+        &mut self,
+        pi: usize,
+        chief: AgentId,
+        request: &add_repo::Request,
+        auto: bool,
+        path: PathBuf,
+        print: u64,
+    ) -> Result<(), String> {
+        let project = &mut self.state.projects[pi];
         let name = request.name.clone();
-        let (id, lead) = attach_repo(project, name.clone(), path.clone());
+        // Just made: it has no origin, so no look at git is needed.
+        let (id, lead) = attach_repo(project, name.clone(), path.clone(), Some(String::new()));
         let line = format!("Added repo {name} at {}, team lead {lead}", path.display());
         let remote = if request.github {
             // Off this thread, so a slow network never freezes the app. The
             // local repo stays whatever GitHub says.
-            self.github_running += 1;
-            self.github_auto += u8::from(auto);
             let (gh, push) = (self.gh.clone(), self.push.clone());
             let (events, folder) = (self.repo_events.0.clone(), path.clone());
             let lead = lead.clone();
@@ -7582,7 +7674,12 @@ fn build_project(form: &Form) -> Result<Project, String> {
 
 /// Puts a repo in the project, with its own team lead. Gives back the lead's
 /// id and address.
-fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, String) {
+fn attach_repo(
+    project: &mut Project,
+    name: String,
+    path: PathBuf,
+    github: Option<String>,
+) -> (AgentId, String) {
     let index = project.repos.len();
     let id = project.next();
     let lead = format!("lead:{}", rename::slug(&name));
@@ -7602,42 +7699,77 @@ fn attach_repo(project: &mut Project, name: String, path: PathBuf) -> (AgentId, 
         seed_off: false,
         seed_from_workers: false,
         max_workers: 0,
-        github: None,
+        github,
     };
     // The repo is recorded and pinned now, also when it has no GitHub repo
     // (one that was just made, or a local one): its `gh` calls are refused,
     // so an origin an agent adds later is not acted on in this session. Only
     // the app's own `gh repo create` is let through (`safe_git::gh_for_create`);
     // after a good publish `record_github` pins `owner/name`.
-    repo.github = Some(safe_git::origin_slug(&repo.path).unwrap_or_default());
+    // No git runs here (this is the UI thread): a repo with no record yet is
+    // looked at in the background (`look_origins`) and is refused until then.
     pin_repo(&mut repo);
     project.repos.push(repo);
     (id, lead)
 }
 
-/// Gives every repo its recorded GitHub repo and tells `gh` about it. The
-/// record is `None` until the app has looked once; the look reads the repo's
-/// `origin` (the first time the app sees the repo) and saves either the
-/// `owner/name` or an explicit empty value for "looked, no GitHub repo". From
-/// then on the record is used and the remote is never asked, so a later
-/// hostile remote URL (also one an agent adds to a local-only repo) changes
-/// nothing. A repo recorded as having none has its `gh` calls refused. `true`
-/// when a record was made (the caller saves).
-fn pin_repos(state: &mut State) -> bool {
-    let mut made = false;
+/// Tells `gh` about every repo that already has a record, and gives back the
+/// folders that have none yet (their first look is `look_origins`, which runs
+/// off the UI thread). The record is `None` until the app has looked once; the
+/// look reads the repo's `origin` and saves either the `owner/name` or an
+/// explicit empty value for "looked, no GitHub repo". From then on the record
+/// is used and the remote is never asked, so a later hostile remote URL (also
+/// one an agent adds to a local-only repo) changes nothing. A repo with no
+/// record, or recorded as having none, has its `gh` calls refused.
+fn pin_repos(state: &mut State) -> Vec<PathBuf> {
+    let mut unrecorded = Vec::new();
     for project in &mut state.projects {
         for repo in &mut project.repos {
-            made |= repo.github.is_none();
-            pin_repo(repo);
+            if repo.github.is_none() {
+                // Refused until the first look is back.
+                safe_git::pin(&repo.path, None);
+                unrecorded.push(repo.path.clone());
+            } else {
+                safe_git::pin(
+                    &repo.path,
+                    repo.github.clone().filter(|slug| !slug.is_empty()),
+                );
+            }
         }
     }
-    made
+    unrecorded
+}
+
+/// Looks at the `origin` of each folder on a background thread.
+fn origin_task(paths: Vec<PathBuf>) -> Task<Message> {
+    if paths.is_empty() {
+        return Task::none();
+    }
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || look_origins(paths))
+                .await
+                .unwrap_or_default()
+        },
+        Message::OriginsLooked,
+    )
+}
+
+/// The first look at the `origin` of each folder (`git` runs here, so this is
+/// for a background thread). An empty text is "looked, no GitHub repo".
+fn look_origins(paths: Vec<PathBuf>) -> Vec<(PathBuf, String)> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let slug = safe_git::origin_slug(&path).unwrap_or_default();
+            (path, slug)
+        })
+        .collect()
 }
 
 fn pin_repo(repo: &mut Repo) {
-    if repo.github.is_none() {
-        repo.github = Some(safe_git::origin_slug(&repo.path).unwrap_or_default());
-    }
+    // Never runs git: a repo with no record is pinned as having none (its
+    // `gh` calls are refused) until its first look is back.
     safe_git::pin(
         &repo.path,
         repo.github.clone().filter(|slug| !slug.is_empty()),
@@ -7645,6 +7777,25 @@ fn pin_repo(repo: &mut Repo) {
 }
 
 impl App {
+    /// Records what the first look found. A repo that got a record in the
+    /// meantime keeps it. `true` when a record was made (the caller saves).
+    fn origins_known(&mut self, found: Vec<(PathBuf, String)>) -> bool {
+        let mut made = false;
+        for project in &mut self.state.projects {
+            for repo in &mut project.repos {
+                let Some((_, slug)) = found.iter().find(|(path, _)| *path == repo.path) else {
+                    continue;
+                };
+                if repo.github.is_none() {
+                    repo.github = Some(slug.clone());
+                    made = true;
+                    pin_repo(repo);
+                }
+            }
+        }
+        made
+    }
+
     /// Records the GitHub repo the app just made for a lead's repo.
     fn record_github(&mut self, pi: usize, lead: &str, slug: &str) {
         let Some(project) = self.state.projects.get_mut(pi) else {
@@ -8429,7 +8580,27 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert!(store::save(&state));
-        let app = App::boot().0;
+        let mut app = App::boot().0;
+        // Boot looks at no remote itself: the look runs off the UI thread and
+        // its answer arrives as a message.
+        assert!(
+            app.state.projects[0]
+                .repos
+                .iter()
+                .all(|r| r.github.is_none())
+        );
+        // Until the look is back, both folders are pinned to none: `gh` is refused.
+        for folder in [&with, &without] {
+            let command = safe_git::gh(folder);
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, ["--sugento-refused-no-recorded-github-repo"]);
+        }
+        let found = look_origins(vec![with.clone(), without.clone()]);
+        assert!(app.origins_known(found));
+        app.save();
         let repos = &app.state.projects[0].repos;
         assert_eq!(repos[0].github.as_deref(), Some("octo/real"));
         // "Looked, no GitHub repo" is a saved value, not "never looked".
@@ -8463,6 +8634,7 @@ pub(crate) mod tests {
             ],
         );
         let again = App::boot().0;
+        // Already recorded: nothing is looked at, nothing changes.
         assert_eq!(again.state.projects[0].repos[1].github.as_deref(), Some(""));
         assert!(
             safe_git::gh(&without)
@@ -8484,7 +8656,12 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         plain_git(&folder, &["init", "-q"]);
         let mut project = demo::state().projects.remove(0);
-        let _ = attach_repo(&mut project, "fresh".to_owned(), folder.clone());
+        let _ = attach_repo(
+            &mut project,
+            "fresh".to_owned(),
+            folder.clone(),
+            Some(String::new()),
+        );
         assert_eq!(project.repos.last().unwrap().github.as_deref(), Some(""));
         let refused = |c: &std::process::Command| {
             c.get_args()
@@ -10068,6 +10245,12 @@ pub(crate) mod tests {
         let _ = app.apply_actions(0, from, found);
     }
 
+    /// Asks, then waits for the background folder work to be taken in.
+    fn ask_and_wait(app: &mut App, from: AgentId) {
+        ask_for_repo(app, from);
+        pump(app, |app| added_lead(app).is_some());
+    }
+
     fn open_question(app: &App, chief: AgentId) -> u64 {
         let agent = app.state.projects[0].agent(chief).unwrap();
         question::pending(agent).expect("an approval card").1.id
@@ -10081,7 +10264,9 @@ pub(crate) mod tests {
     fn autopilot_adds_a_repo_and_undo_takes_it_back() {
         let (mut app, root, chief) = repo_app("auto", model::Mode::Autopilot);
         let repos = app.state.projects[0].repos.len();
-        ask_for_repo(&mut app, chief);
+        // Busy, so the news stays in the inbox for this test to read.
+        app.state.projects[0].agent_mut(chief).unwrap().busy = true;
+        ask_and_wait(&mut app, chief);
         let project = &app.state.projects[0];
         assert_eq!(project.repos.len(), repos + 1);
         assert_eq!(project.repos[repos].path, root.join("admin"));
@@ -10109,7 +10294,7 @@ pub(crate) mod tests {
     #[test]
     fn removing_a_repo_keeps_the_other_typed_names_and_saved_marks() {
         let (mut app, root, chief) = repo_app("typed", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         let lead = added_lead(&app).unwrap();
         let repos = |app: &App| app.state.projects[0].repos.clone();
         let before = repos(&app);
@@ -10148,7 +10333,7 @@ pub(crate) mod tests {
         let before = app.state.projects[0].repos.clone();
         let _ = app.update(Message::OpenSettings);
         let _ = app.update(Message::SetRepoName(0, "typed".into()));
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         assert!(app.state.projects[0].repos.len() > before.len());
         let settings = app.settings.as_ref().unwrap();
         assert_eq!(settings.repo_names[&before[0].path], "typed");
@@ -10164,7 +10349,7 @@ pub(crate) mod tests {
     #[test]
     fn removing_a_middle_repo_keeps_both_neighbours_typed_names() {
         let (mut app, root, chief) = repo_app("middle", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         while app.state.projects[0].repos.len() < 3 {
             let mut extra = app.state.projects[0].repos[0].clone();
             extra.path = root.join(format!("extra{}", app.state.projects[0].repos.len()));
@@ -10210,7 +10395,7 @@ pub(crate) mod tests {
     #[test]
     fn undo_keeps_a_folder_that_got_files() {
         let (mut app, root, chief) = repo_app("files", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         let work = root.join("admin").join("work.txt");
         std::fs::write(&work, "kept").unwrap();
         let lead = added_lead(&app).unwrap();
@@ -10223,7 +10408,7 @@ pub(crate) mod tests {
     #[test]
     fn undo_after_a_stop_finds_its_project_by_key() {
         let (mut app, root, chief) = repo_app("key", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         let lead = added_lead(&app).unwrap();
         let key = app.state.projects[0].key;
         // Another project in front: the index of ours changed.
@@ -11604,7 +11789,7 @@ pub(crate) mod tests {
     #[test]
     fn undo_waits_while_the_repo_has_tasks() {
         let (mut app, root, chief) = repo_app("tasks", model::Mode::Autopilot);
-        ask_for_repo(&mut app, chief);
+        ask_and_wait(&mut app, chief);
         let lead = added_lead(&app).unwrap();
         let repo = app.state.projects[0].repos.len() - 1;
         let mut card = demo::state().projects.remove(0).cards.remove(0);
@@ -11643,6 +11828,7 @@ pub(crate) mod tests {
         ask_for_repo(&mut app, chief);
         let question = open_question(&app, chief);
         let _ = app.choose(chief, question, 0);
+        pump(&mut app, |app| added_lead(app).is_some());
         assert!(root.join("admin").join("README.md").is_file());
         assert!(added_lead(&app).is_some());
         let _ = std::fs::remove_dir_all(root);
@@ -11673,7 +11859,7 @@ pub(crate) mod tests {
 
     /// Picks up the GitHub threads' news until `done` holds.
     fn pump(app: &mut App, done: impl Fn(&App) -> bool) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             let _ = app.take_repo_events();
             if done(app) {
                 return;
@@ -11769,8 +11955,11 @@ pub(crate) mod tests {
             // Busy, so the news stays in the inbox for this test to read.
             app.state.projects[0].agent_mut(chief).unwrap().busy = true;
             let _ = app.apply_actions(0, chief, github_block(""));
+            pump(&mut app, |app| added_lead(app).is_some());
             assert!(root.join("admin").join(".git").is_dir());
-            pump(&mut app, |app| app.github_running == 0);
+            pump(&mut app, |app| {
+                added_lead(app).is_some() && app.github_running == 0
+            });
             assert_eq!(app.github_auto, 1);
             let calls = calls.lock().unwrap();
             // The owner is read first, then the repo is made.
@@ -11876,7 +12065,9 @@ pub(crate) mod tests {
         });
         app.push = ok_push();
         let _ = app.apply_actions(0, chief, github_block(""));
-        pump(&mut app, |app| app.github_running == 0);
+        pump(&mut app, |app| {
+            added_lead(app).is_some() && app.github_running == 0
+        });
         // Only the owner was asked; the local repo stays.
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert!(added_lead(&app).is_some());
@@ -11907,6 +12098,59 @@ pub(crate) mod tests {
             assert_eq!(calls.lock().unwrap().len(), 1);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn three_github_requests_in_one_reply_make_one_with_a_limit_of_one() {
+        let (mut app, root, chief) = repo_app("gh-three", model::Mode::Autopilot);
+        let (gh, _calls) = fake_gh(Ok(String::new()));
+        app.gh = gh;
+        app.push = ok_push();
+        app.state.projects[0].agent_mut(chief).unwrap().busy = true;
+        let items: Vec<String> = ["ra", "rb", "rc"]
+            .iter()
+            .map(|n| format!("{{\"do\":\"add_repo\",\"name\":\"{n}\",\"github\":\"private\"}}"))
+            .collect();
+        let block = format!("```sugento\n[{}]\n```", items.join(","));
+        let (found, errors) = actions::parse(&block);
+        assert!(errors.is_empty());
+        let _ = app.apply_actions(0, chief, found);
+        // The slot is taken at once, before any folder is ready.
+        assert_eq!((app.github_running, app.github_auto), (1, 1));
+        pump(&mut app, |app| app.github_running == 0);
+        let made = ["ra", "rb", "rc"]
+            .iter()
+            .filter(|n| root.join(n).join(".git").is_dir())
+            .count();
+        assert_eq!(made, 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_made_after_its_project_moved_lands_in_the_right_project() {
+        let (mut app, root, chief) = repo_app("moved", model::Mode::Autopilot);
+        app.state.projects[0].agent_mut(chief).unwrap().busy = true;
+        let key = app.state.projects[0].key;
+        ask_for_repo(&mut app, chief);
+        // Another project in front, before the folder is taken in.
+        let mut other = demo::state().projects.remove(0);
+        other.key = key + 1;
+        let others = other.repos.len();
+        app.state.projects.insert(0, other);
+        pump(&mut app, |app| {
+            app.state.projects[1].resolve("lead:admin").is_some()
+        });
+        assert!(app.state.projects[0].resolve("lead:admin").is_none());
+        assert_eq!(app.state.projects[0].repos.len(), others);
+        // A project gone meanwhile: nothing lands anywhere.
+        let (mut app2, root2, chief2) = repo_app("gone", model::Mode::Autopilot);
+        ask_for_repo(&mut app2, chief2);
+        app2.state.projects.clear();
+        let _ = app2.take_repo_events();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = app2.take_repo_events();
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
     }
 
     #[test]
