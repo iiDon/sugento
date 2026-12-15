@@ -373,6 +373,7 @@ pub fn state() -> State {
                 seed_folders: Vec::new(),
                 seed_off: false,
                 seed_from_workers: false,
+                managed_seed: false,
                 max_workers: match *name {
                     "web" => 5,
                     "api" => 3,

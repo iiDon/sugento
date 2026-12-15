@@ -20,7 +20,7 @@ use crate::metrics::{self, Tokens};
 use crate::model::Provider;
 use crate::stream::{self as rows, Role, Row, State};
 
-mod build_cache;
+pub(crate) mod build_cache;
 pub mod leftovers;
 pub mod tree;
 
@@ -1107,6 +1107,7 @@ mod tests {
             seed_folders: Vec::new(),
             seed_off: false,
             seed_from_workers: false,
+            managed_seed: false,
             max_workers: 0,
             github: None,
             mcp_approved: None,

@@ -5610,6 +5610,54 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 .size(12)
                 .color(MUTED),
         );
+        let seed_info = settings.seed_info.get(index).cloned().unwrap_or_default();
+        if seed_info.offered {
+            repos = repos.push(
+                button(
+                    text(if repo.managed_seed {
+                        "App-built main for new workers: on"
+                    } else {
+                        "App-built main for new workers: off"
+                    })
+                    .size(13),
+                )
+                .padding([7, 12])
+                .style(ghost(repo.managed_seed))
+                .on_press(Message::RepoManagedSeed(index)),
+            );
+            if repo.managed_seed {
+                repos = repos.push(text(seed_info.status.clone()).size(12).color(MUTED));
+            }
+            if let Some((_, consent_text)) =
+                settings.seed_consent.as_ref().filter(|(i, _)| *i == index)
+            {
+                repos = repos.push(
+                    container(
+                        column![
+                            text(
+                                "Let Sugento build main in the background to speed up new workers?"
+                            )
+                            .size(13)
+                            .font(bold()),
+                            text(consent_text.as_str()).size(12).color(MUTED),
+                            row![
+                                button(text("Allow").size(13).font(bold()))
+                                    .padding([7, 12])
+                                    .style(ghost(true))
+                                    .on_press(Message::ManagedSeedAllow(index)),
+                                button(text("Cancel").size(13))
+                                    .padding([7, 12])
+                                    .style(ghost(false))
+                                    .on_press(Message::ManagedSeedCancel),
+                            ]
+                            .spacing(8),
+                        ]
+                        .spacing(8),
+                    )
+                    .padding(12),
+                );
+            }
+        }
         repos = repos.push(
             text("Folders to copy into new worker folders (git-ignored, inside the repo):")
                 .size(12)

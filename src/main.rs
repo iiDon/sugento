@@ -22,6 +22,7 @@ mod heartbeat;
 mod icons;
 mod keep;
 mod lock;
+mod managed_seed;
 mod map;
 mod mcp;
 mod metrics;
@@ -85,6 +86,8 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// About one hour of ticks: how often the app seeds are looked at.
+const HOUR_TICKS: u64 = 109_000;
 /// The least time between two `gh pr list` starts for one repo: 10 seconds.
 /// The timer asks every 5 seconds while something happens; an answer that
 /// is younger than 10 seconds says the same, and GitHub allows 5,000 asks an
@@ -679,6 +682,14 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
 }
 
 /// The text fields of the settings page, until the user saves them.
+/// One repo's app seed line in the settings.
+#[derive(Default, Clone, Debug)]
+pub struct SeedInfo {
+    /// A build command is known for the repo.
+    pub offered: bool,
+    pub status: String,
+}
+
 pub struct Settings {
     pub name: String,
     pub chief: String,
@@ -698,6 +709,11 @@ pub struct Settings {
     pub confirm_reset: bool,
     /// Which page of the settings is open.
     pub page: usize,
+    /// The repo (by index) whose consent box for the app seed is open.
+    pub seed_consent: Option<(usize, String)>,
+    /// What the repo rows show about the app seed, by repo index, looked up
+    /// when the page opens and now and then, never when it is drawn.
+    pub seed_info: Vec<SeedInfo>,
 }
 
 /// Deletes the file of each image taken out of the box without being sent.
@@ -772,6 +788,15 @@ pub enum Message {
     RepoSeed(usize),
     /// Also seed from other worker folders, for one repo.
     RepoSeedWorkers(usize),
+    /// The app-managed seed: the switch (off asks first), and the box's
+    /// two answers.
+    RepoManagedSeed(usize),
+    ManagedSeedAllow(usize),
+    ManagedSeedCancel,
+    /// The consent text, made off the window thread (it reads the disk).
+    SeedConsent(usize, Option<String>),
+    /// The app seed lines of the settings, read off the window thread.
+    SeedInfoRead(Vec<SeedInfo>),
     /// Text typed in the "folder to copy" box of one repo.
     SeedFolderTyped(usize, String),
     /// Add the typed folder to the repo's list.
@@ -1599,6 +1624,10 @@ impl App {
             app.save();
         }
         app.sync_texts();
+        if !demo {
+            app.kick_managed_seeds();
+            app.clean_off_seeds();
+        }
         let origins = origin_task(unrecorded);
         let half_made = if demo {
             Task::none()
@@ -1809,6 +1838,8 @@ impl App {
             seed_typed: BTreeMap::new(),
             confirm_reset: false,
             page: 0,
+            seed_consent: None,
+            seed_info: Vec::new(),
         };
         change(&mut settings);
         let open = self.settings.replace(settings);
@@ -2609,6 +2640,7 @@ impl App {
             Message::RepoWorkers(index, _)
             | Message::RepoSeed(index)
             | Message::RepoSeedWorkers(index)
+            | Message::ManagedSeedAllow(index)
             | Message::SeedFolderAdd(index)
             | Message::SeedFolderRemove(index, _) => self.repo_path(*index).map(Saved::Repo),
             _ => saved_by(
@@ -2887,6 +2919,9 @@ impl App {
                 self.phase = (self.phase + 0.01 * step as f32) % 1.0;
                 self.ticks += step;
                 let ticks = self.ticks;
+                if crossed(before, ticks, HOUR_TICKS, 0) && !self.demo {
+                    self.kick_managed_seeds();
+                }
                 self.grow_bars();
                 // Timers that fall in the same (slow) tick all run: their
                 // tasks are batched, none returns early and drops the rest.
@@ -2942,6 +2977,11 @@ impl App {
                     tasks.push(self.resume_tick());
                 }
                 // About twice a minute: are the cards' folders still there?
+                // Every few seconds while the settings are open: a build may
+                // have ended since the page was drawn last.
+                if crossed(before, ticks, 150, 20) && !self.demo && self.settings.is_some() {
+                    tasks.push(self.seed_info_task());
+                }
                 if crossed(before, ticks, 900, 45) && !self.demo && !self.looking {
                     tasks.push(self.look_at_folders());
                 }
@@ -3543,6 +3583,8 @@ impl App {
                     seed_typed: BTreeMap::new(),
                     confirm_reset: false,
                     page: 0,
+                    seed_consent: None,
+                    seed_info: Vec::new(),
                 });
                 Task::none()
             }
@@ -3661,6 +3703,89 @@ impl App {
                     repo.seed_from_workers = !repo.seed_from_workers;
                 }
             }),
+            Message::RepoManagedSeed(index) => {
+                let on = self
+                    .project()
+                    .and_then(|p| p.repos.get(index))
+                    .is_some_and(|r| r.managed_seed);
+                if !on {
+                    // Nothing runs until the box is accepted. The text looks
+                    // at the disk, so it is made on a thread of its own.
+                    let Some(path) = self.repo_path(index) else {
+                        return Task::none();
+                    };
+                    let Some(root) = managed_seed::root() else {
+                        return Task::none();
+                    };
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                managed_seed::consent(&path, &root).map(|c| c.text())
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        },
+                        move |text| Message::SeedConsent(index, text),
+                    );
+                }
+                let path = self.repo_path(index);
+                let task = self.edit_project(|p| {
+                    if let Some(repo) = p.repos.get_mut(index) {
+                        repo.managed_seed = false;
+                    }
+                });
+                if let Some(path) = path {
+                    // Stops a running build first; it can never put the seed back.
+                    // Another project may hold the same repo with the switch on.
+                    let id = managed_seed::repo_id(&path);
+                    let on_elsewhere = self
+                        .state
+                        .projects
+                        .iter()
+                        .flat_map(|p| &p.repos)
+                        .any(|r| r.managed_seed && managed_seed::repo_id(&r.path) == id);
+                    managed_seed::turn_off(&path, managed_seed::root(), on_elsewhere);
+                }
+                Task::batch([task, self.seed_info_task()])
+            }
+            Message::SeedConsent(index, text) => {
+                if let (Some(settings), Some(text)) = (&mut self.settings, text) {
+                    settings.seed_consent = Some((index, text));
+                }
+                Task::none()
+            }
+            Message::SeedInfoRead(info) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.seed_info = info;
+                }
+                Task::none()
+            }
+            Message::ManagedSeedCancel => {
+                if let Some(settings) = &mut self.settings {
+                    settings.seed_consent = None;
+                }
+                Task::none()
+            }
+            Message::ManagedSeedAllow(index) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.seed_consent = None;
+                }
+                let found = self.project().and_then(|p| {
+                    let workers = p.cards.iter().map(|c| c.worktree.clone()).collect();
+                    p.repos.get(index).map(|r| (r.path.clone(), workers))
+                });
+                let task = self.edit_project(|p| {
+                    if let Some(repo) = p.repos.get_mut(index) {
+                        repo.managed_seed = true;
+                    }
+                });
+                if let Some((path, workers)) = found {
+                    managed_seed::set_allowed(&path, true);
+                    managed_seed::kick(path, workers);
+                }
+                Task::batch([task, self.seed_info_task()])
+            }
             Message::SeedFolderTyped(index, text) => {
                 if let Some(settings) = &mut self.settings {
                     settings.error = None;
@@ -4407,6 +4532,79 @@ impl App {
                 column_actions::changed_by_user(p);
             }
         })
+    }
+
+    /// Reads the app seed lines of the settings page on a thread of its own
+    /// (never while drawing, never on the window thread).
+    fn seed_info_task(&self) -> Task<Message> {
+        let root = managed_seed::root().unwrap_or_default();
+        let repos: Vec<(PathBuf, bool)> = self
+            .project()
+            .map(|p| {
+                p.repos
+                    .iter()
+                    .map(|r| (r.path.clone(), r.managed_seed))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    repos
+                        .iter()
+                        .map(|(path, on)| SeedInfo {
+                            offered: !managed_seed::commands(path).is_empty(),
+                            status: if *on {
+                                managed_seed::status_line(path, &root)
+                            } else {
+                                String::new()
+                            },
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::SeedInfoRead,
+        )
+    }
+
+    /// At start: a seed whose repo has the switch off is deleted (a delete
+    /// that a crash or a quit cut short). A thread of its own does it.
+    fn clean_off_seeds(&self) {
+        let Some(root) = managed_seed::root() else {
+            return;
+        };
+        let all: Vec<(PathBuf, bool)> = self
+            .state
+            .projects
+            .iter()
+            .flat_map(|p| &p.repos)
+            .map(|r| (r.path.clone(), r.managed_seed))
+            .collect();
+        let off = managed_seed::off_repos(&all);
+        std::thread::spawn(move || {
+            managed_seed::clean_off(off, &root);
+        });
+    }
+
+    /// Looks at the app seed of every repo that allowed one. Each look is a
+    /// background thread that mostly ends at once (see `managed_seed::due`).
+    fn kick_managed_seeds(&self) {
+        managed_seed::sync_allowed(
+            self.state
+                .projects
+                .iter()
+                .flat_map(|p| &p.repos)
+                .filter(|r| r.managed_seed)
+                .map(|r| r.path.as_path()),
+        );
+        for project in &self.state.projects {
+            let workers: Vec<PathBuf> = project.cards.iter().map(|c| c.worktree.clone()).collect();
+            for repo in project.repos.iter().filter(|r| r.managed_seed) {
+                managed_seed::kick(repo.path.clone(), workers.clone());
+            }
+        }
     }
 
     /// Changes a setting of the current project and saves at once.
@@ -7796,6 +7994,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
             seed_folders: Vec::new(),
             seed_off: false,
             seed_from_workers: false,
+            managed_seed: false,
             max_workers: 0,
             github: None,
         };
@@ -7895,6 +8094,7 @@ fn attach_repo(
         seed_folders: Vec::new(),
         seed_off: false,
         seed_from_workers: false,
+        managed_seed: false,
         max_workers: 0,
         github,
     };
@@ -8857,6 +9057,7 @@ pub(crate) mod tests {
             seed_folders: Vec::new(),
             seed_off: false,
             seed_from_workers: false,
+            managed_seed: false,
             max_workers: 0,
             mcp_approved: None,
             claude_approved: Default::default(),
