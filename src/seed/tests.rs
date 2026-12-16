@@ -733,7 +733,9 @@ static GATE: Gate = (Mutex::new(None), Mutex::new(None));
 
 fn gated_disk(_: &Path) -> Option<u64> {
     if let Some(wait) = GATE.1.lock().unwrap().take() {
-        let _ = wait.recv();
+        // Bounded: if `start` ever ran the job on the test thread, the
+        // test must fail on the asserts, not wait here for ever.
+        let _ = wait.recv_timeout(Duration::from_secs(60));
     }
     Some(u64::MAX / 2)
 }
