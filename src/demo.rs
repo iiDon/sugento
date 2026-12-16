@@ -13,7 +13,7 @@ use crate::model::{
     Agent, Card, Kind, ModelSpec, PrInfo, Project, Provider, Repo, Role, State, Who, now,
 };
 
-fn spec(model: &str) -> ModelSpec {
+pub(crate) fn spec(model: &str) -> ModelSpec {
     ModelSpec {
         provider: Provider::Claude,
         model: model.to_owned(),
@@ -373,6 +373,7 @@ pub fn state() -> State {
                 seed_folders: Vec::new(),
                 seed_off: false,
                 seed_from_workers: false,
+                managed_seed: false,
                 max_workers: match *name {
                     "web" => 5,
                     "api" => 3,

@@ -374,6 +374,54 @@ struct LfsSeen {
     at: Option<std::time::Instant>,
     answer: bool,
     looking: bool,
+    /// When the look in progress began (waiting workers count from here).
+    began: Option<std::time::Instant>,
+    /// How many hung looks were given up on (at most `LFS_RETRIES`).
+    given_up: u8,
+}
+
+/// How long workers wait for the first look at a repo.
+pub const LFS_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many times a hung look is given up on and started again, per repo.
+pub const LFS_RETRIES: u8 = 2;
+
+/// The card line while a worker waits for the look.
+pub const LFS_WAIT_LINE: &str = "Checking the repo for Git LFS...";
+
+/// Shorter limits by repo: tests only.
+#[cfg(test)]
+pub static LFS_LIMIT_TEST: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The wait limit for a repo (shortened by tests).
+pub fn lfs_limit(repo: &std::path::Path) -> std::time::Duration {
+    #[cfg(test)]
+    if let Some((_, ms)) = LFS_LIMIT_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(path, _)| path == repo)
+    {
+        return std::time::Duration::from_millis(*ms);
+    }
+    let _ = repo;
+    LFS_LIMIT
+}
+
+/// May a worker of this repo start now? Yes when the answer is known, or
+/// when the first look has run longer than the limit (the prompt then has no
+/// LFS line, and a later answer is used for later prompts).
+pub fn lfs_ready(repo: &std::path::Path) -> bool {
+    if lfs_answer(repo).is_some() {
+        return true;
+    }
+    let list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = lfs_limit(repo);
+    list.iter()
+        .find(|s| s.repo == repo)
+        .and_then(|s| s.began)
+        .is_some_and(|t| t.elapsed() >= limit)
 }
 
 static LFS_SEEN: std::sync::Mutex<Vec<LfsSeen>> = std::sync::Mutex::new(Vec::new());
@@ -382,6 +430,20 @@ static LFS_SEEN: std::sync::Mutex<Vec<LfsSeen>> = std::sync::Mutex::new(Vec::new
 #[cfg(test)]
 pub static LFS_SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// A stub git that never ends until a test lets it go: tests only.
+#[cfg(test)]
+pub type LfsGate = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+#[cfg(test)]
+pub static LFS_GATE: std::sync::Mutex<Vec<(std::path::PathBuf, LfsGate)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Lets the stub git of a repo end.
+#[cfg(test)]
+pub fn lfs_release(gate: &LfsGate) {
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+}
 
 /// The repo of a worker, whose prompt says whether it uses LFS.
 pub fn lfs_repo(project: &Project, agent: &Agent) -> Option<std::path::PathBuf> {
@@ -400,6 +462,11 @@ pub fn lfs_answer(repo: &std::path::Path) -> Option<bool> {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|(path, _)| path == repo)
+        && !LFS_GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(path, _)| path == repo)
     {
         return Some(lfs_look(repo));
     }
@@ -424,6 +491,8 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
                 at: None,
                 answer: false,
                 looking: false,
+                began: None,
+                given_up: 0,
             });
             list.len() - 1
         }
@@ -432,25 +501,56 @@ pub fn lfs_claim(repo: &std::path::Path) -> bool {
     let stale = seen
         .at
         .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60));
-    if seen.looking || !stale {
+    // A look that has run for minutes is hung: it is given up on, so a new
+    // one can start (the old one may still end and store its answer).
+    let hung = seen
+        .began
+        .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(120));
+    // Each give-up leaves a stuck git behind, so only a few are allowed.
+    if seen.looking && hung && seen.given_up >= LFS_RETRIES {
         return false;
     }
+    if (seen.looking && !hung) || !stale {
+        return false;
+    }
+    if seen.looking {
+        seen.given_up += 1;
+        if seen.given_up >= LFS_RETRIES {
+            eprintln!(
+                "Git LFS check of {} hung {} times; it is not looked at again this run.",
+                repo.display(),
+                seen.given_up
+            );
+        }
+    }
     seen.looking = true;
+    seen.began = Some(std::time::Instant::now());
     true
 }
 
 /// Looks at the repo (slow when git is) and keeps the answer. Run it on a
 /// thread of its own, after `lfs_claim` said yes.
 pub fn lfs_scan(repo: &std::path::Path) -> bool {
+    // If the look panics, the guard still ends it: the flag is cleared and
+    // "no" is kept for a minute, so waiting workers go on.
+    struct Ends<'a>(&'a std::path::Path, Option<bool>);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            let mut list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|s| s.repo != self.0);
+            list.push(LfsSeen {
+                repo: self.0.to_path_buf(),
+                at: Some(std::time::Instant::now()),
+                answer: self.1.unwrap_or(false),
+                looking: false,
+                began: None,
+                given_up: 0,
+            });
+        }
+    }
+    let mut ends = Ends(repo, None);
     let answer = lfs_look(repo);
-    let mut list = LFS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|s| s.repo != repo);
-    list.push(LfsSeen {
-        repo: repo.to_path_buf(),
-        at: Some(std::time::Instant::now()),
-        answer,
-        looking: false,
-    });
+    ends.1 = Some(answer);
     answer
 }
 
@@ -462,6 +562,27 @@ fn lfs_look(repo: &std::path::Path) -> bool {
         .iter()
         .find(|(path, _)| path == repo)
         .map(|(_, ms)| *ms);
+    #[cfg(test)]
+    let gate = LFS_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(path, _)| path == repo)
+        .map(|(_, g)| g.clone());
+    #[cfg(test)]
+    if let Some(gate) = gate {
+        let mut open = gate.0.lock().unwrap();
+        while !*open {
+            let (guard, timeout) = gate
+                .1
+                .wait_timeout(open, std::time::Duration::from_secs(30))
+                .unwrap();
+            open = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
     #[cfg(test)]
     if let Some(ms) = slow {
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -604,6 +725,63 @@ mod tests {
             "*.bin filter=lfs diff=lfs merge=lfs -text\n",
         )
         .unwrap();
+        assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hung_look_is_given_up_on_so_a_new_one_can_start() {
+        let dir = std::path::PathBuf::from("hung-look-repo-that-does-not-exist");
+        assert!(lfs_claim(&dir));
+        assert!(!lfs_claim(&dir), "one look at a time");
+        {
+            let mut list = LFS_SEEN.lock().unwrap();
+            let seen = list.iter_mut().find(|s| s.repo == dir).unwrap();
+            seen.began = Some(std::time::Instant::now() - std::time::Duration::from_secs(121));
+        }
+        assert!(lfs_claim(&dir), "a hung look must not block forever");
+        // Only LFS_RETRIES give-ups: a stuck repo does not add a stuck git for ever.
+        for _ in 1..LFS_RETRIES {
+            let mut list = LFS_SEEN.lock().unwrap();
+            let seen = list.iter_mut().find(|s| s.repo == dir).unwrap();
+            seen.began = Some(std::time::Instant::now() - std::time::Duration::from_secs(121));
+            drop(list);
+            assert!(lfs_claim(&dir));
+        }
+        {
+            let mut list = LFS_SEEN.lock().unwrap();
+            let seen = list.iter_mut().find(|s| s.repo == dir).unwrap();
+            seen.began = Some(std::time::Instant::now() - std::time::Duration::from_secs(121));
+        }
+        assert!(!lfs_claim(&dir), "the retries are used up");
+        LFS_SEEN.lock().unwrap().retain(|s| s.repo != dir);
+    }
+
+    #[test]
+    fn a_late_lfs_answer_puts_the_pull_line_into_later_prompts() {
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        let mut project = demo();
+        let worker = project
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Worker { .. }))
+            .cloned()
+            .unwrap();
+        let Role::Worker { repo, .. } = worker.role else {
+            panic!("not a worker");
+        };
+        project.repos[repo].path = dir.clone();
+        LFS_SLOW.lock().unwrap().push((dir.clone(), 5));
+        LFS_LIMIT_TEST.lock().unwrap().push((dir.clone(), 1));
+        // The check has not ended and the limit is over: the first prompt has no LFS line at all.
+        assert!(lfs_claim(&dir));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(lfs_ready(&dir));
+        assert!(!build(&project, &worker, "").contains("Git LFS"));
+        // The check ends later: the next prompt has it.
+        assert!(lfs_scan(&dir));
         assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
         let _ = std::fs::remove_dir_all(&dir);
     }

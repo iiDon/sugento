@@ -84,6 +84,10 @@ pub async fn add_worktree(
         });
     }
     // The worker starts now; the copy runs on its own, in the background.
+    if seed.managed && crate::managed_seed::allowed(&repo) {
+        // Maybe time for a new build of main; it never makes the worker wait.
+        crate::managed_seed::kick(repo.clone(), Vec::new());
+    }
     if !seed.folders.is_empty() {
         let active = crate::seed::register(&worktree);
         tokio::spawn(seed_new_folder(repo, worktree, seed, active));
@@ -112,7 +116,18 @@ async fn seed_new_folder(
         checked.push((rel, ignored));
     }
     let env = crate::seed::Env::real();
-    crate::seed::start(repo, worktree, checked, seed.from_workers, env, active);
+    let managed = (seed.managed && crate::managed_seed::allowed(&repo))
+        .then(crate::managed_seed::root)
+        .flatten();
+    crate::seed::start_with(
+        repo,
+        worktree,
+        checked,
+        seed.from_workers,
+        managed,
+        env,
+        active,
+    );
 }
 
 /// Takes away a worktree this call just made (no files in it yet). When git
@@ -183,6 +198,13 @@ pub(crate) fn is_reparse(meta: &std::fs::Metadata) -> bool {
 
 /// The recent pull requests of the repo.
 pub async fn list_prs(repo: PathBuf) -> Result<Vec<PrInfo>, String> {
+    // A hung call ends here: the future is dropped and the process killed.
+    tokio::time::timeout(Duration::from_secs(60), list_prs_now(repo))
+        .await
+        .unwrap_or_else(|_| Err("`gh pr list` took too long".to_owned()))
+}
+
+async fn list_prs_now(repo: PathBuf) -> Result<Vec<PrInfo>, String> {
     let text = run(
         &repo,
         &[

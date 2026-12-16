@@ -250,4 +250,93 @@ mod tests {
         drop(active);
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    fn listing(base: &Path) -> String {
+        fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.file_name().is_some_and(|n| n == ".git") {
+                    continue;
+                }
+                let meta = std::fs::symlink_metadata(&p).unwrap();
+                let rel = p.strip_prefix(base).unwrap().display().to_string();
+                if is_link(&meta) {
+                    out.push(format!("{rel}  [junction/link]"));
+                } else if meta.is_dir() {
+                    out.push(format!("{rel}/"));
+                    walk(&p, base, out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(base, base, &mut out);
+        out.sort();
+        out.join("\n")
+    }
+
+    /// Evidence run (#398): several fake workers as real worktrees of a temp
+    /// repo. Ended ones are cleaned the way the app does; a running one is
+    /// not in the list; a seed-copy one is refused. Listings go to
+    /// `%TEMP%\smoke403`.
+    #[cfg(windows)]
+    #[test]
+    fn smoke_fake_workers_before_and_after() {
+        let (base, repo, ended) = setup("smoke");
+        let wt = base.join(".sugento-worktrees");
+        let mk = |name: &str| {
+            let w = wt.join(name);
+            sh(
+                &repo,
+                &["worktree", "add", "-q", w.to_str().unwrap(), "-b", name],
+            );
+            std::fs::create_dir_all(w.join("target")).unwrap();
+            std::fs::write(w.join("target/marker.bin"), vec![1u8; 500]).unwrap();
+            std::fs::write(w.join("untracked.txt"), "mine").unwrap();
+            w
+        };
+        let running = mk("running");
+        let seeding = mk("seeding");
+        let evil = mk("evil");
+        let decoy = base.join("decoy");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::write(decoy.join("decoy.txt"), "keep").unwrap();
+        std::fs::remove_dir_all(evil.join("target")).unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(evil.join("target"))
+            .arg(&decoy)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok);
+        let out = std::env::temp_dir().join("smoke403");
+        std::fs::create_dir_all(&out).unwrap();
+        let before = listing(&base);
+        std::fs::write(out.join("before.txt"), &before).unwrap();
+        let _seed = crate::seed::register(&seeding);
+        let names = names(&["target"]);
+        let mut log = Vec::new();
+        // Ended: w1 and evil, and the seeding one. `running` is not asked.
+        for (label, tree) in [("w1", &ended), ("evil", &evil), ("seeding", &seeding)] {
+            let r = clean(&repo, tree, &names);
+            log.push(format!("{label}: {r:?}"));
+        }
+        let after = listing(&base);
+        std::fs::write(out.join("after.txt"), &after).unwrap();
+        std::fs::write(out.join("results.txt"), log.join("\n")).unwrap();
+        assert!(!ended.join("target").exists());
+        assert!(ended.join("src/a.rs").exists() && ended.join("notes.txt").exists());
+        assert!(running.join("target/marker.bin").exists());
+        assert!(seeding.join("target/marker.bin").exists());
+        assert!(decoy.join("decoy.txt").exists());
+        assert!(evil.join("target").exists());
+        assert!(log[1].contains("Err") && log[2].contains("Err"), "{log:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

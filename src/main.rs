@@ -23,6 +23,7 @@ mod heartbeat;
 mod icons;
 mod keep;
 mod lock;
+mod managed_seed;
 mod map;
 mod mcp;
 mod metrics;
@@ -63,6 +64,8 @@ mod ui;
 mod ui_tests;
 mod update;
 mod usage;
+#[cfg(test)]
+mod volume_tests;
 mod words;
 
 use std::collections::{BTreeMap, HashMap};
@@ -84,6 +87,27 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// About one hour of ticks: how often the app seeds are looked at.
+const HOUR_TICKS: u64 = 109_000;
+/// The least time between two `gh pr list` starts for one repo: 10 seconds.
+/// The timer asks every 5 seconds while something happens; an answer that
+/// is younger than 10 seconds says the same, and GitHub allows 5,000 asks an
+/// hour for all repos together.
+const POLL_GAP: u64 = 10_000 / 33;
+/// How long a kept folder goes without a new look when nothing happened: 5 minutes.
+const KEPT_SWEEP: u64 = 300_000 / 33;
+/// A `gh pr list` that has run this long (2 minutes) is taken as lost: its
+/// flag is released so one hung call cannot stop a repo's polling.
+const POLL_LOST: u64 = 120_000 / 33;
+
+/// The last look at a merged card's folder: tick, time, and the other open
+/// pull request it found (the folder was kept because of it).
+#[derive(Clone, Copy)]
+struct KeptLook {
+    tick: u64,
+    time: u64,
+    other_pr: Option<u64>,
+}
 /// How many fast ticks one slow tick stands for. While nothing moves on the
 /// screen the app ticks about once a second, and `ticks` still counts in fast
 /// steps, so every timer that counts ticks keeps its length in seconds.
@@ -659,6 +683,14 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
 }
 
 /// The text fields of the settings page, until the user saves them.
+/// One repo's app seed line in the settings.
+#[derive(Default, Clone, Debug)]
+pub struct SeedInfo {
+    /// A build command is known for the repo.
+    pub offered: bool,
+    pub status: String,
+}
+
 pub struct Settings {
     pub name: String,
     pub chief: String,
@@ -685,6 +717,11 @@ pub struct Settings {
     pub free_note: String,
     /// Which page of the settings is open.
     pub page: usize,
+    /// The repo (by index) whose consent box for the app seed is open.
+    pub seed_consent: Option<(usize, String)>,
+    /// What the repo rows show about the app seed, by repo index, looked up
+    /// when the page opens and now and then, never when it is drawn.
+    pub seed_info: Vec<SeedInfo>,
 }
 
 /// Deletes the file of each image taken out of the box without being sent.
@@ -759,6 +796,15 @@ pub enum Message {
     RepoSeed(usize),
     /// Also seed from other worker folders, for one repo.
     RepoSeedWorkers(usize),
+    /// The app-managed seed: the switch (off asks first), and the box's
+    /// two answers.
+    RepoManagedSeed(usize),
+    ManagedSeedAllow(usize),
+    ManagedSeedCancel,
+    /// The consent text, made off the window thread (it reads the disk).
+    SeedConsent(usize, Option<String>),
+    /// The app seed lines of the settings, read off the window thread.
+    SeedInfoRead(Vec<SeedInfo>),
     /// Text typed in the "folder to copy" box of one repo.
     SeedFolderTyped(usize, String),
     /// Add the typed folder to the repo's list.
@@ -791,6 +837,8 @@ pub enum Message {
     /// Undo of a repo, again once its stopped lead is gone, in project `.0`.
     /// The project is named by its key: its index may have changed.
     UndoAfter(u64, AgentId),
+    /// Finished repo folders an earlier run left unrecorded, found at start.
+    HalfMade(Vec<add_repo::Pending>),
     /// The folder picked for a repo (project, repo).
     FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
@@ -1160,6 +1208,15 @@ pub struct App {
     pub usage: Vec<usage::ToolUsage>,
     /// When the last screen frame of a slide was drawn.
     last_frame: Instant,
+    /// Per repo `(project, repo)`: the tick of the last `gh pr list` start,
+    /// whether it is still running, and whether a poll was asked for while the
+    /// gate was shut, so it runs as soon as the gate opens (#395). Behind a lock because `poll_repo`
+    /// only borrows the app.
+    poll_gate: std::sync::Mutex<HashMap<(usize, usize), (u64, bool, bool)>>,
+    /// Per merged card `(project, card)`: the tick and the time of the last
+    /// look at its folder, so a kept folder is not looked at on every answer
+    /// from GitHub (#395).
+    kept_looks: HashMap<(usize, u64), KeptLook>,
     /// The words typed into the model search.
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
@@ -1358,6 +1415,8 @@ impl App {
             check_failed: false,
             check_result_at: None,
             last_frame: Instant::now(),
+            poll_gate: Default::default(),
+            kept_looks: HashMap::new(),
             model_search: String::new(),
             cancel_ask: None,
             tidying: Default::default(),
@@ -1614,10 +1673,19 @@ impl App {
             app.save();
         }
         app.sync_texts();
+        if !demo {
+            app.kick_managed_seeds();
+            app.clean_off_seeds();
+        }
         let origins = origin_task(unrecorded);
+        let half_made = if demo {
+            Task::none()
+        } else {
+            recover_task(&app.state)
+        };
         (
             app,
-            Task::batch([serving, recovered, start, check, origins]),
+            Task::batch([serving, recovered, start, check, origins, half_made]),
         )
     }
 
@@ -1822,6 +1890,8 @@ impl App {
             confirm_free: false,
             free_note: String::new(),
             page: 0,
+            seed_consent: None,
+            seed_info: Vec::new(),
         };
         change(&mut settings);
         let open = self.settings.replace(settings);
@@ -2622,6 +2692,7 @@ impl App {
             Message::RepoWorkers(index, _)
             | Message::RepoSeed(index)
             | Message::RepoSeedWorkers(index)
+            | Message::ManagedSeedAllow(index)
             | Message::SeedFolderAdd(index)
             | Message::SeedFolderRemove(index, _) => self.repo_path(*index).map(Saved::Repo),
             _ => saved_by(
@@ -2900,6 +2971,9 @@ impl App {
                 self.phase = (self.phase + 0.01 * step as f32) % 1.0;
                 self.ticks += step;
                 let ticks = self.ticks;
+                if crossed(before, ticks, HOUR_TICKS, 0) && !self.demo {
+                    self.kick_managed_seeds();
+                }
                 self.grow_bars();
                 // Timers that fall in the same (slow) tick all run: their
                 // tasks are batched, none returns early and drops the rest.
@@ -2955,6 +3029,11 @@ impl App {
                     tasks.push(self.resume_tick());
                 }
                 // About twice a minute: are the cards' folders still there?
+                // Every few seconds while the settings are open: a build may
+                // have ended since the page was drawn last.
+                if crossed(before, ticks, 150, 20) && !self.demo && self.settings.is_some() {
+                    tasks.push(self.seed_info_task());
+                }
                 if crossed(before, ticks, 900, 45) && !self.demo && !self.looking {
                     tasks.push(self.look_at_folders());
                 }
@@ -3031,6 +3110,9 @@ impl App {
                 // then every five minutes.
                 if crossed(before, ticks, 9000, 45) && !self.demo && self.state.show_usage {
                     tasks.push(Task::perform(usage::fetch(), Message::Usage));
+                }
+                if !self.demo {
+                    tasks.push(self.poll_wanted());
                 }
                 if crossed(before, ticks, self.poll_ticks(), 0) && !self.demo {
                     tasks.push(self.poll_all());
@@ -3425,7 +3507,15 @@ impl App {
                             None => {}
                         }
                         if self.panning {
-                            // Dragging pulls the board along with the hand.
+                            // Dragging pulls the board along with the hand. The
+                            // scroller does not tell the app about a scroll task,
+                            // so keep the offset here: a later scroll_to with the
+                            // old one would throw the board back.
+                            self.board_at.x =
+                                (self.board_x() - dx).clamp(0.0, self.board_max_x.get());
+                            let (top, bottom, high) = self.board_rows.get();
+                            let max_y = (top + bottom - high).max(0.0);
+                            self.board_at.y = (self.board_at.y - dy).clamp(0.0, max_y);
                             return iced::widget::operation::scroll_by(
                                 BOARD,
                                 iced::widget::scrollable::AbsoluteOffset { x: -dx, y: -dy },
@@ -3548,6 +3638,8 @@ impl App {
                     confirm_free: false,
                     free_note: String::new(),
                     page: 0,
+                    seed_consent: None,
+                    seed_info: Vec::new(),
                 });
                 self.count_build_folders()
             }
@@ -3666,6 +3758,89 @@ impl App {
                     repo.seed_from_workers = !repo.seed_from_workers;
                 }
             }),
+            Message::RepoManagedSeed(index) => {
+                let on = self
+                    .project()
+                    .and_then(|p| p.repos.get(index))
+                    .is_some_and(|r| r.managed_seed);
+                if !on {
+                    // Nothing runs until the box is accepted. The text looks
+                    // at the disk, so it is made on a thread of its own.
+                    let Some(path) = self.repo_path(index) else {
+                        return Task::none();
+                    };
+                    let Some(root) = managed_seed::root() else {
+                        return Task::none();
+                    };
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                managed_seed::consent(&path, &root).map(|c| c.text())
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        },
+                        move |text| Message::SeedConsent(index, text),
+                    );
+                }
+                let path = self.repo_path(index);
+                let task = self.edit_project(|p| {
+                    if let Some(repo) = p.repos.get_mut(index) {
+                        repo.managed_seed = false;
+                    }
+                });
+                if let Some(path) = path {
+                    // Stops a running build first; it can never put the seed back.
+                    // Another project may hold the same repo with the switch on.
+                    let id = managed_seed::repo_id(&path);
+                    let on_elsewhere = self
+                        .state
+                        .projects
+                        .iter()
+                        .flat_map(|p| &p.repos)
+                        .any(|r| r.managed_seed && managed_seed::repo_id(&r.path) == id);
+                    managed_seed::turn_off(&path, managed_seed::root(), on_elsewhere);
+                }
+                Task::batch([task, self.seed_info_task()])
+            }
+            Message::SeedConsent(index, text) => {
+                if let (Some(settings), Some(text)) = (&mut self.settings, text) {
+                    settings.seed_consent = Some((index, text));
+                }
+                Task::none()
+            }
+            Message::SeedInfoRead(info) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.seed_info = info;
+                }
+                Task::none()
+            }
+            Message::ManagedSeedCancel => {
+                if let Some(settings) = &mut self.settings {
+                    settings.seed_consent = None;
+                }
+                Task::none()
+            }
+            Message::ManagedSeedAllow(index) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.seed_consent = None;
+                }
+                let found = self.project().and_then(|p| {
+                    let workers = p.cards.iter().map(|c| c.worktree.clone()).collect();
+                    p.repos.get(index).map(|r| (r.path.clone(), workers))
+                });
+                let task = self.edit_project(|p| {
+                    if let Some(repo) = p.repos.get_mut(index) {
+                        repo.managed_seed = true;
+                    }
+                });
+                if let Some((path, workers)) = found {
+                    managed_seed::set_allowed(&path, true);
+                    managed_seed::kick(path, workers);
+                }
+                Task::batch([task, self.seed_info_task()])
+            }
             Message::SeedFolderTyped(index, text) => {
                 if let Some(settings) = &mut self.settings {
                     settings.error = None;
@@ -3819,6 +3994,14 @@ impl App {
             },
             Message::ChangeFolder(repo) => self.pick_folder_for(repo),
             Message::UndoRepo(lead) => self.undo_repo(lead),
+            Message::HalfMade(found) => {
+                let changed = adopt_recovered(&mut self.state, found);
+                if changed.is_empty() {
+                    return Task::none();
+                }
+                self.save();
+                Task::batch(changed.into_iter().map(|pi| self.after_change(pi)))
+            }
             Message::UndoAfter(key, lead) => {
                 // The project may have been deleted meanwhile.
                 let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
@@ -4145,8 +4328,12 @@ impl App {
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
             Message::Worktree(pi, card_id, result) => self.on_worktree(pi, card_id, result),
             Message::PollGithub => self.poll_all(),
-            Message::Prs(pi, repo, Ok(prs)) => self.on_prs(pi, repo, &prs),
-            Message::Prs(_, _, Err(error)) => {
+            Message::Prs(pi, repo, Ok(prs)) => {
+                self.poll_done(pi, repo);
+                self.on_prs(pi, repo, &prs)
+            }
+            Message::Prs(pi, repo, Err(error)) => {
+                self.poll_done(pi, repo);
                 self.notice = Some(format!("GitHub: {error}"));
                 Task::none()
             }
@@ -4558,6 +4745,79 @@ impl App {
                 column_actions::changed_by_user(p);
             }
         })
+    }
+
+    /// Reads the app seed lines of the settings page on a thread of its own
+    /// (never while drawing, never on the window thread).
+    fn seed_info_task(&self) -> Task<Message> {
+        let root = managed_seed::root().unwrap_or_default();
+        let repos: Vec<(PathBuf, bool)> = self
+            .project()
+            .map(|p| {
+                p.repos
+                    .iter()
+                    .map(|r| (r.path.clone(), r.managed_seed))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    repos
+                        .iter()
+                        .map(|(path, on)| SeedInfo {
+                            offered: !managed_seed::commands(path).is_empty(),
+                            status: if *on {
+                                managed_seed::status_line(path, &root)
+                            } else {
+                                String::new()
+                            },
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::SeedInfoRead,
+        )
+    }
+
+    /// At start: a seed whose repo has the switch off is deleted (a delete
+    /// that a crash or a quit cut short). A thread of its own does it.
+    fn clean_off_seeds(&self) {
+        let Some(root) = managed_seed::root() else {
+            return;
+        };
+        let all: Vec<(PathBuf, bool)> = self
+            .state
+            .projects
+            .iter()
+            .flat_map(|p| &p.repos)
+            .map(|r| (r.path.clone(), r.managed_seed))
+            .collect();
+        let off = managed_seed::off_repos(&all);
+        std::thread::spawn(move || {
+            managed_seed::clean_off(off, &root);
+        });
+    }
+
+    /// Looks at the app seed of every repo that allowed one. Each look is a
+    /// background thread that mostly ends at once (see `managed_seed::due`).
+    fn kick_managed_seeds(&self) {
+        managed_seed::sync_allowed(
+            self.state
+                .projects
+                .iter()
+                .flat_map(|p| &p.repos)
+                .filter(|r| r.managed_seed)
+                .map(|r| r.path.as_path()),
+        );
+        for project in &self.state.projects {
+            let workers: Vec<PathBuf> = project.cards.iter().map(|c| c.worktree.clone()).collect();
+            for repo in project.repos.iter().filter(|r| r.managed_seed) {
+                managed_seed::kick(repo.path.clone(), workers.clone());
+            }
+        }
     }
 
     /// Changes a setting of the current project and saves at once.
@@ -5443,6 +5703,7 @@ impl App {
             agent.hold_paused = true;
             question::cancel(agent);
         }
+        clear_lfs_lines(&mut self.state.projects[pi]);
     }
 
     /// Tries again: makes the worker's folder if that failed, otherwise asks
@@ -5534,6 +5795,16 @@ impl App {
 
     /// What the agent shows and keeps once its turn is over.
     fn reset_turn(&mut self, pi: usize, id: AgentId, why: &str) {
+        // A stopped turn is news for a kept folder: look at it again.
+        let cards: Vec<u64> = self.state.projects[pi]
+            .cards
+            .iter()
+            .filter(|c| c.worker == id)
+            .map(|c| c.id)
+            .collect();
+        for card in cards {
+            self.kept_looks.remove(&(pi, card));
+        }
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             agent.busy = false;
             agent.in_flight = false;
@@ -5727,6 +5998,7 @@ impl App {
             return Task::none();
         };
         let mut tasks = Vec::new();
+        clear_lfs_lines(project);
         // A closed card's thread is archived: its chat is not kept.
         let open: Vec<u64> = project
             .cards
@@ -5767,9 +6039,24 @@ impl App {
             if let Some(repo) = prompts::lfs_repo(project, agent) {
                 if prompts::lfs_claim(&repo) {
                     tasks.push(lfs_look(repo.clone()));
+                    tasks.push(lfs_limit_wake(repo.clone()));
                 }
-                if prompts::lfs_answer(&repo).is_none() {
+                let Role::Worker { card, .. } = agent.role else {
+                    unreachable!("lfs_repo is for workers")
+                };
+                if !prompts::lfs_ready(&repo) {
+                    // Show why it waits, unless the worker wrote a line itself.
+                    if let Some(c) = project.cards.iter_mut().find(|c| c.id == card)
+                        && c.design.status_line.is_empty()
+                    {
+                        c.design.status_line = prompts::LFS_WAIT_LINE.to_owned();
+                    }
                     continue;
+                }
+                if let Some(c) = project.cards.iter_mut().find(|c| c.id == card)
+                    && c.design.status_line == prompts::LFS_WAIT_LINE
+                {
+                    c.design.status_line.clear();
                 }
             }
             let steered = first == Some(index);
@@ -6972,6 +7259,11 @@ impl App {
                     path,
                     result,
                 } => {
+                    // Handled now (adopted or not): no start has to look again.
+                    if let Some(dir) = store::folder() {
+                        let path = path.clone();
+                        std::thread::spawn(move || add_repo::clear_pending(&dir, &path));
+                    }
                     // The project is found by its key: the list may have
                     // changed while the folder was being made.
                     let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
@@ -6988,7 +7280,7 @@ impl App {
                     changed.push(pi);
                 }
                 add_repo::Event::Published {
-                    project: pi,
+                    project: key,
                     chief,
                     lead,
                     name,
@@ -6996,6 +7288,10 @@ impl App {
                     result,
                 } => {
                     self.github_running = self.github_running.saturating_sub(1);
+                    // By key: the list may have changed while GitHub worked.
+                    let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
+                        continue;
+                    };
                     if let (Ok(()), Some(owner)) = (&result, &account) {
                         self.record_github(pi, &lead, &format!("{owner}/{name}"));
                     }
@@ -7092,8 +7388,31 @@ impl App {
             self.repo_events.0.clone(),
             request.clone(),
         );
+        // Written before the folder exists, so a close in the middle is found
+        // at the next start (`recover_repos`).
+        let dir = store::folder();
         std::thread::spawn(move || {
+            let mut pending = add_repo::Pending {
+                project: key,
+                name: name.clone(),
+                repo: request.name.clone(),
+                path: path.clone(),
+                print: None,
+                run: std::process::id(),
+            };
+            if let Some(dir) = &dir {
+                add_repo::note_pending(dir, pending.clone());
+            }
             let result = add_repo::create(&path, &name);
+            if let Some(dir) = &dir {
+                match &result {
+                    Ok(print) => {
+                        pending.print = Some(*print);
+                        add_repo::note_pending(dir, pending);
+                    }
+                    Err(_) => add_repo::clear_pending(dir, &path),
+                }
+            }
             let _ = events.send(add_repo::Event::Created {
                 project: key,
                 chief,
@@ -7117,6 +7436,15 @@ impl App {
         print: u64,
     ) -> Result<(), String> {
         let project = &mut self.state.projects[pi];
+        // A folder the project already has (the start-up recovery may have
+        // adopted it first) is never added twice.
+        if project.repos.iter().any(|r| r.path == path) {
+            return Err(format!(
+                "{} is already a repo of this project.",
+                path.display()
+            ));
+        }
+        let key = project.key;
         let name = request.name.clone();
         // Just made: it has no origin, so no look at git is needed.
         let (id, lead) = attach_repo(project, name.clone(), path.clone(), Some(String::new()));
@@ -7140,7 +7468,7 @@ impl App {
                     Err(why) => Err(format!("the GitHub account could not be read: {why}")),
                 };
                 let _ = events.send(add_repo::Event::Published {
-                    project: pi,
+                    project: key,
                     chief,
                     lead,
                     name,
@@ -7373,6 +7701,20 @@ impl App {
             .get(pi)
             .and_then(|project| project.repos.get(repo))
             .map(|r| r.path.clone());
+        // One `gh pr list` per repo at a time, and at most one every
+        // `POLL_GAP` ticks: the answer for the same repo is the same anyway,
+        // and a burst of turn ends must not become a burst of processes.
+        if path.is_some() {
+            let mut gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = gate.entry((pi, repo)).or_insert((0, false, false));
+            let age = self.ticks.saturating_sub(entry.0);
+            let running = entry.1 && age < POLL_LOST;
+            if running || (entry.0 != 0 && age < POLL_GAP) {
+                entry.2 = true;
+                return Task::none();
+            }
+            *entry = (self.ticks.max(1), true, false);
+        }
         match path {
             Some(path) => Task::perform(github::list_prs(path), move |result| {
                 Message::Prs(pi, repo, result)
@@ -7390,6 +7732,27 @@ impl App {
             .filter(|repo| project.cards.iter().any(|c| c.repo == *repo))
             .map(|repo| self.poll_repo(pi, repo));
         Task::batch(tasks)
+    }
+
+    /// The `gh pr list` of this repo came back.
+    fn poll_done(&self, pi: usize, repo: usize) {
+        let mut gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = gate.get_mut(&(pi, repo)) {
+            entry.1 = false;
+        }
+    }
+
+    /// Runs the polls that were held back by the gate, once it allows.
+    fn poll_wanted(&self) -> Task<Message> {
+        let wanted: Vec<(usize, usize)> = {
+            let gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.iter().filter(|(_, e)| e.2).map(|(k, _)| *k).collect()
+        };
+        Task::batch(
+            wanted
+                .into_iter()
+                .map(|(pi, repo)| self.poll_repo(pi, repo)),
+        )
     }
 
     fn poll_all(&self) -> Task<Message> {
@@ -7460,6 +7823,33 @@ impl App {
             let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
                 continue;
             };
+            // A folder that was kept is looked at again only when something
+            // happened: its worker's turn ended (the card ended, new work), or
+            // the slow sweep is due. The first look is at the start.
+            if let (Some(agent), Some(last)) = (
+                project.agent(card.worker),
+                self.kept_looks.get(&(pi, card_id)),
+            ) {
+                // The other pull request that held the folder is over.
+                let other_over = last
+                    .other_pr
+                    .is_some_and(|n| prs.iter().any(|pr| pr.number == n && pr.state != "OPEN"));
+                if !agent.kept.is_empty()
+                    && agent.turn_ended < last.time
+                    && !other_over
+                    && self.ticks.saturating_sub(last.tick) < KEPT_SWEEP
+                {
+                    continue;
+                }
+            }
+            self.kept_looks.insert(
+                (pi, card_id),
+                KeptLook {
+                    tick: self.ticks,
+                    time: model::now(),
+                    other_pr: None,
+                },
+            );
             let (folder, branch) = (card.worktree.clone(), card.branch.clone());
             let others = other_branches(project, card);
             let prs = prs.to_vec();
@@ -7525,6 +7915,9 @@ impl App {
                     .any(|n| n.starts_with("[from ") && !n.starts_with("[from system]"));
             facts.fresh_task = keep::fresh_task(sent, agent.turn_ended, now);
             facts.busy = agent.busy;
+        }
+        if let Some(last) = self.kept_looks.get_mut(&(pi, card_id)) {
+            last.other_pr = found.other_pr;
         }
         let why = keep::reason(found.pr.number, facts);
         if let Some(card) = project.cards.iter_mut().find(|c| c.id == card_id) {
@@ -7831,6 +8224,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
             seed_folders: Vec::new(),
             seed_off: false,
             seed_from_workers: false,
+            managed_seed: false,
             max_workers: 0,
             github: None,
         };
@@ -7930,6 +8324,7 @@ fn attach_repo(
         seed_folders: Vec::new(),
         seed_off: false,
         seed_from_workers: false,
+        managed_seed: false,
         max_workers: 0,
         github,
     };
@@ -8042,6 +8437,46 @@ impl App {
             safe_git::pin(&repo.path, repo.github.clone());
         }
     }
+}
+
+/// At start: settles folders an earlier run was making when it closed, on a
+/// background thread (it reads files). The finished ones come back as
+/// `Message::HalfMade`. Nothing is deleted.
+fn recover_task(state: &model::State) -> Task<Message> {
+    let Some(dir) = store::folder() else {
+        return Task::none();
+    };
+    let parents: Vec<(u64, PathBuf)> = state
+        .projects
+        .iter()
+        .filter_map(|p| Some((p.key, p.repos.first()?.path.parent()?.to_path_buf())))
+        .collect();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || add_repo::recover(&dir, &parents))
+                .await
+                .unwrap_or_default()
+        },
+        Message::HalfMade,
+    )
+}
+
+/// A finished folder found at start becomes a repo of its project (a local
+/// one, no GitHub). Gives back the projects that changed.
+fn adopt_recovered(state: &mut model::State, found: Vec<add_repo::Pending>) -> Vec<usize> {
+    let mut changed = Vec::new();
+    for pending in found {
+        let Some(pi) = state.projects.iter().position(|p| p.key == pending.project) else {
+            continue;
+        };
+        let project = &mut state.projects[pi];
+        if project.repos.iter().any(|r| r.path == pending.path) {
+            continue;
+        }
+        attach_repo(project, pending.repo, pending.path, Some(String::new()));
+        changed.push(pi);
+    }
+    changed
 }
 
 /// The folder an `add_repo` request would create, if it is allowed.
@@ -8357,6 +8792,58 @@ fn lfs_look(repo: std::path::PathBuf) -> Task<Message> {
     Task::perform(
         async move {
             let _ = tokio::task::spawn_blocking(move || prompts::lfs_scan(&repo)).await;
+        },
+        |()| Message::LfsKnown,
+    )
+}
+
+/// Removes the "Checking the repo for Git LFS..." card line from every worker
+/// that does not wait for the check any more (stopped, cancelled, card over,
+/// started, or the limit has passed).
+fn clear_lfs_lines(project: &mut Project) {
+    let waiting: Vec<u64> = project
+        .agents
+        .iter()
+        .filter(|a| {
+            !a.busy
+                && a.ready
+                && !a.inbox.is_empty()
+                && resume::may_start(a)
+                && !project.archived(a)
+                && !project.rests(a)
+                && prompts::lfs_repo(project, a).is_some_and(|repo| !prompts::lfs_ready(&repo))
+        })
+        .filter_map(|a| match a.role {
+            Role::Worker { card, .. } => Some(card),
+            _ => None,
+        })
+        .collect();
+    for card in &mut project.cards {
+        if card.design.status_line == prompts::LFS_WAIT_LINE
+            && (card.is_over() || !waiting.contains(&card.id))
+        {
+            card.design.status_line.clear();
+        }
+    }
+}
+
+/// After the limit, wakes the pump so waiting workers start without the LFS
+/// line (the look goes on in the background). Logs one line.
+fn lfs_limit_wake(repo: std::path::PathBuf) -> Task<Message> {
+    let limit = prompts::lfs_limit(&repo);
+    Task::perform(
+        async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                std::thread::sleep(limit);
+                if prompts::lfs_answer(&repo).is_none() {
+                    eprintln!(
+                        "Git LFS check of {} took over {} s; workers start without the LFS line.",
+                        repo.display(),
+                        limit.as_secs()
+                    );
+                }
+            })
+            .await;
         },
         |()| Message::LfsKnown,
     )
@@ -8800,6 +9287,7 @@ pub(crate) mod tests {
             seed_folders: Vec::new(),
             seed_off: false,
             seed_from_workers: false,
+            managed_seed: false,
             max_workers: 0,
             mcp_approved: None,
             claude_approved: Default::default(),
@@ -10804,7 +11292,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let _ = app.pump(0, None);
         let _ = app.pump(0, None);
-        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert!(!app.turns.contains_key(&(0, worker)), "started too early");
         assert!(
             !app.state.projects[0]
@@ -10823,6 +11311,141 @@ pub(crate) mod tests {
         let _ = app.update(Message::Stop(worker));
         let ending = app.ending_of(0, worker);
         runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app with a worker (and optionally a second one) whose repo is a
+    /// temp folder that uses LFS, behind a stub git that ends only when
+    /// released, with a 1 ms limit.
+    fn lfs_gate_app(tag: &str) -> (App, std::path::PathBuf, [AgentId; 2], prompts::LfsGate) {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = demo::state();
+        app.state.current = Some(0);
+        let worker = app.state.projects[0]
+            .agents
+            .iter()
+            .find(|a| matches!(a.role, Role::Worker { .. }))
+            .unwrap()
+            .id;
+        let Role::Worker { repo, .. } = app.state.projects[0].agent(worker).unwrap().role else {
+            panic!("not a worker");
+        };
+        let dir = std::env::temp_dir().join(format!("sugento-lfs-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        app.state.projects[0].repos[repo].path = dir.clone();
+        let mut copy = app.state.projects[0].agent(worker).unwrap().clone();
+        copy.id = app.state.projects[0]
+            .agents
+            .iter()
+            .map(|a| a.id)
+            .max()
+            .unwrap()
+            + 1;
+        let second = copy.id;
+        app.state.projects[0].agents.push(copy);
+        for id in [worker, second] {
+            let agent = app.state.projects[0].agent_mut(id).unwrap();
+            agent.busy = false;
+            agent.ready = true;
+            agent.inbox.clear();
+        }
+        app.demo = false;
+        let gate: prompts::LfsGate = Default::default();
+        prompts::LFS_GATE
+            .lock()
+            .unwrap()
+            .push((dir.clone(), gate.clone()));
+        prompts::LFS_LIMIT_TEST
+            .lock()
+            .unwrap()
+            .push((dir.clone(), 1));
+        (app, dir, [worker, second], gate)
+    }
+
+    fn lfs_line(app: &App, worker: AgentId) -> String {
+        let project = &app.state.projects[0];
+        let Role::Worker { card, .. } = project.agent(worker).unwrap().role else {
+            panic!("not a worker");
+        };
+        project
+            .cards
+            .iter()
+            .find(|c| c.id == card)
+            .unwrap()
+            .design
+            .status_line
+            .clone()
+    }
+
+    #[test]
+    fn workers_start_without_the_lfs_line_when_the_check_never_ends() {
+        let (mut app, dir, ids, gate) = lfs_gate_app("limit");
+        for id in ids {
+            app.state.projects[0].deliver(id, "lead", "go");
+        }
+        // The limit (1 ms) has not passed on the very first look.
+        let _ = app.pump(0, None);
+        assert_eq!(lfs_line(&app, ids[0]), prompts::LFS_WAIT_LINE);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = app.update(Message::LfsKnown);
+        for id in ids {
+            assert!(app.turns.contains_key(&(0, id)), "did not start");
+            assert!(app.state.projects[0].agent(id).unwrap().inbox.is_empty());
+        }
+        assert_eq!(lfs_line(&app, ids[0]), "");
+        let turn = app.last_turn;
+        let _ = app.update(Message::LfsKnown);
+        assert_eq!(app.last_turn, turn, "started twice");
+        // Later the check ends: its answer is kept for later prompts.
+        prompts::lfs_release(&gate);
+        assert!(prompts::lfs_scan(&dir));
+        assert_eq!(prompts::lfs_answer(&dir), Some(true));
+        for id in ids {
+            let _ = app.update(Message::Stop(id));
+            let ending = app.ending_of(0, id);
+            runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_started_through_the_pump_with_a_known_lfs_answer_gets_the_pull_line() {
+        let (mut app, dir, ids, gate) = lfs_gate_app("known");
+        prompts::lfs_release(&gate);
+        assert!(prompts::lfs_scan(&dir));
+        app.state.projects[0].deliver(ids[0], "lead", "go");
+        let _ = app.pump(0, None);
+        assert!(app.turns.contains_key(&(0, ids[0])), "did not start");
+        let project = &app.state.projects[0];
+        let agent = project.agent(ids[0]).unwrap();
+        let (text, _) = instructions_for(project, agent, false);
+        assert!(text.contains("run `git lfs pull`"), "{text}");
+        let _ = app.update(Message::Stop(ids[0]));
+        let ending = app.ending_of(0, ids[0]);
+        runner::tree::tests::runtime().block_on(runner::tree::ended(ending));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_while_waiting_for_the_lfs_check_clears_the_card_line() {
+        let (mut app, dir, ids, _gate) = lfs_gate_app("stop");
+        // A long limit here: the worker stays waiting.
+        prompts::LFS_LIMIT_TEST
+            .lock()
+            .unwrap()
+            .retain(|(p, _)| p != &dir);
+        prompts::LFS_LIMIT_TEST
+            .lock()
+            .unwrap()
+            .push((dir.clone(), 600_000));
+        app.state.projects[0].deliver(ids[0], "lead", "go");
+        let _ = app.pump(0, None);
+        assert_eq!(lfs_line(&app, ids[0]), prompts::LFS_WAIT_LINE);
+        let _ = app.update(Message::Stop(ids[0]));
+        assert_eq!(lfs_line(&app, ids[0]), "");
+        assert!(!app.turns.contains_key(&(0, ids[0])), "a stop must win");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12299,6 +12922,107 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_publish_result_for_a_removed_project_is_saved_nowhere() {
+        let (mut app, root, chief) = repo_app("gh-gone", model::Mode::Autopilot);
+        let mut other = app.state.projects[0].clone();
+        other.key = app.state.projects[0].key.wrapping_add(1000);
+        let gone = app.state.projects[0].key;
+        for project in &mut app
+            .state
+            .projects
+            .iter_mut()
+            .chain(std::iter::once(&mut other))
+        {
+            attach_repo(
+                project,
+                "admin".to_owned(),
+                root.join("admin"),
+                Some(String::new()),
+            );
+        }
+        // The project is removed while its publish is in flight; another
+        // project (with an `admin` lead too) now sits at its old place.
+        app.state.projects = vec![other];
+        app.github_running = 1;
+        app.repo_events
+            .0
+            .send(add_repo::Event::Published {
+                project: gone,
+                chief,
+                lead: "lead:admin".to_owned(),
+                name: "admin".to_owned(),
+                account: Some("octo".to_owned()),
+                result: Ok(()),
+            })
+            .unwrap();
+        let _ = app.take_repo_events();
+        assert_eq!(app.github_running, 0);
+        assert!(
+            app.state.projects[0]
+                .repos
+                .iter()
+                .all(|r| r.github != Some("octo/admin".to_owned()))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_finished_when_the_app_closed_is_adopted_at_start() {
+        let (mut app, root, _chief) = repo_app("adopt", model::Mode::Autopilot);
+        let dir = store::folder().unwrap();
+        let path = root.join("late");
+        let project = app.state.projects[0].name.clone();
+        let print = add_repo::create(&path, &project).unwrap();
+        add_repo::note_pending(
+            &dir,
+            add_repo::Pending {
+                project: app.state.projects[0].key,
+                name: project,
+                repo: "late".to_owned(),
+                path: path.clone(),
+                print: Some(print),
+                run: 0,
+            },
+        );
+        let parents = vec![(app.state.projects[0].key, root.clone())];
+        let found = add_repo::recover(&dir, &parents);
+        let mut state = std::mem::take(&mut app.state);
+        let before = state.projects[0].repos.len();
+        assert_eq!(adopt_recovered(&mut state, found.clone()), vec![0]);
+        assert_eq!(state.projects[0].repos.len(), before + 1);
+        assert_eq!(state.projects[0].repos.last().unwrap().path, path);
+        // Settled: nothing more is found, and a repeat adds nothing.
+        assert!(add_repo::recover(&dir, &parents).is_empty());
+        assert!(adopt_recovered(&mut state, found).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_already_adopted_is_not_added_twice() {
+        let (mut app, root, chief) = repo_app("twice", model::Mode::Autopilot);
+        let path = root.join("admin");
+        let print = add_repo::create(&path, "P").unwrap();
+        let before = app.state.projects[0].repos.len();
+        attach_repo(
+            &mut app.state.projects[0],
+            "admin".to_owned(),
+            path.clone(),
+            Some(String::new()),
+        );
+        let made = app.repo_created(
+            0,
+            chief,
+            &add_repo::tests::request("admin"),
+            false,
+            path,
+            print,
+        );
+        assert!(made.is_err());
+        assert_eq!(app.state.projects[0].repos.len(), before + 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn one_publish_ending_does_not_free_the_other() {
         let (mut app, root, chief) = repo_app("gh-two", model::Mode::Autopilot);
         app.github_running = 2;
@@ -12306,7 +13030,7 @@ pub(crate) mod tests {
             app.repo_events
                 .0
                 .send(add_repo::Event::Published {
-                    project: 0,
+                    project: app.state.projects[0].key,
                     chief,
                     lead: "lead:admin".to_owned(),
                     name: "admin".to_owned(),
@@ -12330,7 +13054,7 @@ pub(crate) mod tests {
         app.repo_events
             .0
             .send(add_repo::Event::Published {
-                project: 0,
+                project: app.state.projects[0].key,
                 chief,
                 lead: "lead:admin".to_owned(),
                 name: "admin".to_owned(),

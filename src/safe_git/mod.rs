@@ -170,7 +170,12 @@ pub fn mark_ui_thread() {
 /// Debug builds: a builder called on the UI thread panics in tests and is
 /// logged once in the app. Release builds do nothing.
 fn not_on_ui_thread() {
-    if cfg!(debug_assertions) && UI_THREAD.get() == Some(&std::thread::current().id()) {
+    check_not_on(UI_THREAD.get());
+}
+
+/// The check itself, with the marked thread given, so a test can use its own.
+fn check_not_on(marked: Option<&std::thread::ThreadId>) {
+    if cfg!(debug_assertions) && marked == Some(&std::thread::current().id()) {
         assert!(
             !cfg!(test),
             "a safe_git builder was called on the UI thread"
@@ -188,12 +193,17 @@ fn not_on_ui_thread() {
 /// Starts reading the user's git settings on a background thread, so the
 /// first `command()` finds them ready. Call it first thing at app start.
 pub fn prefetch() {
+    prefetch_with(|| {
+        user();
+        env_config_works();
+    });
+}
+
+/// `prefetch` with its work passed in (a slow fake one in tests).
+fn prefetch_with(work: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new()
         .name("git-user-prefetch".into())
-        .spawn(|| {
-            user();
-            env_config_works();
-        });
+        .spawn(work);
 }
 
 /// The user's git settings, read with `git config` (about 8 reads).
