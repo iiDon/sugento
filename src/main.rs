@@ -12872,9 +12872,18 @@ pub(crate) mod tests {
         let (mut app2, root2, chief2) = repo_app("gone", model::Mode::Autopilot);
         ask_for_repo(&mut app2, chief2);
         app2.state.projects.clear();
+        // Wait for the folder thread's one news (it is the thread's last act),
+        // then hand it to the app: no fixed sleep, and no thread is left
+        // running in the folder that is deleted below.
+        let news = app2
+            .repo_events
+            .1
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("no news from the folder thread");
+        assert!(matches!(news, add_repo::Event::Created { .. }));
+        app2.repo_events.0.send(news).unwrap();
         let _ = app2.take_repo_events();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let _ = app2.take_repo_events();
+        assert!(app2.state.projects.is_empty());
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(root2);
     }
