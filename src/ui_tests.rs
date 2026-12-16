@@ -1810,6 +1810,13 @@ struct Keys<'a> {
 
 impl<'a> Keys<'a> {
     fn new(view: iced::Element<'a, Message>) -> Self {
+        Self::with_cache(view, Default::default())
+    }
+
+    fn with_cache(
+        view: iced::Element<'a, Message>,
+        cache: iced_runtime::user_interface::Cache,
+    ) -> Self {
         use iced::advanced::renderer::Headless;
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
             iced::Font::DEFAULT,
@@ -1820,7 +1827,7 @@ impl<'a> Keys<'a> {
         let ui = iced_runtime::UserInterface::build(
             view,
             iced::Size::new(1024.0, 768.0),
-            iced_runtime::user_interface::Cache::default(),
+            cache,
             &mut renderer,
         );
         Keys {
@@ -1842,6 +1849,10 @@ impl<'a> Keys<'a> {
             &mut self.renderer,
         );
         self
+    }
+
+    fn finish(self) -> (iced_runtime::user_interface::Cache, Vec<Message>) {
+        (self.ui.into_cache(), self.messages)
     }
 
     /// A left click at `x`, `y`.
@@ -3511,6 +3522,105 @@ fn tab_stays_in_a_popup() {
     keys.tab(false);
     keys.key(Named::Enter);
     assert!(matches!(keys.messages.as_slice(), [Message::ClosePopup]));
+}
+
+// Carry iced's widget state across the same redraws as the window.
+fn composer_keys(app: &App, cache: iced_runtime::user_interface::Cache) -> Keys<'_> {
+    Keys::with_cache(
+        crate::ui::chat::composer(app, &app.state.projects[0].agents[1]),
+        cache,
+    )
+}
+
+fn check_composer_focus(action: &str) {
+    use iced::futures::{FutureExt, StreamExt};
+    let mut app = demo_app();
+    let agent = &mut app.state.projects[0].agents[1];
+    agent.busy = action == "queue";
+    agent.held.clear();
+    app.selected = Some(agent.id);
+    if action == "enter" {
+        // Sending removes the quote, moving the editor in the widget tree.
+        let _ = app.update(Message::QuoteWords("quoted".into()));
+    }
+    let mut keys = composer_keys(&app, Default::default());
+    keys.tab(false);
+    if action == "enter" {
+        keys.tab(false);
+    }
+    keys.send(&iced_test::simulator::typewrite("a").collect::<Vec<_>>());
+    let (cache, messages) = keys.finish();
+    for message in messages {
+        let _ = app.update(message);
+    }
+    assert_eq!(app.input, "a");
+
+    let mut keys = composer_keys(&app, cache);
+    match action {
+        "enter" => keys.key(Named::Enter),
+        "queue" => keys.ctrl_key(Named::Enter),
+        "send" => {
+            // Activate the actual button from its keyboard focus stop.
+            keys.tab(true);
+            keys.key(Named::Enter);
+        }
+        _ => {}
+    }
+    let (cache, mut messages) = keys.finish();
+    let task = match action {
+        "image" => app.paste_image(crate::paste::sample()),
+        "text" => app.update(Message::PasteText(Some("b".into()))),
+        _ => app.update(messages.pop().expect("composer action")),
+    };
+    assert_eq!(app.images.len(), usize::from(action == "image"));
+    assert_eq!(
+        app.state.projects[0].agents[1].held.len(),
+        usize::from(action == "queue")
+    );
+    let mut keys = composer_keys(&app, cache);
+    // Run the immediate widget operation only, never an agent task.
+    if let Some(mut stream) = iced_runtime::task::into_stream(task)
+        && let Some(Some(iced_runtime::Action::Widget(mut op))) = stream.next().now_or_never()
+    {
+        keys.ui.operate(&keys.renderer, op.as_mut());
+    }
+    keys.send(&iced_test::simulator::typewrite("x").collect::<Vec<_>>());
+    let (cache, messages) = keys.finish();
+    for message in messages {
+        let _ = app.update(message);
+    }
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        composer_keys(&app, cache).save(&dir, &format!("composer-{action}"));
+    }
+    assert_eq!(
+        app.input,
+        match action {
+            "image" => "ax",
+            "text" => "abx",
+            _ => "x",
+        }
+    );
+}
+
+#[test]
+fn composer_focus_after_enter() {
+    check_composer_focus("enter");
+}
+#[test]
+fn composer_focus_after_send_button() {
+    check_composer_focus("send");
+}
+#[test]
+fn composer_focus_after_queue() {
+    check_composer_focus("queue");
+}
+#[test]
+fn composer_focus_after_image_paste() {
+    check_composer_focus("image");
+}
+#[test]
+fn composer_focus_after_text_paste() {
+    check_composer_focus("text");
 }
 
 #[test]
