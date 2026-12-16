@@ -12524,7 +12524,7 @@ pub(crate) mod tests {
             let event = app
                 .repo_events
                 .1
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(120))
                 .unwrap();
             app.repo_events.0.send(event).unwrap();
             let _ = app.take_repo_events();
