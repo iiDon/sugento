@@ -689,8 +689,10 @@ fn the_worker_is_not_delayed_and_the_copy_lands_later() {
     fs::create_dir_all(&tree).unwrap();
     let active = register(&tree);
     let mut slow = env();
-    slow.free_bytes = slow_disk;
-    let began = Instant::now();
+    slow.free_bytes = gated_disk;
+    let (open, shut) = std::sync::mpsc::channel();
+    *GATE.0.lock().unwrap() = Some(open);
+    *GATE.1.lock().unwrap() = Some(shut);
     start(
         repo.clone(),
         tree.clone(),
@@ -699,17 +701,41 @@ fn the_worker_is_not_delayed_and_the_copy_lands_later() {
         slow,
         active.clone(),
     );
-    // `start` returned at once although the job needs over a second.
-    assert!(
-        began.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        began.elapsed()
-    );
+    // `start` came back while the job is held at the disk check, so it can
+    // not have waited for the job (no clock: the gate is shut until now).
     assert!(!tree.join("target").exists());
-    assert!(soon(|| tree.join("target/a.txt").is_file()), "never landed");
-    assert!(soon(|| active.finished.load(Ordering::Relaxed)));
+    assert!(!active.finished.load(Ordering::Relaxed));
+    GATE.0.lock().unwrap().take().unwrap().send(()).unwrap();
+    // The seed thread runs at the lowest priority, so on a busy machine it
+    // may be starved for long: wait for it to finish, with a guard only
+    // against a hang.
+    let end = Instant::now() + Duration::from_secs(300);
+    while !active.finished.load(Ordering::Relaxed) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(active.finished.load(Ordering::Relaxed), "never finished");
+    assert_eq!(
+        fs::read_to_string(tree.join("target/a.txt")).unwrap(),
+        "a",
+        "never landed"
+    );
     // The temporary folder is gone.
     assert!(tmps(&root.0.join(".sugento-worktrees")).is_empty());
+}
+
+/// The disk check of `the_worker_is_not_delayed...` waits here until the test
+/// lets it go.
+type Gate = (
+    Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+);
+static GATE: Gate = (Mutex::new(None), Mutex::new(None));
+
+fn gated_disk(_: &Path) -> Option<u64> {
+    if let Some(wait) = GATE.1.lock().unwrap().take() {
+        let _ = wait.recv();
+    }
+    Some(u64::MAX / 2)
 }
 
 /// A folder the worker makes while the copy runs (set by `worker_acts`).
