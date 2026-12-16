@@ -14,6 +14,8 @@ mod card_tools;
 mod chatlog;
 mod claude_files;
 mod column_actions;
+#[cfg(windows)]
+mod crash;
 mod demo;
 mod digest;
 mod events;
@@ -455,6 +457,8 @@ fn main() -> iced::Result {
     // a demo must not look like a session that died without an end line.
     if !demo {
         store::log_exit(concat!("start v", env!("CARGO_PKG_VERSION")));
+        #[cfg(windows)]
+        crash::install();
         slow::watch();
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -495,6 +499,8 @@ fn main() -> iced::Result {
                 iced::Error::GraphicsCreationFailed(_) => "event loop failed: graphics creation",
             }),
         }
+        #[cfg(windows)]
+        crash::finish();
     }
     result
 }
