@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
 use crate::model::{Project, Role, Who};
 use crate::setup::{self, RepoCheck};
 
@@ -10,6 +12,9 @@ use crate::setup::{self, RepoCheck};
 pub fn slug(name: &str) -> String {
     let mut out = String::new();
     for ch in name.trim().chars().flat_map(char::to_lowercase) {
+        if ch.general_category_group() == GeneralCategoryGroup::Mark {
+            continue;
+        }
         if ch.is_alphanumeric() || matches!(ch, '_' | '.') {
             out.push(ch);
         } else if !out.ends_with('-') {
@@ -141,6 +146,11 @@ mod tests {
         assert_eq!(slug("متجر ويب"), "متجر-ويب");
         assert_eq!(slug(" :: "), "");
         assert_eq!(slug("..."), "");
+    }
+
+    #[test]
+    fn a_turkish_capital_i_keeps_its_word_whole() {
+        assert_eq!(slug("İstanbul"), "istanbul");
     }
 
     #[test]
