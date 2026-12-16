@@ -261,6 +261,21 @@ mod tests {
     }
 
     #[test]
+    fn a_result_of_exactly_the_preview_length_is_not_cut() {
+        // Exactly PREVIEW characters: unchanged, no ellipsis.
+        let exact = "é".repeat(PREVIEW);
+        assert_eq!(preview(&serde_json::json!(exact)), exact);
+
+        // One over: cut to PREVIEW characters, then an ellipsis.
+        let over = "é".repeat(PREVIEW + 1);
+        let expected = format!("{exact}…");
+        assert_eq!(preview(&serde_json::json!(over)), expected);
+
+        // Whitespace only: nothing left to show.
+        assert_eq!(preview(&serde_json::json!("  \n\t \n")), "");
+    }
+
+    #[test]
     fn unknown_and_broken_lines_give_nothing() {
         for line in [
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
