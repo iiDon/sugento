@@ -93,6 +93,17 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_of_exactly_the_longest_length_is_not_cut() {
+        let exact = "é".repeat(LONGEST);
+        assert!(!is_cut(&exact));
+        assert_eq!(cut(&exact), exact);
+
+        let longer = "é".repeat(LONGEST + 1);
+        assert!(is_cut(&longer));
+        assert_eq!(cut(&longer), format!("{exact}…"));
+    }
+
+    #[test]
     fn an_arabic_quote_is_cut_on_a_character_not_a_byte() {
         let long = "مرحبا بالعالم ".repeat(100);
         let sent = with_quote("نعم", &long);
