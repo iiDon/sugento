@@ -46,7 +46,8 @@ pub enum RepoLine {
 pub enum Event {
     /// Whose account new repos would go to; the card waits for it.
     Account {
-        project: usize,
+        /// The project's `key`, not its place in the list.
+        project: u64,
         chief: AgentId,
         request: Request,
         account: Result<String, String>,

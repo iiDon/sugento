@@ -7159,12 +7159,13 @@ impl App {
         }
         if request.github {
             // The card names the account, which only `gh` knows.
+            let key = project.key;
             let (gh, events) = (self.gh.clone(), self.repo_events.0.clone());
             let folder = path.parent().map(Path::to_path_buf).unwrap_or(path);
             std::thread::spawn(move || {
                 let account = add_repo::account(&gh, &folder);
                 let _ = events.send(add_repo::Event::Account {
-                    project: pi,
+                    project: key,
                     chief,
                     request,
                     account,
@@ -7227,14 +7228,15 @@ impl App {
         while let Ok(event) = self.repo_events.1.try_recv() {
             match event {
                 add_repo::Event::Account {
-                    project: pi,
+                    project: key,
                     chief,
                     request,
                     account,
                 } => {
-                    let Some(project) = self.state.projects.get(pi) else {
+                    let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
                         continue;
                     };
+                    let project = &self.state.projects[pi];
                     // Checked again: things may have changed meanwhile.
                     let planned = plan_repo(project, &request).and_then(|path| {
                         let waiting = project.agent(chief).is_some_and(|agent| {
@@ -12796,6 +12798,29 @@ pub(crate) mod tests {
 
     fn has_card(app: &App, chief: AgentId) -> bool {
         question::pending(app.state.projects[0].agent(chief).unwrap()).is_some()
+    }
+
+    #[test]
+    fn github_approval_follows_the_requesting_project_after_removal() {
+        for requester in [1, 0] {
+            let (mut app, root, chief) = repo_app("gh-move", model::Mode::AskMe);
+            let mut other = app.state.projects[0].clone();
+            other.key = other.key.wrapping_add(1);
+            app.state.projects.push(other);
+            let _ = app.apply_actions(requester, chief, github_block(""));
+            app.state.projects.remove(0);
+
+            // Wait for the real sender even when no card should appear.
+            let event = app
+                .repo_events
+                .1
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .unwrap();
+            app.repo_events.0.send(event).unwrap();
+            let _ = app.take_repo_events();
+            assert_eq!(has_card(&app, chief), requester == 1);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]
