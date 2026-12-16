@@ -196,6 +196,14 @@ fn iso_seconds(text: &str) -> Option<u64> {
     let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
     // Days since 1970 for a date (the usual "days from civil" sum).
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
@@ -218,5 +226,24 @@ mod tests {
             Some(1796953200)
         );
         assert_eq!(iso_seconds("soon"), None);
+    }
+
+    #[test]
+    fn iso_seconds_rejects_out_of_range_parts() {
+        // Month outside 1..=12.
+        assert_eq!(iso_seconds("2026-00-11T01:40:00+00:00"), None);
+        assert_eq!(iso_seconds("2026-13-11T01:40:00+00:00"), None);
+        // Day outside 1..=31.
+        assert_eq!(iso_seconds("2026-12-00T01:40:00+00:00"), None);
+        assert_eq!(iso_seconds("2026-12-32T01:40:00+00:00"), None);
+        // Hour outside 0..=23.
+        assert_eq!(iso_seconds("2026-12-11T24:40:00+00:00"), None);
+        assert_eq!(iso_seconds("2026-12-11T-1:40:00+00:00"), None);
+        // Minute outside 0..=59.
+        assert_eq!(iso_seconds("2026-12-11T01:60:00+00:00"), None);
+        // Second outside 0..=59.
+        assert_eq!(iso_seconds("2026-12-11T01:40:60+00:00"), None);
+        // Parts inside the ranges still work.
+        assert!(iso_seconds("2026-12-11T01:40:00+00:00").is_some());
     }
 }
