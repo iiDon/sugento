@@ -285,6 +285,7 @@ mod tests {
     /// `%TEMP%\smoke403`.
     #[cfg(windows)]
     #[test]
+    #[ignore = "evidence run: writes %TEMP%\\smoke403; run with --ignored smoke_fake_workers"]
     fn smoke_fake_workers_before_and_after() {
         let (base, repo, ended) = setup("smoke");
         let wt = base.join(".sugento-worktrees");
