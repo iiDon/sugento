@@ -14,6 +14,8 @@ mod card_tools;
 mod chatlog;
 mod claude_files;
 mod column_actions;
+#[cfg(windows)]
+mod crash;
 mod demo;
 mod digest;
 mod events;
@@ -390,6 +392,8 @@ fn expand(folder: &str) -> String {
     out
 }
 
+static EXIT_REASON: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
 fn main() -> iced::Result {
     fix_path();
     // Reads the user's git settings in the background, so no UI-thread call
@@ -451,9 +455,13 @@ fn main() -> iced::Result {
     };
     // Only the app that holds the lock logs its end. A refused app returned above.
     if !demo {
+        #[cfg(windows)]
+        crash::install();
+        slow::watch();
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            store::log_exit(&format!("panic: {info}"));
+            let line = info.location().map_or(0, |loc| loc.line());
+            store::log_exit(&format!("panic: source line {line}"));
             before(info);
         }));
     }
@@ -474,12 +482,23 @@ fn main() -> iced::Result {
         .antialiasing(true)
         .scale_factor(App::scale)
         .run();
-    // Every end passes here, so the log says why even when nothing else did.
+    // iced can also return without either of our explicit exit tasks.
     if !demo {
         match &result {
-            Ok(()) => store::log_exit("event loop ended"),
-            Err(error) => store::log_exit(&format!("event loop failed: {error}")),
+            Ok(()) => store::log_exit(
+                EXIT_REASON
+                    .get()
+                    .copied()
+                    .unwrap_or("event loop ended: no app exit requested"),
+            ),
+            Err(error) => store::log_exit(match error {
+                iced::Error::ExecutorCreationFailed(_) => "event loop failed: executor creation",
+                iced::Error::WindowCreationFailed(_) => "event loop failed: window creation",
+                iced::Error::GraphicsCreationFailed(_) => "event loop failed: graphics creation",
+            }),
         }
+        #[cfg(windows)]
+        crash::finish();
     }
     result
 }
@@ -3362,6 +3381,7 @@ impl App {
                 match result {
                     // The new version is running: this one closes.
                     Ok(()) => {
+                        let _ = EXIT_REASON.set("event loop ended: update installed");
                         self.halt_all();
                         exit_when_ended()
                     }
@@ -4356,6 +4376,7 @@ impl App {
             }
             Message::Mcp(call) => self.on_call(call),
             Message::Quit => {
+                let _ = EXIT_REASON.set("event loop ended: window close request");
                 store::log_exit("clean quit");
                 self.save();
                 self.halt_all();

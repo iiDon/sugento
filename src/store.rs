@@ -167,6 +167,9 @@ pub(crate) fn folder_name() -> &'static str {
 /// pid and why the app ended. Only the last 50 lines are kept. Never fails
 /// loudly: a log must not stop an exit.
 pub fn log_exit(reason: &str) {
+    // The watchdog and window thread can both update the rolling log.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _guard = WRITER.lock().unwrap_or_else(PoisonError::into_inner);
     log_line("exit.log", reason);
 }
 
