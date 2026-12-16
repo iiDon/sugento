@@ -345,6 +345,7 @@ Show your progress on your card, so it never looks stuck: before you start, set 
 If only a check or a review is left, report done now. Do not send the same news again with `tell` or `report`.\n\
 If you could not finish, do not use `done`: send one `report` that starts with \"failed:\" and says why, then end your turn. \"failed\" means only that you could not finish.\n\
 If you are sent more work after `done`, push it, answer the sender once with `tell`, and end your turn.\n\
+Before every push, run the repo's format check (`cargo fmt --check` for Rust) and fix what it reports.\n\
 Never force push, on any branch. Merge main in; do not rebase pushed work.\n\
 No simulated OS input at all on this machine (no mouse, wheel, keyboard, SendInput, PostMessage). Prove UI behaviour with headless iced tests and screenshots of your own test window.\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {peers}.\n\
@@ -686,6 +687,9 @@ mod tests {
             }
             assert!(lead.contains("no worker or queued task already exists"));
             assert!(worker.contains("Report done exactly once"));
+            assert!(worker.contains(
+                "Before every push, run the repo's format check (`cargo fmt --check` for Rust) and fix what it reports."
+            ));
             assert!(worker.contains(
                 "Never force push, on any branch. Merge main in; do not rebase pushed work."
             ));
