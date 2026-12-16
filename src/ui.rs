@@ -5766,6 +5766,37 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             .style(ghost(true))
             .on_press(Message::LanesReset),
     );
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    let used = match settings.build_bytes {
+        Some(Some(b)) => format!("Build folders of ended tasks use {}", gb(b)),
+        Some(None) => "Build folder size unknown (the count failed)".to_owned(),
+        None => "Counting build folders of ended tasks…".to_owned(),
+    };
+    let free_label = if settings.confirm_free {
+        match settings.build_bytes {
+            Some(Some(b)) => format!(
+                "Click again: delete build folders of ended tasks ({})",
+                gb(b)
+            ),
+            _ => "Click again: delete build folders of ended tasks (size unknown)".to_owned(),
+        }
+    } else {
+        "Free now".to_owned()
+    };
+    lanes = lanes.push(text(used).size(13).color(MUTED));
+    lanes = lanes.push(
+        button(
+            row![icon(Icon::Refresh, 15.0, MUTED), text(free_label).size(13)]
+                .spacing(8)
+                .align_y(Center),
+        )
+        .padding([7, 12])
+        .style(ghost(true))
+        .on_press(Message::FreeBuild),
+    );
+    if !settings.free_note.is_empty() {
+        lanes = lanes.push(text(settings.free_note.clone()).size(13).color(MUTED));
+    }
 
     let delete_label = if settings.confirm_delete {
         "Click again to remove"
