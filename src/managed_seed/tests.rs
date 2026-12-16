@@ -572,13 +572,16 @@ fn a_new_worker_is_seeded_from_the_finished_app_seed_and_never_into_the_seed() {
 
 #[test]
 fn a_child_that_writes_a_lot_to_stderr_does_not_hang() {
-    // More than any pipe holds (64 KB on Linux, 4 KB on Windows).
+    // More than any pipe holds (64 KB on Linux, 4 KB on Windows). Few, long
+    // lines: the child runs at a low priority, and a `cmd` loop of thousands
+    // of short echoes is starved for minutes on a busy machine.
     #[cfg(windows)]
     let mut command = {
         let mut c = std::process::Command::new("cmd");
+        let line = "x".repeat(2000);
         c.args([
             "/C",
-            "for /L %i in (1,1,3000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 1>&2",
+            &format!("for /L %i in (1,1,200) do @echo {line} 1>&2"),
         ]);
         c
     };
@@ -598,7 +601,6 @@ fn a_child_that_writes_a_lot_to_stderr_does_not_hang() {
         std::thread::sleep(Duration::from_secs(60));
         watchdog.store(true, Ordering::Relaxed);
     });
-    let began = std::time::Instant::now();
     assert_eq!(
         run_one(command, "noisy", &cancel, 0, Path::new(".")),
         Ok(())
@@ -607,7 +609,6 @@ fn a_child_that_writes_a_lot_to_stderr_does_not_hang() {
         !cancel.load(Ordering::Relaxed),
         "it hung until the watchdog"
     );
-    assert!(began.elapsed() < Duration::from_secs(50));
     drop(guard);
 }
 
