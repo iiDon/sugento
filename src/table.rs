@@ -171,6 +171,16 @@ mod tests {
     }
 
     #[test]
+    fn rows_stop_at_a_code_fence_and_taken_counts_them() {
+        let (table, taken) = read("|A|\n|-|\n|1|\n```rust |x\n|2|").unwrap();
+        assert_eq!(table.rows, [["1"]]);
+        assert_eq!(taken, 3);
+        let (table, taken) = read("|A|\n|-|\nplain").unwrap();
+        assert!(table.rows.is_empty());
+        assert_eq!(taken, 2);
+    }
+
+    #[test]
     fn the_first_part_of_a_folded_reply_is_still_a_table() {
         let long = format!("|A|\n|-|\n{}", "|x|\n".repeat(60));
         let (table, _) = read(crate::chatlog::cut(&long).unwrap()).unwrap();
