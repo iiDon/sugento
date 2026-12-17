@@ -65,9 +65,6 @@ pub struct Node {
     pub dim: bool,
     /// The repo of a team lead; `None` for the orchestrator.
     pub repo: Option<usize>,
-    /// How far to scroll the boards sideways to bring this lead's board
-    /// into view; `None` when its board is not on screen.
-    pub board_x: Option<f32>,
     /// One small moon per task of this lead, in the colour of its column.
     pub moons: Vec<Color>,
 }
@@ -83,6 +80,8 @@ pub struct Flow {
 }
 
 pub struct MapView {
+    /// Width of the viewport, even when the drawing scrolls sideways.
+    pub viewport: f32,
     pub chief: Option<Node>,
     pub leads: Vec<Node>,
     pub flows: Vec<Flow>,
@@ -199,6 +198,7 @@ impl MapView {
     /// Places the nodes for a strip `width` pixels wide and returns the
     /// size of the drawing on screen.
     pub fn frame(&mut self, width: f32) -> Size {
+        self.viewport = width;
         let framing = frame(width, self.chief.as_ref(), &self.leads);
         if let Some(chief) = &mut self.chief {
             chief.x = framing.chief_x;
@@ -210,7 +210,7 @@ impl MapView {
         framing.size
     }
 
-    fn spots(&self) -> impl Iterator<Item = (&Node, Point, f32, bool)> {
+    fn spots(&self) -> impl DoubleEndedIterator<Item = (&Node, Point, f32, bool)> {
         let chief = self
             .chief
             .iter()
@@ -222,10 +222,16 @@ impl MapView {
         chief.chain(leads)
     }
 
-    fn hit(&self, at: Point) -> Option<AgentId> {
-        self.spots()
-            .find(|(_, center, radius, _)| center.distance(at) <= radius + 6.0)
-            .map(|(node, ..)| node.id)
+    fn hit(&self, at: Point) -> Option<&Node> {
+        // Labels extend to the right. Only the nearest eligible node on
+        // this row needs its label checked, even on a long strip.
+        let (node, center, radius, chief) = self.spots().rev().find(|(_, center, radius, _)| {
+            (at.y - center.y).abs() <= radius + 6.0 && at.x >= center.x - radius - 6.0
+        })?;
+        let label = (at.y - center.y).abs() <= 22.0
+            && at.x >= center.x
+            && at.x <= center.x + reach(node, chief).1;
+        (label || center.distance(at) <= radius + 6.0).then_some(node)
     }
 }
 
@@ -242,17 +248,14 @@ impl canvas::Program<Message> for MapView {
         // Left click opens the chat; right click opens the manage popup.
         if let iced::Event::Mouse(mouse::Event::ButtonPressed(button)) = event {
             let at = cursor.position_in(bounds)?;
-            let id = self.hit(Point::new(at.x / self.zoom, at.y / self.zoom))?;
+            let node = self.hit(Point::new(at.x / self.zoom, at.y / self.zoom))?;
             // A lead's click also brings its board into view.
-            let board_x = self
-                .leads
-                .iter()
-                .find(|l| l.id == id)
-                .and_then(|l| l.board_x);
-            let message = match (button, board_x) {
-                (mouse::Button::Left, Some(x)) => Message::ShowLead(id, x),
-                (mouse::Button::Left, None) => Message::SelectAgent(id),
-                (mouse::Button::Right, _) => Message::OpenAgent(id),
+            let message = match (button, node.repo) {
+                (mouse::Button::Left, Some(repo)) => {
+                    Message::ShowLead(node.id, repo, self.viewport)
+                }
+                (mouse::Button::Left, None) => Message::SelectAgent(node.id),
+                (mouse::Button::Right, _) => Message::OpenAgent(node.id),
                 _ => return None,
             };
             return Some(canvas::Action::publish(message).and_capture());
@@ -1435,7 +1438,6 @@ mod framing_tests {
             selected: false,
             dim: false,
             repo: None,
-            board_x: None,
             moons: Vec::new(),
         }
     }
@@ -1551,6 +1553,7 @@ mod framing_tests {
     fn framing_places_the_nodes_and_sets_the_scale() {
         let (chief, leads) = demo_team();
         let mut view = MapView {
+            viewport: 0.0,
             chief: Some(chief),
             leads,
             flows: Vec::new(),

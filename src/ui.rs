@@ -70,6 +70,7 @@ fn offset() -> i64 {
 
 /// Every pane starts with a bar of this height, so their lines meet.
 const BAR: f32 = 64.0;
+const GRIP: f32 = 7.0;
 const PAD: f32 = sp::S20;
 const GAP: f32 = sp::S20;
 /// Width of the soft fade at an edge that hides more columns.
@@ -87,11 +88,11 @@ const MAX_BOARDS: usize = 3;
 type El<'a> = Element<'a, Message>;
 
 thread_local! {
-    /// How much bigger the map and the boards are drawn than normal.
+    /// How much bigger the boards are drawn than normal.
     static ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
-/// A size on the map or a board, made bigger or smaller by the board zoom.
+/// A size on a board, made bigger or smaller by the board zoom.
 fn z(size: f32) -> f32 {
     size * ZOOM.with(|zoom| zoom.get())
 }
@@ -635,9 +636,9 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
 fn grip<'a>(side: Side) -> El<'a> {
     mouse_area(
         container(rule::vertical(sp::HAIR).style(line))
-            .width(7)
+            .width(GRIP)
             .height(Fill)
-            .center_x(7),
+            .center_x(GRIP),
     )
     .on_press(Message::Grab(side))
     .interaction(iced::mouse::Interaction::ResizingHorizontally)
@@ -2507,6 +2508,59 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     .align_y(Center))
 }
 
+/// Size the columns for both the current view and a lead's destination
+/// after the chat opens. The extra inset keeps the edge arrow off cards.
+fn board_lanes<'a>(
+    app: &'a App,
+    project: &'a Project,
+    shown: &[usize],
+    viewport: f32,
+) -> (Vec<columns::Lane<'a>>, f32) {
+    let width = (viewport - 2.0 * PAD) / app.state.board_zoom;
+    let count = shown.len().max(1) as f32;
+    let share = (width - (count - 1.0) * GAP) / count;
+    let (lanes, inner) = columns::lanes(
+        app,
+        project,
+        shown,
+        share - 2.0,
+        width - PAD / app.state.board_zoom - 2.0,
+        Some(MAX_LANE),
+    );
+    (lanes, inner + 2.0)
+}
+
+/// A hidden board has no offset. A visible board may move when opening
+/// chat changes how many columns fit on a page. Aim at its final position.
+pub(crate) fn lead_target(app: &App, repo: usize, viewport: f32) -> Option<f32> {
+    let project = app.project()?;
+    let shown = shown_repos(app, project);
+    let place = shown.iter().position(|&r| r == repo)?;
+    let right = app.pane(Side::Right);
+    let extra = if right > 0.01 {
+        app.state.chat * (1.0 - right)
+    } else {
+        app.state.chat + GRIP
+    };
+    let width = (viewport - extra).max(1.0);
+    let (_, board) = board_lanes(app, project, &shown, width);
+    let zoom = app.state.board_zoom;
+    let stride = (board + GAP) * zoom;
+    let total = shown.len() as f32 * stride - GAP * zoom;
+    let first = crate::SLACK.0 + PAD + ((width - 2.0 * PAD - total) / 2.0).max(0.0);
+    let boards: Vec<_> = (0..shown.len())
+        .map(|i| {
+            let left = first + i as f32 * stride;
+            crate::board::Span {
+                id: i as u64,
+                left,
+                right: left + board * zoom,
+            }
+        })
+        .collect();
+    Some(crate::board::jump(&boards, boards[place], width))
+}
+
 fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let header = container(iced::widget::responsive(move |size| {
         project_header(app, project, size.width)
@@ -2523,8 +2577,6 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             size.width,
             (size.height - strip_h - columns::SUMMARY_H).max(0.0),
         );
-        // Zoomed in, the same window holds less; zoomed out, more.
-        let width = (size.width - 2.0 * PAD) / z(1.0);
         let boards_count = shown.len().max(1) as f32;
         // Columns the user collapsed take little room.
         let open = project
@@ -2553,18 +2605,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // boards scroll instead.
         app.fit
             .set(((fit * 100.0).floor() / 100.0).clamp(min_fit(), 2.0));
-        let share = (width - (boards_count - 1.0) * GAP) / boards_count;
-        // Use the entire viewport for paging across repos. The extra inset
-        // keeps the edge arrow clear of the rightmost visible card.
-        let (lanes, inner) = columns::lanes(
-            app,
-            project,
-            &shown,
-            share - 2.0,
-            width - PAD / z(1.0) - 2.0,
-            Some(MAX_LANE),
-        );
-        let board_width = inner + 2.0;
+        let (lanes, board_width) = board_lanes(app, project, &shown, size.width);
         let width = boards_count * board_width + (boards_count - 1.0) * GAP;
         // Lanes take the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
@@ -2612,21 +2653,6 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .map(|place| slack_x + PAD + spare + place as f32 * z(board_width + GAP) + z(1.0))
             .collect();
         let spans = columns::spans(&lanes, &origins);
-        // A click on a lead brings its board into view.
-        for lead in &mut team.leads {
-            lead.board_x = lead
-                .repo
-                .and_then(|repo| shown.iter().position(|&r| r == repo))
-                .map(|place| {
-                    let left = origins[place] - z(1.0);
-                    let board = crate::board::Span {
-                        id: 0,
-                        left,
-                        right: left + z(board_width),
-                    };
-                    crate::board::jump(&spans, board, size.width)
-                });
-        }
         let strip = map_strip(app, team, drawing, strip_h);
         column![
             strip,
@@ -2835,7 +2861,6 @@ fn map_view(app: &App, project: &Project, shown: &[usize]) -> MapView {
             dim: !shown.contains(&index),
             mark: Some(map_mark(agent)),
             repo: Some(index),
-            board_x: None,
             moons,
         });
         flows.push(Flow {
@@ -2854,10 +2879,10 @@ fn map_view(app: &App, project: &Project, shown: &[usize]) -> MapView {
         selected: app.selected == Some(agent.id),
         dim: false,
         repo: None,
-        board_x: None,
         moons: Vec::new(),
     });
     MapView {
+        viewport: 0.0,
         chief,
         leads,
         flows,
@@ -6374,7 +6399,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             ),
                 setting(
                 "Board zoom",
-                "Makes only the map and the boards smaller or bigger. Hold Ctrl and turn the mouse wheel over the board.",
+                "Hold Ctrl and turn the mouse wheel over the board to zoom. The map fits the window automatically.",
                 text(format!("{}%", (app.state.board_zoom * 100.0).round()))
                     .size(text_size::BODY)
                     .font(bold())
@@ -7237,6 +7262,93 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Click through the real strip scroller and canvas, including the
+    /// coordinate translation after scrolling to the last lead.
+    fn click_lead(app: &mut App, repo: usize, scroll: bool) {
+        let size = iced::Size::new(1280.0, 800.0);
+        let left = app.state.sidebar + GRIP;
+        let right = if app.state.chat_open {
+            app.state.chat + GRIP
+        } else {
+            0.0
+        };
+        let width = size.width - left - right;
+        let project = app.project().unwrap();
+        let mut team = map_view(app, project, &shown_repos(app, project));
+        let drawing = team.frame(width);
+        let lead = &team.leads[repo];
+        let y = BAR + sp::HAIR + drawing.height * 0.78;
+        let mut screen =
+            iced_test::Simulator::with_size(iced::Settings::default(), size, app.view());
+        let mut x = left + lead.x * team.zoom;
+        if scroll {
+            assert!(x > left + width);
+            screen.point_at(iced::Point::new(left + 50.0, y));
+            let _ = screen.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels {
+                    x: -drawing.width,
+                    y: 0.0,
+                },
+            })]);
+            // Click the name, to the right of the circle.
+            x += 50.0 * team.zoom - (drawing.width - width);
+        }
+        screen.point_at(iced::Point::new(x, y));
+        let _ = screen.simulate(iced_test::simulator::click());
+        let messages: Vec<_> = screen.into_messages().collect();
+        for message in messages {
+            assert!(!matches!(message, Message::BoardScrolled(_)));
+            let _ = app.update(message);
+        }
+        assert_eq!(app.selected, Some(lead.id));
+        assert!(app.state.chat_open);
+    }
+
+    #[test]
+    fn clicking_api_targets_its_board_even_when_chat_opens() {
+        let mut app = crate::tests::test_app();
+        app.demo = true;
+        app.state = crate::demo::state();
+        for (i, column) in app.state.projects[0].columns.iter_mut().enumerate() {
+            column.folded = Some(i == 0);
+        }
+        let mut targets = Vec::new();
+        for open in [true, false] {
+            app.state.chat_open = open;
+            app.panes = [1.0, if open { 1.0 } else { 0.0 }];
+            app.selected = None;
+            app.board_at = app.home();
+            click_lead(&mut app, 1, false);
+            assert!(app.board_at.x > app.home().x + 662.0);
+            assert_eq!(app.focus, None);
+            targets.push(app.board_at.x);
+        }
+        assert_eq!(targets[0], targets[1]);
+    }
+
+    #[test]
+    fn the_scrolled_strip_opens_a_hidden_eighth_board() {
+        let mut app = crate::tests::test_app();
+        app.demo = true;
+        app.state = crate::demo::state();
+        app.panes = [1.0, 1.0];
+        let project = &mut app.state.projects[0];
+        for repo in 3..8 {
+            let mut extra = project.repos[0].clone();
+            extra.name = format!("repo-{repo}");
+            project.repos.push(extra);
+            let mut lead = project.lead_of(0).unwrap().clone();
+            lead.id = project.next();
+            lead.role = Role::Lead { repo };
+            project.agents.push(lead);
+        }
+        app.focus = Some(0);
+        app.board_at.x = 950.0;
+        click_lead(&mut app, 7, true);
+        assert_eq!(app.focus, Some(7));
+        assert_eq!(app.board_at, app.home());
+    }
 
     #[test]
     fn the_sidebar_list_keeps_its_height_and_the_cards_give_way() {
