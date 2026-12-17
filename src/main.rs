@@ -9762,10 +9762,7 @@ fn instructions_in(
     if primed && held == version {
         return (String::new(), None);
     }
-    let mut text = prompts::preamble(project, agent);
-    if tools {
-        text.push_str(prompts::TOOLS);
-    }
+    let mut text = prompts::instructions(project, agent, tools);
     if primed {
         text = format!("{UPDATED}\n{text}");
     }

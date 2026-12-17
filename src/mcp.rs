@@ -613,13 +613,13 @@ impl Tool {
     fn listing(self) -> Value {
         let (description, properties, required) = match self {
             Tool::Whoami => (
-                "Who you are in Sugento: your address, role, project, repo and task card.",
+                "Your address, role, project, repo and card.",
                 json!({}),
                 json!([]),
             ),
             Tool::Send => (
-                "Send a message to another agent by address (or to `user`). It is delivered at once; a busy agent reads it when its running step ends, unless `now` is true (only when it cannot wait: it cuts the agent's current step; honoured only from the orchestrator to anyone and from a lead to its own workers, ignored otherwise).",
-                json!({"to": {"type": "string"}, "text": {"type": "string"}, "now": {"type": "boolean"}}),
+                "Message an agent by address, or `user`. A busy agent reads it when its current step ends.",
+                json!({"to": {"type": "string"}, "text": {"type": "string"}, "now": {"type": "boolean", "description": "Only if it cannot wait: cuts the agent's current step. Works from the orchestrator, and from a lead to its own workers."}}),
                 json!(["to", "text"]),
             ),
             Tool::ReportDone => (
@@ -633,12 +633,12 @@ impl Tool {
                 json!(["outcome", "did"]),
             ),
             Tool::CheckMail => (
-                "The messages that arrived for you since your turn began. They are not sent again.",
+                "Messages that arrived since your turn began. Each is shown once.",
                 json!({}),
                 json!([]),
             ),
             Tool::Ask => (
-                "Ask the user for a decision only a human can make. It returns at once; the answer arrives later as a message.",
+                "Ask the user for a decision only a human can make. The answer comes later as a message.",
                 json!({
                     "question": {"type": "string"},
                     "options": {"type": "array", "items": {"type": "string"}, "description": "Fixed answers to offer."},
@@ -655,7 +655,7 @@ impl Tool {
                 json!(["card", "column"]),
             ),
             Tool::MoveToThread => (
-                "The user's latest message in General is about one card: move it and your answer to that card's thread. Say one line first.",
+                "Move the user's latest General message, and your answer, to this card's thread.",
                 json!({"card": {"type": "integer"}}),
                 json!(["card"]),
             ),
@@ -679,22 +679,22 @@ impl Tool {
                 json!(["card", "reason"]),
             ),
             Tool::Spawn => (
-                "Start a worker on one task now. Refused when the issue already has a running or idle worker or a queued task; the refusal names who holds it.",
+                "Start a worker on one task now. Refused when the issue already has a worker or a queued task.",
                 json!({
                     "title": {"type": "string"},
-                    "task": {"type": "string", "description": "What the worker must do."},
-                    "issue": {"type": "integer", "description": "The GitHub issue it belongs to."},
+                    "task": {"type": "string", "description": "Self-contained instructions."},
+                    "issue": {"type": "integer", "description": "Its GitHub issue."},
                     "branch": {"type": "string"},
                     "model": {"type": "string"},
                 }),
                 json!(["title", "task"]),
             ),
             Tool::Queue => (
-                "Plan a task; the app starts it when it may. Refused when the issue already has a running or queued worker.",
+                "Plan a task; the app starts it when it may. Refused when the issue already has a worker or a queued task.",
                 json!({
                     "title": {"type": "string"},
-                    "task": {"type": "string", "description": "What the worker must do."},
-                    "issue": {"type": "integer", "description": "The GitHub issue it belongs to."},
+                    "task": {"type": "string", "description": "Self-contained instructions."},
+                    "issue": {"type": "integer", "description": "Its GitHub issue."},
                     "branch": {"type": "string"},
                     "model": {"type": "string"},
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Files it will touch."},
@@ -703,7 +703,7 @@ impl Tool {
                 json!(["title", "task", "issue"]),
             ),
             Tool::RequestReview => (
-                "Asks the app to look at the card's pull request now; the app's own rules then decide, including Autopilot merge. At most one look per 30 seconds for a card.",
+                "Have the app look at the card's pull request now; its own rules then decide, including Autopilot merge. At most once per 30 seconds per card.",
                 json!({"card": {"type": "integer"}}),
                 json!(["card"]),
             ),
@@ -774,7 +774,7 @@ impl Tool {
                 )
             }
             Tool::SetSteps => (
-                "Set the steps shown on a task card. A worker may leave out `card`.",
+                "Set the steps on a task card: at most 12, of 6 words each.",
                 json!({
                     "card": {"type": "integer"},
                     "steps": {"type": "array", "items": {
@@ -786,7 +786,7 @@ impl Tool {
                 json!(["steps"]),
             ),
             Tool::UpdateStep => (
-                "Change the state of one step, counted from 1. A worker may leave out `card`.",
+                "Set one step's state; `index` counts from 1.",
                 json!({
                     "card": {"type": "integer"},
                     "index": {"type": "integer"},
@@ -795,7 +795,7 @@ impl Tool {
                 json!(["index", "state"]),
             ),
             Tool::SetBadges => (
-                "Set up to 4 badges (16 characters each) shown on a task card. A worker may leave out `card`.",
+                "Set up to 4 badges (16 characters each) on a task card.",
                 json!({
                     "card": {"type": "integer"},
                     "badges": {"type": "array", "maxItems": 4, "items": {
@@ -807,7 +807,7 @@ impl Tool {
                 json!(["badges"]),
             ),
             Tool::SetFields => (
-                "Set up to 6 label and value rows (label 20, value 60 characters) shown on a task card. A worker may leave out `card`.",
+                "Set up to 6 rows on a task card (label 20, value 60 characters).",
                 json!({
                     "card": {"type": "integer"},
                     "fields": {"type": "array", "maxItems": 6, "items": {
@@ -819,7 +819,7 @@ impl Tool {
                 json!(["fields"]),
             ),
             Tool::SetLinks => (
-                "Set up to 4 links (label 30 characters, https addresses only) shown on a task card. A worker may leave out `card`.",
+                "Set up to 4 https links on a task card (label 30 characters).",
                 json!({
                     "card": {"type": "integer"},
                     "links": {"type": "array", "maxItems": 4, "items": {
@@ -831,32 +831,32 @@ impl Tool {
                 json!(["links"]),
             ),
             Tool::SetStatusLine => (
-                "Set the one plain line under a task card's title (at most 10 words, 80 characters). Empty text clears it. A worker may leave out `card`.",
+                "Set the line under a task card's title: at most 10 words (80 characters). Empty text clears it.",
                 json!({"card": {"type": "integer"}, "text": {"type": "string"}}),
                 json!(["text"]),
             ),
             Tool::SetProgress => (
-                "Set how far a task is, as a whole number of percent from 0 to 100. Send `percent: null` to clear the bar. A worker may leave out `card`.",
+                "Set a task card's progress bar in percent; null clears it.",
                 json!({"card": {"type": "integer"}, "percent": {"type": ["integer", "null"], "minimum": 0, "maximum": 100}}),
                 json!(["percent"]),
             ),
             Tool::SetNote => (
-                "Set a short note shown when the task card is opened (at most 40 words, 280 characters, one line). Empty text clears it. A worker may leave out `card`.",
+                "Set the note shown when a task card is opened: one line, at most 40 words (280 characters). Empty text clears it.",
                 json!({"card": {"type": "integer"}, "text": {"type": "string"}}),
                 json!(["text"]),
             ),
             Tool::SetEmoji => (
-                "Set exactly one emoji shown before a task card's title. Empty text clears it. A worker may leave out `card`.",
+                "Set the one emoji before a task card's title. Empty text clears it.",
                 json!({"card": {"type": "integer"}, "emoji": {"type": "string"}}),
                 json!(["emoji"]),
             ),
             Tool::SetAccent => (
-                "Set the accent colour of a task card, one of a fixed list. Send `accent: null` to clear it. Red, orange and green are not allowed: the app uses them for how a task is going. A worker may leave out `card`.",
-                json!({"card": {"type": "integer"}, "accent": {"type": ["string", "null"], "enum": ["blue", "violet", "pink", "teal", "grey", null]}}),
+                "Set a task card's accent colour; null clears it.",
+                json!({"card": {"type": "integer"}, "accent": {"type": ["string", "null"], "enum": ["blue", "violet", "pink", "teal", "grey", "brown", null]}}),
                 json!(["accent"]),
             ),
             Tool::SetStatus => (
-                "Tell the user how it is going, as one status card in your chat: a headline (at most 10 words) and a few items. Orchestrator only.",
+                "Show the user how it is going as one status card in your chat: a headline of at most 10 words and a few items.",
                 json!({
                     "headline": {"type": "string"},
                     "items": {"type": "array", "items": {
@@ -883,15 +883,17 @@ impl Tool {
                 json!(["name"]),
             ),
         };
+        // No `additionalProperties: false` and no empty `required`: every
+        // agent pays for them on every turn, and a call with an unknown
+        // argument is refused anyway, with the known ones named.
+        let mut schema = json!({"type": "object", "properties": properties});
+        if required.as_array().is_some_and(|r| !r.is_empty()) {
+            schema["required"] = required;
+        }
         json!({
             "name": self.name(),
             "description": description,
-            "inputSchema": {
-                "type": "object",
-                "properties": properties,
-                "required": required,
-                "additionalProperties": false,
-            },
+            "inputSchema": schema,
         })
     }
 
@@ -1338,11 +1340,7 @@ async fn answer(
                     *listed = true;
                     role.clone()
                 });
-            let tools: Vec<Value> = Tool::ALL
-                .into_iter()
-                .filter(|tool| role.as_ref().is_some_and(|r| tool.may(r).is_ok()))
-                .map(Tool::listing)
-                .collect();
+            let tools = role.as_ref().map(listed).unwrap_or_default();
             Ok(json!({"tools": tools}))
         }
         "tools/call" => call(params, token, id.to_string(), calls, &door.tokens, seen).await,
@@ -1353,6 +1351,29 @@ async fn answer(
         Err((code, why)) => failure(id, code, &why),
     };
     (200, Some(reply))
+}
+
+/// The tools a role is shown: only those it may call, and only the
+/// arguments it can use. Every listed token is paid for on every turn, so a
+/// worker is not shown `card` (it is always its own) or `send`'s `now` (only
+/// honoured from above). It may still pass them.
+pub fn listed(role: &Role) -> Vec<Value> {
+    Tool::ALL
+        .into_iter()
+        .filter(|tool| tool.may(role).is_ok())
+        .map(|tool| {
+            let mut listing = tool.listing();
+            if matches!(role, Role::Worker { .. })
+                && let Some(properties) = listing["inputSchema"]["properties"].as_object_mut()
+            {
+                properties.remove("card");
+                if tool == Tool::Send {
+                    properties.remove("now");
+                }
+            }
+            listing
+        })
+        .collect()
 }
 
 fn failure(id: Value, code: i64, why: &str) -> Value {

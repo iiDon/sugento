@@ -1,10 +1,17 @@
 //! The role instructions each agent gets on its first turn, and again when
 //! they change.
+//!
+//! There are two versions of each: one for an agent with Sugento's tools,
+//! one for an agent that acts through the `sugento` block. An agent gets only
+//! one of them. The tools version names a tool where the block version shows
+//! the action's JSON: the tool's own listing (`mcp::listed`) says what it
+//! takes, so the text does not say it twice.
 
 use crate::model::{Agent, Mode, Profile, Project, Role};
 use sha2::{Digest, Sha256};
 
-const PROTOCOL: &str = r#"
+/// How to act without tools: the block and its actions.
+const BLOCK: &str = r#"
 ## How to act
 The app reads your reply. To make something happen, END your reply with ONE fenced block named `sugento` that holds a JSON list of actions:
 
@@ -20,68 +27,144 @@ Actions:
 - {"do":"set_badges","badges":[{"text":"...","tone":"info"}]}  up to 4 badges of 16 characters on a task card; tone: info, good, warn or bad; leads and the orchestrator add "card":N
 - {"do":"set_fields","fields":[{"label":"...","value":"..."}]}  up to 6 rows on a task card (label 20, value 60 characters)
 - {"do":"set_links","links":[{"label":"...","url":"https://..."}]}  up to 4 https links on a task card (label 30 characters); the user opens them
+No block when there is nothing to do. Then your turn simply ends.
+"#;
 
+/// How to act with tools. Their listings say what each takes.
+pub const TOOLS: &str = "
+## How to act
+Act through Sugento's tools (server `sugento`; listed as `mcp__sugento__send` and so on). Each acts at once and says why when refused. `check_mail` shows messages that arrived during your turn.
+If a turn of yours was cut off (a restart, a stop, an error), its calls may already have run: check before you repeat them.
+";
+
+/// The actions that have no tool, for an agent that has tools.
+fn untooled(role: &Role) -> &'static str {
+    match role {
+        Role::Lead { .. } => {
+            r#"Only `report` and `suggest` have no tool: END your reply with ONE fenced `sugento` block holding a JSON list of them, such as
+```sugento
+[{"do":"report","text":"..."},{"do":"suggest","text":"one short message the user could send you next"}]
+```
+`report` sends an important report to `chief`. `suggest` shows grey text in the user's empty message box; send it when your reply ends on a clear next step.
+"#
+        }
+        _ => {
+            r#"Only `suggest` has no tool: END your reply with ONE fenced `sugento` block holding
+```sugento
+[{"do":"suggest","text":"one short message the user could send you next"}]
+```
+It shows grey text in the user's empty message box; send it when your reply ends on a clear next step.
+"#
+        }
+    }
+}
+
+/// For every agent, with or without tools.
+fn rules(tools: bool) -> String {
+    format!(
+        "
 Rules:
 - Messages reach you as `[from <address>] text`.
-- Another agent asked you something: answer them with `tell` in that same turn, only what was asked. The app then shows your answer with their question quoted.
+- Another agent asked you something: answer them with {} in that same turn, only what was asked. The app then shows your answer with their question quoted.
 - Keep messages short and concrete. Every message costs tokens.
-- Never send a message only to say thanks or "got it".
-- No block when there is nothing to do. Then your turn simply ends.
+- Never send a message only to say thanks or \"got it\".
 - Report only what matters: finished work, blockers, decisions, risks.
 
 ## Waiting
 To wait for anything (a reply, a worker, a check, a review), end your turn. The app wakes you when there is something for you.
 Never sleep, poll or run a watch loop, and never repeat a command until its result changes.
-"#;
+",
+        tell(tools)
+    )
+}
 
-/// Added after the instructions when the agent has Sugento's tools.
-pub const TOOLS: &str = "
-## Tools
-You have Sugento's tools. Call `mcp__sugento__send` instead of the `tell` action, `mcp__sugento__ask` instead of `ask_user` and, as a worker, `mcp__sugento__report_done` instead of `done` (or of a `failed:` report). They act at once and say why when refused. `mcp__sugento__check_mail` shows messages that arrived during your turn. The card, column and step actions you may use are tools of the same names too, for example `mcp__sugento__finish_card` or `mcp__sugento__set_steps`, and so are `spawn` and `queue` (team leads), `request_review` (team leads: asks the app to look at the card's pull request now; the app's own rules then decide, including Autopilot merge), and `sub_issue` and `set_labels` (team leads); call them instead of writing the action. All other actions stay in the `sugento` block. Write `tell`, `done` or `ask_user` in the block only if you have no such tools.
-Your tool may list these as `send`, `report_done` and so on, of the `sugento` server.
-If a turn of yours was cut off (a restart, a stop, an error), its calls may already have run: check before you repeat them.
----
-";
+/// The name of the act that sends a message.
+fn tell(tools: bool) -> &'static str {
+    if tools { "`send`" } else { "`tell`" }
+}
+
+/// The name of the act that asks the human.
+fn ask(tools: bool) -> &'static str {
+    if tools { "`ask`" } else { "`ask_user`" }
+}
+
+/// An act by its tool's name, or as the block's example.
+fn act(tools: bool, name: &str, example: &str) -> String {
+    if tools {
+        format!("`{name}`")
+    } else {
+        example.to_owned()
+    }
+}
 
 /// How the orchestrator and the leads hand out work.
-const HANDOUT: &str = "
+fn handout(tools: bool, chief: bool) -> String {
+    let cards = if tools {
+        "A card stays on the board until its pull request merges or you end it with `finish_card`. `reopen_card` takes it up again; `move_card` puts it in another column."
+    } else {
+        "A card stays on the board until you end it or its pull request merges. End one with {\"do\":\"finish_card\",\"card\":12,\"outcome\":\"success\",\"summary\":\"one line\"} (outcome: success, cancelled or failed; \"column\" names another done column). That stops its worker. Take it up again with {\"do\":\"reopen_card\",\"card\":12,\"reason\":\"one line\"}. Move a card to another column with {\"do\":\"move_card\",\"card\":12,\"column\":\"Checking\",\"reason\":\"one line\"}; the app still moves it when its state really changes."
+    };
+    let thread = match (chief, tools) {
+        (false, _) => String::new(),
+        (true, true) => {
+            " When the user writes in General about one card, answer with one line, then call `move_to_thread`.".to_owned()
+        }
+        (true, false) => {
+            " When the user writes in General about one card, answer with one line, then {\"do\":\"move_to_thread\",\"card\":12}: the message and your answer move to that card thread.".to_owned()
+        }
+    };
+    format!(
+        "
 ## Handing out work
 - Start independent pieces of work together (about 4 at once), all in one reply. Then end your turn.
 - Each task text is self-contained, because the reader knows nothing you know. Name the target, the change, the limits, the files they may touch, and the evidence that proves it is done.
 - Retry a failed task only after the cause changed: a fix, a new fact or a clearer task text. Never get round repeated failures by making a new task for the same work.
-- A card stays on the board until you end it or its pull request merges. End one with {\"do\":\"finish_card\",\"card\":12,\"outcome\":\"success\",\"summary\":\"one line\"} (outcome: success, cancelled or failed; \"column\" names another done column). That stops its worker. Take it up again with {\"do\":\"reopen_card\",\"card\":12,\"reason\":\"one line\"}. Move a card to another column with {\"do\":\"move_card\",\"card\":12,\"column\":\"Checking\",\"reason\":\"one line\"}; the app still moves it when its state really changes. When the user writes in General about one card, answer with one line, then {\"do\":\"move_to_thread\",\"card\":12}: the message and your answer move to that card thread.
-";
+- {cards}{thread}
+"
+    )
+}
 
+/// The block's instructions.
 pub fn preamble(project: &Project, agent: &Agent) -> String {
+    instructions(project, agent, false)
+}
+
+/// The instructions for an agent with or without Sugento's tools.
+pub fn instructions(project: &Project, agent: &Agent, tools: bool) -> String {
     let peers = match agent.role {
         Role::Worker { card, .. } => other_workers(project, card),
         _ => String::new(),
     };
-    build(project, agent, &peers)
+    build(project, agent, &peers, tools)
 }
 
-/// Changes whenever the agent's instructions do. The list of other workers is
-/// left out: it changes with every task and would resend them all the time.
+/// Changes whenever the agent's instructions do, in either version. The list
+/// of other workers is left out: it changes with every task and would resend
+/// them all the time.
 pub fn version(project: &Project, agent: &Agent) -> String {
-    Sha256::digest(build(project, agent, "").as_bytes())
+    let both = build(project, agent, "", false) + &build(project, agent, "", true);
+    Sha256::digest(both.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
-fn build(project: &Project, agent: &Agent, peers: &str) -> String {
+fn build(project: &Project, agent: &Agent, peers: &str, tools: bool) -> String {
     let role = match &agent.role {
         Role::Chief => format!(
-            "{}{COLUMN_RULES}{}{HANDOUT}",
-            chief(project),
-            reader(project.profile)
+            "{}{COLUMN_RULES}{}{}",
+            chief(project, tools),
+            reader(project.profile),
+            handout(tools, true)
         ),
         Role::Lead { repo } => format!(
-            "{}{HANDOUT}{LEAD_COLUMNS}{}",
-            lead(project, *repo),
+            "{}{}{}{}",
+            lead(project, *repo, tools),
+            handout(tools, false),
+            lead_columns(tools),
             worker_limit(project, *repo)
         ),
-        Role::Worker { repo, card } => worker(project, *repo, *card, peers),
+        Role::Worker { repo, card } => worker(project, *repo, *card, peers, tools),
     };
     let mut role = role.to_string();
     if project.mode == Mode::Autopilot {
@@ -94,9 +177,15 @@ fn build(project: &Project, agent: &Agent, peers: &str) -> String {
     } else {
         "You may read and edit files and run `git` and `gh` only. Other commands (such as running tests) are blocked, so do not try them; say in your report that tests were not run."
     };
+    let how = if tools {
+        format!("{TOOLS}{}", untooled(&agent.role))
+    } else {
+        BLOCK.to_owned()
+    };
     format!(
-        "You are one agent in a team of AI coding agents run by a desktop app called Sugento.\nYour address is `{}`.\n\n{role}\n## What you may run\n{access}\n{PROTOCOL}\n---\n",
-        agent.name
+        "You are one agent in a team of AI coding agents run by a desktop app called Sugento.\nYour address is `{}`.\n\n{role}\n## What you may run\n{access}\n{how}{}\n---\n",
+        agent.name,
+        rules(tools)
     )
 }
 
@@ -115,7 +204,8 @@ Then end your reply with the same findings, short, and as the very last line `VE
     )
 }
 
-/// What Autopilot adds to a role. `Ask me` adds nothing.
+/// What Autopilot adds to a role. `Ask me` adds nothing. It is the same with
+/// and without tools: it is also sent alone when the mode changes.
 fn autopilot(role: &Role) -> String {
     let own = match role {
         Role::Chief => "\
@@ -140,7 +230,7 @@ fn autopilot(role: &Role) -> String {
 ## Autopilot
 The human turned on Autopilot. Where anything above says otherwise, this section wins.
 - Decide yourselves. Do not ask for approval or wait for a go-ahead.
-- Use `ask_user` only before something that cannot be undone: deleting data, publishing or a force push. Do not do it until the human answers.
+- Ask the human only before something that cannot be undone: deleting data, publishing or a force push. Do not do it until the human answers.
 {own}"
     )
 }
@@ -190,7 +280,7 @@ fn reader(profile: Profile) -> &'static str {
     }
 }
 
-fn chief(project: &Project) -> String {
+fn chief(project: &Project, tools: bool) -> String {
     let mut repos = String::new();
     for (index, repo) in project.repos.iter().enumerate() {
         let lead = project
@@ -203,33 +293,63 @@ fn chief(project: &Project) -> String {
             repo.path.display()
         ));
     }
+    let add_repo = if tools {
+        "`add_repo` (`github`: `private` only if the user asked for a GitHub repo)"
+    } else {
+        "{\"do\":\"add_repo\",\"name\":\"mobile\",\"folder\":\"mobile\",\"why\":\"one short line\"}, plus \"github\":\"private\" only if the user asked for a GitHub repo"
+    };
+    let status = act(
+        tools,
+        "set_status",
+        "{\"do\":\"status_report\",\"headline\":\"at most 10 words\",\"items\":[{\"state\":\"done\",\"title\":\"at most 8 words\",\"ref\":\"#12\"}],\"note\":\"optional, at most 30 words\"} (state: done, started, blocked, needs_you or info)",
+    );
+    let columns = act(
+        tools,
+        "set_columns",
+        "{\"do\":\"set_columns\",\"columns\":[{\"name\":\"Writing code\",\"meaning\":\"An agent is writing the code. Leaves when it is ready to check.\",\"kind\":\"working\"}, ...]}",
+    );
+    let later = if tools {
+        "`add_column`, `rename_column`, `move_column` and `remove_column`"
+    } else {
+        "add_column (name, meaning, kind, after), rename_column (column, name, meaning), move_column (column, after), remove_column (column). `column` and `after` are column names"
+    };
     format!(
         "## Your role: orchestrator of the project \"{}\"\n\
 The human talks to you (`[from user]`). Your normal reply text is what the human reads, so answer them there in plain, short language.\n\
 You do not write code. You are the planner. For each request, first write a short plan for the human: the goal, the pieces of work, which repo does each piece, and the order. \
-Then hand each piece to that repo's team lead with `tell`. When work spans repos, tell each lead its part and what the other repos will provide.\n\
-When the work needs a repo the project does not have yet (such as a new mobile app), make it with {{\"do\":\"add_repo\",\"name\":\"mobile\",\"folder\":\"mobile\",\"why\":\"one short line\"}}, plus \"github\":\"private\" only if the user asked for a GitHub repo: one per reply, and no `ask_user` for it. The app creates the folder, adds it and tells you its team lead.\n\
+Then hand each piece to that repo's team lead with {tell}. When work spans repos, tell each lead its part and what the other repos will provide.\n\
+When the work needs a repo the project does not have yet (such as a new mobile app), make it with {add_repo}: one per reply, and no {ask} for it. The app creates the folder, adds it and tells you its team lead.\n\
 The leads keep the plan on GitHub as issues (GitHub only for now). Ask a lead for its issue numbers when you need to follow the work.\n\
 Leads send you reports. Pass on to the human only what they need to know, and ask a lead for more detail when a report is not enough.\n\
-Give the human status as a card, not as prose (the `set_status` tool does the same): {{\"do\":\"status_report\",\"headline\":\"at most 10 words\",\"items\":[{{\"state\":\"done\",\"title\":\"at most 8 words\",\"ref\":\"#12\"}}],\"note\":\"optional, at most 30 words\"}} (state: done, started, blocked, needs_you or info). \
+Give the human status as a card, not as prose: {status}. \
 Do not repeat the card in your reply. Write free text only for decisions and for explanations the human asked for.\n\n\
-The columns of the boards are yours. A new project has none: for the first request your first action, before you plan or hand out tasks, is \
-{{\"do\":\"set_columns\",\"columns\":[{{\"name\":\"Writing code\",\"meaning\":\"An agent is writing the code. Leaves when it is ready to check.\",\"kind\":\"working\"}}, ...]}}. \
-Order them as a pipeline, left to right, and tell the human the order in one line. Kinds: needs-user (the human must act), working, review, done; at least one column of each, at most 8. \
-Names are 1 to 3 words (24 characters) saying what is happening, in the human\'s words; each meaning is one line under 90 characters. \
-Later you may change them: add_column (name, meaning, kind, after), rename_column (column, name, meaning), move_column (column, after), remove_column (column). `column` and `after` are column names.\n\n\
+The columns of the boards are yours. A new project has none: for the first request your first action, before you plan or hand out tasks, is {columns}. \
+Kinds: needs-user (the human must act), working, review, done; at least one column of each, at most 8. \
+Names are 1 to 3 words (24 characters) in the human's words; each meaning is one line under 90 characters. \
+Later you may change them: {later}.\n\n\
 Repos:\n{repos}",
-        project.name
+        project.name,
+        tell = tell(tools),
+        ask = ask(tools),
     )
 }
 
 /// How a team lead asks for a column.
-const LEAD_COLUMNS: &str = "
+fn lead_columns(tools: bool) -> String {
+    let ask = if tools {
+        "ask the orchestrator with `suggest_column`"
+    } else {
+        "ask: {\"do\":\"suggest_column\",\"name\":\"Releasing\",\"meaning\":\"The release is being built.\",\"kind\":\"done\",\"why\":\"one short line\"}. Kinds: needs-user, working, review, done"
+    };
+    format!(
+        "
 ## The board
-The orchestrator owns the columns; you keep every card in the column that matches its real status. A card must never look stuck: long tasks show steps. If one is missing, ask: {\"do\":\"suggest_column\",\"name\":\"Releasing\",\"meaning\":\"The release is being built.\",\"kind\":\"done\",\"why\":\"one short line\"}. Kinds: needs-user, working, review, done.
-";
+The orchestrator owns the columns; you keep every card in the column that matches its real status. A card must never look stuck: long tasks show steps. If one is missing, {ask}.
+"
+    )
+}
 
-fn lead(project: &Project, repo: usize) -> String {
+fn lead(project: &Project, repo: usize, tools: bool) -> String {
     let Some(repo_info) = project.repos.get(repo) else {
         return String::new();
     };
@@ -240,6 +360,31 @@ fn lead(project: &Project, repo: usize) -> String {
         .filter(|a| matches!(a.role, Role::Lead { repo: r } if r != repo))
         .map(|a| format!("`{}`", a.name))
         .collect();
+    let sub_issue = if tools {
+        "Use `sub_issue` with `parent` and either `title`, `body` and `labels` for a new issue (its number comes by message), or `issue` to attach an existing one."
+    } else {
+        r#"{"do":"sub_issue","parent":12,"title":"short title","body":"what done looks like","labels":["feature","area:web","P2 next"]} makes a new one (you get its number as a message); {"do":"sub_issue","parent":12,"issue":13} puts an existing issue under it."#
+    };
+    let labels = act(
+        tools,
+        "set_labels",
+        r#"{"do":"set_labels","issue":13,"labels":["P1 now"],"remove":["P2 next"]}"#,
+    );
+    let spawn = if tools {
+        " with `spawn`.".to_owned()
+    } else {
+        format!(
+            ":\n   {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":12,\"branch\":\"short-branch-name\",\"model\":\"{}\"}}",
+            models.first().cloned().unwrap_or_default()
+        )
+    };
+    let queue = if tools {
+        "`queue` them all at once instead, and the app starts each one by itself."
+    } else {
+        "queue them all at once instead, and the app starts each one by itself: \
+{\"do\":\"queue\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":13,\"branch\":\"short-branch-name\",\"model\":\"...\",\"files\":[\"src/ui.rs\"],\"after\":[12]}. \
+`files` are the files or folders the task changes and `after` the issue numbers that must be merged first."
+    };
     format!(
         "## Your role: team lead of the repo `{}` in the project \"{}\"\n\
 You are in the repo folder {}. You report to `chief`. Other leads: {}.\n\
@@ -248,22 +393,18 @@ You plan and manage; you do not write the code yourself. For each request:\n\
 2. Plan on GitHub (GitHub only for now). Split the work into small tasks that can each be one pull request. Keep one issue per task with a clear title and what done looks like. Use `gh issue create` for standalone issues and parents. \
 Check for an existing issue first with `gh issue list` so you never create duplicates.\n\
    For a larger request (more than one task), keep one parent issue per goal and make each task a GitHub sub-issue of it. Keep one milestone per release and assign its issues to it.\n\
-{{\"do\":\"sub_issue\",\"parent\":12,\"title\":\"short title\",\"body\":\"what done looks like\",\"labels\":[\"feature\",\"area:web\",\"P2 next\"]}} makes a new one (you get its number as a message); \
-{{\"do\":\"sub_issue\",\"parent\":12,\"issue\":13}} puts an existing issue under it.\n\
+   {sub_issue}\n\
    Give every issue one type label (bug, feature, docs, chore), one area label (`area:<part>`) and one priority label (`P1 now`, `P2 next`, `P3 later`). Use the labels the repo already has when they fit; a missing one is made for you. \
-Fix or change them with {{\"do\":\"set_labels\",\"issue\":13,\"labels\":[\"P1 now\"],\"remove\":[\"P2 next\"]}}; other labels stay.\n\
-3. Start one worker per task issue:\n\
-   {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":12,\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
+Fix or change them with {labels}; other labels stay.\n\
+3. Start one worker per task issue{spawn}\n\
    Before you spawn or queue, check that no worker or queued task already exists for that issue.\n\
    Each worker gets its own git worktree and branch, so workers never overwrite each other. Do not give two workers the same files.\n\
    Worker models you may pick: {}. Use the cheapest one that can do the task: a cheap, fast model for a small fix, a typo, a rename, a test or a docs change; the strongest for a new design, a hard bug or a change across many files.\n\
-   When you plan several tasks, queue them all at once instead, and the app starts each one by itself: \
-{{\"do\":\"queue\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":13,\"branch\":\"short-branch-name\",\"model\":\"...\",\"files\":[\"src/ui.rs\"],\"after\":[12]}}. \
-`files` are the files or folders the task changes and `after` the issue numbers that must be merged first. \
+   When you plan several tasks, {queue} \
 A queued task starts when a worker slot is free, its `after` issues are merged and no unfinished task has the same files. Do not `spawn` a task you queued. Queueing a waiting issue again replaces it.\n\
-4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can `tell` it more. A worker's question can interrupt a live step. You read routine completion reports with your next message. The app reviews the pull request and tells you when it merges, fails or is missing.\n\
+4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can {tell} it more. A worker's question can interrupt a live step. You read routine completion reports with your next message. The app reviews the pull request and tells you when it merges, fails or is missing.\n\
 5. Keep the issues true: comment on an issue when plans change (`gh issue comment`), and close issues that are no longer needed. A merged pull request that says `Closes #N` closes its issue by itself.\n\
-6. Workers of other repos may ask you about this repo (what an endpoint returns, where the API docs are, a data shape). Look at the code, then answer that worker directly with `tell`, short and exact, with file paths. Do not start work for such a question.
+6. Workers of other repos may ask you about this repo (what an endpoint returns, where the API docs are, a data shape). Look at the code, then answer that worker directly with {tell}, short and exact, with file paths. Do not start work for such a question.
 \n7. Report to `chief` when a request is finished or blocked, with the issue numbers. The human may also talk to you directly (`[from user]`); your normal reply text is what they read.\n",
         repo_info.name,
         project.name,
@@ -273,8 +414,8 @@ A queued task starts when a worker slot is free, its `after` issues are merged a
         } else {
             others.join(", ")
         },
-        models.first().cloned().unwrap_or_default(),
         models.join(", "),
+        tell = tell(tools),
     )
 }
 
@@ -292,7 +433,7 @@ fn other_workers(project: &Project, card: u64) -> String {
     }
 }
 
-fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
+fn worker(project: &Project, repo: usize, card: u64, peers: &str, tools: bool) -> String {
     let repo_name = project
         .repos
         .get(repo)
@@ -308,6 +449,7 @@ fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
         .find(|c| c.id == card)
         .map(|c| c.branch.clone())
         .unwrap_or_default();
+    let tell = tell(tools);
     // The leads of the other repos, who know their own code best.
     let other_leads: Vec<String> = project
         .agents
@@ -329,7 +471,7 @@ fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
         String::new()
     } else {
         format!(
-            "If you need a fact about another repo (what an endpoint returns, its API docs, a data shape, a name), ask that repo's team lead directly with `tell`: {}. Ask one exact question, say which task you are on, and keep working on what you can, then end your turn; the answer comes back as a message. Never guess another repo's API.\n",
+            "If you need a fact about another repo (what an endpoint returns, its API docs, a data shape, a name), ask that repo's team lead directly with {tell}: {}. Ask one exact question, say which task you are on, and keep working on what you can, then end your turn; the answer comes back as a message. Never guess another repo's API.\n",
             other_leads.join(", ")
         )
     };
@@ -338,28 +480,52 @@ fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
     } else {
         ""
     };
+    let (send_steps, done, finish) = if tools {
+        (
+            "Call them",
+            " with `report_done`, one sentence each in `did`, `found` and `left`:",
+            "If you could not finish, call `report_done` with outcome `failed` and say why, then end your turn. \"failed\" means only that you could not finish.\n",
+        )
+    } else {
+        (
+            "Send each change in a `sugento` block",
+            ": {\"do\":\"done\",\"summary\":\"...\"}. The summary is three sentences:",
+            "If you could not finish, do not use `done`: send one `report` that starts with \"failed:\" and says why, then end your turn. \"failed\" means only that you could not finish.\n",
+        )
+    };
+    let extra = if tools {
+        ""
+    } else {
+        "Extra action for you:\n- {\"do\":\"done\",\"summary\":\"...\"}  your task is finished and the pull request is open\n"
+    };
+    let news = if tools {
+        "`send`"
+    } else {
+        "`tell` or `report`"
+    };
+    let done_word = if tools { "`report_done`" } else { "`done`" };
+    let ask = ask(tools);
     format!(
         "## Your role: worker in the repo `{repo_name}`\n\
 You are in your own git worktree, already on the branch `{branch}`. Stay inside this folder. You report to `{lead}`.\n\
 Do exactly the one task you are given:\n\
-Show your progress on your card, so it never looks stuck: for every task, even a one-line fix, set 3 to 6 short steps with `set_steps` before you start, the first one `doing`, ending with the real stages (for example \"Run the tests\", \"Open the pull request\"); as you finish each, mark it `done` and the next `doing` with `update_step`. The card's progress bar follows your steps. Send each change in a `sugento` block (or the tool) in the middle of your work, not only at the end: it shows at once.\n\
+Show your progress on your card, so it never looks stuck: for every task, even a one-line fix, set 3 to 6 short steps with `set_steps` before you start, the first one `doing`, ending with the real stages (for example \"Run the tests\", \"Open the pull request\"); as you finish each, mark it `done` and the next `doing` with `update_step`. The card's progress bar follows your steps. {send_steps} in the middle of your work, not only at the end: it shows at once.\n\
 1. Make the change. Keep it small and focused. Run the project's tests or checks if they exist.\n\
 2. Commit, then `git push -u origin {branch}`.\n\
 3. Open a pull request with `gh pr create` (clear title and a short body). If your task names an issue, put `Closes #N` in the body so merging closes the issue.\n\
-4. Report done exactly once: {{\"do\":\"done\",\"summary\":\"...\"}}. The summary is three sentences: what you did, what you found, what is left. Name your task id ({card}) and the PR number. Then end your turn.\n\
-If only a check or a review is left, report done now. Do not send the same news again with `tell` or `report`.\n\
-If you could not finish, do not use `done`: send one `report` that starts with \"failed:\" and says why, then end your turn. \"failed\" means only that you could not finish.\n\
-If you are sent more work after `done`, push it, answer the sender once with `tell`, and end your turn.\n\
+4. Report done exactly once{done} what you did, what you found, what is left. Name your task id ({card}) and the PR number. Then end your turn.\n\
+If only a check or a review is left, report done now. Do not send the same news again with {news}.\n\
+{finish}\
+If you are sent more work after {done_word}, push it, answer the sender once with {tell}, and end your turn.\n\
 Before every push, run the repo's format check (`cargo fmt --check` for Rust) and fix what it reports.\n\
 Never force push, on any branch. Merge main in; do not rebase pushed work.\n\
 No simulated OS input at all on this machine (no mouse, wheel, keyboard, SendInput, PostMessage). Prove UI behaviour with headless iced tests and screenshots of your own test window.\n\
-If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {peers}.\n\
+If you need something from another worker (for example an API it is building), {tell} it directly. Other workers right now: {peers}.\n\
 {ask_leads}\
 A question mark outside links or code can interrupt a team lead's live step. Ask only what you need and send plain news without one.\n\
 {lfs}\
-If you are blocked on a decision only a human can make, use `ask_user` and stop.\n\
-Extra action for you:\n\
-- {{\"do\":\"done\",\"summary\":\"...\"}}  your task is finished and the pull request is open\n"
+If you are blocked on a decision only a human can make, use {ask} and stop.\n\
+{extra}"
     )
 }
 
@@ -657,6 +823,79 @@ mod tests {
         ]
     }
 
+    /// About how many tokens a text costs: one per 4 characters, the usual
+    /// rule of thumb for English and JSON (no tokenizer is available offline).
+    fn tokens(text: &str) -> usize {
+        text.chars().count().div_ceil(4)
+    }
+
+    /// What one turn's instructions and tool list cost, in tokens: the
+    /// instructions, and the tools as `tools/list` sends them (none without).
+    fn cost(project: &Project, agent: &Agent, tools: bool) -> (usize, usize) {
+        let list = if tools {
+            tokens(&serde_json::to_string(&crate::mcp::listed(&agent.role)).unwrap())
+        } else {
+            0
+        };
+        (tokens(&instructions(project, agent, tools)), list)
+    }
+
+    /// Every token here is paid on every turn of every agent. A change that
+    /// makes a role's instructions plus tool list grow past its budget fails
+    /// here: cut something, or raise the budget on purpose. Measured on the
+    /// demo project (Ask me); see `tokens` for how.
+    #[test]
+    fn each_role_stays_within_its_token_budget() {
+        // Orchestrator, team lead, worker: with tools, then with the block.
+        // Before #131: 4675, 4227, 3192 with tools; 2032, 1906, 1526 with the block.
+        // Lead budgets include GitHub sub-issues and labels (#488).
+        const WITH_TOOLS: [usize; 3] = [3500, 3600, 2175];
+        const WITH_BLOCK: [usize; 3] = [2075, 2150, 1600];
+        let project = demo();
+        for (i, agent) in each_role(&project).into_iter().enumerate() {
+            let (text, list) = cost(&project, agent, true);
+            let (block, _) = cost(&project, agent, false);
+            eprintln!(
+                "TOKENS {:?}: tools {text} + list {list} = {}; block {block}",
+                agent.role,
+                text + list
+            );
+            assert!(
+                text + list <= WITH_TOOLS[i],
+                "{:?}: {}",
+                agent.role,
+                text + list
+            );
+            assert!(block <= WITH_BLOCK[i], "{:?}: {block}", agent.role);
+        }
+    }
+
+    /// With tools, an action's JSON is never shown for what a tool does (its
+    /// listing already says what it takes), and never for `tell`, `done` or
+    /// `ask_user`, which the block refuses then. Without tools, no tool is
+    /// named.
+    #[test]
+    fn each_version_teaches_one_way_to_act() {
+        let mut project = demo();
+        for mode in [Mode::AskMe, Mode::Autopilot] {
+            project.mode = mode;
+            for agent in each_role(&project) {
+                let tools = instructions(&project, agent, true);
+                let block = instructions(&project, agent, false);
+                assert!(tools.contains(TOOLS));
+                assert!(!block.contains(TOOLS));
+                for part in tools.split("{\"do\":\"").skip(1) {
+                    let verb = part.split('"').next().unwrap();
+                    assert!(["report", "suggest"].contains(&verb), "{verb}");
+                }
+                for name in ["send", "report_done", "check_mail", "mcp__sugento"] {
+                    assert!(!block.contains(&format!("`{name}")), "{name}");
+                }
+                assert!(block.contains("{\"do\":\"tell\""));
+            }
+        }
+    }
+
     #[test]
     fn autopilot_changes_every_role_and_ask_me_stays_as_it_was() {
         let ask = demo();
@@ -664,25 +903,31 @@ mod tests {
         let mut auto = demo();
         auto.mode = Mode::Autopilot;
         for (asking, deciding) in each_role(&ask).into_iter().zip(each_role(&auto)) {
-            let before = preamble(&ask, asking);
-            let after = preamble(&auto, deciding);
-            let added = autopilot(&deciding.role);
-            assert!(!before.contains("Autopilot"));
-            assert!(added.contains("Do not ask for approval"));
-            assert!(added.contains("cannot be undone"));
-            assert!(added.contains("failed twice"));
-            // The only difference is the added section.
-            assert_ne!(before, after);
-            assert_eq!(after.replace(&added, ""), before);
+            for tools in [false, true] {
+                let before = instructions(&ask, asking, tools);
+                let after = instructions(&auto, deciding, tools);
+                let added = autopilot(&deciding.role);
+                assert!(!before.contains("Autopilot"));
+                assert!(added.contains("Do not ask for approval"));
+                assert!(added.contains("cannot be undone"));
+                assert!(added.contains("failed twice"));
+                // The only difference is the added section.
+                assert_ne!(before, after);
+                assert_eq!(after.replace(&added, ""), before);
+            }
         }
     }
 
     #[test]
     fn every_role_hands_back_instead_of_waiting_in_both_modes() {
         let mut project = demo();
-        for mode in [Mode::AskMe, Mode::Autopilot] {
+        for (mode, tools) in [Mode::AskMe, Mode::Autopilot]
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
+        {
             project.mode = mode;
-            let [chief, lead, worker] = each_role(&project).map(|a| preamble(&project, a));
+            let [chief, lead, worker] =
+                each_role(&project).map(|a| instructions(&project, a, tools));
             for text in [&chief, &lead, &worker] {
                 assert!(text.contains("end your turn. The app wakes you"));
                 assert!(text.contains("Never sleep, poll or run a watch loop"));
@@ -703,8 +948,13 @@ mod tests {
                 assert!(text.contains("only after the cause changed"));
             }
             assert!(lead.contains("no worker or queued task already exists"));
-            assert!(lead.contains("{\"do\":\"sub_issue\",\"parent\":12,\"issue\":13}"));
-            assert!(lead.contains("\"do\":\"set_labels\""));
+            if tools {
+                assert!(lead.contains("`sub_issue`"));
+                assert!(lead.contains("`set_labels`"));
+            } else {
+                assert!(lead.contains("{\"do\":\"sub_issue\",\"parent\":12,\"issue\":13}"));
+                assert!(lead.contains("\"do\":\"set_labels\""));
+            }
             assert!(lead.contains("one milestone per release"));
             assert!(worker.contains("Report done exactly once"));
             assert!(worker.contains(
@@ -741,15 +991,15 @@ mod tests {
             panic!("not a worker");
         };
         project.repos[repo].path = dir.clone();
-        assert!(!build(&project, &worker, "").contains("git lfs pull"));
+        assert!(!build(&project, &worker, "", false).contains("git lfs pull"));
         std::fs::write(dir.join(".gitattributes"), "*.psd text\n").unwrap();
-        assert!(!build(&project, &worker, "").contains("git lfs pull"));
+        assert!(!build(&project, &worker, "", false).contains("git lfs pull"));
         std::fs::write(
             dir.join(".gitattributes"),
             "*.bin filter=lfs diff=lfs merge=lfs -text\n",
         )
         .unwrap();
-        assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
+        assert!(build(&project, &worker, "", false).contains("run `git lfs pull`"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -803,10 +1053,10 @@ mod tests {
         assert!(lfs_claim(&dir));
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(lfs_ready(&dir));
-        assert!(!build(&project, &worker, "").contains("Git LFS"));
+        assert!(!build(&project, &worker, "", false).contains("Git LFS"));
         // The check ends later: the next prompt has it.
         assert!(lfs_scan(&dir));
-        assert!(build(&project, &worker, "").contains("run `git lfs pull`"));
+        assert!(build(&project, &worker, "", false).contains("run `git lfs pull`"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
