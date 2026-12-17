@@ -749,7 +749,8 @@ fn the_decision_mode_is_chosen_with_the_segmented_control() {
     } else {
         ("Autopilot", model::Mode::Autopilot)
     };
-    interact_sized(&mut app, iced::Size::new(1200.0, 1600.0), |screen| {
+    // Tall enough to show the whole Project page with the three demo repos.
+    interact_sized(&mut app, iced::Size::new(1200.0, 2000.0), |screen| {
         screen.click(click).expect("the other side of the control");
     });
     assert_eq!(app.state.projects[0].mode, want);

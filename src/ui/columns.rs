@@ -153,7 +153,7 @@ pub(super) fn title<'a>(app: &App, column: &'a BoardColumn, wide: f32, color: Co
         format!("{name}: {}", column.meaning)
     };
     let label = text(shown)
-        .size(z(13.0))
+        .size(z(text_size::LABEL))
         .font(bold())
         .color(color.scale_alpha(alpha))
         .wrapping(text::Wrapping::None);
@@ -167,10 +167,10 @@ fn hover<'a>(control: impl Into<El<'a>>, words: String) -> El<'a> {
     }
     iced::widget::tooltip(
         control,
-        container(text(words).size(12).color(TEXT))
-            .padding([5, 9])
+        container(text(words).size(text_size::CAPTION).color(TEXT))
+            .padding(sp::BUTTON_SM)
             .max_width(320)
-            .style(panel(CARD, LINE, 8.0)),
+            .style(panel(CARD, LINE, radius::MD)),
         iced::widget::tooltip::Position::Bottom,
     )
     .gap(6)
@@ -179,7 +179,7 @@ fn hover<'a>(control: impl Into<El<'a>>, words: String) -> El<'a> {
 
 /// The button in a column's header that collapses it.
 pub(super) fn fold_button<'a>(column: u64) -> El<'a> {
-    button(center(icon(Icon::Minus, z(12.0), MUTED)))
+    button(center(icon(Icon::Minus, z(icon_size::XS), MUTED)))
         .width(z(22.0))
         .height(z(22.0))
         .padding(0)
@@ -229,15 +229,15 @@ pub(super) fn strip<'a>(lane: &Lane<'a>, cards: usize, flash: f32) -> El<'a> {
     let asks = column.kind == crate::model::Kind::NeedsYou && cards > 0;
     let count = container(
         text(cards.to_string())
-            .size(z(12.0))
+            .size(z(text_size::CAPTION))
             .font(bold())
             .color(if asks { RED } else { mix(TEXT, tint, 0.5) }),
     )
-    .padding([z(1.0), z(6.0)])
+    .padding([z(sp::HAIR), z(sp::S6)])
     .style(panel(
         tint.scale_alpha(0.12 + 0.3 * flash),
         tint.scale_alpha(0.35 + 0.5 * flash),
-        8.0,
+        radius::MD,
     ));
     let name = canvas(Sideways {
         name: column.name.clone(),
@@ -247,12 +247,12 @@ pub(super) fn strip<'a>(lane: &Lane<'a>, cards: usize, flash: f32) -> El<'a> {
     .height(Fill);
     let strip = button(
         column![dot(tint), count, name]
-            .spacing(z(8.0))
+            .spacing(z(sp::S8))
             .align_x(Center),
     )
     .width(z(board::STRIP))
     .height(Fill)
-    .padding([z(12.0), 0.0])
+    .padding([z(sp::S12), 0.0])
     .style(ghost(false))
     .on_press(Message::FoldColumn(column.id, false));
     hover(strip, format!("{}: {}", column.name, column.meaning))
@@ -309,7 +309,7 @@ fn chips<'a>(
     width: f32,
 ) -> El<'a> {
     let view = app.board_x();
-    let mut row = Row::new().spacing(6);
+    let mut row = Row::new().spacing(sp::S6);
     for lane in lanes.iter().filter(|l| !l.closing) {
         let column = lane.column;
         let mine: Vec<Span> = spans
@@ -324,18 +324,18 @@ fn chips<'a>(
             row![
                 dot(tint),
                 text(&column.name)
-                    .size(12)
+                    .size(text_size::CAPTION)
                     .wrapping(text::Wrapping::None)
                     .color(if seen { TEXT } else { MUTED }),
                 text(count.to_string())
-                    .size(12)
+                    .size(text_size::CAPTION)
                     .font(bold())
                     .color(if seen { tint } else { MUTED }),
             ]
-            .spacing(6)
+            .spacing(sp::S6)
             .align_y(Center),
         )
-        .padding([4, 10])
+        .padding(sp::BUTTON_SM)
         .style(ghost(seen));
         // The board whose copy of this column is nearest the window.
         let nearest = mine
@@ -345,13 +345,16 @@ fn chips<'a>(
             chip.on_press_maybe(nearest.map(|&s| Message::JumpTo(board::jump(spans, s, width)))),
         );
     }
-    container(row.wrap()).width(Fill).padding([6.0, PAD]).into()
+    container(row.wrap())
+        .width(Fill)
+        .padding([sp::S6, PAD])
+        .into()
 }
 
 /// A round button at the edge that scrolls towards more columns.
 fn arrow<'a>(left: bool, to: f32) -> El<'a> {
     let which = if left { Icon::Back } else { Icon::ChevronRight };
-    button(center(icon(which, 16.0, TEXT)))
+    button(center(icon(which, icon_size::MD, TEXT)))
         .width(34)
         .height(34)
         .padding(0)
@@ -368,7 +371,7 @@ fn arrow<'a>(left: bool, to: f32) -> El<'a> {
             border: iced::Border {
                 color: LINE,
                 width: 1.0,
-                radius: 17.0.into(),
+                radius: radius::ROUND.into(),
             },
             ..button::Style::default()
         })
@@ -421,7 +424,7 @@ pub(super) fn around<'a>(
             )
             .width(Fill)
             .height(Fill)
-            .padding([0, 6])
+            .padding([0.0, sp::S6])
             .align_y(Center),
         );
     }
@@ -431,15 +434,15 @@ pub(super) fn around<'a>(
         } else {
             format!("Needs you ({needs}) \u{2192}")
         };
-        let marker = button(text(words).size(13).font(bold()))
-            .padding([8, 14])
+        let marker = button(text(words).size(text_size::LABEL).font(bold()))
+            .padding(sp::BUTTON)
             .style(solid(RED))
             .on_press(Message::JumpTo(board::jump(&spans, span, width)));
         layers = layers.push(
             container(marker)
                 .width(Fill)
                 .height(Fill)
-                .padding(12)
+                .padding(sp::S12)
                 .align_x(if to_left {
                     iced::alignment::Horizontal::Left
                 } else {

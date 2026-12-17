@@ -1605,6 +1605,17 @@ impl App {
                 let _ = app.update(Message::OpenAgent(id));
             }
         }
+        // `--lead` opens the popup of the first team lead.
+        if demo && std::env::args().any(|arg| arg == "--lead") {
+            let lead = app.project().and_then(|p| {
+                let mut all = p.agents.iter();
+                all.find(|a| matches!(a.role, Role::Lead { .. }))
+                    .map(|a| a.id)
+            });
+            if let Some(id) = lead {
+                let _ = app.update(Message::OpenAgent(id));
+            }
+        }
         if demo && std::env::args().any(|arg| arg == "--settings") {
             let _ = app.update(Message::OpenSettings);
         }

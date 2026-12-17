@@ -29,7 +29,10 @@ use crate::style::{
     BG, BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, PANEL, PINK, RED, SMALL, TEXT, VIOLET, bold,
     card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
-use crate::style::{CARD_HOVER, CLAUDE};
+use crate::style::{
+    CARD_HOVER, CLAUDE, CONTROL_H, SHADE, TEXT_2, icon_size, radius, semibold, sheet, soft,
+    soft_line, sp, text_size, wash,
+};
 use crate::table::{self, Align};
 use crate::words;
 use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Settings, Side};
@@ -71,6 +74,13 @@ const PAD: f32 = 20.0;
 const GAP: f32 = 20.0;
 /// Width of the soft fade at an edge that hides more columns.
 const FADE: f32 = 36.0;
+/// Width of the card popup and of an agent's popup, and how tall either
+/// may get.
+const CARD_POPUP_W: f32 = 580.0;
+const AGENT_POPUP_W: f32 = 620.0;
+const POPUP_MAX_H: f32 = 720.0;
+/// The square with an agent's icon at the top of its popup.
+const AVATAR: f32 = 44.0;
 /// "All" shows at most this many boards side by side.
 const MAX_BOARDS: usize = 3;
 
@@ -188,46 +198,48 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     let status = status::of_agent(project, agent);
     let state = pill(status.text(offset()), status_color(&status));
     let head = row![
-        container(icon(Icon::Cpu, 20.0, tint))
-            .center_x(44)
-            .center_y(44)
-            .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 12.0)),
+        container(icon(Icon::Cpu, icon_size::LG, tint))
+            .center_x(AVATAR)
+            .center_y(AVATAR)
+            .style(wash(tint, 0.16, radius::LG)),
         column![
-            row![text(title).size(20).font(bold()), state]
-                .spacing(10)
+            row![text(title).size(text_size::HEADING).font(bold()), state]
+                .spacing(sp::S10)
                 .align_y(Center),
-            text(about).size(12).color(MUTED),
+            text(about).size(text_size::CAPTION).color(MUTED),
         ]
-        .spacing(4)
+        .spacing(sp::S4)
         .width(Fill),
         icon_button(Icon::Close, Message::ClosePopup),
     ]
-    .spacing(14)
+    .spacing(sp::S14)
     .align_y(Center);
 
     // What can be changed right here.
-    let mut controls = Column::new().spacing(12);
+    let mut controls: Vec<El<'a>> = Vec::new();
     let chief = project.chief_spec.label();
     let picked: Vec<String> = project.worker_specs.iter().map(ModelSpec::label).collect();
     let mut team: Vec<String> = [chief.clone()].into_iter().chain(picked.clone()).collect();
     match &agent.role {
         Role::Chief => {
-            controls = controls
-                .push(field(
+            controls = vec![
+                field(
                     "Orchestrator model and default for team leads",
                     "",
-                    model_picker(app, false, vec![chief.clone()], &team, Message::QuickChief).into(),
-                ))
-                .push(field(
+                    model_picker(app, false, vec![chief.clone()], &team, Message::QuickChief)
+                        .into(),
+                ),
+                field(
                     "Worker models",
                     "",
                     model_picker(app, true, picked.clone(), &team, Message::QuickWorker).into(),
-                ))
-                .push(setting(
+                ),
+                setting(
                     "Workers at the same time",
                     "The top limit for the whole project. The orchestrator and team leads are not counted.",
                     stepper(project.max_running.to_string(), Message::Parallel),
-                ));
+                ),
+            ];
         }
         Role::Lead { repo } => {
             team.push(agent.spec.label());
@@ -237,36 +249,36 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 1 => "1 worker".to_owned(),
                 n => format!("{n} workers"),
             };
-            controls = controls
-                .push(setting(
+            controls = vec![
+                setting(
                     "Workers at the same time",
                     "How many workers this team lead may run at once. Press − at 1 to let the team lead decide.",
                     row![
                         icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
-                        container(text(limit).size(14).font(bold())).center_x(110),
+                        container(text(limit).size(text_size::BODY).font(semibold()))
+                            .center_x(LIMIT_W),
                         icon_button(Icon::Plus, Message::RepoWorkers(index, 1)),
                     ]
-                    .spacing(6)
+                    .spacing(sp::S6)
                     .align_y(Center)
                     .into(),
-                ))
-                .push(field(
+                ),
+                field(
                     "Model for this team lead",
                     "Changes apply on the next turn. Switching to another tool starts a new conversation.",
                     column![
-                        button(text("Same as the orchestrator").size(13))
-                            .padding([6, 10])
+                        button(text("Same as the orchestrator").size(text_size::LABEL))
+                            .padding(sp::BUTTON_SM)
                             .style(nav(!agent.lead_override))
                             .on_press(Message::QuickLead(agent.id, None)),
-                        model_picker(
-                            app,
-                            false,
-                            vec![agent.spec.label()],
-                            &team,
-                            |label| Message::QuickLead(agent.id, Some(label)),
-                        ),
-                    ].spacing(8).into(),
-                ));
+                        model_picker(app, false, vec![agent.spec.label()], &team, |label| {
+                            Message::QuickLead(agent.id, Some(label))
+                        }),
+                    ]
+                    .spacing(sp::S8)
+                    .into(),
+                ),
+            ];
         }
         Role::Worker { .. } => {}
     }
@@ -311,9 +323,13 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     } else {
         "TALK WITH THE ORCHESTRATOR AND WORKERS"
     })]
-    .spacing(8);
+    .spacing(sp::S8);
     if said.is_empty() {
-        talk = talk.push(text("Nothing was said yet.").size(12).color(MUTED));
+        talk = talk.push(
+            text("Nothing was said yet.")
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        );
     }
     let skip = said.len().saturating_sub(30);
     for (_, from, to, what) in said.into_iter().skip(skip) {
@@ -324,35 +340,40 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
             container(
                 column![
                     row![
-                        text(words::agent(&from)).size(12).font(bold()).color(ink),
-                        icon(Icon::ChevronRight, 12.0, MUTED),
-                        text(words::agent(&to)).size(12).color(MUTED),
+                        text(words::agent(&from))
+                            .size(text_size::CAPTION)
+                            .font(bold())
+                            .color(ink),
+                        icon(Icon::ChevronRight, icon_size::XS, MUTED),
+                        text(words::agent(&to))
+                            .size(text_size::CAPTION)
+                            .color(MUTED),
                     ]
-                    .spacing(6)
+                    .spacing(sp::S6)
                     .align_y(Center),
                     rich(&cut),
                 ]
-                .spacing(6),
+                .spacing(sp::S6),
             )
             .width(Fill)
-            .padding(10)
-            .style(panel(mix(BG, ink, 0.05), ink.scale_alpha(0.25), 10.0)),
+            .padding(sp::S12)
+            .style(wash(ink, 0.07, radius::MD)),
         );
     }
 
     let mut actions = row![
         button(labeled(Icon::Chat, "Chat with it", Color::BLACK))
-            .padding([9, 14])
+            .padding(sp::BUTTON)
             .style(solid(VIOLET))
             .on_press(Message::ClosePopup)
     ]
-    .spacing(10)
+    .spacing(sp::S10)
     .align_y(Center);
     // Only a live session can end the turn and stay open.
     if agent.busy && project.live_session && app.has_live_turn(agent.id) {
         actions = actions.push(
             button(labeled(Icon::Stop, "Interrupt", MUTED))
-                .padding([9, 12])
+                .padding(sp::BUTTON)
                 .style(ghost(true))
                 .on_press(Message::Interrupt(agent.id)),
         );
@@ -360,7 +381,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     if agent.busy {
         actions = actions.push(
             button(labeled(Icon::Stop, "Stop", RED))
-                .padding([9, 12])
+                .padding(sp::BUTTON)
                 .style(ghost(true))
                 .on_press(Message::Stop(agent.id)),
         );
@@ -369,12 +390,13 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     let sheet = container(
         column![
             head,
-            hline(),
             scrollable(
-                column![controls, hline(), talk]
-                    .spacing(16)
+                Column::new()
+                    .push((!controls.is_empty()).then(|| lined(controls, 0.0)))
+                    .push(talk)
+                    .spacing(sp::S24)
                     .padding(Padding {
-                        right: 12.0,
+                        right: sp::S12,
                         ..Padding::ZERO
                     })
             )
@@ -382,17 +404,17 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
             hline(),
             actions
         ]
-        .spacing(16),
+        .spacing(sp::S16),
     )
-    .width(620)
-    .max_height(720)
-    .padding(24)
-    .style(panel(PANEL, mix(LINE, tint, 0.4), 18.0));
+    .width(AGENT_POPUP_W)
+    .max_height(POPUP_MAX_H)
+    .padding(sp::SHEET)
+    .style(sheet(tint));
     let rise = Padding {
         top: (1.0 - progress) * 56.0,
         ..Padding::ZERO
     };
-    let shade = Color::from_rgba(0.0, 0.0, 0.0, 0.62 * progress);
+    let shade = Color::from_rgba(0.0, 0.0, 0.0, SHADE * progress);
     opaque(
         mouse_area(
             center(container(opaque(sheet)).padding(rise).center_y(Fill))
@@ -413,12 +435,15 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
     let mut list = column![
         row![
             dot(GREEN),
-            text("Update available").size(13).font(bold()).width(Fill),
+            text("Update available")
+                .size(text_size::LABEL)
+                .font(bold())
+                .width(Fill),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center)
     ]
-    .spacing(8);
+    .spacing(sp::S8);
     list = list.push(
         text(format!(
             "Version {} is out. You have {}.",
@@ -448,24 +473,24 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
         list = list.push(
             button(
                 text(label)
-                    .size(13)
+                    .size(text_size::LABEL)
                     .font(bold())
                     .width(Fill)
                     .align_x(Center),
             )
             .width(Fill)
-            .padding([8, 12])
+            .padding(sp::BUTTON)
             .style(solid(VIOLET))
             .on_press_maybe((!app.updating).then_some(Message::UpdateNow)),
         );
     }
     container(list)
         .width(Fill)
-        .padding(12)
+        .padding(sp::S12)
         .style(panel(
             GREEN.scale_alpha(0.07),
             GREEN.scale_alpha(0.35),
-            12.0,
+            radius::LG,
         ))
         .into()
 }
@@ -494,7 +519,7 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
         // Room beside the clock, the "PLAN USAGE" label and the padding.
         let room = (((app.state.sidebar - 190.0) / 6.0) as usize).max(6);
         let line = row![
-            icon(Icon::Clock, 12.0, MUTED),
+            icon(Icon::Clock, icon_size::XS, MUTED),
             text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED),
             space::horizontal(),
             text(cut_cells(&all, room).into_owned())
@@ -502,32 +527,39 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
                 .color(MUTED)
                 .wrapping(text::Wrapping::None),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center);
         return container(line)
             .width(Fill)
-            .padding([8, 12])
+            .padding(sp::BUTTON)
             .clip(true)
-            .style(panel(BG.scale_alpha(0.45), LINE.scale_alpha(0.6), 12.0))
+            .style(panel(
+                BG.scale_alpha(0.45),
+                LINE.scale_alpha(0.6),
+                radius::LG,
+            ))
             .into();
     }
     let mut list = column![
         row![
-            icon(Icon::Clock, 12.0, MUTED),
+            icon(Icon::Clock, icon_size::XS, MUTED),
             text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED)
         ]
-        .spacing(6)
+        .spacing(sp::S6)
         .align_y(Center)
     ]
-    .spacing(9);
+    .spacing(sp::S10);
     let now = crate::model::now();
     for usage in &app.usage {
         let tint = if usage.tool == "Claude" { CLAUDE } else { TEXT };
         let mut head = row![
             dot(tint),
-            text(usage.tool).size(12).font(bold()).width(Fill)
+            text(usage.tool)
+                .size(text_size::CAPTION)
+                .font(bold())
+                .width(Fill)
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center);
         if !usage.plan.is_empty() {
             head = head.push(text(&usage.plan).size(SMALL).color(MUTED));
@@ -549,12 +581,12 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
             let bar = row![
                 container(Space::new().height(5))
                     .width(Length::FillPortion(lit))
-                    .style(panel(ink, ink, 3.0)),
+                    .style(panel(ink, ink, radius::ROUND)),
                 container(Space::new().height(5))
                     .width(Length::FillPortion((100 - lit.min(100)).max(1)))
-                    .style(panel(LINE, LINE, 3.0)),
+                    .style(panel(LINE, LINE, radius::ROUND)),
             ]
-            .spacing(2);
+            .spacing(sp::S2);
             // "2h 10m", "3d 4h" or "12m" until the limit is empty again.
             let left = meter.resets.map(|at| {
                 let minutes = at.saturating_sub(now) / 60;
@@ -581,14 +613,18 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
                     .size(SMALL)
                     .color(MUTED),
                 ]
-                .spacing(4),
+                .spacing(sp::S4),
             );
         }
     }
     container(list)
         .width(Fill)
-        .padding(12)
-        .style(panel(BG.scale_alpha(0.45), LINE.scale_alpha(0.6), 12.0))
+        .padding(sp::S12)
+        .style(panel(
+            BG.scale_alpha(0.45),
+            LINE.scale_alpha(0.6),
+            radius::LG,
+        ))
         .into()
 }
 
@@ -611,7 +647,7 @@ fn vline<'a>() -> El<'a> {
 
 fn dot<'a>(color: Color) -> El<'a> {
     container(Space::new().width(8).height(8))
-        .style(panel(color, color, 4.0))
+        .style(panel(color, color, radius::ROUND))
         .into()
 }
 
@@ -620,9 +656,9 @@ fn dot<'a>(color: Color) -> El<'a> {
 fn tip<'a>(control: impl Into<El<'a>>, label: impl text::IntoFragment<'a>) -> El<'a> {
     iced::widget::tooltip(
         control,
-        container(text(label).size(12).color(TEXT))
-            .padding([5, 9])
-            .style(panel(CARD, LINE, 8.0)),
+        container(text(label).size(text_size::CAPTION).color(TEXT))
+            .padding(sp::BUTTON_SM)
+            .style(panel(CARD, LINE, radius::MD)),
         iced::widget::tooltip::Position::Bottom,
     )
     .gap(6)
@@ -630,9 +666,9 @@ fn tip<'a>(control: impl Into<El<'a>>, label: impl text::IntoFragment<'a>) -> El
 }
 
 fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
-    button(center(icon(which, 16.0, MUTED)))
-        .width(32)
-        .height(32)
+    button(center(icon(which, icon_size::MD, MUTED)))
+        .width(CONTROL_H)
+        .height(CONTROL_H)
         .padding(0)
         .style(ghost(true))
         .on_press(message)
@@ -659,7 +695,7 @@ pub(crate) fn toolbar_style(on: bool, status: button::Status) -> button::Style {
                 Color::TRANSPARENT
             },
             width: 1.0,
-            radius: 8.0.into(),
+            radius: radius::MD.into(),
         },
         ..button::Style::default()
     }
@@ -708,12 +744,12 @@ fn header_button<'a>(
     } else {
         button(
             container(
-                row![glyph(15.0), text(label).size(13)]
-                    .spacing(8)
+                row![glyph(15.0), text(label).size(text_size::LABEL)]
+                    .spacing(sp::S8)
                     .align_y(Center),
             )
             .center_y(Fill)
-            .padding([0, 8]),
+            .padding([0.0, sp::S8]),
         )
     };
     tip(
@@ -727,16 +763,19 @@ fn header_button<'a>(
 
 /// A button with an icon and a label.
 fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
-    row![icon(which, 15.0, tint), text(label).size(13)]
-        .spacing(8)
-        .align_y(Center)
+    row![
+        icon(which, icon_size::MD, tint),
+        text(label).size(text_size::LABEL)
+    ]
+    .spacing(sp::S8)
+    .align_y(Center)
 }
 
 /// A small rounded tag, such as a status.
 fn pill<'a>(label: String, color: Color) -> El<'a> {
-    container(text(label).size(SMALL).font(bold()).color(color))
-        .padding([3, 9])
-        .style(panel(color.scale_alpha(0.13), color.scale_alpha(0.3), 20.0))
+    container(text(label).size(SMALL).font(semibold()).color(color))
+        .padding(sp::CHIP)
+        .style(wash(color, 0.16, radius::ROUND))
         .into()
 }
 
@@ -762,9 +801,9 @@ fn project_list(app: &App) -> El<'_> {
                 .size(SMALL)
                 .color(MUTED)
         ]
-        .padding([0, 6])
+        .padding([0.0, sp::S6])
     ]
-    .spacing(6);
+    .spacing(sp::S6);
     // About how many characters fit beside the tile, the badge and the arrow.
     let name_room = (((app.state.sidebar - 112.0) / 7.5) as usize).max(8);
     for (index, project) in app.state.projects.iter().enumerate() {
@@ -783,10 +822,14 @@ fn project_list(app: &App) -> El<'_> {
             .next()
             .map(|c| c.to_uppercase().collect())
             .unwrap_or_default();
-        let tile = container(text(letter).size(14).font(bold()).color(tint))
+        let tile = container(text(letter).size(text_size::BODY).font(bold()).color(tint))
             .center_x(30)
             .center_y(30)
-            .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 9.0));
+            .style(panel(
+                tint.scale_alpha(0.14),
+                tint.scale_alpha(0.4),
+                radius::MD,
+            ));
         // The badge and the arrow take room from the name.
         let room = name_room
             .saturating_sub(if waiting > 0 { 4 } else { 0 } + if many { 2 } else { 0 })
@@ -805,7 +848,7 @@ fn project_list(app: &App) -> El<'_> {
             tile,
             column![
                 text(cut_cells(&project.name, room).into_owned())
-                    .size(14)
+                    .size(text_size::BODY)
                     .font(bold())
                     .wrapping(text::Wrapping::None),
                 text(sub)
@@ -813,11 +856,11 @@ fn project_list(app: &App) -> El<'_> {
                     .color(MUTED)
                     .wrapping(text::Wrapping::None),
             ]
-            .spacing(2)
+            .spacing(sp::S2)
             .width(Fill)
             .clip(true),
         ]
-        .spacing(10)
+        .spacing(sp::S10)
         .align_y(Center);
         if waiting > 0 {
             item = item.push(pill(waiting.to_string(), RED));
@@ -832,18 +875,18 @@ fn project_list(app: &App) -> El<'_> {
             // the project.
             item = if active {
                 item.push(
-                    button(icon(arrow, 14.0, TEXT))
-                        .padding([4, 5])
+                    button(icon(arrow, icon_size::SM, TEXT))
+                        .padding([sp::S4, sp::S6])
                         .style(nav(false))
                         .on_press(Message::ToggleTree),
                 )
             } else {
-                item.push(icon(arrow, 14.0, MUTED))
+                item.push(icon(arrow, icon_size::SM, MUTED))
             };
         }
         let head = button(item)
             .width(Fill)
-            .padding([8, 8])
+            .padding([sp::S8, sp::S8])
             .style(nav(whole))
             .on_press(Message::SelectProject(index));
         let unfolded = app.tree * app.tree * (3.0 - 2.0 * app.tree);
@@ -852,7 +895,7 @@ fn project_list(app: &App) -> El<'_> {
             continue;
         }
         // The repos hang on a thin line under the project, like a tree.
-        let mut branches = Column::new().spacing(2);
+        let mut branches = Column::new().spacing(sp::S2);
         for (place, repo) in project.repos.iter().enumerate() {
             let picked = app.focus == Some(place);
             let asks = status::needs_you_count(project, Some(place));
@@ -871,24 +914,24 @@ fn project_list(app: &App) -> El<'_> {
                 container(dot(state)).center_x(16).center_y(16).style(panel(
                     state.scale_alpha(0.16),
                     state.scale_alpha(0.4),
-                    8.0
+                    radius::MD
                 )),
                 text(cut_cells(&repo.name, name_room.saturating_sub(4).max(6)).into_owned())
-                    .size(13)
+                    .size(text_size::LABEL)
                     .font(if picked { bold() } else { iced::Font::DEFAULT })
                     .color(if picked { TEXT } else { MUTED })
                     .width(Fill)
                     .wrapping(text::Wrapping::None)
             ]
-            .spacing(8)
+            .spacing(sp::S8)
             .align_y(Center);
             if asks > 0 {
                 line = line.push(pill(asks.to_string(), RED));
             }
             line = line.push(
                 container(text(open.to_string()).size(SMALL).color(MUTED))
-                    .padding([1, 7])
-                    .style(panel(CARD, LINE, 8.0)),
+                    .padding(sp::CHIP)
+                    .style(panel(CARD, LINE, radius::MD)),
             );
             branches = branches.push(
                 button(line)
@@ -909,7 +952,7 @@ fn project_list(app: &App) -> El<'_> {
                 .height(Length::Fixed(project.repos.len() as f32 * 35.0 - 6.0)),
             branches
         ]
-        .spacing(0)
+        .spacing(0.0)
         .height(Length::Shrink)
         .padding(Padding {
             left: 22.0,
@@ -922,12 +965,16 @@ fn project_list(app: &App) -> El<'_> {
             .height(Length::Fixed(full * unfolded))
             .clip(true);
         list = list.push(
-            container(column![head, tree].spacing(4))
+            container(column![head, tree].spacing(sp::S4))
                 .padding(Padding {
                     bottom: 6.0,
                     ..Padding::ZERO
                 })
-                .style(panel(BG.scale_alpha(0.45), LINE.scale_alpha(0.6), 12.0)),
+                .style(panel(
+                    BG.scale_alpha(0.45),
+                    LINE.scale_alpha(0.6),
+                    radius::LG,
+                )),
         );
     }
     list = list.push(
@@ -937,7 +984,7 @@ fn project_list(app: &App) -> El<'_> {
                 .center_x(Fill),
         )
         .width(Fill)
-        .padding([9, 10])
+        .padding([sp::S10, sp::S10])
         .style(ghost(true))
         .on_press(Message::NewProject),
     );
@@ -947,7 +994,7 @@ fn project_list(app: &App) -> El<'_> {
 
 /// What sits under the project list: update, usage, demo and notices.
 fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
-    let mut foot = Column::new().spacing(10);
+    let mut foot = Column::new().spacing(sp::S10);
     if let Some(release) = &app.update {
         foot = foot.push(update_card(app, release));
     }
@@ -958,11 +1005,14 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
         foot = foot.push(
             container(
                 column![
-                    row![dot(VIOLET), text("Demo").size(13).font(bold()),]
-                        .spacing(8)
-                        .align_y(Center),
+                    row![
+                        dot(VIOLET),
+                        text("Demo").size(text_size::LABEL).font(bold()),
+                    ]
+                    .spacing(sp::S8)
+                    .align_y(Center),
                     text("Sample data. Nothing runs and nothing is saved.")
-                        .size(12)
+                        .size(text_size::CAPTION)
                         .color(MUTED),
                     button(
                         container(labeled(Icon::Back, "Exit demo", Color::BLACK))
@@ -970,17 +1020,17 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
                             .center_x(Fill)
                     )
                     .width(Fill)
-                    .padding([8, 10])
+                    .padding([sp::S8, sp::S10])
                     .style(solid(VIOLET))
                     .on_press(Message::ExitDemo),
                 ]
-                .spacing(10),
+                .spacing(sp::S10),
             )
-            .padding(12)
+            .padding(sp::S12)
             .style(panel(
                 VIOLET.scale_alpha(0.07),
                 VIOLET.scale_alpha(0.3),
-                12.0,
+                radius::LG,
             )),
         );
     }
@@ -1003,31 +1053,31 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
         foot = foot.push(
             container(
                 column![
-                    text(notice).size(12).color(ORANGE),
-                    button(text("Dismiss").size(12))
-                        .padding([4, 8])
+                    text(notice).size(text_size::CAPTION).color(ORANGE),
+                    button(text("Dismiss").size(text_size::CAPTION))
+                        .padding(sp::BUTTON_SM)
                         .on_press(Message::DismissLockNotice),
                 ]
-                .spacing(6),
+                .spacing(sp::S6),
             )
             .width(Fill)
-            .padding([8, 10])
+            .padding([sp::S8, sp::S10])
             .style(panel(
                 ORANGE.scale_alpha(0.08),
                 ORANGE.scale_alpha(0.3),
-                10.0,
+                radius::MD,
             )),
         );
     }
     if let Some(notice) = &app.notice {
         foot = foot.push(
-            container(text(notice).size(12).color(ORANGE))
+            container(text(notice).size(text_size::CAPTION).color(ORANGE))
                 .width(Fill)
-                .padding([8, 10])
+                .padding([sp::S8, sp::S10])
                 .style(panel(
                     ORANGE.scale_alpha(0.08),
                     ORANGE.scale_alpha(0.3),
-                    10.0,
+                    radius::MD,
                 )),
         );
     }
@@ -1065,11 +1115,11 @@ fn ask_card<'a>(
 ) -> El<'a> {
     let all = lines.len() <= MCP_LINES || app.mcp_shown.contains(hash);
     let shown = if all { lines.len() } else { MCP_LINES };
-    let mut column = Column::new().spacing(2);
+    let mut column = Column::new().spacing(sp::S2);
     for line in &lines[..shown] {
         column = column.push(
             text(line)
-                .size(11)
+                .size(text_size::CAPTION)
                 .color(MUTED)
                 .wrapping(text::Wrapping::Glyph),
         );
@@ -1080,32 +1130,32 @@ fn ask_card<'a>(
         ..Padding::ZERO
     }));
     let scroll = container(scroll).max_height(220);
-    let mut body = column![text(title).size(13).font(bold()), scroll].spacing(8);
+    let mut body = column![text(title).size(text_size::LABEL).font(bold()), scroll].spacing(sp::S8);
     if !all {
         let more = format!("Show {} more lines", lines.len() - shown);
         body = body.push(
-            button(text(more).size(12))
-                .padding([6, 10])
+            button(text(more).size(text_size::CAPTION))
+                .padding([sp::S6, sp::S10])
                 .on_press(Message::ShowMcp(hash.to_owned())),
         );
     }
     body = body.push(
-        button(
-            text("Approve")
-                .size(12)
-                .color(if all { Color::BLACK } else { MUTED }),
-        )
-        .padding([6, 10])
+        button(text("Approve").size(text_size::CAPTION).color(if all {
+            Color::BLACK
+        } else {
+            MUTED
+        }))
+        .padding([sp::S6, sp::S10])
         .style(solid(VIOLET))
         .on_press_maybe(all.then_some(approve)),
     );
     container(body)
         .width(Fill)
-        .padding(12)
+        .padding(sp::S12)
         .style(panel(
             VIOLET.scale_alpha(0.07),
             VIOLET.scale_alpha(0.3),
-            12.0,
+            radius::LG,
         ))
         .into()
 }
@@ -1229,9 +1279,12 @@ fn cards_height(app: &App) -> (f32, f32) {
 }
 
 fn sidebar(app: &App) -> El<'_> {
-    let brand = row![logo(24.0), text("Sugento").size(18).font(bold())]
-        .spacing(10)
-        .align_y(Center);
+    let brand = row![
+        logo(24.0),
+        text("Sugento").size(text_size::SUBHEAD).font(bold())
+    ]
+    .spacing(sp::S10)
+    .align_y(Center);
     // The list always keeps a usable height. The cards shrink to a line
     // first, and only a very short window scrolls everything as one.
     let middle = iced::widget::responsive(move |size| {
@@ -1248,25 +1301,27 @@ fn sidebar(app: &App) -> El<'_> {
                     .height(Fill),
                     sidebar_cards(app, fold)
                 ]
-                .spacing(12)
+                .spacing(sp::S12)
                 .into()
             }
-            SideLayout::Scroll => scrollable(column![list, sidebar_cards(app, true)].spacing(12))
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().width(4).scroller_width(4),
-                ))
-                .spacing(2)
-                .height(Fill)
-                .into(),
+            SideLayout::Scroll => {
+                scrollable(column![list, sidebar_cards(app, true)].spacing(sp::S12))
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new().width(4).scroller_width(4),
+                    ))
+                    .spacing(sp::S2)
+                    .height(Fill)
+                    .into()
+            }
         }
     });
-    let mut body = column![middle].spacing(12).padding(14);
+    let mut body = column![middle].spacing(sp::S12).padding(sp::S14);
     // Settings stays in sight at every height.
     if app.project().is_some() {
         body = body.push(hline()).push(
             button(labeled(Icon::Settings, "Settings", MUTED))
                 .width(Fill)
-                .padding([9, 10])
+                .padding([sp::S10, sp::S10])
                 .style(ghost(app.settings.is_some()))
                 .on_press(Message::OpenSettings),
         );
@@ -1290,46 +1345,53 @@ fn welcome(app: &App) -> El<'_> {
             ToolState::Missing => MUTED.scale_alpha(0.5),
         };
         container(
-            row![dot(tint), text(tool.name).size(12).color(MUTED)]
-                .spacing(7)
-                .align_y(Center),
+            row![
+                dot(tint),
+                text(tool.name).size(text_size::CAPTION).color(MUTED)
+            ]
+            .spacing(sp::S8)
+            .align_y(Center),
         )
-        .padding([5, 10])
-        .style(panel(PANEL, LINE, 20.0))
+        .padding(sp::BUTTON_SM)
+        .style(panel(PANEL, LINE, radius::XL))
         .into()
     }))
-    .spacing(8);
+    .spacing(sp::S8);
     let verdict = if checking {
-        text("Checking your tools…").size(12).color(MUTED)
+        text("Checking your tools…")
+            .size(text_size::CAPTION)
+            .color(MUTED)
     } else if ready {
-        text("Your tools are ready.").size(12).color(GREEN)
+        text("Your tools are ready.")
+            .size(text_size::CAPTION)
+            .color(GREEN)
     } else {
         text("Some tools need a fix. The setup shows you how.")
-            .size(12)
+            .size(text_size::CAPTION)
             .color(ORANGE)
     };
     let content = column![
         logo(56.0),
         text("One chat. A whole team of agents.")
-            .size(28)
+            .size(text_size::DISPLAY)
             .font(bold()),
         text("You talk to one orchestrator. It plans the work, keeps it on GitHub as issues, and runs a team lead per repo with workers that open the pull requests.")
-            .size(14)
+            .size(text_size::BODY)
             .color(MUTED),
         row![
             button(labeled(Icon::Plus, "Set up my first project", Color::BLACK))
-                .padding([11, 18])
+                .padding([sp::S12, sp::S20])
                 .style(solid(VIOLET))
                 .on_press(Message::NewProject),
             button(labeled(Icon::Play, "Watch the demo", MUTED))
-                .padding([11, 18])
+                .padding([sp::S12, sp::S20])
                 .style(ghost(true))
                 .on_press(Message::StartDemo),
         ]
-        .spacing(10),
-        column![status, verdict].spacing(10),
+        .spacing(sp::S10),
+        column![status, verdict].spacing(sp::S10),
     ]
-    .spacing(20)
+    .spacing(sp::S20)
     .max_width(560);
     container(content).center(Fill).into()
 }
@@ -1486,7 +1548,7 @@ fn header_counts(project: &Project, repos: &[usize], column: &BoardColumn) -> [u
 fn lane_count<'a>(counts: [usize; 3], cards: usize, plain: Color) -> El<'a> {
     let part = |words: String, color: Color| -> El<'a> {
         text(words)
-            .size(z(12.0))
+            .size(z(text_size::CAPTION))
             .font(bold())
             .color(color)
             .wrapping(text::Wrapping::None)
@@ -1508,7 +1570,7 @@ fn lane_count<'a>(counts: [usize; 3], cards: usize, plain: Color) -> El<'a> {
     if parts.is_empty() {
         return part(cards.to_string(), plain);
     }
-    let mut line = Row::new().spacing(z(5.0));
+    let mut line = Row::new().spacing(z(sp::S6));
     for (at, (words, color)) in parts.into_iter().enumerate() {
         if at > 0 {
             line = line.push(part("·".to_owned(), MUTED));
@@ -1628,12 +1690,14 @@ fn progress_line<'a>(percent: u8, shown: f32, color: Color) -> El<'a> {
         container(Space::new())
             .width(Length::FillPortion(done))
             .height(z(4.0))
-            .style(panel(color, color, 2.0)),
+            .style(panel(color, color, radius::XS)),
         container(Space::new())
             .width(Length::FillPortion(1000 - done))
             .height(z(4.0)),
     ];
-    let bar = container(bar).width(Fill).style(panel(LINE, LINE, 2.0));
+    let bar = container(bar)
+        .width(Fill)
+        .style(panel(LINE, LINE, radius::XS));
     container(
         row![
             bar,
@@ -1642,10 +1706,10 @@ fn progress_line<'a>(percent: u8, shown: f32, color: Color) -> El<'a> {
                 .color(MUTED)
                 .wrapping(text::Wrapping::None)
         ]
-        .spacing(z(8.0))
+        .spacing(z(sp::S8))
         .align_y(Center),
     )
-    .padding([0.0, z(12.0)])
+    .padding([0.0, z(sp::S12)])
     .height(z(PROGRESS_H))
     .align_y(Center)
     .into()
@@ -1707,10 +1771,10 @@ fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
                 .color(MUTED)
                 .wrapping(text::Wrapping::None),
         ]
-        .spacing(z(8.0))
+        .spacing(z(sp::S8))
         .align_y(Center),
     )
-    .padding([0.0, z(12.0)])
+    .padding([0.0, z(sp::S12)])
     .height(z(LIFE_H))
     .clip(true)
     .into()
@@ -1734,7 +1798,7 @@ fn parts_view<'a>(item: &'a Card) -> El<'a> {
     let d = &item.design;
     let mut part = Column::new();
     if !d.badges.is_empty() {
-        let mut tags = Row::new().spacing(z(4.0)).align_y(Center);
+        let mut tags = Row::new().spacing(z(sp::S4)).align_y(Center);
         for badge in &d.badges {
             let color = match badge.tone {
                 card_design::Tone::Info => BLUE,
@@ -1754,7 +1818,7 @@ fn parts_view<'a>(item: &'a Card) -> El<'a> {
                 .wrapping(text::Wrapping::None),
             container(one_line(field.value.clone(), SMALL, TEXT)).width(Fill),
         ]
-        .spacing(z(5.0));
+        .spacing(z(sp::S6));
         part = part.push(container(line).height(z(PART_ROW_H)).clip(true));
     }
     for link in &d.links {
@@ -1769,7 +1833,7 @@ fn parts_view<'a>(item: &'a Card) -> El<'a> {
                 .wrapping(text::Wrapping::None),
             container(one_line(link.label.clone(), SMALL, BLUE)).width(Fill),
         ]
-        .spacing(z(6.0));
+        .spacing(z(sp::S6));
         part = part.push(
             button(words)
                 .padding(z(0.0))
@@ -1780,7 +1844,7 @@ fn parts_view<'a>(item: &'a Card) -> El<'a> {
         );
     }
     container(part)
-        .padding([0.0, z(12.0)])
+        .padding([0.0, z(sp::S12)])
         .height(z(parts_h(item)))
         .clip(true)
         .into()
@@ -1797,7 +1861,7 @@ fn steps_h(item: &Card) -> f32 {
 /// One piece of the bar for each step, and "Step 3 of 5: Writing tests".
 fn steps_line<'a>(app: &App, item: &'a Card, accent: Color) -> El<'a> {
     let steps = &item.design.steps;
-    let mut bar = Row::new().spacing(z(3.0)).height(z(7.0)).align_y(Center);
+    let mut bar = Row::new().spacing(z(sp::S4)).height(z(7.0)).align_y(Center);
     for (index, step) in steps.iter().enumerate() {
         // A step just ticked done: its piece grows taller for a moment and
         // fades from the accent to green.
@@ -1814,12 +1878,12 @@ fn steps_line<'a>(app: &App, item: &'a Card, accent: Color) -> El<'a> {
             container(Space::new())
                 .width(Fill)
                 .height(z(4.0 + 3.0 * swell))
-                .style(panel(color, color, 2.0)),
+                .style(panel(color, color, radius::XS)),
         );
     }
-    let now = one_line(card_design::current(steps), 12.0, TEXT);
-    container(column![bar, container(now).width(Fill).height(z(17.0))].spacing(z(3.0)))
-        .padding([0.0, z(12.0)])
+    let now = one_line(card_design::current(steps), SMALL, TEXT);
+    container(column![bar, container(now).width(Fill).height(z(17.0))].spacing(z(sp::S4)))
+        .padding([0.0, z(sp::S12)])
         .height(z(STEPS_H))
         .clip(true)
         .into()
@@ -1969,13 +2033,13 @@ fn archive_button<'a>(lane: u64, count: usize, open: bool) -> El<'a> {
 fn archive_search<'a>(app: &'a App) -> El<'a> {
     container(
         row![
-            icon(Icon::Search, z(13.0), MUTED),
+            icon(Icon::Search, z(icon_size::SM), MUTED),
             text_input("Search the archive…", &app.archive_search)
                 .on_input(Message::ArchiveSearch)
-                .size(z(12.0))
-                .padding(z(8.0)),
+                .size(z(text_size::CAPTION))
+                .padding(z(sp::S8)),
         ]
-        .spacing(z(6.0))
+        .spacing(z(sp::S6))
         .align_y(Center),
     )
     .height(z(SEARCH_H))
@@ -1985,7 +2049,7 @@ fn archive_search<'a>(app: &'a App) -> El<'a> {
 /// A wide, quiet button under a column's cards.
 fn quiet_button<'a>(words: String, press: Message) -> El<'a> {
     button(
-        container(text(words).size(z(12.0)).color(MUTED))
+        container(text(words).size(z(text_size::CAPTION)).color(MUTED))
             .center_x(Fill)
             .center_y(Fill),
     )
@@ -1999,7 +2063,7 @@ fn quiet_button<'a>(words: String, press: Message) -> El<'a> {
             border: iced::Border {
                 color: LINE,
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: radius::MD.into(),
             },
             ..button::Style::default()
         }
@@ -2244,11 +2308,11 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     let compact = width < fixed;
     let page = |which: Icon, label: &'static str, page: Page| -> El<'a> {
         let go = button(if compact {
-            row![icon(which, 15.0, TEXT)]
+            row![icon(which, icon_size::MD, TEXT)]
         } else {
             labeled(which, label, TEXT)
         })
-        .padding([6, 12])
+        .padding([sp::S6, sp::S12])
         .style(nav(app.page == page))
         .on_press(Message::ShowPage(page));
         // Without its name on it, a button says it on hover.
@@ -2256,7 +2320,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     };
     // The name gives way first: it is cut off before any button is.
     let name = text(&project.name)
-        .size(17)
+        .size(text_size::SUBHEAD)
         .font(bold())
         .wrapping(text::Wrapping::None);
     let repos: El<'a> = if width >= fixed + repos_width {
@@ -2287,7 +2351,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 border: iced::Border {
                     color: GREEN.scale_alpha(0.55),
                     width: 1.0,
-                    radius: 8.0.into(),
+                    radius: radius::MD.into(),
                 },
                 ..button::Style::default()
             })
@@ -2305,7 +2369,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     let refresh_note: El<'a> =
         if app.check_result_at.is_some() && !compact && width >= fixed + repos_width + 220.0 {
             text(refresh_words(app))
-                .size(12)
+                .size(text_size::CAPTION)
                 .color(if app.check_failed { ORANGE } else { GREEN })
                 .wrapping(text::Wrapping::None)
                 .into()
@@ -2337,10 +2401,10 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 page(Icon::Grid, "Boards", Page::Board),
                 page(Icon::Alert, "Plan & issues", Page::Plan),
             ]
-            .spacing(4)
+            .spacing(sp::S4)
         )
-        .padding(3)
-        .style(panel(PANEL, LINE, 12.0)),
+        .padding(sp::S4)
+        .style(panel(PANEL, LINE, radius::LG)),
         if compact {
             El::from(Space::new().width(0))
         } else {
@@ -2432,12 +2496,12 @@ fn status_line<'a>(project: &Project) -> El<'a> {
     }
     container(
         text(line)
-            .size(12)
+            .size(text_size::CAPTION)
             .color(tint)
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
-    .padding([7.0, PAD])
+    .padding([sp::S8, PAD])
     .clip(true)
     .into()
 }
@@ -2552,7 +2616,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     } else if project.columns.is_empty() {
         center(
             text("Describe your project and the columns will be set up")
-                .size(14)
+                .size(text_size::BODY)
                 .color(MUTED),
         )
         .padding(PAD)
@@ -2564,9 +2628,11 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     };
     // What the last scheduled check saw, above the boards.
     let check: El<'a> = match app.state.current.and_then(|pi| app.watch.line(pi)) {
-        Some(line) if app.page == Page::Board => container(text(line).size(12).color(MUTED))
-            .padding([4, 16])
-            .into(),
+        Some(line) if app.page == Page::Board => {
+            container(text(line).size(text_size::CAPTION).color(MUTED))
+                .padding([sp::S4, sp::S16])
+                .into()
+        }
         _ => column![].into(),
     };
     column![header, hline(), status_line(project), hline(), check, body]
@@ -2587,7 +2653,7 @@ fn queue_box<'a>(project: &'a Project) -> El<'a> {
     let mut done: Vec<_> = project.queue.iter().filter(|i| i.merged).collect();
     done.drain(..done.len().saturating_sub(DONE_SHOWN));
 
-    let mut list = column![text("Task queue").size(16).font(bold())].spacing(8);
+    let mut list = column![text("Task queue").size(text_size::TITLE).font(bold())].spacing(sp::S8);
     for (name, items, color) in [
         ("Queued", queued, ORANGE),
         ("Running", working, BLUE),
@@ -2607,24 +2673,25 @@ fn queue_box<'a>(project: &'a Project) -> El<'a> {
                 None => (name, color, String::new()),
             };
             let mut about =
-                column![text(format!("#{} {}", item.issue, item.title)).size(13)].spacing(2);
+                column![text(format!("#{} {}", item.issue, item.title)).size(text_size::LABEL)]
+                    .spacing(sp::S2);
             if !note.is_empty() {
-                about = about.push(text(note).size(12).color(MUTED));
+                about = about.push(text(note).size(text_size::CAPTION).color(MUTED));
             }
             list = list.push(
                 row![
                     container(pill(name.to_owned(), color)).width(90),
                     about.width(Fill),
                 ]
-                .spacing(8)
+                .spacing(sp::S8)
                 .align_y(Center),
             );
         }
     }
     container(list)
         .width(Fill)
-        .padding(18)
-        .style(panel(PANEL, LINE, 14.0))
+        .padding(sp::S20)
+        .style(panel(PANEL, LINE, radius::LG))
         .into()
 }
 
@@ -2721,7 +2788,7 @@ fn switcher<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let chip = |which: Icon, label: &'a str, active: bool, message: Message| {
         let tint = if active { VIOLET } else { MUTED };
         button(labeled(which, label, tint))
-            .padding([6, 12])
+            .padding([sp::S6, sp::S12])
             .style(ghost(active))
             .on_press(message)
     };
@@ -2736,7 +2803,7 @@ fn switcher<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         app.focus.is_none(),
         Message::Focus(None)
     )]
-    .spacing(4);
+    .spacing(sp::S4);
     for (index, repo) in project.repos.iter().enumerate() {
         chips = chips.push(chip(
             Icon::Folder,
@@ -2746,8 +2813,8 @@ fn switcher<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         ));
     }
     container(chips)
-        .padding(3)
-        .style(panel(PANEL, LINE, 12.0))
+        .padding(sp::S4)
+        .style(panel(PANEL, LINE, radius::LG))
         .into()
 }
 
@@ -2781,16 +2848,12 @@ fn head<'a>(
                 container(Space::new().width(z(8.0)).height(z(8.0))).style(panel(
                     mix(tint, Color::WHITE, flash),
                     mix(tint, Color::WHITE, flash),
-                    4.0
+                    radius::ROUND
                 ))
             )
             .center_x(z(18.0))
             .center_y(z(18.0))
-            .style(panel(
-                tint.scale_alpha(0.16 + 0.3 * flash),
-                tint.scale_alpha(0.45),
-                9.0
-            )),
+            .style(wash(tint, 0.18 + 0.3 * flash, radius::ROUND)),
             columns::title(app, column, lane.width, mix(TEXT, tint, flash)),
             space::horizontal(),
             container(lane_count(
@@ -2798,20 +2861,16 @@ fn head<'a>(
                 cards,
                 mix(TEXT, tint, 0.5 + 0.5 * flash)
             ))
-            .padding([z(1.0), z(7.0)])
-            .style(panel(
-                tint.scale_alpha(0.10 + 0.22 * flash),
-                tint.scale_alpha(0.25 + 0.6 * flash),
-                8.0
-            )),
+            .padding([z(sp::S2), z(sp::S8)])
+            .style(wash(tint, 0.14 + 0.22 * flash, radius::ROUND)),
             fold,
         ]
-        .spacing(z(10.0))
+        .spacing(z(sp::S10))
         .align_y(Center),
     )
     .width(Fill)
     .height(z(height))
-    .padding([z(0.0), z(12.0)])
+    .padding([z(0.0), z(sp::S12)])
     .align_y(Center)
     // The title bar has its own colour: the panel with a wash of the
     // column's colour.
@@ -2819,7 +2878,7 @@ fn head<'a>(
         background: Some(iced::Background::Color(mix(
             PANEL,
             tint,
-            0.09 + 0.16 * flash,
+            0.05 + 0.2 * flash,
         ))),
         border: iced::Border {
             color: Color::TRANSPARENT,
@@ -2866,14 +2925,18 @@ fn board<'a>(
         if lane.folded {
             return columns::strip(lane, count, flash);
         }
-        let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
+        let mut list = Column::new().spacing(z(sp::S10)).padding(z(sp::S12));
         if items.is_empty() {
             list = list.push(
-                container(text(&setup.meaning).size(z(12.0)).color(MUTED))
-                    .width(Fill)
-                    .height(z(HINT_H))
-                    .padding([z(6.0), z(4.0)])
-                    .clip(true),
+                container(
+                    text(&setup.meaning)
+                        .size(z(text_size::CAPTION))
+                        .color(MUTED),
+                )
+                .width(Fill)
+                .height(z(HINT_H))
+                .padding([z(sp::S6), z(sp::S4)])
+                .clip(true),
             );
         }
         for (id, item) in items {
@@ -2928,15 +2991,15 @@ fn board<'a>(
     container(row)
         .width(z(board_width))
         .height(Length::Shrink)
-        .padding(z(1.0))
+        .padding(z(sp::HAIR))
         .clip(true)
         .style(move |_| container::Style {
             // A shade lighter than the area around the boards.
-            background: Some(iced::Background::Color(mix(PANEL, Color::WHITE, 0.03))),
+            background: Some(iced::Background::Color(LANE)),
             border: iced::Border {
                 color: mix(LINE, VIOLET, lit),
                 width: 1.0 + lit,
-                radius: 14.0.into(),
+                radius: radius::XL.into(),
             },
             shadow: iced::Shadow {
                 color: VIOLET.scale_alpha(0.5 * lit),
@@ -2992,14 +3055,14 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
     let wide = z(wide);
     let shape = container(
         text(title)
-            .size(z(14.0))
+            .size(z(text_size::BODY))
             .font(bold())
             .color(TEXT.scale_alpha((1.0 - k * 2.5).max(0.0) * (1.0 - 0.4 * shown)))
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
     .height(Fill)
-    .padding(z(12.0) * (1.0 - k))
+    .padding(z(sp::S12) * (1.0 - k))
     .clip(true)
     .style(panel(
         mix(
@@ -3009,7 +3072,7 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
         )
         .scale_alpha(fade),
         tint.scale_alpha(fade),
-        12.0 - 6.0 * k,
+        radius::LG - radius::SM * k,
     ));
     container(shape)
         .width(Fill)
@@ -3066,12 +3129,16 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 PLAIN_HEAD,
                 (false, false),
             );
-            let mut list = Column::new().spacing(z(10.0)).padding(z(12.0));
+            let mut list = Column::new().spacing(z(sp::S10)).padding(z(sp::S12));
             if items.is_empty() {
                 list = list.push(
-                    container(text(&setup.meaning).size(z(12.0)).color(MUTED))
-                        .center_x(Fill)
-                        .padding([z(28.0), z(8.0)]),
+                    container(
+                        text(&setup.meaning)
+                            .size(z(text_size::CAPTION))
+                            .color(MUTED),
+                    )
+                    .center_x(Fill)
+                    .padding([z(sp::S28), z(sp::S8)]),
                 );
             }
             for (id, item) in items {
@@ -3202,10 +3269,13 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
 
 /// One line with an icon, used on cards and in the popup.
 fn fact<'a>(which: Icon, label: String, color: Color) -> El<'a> {
-    row![icon(which, 13.0, color), text(label).size(12).color(color)]
-        .spacing(6)
-        .align_y(Center)
-        .into()
+    row![
+        icon(which, icon_size::SM, color),
+        text(label).size(text_size::CAPTION).color(color)
+    ]
+    .spacing(sp::S6)
+    .align_y(Center)
+    .into()
 }
 
 fn spinner<'a>(app: &App, color: Color) -> El<'a> {
@@ -3272,8 +3342,12 @@ fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
     };
     let tint = tool_color(Some(agent));
     container(model_chip(&agent.spec, z(SMALL)))
-        .padding([z(2.0), z(7.0)])
-        .style(panel(tint.scale_alpha(0.10), tint.scale_alpha(0.28), 6.0))
+        .padding([z(sp::S2), z(sp::S8)])
+        .style(panel(
+            tint.scale_alpha(0.10),
+            tint.scale_alpha(0.28),
+            radius::SM,
+        ))
         .into()
 }
 
@@ -3316,15 +3390,19 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
     let line = |name: String, m: &Metrics, strong: bool| {
         let cell = |value: String, width: f32| {
             let cell = text(value)
-                .size(12)
+                .size(text_size::CAPTION)
                 .wrapping(text::Wrapping::None)
                 .color(if strong { TEXT } else { MUTED });
             container(cell).width(width)
         };
         row![
-            container(text(name).size(12).wrapping(text::Wrapping::None))
-                .width(Fill)
-                .clip(true),
+            container(
+                text(name)
+                    .size(text_size::CAPTION)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Fill)
+            .clip(true),
             cell(metrics::span(m.total_time()), 60.0),
             cell(metrics::span(m.working), 60.0),
             cell(metrics::span(m.message), 60.0),
@@ -3333,7 +3411,7 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
             cell(m.turns.to_string(), 52.0),
             cell(m.token_text(), 64.0),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
     };
     let mut cards: Vec<&Card> = project
         .cards
@@ -3342,7 +3420,7 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
         .collect();
     if cards.is_empty() {
         return text("No task has been measured yet. New tasks show up here.")
-            .size(12)
+            .size(text_size::CAPTION)
             .color(MUTED)
             .into();
     }
@@ -3360,10 +3438,10 @@ fn metrics_table<'a>(project: &'a Project) -> El<'a> {
             head("Replies", 52.0),
             head("Tokens", 64.0),
         ]
-        .spacing(8),
+        .spacing(sp::S8),
         hline(),
     ]
-    .spacing(8);
+    .spacing(sp::S8);
     let all: Vec<Metrics> = cards.iter().map(|c| c.metrics.at(now)).collect();
     for (card, m) in cards.iter().zip(&all) {
         table = table.push(line(card.title.clone(), m, false));
@@ -3379,18 +3457,18 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let state = status::of_card(project, item);
     let working = item.kind == Lane::Working && matches!(state, Status::Working { .. });
     let tool = tool_color(project.agent(item.worker));
-    let avatar = container(icon(Icon::Cpu, z(15.0), tool))
+    let avatar = container(icon(Icon::Cpu, z(icon_size::MD), tool))
         .center_x(z(28.0))
         .center_y(z(28.0))
-        .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 8.0));
-    let mut head = Row::new().spacing(z(10.0));
+        .style(wash(tool, 0.14, radius::MD));
+    let mut head = Row::new().spacing(z(sp::S10));
     if let Some(chosen) = item.design.accent {
         let color = accent_color(chosen);
         head = head.push(
             container(Space::new())
                 .width(z(4.0))
                 .height(Fill)
-                .style(panel(color, color, 2.0)),
+                .style(panel(color, color, radius::XS)),
         );
     }
     head = head.push(avatar);
@@ -3399,7 +3477,12 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         format!("{} {}", item.design.emoji, item.title)
     };
-    head = head.push(text(title).size(z(14.0)).font(bold()).width(Fill));
+    head = head.push(
+        text(title)
+            .size(z(text_size::BODY))
+            .font(semibold())
+            .width(Fill),
+    );
     let top = column![
         // Room for two lines of title, so every card is the same height.
         container(head).height(z(38.0)).clip(true),
@@ -3407,43 +3490,47 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         row![
             container(
                 row![
-                    icon(Icon::Branch, z(13.0), MUTED),
+                    icon(Icon::Branch, z(icon_size::SM), MUTED),
                     text(&item.branch)
-                        .size(z(12.0))
+                        .size(z(text_size::CAPTION))
                         .color(MUTED)
                         .wrapping(text::Wrapping::None)
                 ]
-                .spacing(z(6.0))
+                .spacing(z(sp::S6))
                 .align_y(Center)
             )
             .width(Fill)
             .clip(true),
             model_tag(project.agent(item.worker)),
         ]
-        .spacing(z(8.0))
+        .spacing(z(sp::S8))
         .align_y(Center),
         metrics_line(item),
     ]
-    .spacing(z(9.0));
+    .spacing(z(sp::S10));
     // The pull request and the issue sit in the bottom line.
-    let mut numbers = Row::new().spacing(z(8.0)).align_y(Center);
+    let mut numbers = Row::new().spacing(z(sp::S8)).align_y(Center);
     if let Some(pr) = &item.pr {
         numbers = numbers.push(
             row![
-                icon(Icon::PullRequest, z(13.0), accent),
-                text(format!("#{}", pr.number)).size(z(12.0)).font(bold())
+                icon(Icon::PullRequest, z(icon_size::SM), accent),
+                text(format!("#{}", pr.number))
+                    .size(z(text_size::CAPTION))
+                    .font(bold())
             ]
-            .spacing(z(4.0))
+            .spacing(z(sp::S4))
             .align_y(Center),
         );
     }
     if let Some(issue) = item.issue {
         numbers = numbers.push(
             row![
-                icon(Icon::Alert, z(13.0), MUTED),
-                text(format!("#{issue}")).size(z(12.0)).color(MUTED)
+                icon(Icon::Alert, z(icon_size::SM), MUTED),
+                text(format!("#{issue}"))
+                    .size(z(text_size::CAPTION))
+                    .color(MUTED)
             ]
-            .spacing(z(4.0))
+            .spacing(z(sp::S4))
             .align_y(Center),
         );
     }
@@ -3471,7 +3558,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         item.label.clone()
     };
-    let mut foot = Row::new().spacing(z(8.0)).align_y(Center);
+    let mut foot = Row::new().spacing(z(sp::S8)).align_y(Center);
     let ended = item.marks.ended.as_ref();
     if let Some(ended) = ended {
         foot = foot.push(outcome_badge(ended.outcome));
@@ -3494,7 +3581,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     foot = foot.push(
         container(
             text(label)
-                .size(z(12.0))
+                .size(z(text_size::CAPTION))
                 .color(label_color)
                 .wrapping(text::Wrapping::None),
         )
@@ -3507,16 +3594,16 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             button({
                 let ink = if reviewing { MUTED } else { Color::BLACK };
                 row![
-                    icon(Icon::Merge, z(13.0), ink),
+                    icon(Icon::Merge, z(icon_size::SM), ink),
                     text("Merge")
-                        .size(z(12.0))
+                        .size(z(text_size::CAPTION))
                         .font(bold())
                         .wrapping(text::Wrapping::None)
                 ]
-                .spacing(z(6.0))
+                .spacing(z(sp::S6))
                 .align_y(Center)
             })
-            .padding([z(3.0), z(9.0)])
+            .padding([z(sp::S4), z(sp::S10)])
             .style(move |theme, status| {
                 if reviewing {
                     ghost(true)(theme, status)
@@ -3530,16 +3617,11 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         // Room for the time only when there are no numbers to show.
         foot = foot.push(
             text(ago(item.updated))
-                .size(z(12.0))
+                .size(z(text_size::CAPTION))
                 .color(MUTED)
                 .wrapping(text::Wrapping::None),
         );
     }
-    let divider = if item.kind == Lane::NeedsYou {
-        mix(crate::style::TASK_LINE, RED, 0.35)
-    } else {
-        crate::style::TASK_LINE
-    };
     // A question, a problem or a stop says why, with buttons to act on the spot.
     let waiting_on_you = project.agent(item.worker).filter(|_| {
         let stuck = matches!(
@@ -3560,72 +3642,43 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             let tint = status_color(&state);
             // Icon buttons in the same look as Allow and Deny.
             let tool = |which: Icon, message: Message| {
-                button(icon(which, z(13.0), BLUE))
-                    .padding([z(4.0), z(9.0)])
-                    .style(move |_, status| button::Style {
-                        background: Some(iced::Background::Color(BLUE.scale_alpha(
-                            if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                                0.34
-                            } else {
-                                0.14
-                            },
-                        ))),
-                        border: iced::Border {
-                            color: BLUE.scale_alpha(if matches!(status, button::Status::Hovered) {
-                                0.9
-                            } else {
-                                0.5
-                            }),
-                            width: 1.0,
-                            radius: 7.0.into(),
-                        },
-                        ..button::Style::default()
-                    })
+                button(icon(which, z(icon_size::SM), BLUE))
+                    .padding([z(sp::S4), z(sp::S10)])
+                    .style(soft(BLUE))
                     .on_press(message)
             };
             let reply = |label: &'a str, tint: Color, message: Message| {
                 button(
                     text(label)
-                        .size(z(12.0))
-                        .font(bold())
+                        .size(z(text_size::CAPTION))
+                        .font(semibold())
                         .color(tint)
                         .wrapping(text::Wrapping::None),
                 )
-                .padding([z(4.0), z(10.0)])
-                .style(move |_, status| button::Style {
-                    background: Some(iced::Background::Color(tint.scale_alpha(
-                        if matches!(status, button::Status::Hovered) {
-                            0.3
-                        } else {
-                            0.14
-                        },
-                    ))),
-                    border: iced::Border {
-                        color: tint.scale_alpha(0.5),
-                        width: 1.0,
-                        radius: 7.0.into(),
-                    },
-                    ..button::Style::default()
-                })
+                .padding([z(sp::S4), z(sp::S10)])
+                .style(soft(tint))
                 .on_press(message)
             };
             let top = column![
                 container(
                     row![
-                        icon(Icon::Alert, z(15.0), tint),
-                        text(&item.title).size(z(13.0)).font(bold()).width(Fill)
+                        icon(Icon::Alert, z(icon_size::MD), tint),
+                        text(&item.title)
+                            .size(z(text_size::BODY))
+                            .font(semibold())
+                            .width(Fill)
                     ]
-                    .spacing(z(8.0))
+                    .spacing(z(sp::S8))
                 )
                 .height(z(18.0))
                 .clip(true),
-                container(text(sentence).size(z(12.0)).color(tint))
+                container(text(sentence).size(z(text_size::CAPTION)).color(tint))
                     .height(z(34.0))
                     .clip(true),
                 metrics_line(item),
             ]
-            .spacing(z(8.0));
-            let mut foot = Row::new().spacing(z(6.0)).align_y(Center);
+            .spacing(z(sp::S8));
+            let mut foot = Row::new().spacing(z(sp::S6)).align_y(Center);
             // Only a real, open yes/no question gets bare buttons.
             let yes_no = question::pending(agent)
                 .filter(|(_, open)| {
@@ -3653,10 +3706,10 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             (top, foot)
         }
     };
-    let mut body = column![container(top).padding(z(12.0)).height(Fill).clip(true)];
+    let mut body = column![container(top).padding(z(sp::S12)).height(Fill).clip(true)];
     if !item.design.status_line.is_empty() {
-        let line = one_line(item.design.status_line.clone(), 12.0, MUTED);
-        body = body.push(container(line).padding([0.0, z(12.0)]).height(z(LINE_H)));
+        let line = one_line(item.design.status_line.clone(), SMALL, MUTED);
+        body = body.push(container(line).padding([0.0, z(sp::S12)]).height(z(LINE_H)));
     }
     if !item.design.steps.is_empty() {
         body = body.push(steps_line(app, item, accent));
@@ -3667,17 +3720,14 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if !item.is_over() {
         body = body.push(life_line(project, item));
     }
-    let body = body
-        .push(rule::horizontal(1).style(move |theme| rule::Style {
-            color: divider,
-            ..line(theme)
-        }))
-        .push(
-            container(foot)
-                .padding([z(4.0), z(12.0)])
-                .height(z(36.0))
-                .align_y(Center),
-        );
+    // No line above the actions: the space sets them apart, so the card
+    // stays one calm box. The hairline keeps the card's height.
+    let body = body.push(Space::new().height(z(sp::HAIR))).push(
+        container(foot)
+            .padding([z(sp::S4), z(sp::S12)])
+            .height(z(36.0))
+            .align_y(Center),
+    );
 
     // A working card breathes; a card that just arrived or moved is lit.
     let pulse = if working {
@@ -3715,13 +3765,13 @@ fn outcome_badge<'a>(outcome: Outcome) -> El<'a> {
     let tint = outcome_color(outcome);
     container(
         text(outcome.word())
-            .size(z(11.0))
+            .size(z(text_size::CAPTION))
             .font(bold())
             .color(tint)
             .wrapping(text::Wrapping::None),
     )
-    .padding([z(1.0), z(6.0)])
-    .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.4), 6.0))
+    .padding([z(sp::HAIR), z(sp::S6)])
+    .style(wash(tint, 0.16, radius::SM))
     .into()
 }
 
@@ -3738,37 +3788,40 @@ fn link_row<'a>(
     copy: bool,
 ) -> El<'a> {
     let mut line = row![
-        icon(which, 14.0, MUTED),
-        text(label).size(12).color(MUTED).width(92),
+        icon(which, icon_size::SM, MUTED),
+        text(label).size(text_size::CAPTION).color(MUTED).width(92),
     ]
-    .spacing(10)
+    .spacing(sp::S10)
     .align_y(Center);
     if copy {
         // A small copy button right after the value, so the arrows on the
         // right stay in one line.
         line = line
-            .push(text(value.clone()).size(13).color(tint))
+            .push(text(value.clone()).size(text_size::LABEL).color(tint))
             .push(
-                button(icon(Icon::Copy, 12.0, MUTED))
-                    .padding([3, 6])
+                button(icon(Icon::Copy, icon_size::XS, MUTED))
+                    .padding(sp::CHIP)
                     .style(nav(false))
                     .on_press(Message::Copy(value)),
             )
             .push(space::horizontal());
     } else {
-        line = line.push(text(value).size(13).color(tint).width(Fill));
+        line = line.push(text(value).size(text_size::LABEL).color(tint).width(Fill));
     }
     match action {
         Some((mark, message)) => {
-            line = line.push(icon(mark, 13.0, MUTED));
+            line = line.push(icon(mark, icon_size::SM, MUTED));
             button(line)
                 .width(Fill)
-                .padding([8, 10])
+                .padding([sp::S8, sp::S10])
                 .style(ghost(false))
                 .on_press(message)
                 .into()
         }
-        None => container(line).width(Fill).padding([8, 10]).into(),
+        None => container(line)
+            .width(Fill)
+            .padding([sp::S8, sp::S10])
+            .into(),
     }
 }
 
@@ -3901,7 +3954,7 @@ fn card_popup<'a>(
         })
     };
 
-    let mut pills = Row::new().spacing(8).align_y(Center).push(pill(
+    let mut pills = Row::new().spacing(sp::S8).align_y(Center).push(pill(
         project
             .column_for(item)
             .map_or_else(String::new, |at| at.name.clone()),
@@ -3921,16 +3974,16 @@ fn card_popup<'a>(
             } else {
                 format!("{} {}", item.design.emoji, item.title)
             })
-            .size(20)
+            .size(text_size::HEADING)
             .font(bold()),
         ]
-        .spacing(10)
+        .spacing(sp::S10)
         .width(Fill),
         icon_button(Icon::Close, Message::ClosePopup),
     ]
-    .spacing(12);
+    .spacing(sp::S12);
 
-    let mut facts = Column::new().spacing(1);
+    let mut facts = Column::new().spacing(sp::HAIR);
     match &item.pr {
         Some(pr) => {
             let review = match pr.review.as_str() {
@@ -4041,32 +4094,35 @@ fn card_popup<'a>(
     let brief = entries
         .first()
         .filter(|entry| matches!(entry.who, Who::From(_)));
-    let mut body = column![facts].spacing(16);
+    let mut body = column![facts].spacing(sp::S24);
     if let Some(percent) = card_design::percent(&item.design) {
         let color = item.design.accent.map_or(accent, accent_color);
         body = body.push(progress_line(percent, bar, color));
     }
     if !item.design.note.is_empty() {
         body = body.push(
-            column![section("NOTE"), text(item.design.note.clone()).size(13)]
-                .spacing(8)
-                .padding([0, 10]),
+            column![
+                section("NOTE"),
+                text(item.design.note.clone()).size(text_size::LABEL)
+            ]
+            .spacing(sp::S8)
+            .padding([0.0, sp::S10]),
         );
     }
     if let Some(entry) = brief {
         let cut: String = entry.text.chars().take(700).collect();
-        body = body.push(hline()).push(
+        body = body.push(
             column![section("THE TASK"), rich(&cut)]
-                .spacing(8)
-                .padding([0, 10]),
+                .spacing(sp::S8)
+                .padding([0.0, sp::S10]),
         );
     }
     let later = &entries[usize::from(brief.is_some()).min(entries.len())..];
     let mut activity = column![section("LATEST ACTIVITY")]
-        .spacing(8)
-        .padding([0, 10]);
+        .spacing(sp::S8)
+        .padding([0.0, sp::S10]);
     if later.is_empty() {
-        activity = activity.push(text("Nothing yet.").size(12).color(MUTED));
+        activity = activity.push(text("Nothing yet.").size(text_size::CAPTION).color(MUTED));
     }
     for entry in later.iter().rev().take(4).rev() {
         activity = activity.push(entry_view(entry, 280));
@@ -4074,38 +4130,43 @@ fn card_popup<'a>(
     // What was said on the pull request, newest at the bottom.
     if !talk.is_empty() {
         let mut thread = column![section("PULL REQUEST CONVERSATION")]
-            .spacing(8)
-            .padding([0, 10]);
+            .spacing(sp::S8)
+            .padding([0.0, sp::S10]);
         for (who, what) in talk.iter().rev().take(8).rev() {
             let cut: String = what.chars().take(600).collect();
             thread = thread.push(
                 container(
                     column![
                         row![
-                            icon(Icon::Chat, 12.0, BLUE),
-                            text(words::agent(who)).size(12).font(bold()).color(BLUE)
+                            icon(Icon::Chat, icon_size::XS, BLUE),
+                            text(words::agent(who))
+                                .size(text_size::CAPTION)
+                                .font(bold())
+                                .color(BLUE)
                         ]
-                        .spacing(6)
+                        .spacing(sp::S6)
                         .align_y(Center),
                         rich(&cut),
                     ]
-                    .spacing(6),
+                    .spacing(sp::S6),
                 )
                 .width(Fill)
-                .padding(10)
-                .style(panel(BG.scale_alpha(0.5), LINE, 10.0)),
+                .padding(sp::S10)
+                .style(wash(BLUE, 0.07, radius::MD)),
             );
         }
-        body = body.push(hline()).push(thread);
+        body = body.push(thread);
     }
-    body = body.push(hline()).push(activity);
+    body = body.push(activity);
     if !item.marks.history.is_empty() {
-        let mut past = column![section("HISTORY")].spacing(6).padding([0, 10]);
+        let mut past = column![section("HISTORY")]
+            .spacing(sp::S6)
+            .padding([0.0, sp::S10]);
         for entry in item.marks.history.iter().rev().take(6) {
             let line = format!("{} · {}", ago(entry.at), entry.text);
-            past = past.push(text(line).size(12).color(MUTED).width(Fill));
+            past = past.push(text(line).size(text_size::CAPTION).color(MUTED).width(Fill));
         }
-        body = body.push(hline()).push(past);
+        body = body.push(past);
     }
 
     let state = status::of_card(project, item);
@@ -4119,14 +4180,14 @@ fn card_popup<'a>(
         Next::Chat => accent,
     };
     // One filled button for the next step; the others stay quiet.
-    let mut steps = Row::new().spacing(10).align_y(Center);
+    let mut steps = Row::new().spacing(sp::S10).align_y(Center);
     if let Some(agent) = worker {
         let chat = Message::ChatWith(agent.id);
         match next {
             Next::Retry => {
                 steps = steps.push(
                     button(labeled(Icon::Refresh, "Retry", Color::BLACK))
-                        .padding([9, 14])
+                        .padding(sp::BUTTON)
                         .style(solid(VIOLET))
                         .on_press(Message::Retry(agent.id)),
                 );
@@ -4134,7 +4195,7 @@ fn card_popup<'a>(
             Next::Answer => {
                 steps = steps.push(
                     button(labeled(Icon::Chat, "Answer in chat", Color::BLACK))
-                        .padding([9, 14])
+                        .padding(sp::BUTTON)
                         .style(solid(VIOLET))
                         .on_press(chat.clone()),
                 );
@@ -4152,7 +4213,7 @@ fn card_popup<'a>(
                 GREEN
             },
         ))
-        .padding([9, 14])
+        .padding(sp::BUTTON)
         .on_press(Message::Merge(item.id));
         steps = steps.push(if next == Next::Merge {
             merge.style(solid(GREEN))
@@ -4169,7 +4230,7 @@ fn card_popup<'a>(
             "Chat with this worker",
             if main { Color::BLACK } else { MUTED },
         ))
-        .padding([9, 14])
+        .padding(sp::BUTTON)
         .on_press(Message::ChatWith(agent.id));
         steps = steps.push(if main {
             chat.style(solid(VIOLET))
@@ -4180,31 +4241,36 @@ fn card_popup<'a>(
     let summary = container(
         column![
             text(sentence)
-                .size(14)
+                .size(text_size::BODY)
                 .shaping(text::Shaping::Advanced)
                 .width(Fill),
             steps.wrap()
         ]
-        .spacing(12),
+        .spacing(sp::S12),
     )
     .width(Fill)
-    .padding(14)
-    .style(panel(mix(PANEL, tone, 0.08), tone.scale_alpha(0.45), 12.0));
+    .padding(sp::S16)
+    .style(wash(tone, 0.12, radius::LG));
 
     // Destructive actions sit apart at the bottom, with what they do.
-    let mut actions = Row::new().spacing(10).align_y(Center);
+    let mut actions = Row::new().spacing(sp::S10).align_y(Center);
     let about = if item.is_over() {
         "Remove card clears it from the board."
     } else {
         "Cancel task stops the worker. Remove card clears it from the board."
     };
-    actions = actions.push(text(about).size(12).color(MUTED).width(Fill));
+    actions = actions.push(
+        text(about)
+            .size(text_size::CAPTION)
+            .color(MUTED)
+            .width(Fill),
+    );
     if item.is_over() {
         let away = !item.is_archived();
         let word = if away { "Archive card" } else { "Unarchive" };
         actions = actions.push(
             button(labeled(Icon::Folder, word, MUTED))
-                .padding([9, 14])
+                .padding(sp::BUTTON)
                 .style(ghost(true))
                 .on_press(Message::ArchiveCard(item.id, away)),
         );
@@ -4222,14 +4288,14 @@ fn card_popup<'a>(
                 },
                 RED,
             ))
-            .padding([9, 12])
+            .padding(sp::BUTTON)
             .style(ghost(sure))
             .on_press(Message::CancelCard(item.id)),
         );
     }
     actions = actions.push(
         button(labeled(Icon::Trash, "Remove card", MUTED))
-            .padding([9, 12])
+            .padding(sp::BUTTON)
             .style(ghost(false))
             .on_press(Message::DismissCard(item.id)),
     );
@@ -4238,17 +4304,16 @@ fn card_popup<'a>(
         column![
             head,
             summary,
-            hline(),
             scrollable(body).height(Fill),
             hline(),
             actions
         ]
-        .spacing(16),
+        .spacing(sp::BLOCK),
     )
-    .width(580)
-    .max_height(720)
-    .padding(24)
-    .style(panel(PANEL, mix(LINE, accent, 0.35), 18.0));
+    .width(CARD_POPUP_W)
+    .max_height(POPUP_MAX_H)
+    .padding(sp::SHEET)
+    .style(sheet(accent));
 
     // The sheet starts a little lower and rises into place while the
     // background darkens.
@@ -4256,7 +4321,7 @@ fn card_popup<'a>(
         top: (1.0 - progress) * 56.0,
         ..Padding::ZERO
     };
-    let shade = Color::from_rgba(0.0, 0.0, 0.0, 0.62 * progress);
+    let shade = Color::from_rgba(0.0, 0.0, 0.0, SHADE * progress);
     opaque(
         mouse_area(
             center(container(opaque(sheet)).padding(rise).center_y(Fill))
@@ -4274,10 +4339,10 @@ fn typing<'a>(app: &App, color: Color) -> El<'a> {
         let wave = ((app.clock() * 5.0 - step as f32 * 0.9).sin() * 0.5 + 0.5).powi(2);
         let tint = color.scale_alpha(0.25 + 0.75 * wave);
         container(Space::new().width(6).height(6))
-            .style(panel(tint, tint, 3.0))
+            .style(panel(tint, tint, radius::ROUND))
             .into()
     }))
-    .spacing(4)
+    .spacing(sp::S4)
     .align_y(Center)
     .into()
 }
@@ -4309,16 +4374,16 @@ fn rich<'a>(source: &str) -> El<'a> {
     let code_box = |lines: Vec<String>| -> El<'a> {
         container(
             text(lines.join("\n"))
-                .size(12)
+                .size(text_size::CAPTION)
                 .font(iced::Font::MONOSPACE)
                 .color(mix(VIOLET, TEXT, 0.6)),
         )
         .width(Fill)
-        .padding(10)
-        .style(panel(BG, LINE, 8.0))
+        .padding(sp::S10)
+        .style(panel(BG, LINE, radius::MD))
         .into()
     };
-    let mut block = Column::new().spacing(6);
+    let mut block = Column::new().spacing(sp::S6);
     let mut code: Option<Vec<String>> = None;
     let source: Vec<&str> = source.lines().collect();
     let mut next = 0;
@@ -4343,15 +4408,20 @@ fn rich<'a>(source: &str) -> El<'a> {
             block = block.push(Space::new().height(2));
         } else if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim().replace("**", "");
-            block = block.push(text(title).size(14).font(bold()));
+            block = block.push(text(title).size(text_size::BODY).font(bold()));
         } else if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
         {
-            block = block
-                .push(row![text("•").size(13).color(VIOLET), inline(rest, 13.0, TEXT)].spacing(8));
+            block = block.push(
+                row![
+                    text("•").size(text_size::LABEL).color(VIOLET),
+                    inline(rest, text_size::LABEL, TEXT)
+                ]
+                .spacing(sp::S8),
+            );
         } else {
-            block = block.push(inline(trimmed, 13.0, TEXT));
+            block = block.push(inline(trimmed, text_size::LABEL, TEXT));
         }
     }
     if let Some(lines) = code {
@@ -4401,14 +4471,14 @@ fn grid<'a>(
         // The table lets its first column fill what is left, so it is told
         // its exact width.
         let framed = container(container(lines).width(total - 2.0))
-            .padding(1)
-            .style(panel(BG, LINE, 6.0));
+            .padding(sp::HAIR)
+            .style(panel(BG, LINE, radius::SM));
         scrollable(framed)
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new()
                     .width(4)
                     .scroller_width(4)
-                    .spacing(4),
+                    .spacing(sp::S4),
             ))
             .into()
     })
@@ -4453,7 +4523,7 @@ fn rich_table<'a>(table: table::Table) -> El<'a> {
         } else {
             words.clone()
         };
-        container(inline(&words, 13.0, TEXT))
+        container(inline(&words, text_size::LABEL, TEXT))
             .max_width(width)
             .into()
     })
@@ -4493,18 +4563,18 @@ fn steps<'a>(
     let lead: El<'a> = if running {
         spinner(app, BLUE)
     } else {
-        icon(Icon::CheckCircle, 13.0, GREEN.scale_alpha(0.8))
+        icon(Icon::CheckCircle, icon_size::SM, GREEN.scale_alpha(0.8))
     };
     let head = button(
         row![
             lead,
             text(title)
-                .size(12)
+                .size(text_size::CAPTION)
                 .font(bold())
                 .color(if running { TEXT } else { MUTED }),
             container(
                 text(if unfolded || !running { "" } else { last_text })
-                    .size(12)
+                    .size(text_size::CAPTION)
                     .font(iced::Font::MONOSPACE)
                     .color(MUTED.scale_alpha(0.7))
                     .wrapping(text::Wrapping::None)
@@ -4521,21 +4591,21 @@ fn steps<'a>(
                 MUTED
             ),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center),
     )
     .width(Fill)
-    .padding([7, 10])
+    .padding([sp::S8, sp::S10])
     .style(ghost(false))
     .on_press(toggle);
     let mut all = column![head];
     if unfolded {
         let hidden = count.saturating_sub(SHOWN);
-        let mut list = Column::new().spacing(7);
+        let mut list = Column::new().spacing(sp::S8);
         if hidden > 0 {
             list = list.push(
                 text(format!("{hidden} earlier steps"))
-                    .size(11)
+                    .size(text_size::CAPTION)
                     .color(MUTED.scale_alpha(0.7)),
             );
         }
@@ -4555,9 +4625,9 @@ fn steps<'a>(
                 spinner(app, BLUE)
             } else {
                 match state {
-                    Some(RowState::Failed) => icon(Icon::Close, 13.0, ORANGE),
-                    Some(RowState::Done) => icon(Icon::CheckCircle, 13.0, GREEN),
-                    _ => icon(step_icon(&entry.text), 13.0, MUTED),
+                    Some(RowState::Failed) => icon(Icon::Close, icon_size::SM, ORANGE),
+                    Some(RowState::Done) => icon(Icon::CheckCircle, icon_size::SM, GREEN),
+                    _ => icon(step_icon(&entry.text), icon_size::SM, MUTED),
                 }
                 .into()
             };
@@ -4570,11 +4640,11 @@ fn steps<'a>(
                 row![
                     lead,
                     text(words)
-                        .size(12)
+                        .size(text_size::CAPTION)
                         .font(iced::Font::MONOSPACE)
                         .color(if active { TEXT } else { MUTED })
                 ]
-                .spacing(9)
+                .spacing(sp::S10)
                 .align_y(Center),
             );
             // What the tool gave back, as one short line under the step.
@@ -4589,7 +4659,7 @@ fn steps<'a>(
                 list = list.push(
                     container(
                         text(preview)
-                            .size(11)
+                            .size(text_size::CAPTION)
                             .font(iced::Font::MONOSPACE)
                             .color(tint)
                             .wrapping(text::Wrapping::None)
@@ -4601,23 +4671,26 @@ fn steps<'a>(
                 );
             }
         }
-        all = all.push(hline()).push(container(list).padding([9, 12]));
+        all = all.push(hline()).push(container(list).padding(sp::BUTTON));
     }
     container(all)
         .width(Fill)
-        .padding(1)
+        .padding(sp::HAIR)
         .clip(true)
-        .style(panel(BG, LINE, 10.0))
+        .style(panel(BG, LINE, radius::MD))
         .into()
 }
 
 /// A small name line above a message.
 fn byline<'a>(which: Icon, name: String, color: Color) -> El<'a> {
     row![
-        icon(which, 13.0, color),
-        text(name).size(11).font(bold()).color(color)
+        icon(which, icon_size::SM, color),
+        text(name)
+            .size(text_size::CAPTION)
+            .font(bold())
+            .color(color)
     ]
-    .spacing(6)
+    .spacing(sp::S6)
     .align_y(Center)
     .into()
 }
@@ -4702,8 +4775,8 @@ fn words_width(words: &str, size: f32, font: iced::Font, most: f32) -> f32 {
 
 /// A small button that copies `words`.
 fn copy_button<'a>(words: &str) -> El<'a> {
-    button(icon(Icon::Copy, 12.0, MUTED))
-        .padding([3, 6])
+    button(icon(Icon::Copy, icon_size::XS, MUTED))
+        .padding(sp::CHIP)
         .style(ghost(false))
         .on_press(Message::Copy(words.to_owned()))
         .into()
@@ -4816,12 +4889,14 @@ fn chat_text<'a>(
                 let area = container(selectable(key, at, part, ink))
                     .width(Fill)
                     .padding(Padding::new(10.0).right(36.0))
-                    .style(panel(BG, LINE, 8.0));
-                let copy = container(copy_button(code)).align_right(Fill).padding(6);
+                    .style(panel(BG, LINE, radius::MD));
+                let copy = container(copy_button(code))
+                    .align_right(Fill)
+                    .padding(sp::S6);
                 iced::widget::stack![area, copy].into()
             }
         });
-    Some(Column::with_children(blocks).spacing(6).into())
+    Some(Column::with_children(blocks).spacing(sp::S6).into())
 }
 
 /// A message's words. A long one shows its first part until opened.
@@ -4834,21 +4909,21 @@ fn long<'a>(texts: &'a Texts, words: &'a str, open: bool, toggle: Message) -> El
     };
     let link = button(
         text(if open { "Show less" } else { "Show more" })
-            .size(12)
+            .size(text_size::CAPTION)
             .color(BLUE),
     )
-    .padding([3, 6])
+    .padding(sp::CHIP)
     .style(ghost(false))
     .on_press(toggle);
     column![shown(if open { words } else { first }), link]
-        .spacing(6)
+        .spacing(sp::S6)
         .into()
 }
 
 /// What a reply asked the app to do.
 fn action_chips<'a>(chips: &[String]) -> El<'a> {
     Row::with_children(chips.iter().map(|chip| pill(chip.clone(), BLUE)))
-        .spacing(6)
+        .spacing(sp::S6)
         .wrap()
         .into()
 }
@@ -4870,22 +4945,22 @@ fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
     };
     button(
         row![
-            icon(Icon::CheckCircle, 13.0, GREEN.scale_alpha(0.8)),
+            icon(Icon::CheckCircle, icon_size::SM, GREEN.scale_alpha(0.8)),
             container(
                 text(label)
-                    .size(12)
+                    .size(text_size::CAPTION)
                     .color(MUTED)
                     .wrapping(text::Wrapping::None)
             )
             .width(Fill)
             .clip(true),
-            icon(arrow, 13.0, MUTED),
+            icon(arrow, icon_size::SM, MUTED),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center),
     )
     .width(Fill)
-    .padding([7, 10])
+    .padding([sp::S8, sp::S10])
     .style(ghost(true))
     .on_press(toggle)
     .into()
@@ -4908,13 +4983,13 @@ fn question_card<'a>(
     let body = question::text(entry);
     let note = |which: Icon, ink: Color, words: String| -> El<'a> {
         row![
-            icon(which, 13.0, ink),
+            icon(which, icon_size::SM, ink),
             text(words)
-                .size(12)
+                .size(text_size::CAPTION)
                 .color(ink)
                 .shaping(text::Shaping::Advanced)
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center)
         .into()
     };
@@ -4922,17 +4997,20 @@ fn question_card<'a>(
         Answer::Pending => {
             let choices = question::choices(body, &asked.options);
             if choices.is_empty() {
-                text("Reply in the box below.").size(12).color(MUTED).into()
+                text("Reply in the box below.")
+                    .size(text_size::CAPTION)
+                    .color(MUTED)
+                    .into()
             } else {
                 Row::with_children(choices.into_iter().enumerate().map(|(at, choice)| {
                     let deny = choice.label == "Deny";
                     let press = button(
                         text(choice.label)
-                            .size(12)
+                            .size(text_size::CAPTION)
                             .font(bold())
                             .shaping(text::Shaping::Advanced),
                     )
-                    .padding([6, 12])
+                    .padding([sp::S6, sp::S12])
                     .on_press(Message::Choose(agent, asked.id, at));
                     if deny {
                         press.style(ghost(true)).into()
@@ -4940,7 +5018,7 @@ fn question_card<'a>(
                         press.style(solid(VIOLET)).into()
                     }
                 }))
-                .spacing(8)
+                .spacing(sp::S8)
                 .wrap()
                 .into()
             }
@@ -4961,11 +5039,15 @@ fn question_card<'a>(
             words,
             foot
         ]
-        .spacing(8),
+        .spacing(sp::S8),
     )
     .width(Fill)
-    .padding(12)
-    .style(panel(mix(LANE, tint, 0.06), tint.scale_alpha(0.35), 12.0))
+    .padding(sp::S12)
+    .style(panel(
+        mix(LANE, tint, 0.06),
+        tint.scale_alpha(0.35),
+        radius::LG,
+    ))
     .into()
 }
 
@@ -4975,8 +5057,8 @@ fn undo_button<'a>(entry: &Entry) -> Option<El<'a>> {
         return None;
     };
     (!added.undone).then(|| {
-        button(text("Undo").size(12).font(bold()))
-            .padding([3, 9])
+        button(text("Undo").size(text_size::CAPTION).font(bold()))
+            .padding(sp::CHIP)
             .style(ghost(true))
             .on_press(Message::UndoRepo(added.lead))
             .into()
@@ -5011,7 +5093,7 @@ fn message_view<'a>(
                 .width(words_width(&entry.text, 13.0, iced::Font::DEFAULT, 394.0))
                 .into(),
                 None => text(&entry.text)
-                    .size(13)
+                    .size(text_size::LABEL)
                     .shaping(text::Shaping::Advanced)
                     .into(),
             };
@@ -5020,14 +5102,14 @@ fn message_view<'a>(
                 copy_button(&entry.text),
                 container(bubble)
                     .max_width(420)
-                    .padding([9, 13])
+                    .padding([sp::S10, sp::S14])
                     .style(panel(
                         mix(CARD, VIOLET, 0.30),
                         VIOLET.scale_alpha(0.5),
-                        14.0
+                        radius::LG
                     )),
             ]
-            .spacing(4)
+            .spacing(sp::S4)
             .into()
         }
         Who::Agent => {
@@ -5036,7 +5118,7 @@ fn message_view<'a>(
                 space::horizontal(),
             ]
             .align_y(Center);
-            let mut all = Column::new().spacing(4);
+            let mut all = Column::new().spacing(sp::S4);
             // A reply can be nothing but its actions.
             if !entry.text.is_empty() {
                 // Copy the answer.
@@ -5061,31 +5143,35 @@ fn message_view<'a>(
                 .align_y(Center),
                 long(texts, &entry.text, open, toggle)
             ]
-            .spacing(6),
+            .spacing(sp::S6),
         )
         .width(Fill)
-        .padding(12)
-        .style(panel(mix(LANE, BLUE, 0.06), BLUE.scale_alpha(0.28), 12.0))
+        .padding(sp::S12)
+        .style(panel(
+            mix(LANE, BLUE, 0.06),
+            BLUE.scale_alpha(0.28),
+            radius::LG,
+        ))
         .into(),
         Who::System => container(
             row![
-                icon(Icon::Alert, 13.0, ORANGE),
+                icon(Icon::Alert, icon_size::SM, ORANGE),
                 container(
                     chat_text(texts, Kind::Note, &entry.text, 12.0, MUTED)
-                        .unwrap_or_else(|| inline(&entry.text, 12.0, MUTED))
+                        .unwrap_or_else(|| inline(&entry.text, SMALL, MUTED))
                 )
                 .width(Fill),
                 copy_button(&entry.text),
             ]
             .push(undo_button(entry))
-            .spacing(8),
+            .spacing(sp::S8),
         )
         .width(Fill)
-        .padding([8, 12])
+        .padding(sp::BUTTON)
         .style(panel(
             mix(LANE, ORANGE, 0.05),
             ORANGE.scale_alpha(0.22),
-            10.0,
+            radius::MD,
         ))
         .into(),
         Who::Tool => fact(step_icon(&entry.text), entry.text.clone(), MUTED),
@@ -5119,7 +5205,7 @@ fn chat_log<'a>(
     let skip = agent.transcript.len().saturating_sub(CHAT_SHOWN);
     let entries = &agent.transcript[skip..];
     let live = chat::live_text(agent);
-    let mut log = Column::new().spacing(14).padding(PAD).extend(above);
+    let mut log = Column::new().spacing(sp::S14).padding(PAD).extend(above);
     // The tool calls of the running turn are the last steps of the chat.
     let rows: &[LiveRow] = if agent.busy { &agent.rows } else { &[] };
     let mut steps_left = entries.iter().filter(|e| e.who == Who::Tool).count();
@@ -5205,7 +5291,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let Some(agent) = app.selected.and_then(|id| project.agent(id)) else {
         return container(
             text("Click the orchestrator, a team lead or a card to chat with it.")
-                .size(13)
+                .size(text_size::LABEL)
                 .color(MUTED),
         )
         .width(app.state.chat)
@@ -5236,41 +5322,50 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         ),
     };
     let tool = tool_color(Some(agent));
-    let mut head = Row::new().spacing(10).align_y(Center);
+    let mut head = Row::new().spacing(sp::S10).align_y(Center);
     if !is_chief && let Some(chief) = chief_id {
         head = head.push(icon_button(Icon::Back, Message::SelectAgent(chief)));
     }
     head = head.push(
-        container(icon(Icon::Cpu, 17.0, tool))
+        container(icon(Icon::Cpu, icon_size::MD, tool))
             .center_x(34)
             .center_y(34)
-            .style(panel(tool.scale_alpha(0.12), tool.scale_alpha(0.32), 10.0)),
+            .style(panel(
+                tool.scale_alpha(0.12),
+                tool.scale_alpha(0.32),
+                radius::MD,
+            )),
     );
     let status = status::of_agent(project, agent);
     let tint = status_color(&status);
     let mark: El<'a> = if agent.busy {
         typing(app, tint)
     } else if status.needs_you() {
-        icon(Icon::User, 13.0, tint).into()
+        icon(Icon::User, icon_size::SM, tint).into()
     } else {
         dot(tint)
     };
-    let state: El<'a> = row![mark, text(status.text(offset())).size(12).color(tint)]
-        .spacing(7)
-        .align_y(Center)
-        .into();
+    let state: El<'a> = row![
+        mark,
+        text(status.text(offset()))
+            .size(text_size::CAPTION)
+            .color(tint)
+    ]
+    .spacing(sp::S8)
+    .align_y(Center)
+    .into();
     head = head.push(
         column![
-            text(title).size(15).font(bold()),
+            text(title).size(text_size::TITLE).font(bold()),
             row![
                 model_chip(&agent.spec, 12.0),
-                text("·").size(12).color(MUTED),
+                text("·").size(text_size::CAPTION).color(MUTED),
                 state
             ]
-            .spacing(7)
+            .spacing(sp::S8)
             .align_y(Center),
         ]
-        .spacing(3)
+        .spacing(sp::S4)
         .width(Fill),
     );
 
@@ -5285,7 +5380,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
 
     // Jump between the orchestrator and the team leads without leaving
     // the chat.
-    let mut tabs = Row::new().spacing(6);
+    let mut tabs = Row::new().spacing(sp::S6);
     for other in &project.agents {
         let name = match &other.role {
             Role::Chief => "Orchestrator".to_owned(),
@@ -5300,11 +5395,11 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let state = status_color(&status::of_agent(project, other));
         tabs = tabs.push(
             button(
-                row![dot(state), text(name).size(12)]
-                    .spacing(7)
+                row![dot(state), text(name).size(text_size::CAPTION)]
+                    .spacing(sp::S8)
                     .align_y(Center),
             )
-            .padding([5, 10])
+            .padding(sp::BUTTON_SM)
             .style(nav(other.id == agent.id))
             .on_press(Message::SelectAgent(other.id)),
         );
@@ -5319,7 +5414,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let content = column![
         bar(head),
         hline(),
-        container(tabs.wrap()).padding([8, 14]),
+        container(tabs.wrap()).padding(sp::BUTTON),
         hline(),
         threads,
         digest_card::view(app, project, is_chief),
@@ -5327,7 +5422,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         log,
         hline(),
-        container(chat::composer(app, agent)).padding(14),
+        container(chat::composer(app, agent)).padding(sp::S14),
     ];
     container(content)
         .width(app.state.chat)
@@ -5355,28 +5450,54 @@ fn entry_view(entry: &Entry, limit: usize) -> El<'_> {
         entry.text.clone()
     };
     let body = column![
-        text(name).size(11).font(bold()).color(color),
+        text(name)
+            .size(text_size::CAPTION)
+            .font(bold())
+            .color(color),
         text(shown)
-            .size(13)
+            .size(text_size::LABEL)
             .color(TEXT)
             .shaping(text::Shaping::Advanced),
     ]
-    .spacing(4);
+    .spacing(sp::S4);
     container(body)
         .width(Fill)
-        .padding(11)
-        .style(panel(fill, LINE, 12.0))
+        .padding(sp::S12)
+        .style(panel(fill, LINE, radius::LG))
         .into()
 }
 
 // ------------------------------------------------------ forms + settings
 
+/// A titled block: the words on top, the control under them.
 fn field<'a>(label: &'a str, help: &'a str, control: El<'a>) -> El<'a> {
-    let mut block = column![text(label).size(13).font(bold())].spacing(6);
+    let mut words = column![text(label).size(text_size::BODY).font(semibold())].spacing(sp::S4);
     if !help.is_empty() {
-        block = block.push(text(help).size(12).color(MUTED));
+        words = words.push(text(help).size(text_size::CAPTION).color(MUTED));
     }
-    block.push(control).into()
+    column![words, control].spacing(sp::S12).into()
+}
+
+/// Rows in one quiet group, with a soft line between them. Settings and
+/// the agent popup put their rows in groups instead of a box per row.
+fn rows<'a>(items: Vec<El<'a>>) -> El<'a> {
+    container(lined(items, sp::S20))
+        .width(Fill)
+        .style(crate::style::group)
+        .into()
+}
+
+/// Rows with a soft line between them and no box around them, for a place
+/// that is already a box, such as a popup.
+fn lined<'a>(items: Vec<El<'a>>, side: f32) -> El<'a> {
+    let mut list = Column::new();
+    for (at, item) in items.into_iter().enumerate() {
+        if at > 0 {
+            list = list.push(rule::horizontal(1).style(soft_line));
+        }
+        list = list.push(container(item).width(Fill).padding([sp::GROUP, side]));
+    }
+    list.into()
 }
 
 fn text_field<'a>(
@@ -5386,8 +5507,8 @@ fn text_field<'a>(
 ) -> El<'a> {
     text_input(hint, value)
         .on_input(on_input)
-        .padding(10)
-        .size(14)
+        .padding(sp::FIELD)
+        .size(text_size::BODY)
         .style(input)
         .into()
 }
@@ -5396,38 +5517,34 @@ fn text_field<'a>(
 fn stepper<'a>(value: String, step: fn(i32) -> Message) -> El<'a> {
     row![
         icon_button(Icon::Minus, step(-1)),
-        container(text(value).size(14).font(bold())).center_x(64),
+        container(text(value).size(text_size::BODY).font(bold())).center_x(64),
         icon_button(Icon::Plus, step(1)),
     ]
-    .spacing(6)
+    .spacing(sp::S6)
     .align_y(Center)
     .into()
 }
 
 /// A settings row: words on the left, the control on the right.
 fn setting<'a>(label: &'a str, help: &'a str, control: El<'a>) -> El<'a> {
-    container(
-        row![
-            column![
-                text(label).size(14).font(bold()),
-                text(help).size(12).color(MUTED)
-            ]
-            .spacing(4)
-            .width(Fill),
-            control,
+    row![
+        column![
+            text(label).size(text_size::BODY).font(semibold()),
+            text(help).size(text_size::CAPTION).color(MUTED)
         ]
-        .spacing(20)
-        .align_y(Center),
-    )
-    .padding(16)
-    .style(panel(PANEL, LINE, 14.0))
+        .spacing(sp::S4)
+        .width(Fill),
+        control,
+    ]
+    .spacing(sp::S24)
+    .align_y(Center)
     .into()
 }
 
 fn mode_picker<'a>(mode: Mode) -> El<'a> {
     // A segmented control: the chosen side is filled, the other is plain.
     let choice = |label: &'a str, value: Mode| {
-        let b = button(text(label).size(13).font(bold())).padding([7, 16]);
+        let b = button(text(label).size(text_size::LABEL).font(bold())).padding([sp::S8, sp::S16]);
         if mode == value {
             b.style(solid(VIOLET)).on_press(Message::SetMode(value))
         } else {
@@ -5439,16 +5556,16 @@ fn mode_picker<'a>(mode: Mode) -> El<'a> {
             choice("Ask me", Mode::AskMe),
             choice("Autopilot", Mode::Autopilot)
         ]
-        .spacing(2),
+        .spacing(sp::S2),
     )
-    .padding(3)
-    .style(panel(CARD, LINE, 11.0))
+    .padding(sp::S4)
+    .style(panel(CARD, LINE, radius::LG))
     .into()
 }
 
 fn profile_choice<'a>(label: &'a str, value: Profile) -> El<'a> {
-    button(text(label).size(13).font(bold()))
-        .padding([7, 16])
+    button(text(label).size(text_size::LABEL).font(bold()))
+        .padding([sp::S8, sp::S16])
         .style(ghost(false))
         .on_press(Message::SetProfile(value))
         .into()
@@ -5456,8 +5573,8 @@ fn profile_choice<'a>(label: &'a str, value: Profile) -> El<'a> {
 
 fn profile_picker<'a>(profile: Profile) -> El<'a> {
     let choice = |label: &'a str, value: Profile| {
-        button(text(label).size(13).font(bold()))
-            .padding([7, 16])
+        button(text(label).size(text_size::LABEL).font(bold()))
+            .padding([sp::S8, sp::S16])
             .style(ghost(profile == value))
             .on_press(Message::SetProfile(value))
     };
@@ -5466,35 +5583,57 @@ fn profile_picker<'a>(profile: Profile) -> El<'a> {
         choice("Not a coder", Profile::NotCoder),
         choice("Let the AI decide", Profile::Auto)
     ]
-    .spacing(4)
+    .spacing(sp::S4)
     .into()
 }
+
+/// Widths on the Project page: a repo's name box, the room for "Saved"
+/// beside a field, and a repo's worker limit.
+const REPO_NAME_W: f32 = 180.0;
+/// The page list on the left of Settings, and the most a page may take.
+const SETTINGS_NAV_W: f32 = 210.0;
+const SETTINGS_W: f32 = 760.0;
+const SAVED_W: f32 = 72.0;
+const LIMIT_W: f32 = 120.0;
+
+/// The knob of an on / off switch.
+const KNOB: f32 = 14.0;
 
 /// An on / off switch: a track with a knob that sits at the end that is
 /// chosen, and the word next to it.
 fn switch<'a>(on: bool, message: Message) -> El<'a> {
-    let (label, tint) = if on { ("On", ORANGE) } else { ("Off", MUTED) };
-    let knob = container(Space::new().width(14).height(14)).style(panel(
+    let (label, tint) = if on { ("On", VIOLET) } else { ("Off", MUTED) };
+    let knob = container(Space::new().width(KNOB).height(KNOB)).style(panel(
         if on { Color::WHITE } else { MUTED },
         Color::TRANSPARENT,
-        7.0,
+        radius::ROUND,
     ));
     let track = container(knob)
-        .width(38)
-        .height(22)
-        .padding(4)
+        .width(KNOB * 2.0 + sp::S10)
+        .height(KNOB + sp::S8)
+        .padding(sp::S4)
         .align_x(if on {
             iced::alignment::Horizontal::Right
         } else {
             iced::alignment::Horizontal::Left
         })
-        .style(panel(if on { tint } else { CARD }, LINE, 11.0));
+        .style(panel(
+            if on { tint } else { CARD },
+            if on { tint } else { LINE },
+            radius::ROUND,
+        ));
     button(
-        row![track, text(label).size(13).font(bold()).color(tint)]
-            .spacing(8)
-            .align_y(Center),
+        row![
+            track,
+            text(label)
+                .size(text_size::LABEL)
+                .font(semibold())
+                .color(tint)
+        ]
+        .spacing(sp::S8)
+        .align_y(Center),
     )
-    .padding([6, 10])
+    .padding([sp::S6, sp::S10])
     .style(ghost(false))
     .on_press(message)
     .into()
@@ -5503,7 +5642,7 @@ fn switch<'a>(on: bool, message: Message) -> El<'a> {
 /// A control with "Saved" beside it, for a row that saves by itself.
 fn saved_row<'a>(settings: &Settings, which: Setting, control: El<'a>) -> El<'a> {
     row![saved_note(settings, Saved::Row(which)), control]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center)
         .into()
 }
@@ -5531,226 +5670,246 @@ fn toggle<'a>(on: bool, message: Message) -> El<'a> {
     };
     button(labeled(which, label, tint))
         .width(104)
-        .padding([8, 12])
+        .padding(sp::BUTTON)
         .style(ghost(on))
         .on_press(message)
         .into()
 }
 
 fn section<'a>(title: &'a str) -> El<'a> {
-    text(title).size(SMALL).color(MUTED).into()
+    text(title).size(SMALL).font(semibold()).color(MUTED).into()
 }
 
 fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project) -> El<'a> {
     let header = bar(row![
         icon_button(Icon::Back, Message::CloseSettings),
-        text("Settings").size(17).font(bold()),
-        text(&project.name).size(13).color(MUTED),
+        text("Settings").size(text_size::SUBHEAD).font(bold()),
+        text(&project.name).size(text_size::LABEL).color(MUTED),
     ]
-    .spacing(12)
+    .spacing(sp::S12)
     .align_y(Center));
 
-    let mut repos = Column::new().spacing(8);
+    // One block per repo: its name and folder on top, then what its team
+    // lead may do, set in from the left so the block reads as one.
+    let mut repos = Column::new().spacing(sp::S16);
     for (index, repo) in project.repos.iter().enumerate() {
         let limit = match repo.max_workers {
             0 => "Team lead decides".to_owned(),
             1 => "1 worker".to_owned(),
             n => format!("{n} workers"),
         };
-        repos = repos.push(
+        if index > 0 {
+            repos = repos.push(rule::horizontal(1).style(soft_line));
+        }
+        let changed = settings
+            .repo_names
+            .get(&repo.path)
+            .is_some_and(|typed| *typed != repo.name);
+        // "Saved" takes the place of the button, but never while a typed name is unsaved.
+        let beside: El<'a> = if !changed && settings.saved == Some(Saved::Repo(repo.path.clone())) {
+            saved_note(settings, Saved::Repo(repo.path.clone()))
+        } else {
+            button(text("Save").size(text_size::LABEL).font(semibold()))
+                .padding(sp::BUTTON)
+                .style(ghost(changed))
+                .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
+                .into()
+        };
+        let top = row![
+            icon(Icon::Folder, icon_size::MD, MUTED),
+            container(text_field(
+                "Repo name",
+                settings.repo_names.get(&repo.path).unwrap_or(&repo.name),
+                move |name| Message::SetRepoName(index, name),
+            ))
+            .width(REPO_NAME_W),
+            container(beside).width(SAVED_W).center_y(CONTROL_H),
+            container(
+                text(repo.path.display().to_string())
+                    .size(text_size::CAPTION)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Fill)
+            .clip(true),
+            button(labeled(Icon::Folder, "Change folder", MUTED))
+                .padding(sp::BUTTON)
+                .style(ghost(true))
+                .on_press(Message::ChangeFolder(index)),
+        ]
+        .spacing(sp::S10)
+        .align_y(Center);
+
+        // A line of the block: the words on the left, the control on the right.
+        let line = |label: &'a str, help: &'a str, control: El<'a>| -> El<'a> {
+            let mut words = column![text(label).size(text_size::LABEL).color(TEXT)].spacing(sp::S2);
+            if !help.is_empty() {
+                words = words.push(text(help).size(text_size::CAPTION).color(MUTED));
+            }
+            row![words.width(Fill), control]
+                .spacing(sp::S16)
+                .align_y(Center)
+                .into()
+        };
+        let mut inner = Column::new().spacing(sp::S12);
+        inner = inner.push(line(
+            "Workers at the same time",
+            "",
             row![
-                icon(Icon::Folder, 14.0, MUTED),
-                container(text_field(
-                    "Repo name",
-                    settings.repo_names.get(&repo.path).unwrap_or(&repo.name),
-                    move |name| Message::SetRepoName(index, name),
-                ))
-                .width(150),
-                {
-                    let changed = settings
-                        .repo_names
-                        .get(&repo.path)
-                        .is_some_and(|typed| *typed != repo.name);
-                    // "Saved" takes the place of the button, but never while a typed name is unsaved.
-                    let beside: El<'a> =
-                        if !changed && settings.saved == Some(Saved::Repo(repo.path.clone())) {
-                            saved_note(settings, Saved::Repo(repo.path.clone()))
-                        } else {
-                            button(text("Save").size(13).font(bold()))
-                                .padding([7, 12])
-                                .style(ghost(changed))
-                                .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
-                                .into()
-                        };
-                    container(beside).width(72).center_y(34)
-                },
-                container(
-                    text(repo.path.display().to_string())
-                        .size(12)
-                        .color(MUTED)
-                        .wrapping(text::Wrapping::None)
-                )
-                .width(Fill)
-                .clip(true),
-                button(labeled(Icon::Folder, "Change folder", MUTED))
-                    .padding([7, 12])
-                    .style(ghost(true))
-                    .on_press(Message::ChangeFolder(index)),
                 icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
                 container(
                     text(limit)
-                        .size(13)
-                        .font(bold())
+                        .size(text_size::LABEL)
+                        .font(semibold())
                         .color(if repo.max_workers == 0 { MUTED } else { TEXT })
                 )
-                .center_x(104),
+                .center_x(LIMIT_W),
                 icon_button(Icon::Plus, Message::RepoWorkers(index, 1)),
             ]
-            .spacing(10)
-            .align_y(Center),
-        );
-        repos = repos.push(
-            button(
-                text(if repo.seed_off {
-                    "Copy build folders: off"
-                } else {
-                    "Copy build folders: on"
-                })
-                .size(13),
-            )
-            .padding([7, 12])
-            .style(ghost(!repo.seed_off))
-            .on_press(Message::RepoSeed(index)),
-        );
-        repos = repos.push(
-            button(
-                text(if repo.seed_from_workers {
-                    "Also copy from other workers' folders: on"
-                } else {
-                    "Also copy from other workers' folders: off"
-                })
-                .size(13),
-            )
-            .padding([7, 12])
-            .style(ghost(repo.seed_from_workers))
-            .on_press(Message::RepoSeedWorkers(index)),
-        );
-        repos = repos.push(
-            text("Copies compiled build helpers from other workers' branches.")
-                .size(12)
-                .color(MUTED),
-        );
+            .spacing(sp::S6)
+            .align_y(Center)
+            .into(),
+        ));
+        inner = inner.push(line(
+            "Copy build folders",
+            "",
+            switch(!repo.seed_off, Message::RepoSeed(index)),
+        ));
+        inner = inner.push(line(
+            "Also copy from other workers' folders",
+            "Copies compiled build helpers from other workers' branches.",
+            switch(repo.seed_from_workers, Message::RepoSeedWorkers(index)),
+        ));
         let seed_info = settings.seed_info.get(index).cloned().unwrap_or_default();
         if seed_info.offered {
-            repos = repos.push(
-                button(
-                    text(if repo.managed_seed {
-                        "App-built main for new workers: on"
-                    } else {
-                        "App-built main for new workers: off"
-                    })
-                    .size(13),
-                )
-                .padding([7, 12])
-                .style(ghost(repo.managed_seed))
-                .on_press(Message::RepoManagedSeed(index)),
+            let status = if repo.managed_seed {
+                seed_info.status.clone()
+            } else {
+                String::new()
+            };
+            inner = inner.push(
+                row![
+                    column![
+                        text("App-built main for new workers")
+                            .size(text_size::LABEL)
+                            .color(TEXT),
+                        text(status).size(text_size::CAPTION).color(MUTED),
+                    ]
+                    .spacing(sp::S2)
+                    .width(Fill),
+                    switch(repo.managed_seed, Message::RepoManagedSeed(index)),
+                ]
+                .spacing(sp::S16)
+                .align_y(Center),
             );
-            if repo.managed_seed {
-                repos = repos.push(text(seed_info.status.clone()).size(12).color(MUTED));
-            }
             if let Some((_, consent_text)) =
                 settings.seed_consent.as_ref().filter(|(i, _)| *i == index)
             {
-                repos = repos.push(
+                inner = inner.push(
                     container(
                         column![
                             text(
                                 "Let Sugento build main in the background to speed up new workers?"
                             )
-                            .size(13)
-                            .font(bold()),
-                            text(consent_text.as_str()).size(12).color(MUTED),
+                            .size(text_size::LABEL)
+                            .font(semibold()),
+                            text(consent_text.as_str())
+                                .size(text_size::CAPTION)
+                                .color(TEXT_2),
                             row![
-                                button(text("Allow").size(13).font(bold()))
-                                    .padding([7, 12])
-                                    .style(ghost(true))
+                                button(text("Allow").size(text_size::LABEL).font(semibold()))
+                                    .padding(sp::BUTTON)
+                                    .style(solid(VIOLET))
                                     .on_press(Message::ManagedSeedAllow(index)),
-                                button(text("Cancel").size(13))
-                                    .padding([7, 12])
+                                button(text("Cancel").size(text_size::LABEL))
+                                    .padding(sp::BUTTON)
                                     .style(ghost(false))
                                     .on_press(Message::ManagedSeedCancel),
                             ]
-                            .spacing(8),
+                            .spacing(sp::S8),
                         ]
-                        .spacing(8),
+                        .spacing(sp::S8),
                     )
-                    .padding(12),
+                    .width(Fill)
+                    .padding(sp::S12)
+                    .style(wash(VIOLET, 0.10, radius::MD)),
                 );
             }
         }
-        repos = repos.push(
+        inner = inner.push(
             text("Folders to copy into new worker folders (git-ignored, inside the repo):")
-                .size(12)
+                .size(text_size::CAPTION)
                 .color(MUTED),
         );
         for (at, folder) in repo.seed_folders.iter().enumerate() {
-            repos = repos.push(
+            inner = inner.push(
                 row![
-                    text(folder.clone()).size(13).width(Fill),
+                    text(folder.clone()).size(text_size::LABEL).width(Fill),
                     icon_button(Icon::Minus, Message::SeedFolderRemove(index, at)),
                 ]
-                .spacing(10)
+                .spacing(sp::S10)
                 .align_y(Center),
             );
         }
         let typed = settings.seed_typed.get(&index).cloned().unwrap_or_default();
         let can_add = !typed.trim().is_empty();
-        let add = button(center(icon(Icon::Plus, 16.0, MUTED)))
-            .width(32)
-            .height(32)
+        let add = button(center(icon(Icon::Plus, icon_size::MD, MUTED)))
+            .width(CONTROL_H)
+            .height(CONTROL_H)
             .padding(0)
             .style(ghost(can_add))
             .on_press_maybe(can_add.then_some(Message::SeedFolderAdd(index)));
-        repos = repos.push(
+        inner = inner.push(
             row![
                 text_input("Folder, for example node_modules", &typed)
                     .on_input(move |t| Message::SeedFolderTyped(index, t))
                     .on_submit(Message::SeedFolderAdd(index))
-                    .size(13)
-                    .padding(6),
+                    .size(text_size::LABEL)
+                    .padding(sp::S8)
+                    .style(input),
                 add,
             ]
-            .spacing(10)
+            .spacing(sp::S10)
             .align_y(Center),
+        );
+        repos = repos.push(
+            column![
+                top,
+                container(inner).padding(Padding {
+                    left: icon_size::MD + sp::S10,
+                    ..Padding::ZERO
+                })
+            ]
+            .spacing(sp::S12),
         );
     }
     repos = repos.push(
         button(labeled(Icon::Plus, "Add a repo", MUTED))
-            .padding([7, 12])
+            .padding(sp::BUTTON)
             .style(ghost(true))
             .on_press(Message::AddRepo),
     );
     if let Some(error) = &settings.error {
-        repos = repos.push(text(error).size(12).color(RED));
+        repos = repos.push(text(error).size(text_size::CAPTION).color(RED));
     }
 
-    let mut lanes = Column::new().spacing(8);
+    let mut lanes = Column::new().spacing(sp::S8);
     for (index, lane) in project.columns.iter().enumerate() {
         let id = lane.id;
         let typed = settings.column_names.get(&id);
         let name = text_input(lane.kind.title(), typed.unwrap_or(&lane.name))
             .on_input(move |name| Message::LaneTitle(id, name))
             .on_submit(Message::LaneRename(id))
-            .padding(10)
-            .size(14)
+            .padding(sp::FIELD)
+            .size(text_size::BODY)
             .style(input);
         let mut line = row![dot(column_color(lane.kind)), name]
-            .spacing(8)
+            .spacing(sp::S8)
             .align_y(Center);
         if typed.is_some_and(|typed| *typed != lane.name) {
             line = line.push(
-                button(text("Save").size(13).font(bold()))
-                    .padding([7, 12])
+                button(text("Save").size(text_size::LABEL).font(bold()))
+                    .padding(sp::BUTTON)
                     .style(ghost(true))
                     .on_press(Message::LaneRename(id)),
             );
@@ -5768,9 +5927,13 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         }
         lanes = lanes.push(line);
     }
-    let mut add = row![text("Add a column for:").size(13).color(MUTED)]
-        .spacing(8)
-        .align_y(Center);
+    let mut add = row![
+        text("Add a column for:")
+            .size(text_size::LABEL)
+            .color(MUTED)
+    ]
+    .spacing(sp::S8)
+    .align_y(Center);
     for (kind, label) in [
         (Lane::Working, "Work"),
         (Lane::InReview, "Review"),
@@ -5779,7 +5942,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     ] {
         add = add.push(
             button(labeled(Icon::Plus, label, MUTED))
-                .padding([7, 12])
+                .padding(sp::BUTTON)
                 .style(ghost(true))
                 .on_press(Message::LaneAdd(kind)),
         );
@@ -5792,7 +5955,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     };
     lanes = lanes.push(
         button(labeled(Icon::Refresh, reset_label, MUTED))
-            .padding([7, 12])
+            .padding(sp::BUTTON)
             .style(ghost(true))
             .on_press(Message::LanesReset),
     );
@@ -5813,19 +5976,26 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     } else {
         "Free now".to_owned()
     };
-    lanes = lanes.push(text(used).size(13).color(MUTED));
+    lanes = lanes.push(text(used).size(text_size::LABEL).color(MUTED));
     lanes = lanes.push(
         button(
-            row![icon(Icon::Refresh, 15.0, MUTED), text(free_label).size(13)]
-                .spacing(8)
-                .align_y(Center),
+            row![
+                icon(Icon::Refresh, icon_size::MD, MUTED),
+                text(free_label).size(text_size::LABEL)
+            ]
+            .spacing(sp::S8)
+            .align_y(Center),
         )
-        .padding([7, 12])
+        .padding(sp::BUTTON)
         .style(ghost(true))
         .on_press(Message::FreeBuild),
     );
     if !settings.free_note.is_empty() {
-        lanes = lanes.push(text(settings.free_note.clone()).size(13).color(MUTED));
+        lanes = lanes.push(
+            text(settings.free_note.clone())
+                .size(text_size::LABEL)
+                .color(MUTED),
+        );
     }
 
     let delete_label = if settings.confirm_delete {
@@ -5879,141 +6049,157 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         ),
     ];
     let page = settings.page.min(PAGES.len() - 1);
-    let mut nav = Column::new().spacing(4).width(210);
+    let mut nav = Column::new().spacing(sp::S4).width(SETTINGS_NAV_W);
     for (index, (mark, name, _)) in PAGES.iter().enumerate() {
         let on = index == page;
         nav = nav.push(
             button(labeled(*mark, name, if on { VIOLET } else { MUTED }))
                 .width(Fill)
-                .padding([10, 12])
-                .style(ghost(on))
+                .padding([sp::S8, sp::S12])
+                .style(crate::style::nav(on))
                 .on_press(Message::SettingsPage(index)),
         );
     }
 
-    let body: Column<'a, Message> = match page {
-        0 => column![
-            field(
+    // Each page is a few groups of rows.
+    let body: Vec<El<'a>> = match page {
+        0 => vec![
+            rows(vec![
+                field(
                 "Name",
                 "",
                 row![
                     text_field("My product", &settings.name, Message::SetName),
-                    button(text("Save").size(13).font(bold()))
-                        .padding([8, 18])
+                    button(text("Save").size(text_size::LABEL).font(bold()))
+                        .padding([sp::S8, sp::S20])
                         .style(solid(VIOLET))
                         .on_press(Message::SaveSettings),
                     saved_note(settings, Saved::Name),
                 ]
-                .spacing(8)
+                .spacing(sp::S8)
                 .align_y(Center)
                 .into()
             ),
-            field(
+                field(
                 "Repos",
                 "Each repo has its own team lead and board. On the right: how many workers that team lead may run at the same time. Press − at 1 to let the team lead decide.",
                 repos.into()
             ),
-            setting(
+            ]),
+            rows(vec![
+                setting(
                 "Workers at the same time, whole project",
                 "The top limit for all repos together. The orchestrator and team leads are not counted and never wait. A lower number is gentler on your usage limits.",
                 saved_row(settings, Setting::Parallel, stepper(project.max_running.to_string(), Message::Parallel)),
             ),
-            setting(
+                setting(
                 "Orchestrator checks the team leads",
                 "Every this many minutes. Sugento looks first, which costs nothing, and asks the orchestrator only when something needs doing. 0 turns it off.",
                 saved_row(settings, Setting::ChiefCheck, stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck)),
             ),
-            setting(
+                setting(
                 "Team leads check their workers",
                 "Every this many minutes, in the same way. 0 turns it off.",
                 saved_row(settings, Setting::LeadCheck, stepper(project.lead_check_minutes.to_string(), Message::LeadCheck)),
             ),
-            setting(
+                setting(
                 "Quiet minutes before a worker is nudged",
                 "A worker with an unfinished task that sits idle this long is reminded. A worker that stays lost is passed up, one step per this many minutes: team lead, orchestrator, you. A worker you stopped is never nudged.",
                 saved_row(settings, Setting::QuietMinutes, stepper(project.quiet_minutes.to_string(), Message::QuietMinutes)),
             ),
-            setting(
+                setting(
                 "Decisions",
                 "Ask me: agents bring decisions to you. Autopilot: they decide, review and merge by themselves, and ask only before something that cannot be undone.",
                 saved_row(settings, Setting::Mode, mode_picker(project.mode)),
             ),
-            setting(
+            ]),
+            rows(vec![
+                setting(
                 "Remove this project",
                 "Removes it from Sugento only. Your repos, branches and pull requests are not touched.",
                 button(labeled(Icon::Trash, delete_label, Color::BLACK))
-                    .padding([8, 14])
+                    .padding(sp::BUTTON)
                     .style(solid(RED))
                     .on_press(Message::DeleteProject)
                     .into(),
             ),
+            ]),
         ],
-        1 => column![
-            field(
+        1 => vec![
+            rows(vec![
+                field(
                 "Orchestrator and team leads",
                 "Team leads follow the orchestrator unless you choose another model in their popup.",
                 row![chief_chips, saved_note(settings, Saved::Chief)]
-                    .spacing(8)
+                    .spacing(sp::S8)
                     .align_y(Center)
                     .into(),
             ),
-            field(
+                field(
                 "Workers",
                 "Pick one or more, from any company. Team leads choose one per task.",
                 row![worker_chips, saved_note(settings, Saved::Workers)]
-                    .spacing(8)
+                    .spacing(sp::S8)
                     .align_y(Center)
                     .into(),
             ),
-            field(
+                field(
                 "Reviewer",
                 "The model that reviews pull requests. Automatic takes the cheapest worker model that did not write the code.",
                 row![reviewer_chips(project), saved_note(settings, Saved::Reviewer)]
-                    .spacing(8)
+                    .spacing(sp::S8)
                     .align_y(Center)
                     .into(),
             ),
-            setting(
+            ]),
+            rows(vec![
+                setting(
                 "Progress report to you",
                 "In Autopilot, a short report on General every this many minutes while work runs, and after merges. Sugento builds it from the board, so it costs nothing. 0 turns it off.",
                 saved_row(settings, Setting::Report, stepper(project.report_minutes.to_string(), Message::ReportEvery)),
             ),
-            setting(
+                setting(
                 "Self-fix tries",
                 "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
                 saved_row(settings, Setting::FixTries, stepper(project.max_fix.to_string(), Message::FixTries)),
             ),
+            ]),
         ],
-        2 => column![field(
+        2 => vec![rows(vec![field(
             "Columns",
             "Rename them, change their order with the arrows, and hide the ones you do not need. Shipped keeps the last merged cards of each repo.",
             lanes.into()
-        )],
-        3 => column![setting(
+        )])],
+        3 => vec![rows(
+            [setting(
             "Full access",
             "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
             saved_row(settings, Setting::Access, switch(project.full_access, Message::ToggleAccess)),
-        )]
-        .push(setting(
+        ),
+        setting(
             "Live Claude session",
             "On: Claude agents keep one process open and answer faster. Off: a new process for each message. Any problem falls back to the usual way.",
             saved_row(settings, Setting::Live, switch(project.live_session, Message::ToggleLiveSession)),
-        ))
-        .extend(app.has_tools().then(|| {
+        )]
+        .into_iter()
+        .chain(app.has_tools().then(|| {
             setting(
                 "Project tools for workers",
                 "On: a worker with full access also gets the MCP servers of its repo's `.mcp.json`, after you approve the file. The orchestrator and team leads never do, and nobody gets your own servers.",
                 saved_row(settings, Setting::Tools, switch(!project.sugento_tools_only, Message::ToggleProjectTools)),
             )
-        })),
-        5 => column![
+        }))
+        .collect(),
+        )],
+        5 => vec![
             metrics_table(project),
             text("Message: waiting to start, for a message or for you. Review: waiting for review or merge. A + after tokens means some replies gave no count, so the real number is higher. Team leads and the orchestrator are not counted.")
-                .size(12)
-                .color(MUTED),
+                .size(text_size::CAPTION)
+                .color(MUTED).into(),
         ],
-        _ => column![
-            setting(
+        _ => vec![
+            rows(vec![
+                setting(
                 "Updates",
                 concat!(
                     "You have Sugento ",
@@ -6039,36 +6225,36 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                             } else {
                                 "Update and restart"
                             })
-                            .size(13)
+                            .size(text_size::LABEL)
                             .font(bold()),
                         )
-                        .padding([7, 12])
+                        .padding(sp::BUTTON)
                         .style(solid(VIOLET))
                         .on_press_maybe((!app.updating).then_some(Message::UpdateNow))
                         .into(),
-                        _ => button(text("Check now").size(13))
-                            .padding([7, 12])
+                        _ => button(text("Check now").size(text_size::LABEL))
+                            .padding(sp::BUTTON)
                             .style(ghost(true))
                             .on_press_maybe((!app.checking).then_some(Message::CheckUpdate))
                             .into(),
                     };
-                    row![text(note).size(12).color(tint), action]
-                        .spacing(12)
+                    row![text(note).size(text_size::CAPTION).color(tint), action]
+                        .spacing(sp::S12)
                         .align_y(Center)
                         .into()
                 },
             ),
-            setting(
+                setting(
                 "Subscription usage",
                 "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
                 saved_row(settings, Setting::Usage, switch(app.state.show_usage, Message::ToggleUsage)),
             ),
-            setting(
+                setting(
                 "Use the old chat view",
                 "The chat as it looked before the rebuild. It will be removed in a later release.",
                 saved_row(settings, Setting::OldChat, switch(app.state.old_chat, Message::ToggleOldChat)),
             ),
-            setting(
+                setting(
                 "Zoom",
                 "Makes the whole app smaller or bigger. Also: Ctrl with plus or minus.",
                 saved_row(
@@ -6080,59 +6266,52 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     )
                 ),
             ),
-            setting(
+                setting(
                 "Board zoom",
                 "Makes only the map and the boards smaller or bigger. Hold Ctrl and turn the mouse wheel over the board.",
                 text(format!("{}%", (app.state.board_zoom * 100.0).round()))
-                    .size(14)
+                    .size(text_size::BODY)
                     .font(bold())
                     .into(),
             ),
-            setting(
+                setting(
                 "You are",
                 "Sets the words on the boards. The orchestrator can judge it from how you write.",
                 saved_row(settings, Setting::Profile, profile_picker(app.state.profile.unwrap_or_default())),
             ),
-            setting(
+                setting(
                 "Reduce motion",
                 "On: cards and columns appear, move and go at once, without animation.",
                 saved_row(
                     settings,
                     Setting::Motion,
-                    button(
-                        text(if app.state.reduce_motion { "On" } else { "Off" })
-                            .size(13)
-                            .font(bold())
-                    )
-                    .padding([7, 16])
-                    .style(ghost(true))
-                    .on_press(Message::ToggleMotion)
-                    .into()
+                    switch(app.state.reduce_motion, Message::ToggleMotion),
                 ),
             ),
+            ]),
         ],
     };
     let mut content = column![
         column![
-            text(PAGES[page].1).size(22).font(bold()),
-            text(PAGES[page].2).size(13).color(MUTED)
+            text(PAGES[page].1).size(text_size::PAGE).font(bold()),
+            text(PAGES[page].2).size(text_size::BODY).color(MUTED)
         ]
-        .spacing(4),
+        .spacing(sp::S6),
     ]
-    .spacing(18)
-    .max_width(720);
+    .spacing(sp::S24)
+    .max_width(SETTINGS_W);
     if let Some(error) = &settings.error {
-        content = content.push(text(error).size(12).color(RED));
+        content = content.push(text(error).size(text_size::CAPTION).color(RED));
     }
-    let content = content.push(body.spacing(16));
+    let content = content.push(Column::with_children(body).spacing(sp::S20));
 
     column![
         header,
         hline(),
         row![
-            container(nav).padding(16).height(Fill),
+            container(nav).padding(sp::S16).height(Fill),
             vline(),
-            scrollable(container(content).padding(28).width(Fill))
+            scrollable(container(content).padding([sp::S28, sp::S32]).width(Fill))
                 .width(Fill)
                 .height(Fill)
         ]
@@ -6232,30 +6411,34 @@ pub(crate) fn codex_specs() -> Vec<&'static str> {
 
 /// Three small dots, `filled` of them lit.
 fn rating<'a>(label: &'a str, filled: usize) -> El<'a> {
-    let mut line = row![text(label).size(12).color(MUTED)]
-        .spacing(3)
+    let mut line = row![text(label).size(text_size::CAPTION).color(MUTED)]
+        .spacing(sp::S4)
         .align_y(Center);
     for place in 0..3 {
         let ink = if place < filled { TEXT } else { LINE };
-        line = line.push(container(Space::new().width(5).height(5)).style(panel(ink, ink, 3.0)));
+        line = line.push(container(Space::new().width(5).height(5)).style(panel(
+            ink,
+            ink,
+            radius::ROUND,
+        )));
     }
     line.into()
 }
 
 /// A picked model on top of the picker, with a button to drop it.
 fn picked_chip<'a>(spec: &ModelSpec, drop: Option<Message>) -> El<'a> {
-    let mut chip = row![model_chip(spec, 13.0)].spacing(8).align_y(Center);
+    let mut chip = row![model_chip(spec, 13.0)].spacing(sp::S8).align_y(Center);
     if let Some(drop) = drop {
         chip = chip.push(
-            button(icon(Icon::Close, 11.0, MUTED))
-                .padding(3)
+            button(icon(Icon::Close, icon_size::XS, MUTED))
+                .padding(sp::S4)
                 .style(ghost(false))
                 .on_press(drop),
         );
     }
     container(chip)
-        .padding([5, 10])
-        .style(panel(CARD, VIOLET.scale_alpha(0.6), 9.0))
+        .padding(sp::BUTTON_SM)
+        .style(panel(CARD, VIOLET.scale_alpha(0.6), radius::MD))
         .into()
 }
 
@@ -6275,10 +6458,14 @@ fn model_picker<'a>(
         .iter()
         .filter_map(|p| ModelSpec::parse(p).map(|spec| (p.clone(), spec)))
         .collect();
-    let mut selected = Row::new().spacing(8).align_y(Center);
-    selected = selected.push(text("Selected").size(12).color(MUTED));
+    let mut selected = Row::new().spacing(sp::S8).align_y(Center);
+    selected = selected.push(text("Selected").size(text_size::CAPTION).color(MUTED));
     if chosen.is_empty() {
-        selected = selected.push(text("Nothing yet. Pick below.").size(12).color(ORANGE));
+        selected = selected.push(
+            text("Nothing yet. Pick below.")
+                .size(text_size::CAPTION)
+                .color(ORANGE),
+        );
     }
     for (stored, spec) in &chosen {
         selected = selected.push(picked_chip(spec, many.then(|| pick(stored.clone()))));
@@ -6286,11 +6473,11 @@ fn model_picker<'a>(
 
     let words = app.model_search.trim().to_lowercase();
     let search = row![
-        icon(Icon::Search, 14.0, MUTED),
+        icon(Icon::Search, icon_size::SM, MUTED),
         text_input("Search models…", &app.model_search)
             .on_input(Message::ModelSearch)
-            .padding(4)
-            .size(13)
+            .padding(sp::S4)
+            .size(text_size::LABEL)
             .style(|theme, status| {
                 let mut look = input(theme, status);
                 look.background = iced::Background::Color(Color::TRANSPARENT);
@@ -6298,10 +6485,10 @@ fn model_picker<'a>(
                 look
             }),
     ]
-    .spacing(8)
+    .spacing(sp::S8)
     .align_y(Center);
 
-    let mut models = Column::new().spacing(2).width(Fill);
+    let mut models = Column::new().spacing(sp::S2).width(Fill);
     let mut shown = 0;
     for (key, provider, offers) in CATALOG.iter() {
         let tool = app.tools.iter().find(|t| t.key == *key);
@@ -6323,13 +6510,18 @@ fn model_picker<'a>(
             container(
                 row![
                     tool_mark(*provider, 18.0),
-                    text(words::tool(*provider)).size(13).font(bold()),
-                    text(missing).size(12).color(ORANGE).width(Fill),
+                    text(words::tool(*provider))
+                        .size(text_size::LABEL)
+                        .font(bold()),
+                    text(missing)
+                        .size(text_size::CAPTION)
+                        .color(ORANGE)
+                        .width(Fill),
                 ]
-                .spacing(8)
+                .spacing(sp::S8)
                 .align_y(Center),
             )
-            .padding([6, 10]),
+            .padding([sp::S6, sp::S10]),
         );
         for (spec, about, speed, cost) in found {
             shown += 1;
@@ -6337,20 +6529,23 @@ fn model_picker<'a>(
             let on = current.is_some();
             let mut face = row![
                 text(words::model(&spec))
-                    .size(14)
+                    .size(text_size::BODY)
                     .font(bold())
                     .color(if usable { TEXT } else { MUTED })
                     .width(110),
-                text(about).size(12).color(MUTED).width(Fill),
+                text(about)
+                    .size(text_size::CAPTION)
+                    .color(MUTED)
+                    .width(Fill),
             ]
-            .spacing(10)
+            .spacing(sp::S10)
             .align_y(Center);
             if speed > 0 {
                 face = face.push(rating("Speed", speed)).push(rating("Cost", cost));
             }
             face = face.push(
                 container(if on {
-                    icon(Icon::CheckCircle, 15.0, VIOLET)
+                    icon(Icon::CheckCircle, icon_size::MD, VIOLET)
                 } else {
                     Space::new().into()
                 })
@@ -6381,20 +6576,26 @@ fn model_picker<'a>(
         }
     }
     if shown == 0 {
-        models = models
-            .push(container(text("No model matches.").size(12).color(MUTED)).padding([9, 10]));
+        models = models.push(
+            container(
+                text("No model matches.")
+                    .size(text_size::CAPTION)
+                    .color(MUTED),
+            )
+            .padding([sp::S10, sp::S10]),
+        );
     }
     column![
         selected.wrap(),
         container(column![
-            container(search).padding([6, 12]),
+            container(search).padding([sp::S6, sp::S12]),
             hline(),
-            container(models).padding(6),
+            container(models).padding(sp::S6),
         ])
         .width(Fill)
-        .style(panel(BG, LINE, 12.0))
+        .style(panel(BG, LINE, radius::LG))
     ]
-    .spacing(10)
+    .spacing(sp::S10)
     .into()
 }
 
@@ -6457,8 +6658,8 @@ fn listed(
 
 /// How hard the picked model thinks. "Default" leaves it to the tool.
 fn effort_row<'a>(spec: &ModelSpec, pick: impl Fn(String) -> Message + Copy) -> El<'a> {
-    let mut line = row![text("Effort").size(12).color(MUTED)]
-        .spacing(6)
+    let mut line = row![text("Effort").size(text_size::CAPTION).color(MUTED)]
+        .spacing(sp::S6)
         .align_y(Center);
     for effort in std::iter::once("").chain(EFFORTS) {
         let on = spec.effort == effort;
@@ -6473,8 +6674,8 @@ fn effort_row<'a>(spec: &ModelSpec, pick: impl Fn(String) -> Message + Copy) -> 
             ..spec.clone()
         };
         line = line.push(
-            button(text(name).size(12))
-                .padding([3, 10])
+            button(text(name).size(text_size::CAPTION))
+                .padding([sp::S4, sp::S10])
                 .style(ghost(on))
                 .on_press_maybe((!on).then(|| pick(wanted.label()))),
         );
@@ -6501,11 +6702,11 @@ fn reviewer_chips<'a>(project: &Project) -> El<'a> {
     if let Some(n) = now.filter(|n| !project.worker_specs.iter().any(|w| w.same_model(n))) {
         chips.push((chip_label(n), n.label(), true));
     }
-    let mut line = Row::new().spacing(6).align_y(Center);
+    let mut line = Row::new().spacing(sp::S6).align_y(Center);
     for (name, value, on) in chips {
         line = line.push(
-            button(text(name).size(12))
-                .padding([4, 10])
+            button(text(name).size(text_size::CAPTION))
+                .padding(sp::BUTTON_SM)
                 .style(ghost(on))
                 .on_press_maybe((!on).then(|| Message::ReviewerModel(value))),
         );
@@ -6516,7 +6717,7 @@ fn reviewer_chips<'a>(project: &Project) -> El<'a> {
 /// The four numbered steps at the top of the setup.
 fn wizard_steps<'a>(current: usize) -> El<'a> {
     const NAMES: [&str; 4] = ["Tools", "Repos", "Team", "First task"];
-    let mut bar = Row::new().spacing(10).align_y(Center);
+    let mut bar = Row::new().spacing(sp::S10).align_y(Center);
     for (index, name) in NAMES.iter().enumerate() {
         let (fill, ink, label) = if index < current {
             (GREEN, Color::BLACK, MUTED)
@@ -6527,27 +6728,30 @@ fn wizard_steps<'a>(current: usize) -> El<'a> {
         };
         let badge = container(
             text((index + 1).to_string())
-                .size(12)
+                .size(text_size::CAPTION)
                 .font(bold())
                 .color(ink),
         )
         .center_x(24)
         .center_y(24)
-        .style(panel(fill, fill, 12.0));
+        .style(panel(fill, fill, radius::LG));
         bar = bar.push(
             button(
-                row![badge, text(*name).size(13).color(label)]
-                    .spacing(8)
+                row![badge, text(*name).size(text_size::LABEL).color(label)]
+                    .spacing(sp::S8)
                     .align_y(Center),
             )
-            .padding(4)
+            .padding(sp::S4)
             .style(ghost(false))
             .on_press_maybe((index < current).then_some(Message::FormStep(index))),
         );
         if index + 1 < NAMES.len() {
             let tint = if index < current { GREEN } else { LINE };
-            bar =
-                bar.push(container(Space::new().width(40).height(2)).style(panel(tint, tint, 1.0)));
+            bar = bar.push(container(Space::new().width(40).height(2)).style(panel(
+                tint,
+                tint,
+                radius::XS,
+            )));
         }
     }
     bar.into()
@@ -6557,16 +6761,20 @@ fn wizard_steps<'a>(current: usize) -> El<'a> {
 fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
     let (mark, note, tint): (El<'a>, String, Color) = match &tool.state {
         ToolState::Checking => (spinner(app, MUTED), "Checking…".to_owned(), MUTED),
-        ToolState::Ready(version) => (icon(Icon::CheckCircle, 17.0, GREEN), version.clone(), MUTED),
+        ToolState::Ready(version) => (
+            icon(Icon::CheckCircle, icon_size::MD, GREEN),
+            version.clone(),
+            MUTED,
+        ),
         ToolState::SignedOut => (
-            icon(Icon::Alert, 17.0, ORANGE),
+            icon(Icon::Alert, icon_size::MD, ORANGE),
             format!("Not signed in. {}", tool.sign_in),
             ORANGE,
         ),
         ToolState::Missing => {
             let tint = if tool.required { RED } else { MUTED };
             (
-                icon(Icon::Alert, 17.0, tint),
+                icon(Icon::Alert, icon_size::MD, tint),
                 format!("Not found. {}", tool.install),
                 tint,
             )
@@ -6578,22 +6786,28 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
             mark,
             column![
                 row![
-                    text(tool.name).size(14).font(bold()),
+                    text(tool.name).size(text_size::BODY).font(bold()),
                     text(need).size(SMALL).color(MUTED)
                 ]
-                .spacing(8)
+                .spacing(sp::S8)
                 .align_y(Center),
-                text(tool.why).size(12).color(MUTED)
+                text(tool.why).size(text_size::CAPTION).color(MUTED)
             ]
-            .spacing(3)
+            .spacing(sp::S4)
             .width(Fill),
-            container(text(note).size(12).font(iced::Font::MONOSPACE).color(tint)).max_width(330),
+            container(
+                text(note)
+                    .size(text_size::CAPTION)
+                    .font(iced::Font::MONOSPACE)
+                    .color(tint)
+            )
+            .max_width(330),
         ]
-        .spacing(14)
+        .spacing(sp::S14)
         .align_y(Center),
     )
-    .padding(14)
-    .style(panel(PANEL, LINE, 12.0))
+    .padding(sp::S14)
+    .style(panel(PANEL, LINE, radius::LG))
     .into()
 }
 
@@ -6601,13 +6815,15 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
 fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
     let title = |head: &'a str, sub: &'a str| -> El<'a> {
         column![
-            text(head).size(24).font(bold()),
-            text(sub).size(13).color(MUTED)
+            text(head).size(text_size::PAGE).font(bold()),
+            text(sub).size(text_size::LABEL).color(MUTED)
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .into()
     };
-    let mut content = column![wizard_steps(form.step)].spacing(22).max_width(720);
+    let mut content = column![wizard_steps(form.step)]
+        .spacing(sp::S24)
+        .max_width(720);
     let mut next_label = "Next";
 
     match form.step {
@@ -6616,14 +6832,14 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 "Check your tools",
                 "Sugento drives tools you already have, on the subscriptions you already pay for. You need Git, the GitHub CLI, and at least one agent tool.",
             ));
-            let mut list = Column::new().spacing(8);
+            let mut list = Column::new().spacing(sp::S8);
             for tool in &app.tools {
                 list = list.push(tool_row(app, tool));
             }
             content = content.push(list);
             let checking = app.tools.iter().any(|t| t.state == ToolState::Checking);
             let verdict: El<'a> = if checking {
-                text("Checking…").size(13).color(MUTED).into()
+                text("Checking…").size(text_size::LABEL).color(MUTED).into()
             } else if setup::ready(&app.tools) {
                 fact(Icon::CheckCircle, "You are ready to go.".to_owned(), GREEN)
             } else {
@@ -6638,7 +6854,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     verdict,
                     space::horizontal(),
                     button(labeled(Icon::Refresh, "Check again", MUTED))
-                        .padding([7, 12])
+                        .padding(sp::BUTTON)
                         .style(ghost(true))
                         .on_press(Message::CheckTools)
                 ]
@@ -6653,7 +6869,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 "Pick your repos",
                 "Choose the folders of the repos this project covers. Each one gets its own team lead and board.",
             ));
-            let mut repos = Column::new().spacing(12);
+            let mut repos = Column::new().spacing(sp::S12);
             for (index, path) in form.repos.iter().enumerate() {
                 let verdict: El<'a> = match form.checks.get(index) {
                     Some(RepoCheck::Good(name)) => {
@@ -6681,21 +6897,21 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                                 Message::FormRepo(index, value)
                             }),
                             button(labeled(Icon::Folder, "Browse", MUTED))
-                                .padding([9, 12])
+                                .padding(sp::BUTTON)
                                 .style(ghost(true))
                                 .on_press(Message::FormBrowse(index)),
                             icon_button(Icon::Close, Message::FormRemoveRepo(index)),
                         ]
-                        .spacing(8)
+                        .spacing(sp::S8)
                         .align_y(Center),
                         verdict
                     ]
-                    .spacing(6),
+                    .spacing(sp::S6),
                 );
             }
             repos = repos.push(
                 button(labeled(Icon::Plus, "Add another repo", MUTED))
-                    .padding([7, 12])
+                    .padding(sp::BUTTON)
                     .style(ghost(true))
                     .on_press(Message::FormAddRepo),
             );
@@ -6746,11 +6962,11 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                         workers.into(),
                     ));
             } else {
-                let mut chief = Row::new().spacing(8).align_y(Center);
+                let mut chief = Row::new().spacing(sp::S8).align_y(Center);
                 if let Some(spec) = ModelSpec::parse(form.chief.trim()) {
                     chief = chief.push(picked_chip(&spec, None));
                 }
-                let mut workers = Row::new().spacing(8).align_y(Center);
+                let mut workers = Row::new().spacing(sp::S8).align_y(Center);
                 for spec in form
                     .workers
                     .split(',')
@@ -6762,30 +6978,30 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     container(
                         column![
                             row![
-                                icon(Icon::CheckCircle, 17.0, GREEN),
-                                text("Recommended team").size(15).font(bold())
+                                icon(Icon::CheckCircle, icon_size::MD, GREEN),
+                                text("Recommended team").size(text_size::TITLE).font(bold())
                             ]
-                            .spacing(8)
+                            .spacing(sp::S8)
                             .align_y(Center),
                             text("A good balance of quality, speed and cost. You can change it later in Settings.")
-                                .size(12)
+                                .size(text_size::CAPTION)
                                 .color(MUTED),
-                            row![text("Plans the work").size(13).color(MUTED).width(150), chief]
-                                .spacing(8)
+                            row![text("Plans the work").size(text_size::LABEL).color(MUTED).width(150), chief]
+                                .spacing(sp::S8)
                                 .align_y(Center),
-                            row![text("Write the code").size(13).color(MUTED).width(150), workers]
-                                .spacing(8)
+                            row![text("Write the code").size(text_size::LABEL).color(MUTED).width(150), workers]
+                                .spacing(sp::S8)
                                 .align_y(Center),
-                            button(text("Change models").size(13).color(VIOLET))
-                                .padding([4, 0])
+                            button(text("Change models").size(text_size::LABEL).color(VIOLET))
+                                .padding([sp::S4, 0.0])
                                 .style(ghost(false))
                                 .on_press(Message::FormShowModels),
                         ]
-                        .spacing(10),
+                        .spacing(sp::S10),
                     )
-                    .padding(16)
+                    .padding(sp::S16)
                     .width(Fill)
-                    .style(panel(PANEL, LINE, 12.0)),
+                    .style(panel(PANEL, LINE, radius::LG)),
                 );
             }
             content = content
@@ -6812,23 +7028,23 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 )
                 .on_input(Message::FormFirst)
                 .on_submit(Message::FormCreateStart)
-                .padding(13)
-                .size(15)
+                .padding(sp::S14)
+                .size(text_size::TITLE)
                 .style(input),
             );
-            let mut ideas = column![section("OR START WITH ONE OF THESE")].spacing(8);
+            let mut ideas = column![section("OR START WITH ONE OF THESE")].spacing(sp::S8);
             for idea in IDEAS {
                 ideas = ideas.push(
                     button(
                         row![
-                            icon(Icon::Chat, 14.0, VIOLET),
-                            text(idea).size(13).color(TEXT)
+                            icon(Icon::Chat, icon_size::SM, VIOLET),
+                            text(idea).size(text_size::LABEL).color(TEXT)
                         ]
-                        .spacing(10)
+                        .spacing(sp::S10)
                         .align_y(Center),
                     )
                     .width(Fill)
-                    .padding([10, 12])
+                    .padding([sp::S10, sp::S12])
                     .style(ghost(form.first == idea))
                     .on_press(Message::FormFirst(idea.to_owned())),
                 );
@@ -6840,7 +7056,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
     if let Some(error) = &form.error {
         content = content.push(fact(Icon::Alert, error.clone(), RED));
     }
-    let mut nav = Row::new().spacing(10).align_y(Center);
+    let mut nav = Row::new().spacing(sp::S10).align_y(Center);
     // Asked once, before the first request.
     if form.step == 3 && app.state.profile.is_none() {
         content = content.push(setting(
@@ -6851,29 +7067,29 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 profile_choice("Not a coder", Profile::NotCoder),
                 profile_choice("Let the AI decide", Profile::Auto)
             ]
-            .spacing(4)
+            .spacing(sp::S4)
             .into(),
         ));
     }
     if form.step > 0 {
         nav = nav.push(
             button(labeled(Icon::Back, "Back", MUTED))
-                .padding([10, 16])
+                .padding([sp::S10, sp::S16])
                 .style(ghost(true))
                 .on_press(Message::FormStep(form.step - 1)),
         );
     }
     nav = nav.push(
-        button(text("Cancel").size(14))
-            .padding([10, 16])
+        button(text("Cancel").size(text_size::BODY))
+            .padding([sp::S10, sp::S16])
             .style(ghost(false))
             .on_press(Message::FormCancel),
     );
     nav = nav.push(space::horizontal());
     if form.step < 3 {
         nav = nav.push(
-            button(text(next_label).size(14).font(bold()))
-                .padding([10, 22])
+            button(text(next_label).size(text_size::BODY).font(bold()))
+                .padding([sp::S10, sp::S24])
                 .style(solid(VIOLET))
                 .on_press(Message::FormStep(form.step + 1)),
         );
@@ -6881,8 +7097,8 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
         let start = !form.first.trim().is_empty();
         nav = nav
             .push(
-                button(text("Create without a task").size(14))
-                    .padding([10, 16])
+                button(text("Create without a task").size(text_size::BODY))
+                    .padding([sp::S10, sp::S16])
                     .style(ghost(true))
                     .on_press(Message::FormCreate),
             )
@@ -6892,13 +7108,13 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     "Create and start",
                     if start { Color::BLACK } else { MUTED },
                 ))
-                .padding([10, 18])
+                .padding([sp::S10, sp::S20])
                 .style(solid(VIOLET))
                 .on_press_maybe(start.then_some(Message::FormCreateStart)),
             );
     }
     content = content.push(nav);
-    scrollable(container(content).padding(36).center_x(Fill))
+    scrollable(container(content).padding(sp::S32).center_x(Fill))
         .width(Fill)
         .height(Fill)
         .into()
