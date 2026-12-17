@@ -265,7 +265,9 @@ fn answer(text: &str, question: &question::Question) -> &'static str {
     }
 }
 
-fn action(project: &Project, card: &Card, state: &State) -> Option<(&'static str, u64)> {
+/// What the user is asked to do on a card that waits for them, and since when.
+/// The command palette and Ctrl+J use it too, so they say the same.
+pub(crate) fn action(project: &Project, card: &Card, state: &State) -> Option<(&'static str, u64)> {
     match state {
         State::NeedsAnswer { question, .. } => Some(
             question::pending(project.agent(card.worker)?)

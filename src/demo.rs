@@ -691,6 +691,8 @@ I have briefed all three leads. They are opening the GitHub issues now.",
     // few tasks of the first one.
     let side = |name: &str, repos: [&str; 2], keep: usize| {
         let mut other = project.clone();
+        // Its own key: things are found by project key (Ctrl+J, threads).
+        other.key = crate::model::fresh_key();
         other.name = name.to_owned();
         other.repos.truncate(2);
         for (repo, name) in other.repos.iter_mut().zip(repos) {
