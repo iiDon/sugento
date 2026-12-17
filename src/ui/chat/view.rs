@@ -11,7 +11,7 @@ use iced::{Center, Color, Fill, Padding, Size, Task};
 
 use super::filter::{self, Filter};
 use super::hover::{self, Side};
-use super::message::{self, Look};
+use super::message::{self, Look, Retry};
 use super::row::{
     Id, Kind, Party, Quote, Row, live_text, quote as quoted, rows as rows_of, sent as sent_of,
 };
@@ -228,6 +228,13 @@ fn searched(app: &App, project: &Project, agent: &Agent, thread: Option<Thread>)
             if entry.who == Who::Tool || entry.moved_to.is_some() {
                 return None;
             }
+            // An answer set aside by Retry is folded on its own row.
+            let fold = match *item {
+                Item::Entry(_) if entry.replaced => {
+                    fold.or(Some(entry.id as usize | chatlog::EARLIER))
+                }
+                _ => fold,
+            };
             let (plain, words) = words_of(entry);
             // Only answers and mail are shown cut (see `message::view`).
             let cuts = !plain
@@ -297,7 +304,8 @@ pub fn replies(app: &App) -> Vec<(u64, &str)> {
     };
     fn reply(entry: &Entry) -> Option<(u64, &str)> {
         let words = chatlog::copy_text(entry).trim();
-        (matches!(entry.who, Who::Agent | Who::From(_)) && !words.is_empty())
+        // An answer set aside by Retry is folded: not what Ctrl+R quotes.
+        (matches!(entry.who, Who::Agent | Who::From(_)) && !words.is_empty() && !entry.replaced)
             .then_some((entry.id, words))
     }
     if app.state.old_chat {
@@ -371,7 +379,10 @@ pub fn hold(app: &mut App, key: usize) {
     let clicked = list.items.iter().position(|item| match *item {
         Item::Fold(first) => list.entry_key(first) | chatlog::TURN == key,
         Item::Steps { from, .. } => list.entry_key(from) == key,
-        Item::Entry(at) => list.entry_key(at) | chatlog::MORE == key,
+        Item::Entry(at) => {
+            let entry = list.entry_key(at);
+            entry | chatlog::MORE == key || entry | chatlog::EARLIER == key
+        }
         Item::Sent(_) => false,
     });
     let Some(at) = clicked else {
@@ -718,6 +729,10 @@ fn places(entries: &[Entry], sent: &mut Vec<Row>, cut: bool) -> Vec<usize> {
 
 /// A guess at the height of a message that was never built.
 fn guess(row: &Row) -> f32 {
+    // An answer set aside by Retry is one folded row.
+    if row.entry.is_some_and(|entry| entry.replaced) {
+        return 34.0;
+    }
     let words = row.entry.map_or("", |entry| entry.text.as_str());
     let lines: usize = chatlog::cut(words)
         .unwrap_or(words)
@@ -743,6 +758,7 @@ fn stacks(above: &Row, row: &Row) -> bool {
         && (above.sender, above.receiver) == (row.sender, row.receiver)
         && above.thread == row.thread
         && row.reply_to.is_none()
+        && !above.entry.is_some_and(|entry| entry.replaced)
         && above.at > 0
         && row
             .at
@@ -972,6 +988,15 @@ pub fn log<'a>(
     let key_of = |at: usize| list.entry_key(at);
     let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
     let heights = list.heights(view, agent.id);
+    // Retry goes on the last answer in the chat on screen, off while the
+    // agent works.
+    let thread = (agent.role == Role::Chief).then(|| app.open_thread());
+    let retry_on = crate::retry::target(project, agent, thread).map(|target| target.answer);
+    let retry = |entry: &Entry| match retry_on {
+        Some(answer) if answer == entry.id && crate::retry::busy(agent) => Retry::Busy,
+        Some(answer) if answer == entry.id => Retry::Ready(Message::RetryAnswer(agent.id, answer)),
+        _ => Retry::None,
+    };
     // What is under the messages scrolls too.
     let under = match view.height_of(agent.id, Key::Below) {
         Some(height) if !below.is_empty() => height + GAP + sp::S12,
@@ -1059,6 +1084,13 @@ pub fn log<'a>(
                     (quote, target)
                 });
                 let above = at.checked_sub(1).and_then(|at| list.row(&list.items[at]));
+                let earlier = said
+                    .entry
+                    .filter(|entry| entry.replaced && !sent)
+                    .map(|entry| {
+                        let key = entry.id as usize | chatlog::EARLIER;
+                        (opened(key), Message::ToggleSteps(agent.id, key))
+                    });
                 let look = Look {
                     project,
                     texts: &view.texts,
@@ -1068,6 +1100,11 @@ pub fn log<'a>(
                     open: opened(key),
                     toggle: Message::ToggleSteps(agent.id, key),
                     movable: agent.role == crate::model::Role::Chief,
+                    retry: said
+                        .entry
+                        .filter(|_| !sent)
+                        .map_or(Retry::None, |entry| retry(entry)),
+                    earlier,
                 };
                 let mine = sent || said.sender == Party::Agent(&agent.name);
                 message::view(look, said, mine)

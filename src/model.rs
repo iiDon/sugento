@@ -225,6 +225,10 @@ pub struct Entry {
     /// Set on the quiet line that says a talk went on in a card's thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_to: Option<u64>,
+    /// An answer the user asked to have again (Retry, #34). It stays in the
+    /// chat, folded as "Earlier answer", and counts nowhere else.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
 }
 
 fn yes() -> bool {
@@ -424,7 +428,8 @@ impl Agent {
         let mut counts = HashMap::new();
         for e in &self.transcript {
             let seen = self.seen.get(&e.thread.key()).copied().unwrap_or(0);
-            if e.id > seen && matches!(e.who, Who::Agent | Who::From(_)) {
+            // An answer that was asked for again is not news twice.
+            if e.id > seen && matches!(e.who, Who::Agent | Who::From(_)) && !e.replaced {
                 *counts.entry(homes.of(e.thread)).or_insert(0) += 1;
             }
         }
@@ -524,6 +529,7 @@ impl Agent {
             reply_to: None,
             thread: Thread::General,
             moved_to: None,
+            replaced: false,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {

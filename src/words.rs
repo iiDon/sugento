@@ -239,6 +239,13 @@ pub const QUOTE: &str = "Quote";
 /// The Quote button of a message, when part of its words is selected.
 pub const QUOTE_SELECTION: &str = "Quote selection";
 
+/// The button on the agent's last answer that asks for it again (#34).
+pub const RETRY_ANSWER: &str = "Retry";
+/// Why Retry is off while the agent works.
+pub const RETRY_BUSY: &str = "Wait until the agent is done to ask again";
+/// An answer the user asked for again, folded above the new one.
+pub const EARLIER_ANSWER: &str = "Earlier answer";
+
 /// Live sessions take Enter next even after a failure. Queue waits for success.
 pub const LIVE_KEYS: &str = "Enter: next  ·  Queue: after success";
 

@@ -5437,6 +5437,224 @@ fn a_removed_quote_is_not_sent() {
     assert!(!prompt.contains("> Done."), "no quote: {prompt}");
 }
 
+/// The orchestrator's chat with two answered messages; the second asked
+/// with a quote. Gives the app, the chief and its last answer's id.
+fn retry_app() -> (App, u64, u64) {
+    let (mut app, chief) = quiet_chief_app();
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.transcript.clear();
+    agent.push(model::Who::User, "Plan the login page");
+    agent.push(model::Who::Agent, "First the form.");
+    let asked = crate::quote::with_quote("And then?", "First the form.");
+    agent.push(model::Who::User, asked);
+    agent.push(model::Who::Tool, "Reading login.rs");
+    agent.push(model::Who::Agent, "Then the tests.");
+    let last = agent.transcript.last().unwrap().id;
+    app.selected = Some(chief);
+    app.chat_rows.height = 2000.0;
+    app.sync_texts();
+    (app, chief, last)
+}
+
+/// The open chat alone, without the board and its own Retry buttons.
+fn chat_screen(app: &App) -> Simulator<'_, Message> {
+    let project = &app.state.projects[0];
+    let agent = project.agent(app.selected.unwrap()).unwrap();
+    let chat = crate::ui::chat::log(app, project, agent, "Orchestrator", None, Vec::new());
+    let size = iced::Size::new(900.0, 2000.0);
+    Simulator::with_size(iced::Settings::default(), size, chat)
+}
+
+/// Where each text in the chat that reads `words` is, top to bottom.
+fn where_is(app: &App, words: &str) -> Vec<iced::Rectangle> {
+    let mut screen = chat_screen(app);
+    let mut all = Vec::new();
+    let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+        if let Candidate::Text {
+            content, bounds, ..
+        } = c
+            && content == words
+        {
+            all.push(bounds);
+        }
+        None
+    });
+    all
+}
+
+/// Retry is in the action bar of the agent's last answer only, and Tab
+/// reaches it there.
+#[test]
+fn retry_shows_only_on_the_last_agent_reply() {
+    let (mut app, chief, last) = retry_app();
+    let retry = where_is(&app, crate::words::RETRY_ANSWER);
+    assert_eq!(retry.len(), 1, "one Retry: {retry:?}");
+    // In the bar of the last message, beside its Copy.
+    let copies = where_is(&app, crate::words::COPY);
+    let lowest = copies.iter().map(|at| at.y).fold(f32::MIN, f32::max);
+    assert!(copies.len() >= 4, "{copies:?}");
+    assert!(
+        (retry[0].y - lowest).abs() < 1.0,
+        "on the last answer: {retry:?} {copies:?}"
+    );
+    // A press asks for that answer again.
+    let mut screen = chat_screen(&app);
+    click_nth(&mut screen, crate::words::RETRY_ANSWER, 0);
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [Message::RetryAnswer(id, answer)] if (*id, *answer) == (chief, last)),
+        "{messages:?}"
+    );
+    // A newer message of the user takes it away.
+    app.state.projects[0]
+        .agent_mut(chief)
+        .unwrap()
+        .push(model::Who::User, "Thanks");
+    assert!(where_is(&app, crate::words::RETRY_ANSWER).is_empty());
+}
+
+/// Retry sends the same message again, with its quote, as a new turn, for
+/// Claude and for Codex.
+#[test]
+fn retry_sends_the_same_text_and_quote() {
+    for spec in ["claude:haiku", "codex:gpt-5"] {
+        let (mut app, chief, last) = retry_app();
+        app.state.projects[0].agent_mut(chief).unwrap().spec =
+            model::ModelSpec::parse(spec).unwrap();
+        let sent = crate::quote::with_quote("And then?", "First the form.");
+        let digest = |app: &App| crate::digest::build(&app.state.projects[0], 0).map(|d| d.lines);
+        let before = digest(&app);
+        let _ = app.update(Message::RetryAnswer(chief, last));
+        assert_eq!(digest(&app), before, "{spec}: the report is the same");
+        let prompt = prompt_of(&app, chief);
+        assert!(prompt.contains(&sent), "{spec}: the same words: {prompt}");
+        let note = crate::retry::note(model::Thread::General);
+        assert!(prompt.contains(&note), "{spec}: {prompt}");
+        let agent = chief_of(&app, chief);
+        let again = agent.transcript.last().unwrap();
+        assert_eq!(
+            (again.who.clone(), again.text.as_str()),
+            (model::Who::User, sent.as_str())
+        );
+        assert!(agent.busy, "{spec}: a new turn runs");
+    }
+}
+
+/// In a card's thread the message goes out again in that thread, and the
+/// orchestrator's turn there is told it is a retry.
+#[test]
+fn retry_in_a_card_thread_stays_there() {
+    let (mut app, chief, last) = retry_app();
+    let card = app.state.projects[0].cards[0].id;
+    let thread = model::Thread::Card(card);
+    for entry in &mut app.state.projects[0].agent_mut(chief).unwrap().transcript {
+        entry.thread = thread;
+    }
+    let _ = app.update(Message::OpenThread(thread));
+    assert_eq!(where_is(&app, crate::words::RETRY_ANSWER).len(), 1);
+    let _ = app.update(Message::RetryAnswer(chief, last));
+    let prompt = prompt_of(&app, chief);
+    assert!(prompt.contains(&crate::retry::note(thread)), "{prompt}");
+    assert!(prompt.contains("And then?"), "{prompt}");
+    let again = chief_of(&app, chief).transcript.last().unwrap();
+    assert_eq!(
+        (again.who.clone(), again.thread),
+        (model::Who::User, thread)
+    );
+}
+
+/// While the agent works, Retry is shown but off, with a tooltip, and a
+/// press of the message does nothing.
+#[test]
+fn retry_is_disabled_while_the_agent_is_busy() {
+    let (mut app, chief, last) = retry_app();
+    app.state.projects[0].agent_mut(chief).unwrap().busy = true;
+    assert_eq!(where_is(&app, crate::words::RETRY_ANSWER).len(), 1);
+    let messages = {
+        let mut screen = chat_screen(&app);
+        click_nth(&mut screen, crate::words::RETRY_ANSWER, 0);
+        screen.into_messages().collect::<Vec<_>>()
+    };
+    assert!(
+        !messages
+            .iter()
+            .any(|m| matches!(m, Message::RetryAnswer(..))),
+        "{messages:?}"
+    );
+    let before = chief_of(&app, chief).transcript.len();
+    let _ = app.update(Message::RetryAnswer(chief, last));
+    let agent = chief_of(&app, chief);
+    assert_eq!(agent.transcript.len(), before);
+    assert!(!agent.transcript.iter().any(|e| e.replaced));
+}
+
+/// Two presses in a row start one turn.
+#[test]
+fn a_double_click_on_retry_gives_one_turn() {
+    let (mut app, chief, last) = retry_app();
+    let users = |app: &App| {
+        chief_of(app, chief)
+            .transcript
+            .iter()
+            .filter(|e| e.who == model::Who::User)
+            .count()
+    };
+    let before = users(&app);
+    let _ = app.update(Message::RetryAnswer(chief, last));
+    let turn = app.turns[&(0, chief)].number;
+    let _ = app.update(Message::RetryAnswer(chief, last));
+    assert_eq!(users(&app), before + 1, "one new message");
+    assert_eq!(app.turns[&(0, chief)].number, turn, "one turn");
+    // Even once the new answer is in, the old one is not the last one.
+    answered(&mut app, chief);
+    let _ = app.update(Message::RetryAnswer(chief, last));
+    assert_eq!(users(&app), before + 1);
+}
+
+/// The retried turn is over, with a new answer.
+fn answered(app: &mut App, chief: u64) {
+    app.turns.remove(&(0, chief));
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.busy = false;
+    agent.in_flight = false;
+    agent.inbox.clear();
+    agent.push(model::Who::Agent, "A new answer.");
+}
+
+/// The old answer stays, folded as "Earlier answer"; a click opens it. It
+/// is not counted as unread or quoted again.
+#[test]
+fn the_old_answer_is_kept_but_folded() {
+    let (mut app, chief, last) = retry_app();
+    let copies = |app: &App| where_is(app, crate::words::COPY).len();
+    let _ = app.update(Message::RetryAnswer(chief, last));
+    answered(&mut app, chief);
+    let agent = chief_of(&app, chief);
+    assert!(agent.transcript.iter().any(|e| e.id == last && e.replaced));
+    assert_eq!(where_is(&app, crate::words::EARLIER_ANSWER).len(), 1);
+    // Folded: the old answer has no action bar; opened, it has one again.
+    let folded = copies(&app);
+    let key = last as usize | crate::chatlog::EARLIER;
+    let _ = app.update(Message::ToggleSteps(chief, key));
+    assert_eq!(copies(&app), folded + 1, "opened, it is all there");
+    // Retry moved to the new answer.
+    let retry = where_is(&app, crate::words::RETRY_ANSWER);
+    let earlier = where_is(&app, crate::words::EARLIER_ANSWER);
+    assert!(retry.len() == 1 && retry[0].y > earlier[0].y);
+    // Ctrl+R skips it, and it is no unread news.
+    let _ = app.update(Message::QuoteReply);
+    assert_eq!(app.quote_here(), Some("A new answer."));
+    let project = &app.state.projects[0];
+    let agent = chief_of(&app, chief);
+    let mut seen = agent.clone();
+    seen.seen.clear();
+    let unread = seen.unread(project, model::Thread::General);
+    assert_eq!(
+        unread, 2,
+        "the first and the new answer, not the earlier one"
+    );
+}
+
 /// A chat saved before quotes, and one saved with a quote by an earlier
 /// version, both load: Ctrl+R finds the old reply, and the old quoted
 /// message shows its words with no raw `> ` signs.

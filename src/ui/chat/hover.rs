@@ -37,6 +37,21 @@ pub fn actions<'a>(
         content: content.into(),
         bar: bar.into(),
         side,
+        pinned: false,
+    })
+}
+
+/// A message with its bar always shown, as if hovered: for screenshots.
+pub fn pinned<'a>(
+    content: impl Into<Element<'a, Message>>,
+    bar: impl Into<Element<'a, Message>>,
+    side: Side,
+) -> Element<'a, Message> {
+    Element::new(Reveal {
+        content: content.into(),
+        bar: bar.into(),
+        side,
+        pinned: true,
     })
 }
 
@@ -44,6 +59,7 @@ struct Reveal<'a> {
     content: Element<'a, Message>,
     bar: Element<'a, Message>,
     side: Side,
+    pinned: bool,
 }
 
 #[derive(Default)]
@@ -68,7 +84,7 @@ impl Reveal<'_> {
                 height: bar.height.min(content.height),
                 ..content.union(&bar)
             });
-        hovered || crate::focus::has_focus(&tree.children[1])
+        self.pinned || hovered || crate::focus::has_focus(&tree.children[1])
     }
 }
 
@@ -296,15 +312,26 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Reveal<'_> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let mut parts = layout.children();
-        let content = parts.next()?;
-        // Only the words have overlays (the time's tooltip).
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            content,
-            renderer,
-            viewport,
-            translation,
-        )
+        let (content, bar) = (parts.next()?, parts.next()?);
+        // The time's tooltip in the words, and a tooltip in the bar (why
+        // Retry is off).
+        let (words, rest) = tree.children.split_at_mut(1);
+        let overlays: Vec<_> = [
+            self.content.as_widget_mut().overlay(
+                &mut words[0],
+                content,
+                renderer,
+                viewport,
+                translation,
+            ),
+            self.bar
+                .as_widget_mut()
+                .overlay(&mut rest[0], bar, renderer, viewport, translation),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!overlays.is_empty()).then(|| overlay::Group::with_children(overlays).overlay())
     }
 }
 
