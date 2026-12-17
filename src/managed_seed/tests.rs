@@ -864,7 +864,7 @@ fn switching_off_during_a_build_ends_with_no_seed_folder() {
     };
     // The limit only ends a lost build; a busy machine cannot run it out.
     started
-        .recv_timeout(Duration::from_secs(600))
+        .recv_timeout(Duration::from_secs(120))
         .expect("the build never started");
     assert!(
         folder.join("next/target/built.txt").is_file(),
@@ -1262,7 +1262,7 @@ fn turning_off_in_one_project_leaves_another_project_that_is_still_on() {
     assert!(!allowed(&repo));
     // The delete runs on a thread of its own. The limit only ends a lost
     // delete; a busy machine cannot run it out.
-    let limit = std::time::Instant::now() + Duration::from_secs(600);
+    let limit = std::time::Instant::now() + Duration::from_secs(120);
     while seed_folder(&seeds, &repo).exists() && std::time::Instant::now() < limit {
         std::thread::sleep(Duration::from_millis(20));
     }
