@@ -16,6 +16,7 @@ mod card_tools;
 mod chatlog;
 mod claude_files;
 mod column_actions;
+mod column_time;
 #[cfg(windows)]
 mod crash;
 #[cfg(unix)]
@@ -3505,6 +3506,8 @@ impl App {
                         // A task done without a pull request leaves the board.
                         retired |= card_tools::retire_done(project, model::now()) > 0;
                         project.refresh_cards();
+                        // A column where cards sit too long: the orchestrator hears it.
+                        retired |= column_time::watch(project, model::now());
                     }
                     if retired {
                         self.save();
@@ -9380,6 +9383,7 @@ fn build_project(form: &Form) -> Result<Project, (usize, String)> {
         last_column_id: 0,
         user_order: false,
         suggested: Vec::new(),
+        column_time: Default::default(),
         mode: Default::default(),
         queue: Vec::new(),
         decisions: Vec::new(),

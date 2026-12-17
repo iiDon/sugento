@@ -430,6 +430,11 @@ pub fn disk_space(bytes: u64) -> String {
     }
 }
 
+/// Under a column's meaning on hover, once enough cards went through it.
+pub fn usual_stay(time: &str) -> String {
+    format!("Cards usually stay about {time} here.")
+}
+
 /// The kind of a new board column, as the "Add a column" buttons say it.
 pub fn column_kind(kind: Kind) -> &'static str {
     match kind {
