@@ -43,6 +43,7 @@ fn env() -> Env {
         quiet: Duration::from_secs(20),
         cancel: Arc::new(AtomicBool::new(false)),
         budget: Arc::default(),
+        hard_links: true,
     }
 }
 
@@ -460,6 +461,30 @@ fn cargo(dir: &Path, args: &[&str]) -> String {
     text
 }
 
+/// Every compiled library (`.rlib`, `.rmeta`) under `dir`, with its bytes.
+/// Cargo's incremental cache is left out.
+fn libraries(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(folder) = todo.pop() {
+        for entry in fs::read_dir(&folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if entry.file_name() != "incremental" {
+                    todo.push(path);
+                }
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("rlib" | "rmeta")
+            ) {
+                let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+                found.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
 /// What `seedprobe` prints when run from `dir`.
 fn run_out(dir: &Path) -> String {
     let out = std::process::Command::new("cargo")
@@ -483,21 +508,31 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
         "[package]\nname = \"seedprobe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
+    // A library too: its `.rlib`/`.rmeta` are hard links in the seed.
+    put(
+        &main.0,
+        "src/lib.rs",
+        "pub fn word() -> &'static str { \"original\" }\n",
+        100,
+    );
     put(
         &main.0,
         "src/main.rs",
-        "fn main() { println!(\"original\"); }\n",
+        "fn main() { println!(\"{}\", seedprobe::word()); }\n",
         100,
     );
     cargo(&main.0, &["build"]);
+    let main_libraries = libraries(&main.0.join("target"));
+    assert!(!main_libraries.is_empty());
 
     // A new folder: the same sources, new file times, as a git checkout has.
     fs::copy(main.0.join("Cargo.toml"), tree.0.join("Cargo.toml")).unwrap();
     fs::copy(main.0.join("Cargo.lock"), tree.0.join("Cargo.lock")).unwrap();
     fs::create_dir_all(tree.0.join("src")).unwrap();
     fs::copy(main.0.join("src/main.rs"), tree.0.join("src/main.rs")).unwrap();
+    fs::copy(main.0.join("src/lib.rs"), tree.0.join("src/lib.rs")).unwrap();
     // Not every system keeps the time in `fs::copy`: make them the same.
-    for name in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
+    for name in ["Cargo.toml", "Cargo.lock", "src/main.rs", "src/lib.rs"] {
         let time = fs::metadata(main.0.join(name)).unwrap().modified().unwrap();
         let file = fs::OpenOptions::new()
             .write(true)
@@ -513,7 +548,10 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
         Path::new("target"),
         &quiet,
     );
-    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert!(
+        matches!(out, Outcome::Copied(_, _, linked) if linked > 0),
+        "the library must be a hard link: {out:?}"
+    );
     // A debug build has an incremental cache; it is left out of the copy.
     assert!(main.0.join("target/debug/incremental").is_dir());
     assert!(!tree.0.join("target/debug/incremental").exists());
@@ -531,13 +569,13 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
     // Make the edit strictly newer than Cargo's copied fingerprint, even
     // when both writes fall in the same filesystem timestamp tick.
     fs::write(
-        tree.0.join("src/main.rs"),
-        "fn main() { println!(\"edited in the new folder\"); }\n",
+        tree.0.join("src/lib.rs"),
+        "pub fn word() -> &'static str { \"edited in the new folder\" }\n",
     )
     .unwrap();
     fs::OpenOptions::new()
         .write(true)
-        .open(tree.0.join("src/main.rs"))
+        .open(tree.0.join("src/lib.rs"))
         .unwrap()
         .set_modified(SystemTime::now() + Duration::from_secs(3))
         .unwrap();
@@ -551,8 +589,165 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
         "the edited crate was reported Fresh:\n{log}"
     );
     assert_eq!(run_out(&tree.0), "edited in the new folder");
-    // The source folder was not touched by the copy or the build.
+    // The source folder was not touched by the copy or the build: the new
+    // folder's rebuild replaced its linked library instead of writing into
+    // it, so the source still runs its own code and is still Fresh (#344).
+    // Fresh and the old exe alone would not show a write into a shared file:
+    // the source's libraries must be byte for byte what they were, and the
+    // new folder's must be new files, not the same ones.
+    assert!(
+        libraries(&main.0.join("target")) == main_libraries,
+        "a build in the new folder wrote into the source's libraries"
+    );
+    let tree_libraries = libraries(&tree.0.join("target"));
+    assert!(
+        main_libraries
+            .iter()
+            .any(|(name, bytes)| tree_libraries.get(name).is_some_and(|b| b != bytes)),
+        "the rebuild must have replaced a linked library"
+    );
+    let source = cargo(&main.0, &["build", "-v"]);
+    assert!(
+        source.lines().any(|l| l.contains("Fresh seedprobe"))
+            && !source.lines().any(|l| l.contains("Compiling seedprobe")),
+        "the source folder must stay Fresh:\n{source}"
+    );
     assert_eq!(run_out(&main.0), "original");
+}
+
+/// Only a cargo target's compiled libraries are hard links: a write into the
+/// source's file shows in the seed. Cargo's fingerprints, `.d` files and the
+/// linker's `.exe`/`.pdb` are rewritten in place by builds, so they are
+/// copies: a write into the source's file does not show.
+#[test]
+fn only_compiled_libraries_of_a_cargo_target_are_hard_links() {
+    let main = Temp::new("hardlink-main");
+    let tree = Temp::new("hardlink-tree");
+    put(&main.0, "target/CACHEDIR.TAG", CARGO_TAG, 100);
+    let linked = ["debug/deps/liba-1.rlib", "debug/deps/liba-1.rmeta"];
+    let copied = [
+        "debug/deps/a-1.d",
+        "debug/deps/b-2.exe",
+        "debug/deps/b-2.pdb",
+        "debug/.fingerprint/a-1/lib-a",
+        "debug/.fingerprint/a-1/dep-lib-a",
+        "debug/build/c-3/out/gen.rs",
+        "debug/build/c-3/output",
+        "debug/rlib",
+    ];
+    for name in linked.iter().chain(&copied) {
+        put(&main.0, &format!("target/{name}"), "old", 100);
+    }
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(
+        matches!(out, Outcome::Copied(_, _, 6)),
+        "two files of 3 bytes are linked: {out:?}"
+    );
+    // A write into the source's file, as cargo writes a fingerprint.
+    for name in linked.iter().chain(&copied) {
+        fs::write(main.0.join("target").join(name), "new").unwrap();
+    }
+    for name in linked {
+        let seeded = fs::read_to_string(tree.0.join("target").join(name)).unwrap();
+        assert_eq!(seeded, "new", "{name} must be a hard link");
+    }
+    for name in copied {
+        let seeded = fs::read_to_string(tree.0.join("target").join(name)).unwrap();
+        assert_eq!(seeded, "old", "{name} must be a copy");
+    }
+}
+
+/// Outside a cargo target, or with hard links off, every file is a copy.
+#[test]
+fn libraries_are_copied_outside_a_cargo_target_or_with_links_off() {
+    for (tagged, links) in [(false, true), (true, false)] {
+        let main = Temp::new(&format!("hardlink-off-main-{tagged}"));
+        let tree = Temp::new(&format!("hardlink-off-tree-{tagged}"));
+        if tagged {
+            put(&main.0, "target/CACHEDIR.TAG", CARGO_TAG, 100);
+        }
+        put(&main.0, "target/debug/deps/liba-1.rlib", "old", 100);
+        let mut env = env();
+        env.hard_links = links;
+        let out = seed_one(
+            std::slice::from_ref(&main.0),
+            &tree.0,
+            Path::new("target"),
+            &env,
+        );
+        assert!(matches!(out, Outcome::Copied(_, _, 0)), "{out:?}");
+        fs::write(main.0.join("target/debug/deps/liba-1.rlib"), "new").unwrap();
+        let seeded = fs::read_to_string(tree.0.join("target/debug/deps/liba-1.rlib")).unwrap();
+        assert_eq!(seeded, "old");
+    }
+}
+
+/// A library that cannot be linked is copied, and the copy is its own file.
+/// Here the link fails because the name is taken; the copy then replaces it.
+#[test]
+fn a_library_that_cannot_be_linked_is_copied() {
+    let from = Temp::new("linkfail-from");
+    let to = Temp::new("linkfail-to");
+    put(&from.0, "deps/liba-1.rlib", "old", 100);
+    put(&to.0, "deps/liba-1.rlib", "stale", 100);
+    let linked = copy_tree(
+        &from.0,
+        &from.0,
+        &to.0,
+        &env(),
+        SystemTime::now(),
+        None,
+        true,
+    );
+    assert!(matches!(linked, Ok(0)));
+    assert_eq!(
+        fs::read_to_string(to.0.join("deps/liba-1.rlib")).unwrap(),
+        "old"
+    );
+    fs::write(from.0.join("deps/liba-1.rlib"), "new").unwrap();
+    assert_eq!(
+        fs::read_to_string(to.0.join("deps/liba-1.rlib")).unwrap(),
+        "old"
+    );
+}
+
+/// NTFS allows 1023 names for one file. A library at that limit is copied
+/// instead of failing the seed.
+#[cfg(windows)]
+#[test]
+fn a_library_at_the_ntfs_link_limit_is_copied() {
+    let main = Temp::new("linklimit-main");
+    let tree = Temp::new("linklimit-tree");
+    let extra = Temp::new("linklimit-extra");
+    put(&main.0, "target/CACHEDIR.TAG", CARGO_TAG, 100);
+    put(&main.0, "target/debug/deps/liba-1.rlib", "old", 100);
+    let lib = main.0.join("target/debug/deps/liba-1.rlib");
+    // Use up every name. A file system without such a limit never fails here.
+    let full = (0..1100).any(|i| fs::hard_link(&lib, extra.0.join(format!("{i}"))).is_err());
+    if !full {
+        eprintln!("no link limit on this file system: nothing to test");
+        return;
+    }
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(matches!(out, Outcome::Copied(_, _, 0)), "{out:?}");
+    let seeded = tree.0.join("target/debug/deps/liba-1.rlib");
+    assert_eq!(fs::read_to_string(&seeded).unwrap(), "old");
+    fs::write(&lib, "new").unwrap();
+    assert_eq!(
+        fs::read_to_string(&seeded).unwrap(),
+        "old",
+        "must be a copy"
+    );
 }
 
 /// A file that changes while it is copied is never kept: the copy is dropped.
@@ -588,7 +783,7 @@ fn a_file_rewritten_during_the_copy_drops_the_copy() {
     let mut dropped = false;
     for _ in 0..3000 {
         let _ = fs::remove_dir_all(&to);
-        if copy_tree(&from, &from, &to, &env(), started, None).is_err() {
+        if copy_tree(&from, &from, &to, &env(), started, None, false).is_err() {
             dropped = true;
             break;
         }
@@ -609,6 +804,8 @@ fn measure_seed_by_hand() {
     };
     let mut real = Env::real();
     real.quiet = Duration::ZERO;
+    // `SEED_COPY_ONLY=1` measures the plain copy, without hard links.
+    real.hard_links = std::env::var_os("SEED_COPY_ONLY").is_none();
     let started = Instant::now();
     let out = seed_one(
         &[PathBuf::from(from)],
