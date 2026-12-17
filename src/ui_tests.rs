@@ -7196,6 +7196,23 @@ fn a_new_project_offers_the_starter_tasks_and_a_click_fills_the_chat() {
 }
 
 #[test]
+fn starters_preserve_a_draft_and_its_recipient() {
+    let mut app = demo_app();
+    demo::empty(&mut app.state.projects[0], true);
+    let lead = app.state.projects[0].lead_of(0).unwrap().id;
+    app.selected = Some(lead);
+    let draft = "My unfinished message";
+    let _ = app.update(Message::Input(draft.to_owned()));
+    for label in [crate::words::STARTERS[0], crate::words::ASK_STATUS] {
+        interact_sized(&mut app, WIDE, |screen| click_nth(screen, label, 0));
+        assert_eq!(app.input, draft);
+        assert_eq!(app.editor.text().trim_end(), draft);
+        assert_eq!(app.selected, Some(lead));
+        assert_eq!(app.notice.as_deref(), Some(crate::words::KEEP_DRAFT));
+    }
+}
+
+#[test]
 fn a_project_without_repos_offers_add_a_repo() {
     let mut app = demo_app();
     demo::empty(&mut app.state.projects[0], true);
@@ -7221,13 +7238,15 @@ fn a_board_without_tasks_asks_for_a_first_task() {
             .count()
     };
     assert_eq!(asks(&app), shown);
+    let sent = messages_of_click(&app, WIDE, crate::words::ASK_FIRST, 1);
+    assert!(matches!(sent.as_slice(), [Message::AskChief(prompt)] if prompt.contains("api repo")));
     // One board for every repo asks once, for the whole project.
     app.state.show_map = false;
     assert_eq!(asks(&app), 1);
     let _ = interact_sized(&mut app, WIDE, |screen| {
         click_nth(screen, crate::words::ASK_FIRST, 0)
     });
-    assert_eq!(app.input, crate::words::first_task_for("Acme Store"));
+    assert_eq!(app.input, crate::words::first_task_for(None));
 }
 
 #[test]
@@ -7235,7 +7254,8 @@ fn an_empty_column_on_a_busy_board_offers_its_next_step() {
     let mut app = demo_app();
     (app.state.show_map, app.state.chat_open) = (false, false);
     let _ = app.update(Message::LaneAdd(model::Kind::Ready));
-    let (label, prompt) = crate::words::lane_step(model::Kind::Ready);
+    let label = "Ask for an update";
+    let prompt = "Give me a short update on this project. What is running, what is waiting, and what is next?";
     assert!(all_texts(&app, WIDE).iter().any(|t| t == label));
     // No board here is without tasks, so none asks for a first one.
     assert!(
@@ -7386,6 +7406,15 @@ fn a_bad_repo_folder_says_what_to_do_and_next_waits_until_it_is_fixed() {
     assert!(all_texts(&app, size).contains(&"GitHub repo acme/shop".to_owned()));
     interact_sized(&mut app, size, |screen| click_nth(screen, "Next", 0));
     assert_eq!(app.form.as_ref().unwrap().step, 2);
+
+    // The first task really sent is the one shown, without the old chat's draft.
+    let _ = app.update(Message::Input("Unsent draft".into()));
+    let _ = app.update(Message::FormStep(3));
+    interact_sized(&mut app, size, |screen| click_nth(screen, "Create and start", 0));
+    assert!(app.form.is_none());
+    let chief = app.project().unwrap().chief().unwrap();
+    assert!(chief.transcript.iter().any(|e| e.text == crate::words::STARTERS[0]));
+    assert_eq!(app.input, "Unsent draft");
 }
 
 #[test]
@@ -7395,6 +7424,8 @@ fn the_first_task_step_starts_the_chosen_idea_and_preselects_let_the_ai_decide()
     app.form.as_mut().unwrap().step = 3;
     let size = iced::Size::new(1024.0, 1400.0);
     // Nothing typed: Create and start is on, and starts the first idea.
+    assert!(all_texts(&app, size).iter().any(|s| s == crate::words::DEFAULT_TASK));
+    assert_eq!(app.form.as_ref().unwrap().first_task(), crate::words::STARTERS[0]);
     let sent = messages_of_click(&app, size, "Create and start", 0);
     assert!(
         matches!(sent.as_slice(), [Message::FormCreateStart]),
@@ -7403,7 +7434,8 @@ fn the_first_task_step_starts_the_chosen_idea_and_preselects_let_the_ai_decide()
     // The ideas are buttons that fill the box.
     let idea = crate::words::STARTERS[2];
     interact_sized(&mut app, size, |screen| click_nth(screen, idea, 0));
-    assert_eq!(app.form.as_ref().unwrap().first, idea);
+    assert_eq!(app.form.as_ref().unwrap().first_task(), idea);
+    assert!(!all_texts(&app, size).iter().any(|s| s == crate::words::DEFAULT_TASK));
     // "You are" shows a choice even before the user picks one.
     assert_eq!(app.state.profile, None);
     assert!(

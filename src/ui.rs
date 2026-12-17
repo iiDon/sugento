@@ -2579,6 +2579,10 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let mut team = map_view(app, project, &shown);
         let drawing = team.frame(size.width);
         let strip_h = strip_height(drawing, size.width);
+        if project.columns.is_empty() {
+            let strip = map_strip(app, team, drawing, strip_h);
+            return column![strip, empty::project(project)].into();
+        }
         let size = iced::Size::new(
             size.width,
             (size.height - strip_h - columns::SUMMARY_H).max(0.0),
@@ -2685,7 +2689,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     });
     let body: El<'a> = if app.page == Page::Plan {
         plan::view(app, project)
-    } else if project.columns.is_empty() || project.repos.is_empty() {
+    } else if project.repos.is_empty() || (!app.state.show_map && project.columns.is_empty()) {
         empty::project(project)
     } else if !app.state.show_map {
         plain_board(app, project)
@@ -3046,7 +3050,7 @@ fn board<'a>(
     // A board with no tasks asks for a first one in its first open column.
     let board_empty = !project.cards.iter().any(|c| c.repo == repo);
     let first_open = lanes.iter().find(|l| !l.folded).map(|l| l.column.id);
-    let repo_name = project.repos.get(repo).map_or("", |r| r.name.as_str());
+    let repo_name = project.repos.get(repo).map(|r| r.name.as_str());
     let slides = columns::slides(app, lanes);
     // `corners` says which top corners of the board this column touches, so
     // its title bar follows the round frame; `last` takes what is left.
@@ -3064,9 +3068,9 @@ fn board<'a>(
         }
         let mut list = Column::new().spacing(z(sp::S10)).padding(z(sp::S12));
         if items.is_empty() {
-            let first = (first_open == Some(setup.id)).then_some(repo_name);
+            let first = first_open == Some(setup.id);
             list = list.push(
-                container(empty::lane(&setup.meaning, setup.kind, board_empty, first))
+                container(empty::lane(&setup.meaning, setup.kind, board_empty, first, repo_name))
                     .width(Fill)
                     .height(z(HINT_H))
                     .padding([z(sp::S6), z(sp::S4)])
@@ -3323,8 +3327,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let first_open = shown.iter().find(|l| !l.folded).map(|l| l.column.id);
         // One board for several repos: the first task is for the project.
         let repo_name = match repos.as_slice() {
-            [one] => project.repos.get(*one).map_or("", |r| r.name.as_str()),
-            _ => project.name.as_str(),
+            [one] => project.repos.get(*one).map(|r| r.name.as_str()),
+            _ => None,
         };
         let mut lanes = Row::new().width(wide).height(Fill);
         for (place, (lane, slide)) in shown.iter().zip(slides).enumerate() {
@@ -3347,9 +3351,9 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let head = head(app, lane, cards_here, flash, LANE_HEAD, (false, false));
             let mut list = Column::new().spacing(z(sp::S10)).padding(z(sp::S12));
             if items.is_empty() {
-                let first = (first_open == Some(setup.id)).then_some(repo_name);
+                let first = first_open == Some(setup.id);
                 list = list.push(
-                    container(empty::lane(&setup.meaning, setup.kind, board_empty, first))
+                    container(empty::lane(&setup.meaning, setup.kind, board_empty, first, repo_name))
                         .center_x(Fill)
                         .padding([z(sp::S28), z(sp::S8)]),
                 );
@@ -7417,16 +7421,20 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     &form.first,
                 )
                 .on_input(Message::FormFirst)
-                .on_submit(Message::FormCreateStart)
+                .on_submit_maybe((!form.first.trim().is_empty()).then_some(Message::FormCreateStart))
                 .padding(sp::S14)
                 .size(text_size::TITLE)
                 .style(input),
             );
             // Nothing typed: the first idea is the one Create and start sends.
-            let typed = form.first.trim();
-            let mut ideas = column![section("OR START WITH ONE OF THESE")].spacing(sp::S8);
-            for (place, idea) in words::STARTERS.into_iter().enumerate() {
-                let chosen = typed == idea || (typed.is_empty() && place == 0);
+            let hint = if form.first.trim().is_empty() {
+                words::DEFAULT_TASK
+            } else {
+                words::OTHER_TASKS
+            };
+            let mut ideas = column![section(hint)].spacing(sp::S8);
+            for idea in words::STARTERS {
+                let chosen = form.first_task() == idea;
                 let mark = if chosen {
                     Icon::CheckCircle
                 } else {

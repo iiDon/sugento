@@ -95,6 +95,9 @@ pub mod sp {
     pub const GROUP: f32 = S16;
 }
 
+/// Maximum width of the empty project card.
+pub const START_CARD_WIDTH: f32 = 560.0;
+
 /// Text sizes. Nothing in the app is smaller than `CAPTION`.
 pub mod text_size {
     /// Help text, times, counts and tags.

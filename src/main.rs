@@ -676,6 +676,14 @@ pub struct Form {
 }
 
 impl Form {
+    /// Both the selection in the form and the message sent come from here.
+    fn first_task(&self) -> &str {
+        match self.first.trim() {
+            "" => words::STARTERS[0],
+            typed => typed,
+        }
+    }
+
     fn repo_problem(&self) -> Option<String> {
         if self.pending_check.is_some() {
             return Some(words::CHECKING.to_owned());
@@ -3847,6 +3855,14 @@ impl App {
                 self.notice = Some("Copied.".to_owned());
                 iced::clipboard::write(text)
             }
+            Message::AskChief(_) | Message::Suggest(_)
+                if !self.input.is_empty() || !self.images.is_empty() || self.quote_here().is_some() =>
+            {
+                // Keep the recipient and thread of the existing draft as well.
+                self.state.chat_open = true;
+                self.notice = Some(words::KEEP_DRAFT.to_owned());
+                focus::composer()
+            }
             Message::AskChief(words) => {
                 if let Some(chief) = self.project().and_then(Project::chief).map(|a| a.id) {
                     self.selected = Some(chief);
@@ -4511,19 +4527,15 @@ impl App {
             }),
             Message::FormFirst(value) => self.edit_form(|form| form.first = value),
             Message::FormCreateStart => {
-                // Nothing typed: the first suggestion, shown as chosen.
-                let first = self
-                    .form
-                    .as_ref()
-                    .map(|form| match form.first.trim() {
-                        "" => words::STARTERS[0].to_owned(),
-                        typed => typed.to_owned(),
-                    })
-                    .unwrap_or_default();
+                let Some(form) = &self.form else {
+                    return Task::none();
+                };
+                let first = form.first_task().to_owned();
                 let looking = self.create_project();
-                if self.form.is_none() && !first.is_empty() {
-                    self.input = first;
-                    return Task::batch([looking, self.send()]);
+                if self.form.is_none() && let Some(id) = self.selected {
+                    // Setup sends only its own task, never another chat's draft or attachments.
+                    let start = self.answer_in(id, &first, Some(model::Thread::General));
+                    return Task::batch([looking, start]);
                 }
                 looking
             }

@@ -94,18 +94,18 @@ pub fn project<'a>(project: &'a Project) -> El<'a> {
             starters,
         ]
     };
-    container(
+    let card = container(
         container(card.spacing(sp::BLOCK))
             .padding(sp::SHEET)
-            .max_width(560)
+            .max_width(crate::style::START_CARD_WIDTH)
             .style(panel(PANEL, LINE, radius::LG)),
     )
-    .center(Fill)
-    .padding(sp::S24)
-    .into()
+    .center_x(Fill)
+    .padding(sp::S24);
+    container(iced::widget::scrollable(card)).center(Fill).into()
 }
 
-/// What an empty column on a board says. `first_task` is set on the first
+/// What an empty column on a board says. `first_open` is set on the first
 /// open column of a board with no tasks at all, with the repo's name: that
 /// column asks for a first task and the others only say what they hold.
 /// On a board that has tasks, every empty column offers its own next step.
@@ -113,7 +113,8 @@ pub fn lane<'a>(
     meaning: &'a str,
     kind: Kind,
     board_empty: bool,
-    first_task: Option<&str>,
+    first_open: bool,
+    repo: Option<&str>,
 ) -> El<'a> {
     let small = |label: &'a str, message: Message, main: bool| -> El<'a> {
         button(text(label).size(z(text_size::CAPTION)))
@@ -123,8 +124,8 @@ pub fn lane<'a>(
             .into()
     };
     let says = |line: &'a str| text(line).size(z(text_size::CAPTION)).color(MUTED);
-    match (board_empty, first_task) {
-        (true, Some(repo)) => column![
+    match (board_empty, first_open) {
+        (true, true) => column![
             says(words::NO_TASKS),
             small(
                 words::ASK_FIRST,
@@ -132,12 +133,12 @@ pub fn lane<'a>(
                 true
             ),
         ],
-        (true, None) => column![says(meaning)],
+        (true, false) => column![says(meaning)],
         (false, _) => {
-            let (label, prompt) = words::lane_step(kind);
+            let (label, prompt) = words::lane_step(kind, repo);
             column![
                 says(meaning),
-                small(label, Message::AskChief(prompt.to_owned()), false),
+                small(label, Message::AskChief(prompt), false),
             ]
         }
     }

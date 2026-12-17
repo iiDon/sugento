@@ -212,41 +212,45 @@ pub const STARTERS: [&str; 3] = [
 ];
 
 /// A project without repos.
-pub const NO_REPOS: &str = "This project has no repos yet. Add the folder you cloned from GitHub.";
+pub const NO_REPOS: &str = "Add a folder you cloned from GitHub to give this project its first repo.";
 pub const ADD_REPO: &str = "Add a repo";
 
 /// A new project: no columns and no tasks yet.
 pub const START_HERE: &str = "Start here";
-pub const START_SAYS: &str = "Ask the orchestrator for a first task. Pick one to put it in the chat box, then press Enter to send it.";
+pub const START_SAYS: &str = "Pick a task to put it in the chat box, then press Enter to send it to the orchestrator.";
+pub const KEEP_DRAFT: &str = "Send or clear your draft before choosing a suggestion.";
+pub const DEFAULT_TASK: &str = "Create and start will send the first task below.";
+pub const OTHER_TASKS: &str = "Or choose a task below";
 
 /// A board with columns but no tasks.
 pub const NO_TASKS: &str = "No tasks yet.";
 pub const ASK_FIRST: &str = "Ask for a first task";
 
 /// What the board's button asks for a repo without tasks.
-pub fn first_task_for(repo: &str) -> String {
-    format!("Find the most useful first task in the {repo} repo and start it.")
+pub fn first_task_for(repo: Option<&str>) -> String {
+    match repo {
+        Some(name) => format!("Find the most useful first task in the {name} repo and start it."),
+        None => "Find the most useful first task for this project and start it.".to_owned(),
+    }
 }
 
-/// One empty column on a board that has tasks elsewhere: the button, and
-/// what it puts in the orchestrator's chat box.
-pub fn lane_step(kind: crate::model::Kind) -> (&'static str, &'static str) {
+/// Only an empty work column offers to start work. Other columns ask for status.
+pub fn lane_step(kind: crate::model::Kind, repo: Option<&str>) -> (&'static str, String) {
     use crate::model::Kind;
+    let scope = repo.map_or_else(|| "this project".to_owned(), |name| format!("the {name} repo"));
     match kind {
-        Kind::Working | Kind::Shipped => {
-            ("Start the next task", "Start the next most useful task.")
-        }
-        Kind::NeedsYou | Kind::InReview | Kind::Ready => (
+        Kind::Working => ("Start the next task", format!("Start the next most useful task in {scope}.")),
+        Kind::NeedsYou | Kind::InReview | Kind::Ready | Kind::Shipped => (
             "Ask for an update",
-            "Give me a short update: what is running, what is waiting, and what is next?",
+            format!("Give me a short update on {scope}. What is running, what is waiting, and what is next?"),
         ),
     }
 }
 
 /// The orchestrator's chat before the first message.
-pub const CHAT_START: &str = "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests.";
+pub const CHAT_START: &str = "Tell the orchestrator what you want the team to do.";
 /// The chat of a team lead or a worker before the first message.
-pub const CHAT_AGENT: &str = "No messages yet. Write below to talk to this agent directly.";
+pub const CHAT_AGENT: &str = "Write below to talk to this agent directly.";
 pub const ASK_STATUS: &str = "Ask what it is doing";
 pub const STATUS_PROMPT: &str = "What are you working on, and what is next?";
 /// Under an empty chat's button: the words it puts in the box.
@@ -280,6 +284,17 @@ fn capital(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_work_column_starts_work_and_the_prompt_names_the_repo() {
+        use crate::model::Kind;
+        for kind in [Kind::Working, Kind::InReview, Kind::Ready, Kind::NeedsYou, Kind::Shipped] {
+            let (label, prompt) = super::lane_step(kind, Some("api"));
+            assert!(prompt.contains("api repo"));
+            assert_eq!(label.starts_with("Start"), kind == Kind::Working);
+            assert_eq!(prompt.starts_with("Start"), kind == Kind::Working);
+        }
+    }
 
     #[test]
     fn internal_names_read_as_words() {
