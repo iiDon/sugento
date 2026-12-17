@@ -525,7 +525,7 @@ mod tests {
     }
 
     /// Words in list items, in a link's label and in right-to-left items are
-    /// found where they show, past the bullet and the link's address.
+    /// found where they show, past the bullet.
     #[test]
     fn words_in_list_items_and_links_are_found() {
         let english =
@@ -552,9 +552,10 @@ mod tests {
         let (total, _, words) = spots(&mut search, &mut texts, "الهدية", arabic, 2);
         assert_eq!(total, 2);
         assert_eq!(words, ["الهدية", "الهدية"]);
-        // The address a link goes to is shown, so it is found as well.
-        let (_, _, words) = spots(&mut search, &mut texts, "x.dev/g", english, 1);
-        assert_eq!(words, ["x.dev/g"]);
+        // The address of a link shows on its button, not in the words, so
+        // it is not a hit a person could not see highlighted.
+        let (total, _, _) = spots(&mut search, &mut texts, "x.dev/g", english, 1);
+        assert_eq!(total, 0);
     }
 
     /// Words in a coloured code block are found, by the bytes of the code.

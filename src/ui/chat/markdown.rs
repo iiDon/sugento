@@ -317,12 +317,14 @@ fn walk(source: &str, mark: Mark, line: &mut Line) {
                 };
                 let from = line.words.len();
                 walk(label, toned(tone), line);
-                line.links.extend(safe.map(|address| Link {
+                line.links.extend(safe.clone().map(|address| Link {
                     label: line.words[from..].to_owned(),
                     address,
                 }));
-                // Where it goes is always shown: an agent wrote it.
-                if label != address {
+                // An address that cannot be opened is shown in plain words. One
+                // that can is shown on its button under the block, so the
+                // words do not say it twice.
+                if safe.is_none() && label != address {
                     line.add(" (", toned(Tone::Address));
                     line.add(address, toned(Tone::Address));
                     line.add(")", toned(Tone::Address));
@@ -357,16 +359,53 @@ pub fn safe_link(address: &str) -> Option<String> {
             let end = host.find(['/', '?', '#']).unwrap_or(host.len());
             let host = &host[..end];
             // No user name, so `https://bank.com@evil.dev` is not opened.
-            (!host.is_empty() && !host.contains('@') && !host.starts_with(':'))
-                .then(|| address.to_owned())
+            let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+            (!host.is_empty()
+                && !host.contains('@')
+                && !host.starts_with(':')
+                && (name.starts_with('[') || idna::domain_to_ascii(name).is_ok()))
+            .then(|| address.to_owned())
         }
         "mailto" => {
-            let who = rest.split('?').next().unwrap_or_default();
+            let (who, asks) = rest.split_once('?').unwrap_or((rest, ""));
             let (name, host) = who.split_once('@')?;
-            (!name.is_empty() && host.contains('.')).then(|| address.to_owned())
+            if name.is_empty() || !host.contains('.') {
+                return None;
+            }
+            // Only the subject is kept: `cc`, `bcc`, `body` and the like could
+            // add people or words (or, in some mail programs, attach a file)
+            // that the person never saw.
+            let subject = asks
+                .split('&')
+                .find(|ask| ask.to_ascii_lowercase().starts_with("subject="));
+            Some(match subject {
+                Some(subject) => format!("mailto:{who}?{subject}"),
+                None => format!("mailto:{who}"),
+            })
         }
         _ => None,
     }
+}
+
+/// How a link's button shows an address that `safe_link` passed: no
+/// `https://` or `mailto:`, and the host in plain ASCII (punycode), so a name
+/// that only looks like a known one (`аpple.com` with a Cyrillic `а`) shows
+/// as the `xn--` name it really is.
+pub fn shown(address: &str) -> String {
+    let (scheme, rest) = address.split_once(':').unwrap_or(("", address));
+    let (rest, at_sign) = if scheme.eq_ignore_ascii_case("mailto") {
+        let who = rest.split('?').next().unwrap_or_default();
+        let at = who.rfind('@').map_or(0, |at| at + 1);
+        (who, at)
+    } else {
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        (rest.trim_end_matches('/'), 0)
+    };
+    let tail = &rest[at_sign..];
+    let end = tail.find([':', '/', '?', '#', ',']).unwrap_or(tail.len());
+    let host = &tail[..end];
+    let ascii = idna::domain_to_ascii(host).unwrap_or_else(|_| host.to_owned());
+    format!("{}{ascii}{}", &rest[..at_sign], &tail[end..])
 }
 
 enum Piece<'a> {
@@ -505,18 +544,15 @@ mod tests {
     #[test]
     fn a_link_shows_where_it_goes() {
         let (words, marks) = marked("see [the PR](https://x.dev/1) or https://y.dev/a_b.");
-        assert_eq!(words, "see the PR (https://x.dev/1) or https://y.dev/a_b.");
+        // The address of a link shows on its button, not in the words.
+        assert_eq!(words, "see the PR or https://y.dev/a_b.");
         let tones: Vec<(&str, Tone)> = marks
             .iter()
             .map(|(words, mark)| (words.as_str(), mark.tone))
             .collect();
         assert_eq!(
             tones,
-            [
-                ("the PR", Tone::Link),
-                (" (https://x.dev/1)", Tone::Address),
-                ("https://y.dev/a_b", Tone::Link),
-            ]
+            [("the PR", Tone::Link), ("https://y.dev/a_b", Tone::Link),]
         );
     }
 
@@ -528,9 +564,20 @@ mod tests {
             "HTTPS://Example.com",
             "mailto:me@example.com",
             "mailto:me@example.com?subject=Hi",
+            "https://bücher.de/a",
+            "http://[::1]:8080/",
         ] {
             assert_eq!(safe_link(good).as_deref(), Some(good), "{good}");
         }
+        // A mail link keeps its subject and nothing else.
+        assert_eq!(
+            safe_link("mailto:a@b.dev?cc=x@evil.dev&body=hi&Subject=Yo&attach=C:/x").as_deref(),
+            Some("mailto:a@b.dev?Subject=Yo")
+        );
+        assert_eq!(
+            safe_link("mailto:a@b.dev?bcc=x@evil.dev").as_deref(),
+            Some("mailto:a@b.dev")
+        );
         for bad in [
             "",
             "file:///C:/Windows/System32/calc.exe",
@@ -557,6 +604,27 @@ mod tests {
         ] {
             assert_eq!(safe_link(bad), None, "{bad:?}");
         }
+    }
+
+    /// A button names the real host: punycode for a look-alike name, and
+    /// the rest of the address as typed.
+    #[test]
+    fn a_button_shows_the_ascii_host() {
+        assert_eq!(shown("https://x.dev/pr/1"), "x.dev/pr/1");
+        assert_eq!(shown("https://x.dev/"), "x.dev");
+        // A Cyrillic `а` in place of the Latin one.
+        assert_eq!(
+            shown("https://\u{430}pple.com/login"),
+            "xn--pple-43d.com/login"
+        );
+        assert_eq!(
+            shown("http://bücher.de:8080/a?b"),
+            "xn--bcher-kva.de:8080/a?b"
+        );
+        assert_eq!(
+            shown("mailto:team@bücher.de?subject=Hi"),
+            "team@xn--bcher-kva.de"
+        );
     }
 
     #[test]
@@ -664,7 +732,7 @@ mod tests {
         let Block::Text(lines) = &blocks(source)[0] else {
             panic!()
         };
-        assert_eq!(lines[0].words, "•  مهم: افتح الرابط (https://x.dev/ar) الآن");
+        assert_eq!(lines[0].words, "•  مهم: افتح الرابط الآن");
         assert_eq!(lines[1].words, "2.  عنصر ثانٍ");
         assert_eq!(lines[2].words, "    •  فرعي code");
         for line in lines {

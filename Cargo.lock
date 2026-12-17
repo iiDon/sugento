@@ -3736,6 +3736,7 @@ dependencies = [
  "iced",
  "iced_runtime",
  "iced_test",
+ "idna",
  "libc",
  "lru",
  "png 0.18.1",
