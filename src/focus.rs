@@ -84,6 +84,10 @@ impl<'a> Button<'a> {
 /// from a text box (see `shortcuts`).
 pub struct IsButton;
 
+/// Lets tests compare the enabled buttons with the actual focus stops.
+#[cfg(test)]
+pub struct EnabledButton;
+
 #[derive(Default)]
 struct State {
     focused: bool,
@@ -189,6 +193,10 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Focus<'_> {
         // Only a button that can be pressed is worth stopping on, and one
         // squeezed to nothing by a narrow row cannot be seen, so Tab skips it.
         let bounds = layout.bounds();
+        #[cfg(test)]
+        if self.press.is_some() {
+            operation.custom(None, bounds, &mut EnabledButton);
+        }
         if self.press.is_some() && bounds.width >= 1.0 && bounds.height >= 1.0 {
             let state = tree.state.downcast_mut::<State>();
             state.key = self.key();

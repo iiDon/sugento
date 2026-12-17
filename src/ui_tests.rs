@@ -5197,17 +5197,40 @@ fn text_boxes_in_settings_and_setup_block_shortcuts() {
     panic!("no setup step has a text box that blocks shortcuts");
 }
 
-/// Counted with and without the zero-size skip: the same, so it loses none.
-/// The summary row's column chips are always shown, each one a stop (#455).
-const BOARD_STOPS: usize = 71;
-
 #[test]
 fn the_board_keeps_a_stop_for_every_visible_button() {
+    use iced::advanced::widget::{Id, Operation};
+    #[derive(Default)]
+    struct Buttons(Vec<iced::Rectangle>);
+    impl Operation for Buttons {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn custom(
+            &mut self,
+            _: Option<&Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if state.is::<crate::focus::EnabledButton>() {
+                self.0.push(bounds);
+            }
+        }
+    }
     let app = demo_app();
     let mut keys = Keys::new(app.view());
-    let stops = keys.stop_bounds();
+    let mut buttons = Buttons::default();
+    keys.ui.operate(&keys.renderer, &mut buttons);
+    let mut stops = keys.stop_bounds();
     assert!(stops.iter().all(|s| s.width >= 1.0 && s.height >= 1.0));
-    assert_eq!(stops.len(), BOARD_STOPS, "the board's stops changed");
+    assert!(!buttons.0.is_empty());
+    for button in buttons.0 {
+        let at = stops
+            .iter()
+            .position(|s| *s == button)
+            .unwrap_or_else(|| panic!("missing stop for {button:?}"));
+        stops.swap_remove(at);
+    }
 }
 
 // ---- Tab accepts the suggested next message (#66) ----
