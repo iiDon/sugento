@@ -37,7 +37,9 @@ fn env() -> Env {
     Env {
         free_bytes: plenty,
         margin: 0,
-        deadline: Instant::now() + Duration::from_secs(60),
+        // Far past any load: only the tests that set their own deadline
+        // test running out of time (#519).
+        deadline: Instant::now() + Duration::from_secs(600),
         quiet: Duration::from_secs(20),
         cancel: Arc::new(AtomicBool::new(false)),
         budget: Arc::default(),
