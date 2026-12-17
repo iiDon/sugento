@@ -433,6 +433,33 @@ fn expand(folder: &str) -> String {
 
 static EXIT_REASON: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
+/// Shared with the Windows demo crash probe, which stops before opening a window.
+fn lock_and_record(folder: Option<PathBuf>) -> Result<Option<lock::Lock>, String> {
+    // `--demo` saves nothing, so it needs no lock.
+    let demo = std::env::args().any(|arg| arg == "--demo");
+    let taken = folder
+        .filter(|_| !demo)
+        .map(|f| lock::acquire(&f))
+        .transpose()?;
+    let lock = match taken {
+        Some(lock::Taken::Without(text)) => {
+            // Shown in the app after it starts.
+            let _ = lock::NOTICE.set(text);
+            None
+        }
+        Some(taken) => taken.lock(),
+        None => None,
+    };
+    // Windows records crashes even when we cannot own the exit log (#491).
+    #[cfg(windows)]
+    crash::install(lock.is_some());
+    #[cfg(unix)]
+    if lock.is_some() {
+        crash_unix::install();
+    }
+    Ok(lock)
+}
+
 fn main() -> iced::Result {
     // The crash watcher is this exe too: it must not open a window.
     #[cfg(windows)]
@@ -475,10 +502,9 @@ fn main() -> iced::Result {
             .as_ref()
             .map_or("none".into(), |f| f.display().to_string())
     );
-    // `--demo` saves nothing, so it needs no lock.
-    let demo = std::env::args().any(|arg| arg == "--demo");
-    let _lock = match folder.filter(|_| !demo).map(|f| lock::acquire(&f)) {
-        Some(Err(message)) => {
+    let _lock = match lock_and_record(folder) {
+        Ok(lock) => lock,
+        Err(message) => {
             eprintln!("{message}");
             // Tests set this so the refusal does not wait for a click.
             if std::env::var_os("SUGENTO_NO_DIALOG").is_none() {
@@ -489,22 +515,7 @@ fn main() -> iced::Result {
             }
             return Ok(());
         }
-        Some(Ok(lock::Taken::Without(text))) => {
-            // Shown in the app after it starts.
-            let _ = lock::NOTICE.set(text);
-            None
-        }
-        Some(Ok(taken)) => taken.lock(),
-        None => None,
     };
-    // Also without the lock (`--demo`, a second copy): such a crash left
-    // no line and no dump at all (#491).
-    #[cfg(windows)]
-    crash::install(_lock.is_some());
-    #[cfg(unix)]
-    if _lock.is_some() {
-        crash_unix::install();
-    }
     // A copy running without the lock must leave the owner's log alone.
     if let Some(owner) = &_lock {
         // Read before this run's start line goes in.

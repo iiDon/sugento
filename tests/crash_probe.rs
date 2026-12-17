@@ -6,15 +6,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-fn crash(kind: &str) -> PathBuf {
+fn test_home(kind: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!("sugento-crash-{kind}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sugento"))
-        .args(["--crash-probe", kind])
-        .arg(&home)
+    home
+}
+
+fn launch(kind: &str, home: &Path) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_sugento"))
+        .args(["--demo", "--crash-probe", kind])
+        .arg(home)
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+fn wait_for_crash(kind: &str, mut child: std::process::Child) {
     let until = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -28,11 +35,25 @@ fn crash(kind: &str) -> PathBuf {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(!status.success(), "the probe did not crash: {status}");
+    #[cfg(windows)]
+    {
+        let code = if kind == "abort" {
+            0xc0000409
+        } else {
+            0xc0000005
+        };
+        assert_eq!(status.code().map(|c| c as u32), Some(code));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(libc::SIGILL));
     }
+}
+
+fn crash(kind: &str) -> PathBuf {
+    let home = test_home(kind);
+    wait_for_crash(kind, launch(kind, &home));
     home
 }
 
@@ -61,19 +82,27 @@ fn updater_can_rename_the_running_exe_and_installer_can_replace_it_after_quit() 
     let exe = home.join("sugento.exe");
     let old = home.join("sugento.old");
     std::fs::copy(env!("CARGO_BIN_EXE_sugento"), &exe).unwrap();
-    let mut child = Command::new(&exe)
-        .args(["--crash-probe", "handover"])
-        .arg(&home)
-        .spawn()
-        .unwrap();
-    wait_for(&home.join("ready"), "ready");
+    let mut children = Vec::new();
+    for kind in ["handover", "handover-copy"] {
+        let folder = home.join(kind);
+        std::fs::create_dir(&folder).unwrap();
+        let child = Command::new(&exe)
+            .args(["--demo", "--crash-probe", kind])
+            .arg(&folder)
+            .spawn()
+            .unwrap();
+        wait_for(&folder.join("ready"), "ready");
+        children.push((child, folder));
+    }
     std::fs::rename(&exe, &old).unwrap();
     std::fs::write(&exe, b"new version").unwrap();
-    std::fs::write(home.join("renamed"), b"").unwrap();
-    assert!(child.wait().unwrap().success());
+    for (mut child, folder) in children {
+        std::fs::write(folder.join("renamed"), b"").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(!folder.join("exit.log").exists());
+    }
     // The old image can immediately be overwritten, not just renamed.
     std::fs::write(&old, b"replacement").unwrap();
-    assert!(!home.join("exit.log").exists());
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -101,25 +130,26 @@ fn an_access_violation_leaves_a_line_an_exit_code_and_a_dump() {
 /// the line and the dump, and leave the lock owner's `exit.log` alone.
 #[cfg(windows)]
 #[test]
-fn a_run_without_the_lock_still_leaves_a_line_and_a_dump() {
-    let home = crash("copy");
-    let dumps = home.join("crash-dumps");
-    let until = Instant::now() + Duration::from_secs(30);
-    let dump = loop {
-        let found = std::fs::read_dir(&dumps)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .find(|entry| entry.metadata().is_ok_and(|meta| meta.len() > 0));
-        if let Some(found) = found {
-            break found;
-        }
-        assert!(Instant::now() < until, "no dump in {dumps:?}");
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    assert!(dump.file_name().to_string_lossy().ends_with(".dmp"));
-    let line = std::fs::read_to_string(home.join("crash.log")).unwrap();
-    assert!(line.starts_with("code=0xc0000005"), "{line}");
+fn parallel_demos_leave_separate_dumps_and_no_exit_lines() {
+    let home = test_home("copy");
+    let children = [launch("copy", &home), launch("copy", &home)];
+    let pids = children.each_ref().map(|child| child.id());
+    for child in children {
+        wait_for_crash("copy", child);
+    }
+    let lines = std::fs::read_to_string(home.join("crash.log")).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+    for pid in pids {
+        assert!(
+            lines.lines().any(|line| line.starts_with("code=0xc0000005")
+                && line.contains(&format!("pid=0x{pid:08x}"))),
+            "{lines}"
+        );
+        let dump = home
+            .join("crash-dumps")
+            .join(format!("sugento.exe.{pid}.dmp"));
+        assert!(std::fs::read(dump).unwrap().starts_with(b"MDMP"));
+    }
     // The watcher writes its exit line just after the app is gone.
     std::thread::sleep(Duration::from_secs(1));
     assert!(!home.join("exit.log").exists());
