@@ -337,6 +337,9 @@ pub struct Agent {
     /// When `activity` last came in from the stream, in seconds; 0 if never.
     #[serde(skip)]
     pub activity_at: u64,
+    /// Last concrete tool stage this turn. Chat and step updates leave it alone.
+    #[serde(skip)]
+    pub stage: crate::stage::Stage,
     #[serde(skip)]
     pub turn_text: String,
     /// The message being written right now, shown while it streams in.
@@ -455,6 +458,7 @@ impl Agent {
             busy: false,
             activity: String::new(),
             activity_at: 0,
+            stage: Default::default(),
             turn_text: String::new(),
             live: String::new(),
             rows: Vec::new(),
@@ -1386,12 +1390,12 @@ impl Project {
                 };
                 // A running worker's card follows the stage of its work:
                 // opening the pull request, waiting for CI, ready to merge.
-                let running = self.agent(card.worker).is_some_and(|w| w.busy);
-                let kind = match &state {
-                    status::State::Working { step, .. } if running => {
-                        crate::stage::column(crate::stage::of(step), card).unwrap_or(state.kind())
-                    }
-                    _ => state.kind(),
+                let kind = if matches!(state, status::State::Working { .. })
+                    && let Some(worker) = self.agent(card.worker).filter(|w| w.busy)
+                {
+                    crate::stage::column(worker.stage, card).unwrap_or(state.kind())
+                } else {
+                    state.kind()
                 };
                 (kind, label)
             };

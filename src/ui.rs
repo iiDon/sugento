@@ -3451,17 +3451,21 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     // Who has the ball? A spinner means the agents are still on it, so the
     // user knows nobody is waiting for them.
     let ready = item.kind == Lane::Ready;
-    let reviewing = item.review.running;
-    let label: String = if reviewing || ready && item.pr.is_some() {
+    let current_review = item
+        .pr
+        .as_ref()
+        .is_some_and(|pr| item.review.pr == pr.number);
+    let reviewing = current_review && item.review.running;
+    let label: String = if reviewing || ready && current_review && !item.review.word().is_empty() {
         // The app's review of the pull request, in a word.
         item.review.word().to_owned()
-    } else if let Status::Working { step, .. } = &state {
+    } else if matches!(state, Status::Working { .. }) {
         // A running worker's stage ("Testing", "CI 2/3 passed"); the live
         // line above says what it does right now.
-        let running = project.agent(item.worker).is_some_and(|a| a.busy);
-        running
-            .then(|| crate::stage::word(crate::stage::of(step), item))
-            .flatten()
+        project
+            .agent(item.worker)
+            .filter(|a| a.busy)
+            .and_then(|a| crate::stage::word(a.stage, item))
             // Short enough for a card, with the time that matters.
             .unwrap_or_else(|| state.card_text(offset()))
     } else {

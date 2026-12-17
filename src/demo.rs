@@ -36,8 +36,9 @@ pub fn sync(project: &mut Project) {
             if agent.busy {
                 if agent.activity != card.label {
                     agent.activity_at = now();
+                    agent.activity = card.label.clone();
+                    agent.stage = crate::stage::of(&agent.activity);
                 }
-                agent.activity = card.label.clone();
                 agent.error.clear();
             }
         }
@@ -576,6 +577,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
         );
         worker.busy = column == Kind::Working;
         worker.activity = label.to_owned();
+        worker.stage = crate::stage::of(label);
         worker.activity_at = now().saturating_sub(minutes % 7);
         if label == "Input needed" {
             worker.needs_user = true;

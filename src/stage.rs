@@ -6,9 +6,10 @@
 use crate::model::{Card, Kind, PrInfo};
 use crate::review::Verdict;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
     /// Thinking, reporting, or talking to another agent.
+    #[default]
     Other,
     /// Reading or changing the code.
     Code,
@@ -34,15 +35,33 @@ pub fn of(step: &str) -> Stage {
     if code { Stage::Code } else { Stage::Other }
 }
 
+/// Only unquoted shell separators start another command. A commit message
+/// or a quoted path may contain what looks like another command.
+pub fn parts(command: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    command.trim_end_matches('\u{2026}').split(move |c| {
+        if escaped {
+            escaped = false;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote != Some('\'') && matches!(c, '\\' | '`') {
+            escaped = true;
+        } else if quote.is_none() {
+            if matches!(c, '"' | '\'') {
+                quote = Some(c);
+            } else {
+                return matches!(c, '&' | ';' | '|');
+            }
+        }
+        false
+    })
+}
+
 /// The stage of a shell command. A chain counts by its furthest part:
 /// `cargo fmt --check && git push` is a push.
 fn of_command(command: &str) -> Stage {
-    let command = command.trim_end_matches('\u{2026}');
-    command
-        .split(['&', ';', '|'])
-        .map(of_part)
-        .max()
-        .unwrap_or(Stage::Code)
+    parts(command).map(of_part).max().unwrap_or(Stage::Code)
 }
 
 fn of_part(part: &str) -> Stage {
@@ -66,6 +85,7 @@ fn of_part(part: &str) -> Stage {
         ("cd", ..) => Stage::Other,
         ("git", "push", _) | ("git", "commit", _) => Stage::Push,
         ("gh", "pr", "create") => Stage::OpenPr,
+        ("gh", "pr", "view" | "status" | "list") => Stage::Other,
         ("gh", "pr", "checks") | ("gh", "run", "watch" | "view") => Stage::WaitCi,
         ("cargo", "test" | "nextest" | "clippy" | "check" | "build" | "fmt", _)
         | ("go", "test" | "vet" | "build", _)
@@ -86,11 +106,8 @@ fn of_part(part: &str) -> Stage {
 /// The plain words for a command whose stage says more than its name:
 /// "Pushing the branch" for `git push`. None for any other command.
 pub fn line(command: &str) -> Option<&'static str> {
-    let command = command.trim_end_matches('\u{2026}');
     // The furthest part names the line, as in `of_command`.
-    let part = command
-        .split(['&', ';', '|'])
-        .max_by_key(|part| of_part(part))?;
+    let part = parts(command).max_by_key(|part| of_part(part))?;
     Some(match of_part(part) {
         Stage::Push if part.split_whitespace().any(|word| word == "commit") => "Committing",
         Stage::Push => "Pushing the branch",
@@ -109,19 +126,23 @@ fn open(card: &Card) -> Option<&PrInfo> {
 /// requested changes, a conflict, or the app's own review findings.
 fn fixing(card: &Card) -> Option<&'static str> {
     let pr = open(card)?;
-    let (_, _, fixable) = pr.placement();
-    if fixable {
-        return Some(if pr.checks_failed > 0 {
-            "Fixing the failed check"
-        } else if pr.review == "CHANGES_REQUESTED" {
-            "Fixing requested changes"
-        } else {
-            "Fixing the merge conflict"
-        });
+    if pr.checks_failed > 0 {
+        return Some("Fixing the failed check");
+    }
+    if pr.review == "CHANGES_REQUESTED" {
+        return Some("Fixing requested changes");
+    }
+    if pr.mergeable == "CONFLICTING" {
+        return Some("Fixing the merge conflict");
     }
     let review = &card.review;
-    (review.verdict == Verdict::Findings && !review.spent && review.pr == pr.number)
-        .then_some("Fixing review findings")
+    (review.verdict == Verdict::Findings && review.pr == pr.number).then(|| {
+        if review.spent {
+            review.word()
+        } else {
+            "Fixing review findings"
+        }
+    })
 }
 
 /// The column of a card whose worker is running, by the stage of its work.
@@ -133,18 +154,15 @@ fn fixing(card: &Card) -> Option<&'static str> {
 /// CI or a review runs, ready once it can be merged.
 pub fn column(stage: Stage, card: &Card) -> Option<Kind> {
     let Some(pr) = open(card) else {
-        return (stage == Stage::OpenPr).then_some(Kind::InReview);
+        return matches!(stage, Stage::OpenPr | Stage::WaitCi).then_some(Kind::InReview);
     };
     if matches!(stage, Stage::Code | Stage::Test | Stage::Push) || fixing(card).is_some() {
         return None;
     }
-    match pr.placement().0 {
-        // CI has not even started while the worker is still at it: nothing
-        // is green yet.
-        Kind::Ready if pr.checks_total == 0 => Some(Kind::InReview),
-        kind @ (Kind::InReview | Kind::Ready) => Some(kind),
-        _ => None,
+    if pr.checks_total == 0 || (card.review.pr == pr.number && card.review.running) {
+        return Some(Kind::InReview);
     }
+    Some(pr.placement().0)
 }
 
 /// The few words a card's foot shows for the stage of a running worker:
@@ -163,9 +181,16 @@ pub fn word(stage: Stage, card: &Card) -> Option<String> {
         Stage::Code => Some("Writing code".to_owned()),
         Stage::Test => Some("Testing".to_owned()),
         Stage::Push => Some("Pushing".to_owned()),
-        Stage::OpenPr => Some("Opening the pull request".to_owned()),
-        Stage::WaitCi => Some(ci().unwrap_or_else(|| "Waiting for CI".to_owned())),
-        Stage::Other => open(card).map(|pr| pr.placement().1),
+        Stage::OpenPr if open(card).is_none() => Some("Opening the pull request".to_owned()),
+        Stage::WaitCi | Stage::OpenPr | Stage::Other => match open(card) {
+            Some(pr) if pr.review == "REVIEW_REQUIRED" && pr.checks_passed == pr.checks_total => {
+                Some("Awaiting review".to_owned())
+            }
+            Some(pr) if pr.checks_total == 0 => Some("Waiting for CI".to_owned()),
+            Some(pr) if stage == Stage::Other => Some(pr.placement().1),
+            None if stage == Stage::Other => None,
+            _ => Some(ci().unwrap_or_else(|| "Waiting for CI".to_owned())),
+        },
     }
 }
 
@@ -199,6 +224,7 @@ mod tests {
             ("Running npx vitest run", Stage::Test),
             ("Running cargo fmt --check && git push", Stage::Push),
             ("Running git commit -am \"Fix\"", Stage::Push),
+            ("Running git commit -m 'fix; gh pr create now'", Stage::Push),
             ("Running git push -u origin fix-x", Stage::Push),
             ("Running gh pr create --fill", Stage::OpenPr),
             ("Running git push && gh pr create --fill", Stage::OpenPr),
@@ -245,6 +271,7 @@ mod tests {
         assert_eq!(column(Stage::Test, &none), None);
         assert_eq!(column(Stage::Push, &none), None);
         assert_eq!(column(Stage::OpenPr, &none), Some(Kind::InReview));
+        assert_eq!(column(Stage::WaitCi, &none), Some(Kind::InReview));
         // CI running: the card waits in checking, and comes back for work.
         let running = card(pr(1, 3, 0, ""));
         assert_eq!(column(Stage::WaitCi, &running), Some(Kind::InReview));
@@ -257,6 +284,7 @@ mod tests {
         assert_eq!(column(Stage::WaitCi, &fresh), Some(Kind::InReview));
         assert_eq!(column(Stage::Other, &fresh), Some(Kind::InReview));
         assert_eq!(word(Stage::WaitCi, &fresh).unwrap(), "Waiting for CI");
+        assert_eq!(word(Stage::Other, &fresh).unwrap(), "Waiting for CI");
         // Review asked.
         let review = card(pr(3, 3, 0, "REVIEW_REQUIRED"));
         assert_eq!(column(Stage::Other, &review), Some(Kind::InReview));
@@ -272,6 +300,13 @@ mod tests {
         );
         let changes = card(pr(3, 3, 0, "CHANGES_REQUESTED"));
         assert_eq!(column(Stage::Other, &changes), None);
+        let mut conflict = card(pr(3, 3, 0, "APPROVED"));
+        conflict.pr.as_mut().unwrap().mergeable = "CONFLICTING".into();
+        assert_eq!(column(Stage::WaitCi, &conflict), None);
+        assert_eq!(
+            word(Stage::Other, &conflict).unwrap(),
+            "Fixing the merge conflict"
+        );
         let mut findings = card(pr(3, 3, 0, ""));
         findings.review.pr = 7;
         findings.review.verdict = Verdict::Findings;
@@ -280,6 +315,10 @@ mod tests {
             word(Stage::Other, &findings).unwrap(),
             "Fixing review findings"
         );
+        findings.review.spent = true;
+        assert_eq!(column(Stage::WaitCi, &findings), None);
+        findings.review.pr = 8;
+        assert_eq!(column(Stage::WaitCi, &findings), Some(Kind::Ready));
         // A closed pull request is not followed.
         let mut closed = card(pr(3, 3, 0, ""));
         closed.pr.as_mut().unwrap().state = "CLOSED".to_owned();

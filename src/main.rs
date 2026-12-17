@@ -6199,10 +6199,12 @@ impl App {
             }
             agent.turn_mark = agent.last_entry;
             let tool_changed = std::mem::take(&mut agent.tool_changed);
-            agent.activity.clear();
+            agent.activity = "Thinking".to_owned();
             agent.turn_text.clear();
             agent.rows.clear();
             agent.turn_started = model::now();
+            agent.activity_at = agent.turn_started;
+            agent.stage = stage::Stage::Other;
             agent.heard = agent.turn_started;
             agent.error.clear();
             agent.reported = false;
@@ -6574,7 +6576,7 @@ impl App {
                 }
                 if agent.activity != "Thinking" {
                     agent.activity = "Thinking".to_owned();
-                    agent.activity_at = model::now();
+                    agent.activity_at = agent.heard;
                 }
                 // Steps show while the agent works. The end of the turn does
                 // them again, in order, and reports what was refused.
@@ -6600,9 +6602,13 @@ impl App {
             }
             RunEvent::Tool(line) => {
                 agent.live.clear();
-                agent.push(Who::Tool, line.clone());
-                agent.activity = line;
-                agent.activity_at = model::now();
+                let stage = stage::of(&line);
+                if stage != stage::Stage::Other {
+                    agent.stage = stage;
+                }
+                agent.activity = card_design::tool_line(line);
+                agent.activity_at = agent.heard;
+                agent.push(Who::Tool, agent.activity.clone());
                 project.refresh_cards();
                 Task::none()
             }
@@ -6626,6 +6632,7 @@ impl App {
                 agent.live.clear();
                 agent.activity.clear();
                 agent.activity_at = 0;
+                agent.stage = stage::Stage::Other;
                 let mut text = std::mem::take(&mut agent.turn_text);
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message

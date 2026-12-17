@@ -642,11 +642,14 @@ mod tests {
         let agent = p.agent_mut(worker).unwrap();
         agent.busy = true;
         agent.activity = "Editing a.rs".to_owned();
+        agent.stage = crate::stage::Stage::Code;
         p.refresh_cards();
         assert_eq!(card(&p, id).kind, Kind::Working);
         move_card(&mut p, lead, id, "testing", Some("tests started")).unwrap();
+        p.agent_mut(worker).unwrap().activity = "Thinking".to_owned();
         p.refresh_cards();
         assert_eq!(p.column_for(card(&p, id)).unwrap().id, testing);
+        assert_eq!(card(&p, id).kind, Kind::Working);
         let history = &card(&p, id).marks.history;
         assert!(history.last().unwrap().text.ends_with("tests started"));
         assert!(
