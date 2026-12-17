@@ -904,6 +904,29 @@ fn project_list(app: &App) -> El<'_> {
             .padding(sp::S6)
             .style(nav(whole))
             .on_press(Message::SelectProject(index));
+        // Leads and the orchestrator have no cards. Keep their questions
+        // reachable even when the project is closed or the map is hidden.
+        let mut head = column![head].spacing(sp::S2);
+        for agent in &project.agents {
+            if matches!(agent.role, Role::Worker { .. }) || question::pending(agent).is_none() {
+                continue;
+            }
+            let reply = format!("Reply to {}", words::agent(&agent.name));
+            head = head.push(
+                button(
+                    row![
+                        icon(Icon::Chat, icon_size::SM, ORANGE),
+                        text(reply).size(text_size::CAPTION).color(ORANGE),
+                    ]
+                    .spacing(sp::S6)
+                    .align_y(Center),
+                )
+                .width(Fill)
+                .padding(sp::BUTTON_SM)
+                .style(ghost(false))
+                .on_press(Message::OpenQuestion(index, agent.id)),
+            );
+        }
         let unfolded = app.tree * app.tree * (3.0 - 2.0 * app.tree);
         if !(active && many) || unfolded < 0.01 {
             list = list.push(head);

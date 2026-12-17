@@ -903,6 +903,8 @@ pub enum Message {
     FolderChanged(usize, usize, Option<PathBuf>),
     DeleteProject,
     SelectProject(usize),
+    /// Jump from the sidebar to a pending question without a board card.
+    OpenQuestion(usize, AgentId),
     /// Open a project and show only one of its repos.
     SelectRepo(usize, usize),
     NewProject,
@@ -3101,6 +3103,7 @@ impl App {
                     | Message::Grab(_)
                     | Message::Copy(_)
                     | Message::SelectProject(_)
+                    | Message::OpenQuestion(..)
                     | Message::SelectRepo(_, _)
                     | Message::Escape
                     | Message::Shortcut(_)
@@ -4234,6 +4237,33 @@ impl App {
             Message::DeleteProject => {
                 self.delete_project();
                 Task::none()
+            }
+            Message::OpenQuestion(index, id) => {
+                let Some(project) = self.state.projects.get(index) else {
+                    return Task::none();
+                };
+                let Some(agent) = project.agent(id) else {
+                    return Task::none();
+                };
+                let Some((entry, _)) = question::pending(agent) else {
+                    return Task::none();
+                };
+                let key = ui::chat::Key::Entry(entry.id);
+                let thread = (agent.role == Role::Chief).then(|| project.home(entry.thread));
+                if self.state.current != Some(index)
+                    || self.form.is_some()
+                    || self.settings.is_some()
+                {
+                    let _ = self.apply(Message::SelectProject(index));
+                }
+                let _ = self.apply(Message::SelectAgent(id));
+                if let Some(thread) = thread {
+                    let _ = self.apply(Message::OpenThread(thread));
+                }
+                if self.state.old_chat {
+                    return Task::none();
+                }
+                ui::chat::update(self, ui::chat::Event::Jump(key))
             }
             Message::SelectRepo(index, repo) => {
                 let _ = self.update(Message::SelectProject(index));

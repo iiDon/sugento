@@ -1078,6 +1078,50 @@ fn a_title_names_a_card_and_an_unknown_card_stays_in_general() {
 }
 
 #[test]
+fn sidebar_questions_open_the_right_chat_without_changing_card_counts() {
+    let mut app = demo_app();
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.state.current = Some(1);
+    let project = &mut app.state.projects[0];
+    let before = crate::ui::sidebar_counts(project, None);
+    let lead = project.lead_of(0).unwrap().id;
+    let chief = project.chief().unwrap().id;
+    let thread = model::Thread::Card(project.cards[0].id);
+    crate::ask_user(project, lead, "Which layout?", vec![]);
+    crate::ask_user(project, chief, "Ship today?", vec![]);
+    project
+        .agent_mut(chief)
+        .unwrap()
+        .transcript
+        .last_mut()
+        .unwrap()
+        .thread = thread;
+    assert_eq!(crate::ui::sidebar_counts(project, None), before);
+
+    for id in [lead, chief] {
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let label = format!("Reply to {}", crate::words::agent(&agent.name));
+        let entry = crate::question::pending(agent).unwrap().0.id;
+        interact_sized(&mut app, iced::Size::new(1600.0, 1000.0), |screen| {
+            screen.click(label.as_str()).expect("sidebar reply");
+        });
+        assert_eq!(app.state.current, Some(0));
+        assert!(app.state.chat_open);
+        assert_eq!(app.selected, Some(id));
+        assert_eq!(
+            app.chat_rows.jumping(id),
+            Some(crate::ui::chat::Key::Entry(entry))
+        );
+        crate::question::cancel(app.state.projects[0].agent_mut(id).unwrap());
+        interact_sized(&mut app, iced::Size::new(1600.0, 1000.0), |screen| {
+            assert!(screen.find(label.as_str()).is_err());
+        });
+    }
+    assert_eq!(app.open_thread(), thread);
+}
+
+#[test]
 fn a_question_for_a_card_marks_its_thread_until_answered() {
     let mut app = chief_app();
     let title = "Checkout accepts gift cards";

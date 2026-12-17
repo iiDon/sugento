@@ -278,8 +278,8 @@ impl State {
     }
 
     /// Does the user have to answer?
-    /// This is the rule of the needs-you column too, so the header and the
-    /// column counts cannot disagree.
+    /// The board counts cards separately, since leads have no card and a
+    /// card can be placed in a custom column.
     pub fn needs_you(&self) -> bool {
         self.kind() == Kind::NeedsYou
     }
