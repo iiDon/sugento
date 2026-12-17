@@ -380,18 +380,14 @@ fn card_context(project: &Project, card: u64, overview: &str) -> Option<String> 
     Some(text)
 }
 
-/// Archived chats always get a full brief. For threads that still follow
-/// the old routing rules, this is what a chat is told and what it knows
-/// after. A new chat (`told` is None) gets the whole brief. A chat that has
-/// one gets only what changed: the card, the column counts, the goal, new
-/// decisions (all of them after the user edited the list).
-/// It is not told the last report again: that came to it as mail. Nothing is
-/// said when nothing changed. None when the card is gone or over.
 #[cfg(test)]
 pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option<String>, Told)> {
     tell_in(project, card, told, false)
 }
 
+/// New and archived chats get the full brief. A resumed chat hears only
+/// changes to the shared brief, plus the card context on a fresh process.
+/// Deleted cards and legacy closed cards still belong to General.
 pub fn tell_in(
     project: &Project,
     card: u64,

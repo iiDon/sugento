@@ -1710,6 +1710,11 @@ fn a_closed_cards_thread_is_archived_found_by_ctrl_k_and_its_chat_freed() {
     project.archive_threads();
     assert!(project.is_archived_thread(id));
     assert!(!project.chief().unwrap().chats.contains_key(&id));
+    // Search can open this archive, but a message cannot move into it.
+    for query in ["", "Gift card purchase"] {
+        let choices = crate::ui::threads::choices(project, query);
+        assert!(choices.iter().all(|card| card.id != id));
+    }
     // The thread list shows the Archived group; a click opens it.
     let mut found = false;
     interact_sized(&mut app, iced::Size::new(2400.0, 1600.0), |screen| {
@@ -3848,14 +3853,20 @@ fn archived_turns_leave_general_alone_and_reopening_gets_a_full_brief() {
         end_turn(&mut app, chief);
         let key = (0, chief);
         let idle = app.lives[&key].clone();
-        app.state.projects[0].cards[0].merged = true;
+        let project = &mut app.state.projects[0];
+        crate::thread_brief::set_goal(project, "Launch the gift shop");
+        crate::thread_brief::decide(project, card, "Use paper vouchers");
+        project.cards[0].merged = true;
         let _ = app.after_change(0);
         assert!(idle.is_over() && !app.lives.contains_key(&key));
         assert!(!chief_of(&app, chief).chats.contains_key(&card));
 
         say(&mut app, chief, thread, "after");
         let archived = app.lives[&key].clone();
-        assert!(prompt_of(&app, chief).contains("only about card"));
+        let prompt = prompt_of(&app, chief);
+        assert!(prompt.contains("only about card"));
+        assert!(prompt.contains("Launch the gift shop"));
+        assert!(prompt.contains("Use paper vouchers"));
         assert!(app.turns[&key].general.is_none());
         assert!(!app.turns[&key].resumed);
         give_session(&mut app, chief, "temporary");
@@ -3864,13 +3875,23 @@ fn archived_turns_leave_general_alone_and_reopening_gets_a_full_brief() {
         assert!(archived.is_over() && !app.lives.contains_key(&key));
         assert_eq!(chief_of(&app, chief).session.as_deref(), Some("general"));
 
-        app.state.projects[0].cards[0].merged = false;
+        let project = &mut app.state.projects[0];
+        crate::thread_brief::set_goal(project, "Launch the online shop");
+        crate::thread_brief::decide(project, card, "Add digital vouchers");
+        project.cards[0].merged = false;
         say(&mut app, chief, thread, "reopened");
-        assert!(prompt_of(&app, chief).contains("only about card"));
+        let prompt = prompt_of(&app, chief);
+        assert!(prompt.contains("only about card"));
+        assert!(prompt.contains("Launch the online shop"));
+        assert!(!prompt.contains("Launch the gift shop"));
+        assert!(prompt.contains("Use paper vouchers"));
+        assert!(prompt.contains("Add digital vouchers"));
         assert!(!app.turns[&key].resumed);
         give_session(&mut app, chief, "reopened");
         end_turn(&mut app, chief);
-        assert!(chief_of(&app, chief).chats.contains_key(&card));
+        let told = &chief_of(&app, chief).chats[&card].told;
+        assert_eq!(told.goal, app.state.projects[0].goal);
+        assert_eq!(told.decided, app.state.projects[0].decided);
     }
 }
 

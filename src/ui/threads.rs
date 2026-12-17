@@ -309,7 +309,7 @@ impl Picker {
 
 /// Every card a message can move to, best match for `query` first; with no
 /// words, in the board's order. Only open cards: one that is over (merged,
-/// ended, or archived, which needs it to be over) has no thread to move to.
+/// ended, or archived) can still be read but is never a move target.
 /// The title is matched as in the command palette, and so is a number
 /// typed with or without `#`.
 pub fn choices<'a>(project: &'a Project, query: &str) -> Vec<&'a Card> {
