@@ -8,7 +8,10 @@ use crate::Message;
 use crate::digest::{Digest, Mark};
 use crate::icons::{Icon, icon};
 use crate::model::Project;
-use crate::style::{BLUE, GREEN, LANE, MUTED, ORANGE, RED, TEXT, bold, ghost, mix, panel};
+use crate::style::{
+    BLUE, GREEN, LANE, MUTED, ORANGE, RED, TEXT, bold, ghost, icon_size, mix, panel, radius, sp,
+    text_size,
+};
 
 fn look(mark: Mark) -> (Icon, Color) {
     match mark {
@@ -32,56 +35,65 @@ pub fn view<'a>(app: &'a crate::App, project: &'a Project, is_chief: bool) -> El
     };
     let mut cards = Column::new();
     if shown {
-        for (title, digest) in [
-            ("Progress report", find(&app.reports)),
-            ("While you were away", find(&app.digests)),
+        for (title, digest, report) in [
+            ("Progress report", find(&app.reports), true),
+            ("While you were away", find(&app.digests), false),
         ] {
             if let Some(digest) = digest {
-                cards = cards.push(card(title, digest));
+                cards = cards.push(card(title, digest, report));
             }
         }
     }
     cards.into()
 }
 
-fn card<'a>(title: &'a str, digest: &Digest) -> El<'a> {
+fn card<'a>(title: &'a str, digest: &Digest, report: bool) -> El<'a> {
+    let now = crate::model::now();
     let lines = Column::with_children(digest.shown().into_iter().map(|line| {
         let (which, color) = look(line.mark);
-        let label = text(line.text)
-            .size(12)
+        let label = text(if report { line.label(now) } else { line.text })
+            .size(text_size::CAPTION)
             .color(TEXT)
             .width(Fill)
             .wrapping(text::Wrapping::WordOrGlyph);
-        let one = row![icon(which, 13.0, color), label]
-            .spacing(8)
+        let one = row![icon(which, icon_size::SM, color), label]
+            .spacing(sp::S8)
             .align_y(Center);
-        match line.card {
-            Some(id) => button(one)
-                .padding([2, 4])
+        let open = line
+            .thread
+            .map(Message::OpenThread)
+            .or_else(|| line.card.map(Message::OpenCard));
+        match open {
+            Some(message) => button(one)
+                .padding([sp::S2, sp::S4])
                 .style(ghost(false))
                 .width(Fill)
-                .on_press(Message::OpenCard(id))
+                .on_press(message)
                 .into(),
             None => one.into(),
         }
     }))
-    .spacing(3);
+    .spacing(sp::S4);
     let head = row![
-        text(title).size(13).font(bold()).color(TEXT),
+        text(title).size(text_size::LABEL).font(bold()).color(TEXT),
         space::horizontal(),
-        button(text("Dismiss").size(12).color(MUTED))
-            .padding([3, 9])
+        button(text("Dismiss").size(text_size::CAPTION).color(MUTED))
+            .padding(sp::BUTTON_SM)
             .style(ghost(true))
             .on_press(Message::DismissDigest),
     ]
     .align_y(Center);
-    let summary = text(digest.summary()).size(12).color(MUTED);
+    let summary = text(digest.summary()).size(text_size::CAPTION).color(MUTED);
     container(
-        container(column![head, summary, lines].spacing(7))
+        container(column![head, summary, lines].spacing(sp::S8))
             .width(Fill)
-            .padding(12)
-            .style(panel(mix(LANE, GREEN, 0.05), GREEN.scale_alpha(0.3), 12.0)),
+            .padding(sp::S12)
+            .style(panel(
+                mix(LANE, GREEN, 0.05),
+                GREEN.scale_alpha(0.3),
+                radius::LG,
+            )),
     )
-    .padding([8, 14])
+    .padding(sp::BUTTON)
     .into()
 }
