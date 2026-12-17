@@ -6358,6 +6358,31 @@ impl App {
     }
 
     fn paste_image(&mut self, image: paste::PastedImage) -> Task<Message> {
+        let key = self.draft_key();
+        self.paste_image_into(key, image)
+    }
+
+    /// Adds a pasted image to the message box of the chat it was pasted in
+    /// (`key`, taken when Ctrl+V was pressed). If the user has gone to another
+    /// chat since, it waits in that chat's saved draft, not on screen (#518).
+    fn paste_image_into(
+        &mut self,
+        key: Option<DraftKey>,
+        image: paste::PastedImage,
+    ) -> Task<Message> {
+        let here = self.draft_key();
+        if let Some(key) = key.filter(|key| Some(*key) != here) {
+            let draft = self.drafts.entry(key).or_default();
+            if draft.images.len() < paste::MAX_IMAGES {
+                draft.images.push(image);
+            } else {
+                self.notice = Some(format!(
+                    "A message can carry {} images at most.",
+                    paste::MAX_IMAGES
+                ));
+            }
+            return Task::none();
+        }
         if self.images.len() < paste::MAX_IMAGES {
             self.images.push(image);
         } else {

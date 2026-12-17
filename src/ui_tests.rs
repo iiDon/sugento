@@ -9821,3 +9821,142 @@ fn ctrl_f_searches_the_chat_and_leaves_ctrl_k_j_and_r_alone() {
     let _ = app.update(Message::Shortcut(S::Find));
     assert!(!app.chat_rows.search.open);
 }
+
+// ---- chat: jump to latest, message times, copy (#19) and paste (#518) ----
+
+/// The demo's orchestrator chat, scrolled up 500 with one answer on it.
+fn scrolled_up_chat() -> App {
+    let mut app = chief_app();
+    let chief = &mut app.state.projects[0].agents[0];
+    chief.transcript.clear();
+    chief.push(model::Who::User, "Where are we?");
+    chief.push(model::Who::Agent, "Working on it.");
+    app.chat_rows.from_end = 500.0;
+    let _ = crate::ui::chat::keep(&mut app);
+    app
+}
+
+/// How many texts on the chat screen read exactly `words`.
+fn on_screen(app: &mut App, words: &str) -> usize {
+    let size = iced::Size::new(1868.0, 1147.0);
+    texts_at(app, size)
+        .iter()
+        .filter(|(text, _)| text == words)
+        .count()
+}
+
+#[test]
+fn the_jump_button_counts_what_came_in_while_scrolled_up_and_hides_at_the_end() {
+    use crate::words::{JUMP_TO_LATEST, new_messages};
+    let mut app = scrolled_up_chat();
+    // Scrolled up with nothing new: the plain button.
+    assert_eq!(on_screen(&mut app, JUMP_TO_LATEST), 1);
+    assert_eq!(on_screen(&mut app, &new_messages(1)), 0);
+    // An answer and a step come in: only the answer counts.
+    let chief = &mut app.state.projects[0].agents[0];
+    chief.push(model::Who::Agent, "Done with the first part.");
+    chief.push(model::Who::Tool, "Reading a.rs");
+    let _ = crate::ui::chat::keep(&mut app);
+    assert_eq!(on_screen(&mut app, &new_messages(1)), 1);
+    assert_eq!(on_screen(&mut app, JUMP_TO_LATEST), 0);
+    // Mail from a lead counts too; what the user writes does not.
+    let chief = &mut app.state.projects[0].agents[0];
+    chief.push(model::Who::From("lead:api".into()), "Endpoints are merged.");
+    let _ = crate::ui::chat::keep(&mut app);
+    assert_eq!(on_screen(&mut app, &new_messages(2)), 1);
+    // Back at the newest end the button is gone, and the count starts again.
+    app.chat_rows.from_end = 0.0;
+    let _ = crate::ui::chat::keep(&mut app);
+    assert_eq!(on_screen(&mut app, &new_messages(2)), 0);
+    assert_eq!(on_screen(&mut app, JUMP_TO_LATEST), 0);
+    app.chat_rows.from_end = 500.0;
+    let _ = crate::ui::chat::keep(&mut app);
+    assert_eq!(on_screen(&mut app, JUMP_TO_LATEST), 1);
+}
+
+#[test]
+fn the_count_does_not_need_every_scroll_report() {
+    // A scroll filter (#469) drops reports that repeat the offset. The count
+    // is kept from where the list is, so the same offset twice changes nothing.
+    let mut app = scrolled_up_chat();
+    let _ = app.update(Message::ChatScrolled(500.0, 800.0));
+    app.state.projects[0].agents[0].push(model::Who::Agent, "More.");
+    let _ = app.update(Message::ChatScrolled(500.0, 800.0));
+    let away = app.chat_rows.away.expect("scrolled away");
+    assert!(app.state.projects[0].agents[0].last_entry > away.1);
+    assert_eq!(on_screen(&mut app, &crate::words::new_messages(1)), 1);
+}
+
+#[test]
+fn clicking_the_jump_button_scrolls_to_the_newest() {
+    let mut app = scrolled_up_chat();
+    app.state.projects[0].agents[0].push(model::Who::Agent, "Ready.");
+    let _ = crate::ui::chat::keep(&mut app);
+    let units = interact_units(&mut app, |screen| {
+        screen
+            .click(crate::words::new_messages(1).as_str())
+            .expect("the jump button");
+    });
+    assert!(units >= 1, "the scroll is a task");
+    assert_eq!(app.chat_rows.from_end, 0.0);
+    assert!(app.chat_rows.away.is_none());
+    assert_eq!(on_screen(&mut app, &crate::words::new_messages(1)), 0);
+}
+
+/// Tab and Enter through the chat: the words each Copy button copies.
+fn copied_by_tab(app: &App, wanted: usize) -> Vec<String> {
+    let mut keys = Keys::new(app.view());
+    use iced::advanced::widget::{Id, operation::focusable};
+    let mut composer = focusable::focus::<()>(Id::new(crate::focus::COMPOSER));
+    keys.ui.operate(&keys.renderer, &mut composer);
+    let (total, _) = keys.stops();
+    let mut copied = Vec::new();
+    for _ in 0..total {
+        keys.tab(true);
+        keys.messages.clear();
+        keys.key(Named::Enter);
+        for message in keys.messages.drain(..) {
+            if let Message::Copy(words) = message {
+                copied.push(words);
+            }
+        }
+        if copied.len() >= wanted {
+            break;
+        }
+    }
+    copied
+}
+
+#[test]
+fn the_users_own_messages_have_a_copy_button_also_when_stacked() {
+    let mut app = chief_app();
+    let chief = &mut app.state.projects[0].agents[0];
+    chief.transcript.clear();
+    // Two in a row from the user share one header: the second has none.
+    chief.push(model::Who::User, "first thing");
+    chief.push(model::Who::User, "second thing");
+    let mut copied = copied_by_tab(&app, 2);
+    copied.sort();
+    assert_eq!(copied, ["first thing", "second thing"]);
+}
+
+#[test]
+fn a_pasted_image_lands_in_the_chat_it_was_pasted_in() {
+    let mut app = chief_app();
+    let chief = app.selected.unwrap();
+    let worker = app.state.projects[0].agents[1].id;
+    // Ctrl+V in the orchestrator's chat, then the user goes to a worker's
+    // chat before the image is ready.
+    let pasted_in = app.draft_key();
+    let _ = app.update(Message::ChatWith(worker));
+    let _ = app.paste_image_into(pasted_in, crate::paste::sample());
+    assert!(app.images.is_empty(), "not in the worker's box");
+    // The worker's own paste still goes to its own box.
+    let _ = app.paste_image(crate::paste::sample());
+    assert_eq!(app.images.len(), 1);
+    // The orchestrator's draft has the first image.
+    let _ = app.update(Message::SelectAgent(chief));
+    assert_eq!(app.images.len(), 1, "the orchestrator's own image");
+    let _ = app.update(Message::SelectAgent(worker));
+    assert_eq!(app.images.len(), 1, "the worker's own image");
+}

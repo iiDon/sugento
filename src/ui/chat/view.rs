@@ -28,6 +28,7 @@ use crate::style::{alpha, icon_size, radius, text_size, tint};
 use crate::ui::{
     El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing, update_card,
 };
+use crate::words;
 use crate::{App, Message};
 
 /// The room between two things in the chat, also between two messages of
@@ -69,6 +70,7 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
         Event::Latest => {
             view.jump = None;
             view.reading = None;
+            view.away = None;
             view.from_end = 0.0;
             scroll_to(0.0)
         }
@@ -79,6 +81,7 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             view.narrow(agent, filter);
             view.jump = None;
             view.reading = None;
+            view.away = None;
             view.from_end = 0.0;
             scroll_to(0.0)
         }
@@ -359,6 +362,18 @@ pub fn hold(app: &mut App, key: usize) {
     app.chat_rows.reading = Some(reading);
 }
 
+/// Notes the newest entry when the button back to the newest appears, and
+/// forgets it when the button goes. It looks at where the list is, not at the
+/// scroll reports, so a filter that drops repeated reports changes nothing.
+fn away(app: &mut App) {
+    let newest = shown(app).map(|(_, agent)| (agent.id, agent.last_entry));
+    let view = &mut app.chat_rows;
+    view.away = match newest {
+        Some(now) if view.from_end > AWAY => view.away.filter(|(id, _)| *id == now.0).or(Some(now)),
+        _ => None,
+    };
+}
+
 /// Keeps what the user is reading in place. The list counts its offset from the
 /// newest end, so it moves up by itself when something is added below.
 pub fn keep(app: &mut App) -> Task<Message> {
@@ -366,6 +381,7 @@ pub fn keep(app: &mut App) -> Task<Message> {
     if app.state.old_chat {
         return Task::none();
     }
+    away(app);
     let from_end = app.chat_rows.from_end;
     // At the newest end the list follows by itself.
     if from_end <= 1.0 || shown(app).is_none() {
@@ -833,6 +849,23 @@ impl<'a> List<'a> {
         if together { 0.0 } else { ROOM }
     }
 
+    /// How many messages came after entry `since` that the user did not write:
+    /// what "Jump to latest" counts. Steps are not messages.
+    fn fresh(&self, since: u64) -> usize {
+        self.items
+            .iter()
+            .filter_map(|item| match *item {
+                Item::Entry(_) => self.row(item),
+                _ => None,
+            })
+            .filter(|row| {
+                row.sender != Party::User
+                    && matches!(row.kind, Kind::Message | Kind::Mail | Kind::Question)
+                    && row.entry.is_some_and(|entry| entry.id > since)
+            })
+            .count()
+    }
+
     /// The row of a message item.
     fn row(&self, item: &Item) -> Option<&Row<'a>> {
         match *item {
@@ -1065,6 +1098,11 @@ pub fn log<'a>(
         let below = Column::with_children(below).spacing(GAP).width(Fill);
         column = column.push(measured(Key::Below, below.into()));
     }
+    // What came in below since the user scrolled up.
+    let fresh = view
+        .away
+        .filter(|(id, _)| *id == agent.id)
+        .map_or(0, |(_, since)| list.fresh(since));
     let list = scrollable(column)
         .id(LIST)
         .on_scroll(|at| Message::ChatScrolled(at.absolute_offset().y, at.bounds().height))
@@ -1073,10 +1111,14 @@ pub fn log<'a>(
         .anchor_bottom();
     // Always two layers, so that the list keeps its state.
     let over: El<'a> = if view.from_end > AWAY {
+        let label = match fresh {
+            0 => words::JUMP_TO_LATEST.to_owned(),
+            n => words::new_messages(n),
+        };
         let back = button(
             row![
                 icon(Icon::Down, icon_size::SM, TEXT),
-                text("Jump to latest").size(text_size::CAPTION).color(TEXT)
+                text(label).size(text_size::CAPTION).color(TEXT)
             ]
             .spacing(sp::S6)
             .align_y(Center),

@@ -52,6 +52,9 @@ pub struct View {
     pub under: Cell<f32>,
     /// The search bar over the chat (Ctrl+F) and what it found.
     pub search: Search,
+    /// The chat the user scrolled up in, and its newest entry then: what
+    /// arrived after it is what "Jump to latest" counts.
+    pub away: Option<(AgentId, u64)>,
 }
 
 /// The newest item when the user scrolled up, and how tall what is under it
@@ -86,6 +89,7 @@ impl Default for View {
             filters: HashMap::new(),
             under: Cell::new(0.0),
             search: Search::default(),
+            away: None,
         }
     }
 }
