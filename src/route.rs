@@ -65,14 +65,18 @@ pub fn asks(line: &str, worker: impl Fn(&str) -> bool) -> bool {
         .is_some_and(|(from, text)| worker(from) && is_question(text))
 }
 
-/// Where a worker's new question goes in a lead's inbox: behind the
-/// user's messages and earlier questions at the front, ahead of all other
-/// mail. `first` tells whether a waiting line is one of those.
-pub fn question_slot<'a>(
-    inbox: impl IntoIterator<Item = &'a String>,
-    first: impl Fn(&str) -> bool,
-) -> usize {
-    inbox.into_iter().take_while(|line| first(line)).count()
+/// Keep arrival order within each group, even when a restored prompt or
+/// a later user message left priority mail behind an ordinary update.
+pub fn order_mail(mail: &mut [String], question: impl Fn(&str) -> bool) {
+    mail.sort_by_cached_key(|line| {
+        if line.starts_with("[from user]") {
+            0
+        } else if question(line) {
+            1
+        } else {
+            2
+        }
+    });
 }
 
 /// What the app does with a message to a lead.
@@ -402,19 +406,18 @@ mod tests {
 
     #[test]
     fn a_question_goes_ahead_of_other_mail_but_behind_the_user() {
-        let inbox = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        let first = |line: &str| line.starts_with("[from user]") || line.ends_with('?');
-        // Ahead of routine mail and events.
-        assert_eq!(question_slot(&inbox(&["[from app] PR merged."]), first), 0);
-        // Behind the user's message and an earlier question, in order.
-        let waiting = inbox(&[
-            "[from user] Look at the logs.",
-            "[from web-7] Which branch?",
+        let mut mail = [
             "[from app] PR merged.",
+            "[from web-7] Which branch?",
+            "[from user] Look at the logs.",
+            "[from app] Checks failed.",
             "[from web-8] Which port?",
-        ]);
-        assert_eq!(question_slot(&waiting, first), 2);
-        assert_eq!(question_slot(&inbox(&[]), first), 0);
+            "[from user] Also check the build.",
+        ]
+        .map(String::from);
+        let original = mail.clone();
+        order_mail(&mut mail, |line| line.ends_with('?'));
+        assert_eq!(mail, [2, 5, 1, 4, 0, 3].map(|i| original[i].clone()));
     }
 
     #[test]

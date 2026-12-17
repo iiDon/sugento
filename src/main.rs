@@ -6030,8 +6030,12 @@ impl App {
             turn.handle.abort();
         }
         self.reset_turn(pi, id, why);
-        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+        let project = &mut self.state.projects[pi];
+        if let Some(agent) = project.agent_mut(id)
+            && agent.unsent.is_some()
+        {
             outbox::put_back(agent);
+            project.order_lead_mail(id);
         }
         true
     }
