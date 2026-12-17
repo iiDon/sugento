@@ -4068,13 +4068,9 @@ impl App {
                     // `--ended` holds the demo still, then ends its cards after a
                     // moment, so only their way to the done column moves.
                     if demo::still()
-                        || std::env::args()
-                            .any(|arg| {
-                                matches!(
-                                    arg.as_str(),
-                                    "--archived" | "--retry" | "--edit" | "--diff"
-                                )
-                            })
+                        || std::env::args().any(|arg| {
+                            matches!(arg.as_str(), "--archived" | "--retry" | "--edit" | "--diff")
+                        })
                     {
                         // Keep empty projects empty and the sample archive intact.
                         // `--diff` keeps its worker's card where it is.
