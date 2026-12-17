@@ -408,6 +408,60 @@ pub fn more(count: usize) -> String {
 /// The same link once the whole list shows.
 pub const FEWER: &str = "Show less";
 
+// ------------------------------------------------- a turn's changed files
+
+/// The title of the block after a worker's turn that changed files (#97).
+pub const CHANGED_FILES: &str = "Changed files";
+/// A file git has no lines for, such as an image.
+pub const BINARY: &str = "binary";
+/// The open diff of a binary file.
+pub const BINARY_DIFF: &str = "Binary file: there are no lines to show.";
+/// While git reads a file's diff.
+pub const DIFF_LOADING: &str = "Loading the changes…";
+/// The worker's folder was removed, so its diffs cannot be read any more.
+pub const FOLDER_GONE: &str =
+    "Folder gone: the worker's folder was removed, so this diff cannot be shown.";
+/// The folder no longer differs in that file.
+pub const DIFF_SAME: &str = "No changes now: the file is back as it was.";
+/// Over the diff of a turn that left its work uncommitted.
+pub const DIFF_AS_NOW: &str = "Shows the file as it is in the folder now.";
+/// Hover tip on a file of the list.
+pub const OPEN_DIFF: &str = "Show or hide the changes of this file";
+
+/// The line in the chat that stands for the block, also what Copy copies:
+/// "Changed 3 files: +42 −7".
+pub fn changed_files(files: usize, added: u64, removed: u64) -> String {
+    let noun = if files == 1 { "file" } else { "files" };
+    format!("Changed {files} {noun}: +{added} −{removed}")
+}
+
+/// How many files, beside the block's title: "3 files".
+pub fn file_count(files: usize) -> String {
+    format!("{files} {}", if files == 1 { "file" } else { "files" })
+}
+
+/// Under the list, when a turn changed more files than it keeps.
+pub fn more_files(count: usize) -> String {
+    let noun = if count == 1 { "file" } else { "files" };
+    format!("and {count} more {noun}")
+}
+
+/// The button under a long diff that shows the rest.
+pub fn show_all_lines(total: usize) -> String {
+    format!("Show all {total} lines")
+}
+
+/// Under a diff too long to show all of.
+pub fn lines_left_out(count: usize) -> String {
+    format!("{count} more lines are too many to show here.")
+}
+
+/// A diff git could not read.
+pub fn diff_failed(why: &str) -> String {
+    let why = why.lines().next().unwrap_or_default();
+    format!("Could not read the changes: {why}")
+}
+
 // ------------------------------------------------------------ empty states
 //
 // Each empty place says what is missing in one sentence and offers the one

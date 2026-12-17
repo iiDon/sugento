@@ -60,6 +60,8 @@ pub struct View {
     /// The chat the user scrolled up in, and its newest entry then: what
     /// arrived after it is what "Jump to latest" counts.
     pub away: Option<(AgentId, u64)>,
+    /// The diffs of changed files the user opened (#97).
+    pub diffs: super::diff::Opened,
 }
 
 /// The newest item when the user scrolled up, and how tall what is under it
@@ -96,6 +98,7 @@ impl Default for View {
             under: Cell::new(0.0),
             search: Search::default(),
             away: None,
+            diffs: Default::default(),
         }
     }
 }

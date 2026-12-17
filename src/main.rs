@@ -13,6 +13,7 @@ mod board;
 mod build_clean;
 mod card_design;
 mod card_tools;
+mod changes;
 mod chatlog;
 mod claude_files;
 mod column_actions;
@@ -1356,6 +1357,11 @@ pub enum Message {
     Stop(AgentId),
     /// An event from a turn: project, agent, turn number.
     Run(usize, AgentId, u64, RunEvent),
+    /// A worker's folder as its turn started: project, agent, turn number.
+    TurnBegan(usize, AgentId, u64, Option<changes::Start>),
+    /// The files a worker's turn changed, for its chat: project, agent, the
+    /// turn's thread.
+    TurnChanged(usize, AgentId, model::Thread, Option<changes::Changes>),
     /// A worker's worktree was created (or not).
     Worktree(usize, u64, Result<(), String>),
     /// The ready tasks in one repo were checked against the same commit.
@@ -1715,6 +1721,9 @@ pub struct App {
     claude_asks: std::collections::BTreeMap<PathBuf, claude_files::Ask>,
     /// Agents woken to use their tools, so that is not done twice in a row.
     nudged: std::collections::HashSet<(usize, AgentId)>,
+    /// A worker's folder as its running turn started (turn number), to list
+    /// what the turn changed when it ends (#97).
+    turn_starts: HashMap<(usize, AgentId), (u64, changes::Start)>,
 }
 
 impl App {
@@ -1887,6 +1896,7 @@ impl App {
             claude_asks: Default::default(),
             mcp_shown: Default::default(),
             nudged: Default::default(),
+            turn_starts: HashMap::new(),
         };
         perf::mark("boot: app made");
         // Back after the app was closed for a while: say what changed.
@@ -1998,6 +2008,27 @@ impl App {
             && let Some(agent) = project.agent_mut(chief)
         {
             demo::live_turn(agent);
+        }
+        // `--diff` opens a worker whose last turn changed files, with the
+        // diff of its first file open (#97).
+        if demo
+            && std::env::args().any(|arg| arg == "--diff")
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(worker) = project.agents.iter_mut().find(|a| {
+                matches!(a.role, Role::Worker { .. })
+                    && !a.busy
+                    && !a.needs_user
+                    && a.error.is_empty()
+            })
+        {
+            let entry = demo::changed_files(worker);
+            let id = worker.id;
+            app.selected = Some(id);
+            let open = ui::chat::OpenDiff {
+                loaded: Some(demo::diff()),
+                all: false,
+            };
+            app.chat_rows.diffs.insert((id, entry, 0), open);
         }
         // `--code` shows a reply with Rust, JSON and shell code blocks.
         if demo
@@ -4038,9 +4069,15 @@ impl App {
                     // moment, so only their way to the done column moves.
                     if demo::still()
                         || std::env::args()
-                            .any(|arg| arg == "--archived" || arg == "--retry" || arg == "--edit")
+                            .any(|arg| {
+                                matches!(
+                                    arg.as_str(),
+                                    "--archived" | "--retry" | "--edit" | "--diff"
+                                )
+                            })
                     {
                         // Keep empty projects empty and the sample archive intact.
+                        // `--diff` keeps its worker's card where it is.
                         // The animated demo removes merged cards after three seconds.
                     } else if !std::env::args().any(|arg| arg == "--ended") {
                         self.demo_tick();
@@ -5767,6 +5804,42 @@ impl App {
                 self.after_change(pi)
             }
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
+            Message::TurnBegan(pi, id, number, start) => {
+                // A turn that is over, or not the one running now, is too late.
+                let running = self
+                    .turns
+                    .get(&(pi, id))
+                    .is_some_and(|t| t.number == number);
+                match start {
+                    Some(start) if running => {
+                        self.turn_starts.insert((pi, id), (number, start));
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::TurnChanged(pi, id, thread, Some(changes)) => {
+                let Some(agent) = self
+                    .state
+                    .projects
+                    .get_mut(pi)
+                    .and_then(|p| p.agent_mut(id))
+                else {
+                    return Task::none();
+                };
+                let files = changes.files.len() + changes.more;
+                agent.push(
+                    Who::System,
+                    words::changed_files(files, changes.added, changes.removed),
+                );
+                if let Some(entry) = agent.transcript.last_mut() {
+                    entry.thread = thread;
+                    entry.changes = Some(changes);
+                }
+                self.save();
+                Task::none()
+            }
+            Message::TurnChanged(_, _, _, None) => Task::none(),
             Message::Worktree(pi, card_id, result) => self.on_worktree(pi, card_id, result),
             Message::BaseChecked(pi, repo, base) => self.on_base_checked(pi, repo, base),
             Message::PollGithub => self.poll_all(),
@@ -8407,6 +8480,14 @@ impl App {
             let (task, handle) =
                 Task::run(events, move |event| Message::Run(pi, id, number, event)).abortable();
             project.agents[index].unsent = Some((notes, mail));
+            // A worker's folder as the turn starts, to list what it changed.
+            self.turn_starts.remove(&(pi, id));
+            if let Role::Worker { .. } = project.agents[index].role {
+                let folder = project.agents[index].cwd.clone();
+                tasks.push(Task::perform(changes::start(folder), move |start| {
+                    Message::TurnBegan(pi, id, number, start)
+                }));
+            }
             self.turns.insert(
                 (pi, id),
                 Turn {
@@ -8817,6 +8898,7 @@ impl App {
                         end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                     }
                     tasks.push(self.poll_repo(pi, repo));
+                    tasks.push(self.turn_changes(pi, id, number));
                 }
                 // A good turn lets held messages go, through the same path as
                 // a typed one. After a failed turn they wait for Resume, and
@@ -9940,6 +10022,24 @@ impl App {
             Some(queue::Failure::Broken) => queue::report_breaker(project, card_id),
             None => {}
         }
+    }
+
+    /// Lists the files the worker's turn `number` changed, off the window
+    /// thread, for a line in its chat.
+    fn turn_changes(&mut self, pi: usize, id: AgentId, number: u64) -> Task<Message> {
+        let Some((started, start)) = self.turn_starts.remove(&(pi, id)) else {
+            return Task::none();
+        };
+        let Some(agent) = self.state.projects.get(pi).and_then(|p| p.agent(id)) else {
+            return Task::none();
+        };
+        if started != number {
+            return Task::none();
+        }
+        let (folder, thread) = (agent.cwd.clone(), agent.turn_thread);
+        Task::perform(changes::finish(folder, start), move |found| {
+            Message::TurnChanged(pi, id, thread, found)
+        })
     }
 
     fn poll_repo(&self, pi: usize, repo: usize) -> Task<Message> {

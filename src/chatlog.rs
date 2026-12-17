@@ -176,6 +176,7 @@ mod tests {
             thread: Default::default(),
             moved_to: None,
             replaced: false,
+            changes: None,
         }
     }
 

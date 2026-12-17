@@ -1540,7 +1540,7 @@ fn include_targets_are_resolved_from_the_file_that_names_them() {
 #[test]
 fn nothing_but_the_readme_is_staged_by_the_app() {
     // (file, text, how many times)
-    let allowed: [(&str, &str, usize); 14] = [
+    let allowed: [(&str, &str, usize); 15] = [
         ("add_repo.rs", "[\"add\",\"README.md\"]", 1),
         ("github.rs", "\"worktree\",\"add\"", 2),
         ("keep.rs", "\"remote\",\"add\"", 1),
@@ -1556,6 +1556,9 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
         ("prompts.rs", "[\"add\",\"-A\"]", 1),  // a test fixture
         ("build_clean.rs", "[\"add\",\".\"]", 1), // a test fixture
         ("build_clean.rs", "\"worktree\",\"add\"", 2), // a test fixture
+        // A test fixture: the turn's commit in a scratch repo (#97). The app
+        // itself only reads diffs.
+        ("changes.rs", "[\"add\",\"-A\"]", 1),
     ];
     fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
