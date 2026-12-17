@@ -6376,10 +6376,12 @@ fn option_button<'a>(
 /// is filled like a chosen option and shows a check; off, it is outlined
 /// (#466). Pressing it, or Space or Enter on it, flips it.
 pub(crate) fn toggle_chip<'a>(label: &'a str, on: bool, message: Message) -> El<'a> {
-    let check = on.then(|| icon(Icon::Check, icon_size::SM, ON_CHOSEN));
-    let content = row![check, text(label).size(text_size::CAPTION).font(semibold())]
-        .spacing(sp::S4)
-        .align_y(Center);
+    // No empty slot when off: it would still take its share of the gap.
+    let mut content = Row::new().spacing(sp::S4).align_y(Center);
+    if on {
+        content = content.push(icon(Icon::Check, icon_size::SM, ON_CHOSEN));
+    }
+    let content = content.push(text(label).size(text_size::CAPTION).font(semibold()));
     option_button(
         content,
         on,
