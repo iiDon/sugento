@@ -174,9 +174,11 @@ fn the_old_chat_view_is_switched_off_in_settings_and_hidden_once_off() {
         });
         found
     };
-    assert!(!shown(&mut app));
+    let debug = std::env::var_os("SUGENTO_DEBUG").is_some();
+    assert_eq!(shown(&mut app), debug);
     // Someone who had it on can still turn it off there.
     let _ = app.update(Message::ToggleOldChat);
+    app.state = crate::store::load();
     assert!(app.state.old_chat);
     assert!(shown(&mut app));
     let _ = app.update(Message::CloseSettings);
@@ -204,7 +206,8 @@ fn the_old_chat_view_is_switched_off_in_settings_and_hidden_once_off() {
     };
     click_switch(&mut app);
     assert!(!app.state.old_chat);
-    assert!(!shown(&mut app));
+    assert!(!crate::store::load().old_chat);
+    assert_eq!(shown(&mut app), debug);
     let _ = app.update(Message::CloseSettings);
     assert!(chips(&mut app));
 }
@@ -7205,7 +7208,10 @@ fn each_setting_is_drawn_on_exactly_one_settings_page() {
     assert!(!on(PAGE_BOARD, "Free") && on(PAGE_PROJECT, "Free up"));
     assert!(!on(PAGE_PERMISSIONS, "Faster replies") && on(PAGE_SPEED, "Faster replies"));
     assert!(!on(PAGE_PROJECT, "Copy built files"));
-    assert!(!on(PAGE_APP, "Use the old chat view"));
+    assert_eq!(
+        on(PAGE_APP, "Use the old chat view"),
+        std::env::var_os("SUGENTO_DEBUG").is_some()
+    );
     // No setting needs a hidden trick.
     assert!(!pages.iter().flatten().any(|t| t.contains("− at 1")));
 }
@@ -7218,7 +7224,13 @@ fn storage_uses_the_same_decimal_units_before_and_after_cleanup() {
     let _ = app.update(Message::FreeBuild);
     let texts = settings_texts(&mut app, crate::ui::PAGE_PROJECT);
     assert!(texts.iter().any(|(t, _)| t == "2.1 GB of old work folders"));
-    assert!(texts.iter().any(|(t, _)| t == "Click again to delete 2.1 GB"));
+    assert!(
+        texts
+            .iter()
+            .any(|(t, _)| t == "Click again to delete 2.1 GB")
+    );
+    let _ = app.update(Message::SettingsPage(crate::ui::PAGE_BOARD));
+    assert!(!app.settings.as_ref().unwrap().confirm_free);
     let _ = app.update(Message::BuildFreed(45_000_000, None, vec![]));
     assert_eq!(app.settings.unwrap().free_note, "Freed 45.0 MB.");
 }
@@ -7293,12 +7305,18 @@ fn every_settings_entry_of_the_palette_opens_its_page() {
             "{title}"
         );
     }
-    // Typed in the palette, a moved setting opens its new page.
-    let mut app = demo_app();
-    let _ = app.update(Message::Shortcut(S::Palette));
-    let _ = app.update(Message::Palette(Msg::Query("faster replies".into())));
-    let _ = app.update(Message::Palette(Msg::Run(None)));
-    assert_eq!(app.settings.as_ref().map(|s| s.page), Some(PAGE_SPEED));
+    for (query, page) in [
+        ("faster replies", PAGE_SPEED),
+        ("storage", crate::ui::PAGE_PROJECT),
+        ("free up", crate::ui::PAGE_PROJECT),
+        ("board zoom", crate::ui::PAGE_APP),
+    ] {
+        let mut app = demo_app();
+        let _ = app.update(Message::Shortcut(S::Palette));
+        let _ = app.update(Message::Palette(Msg::Query(query.into())));
+        let _ = app.update(Message::Palette(Msg::Run(None)));
+        assert_eq!(app.settings.as_ref().map(|s| s.page), Some(page), "{query}");
+    }
 }
 
 #[test]
@@ -7315,12 +7333,14 @@ fn workers_have_an_explicit_auto_choice_and_minus_stops_at_one() {
             .expect("the Auto choice");
     });
     assert_eq!(workers(&app), 0);
+    assert_eq!(crate::store::load().projects[0].repos[0].max_workers, 0);
     let _ = app.update(Message::RepoWorkers(0, -1));
     assert_eq!(workers(&app), 0, "minus does nothing at Auto");
     let _ = app.update(Message::RepoWorkers(0, 1));
     assert_eq!(workers(&app), 1);
     let _ = app.update(Message::RepoWorkers(0, -1));
     assert_eq!(workers(&app), 1, "minus stops at 1");
+    assert_eq!(crate::store::load().projects[0].repos[0].max_workers, 1);
 }
 
 #[test]
@@ -7329,6 +7349,7 @@ fn board_zoom_has_minus_and_plus_in_settings() {
     app.state.board_zoom = 1.0;
     let _ = app.update(Message::BoardZoom(1));
     assert_eq!(app.state.board_zoom, 1.1);
+    assert_eq!(crate::store::load().board_zoom, 1.1);
     let _ = app.update(Message::BoardZoom(-1));
     let _ = app.update(Message::BoardZoom(-1));
     assert_eq!(app.state.board_zoom, 0.9);
@@ -7350,4 +7371,5 @@ fn board_zoom_has_minus_and_plus_in_settings() {
         let _ = screen.simulate(iced_test::simulator::click());
     });
     assert_eq!(app.state.board_zoom, 1.0);
+    assert_eq!(crate::store::load().board_zoom, 1.0);
 }

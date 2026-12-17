@@ -300,7 +300,6 @@ fn tint_title_bar(window: &dyn iced::window::Window) {
 /// The tick at which `--demo --born` sets the columns up.
 const BORN_TICK: u64 = 300;
 
-/// The value that follows `name` on the command line.
 /// One press of − or + on a repo's worker limit. Auto (0) goes to 1 on +,
 /// and − stops at 1: Auto is its own choice, not a step below 1.
 fn workers_step(now: usize, step: i32) -> usize {
@@ -311,6 +310,7 @@ fn workers_step(now: usize, step: i32) -> usize {
     }
 }
 
+/// The value that follows `name` on the command line.
 fn argument(name: &str) -> Option<String> {
     let mut args = std::env::args().skip_while(move |arg| arg != name);
     args.nth(1)
@@ -4045,6 +4045,9 @@ impl App {
             }
             Message::SettingsPage(page) => {
                 if let Some(settings) = &mut self.settings {
+                    if settings.page != page {
+                        settings.confirm_free = false;
+                    }
                     settings.page = page;
                     settings.saved = None;
                 }
@@ -5259,7 +5262,6 @@ impl App {
         }
     }
 
-    /// Changes a setting of the current project and saves at once.
     /// The board zoom, 10% per step, from 20% to 200%.
     fn step_board_zoom(&mut self, step: i32) {
         let percent = (self.state.board_zoom * 100.0).round() as i32 + step * 10;
@@ -5267,6 +5269,7 @@ impl App {
         self.save();
     }
 
+    /// Changes a setting of the current project and saves at once.
     fn edit_project(&mut self, change: impl FnOnce(&mut Project)) -> Task<Message> {
         if let Some(project) = self
             .state

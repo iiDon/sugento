@@ -6080,7 +6080,7 @@ pub(crate) const SETTINGS_PAGES: [SettingsPage; 6] = [
 /// Every setting that is always shown, by the page it is on. A setting
 /// has one home: the tests check each one is drawn on its page and on no
 /// other, and the command palette finds it by its name.
-pub(crate) const SETTINGS_ROWS: [(usize, &str); 26] = [
+pub(crate) const SETTINGS_ROWS: [(usize, &str); 28] = [
     (PAGE_PROJECT, "Name"),
     (PAGE_PROJECT, "Decisions"),
     (PAGE_PROJECT, "Add a repo"),
@@ -6088,7 +6088,9 @@ pub(crate) const SETTINGS_ROWS: [(usize, &str); 26] = [
     (PAGE_PROJECT, "Orchestrator checks the team leads"),
     (PAGE_PROJECT, "Team leads check their workers"),
     (PAGE_PROJECT, "Quiet minutes before a worker is nudged"),
+    (PAGE_PROJECT, "STORAGE"),
     (PAGE_PROJECT, "Old work folders"),
+    (PAGE_PROJECT, words::FREE_UP),
     (PAGE_PROJECT, "Remove this project"),
     (PAGE_TEAM, "Orchestrator and team leads"),
     (PAGE_TEAM, "Worker models"),
@@ -6097,12 +6099,12 @@ pub(crate) const SETTINGS_ROWS: [(usize, &str); 26] = [
     (PAGE_TEAM, "Self-fix tries"),
     (PAGE_BOARD, "Columns"),
     (PAGE_PERMISSIONS, "Full access"),
-    (PAGE_SPEED, "Faster replies"),
+    (PAGE_SPEED, words::FASTER_REPLIES),
     (PAGE_SPEED, "Copy built files"),
     (PAGE_SPEED, "Also copy from other workers"),
     (PAGE_SPEED, "Time per task"),
     (PAGE_APP, "Zoom"),
-    (PAGE_APP, "Board zoom"),
+    (PAGE_APP, words::BOARD_ZOOM),
     (PAGE_APP, "Reduce motion"),
     (PAGE_APP, "You are"),
     (PAGE_APP, "Updates"),
@@ -6398,7 +6400,8 @@ fn columns_editor<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
             kind.hint(),
         ));
     }
-    lanes = lanes.push(add.push(saved_note(settings, Saved::Row(Setting::Columns))));
+    let add = add.push(saved_note(settings, Saved::Row(Setting::Columns)));
+    lanes = lanes.push(add.wrap());
     let reset_label = if settings.confirm_reset {
         "Click again: your names are lost"
     } else {
@@ -6428,7 +6431,7 @@ fn storage_row<'a>(settings: &'a Settings) -> El<'a> {
             _ => "Click again to delete them".to_owned(),
         }
     } else {
-        "Free up".to_owned()
+        words::FREE_UP.to_owned()
     };
     let mut words = column![
         text("Old work folders").size(text_size::BODY).font(semibold()),
@@ -6605,7 +6608,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                                     &settings.name,
                                     Message::SetName
                                 ))
-                                .width(260),
+                                .width(crate::style::PROJECT_NAME_W),
                                 button(text("Save").size(text_size::LABEL).font(bold()))
                                     .padding([sp::S8, sp::S20])
                                     .style(solid(VIOLET))
@@ -6756,7 +6759,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 group(
                     "REPLIES",
                     vec![setting(
-                        "Faster replies",
+                        words::FASTER_REPLIES,
                         "On: Claude and Codex agents keep one process open and answer sooner. Off: a new process for each message. Any problem falls back to the usual way.",
                         saved_row(settings, Setting::Live, switch(project.live_session, Message::ToggleLiveSession)),
                     )],
@@ -6806,7 +6809,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     ),
                 ),
                 setting(
-                    "Board zoom",
+                    words::BOARD_ZOOM,
                     "Makes the boards smaller or bigger. Also: Ctrl and the mouse wheel over the board.",
                     saved_row(
                         settings,
@@ -6893,7 +6896,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         header,
         hline(),
         row![
-            container(nav).padding(sp::S16).height(Fill),
+            scrollable(container(nav).padding(sp::S16)).height(Fill),
             vline(),
             scrollable(container(content).padding([sp::S28, sp::S32]).width(Fill))
                 .width(Fill)
