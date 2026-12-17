@@ -237,25 +237,21 @@ fn the_chat_chips_filter_the_rows() {
     app.selected = Some(lead);
     let filter = |app: &App| format!("{:?}", app.chat_rows.filter_of(lead));
     // The message bodies are not plain text to the simulator, but each
-    // message has a header line with one arrow ("You -> Team lead"): count
-    // those to know how many messages are drawn.
+    // message here has a header: "You" over the user's, and "-> receiver"
+    // in mail between agents. Count those to know how many are drawn.
     let drawn = |app: &mut App| {
-        let mut arrows = 0;
+        let mut heads = 0;
         interact_units(app, |screen| {
             let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
-                if matches!(
-                    c,
-                    Candidate::Text {
-                        content: "\u{2192}",
-                        ..
-                    }
-                ) {
-                    arrows += 1;
+                if let Candidate::Text { content, .. } = c
+                    && (content == "You" || content.starts_with("\u{2192} "))
+                {
+                    heads += 1;
                 }
                 None
             });
         });
-        arrows
+        heads
     };
     assert_eq!(filter(&app), "All");
     assert_eq!(drawn(&mut app), 3);
@@ -2626,6 +2622,52 @@ fn focus_ring_pictures() {
     // Shift+Tab from nothing goes to the last stop: the chat box.
     keys.tab(true);
     keys.save(&dir, "focus-3-chat");
+}
+
+/// The hover bar of a chat message is hidden at rest, but Tab still reaches
+/// its Quote and Copy, and Enter quotes. Walked back from the message box.
+#[test]
+fn the_chat_actions_are_reached_by_tab_and_pressed_with_enter() {
+    let mut app = demo_app();
+    let chief = &mut app.state.projects[0].agents[0];
+    chief.transcript.clear();
+    chief.push(model::Who::User, "Where are we?");
+    chief.push(model::Who::Agent, "**Release checklist** is ready.");
+    app.selected = Some(chief.id);
+    let mut keys = Keys::new(app.view());
+    use iced::advanced::widget::{Id, operation::focusable};
+    let mut composer = focusable::focus::<()>(Id::new(crate::focus::COMPOSER));
+    keys.ui.operate(&keys.renderer, &mut composer);
+    let (total, focused) = keys.stops();
+    assert!(focused.is_some(), "start in the composer");
+    let mut actions = Vec::new();
+    for _ in 0..total {
+        keys.tab(true);
+        keys.messages.clear();
+        keys.key(Named::Enter);
+        for message in keys.messages.drain(..) {
+            match message {
+                Message::QuoteWords(words) => actions.push(("quote", words)),
+                Message::Copy(words) => actions.push(("copy", words)),
+                Message::MovePick(Some(_)) => actions.push(("move", String::new())),
+                _ => {}
+            }
+        }
+        if actions.len() >= 5 {
+            break;
+        }
+    }
+    let reply = "**Release checklist** is ready.";
+    assert_eq!(
+        actions,
+        [
+            ("copy", reply.to_owned()),
+            ("quote", reply.to_owned()),
+            ("move", String::new()),
+            ("copy", "Where are we?".to_owned()),
+            ("quote", "Where are we?".to_owned()),
+        ]
+    );
 }
 
 #[test]

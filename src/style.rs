@@ -164,6 +164,17 @@ pub mod sp {
     pub const GROUP: f32 = S16;
 }
 
+/// Dimensions of chat messages. Text widths exclude the padding around them.
+pub mod chat_size {
+    pub const QUOTE_BAR: f32 = 3.0;
+    pub const THUMBNAIL: f32 = 72.0;
+    pub const BUBBLE_TEXT: f32 = 394.0;
+    pub const NOTE_TEXT: f32 = 300.0;
+    /// Relative line heights for the compact bubble and report layouts.
+    pub const BUBBLE_LINE: f32 = 1.3;
+    pub const REPORT_LINE: f32 = 1.35;
+}
+
 /// Maximum width of the empty project card.
 pub const START_CARD_WIDTH: f32 = 560.0;
 

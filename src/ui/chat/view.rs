@@ -6,9 +6,10 @@ use crate::focus::button;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text_editor::Action;
 use iced::widget::{Column, Space, column, container, row, scrollable, sensor, stack, text};
-use iced::{Center, Color, Fill, Size, Task};
+use iced::{Center, Color, Fill, Padding, Size, Task};
 
 use super::filter::{self, Filter};
+use super::hover::{self, Side};
 use super::message::{self, Look};
 use super::row::{
     Id, Kind, Party, Quote, Row, live_text, quote as quoted, rows as rows_of, sent as sent_of,
@@ -21,20 +22,23 @@ use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Who};
 use crate::question;
 use crate::status::State as Status;
 use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid, sp};
-use crate::style::{alpha, icon_size, radius, text_size};
+use crate::style::{alpha, icon_size, radius, text_size, tint};
 use crate::ui::{
     El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing, update_card,
 };
 use crate::{App, Message};
 
-/// The room between two things in the chat.
-const GAP: f32 = sp::S10;
+/// The room between two things in the chat, also between two messages of
+/// one group.
+const GAP: f32 = sp::S6;
+/// The extra room above a new group.
+const ROOM: f32 = sp::S12;
 /// The scrolling list, for moving it.
 const LIST: &str = "chat-rows";
 /// How long a message flashes after a click on its quote.
 const FLASH: Duration = Duration::from_millis(1600);
 /// Messages from one sender this close in seconds share a header.
-const TOGETHER: u64 = 60;
+const TOGETHER: u64 = 5 * 60;
 /// Scrolled up further than this, there is a button back to the newest.
 const AWAY: f32 = 80.0;
 
@@ -522,13 +526,16 @@ fn guess(row: &Row) -> f32 {
     around + quote + 19.0 * lines as f32
 }
 
-/// Whether a message goes under the header of the one before it.
+/// Whether a message goes under the header of the one before it: the same
+/// sender to the same receiver, in the same thread, a few minutes apart.
+/// A reply has its own header, as it shows what it answers.
 fn stacks(above: &Row, row: &Row) -> bool {
     matches!(row.kind, Kind::Message | Kind::Mail)
         && above.kind == row.kind
         && (above.sender, above.receiver) == (row.sender, row.receiver)
+        && above.thread == row.thread
         && row.reply_to.is_none()
-        && row.at > 0
+        && above.at > 0
         && row
             .at
             .checked_sub(above.at)
@@ -545,6 +552,8 @@ struct List<'a> {
     /// The agents with a chip, and what the chat is narrowed to.
     partners: Vec<&'a str>,
     filter: Filter,
+    /// The chat's agent.
+    me: Party<'a>,
 }
 
 /// Keeps what belongs to one thread. The tool steps belong to General.
@@ -623,7 +632,24 @@ impl<'a> List<'a> {
             keys,
             partners,
             filter,
+            me: Party::Agent(&agent.name),
         }
+    }
+
+    /// Use the same group boundary for the header, the measured row and
+    /// its placeholder. Steps and folds stay with the agent's answer.
+    fn room(&self, at: usize) -> f32 {
+        if at == 0 {
+            return 0.0;
+        }
+        let above = self.row(&self.items[at - 1]);
+        let here = self.row(&self.items[at]);
+        let together = match (above, here) {
+            (Some(above), Some(here)) => stacks(above, here),
+            (Some(row), None) | (None, Some(row)) => row.sender == self.me,
+            (None, None) => true,
+        };
+        if together { 0.0 } else { ROOM }
     }
 
     /// The row of a message item.
@@ -652,9 +678,10 @@ impl<'a> List<'a> {
         self.items
             .iter()
             .zip(&self.keys)
-            .map(|(item, &key)| {
+            .enumerate()
+            .map(|(at, (item, &key))| {
                 view.height_of(agent, key)
-                    .unwrap_or_else(|| self.row(item).map_or(34.0, guess))
+                    .unwrap_or_else(|| self.row(item).map_or(34.0, guess) + self.room(at))
             })
             .collect()
     }
@@ -753,16 +780,21 @@ pub fn log<'a>(
                 {
                     let words = question::text(entry);
                     let key = super::text::key(said.id, false, words);
-                    let actions = message::copy_and_quote(words, view.texts.selected(key));
-                    let words = view.texts.show(key, words, Default::default());
-                    return question_card(words, actions, agent.id, entry, asked, speaker);
+                    let actions = message::actions_bar(words, view.texts.selected(key), None);
+                    let shown = view.texts.show(key, words, Default::default());
+                    let card =
+                        question_card(shown, Space::new().into(), agent.id, entry, asked, speaker);
+                    return hover::actions(card, actions, Side::Over);
                 }
                 if let Some(entry) = said.entry
                     && let Some(report) = &entry.report
                 {
                     let key = entry.id as usize | chatlog::MORE;
                     let toggle = Message::ToggleSteps(agent.id, key);
-                    return update_card::view(entry, report, speaker, opened(key), toggle);
+                    let card =
+                        update_card::view(entry, report, speaker, opened(key), toggle, false);
+                    let actions = message::actions_bar(&entry.text, None, None);
+                    return hover::actions(card, actions, Side::Over);
                 }
                 if let Some(entry) = said.entry
                     && entry.moved_to.is_some()
@@ -835,7 +867,8 @@ pub fn log<'a>(
         let flash = container(build(at))
             .width(Fill)
             .style(panel(tint, tint, radius::LG));
-        measured(key, flash.into())
+        let item = container(flash).padding(Padding::ZERO.top(list.room(at)));
+        measured(key, item.into())
     });
     let mut column = Column::new()
         .spacing(GAP)
@@ -864,7 +897,7 @@ pub fn log<'a>(
             .align_y(Center),
         )
         .padding([sp::S6, sp::S12])
-        .style(solid(mix(CARD, VIOLET, 0.4)))
+        .style(solid(mix(CARD, VIOLET, tint::EDGE)))
         .on_press(Message::Chat(Event::Latest));
         container(back)
             .center_x(Fill)
@@ -963,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn sent_mail_is_placed_by_its_time_and_stacks_within_a_minute() {
+    fn sent_mail_is_placed_by_its_time_and_stacks_within_a_few_minutes() {
         let mut agent = agent();
         for at in [100, 200] {
             agent.push(Who::From("lead:web".into()), "hi");
@@ -978,13 +1011,162 @@ mod tests {
         assert_eq!(places(&agent.transcript, &mut sent, true), [1]);
 
         let mut next = rows_of(&agent, 0).pop().unwrap();
-        next.at = rows[1].at + 59;
+        next.at = rows[1].at + TOGETHER - 1;
         assert!(stacks(&rows[1], &next));
         next.at += 1;
         assert!(!stacks(&rows[1], &next));
         next.at = rows[1].at;
         next.reply_to = Some(1);
         assert!(!stacks(&rows[1], &next));
+    }
+
+    #[test]
+    fn messages_group_by_sender_and_a_new_group_gets_room() {
+        use crate::model::Thread;
+        let mut agent = agent();
+        agent.push(Who::User, "first");
+        agent.push(Who::User, "second");
+        agent.push(Who::Agent, "answer");
+        agent.push(Who::Agent, "more");
+        agent.push(Who::From("lead:web".into()), "report");
+        agent.push(Who::From("lead:web".into()), "and more");
+        agent.push(Who::From("lead:api".into()), "other lead");
+        agent.push(Who::System, "a note");
+        agent.push(Who::Agent, "after the note");
+        agent.push(Who::Agent, "in a card's thread");
+        agent.transcript[9].thread = Thread::Card(7);
+        let rows = rows_of(&agent, 0);
+        let heads: Vec<bool> = rows
+            .iter()
+            .enumerate()
+            .map(|(at, row)| at == 0 || !stacks(&rows[at - 1], row))
+            .collect();
+        // A header over each group: one sender, one receiver, one thread.
+        assert_eq!(
+            heads,
+            [
+                true, false, true, false, true, false, true, true, true, true
+            ]
+        );
+        // A gap of five minutes, a different recipient and a reply each
+        // break a group even when the sender has not changed.
+        let app = crate::tests::test_app();
+        let mut project = crate::demo::state().projects.remove(0);
+        project.agents.clear();
+        let mut mail = self::agent();
+        for at in [1, 2, 2 + TOGETHER, 3 + TOGETHER, 4 + TOGETHER] {
+            mail.push(Who::From("lead:web".into()), "hi");
+            mail.transcript.last_mut().unwrap().at = at;
+        }
+        mail.transcript[4].reply_to = Some(1);
+        let mut list = List::new(&app, &project, &mail);
+        list.rows[3].receiver = Party::Agent("other");
+        list.rows[4].receiver = Party::Agent("other");
+        let rooms: Vec<_> = (0..list.items.len()).map(|at| list.room(at)).collect();
+        assert_eq!(rooms, [0.0, 0.0, ROOM, ROOM, ROOM]);
+        list.rows[0].at = 0;
+        assert_eq!(list.room(1), ROOM, "an unknown time cannot be grouped");
+        // Steps are the agent at work: the answer under them is not set
+        // apart, and the steps are set apart from the user.
+        let mut busy = self::agent();
+        busy.push(Who::User, "go");
+        busy.push(Who::Tool, "Reading a");
+        busy.push(Who::Agent, "Done.");
+        let list = List::new(&app, &project, &busy);
+        let rooms: Vec<_> = (0..list.items.len()).map(|at| list.room(at)).collect();
+        assert_eq!(rooms, [0.0, ROOM, 0.0]);
+    }
+
+    #[test]
+    fn a_grouped_arabic_reply_keeps_its_quote_and_thread_recipient() {
+        use crate::model::Thread;
+        use iced_test::Simulator;
+        use iced_test::selector::Candidate;
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        let thread = Thread::Card(project.cards[0].id);
+        let chief = &mut project.agents[0];
+        chief.transcript.clear();
+        chief.push(Who::User, "أول رسالة");
+        chief.push(Who::User, "> افتح الملف\n\nراجع الإصدار 42");
+        for entry in &mut chief.transcript {
+            entry.thread = thread;
+        }
+        app.selected = Some(chief.id);
+        app.thread_project = project.key;
+        app.thread = thread;
+        app.chat_rows.height = 800.0;
+        sync(&mut app);
+        assert!(app.chat_rows.texts.holds("راجع الإصدار 42"));
+        let (project, agent) = shown(&app).unwrap();
+        let chat = log(&app, project, agent, "Orchestrator", None, Vec::new());
+        let size = Size::new(crate::layout::CHAT_MIN, 800.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, chat);
+        screen.find("افتح الملف").expect("quote above the reply");
+        screen.find("→ Orchestrator").expect("thread recipient");
+        let mut headers = 0;
+        let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+            if let Candidate::Text { content: "You", .. } = c {
+                headers += 1;
+            }
+            None
+        });
+        assert_eq!(headers, 1);
+    }
+
+    /// Headless: in the demo orchestrator's chat, the lead's report is a card
+    /// set in from the chat's edge, while the orchestrator's own answer lies
+    /// on the chat, and its action bar is hidden until hover or Tab.
+    #[test]
+    fn a_report_renders_as_a_card_apart_from_the_answers() {
+        use iced_test::Simulator;
+        use iced_test::selector::Candidate;
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let chief = &mut app.state.projects[0].agents[0];
+        chief.transcript.clear();
+        chief.push(Who::User, "Add gift cards.");
+        chief.push(Who::Agent, "I have briefed the api lead.");
+        chief.push(Who::From("lead:api".into()), "Endpoints are merged.");
+        chief.push(Who::Agent, "API is done.");
+        chief.push(Who::Agent, "Web is next.");
+        app.selected = Some(chief.id);
+        // Tall enough that every row is built.
+        app.chat_rows.height = 4000.0;
+        sync(&mut app);
+        let (project, agent) = shown(&app).unwrap();
+        let log = log(&app, project, agent, "Orchestrator", None, Vec::new());
+        let size = iced::Size::new(900.0, 4000.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, log);
+        let mut left_of = |wanted: &'static str| {
+            let mut found = Vec::new();
+            let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+                if let Candidate::Text {
+                    content, bounds, ..
+                } = c
+                    && content == wanted
+                {
+                    found.push(bounds.x);
+                }
+                None
+            });
+            found
+        };
+        // The answer and report headers, including the mail recipient.
+        let answer = left_of("Orchestrator");
+        let report = left_of("Team lead · api");
+        assert!(!answer.is_empty() && !report.is_empty());
+        assert!(!left_of("→ Orchestrator").is_empty(), "mail says whom");
+        assert!(
+            report[0] >= answer[0] + sp::S12 - 0.5,
+            "the report is a card, set in: {report:?} vs {answer:?}"
+        );
+        // Grouping: a header over the answer before the report and one over
+        // the two answers after it, which share theirs.
+        assert_eq!(answer.len(), 2, "{answer:?}");
     }
 
     #[test]
@@ -1052,7 +1234,8 @@ mod tests {
         chief.busy = false;
         chief.live.clear();
         chief.push(Who::Agent, "words");
-        let reply = guess(rows_of(chief, 0).last().unwrap());
+        // The reply follows the user's message: a new speaker, with room.
+        let reply = guess(rows_of(chief, 0).last().unwrap()) + ROOM;
         let _ = keep(&mut app);
         assert_eq!(from_end(&app), start + 200.0 - 300.0 + reply);
     }

@@ -2,12 +2,14 @@
 //!
 //! `row` says what the rows are, `window` which of them to build, and `view`
 //! lists them. `message` draws one message, with `text` for its words as
-//! `markdown` reads them, `tools` the steps and folded turns, and `composer` the
-//! box the user writes in. `filter` picks one conversation. This is a
-//! child of `ui`, so it can use its widgets without making them public.
+//! `markdown` reads them, `tools` the steps and folded turns, `hover` its
+//! action bar, and `composer` the box the user writes in. `filter` picks one
+//! conversation. This is a child of `ui`, so it can use its widgets without
+//! making them public.
 
 mod composer;
 mod filter;
+mod hover;
 mod markdown;
 mod message;
 mod row;
