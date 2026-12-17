@@ -14,7 +14,7 @@ use crate::board::MIN_COLUMN;
 use crate::card_design::{self, StepState};
 use crate::card_tools::Outcome;
 use crate::chatlog;
-use crate::icons::{Icon, icon, logo};
+use crate::icons::{Icon, icon, logo, provider_color, provider_mark};
 use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, Hop, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
@@ -3196,7 +3196,7 @@ fn map_view(app: &App, project: &Project, shown: &[usize]) -> MapView {
             mood: mood(agent),
             selected: app.selected == Some(agent.id),
             dim: !shown.contains(&index),
-            mark: Some(map_mark(agent)),
+            mark: Some(agent.spec.provider),
             repo: Some(index),
             moons,
         });
@@ -3211,7 +3211,7 @@ fn map_view(app: &App, project: &Project, shown: &[usize]) -> MapView {
         title: "Orchestrator".to_owned(),
         state: state_word(agent),
         info: words::model(&agent.spec),
-        mark: Some(map_mark(agent)),
+        mark: Some(agent.spec.provider),
         mood: mood(agent),
         selected: app.selected == Some(agent.id),
         dim: false,
@@ -3841,21 +3841,6 @@ fn spinner<'a>(app: &App, color: Color) -> El<'a> {
     crate::ambient::animate(ring, live)
 }
 
-/// The coloured initial of a tool, in place of its logo.
-fn tool_mark<'a>(provider: Provider, size: f32) -> El<'a> {
-    let tint = provider_color(provider);
-    container(
-        text(words::initial(provider))
-            .size(size * 0.65)
-            .font(bold())
-            .color(INK),
-    )
-    .center_x(size)
-    .center_y(size)
-    .style(panel(tint, tint, size * 0.28))
-    .into()
-}
-
 /// The words on a model chip. A long unknown id is cut, so the chip stays on
 /// its card; the hover shows it whole.
 fn chip_label(spec: &ModelSpec) -> String {
@@ -3867,25 +3852,17 @@ fn chip_label(spec: &ModelSpec) -> String {
     label
 }
 
-/// A model as shown everywhere: its tool's initial and its short name. The
+/// A model as shown everywhere: its tool's mark and its short name. The
 /// full name is on hover.
 fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
     let name = text(chip_label(spec))
         .size(size)
         .color(TEXT)
         .wrapping(text::Wrapping::None);
-    let chip = row![tool_mark(spec.provider, size + 3.0), name]
+    let chip = row![provider_mark(spec.provider, size + 3.0), name]
         .spacing(size * 0.45)
         .align_y(Center);
     tip(chip, words::full_model(spec))
-}
-
-/// The tool badge on a map circle.
-fn map_mark(agent: &Agent) -> (&'static str, Color) {
-    (
-        words::initial(agent.spec.provider),
-        provider_color(agent.spec.provider),
-    )
 }
 
 /// A small boxed chip with the model an agent runs on, for cards.
@@ -3907,14 +3884,6 @@ fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
 /// The colour of the tool an agent runs on.
 fn tool_color(agent: Option<&Agent>) -> Color {
     agent.map_or(MUTED, |a| provider_color(a.spec.provider))
-}
-
-fn provider_color(provider: Provider) -> Color {
-    match provider {
-        Provider::Claude => CLAUDE,
-        Provider::Codex => TEXT,
-        Provider::Gemini => BLUE,
-    }
 }
 
 /// Time, turns and tokens of a task, in one small line. Empty for a task
@@ -7195,7 +7164,7 @@ fn model_picker<'a>(
         models = models.push(
             container(
                 row![
-                    tool_mark(*provider, 18.0),
+                    provider_mark(*provider, 18.0),
                     text(words::tool(*provider))
                         .size(text_size::LABEL)
                         .font(bold()),

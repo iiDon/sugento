@@ -19,8 +19,8 @@ use iced::widget::{
 };
 use iced::{Background, Border, Center, Color, Element, Fill, Font, Padding, Task, Theme};
 
-use crate::icons::{Icon, icon};
-use crate::model::{AgentId, Card, Kind, Project, Role};
+use crate::icons::{Icon, icon, provider_mark};
+use crate::model::{AgentId, Card, Kind, Project, Provider, Role};
 use crate::shortcuts::{Shortcut, modifier};
 use crate::style::{
     CARD, GREEN, LINE, MUTED, ORANGE, RED, SHADE, TEXT, TEXT_2, VIOLET, icon_size, input, line,
@@ -131,6 +131,8 @@ pub struct Item {
     pub title: String,
     /// Shown after the title, quieter: the number, the repo, the project.
     pub detail: String,
+    /// The tool an agent runs on: its mark goes before the detail.
+    pub tool: Option<Provider>,
     /// What Enter does.
     pub hint: &'static str,
     /// An issue or pull request number the search finds too.
@@ -496,6 +498,7 @@ pub fn items(app: &App) -> Vec<Item> {
             tint: RED,
             title: "Go to the next thing that needs you".to_owned(),
             detail: need_words(waiting),
+            tool: None,
             hint: "Go there",
             number: None,
             key: Some("J"),
@@ -534,6 +537,7 @@ pub fn items(app: &App) -> Vec<Item> {
                     tint: ORANGE,
                     title: format!("Retry: {}", card.title),
                     detail: state.text(crate::resume::local_offset()),
+                    tool: None,
                     hint: "Try again",
                     number: item.number,
                     key: None,
@@ -554,6 +558,7 @@ pub fn items(app: &App) -> Vec<Item> {
             tint: VIOLET,
             title: project.name.clone(),
             detail: repos.join(", "),
+            tool: None,
             hint: "Open project",
             number: None,
             key: None,
@@ -579,6 +584,7 @@ pub fn items(app: &App) -> Vec<Item> {
                 } else {
                     format!("{model} \u{b7} {}", project.name)
                 },
+                tool: Some(agent.spec.provider),
                 hint,
                 number: None,
                 key: None,
@@ -594,6 +600,7 @@ pub fn items(app: &App) -> Vec<Item> {
                 tint: MUTED,
                 title: format!("Settings: {name}"),
                 detail: (*about).to_owned(),
+                tool: None,
                 hint: "Open in settings",
                 number: None,
                 key: None,
@@ -651,6 +658,7 @@ fn card_item(project: &Project, card: &crate::model::Card, elsewhere: Option<&st
         tint,
         title: card.title.clone(),
         detail,
+        tool: None,
         hint: "Open task",
         number,
         key: None,
@@ -668,6 +676,7 @@ fn actions(app: &App, out: &mut Vec<Item>) {
             tint: TEXT_2,
             title: title.to_owned(),
             detail: String::new(),
+            tool: None,
             hint,
             number: None,
             key,
@@ -986,15 +995,21 @@ fn result<'a>(palette: &'a Palette, at: usize, item: &'a Item) -> Element<'a, Me
         .center_x(sp::S28)
         .center_y(sp::S28)
         .style(wash(item.tint, 0.14, radius::SM));
-    let words = row![
-        title(&palette.query, &item.title),
-        text(&item.detail)
-            .size(text_size::CAPTION)
-            .color(MUTED)
-            .wrapping(Wrapping::None),
-    ]
-    .spacing(sp::S10)
-    .align_y(Center);
+    let detail = text(&item.detail)
+        .size(text_size::CAPTION)
+        .color(MUTED)
+        .wrapping(Wrapping::None);
+    // An agent's model comes with its tool's mark, as on cards and chats.
+    let detail: Element<'a, Message> = match item.tool {
+        Some(tool) => row![provider_mark(tool, text_size::CAPTION + 3.0), detail]
+            .spacing(sp::S6)
+            .align_y(Center)
+            .into(),
+        None => detail.into(),
+    };
+    let words = row![title(&palette.query, &item.title), detail]
+        .spacing(sp::S10)
+        .align_y(Center);
     // The picked row says what Enter does; the others show their own key.
     let end: Element<'a, Message> = if picked {
         row![
@@ -1112,6 +1127,7 @@ mod tests {
             tint: MUTED,
             title: title.to_owned(),
             detail: String::new(),
+            tool: None,
             hint: "Open",
             number,
             key: None,

@@ -13,7 +13,16 @@ use crate::model::{
     Agent, Card, Kind, ModelSpec, PrInfo, Project, Provider, Repo, Role, State, Who, now,
 };
 
+/// The model of the demo's mobile team.
+const CODEX: &str = "codex:gpt-6.2";
+
+/// A Claude model by name, or another tool's as `codex:gpt-6.2`.
 pub(crate) fn spec(model: &str) -> ModelSpec {
+    if model.contains(':')
+        && let Some(spec) = ModelSpec::parse(model)
+    {
+        return spec;
+    }
     ModelSpec {
         provider: Provider::Claude,
         model: model.to_owned(),
@@ -158,7 +167,8 @@ fn add_states(project: &mut Project) {
                 repo,
                 card: card_id,
             },
-            spec("sonnet"),
+            // One of them on Codex, so the board shows its mark too.
+            spec(if index == 2 { CODEX } else { "sonnet" }),
             PathBuf::new(),
         );
         match index {
@@ -504,7 +514,8 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             id,
             format!("lead:{name}"),
             Role::Lead { repo: index },
-            spec("fable"),
+            // The mobile team runs on Codex, so the demo shows more than one tool.
+            spec(if index == 2 { CODEX } else { "fable" }),
             PathBuf::new(),
         );
         lead.busy = index == 2;
@@ -581,7 +592,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             "Running npm test",
             0,
             18,
-            "sonnet",
+            CODEX,
         ),
         (
             2,
@@ -601,7 +612,7 @@ I have briefed all three leads. They are opening the GitHub issues now.",
             "Changes requested",
             331,
             22,
-            "haiku",
+            CODEX,
         ),
     ];
     for (repo, title, branch, column, label, pr, minutes, model) in cards {

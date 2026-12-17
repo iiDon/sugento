@@ -34,8 +34,8 @@ pub fn tool(provider: Provider) -> &'static str {
     }
 }
 
-/// The initial that stands for a tool. The companies' logos may only be
-/// used with their permission, so the app shows these instead.
+/// The initial that stands for a tool whose company allows its logo only
+/// with approval first (Anthropic, Google). See `icons::brand`.
 pub fn initial(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "C",
