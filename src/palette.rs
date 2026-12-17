@@ -706,7 +706,9 @@ fn actions(app: &App, out: &mut Vec<Item>) {
             Some("2"),
             "Show",
         );
-        let (map, chat, list) = (state.show_map, state.chat_open, state.sidebar_open);
+        let map = state.show_map;
+        let chat = state.chat_open && !app.is_rail(Side::Right);
+        let list = state.sidebar_open && !app.is_rail(Side::Left);
         let flip = |on: bool, what: &str| format!("{} {what}", if on { "Hide" } else { "Show" });
         add(Act::Map, Icon::Map, &flip(map, "the map"), None, "Switch");
         // Fit uses measurements taken while laying out the boards.
@@ -836,6 +838,12 @@ pub fn messages(app: &App, go: Go) -> Vec<Message> {
                 Act::Map => Message::ToggleMap,
                 Act::Fit => Message::FitBoard,
                 Act::Refresh => Message::RefreshAll,
+                Act::Chat if app.state.chat_open && app.is_rail(Side::Right) => {
+                    Message::Peek(Side::Right)
+                }
+                Act::Sidebar if app.state.sidebar_open && app.is_rail(Side::Left) => {
+                    Message::Peek(Side::Left)
+                }
                 Act::Chat => Message::TogglePane(Side::Right),
                 Act::Sidebar => Message::TogglePane(Side::Left),
                 Act::Keys => Message::Help,

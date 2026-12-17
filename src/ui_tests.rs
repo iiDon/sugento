@@ -5133,6 +5133,26 @@ fn a_rail_opens_when_clicked_and_folds_back_from_the_bar() {
 }
 
 #[test]
+fn the_palette_opens_either_rail_and_folds_it_back() {
+    use crate::Side;
+    use crate::palette::Msg;
+    use crate::shortcuts::Shortcut;
+
+    let (mut app, _) = sized_app(1100.0, 700.0);
+    for (side, pane) in [(Side::Left, "the project list"), (Side::Right, "the chat")] {
+        for action in ["Show", "Hide"] {
+            assert_eq!(app.is_rail(side), action == "Show");
+            let _ = app.update(Message::Shortcut(Shortcut::Palette));
+            let _ = app.update(Message::Palette(Msg::Query(format!("{action} {pane}"))));
+            let _ = app.update(Message::Palette(Msg::Run(None)));
+            assert!(!app.palette.open);
+            assert_eq!(app.is_rail(side), action == "Hide");
+            assert!(app.state.sidebar_open && app.state.chat_open);
+        }
+    }
+}
+
+#[test]
 fn folding_waits_for_spare_room_before_reopening() {
     use crate::layout::{CHAT_MIN, GRIP, KEEP_COLUMNS, Pane, RAIL, SIDEBAR_MIN, room_for};
     let chat = room_for(KEEP_COLUMNS) + CHAT_MIN + GRIP;
