@@ -2044,8 +2044,12 @@ impl App {
 
     /// The length the bar of a card shows now, in percent.
     pub fn bar(&self, card: &Card) -> f32 {
-        let goal = f32::from(card.design.progress.unwrap_or(0));
-        self.bars.get(&card.id).copied().unwrap_or(goal)
+        // Only explicit percentages animate. Read steps for the open popup,
+        // without scanning every card's plan on each frame.
+        match card.design.progress {
+            Some(goal) => self.bars.get(&card.id).copied().unwrap_or(f32::from(goal)),
+            None => f32::from(card_design::percent(&card.design).unwrap_or(0)),
+        }
     }
 
     /// How far the pop of a step just ticked done has run: 0 at the start,

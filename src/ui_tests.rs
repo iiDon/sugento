@@ -5883,6 +5883,15 @@ fn live_board() -> App {
     app
 }
 
+#[test]
+fn the_popup_bar_fills_to_the_share_of_finished_steps() {
+    let mut app = live_board();
+    let mut card = card_named(&app, "Show balance in the header").clone();
+    app.bars.insert(card.id, 90.0);
+    card.design.progress = None;
+    assert_eq!(app.bar(&card), 40.0);
+}
+
 /// Pictures for the pull request, only when SUGENTO_EVIDENCE names a folder:
 /// the board after real stream lines arrived.
 #[test]
