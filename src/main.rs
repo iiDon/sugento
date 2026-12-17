@@ -7928,7 +7928,7 @@ impl App {
         };
         let (repo, worker, issue) = (card.repo, card.worker, card.issue.unwrap_or_default());
         let lead = project.lead_of(repo).map(|a| a.id);
-        match queue::attempt_failed(project, card_id) {
+        match queue::attempt_failed(project, card_id, why) {
             Some(queue::Failure::Retry { tries }) => {
                 if let Some(lead) = lead {
                     let text = format!(
@@ -7942,7 +7942,7 @@ impl App {
             Some(queue::Failure::Broken) => {
                 if let Some(agent) = project.agent_mut(worker) {
                     agent.error = format!(
-                        "This task failed {} times, so it is not tried again. Press Retry to try once more.",
+                        "This task failed {} times, so it is not tried again. Last reason: {why}. Press Retry to try once more.",
                         queue::MAX_FAILURES
                     );
                 }
@@ -10347,6 +10347,16 @@ pub(crate) mod tests {
         let worker = project.agent(project.cards[0].worker).unwrap();
         let state = status::of_card(project, &project.cards[0]);
         assert!(worker.error.contains("failed 3 times"));
+        // The card says why, also after a restart: the reason is saved.
+        assert!(
+            worker
+                .error
+                .contains("Last reason: Could not make its folder: no.")
+        );
+        assert_eq!(
+            project.queue[0].last_failure,
+            "Could not make its folder: no"
+        );
         assert_eq!(state.attention(), Some(status::Attention::Problem));
         let _ = app.on_worktree(0, last, Err("again".to_owned()));
         assert_eq!(breaker_mail(&app), 1);
@@ -10619,11 +10629,11 @@ pub(crate) mod tests {
         assert_eq!(queue::silent_exits(project, 0, 100), [card]);
         resume::user_stopped(project.agent_mut(worker).unwrap());
         assert!(queue::silent_exits(project, 0, 100).is_empty());
-        assert_eq!(queue::attempt_failed(project, card), None);
+        assert_eq!(queue::attempt_failed(project, card, "silent"), None);
         assert_eq!(project.queue[0].failed, 0);
         resume::user_wrote(project.agent_mut(worker).unwrap());
         assert_eq!(
-            queue::attempt_failed(project, card),
+            queue::attempt_failed(project, card, "silent"),
             Some(queue::Failure::Retry { tries: 1 })
         );
         // The old attempt can no longer finish the task.

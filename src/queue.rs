@@ -27,6 +27,8 @@ pub struct Item {
     pub card: Option<u64>,
     /// Attempts that failed. At `MAX_FAILURES` the breaker is open.
     pub failed: u32,
+    /// Why the last attempt failed, in plain words. Empty when none failed.
+    pub last_failure: String,
     pub merged: bool,
     /// The user cancelled it; it is never started.
     pub cancelled: bool,
@@ -40,13 +42,25 @@ impl Item {
     }
 
     /// It failed too often, so nothing but the user may try it again.
-    fn broken(&self) -> bool {
+    pub fn broken(&self) -> bool {
         self.failed >= MAX_FAILURES && !self.merged && !self.cancelled
+    }
+
+    /// What the board shows for an open breaker: the count and the last reason.
+    pub fn broken_line(&self) -> String {
+        let count = format!("Failed {} times", self.failed);
+        match self.last_failure.trim() {
+            "" => format!("{count}."),
+            why => format!("{count}. Last reason: {why}."),
+        }
     }
 }
 
 /// How many failed attempts open the breaker.
 pub const MAX_FAILURES: u32 = 3;
+
+/// Why an attempt failed when the app closed during its turn.
+pub const RESTART: &str = "its turn was cut when the app closed";
 
 /// How long a silent worker is left alone, as a poll that started before it
 /// opened a pull request may still be on its way.
@@ -61,9 +75,10 @@ pub enum Failure {
     Broken,
 }
 
-/// Counts the attempt on this card as failed. None when it is not the active
-/// attempt of an open queued task, or the user stopped its worker.
-pub fn attempt_failed(project: &mut Project, card_id: u64) -> Option<Failure> {
+/// Counts the attempt on this card as failed, for the reason `why`. None when
+/// it is not the active attempt of an open queued task, or the user stopped
+/// its worker.
+pub fn attempt_failed(project: &mut Project, card_id: u64, why: &str) -> Option<Failure> {
     let card = project.cards.iter().find(|c| c.id == card_id)?;
     let stopped = project
         .agent(card.worker)
@@ -76,6 +91,7 @@ pub fn attempt_failed(project: &mut Project, card_id: u64) -> Option<Failure> {
         item.card == Some(card_id) && !item.task.is_empty() && !item.broken() && !item.cancelled
     })?;
     item.failed += 1;
+    item.last_failure = why.trim().to_owned();
     if item.broken() {
         return Some(Failure::Broken);
     }
@@ -97,6 +113,7 @@ pub fn count_restart(project: &mut Project, card_id: u64) -> bool {
     });
     item.is_some_and(|item| {
         item.failed += 1;
+        item.last_failure = RESTART.to_owned();
         item.broken()
     })
 }
@@ -127,15 +144,17 @@ pub fn silent_exits(project: &Project, repo: usize, now: u64) -> Vec<u64> {
 
 /// The refusal for an issue whose breaker is open.
 pub fn broken_note(project: &Project, repo: usize, issue: u64) -> Option<String> {
-    project
+    let item = project
         .queue
         .iter()
-        .any(|item| item.repo == repo && item.issue == issue && item.broken())
-        .then(|| {
-            format!(
-                "Issue #{issue} failed {MAX_FAILURES} times, so nothing new was started. Only the user can try it again."
-            )
-        })
+        .find(|item| item.repo == repo && item.issue == issue && item.broken())?;
+    let last = match item.last_failure.as_str() {
+        "" => String::new(),
+        why => format!(" (last: {why})"),
+    };
+    Some(format!(
+        "Issue #{issue} failed {MAX_FAILURES} times{last}, so nothing new was started. Only the user can try it again."
+    ))
 }
 
 /// Is the breaker open for the task on this card?
@@ -152,6 +171,7 @@ pub fn reopen(project: &mut Project, card_id: u64) {
     for item in &mut project.queue {
         if item.card == Some(card_id) && item.broken() {
             item.failed = 0;
+            item.last_failure.clear();
         }
     }
 }
@@ -445,8 +465,13 @@ pub fn add(project: &mut Project, item: Item) -> Result<(), String> {
         )),
         Some(at) => {
             // Queueing again does not forget the failures.
-            let failed = project.queue[at].failed;
-            project.queue[at] = Item { failed, ..item };
+            let old = &project.queue[at];
+            let (failed, last_failure) = (old.failed, old.last_failure.clone());
+            project.queue[at] = Item {
+                failed,
+                last_failure,
+                ..item
+            };
             Ok(())
         }
         None => {
@@ -860,5 +885,112 @@ mod tests {
         assert_eq!(item.issue, 4);
         assert!(item.waiting());
         assert_eq!(item.failed, 0);
+        assert!(item.last_failure.is_empty());
+    }
+
+    /// A project whose queued task #7 a worker has now. Returns its card.
+    fn attempt() -> (Project, u64) {
+        let mut project = crate::demo::state().projects.remove(0);
+        project.queue.clear();
+        let at = project
+            .cards
+            .iter()
+            .position(|c| project.agent(c.worker).is_some())
+            .unwrap();
+        let card = &mut project.cards[at];
+        card.pr = None;
+        card.done = false;
+        card.finished = Some(false);
+        card.merged = false;
+        card.marks.ended = None;
+        card.issue = Some(7);
+        let (id, repo, worker) = (card.id, card.repo, card.worker);
+        project.agent_mut(worker).unwrap().stopped_by_user = false;
+        project.queue.push(Item {
+            repo,
+            issue: 7,
+            task: "do it".to_owned(),
+            card: Some(id),
+            ..Item::default()
+        });
+        (project, id)
+    }
+
+    #[test]
+    fn the_third_failure_opens_the_breaker_and_keeps_the_reason() {
+        let (mut project, card) = attempt();
+        let repo = project.queue[0].repo;
+        for (tries, why) in [(1, "first"), (2, "second")] {
+            let failure = attempt_failed(&mut project, card, why);
+            assert_eq!(failure, Some(Failure::Retry { tries }));
+            // Back in the queue; the next start is a new attempt.
+            assert!(project.queue[0].waiting());
+            assert_eq!(project.queue[0].last_failure, why);
+            project.queue[0].card = Some(card);
+        }
+        let failure = attempt_failed(&mut project, card, " the worker ended without a word ");
+        assert_eq!(failure, Some(Failure::Broken));
+        let item = &project.queue[0];
+        // The card stays with the task, so the user sees it.
+        assert_eq!(item.card, Some(card));
+        assert!(broken_card(&project, card));
+        assert_eq!(
+            item.broken_line(),
+            "Failed 3 times. Last reason: the worker ended without a word."
+        );
+        let note = broken_note(&project, repo, 7).unwrap();
+        assert!(note.contains("failed 3 times (last: the worker ended without a word)"));
+        // No fourth count, no new start, and the queue cannot get around it.
+        assert_eq!(attempt_failed(&mut project, card, "again"), None);
+        assert_eq!(project.queue[0].failed, MAX_FAILURES);
+        assert!(ready(&project).is_empty());
+        let again = Item {
+            repo,
+            issue: 7,
+            task: "do it".to_owned(),
+            ..Item::default()
+        };
+        assert_eq!(add(&mut project, again), Err(note));
+    }
+
+    #[test]
+    fn a_user_stop_or_an_old_attempt_is_not_counted() {
+        let (mut project, card) = attempt();
+        let worker = project.cards.iter().find(|c| c.id == card).unwrap().worker;
+        crate::resume::user_stopped(project.agent_mut(worker).unwrap());
+        assert_eq!(attempt_failed(&mut project, card, "stopped"), None);
+        crate::resume::user_wrote(project.agent_mut(worker).unwrap());
+        // A newer attempt has the task: the old card no longer counts.
+        project.queue[0].card = Some(card + 1_000);
+        assert_eq!(attempt_failed(&mut project, card, "late"), None);
+        assert_eq!(project.queue[0].failed, 0);
+        assert!(project.queue[0].last_failure.is_empty());
+    }
+
+    #[test]
+    fn only_the_user_closes_the_breaker() {
+        let (mut project, card) = attempt();
+        let repo = project.queue[0].repo;
+        for _ in 0..MAX_FAILURES {
+            project.queue[0].card = Some(card);
+            attempt_failed(&mut project, card, "no folder");
+        }
+        assert!(project.queue[0].broken());
+        reopen(&mut project, card);
+        let item = &project.queue[0];
+        assert_eq!((item.failed, item.last_failure.as_str()), (0, ""));
+        assert!(broken_note(&project, repo, 7).is_none());
+    }
+
+    #[test]
+    fn turns_cut_by_restarts_count_and_say_so() {
+        let (mut project, card) = attempt();
+        assert!(!count_restart(&mut project, card));
+        assert!(!count_restart(&mut project, card));
+        assert!(count_restart(&mut project, card));
+        assert_eq!(project.queue[0].last_failure, RESTART);
+        // Open now: it is not counted again.
+        assert!(!count_restart(&mut project, card));
+        assert_eq!(project.queue[0].failed, MAX_FAILURES);
     }
 }

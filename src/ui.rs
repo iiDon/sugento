@@ -2711,6 +2711,8 @@ fn queue_box<'a>(project: &'a Project) -> El<'a> {
                 .then(|| crate::queue::blocked(project, item))
                 .flatten();
             let (name, color, note) = match why {
+                // The breaker is open: only the user can try it again.
+                None if item.broken() => ("Needs you", RED, item.broken_line()),
                 Some(why) => ("Blocked", RED, format!("Blocked: {why}")),
                 None if item.waiting() && !after.is_empty() => {
                     (name, color, format!("after {}", after.join(", ")))
