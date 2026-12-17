@@ -290,6 +290,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     let hint_ghost: Option<&'a str> = suggestion_for(app, agent);
     // Stop and Send sit inside the box.
     let editor = iced::widget::text_editor(&app.editor)
+        .id(crate::focus::COMPOSER)
         .placeholder(match (question::pending(agent), hint_ghost) {
             (Some(_), _) => "Type your answer…",
             (None, Some(words)) => words,

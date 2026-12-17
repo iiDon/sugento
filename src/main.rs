@@ -4230,22 +4230,13 @@ impl App {
                 }
             }
             Message::PasteKey => match paste::clipboard_image() {
-                Some(image) => {
-                    if self.images.len() < paste::MAX_IMAGES {
-                        self.images.push(image);
-                    } else {
-                        self.notice = Some(format!(
-                            "A message can carry {} images at most.",
-                            paste::MAX_IMAGES
-                        ));
-                    }
-                    Task::none()
-                }
+                Some(image) => self.paste_image(image),
                 None => iced::clipboard::read().map(Message::PasteText),
             },
             Message::PasteText(Some(text)) => {
                 use iced::widget::text_editor::{Action, Edit};
-                self.update(Message::Edit(Action::Edit(Edit::Paste(text.into()))))
+                let edit = self.update(Message::Edit(Action::Edit(Edit::Paste(text.into()))));
+                Task::batch([focus::composer(), edit])
             }
             Message::PasteText(None) => Task::none(),
             Message::OpenImage(path) => {
@@ -4304,8 +4295,8 @@ impl App {
                 ui::chat::follow(self)
             }
             Message::Chat(event) => ui::chat::update(self, event),
-            Message::Send => self.send(),
-            Message::Hold => self.hold(),
+            Message::Send => Task::batch([focus::composer(), self.send()]),
+            Message::Hold => Task::batch([focus::composer(), self.hold()]),
             Message::Held(id, held, act) => self.held(id, held, act),
             Message::Answer(id, text) => self.answer(id, &text),
             Message::Choose(id, question, button) => self.choose(id, question, button),
@@ -5146,6 +5137,18 @@ impl App {
         let project = self.state.projects.get(self.state.current?)?;
         let agent = project.agent(self.selected?)?;
         agent.busy.then_some(agent.id)
+    }
+
+    fn paste_image(&mut self, image: paste::PastedImage) -> Task<Message> {
+        if self.images.len() < paste::MAX_IMAGES {
+            self.images.push(image);
+        } else {
+            self.notice = Some(format!(
+                "A message can carry {} images at most.",
+                paste::MAX_IMAGES
+            ));
+        }
+        focus::composer()
     }
 
     /// The user wrote to the picked agent.
