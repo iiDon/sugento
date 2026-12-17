@@ -274,6 +274,38 @@ fn the_who_may_call_table() {
     }
 }
 
+#[test]
+fn listed_arguments_match_the_role_and_required_keys_exist() {
+    for role in [
+        Role::Chief,
+        Role::Lead { repo: 0 },
+        Role::Worker { repo: 0, card: 1 },
+    ] {
+        let worker = matches!(role, Role::Worker { .. });
+        for entry in listed(&role) {
+            let tool = Tool::named(entry["name"].as_str().unwrap()).unwrap();
+            let schema = &entry["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            let props = schema["properties"].as_object().unwrap();
+            let required = schema["required"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for key in required {
+                assert!(props.contains_key(key.as_str().unwrap()), "{entry}");
+            }
+            let full = tool.listing();
+            if full["inputSchema"]["properties"].get("card").is_some() {
+                assert_eq!(props.contains_key("card"), !worker);
+                assert_eq!(required.iter().any(|key| key == "card"), !worker);
+            }
+            if tool == Tool::Send {
+                assert_eq!(props.contains_key("now"), !worker);
+            }
+        }
+    }
+}
+
 /// An app with the demo project and a server that is not served: calls are
 /// handed to the app directly. The turns' tasks are dropped, so no real tool
 /// is started.
@@ -535,6 +567,40 @@ fn report_done_finishes_the_card_once() {
 }
 
 #[test]
+fn failed_report_done_wakes_the_lead_and_preserves_the_attempt_like_a_block_report() {
+    let (mut app, folder) = app("failed-report");
+    let (lead, worker, card) = team(&mut app);
+    let project = &mut app.state.projects[0];
+    project.queue = vec![crate::queue::Item {
+        card: Some(card),
+        task: "try it".into(),
+        failed: 2,
+        ..Default::default()
+    }];
+    project.cards.iter_mut().find(|c| c.id == card).unwrap().pr = None;
+    let token = start(&mut app, worker);
+    let report = json!({"outcome": "failed", "did": "blocked-4711"});
+    tool(&mut app, &token, "1", Tool::ReportDone, report).unwrap();
+    let turn = &app.turns[&(0, worker)];
+    assert!(matches!(
+        turn.used.last(),
+        Some(Action::Report { text }) if text == "failed: blocked-4711"
+    ));
+    assert!(
+        app.turns[&(0, lead)]
+            .prompt
+            .contains("failed: blocked-4711")
+    );
+    assert!(!done(&app, card));
+    // Explicit reports retain the work. Only an unfinished execution
+    // failure counts toward the breaker, even if the process then dies.
+    let project = &mut app.state.projects[0];
+    assert_eq!(crate::queue::attempt_failed(project, card, "exit"), None);
+    assert_eq!(project.queue[0].failed, 2);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn a_lead_ends_moves_and_reopens_a_card_through_tools() {
     let (mut app, folder) = app("cards");
     let (lead, worker, card) = team(&mut app);
@@ -706,6 +772,11 @@ fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
     let cards = &app.state.projects[0].cards;
     let mine = cards.iter().find(|c| c.id == card).unwrap();
     assert_eq!(mine.design.status_line, "Writing tests");
+    let clear = json!({"text": ""});
+    tool(&mut app, &token, "7", Tool::SetStatusLine, clear).unwrap();
+    let cards = &app.state.projects[0].cards;
+    let mine = cards.iter().find(|c| c.id == card).unwrap();
+    assert!(mine.design.status_line.is_empty());
     // Showing steps is no last word.
     end(&mut app, worker, "");
     assert!(app.state.projects[0].agent(worker).unwrap().silent);

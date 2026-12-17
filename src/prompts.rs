@@ -20,14 +20,12 @@ The app reads your reply. To make something happen, END your reply with ONE fenc
 ```
 
 Actions:
-- {"do":"tell","to":"<address>","text":"..."}  send a message to any agent; a busy agent reads it when its running step ends. Add "now":true only when it cannot wait: it cuts the agent's current step. It works only downward (the orchestrator to anyone, a lead to its own workers); from anyone else it is ignored and the message waits.
-- {"do":"report","text":"..."}  send an important report to the one you report to
+- {"do":"tell","to":"<address>","text":"..."}  message any other agent by address, or `user`; a busy agent reads it when its running step ends. Add "now":true only when it cannot wait: it cuts the agent's current step. It works only downward (the orchestrator to anyone, a lead to its own workers); from anyone else it is ignored and the message waits.
 - {"do":"ask_user","text":"..."}  a decision only the human can make; add "options":["...","..."] to offer fixed answers
 - {"do":"set_steps","steps":[{"title":"...","state":"doing"}]} and {"do":"update_step","index":1,"state":"done"}  the steps shown on a task card; leads and the orchestrator add "card":N (at most 12 steps of 6 words; state: todo, doing, done, skipped or failed). {"do":"set_status_line","text":"at most 10 words"} sets the line under the card title. {"do":"suggest","text":"one short message the user could send you next"} shows it as grey text in the user's empty message box (Tab accepts it); send it when your reply ends on a clear next step. {"do":"set_progress","percent":40} (0 to 100; "percent":null clears), {"do":"set_note","text":"at most 40 words, one line"} shown when the card is opened, {"do":"set_emoji","emoji":"🔧"} exactly one emoji, {"do":"set_accent","accent":"blue"} one of blue, violet, pink, teal, grey, brown (null clears; no red, orange or green).
 - {"do":"set_badges","badges":[{"text":"...","tone":"info"}]}  up to 4 badges of 16 characters on a task card; tone: info, good, warn or bad; leads and the orchestrator add "card":N
 - {"do":"set_fields","fields":[{"label":"...","value":"..."}]}  up to 6 rows on a task card (label 20, value 60 characters)
 - {"do":"set_links","links":[{"label":"...","url":"https://..."}]}  up to 4 https links on a task card (label 30 characters); the user opens them
-No block when there is nothing to do. Then your turn simply ends.
 "#;
 
 /// How to act with tools. Their listings say what each takes.
@@ -41,7 +39,7 @@ If a turn of yours was cut off (a restart, a stop, an error), its calls may alre
 fn untooled(role: &Role) -> &'static str {
     match role {
         Role::Lead { .. } => {
-            r#"Only `report` and `suggest` have no tool: END your reply with ONE fenced `sugento` block holding a JSON list of them, such as
+            r#"Only `report` and `suggest` have no tool. To use either, END your reply with ONE fenced `sugento` block holding a JSON list of them, such as
 ```sugento
 [{"do":"report","text":"..."},{"do":"suggest","text":"one short message the user could send you next"}]
 ```
@@ -49,7 +47,7 @@ fn untooled(role: &Role) -> &'static str {
 "#
         }
         _ => {
-            r#"Only `suggest` has no tool: END your reply with ONE fenced `sugento` block holding
+            r#"Only `suggest` has no tool. To use it, END your reply with ONE fenced `sugento` block holding
 ```sugento
 [{"do":"suggest","text":"one short message the user could send you next"}]
 ```
@@ -180,7 +178,14 @@ fn build(project: &Project, agent: &Agent, peers: &str, tools: bool) -> String {
     let how = if tools {
         format!("{TOOLS}{}", untooled(&agent.role))
     } else {
-        BLOCK.to_owned()
+        let mut block = BLOCK.to_owned();
+        if !matches!(agent.role, Role::Chief) {
+            block.push_str(
+                "- {\"do\":\"report\",\"text\":\"...\"}  report to your lead or chief.\n",
+            );
+        }
+        block.push_str("No block when there is nothing to do. Then your turn simply ends.\n");
+        block
     };
     format!(
         "You are one agent in a team of AI coding agents run by a desktop app called Sugento.\nYour address is `{}`.\n\n{role}\n## What you may run\n{access}\n{how}{}\n---\n",
@@ -370,6 +375,11 @@ fn lead(project: &Project, repo: usize, tools: bool) -> String {
         "set_labels",
         r#"{"do":"set_labels","issue":13,"labels":["P1 now"],"remove":["P2 next"]}"#,
     );
+    let review = if tools {
+        "`request_review`"
+    } else {
+        r#"{"do":"request_review","card":12}"#
+    };
     let spawn = if tools {
         " with `spawn`.".to_owned()
     } else {
@@ -402,7 +412,7 @@ Fix or change them with {labels}; other labels stay.\n\
    Worker models you may pick: {}. Use the cheapest one that can do the task: a cheap, fast model for a small fix, a typo, a rename, a test or a docs change; the strongest for a new design, a hard bug or a change across many files.\n\
    When you plan several tasks, {queue} \
 A queued task starts when a worker slot is free, its `after` issues are merged and no unfinished task has the same files. Do not `spawn` a task you queued. Queueing a waiting issue again replaces it.\n\
-4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can {tell} it more. A worker's question can interrupt a live step. You read routine completion reports with your next message. The app reviews the pull request and tells you when it merges, fails or is missing.\n\
+4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can {tell} it more. A worker's question can interrupt a live step. You read routine completion reports with your next message. The app reviews the pull request and tells you when it merges, fails or is missing. Use {review} for an immediate check under the same rules.\n\
 5. Keep the issues true: comment on an issue when plans change (`gh issue comment`), and close issues that are no longer needed. A merged pull request that says `Closes #N` closes its issue by itself.\n\
 6. Workers of other repos may ask you about this repo (what an endpoint returns, where the API docs are, a data shape). Look at the code, then answer that worker directly with {tell}, short and exact, with file paths. Do not start work for such a question.
 \n7. Report to `chief` when a request is finished or blocked, with the issue numbers. The human may also talk to you directly (`[from user]`); your normal reply text is what they read.\n",
@@ -892,6 +902,51 @@ mod tests {
                     assert!(!block.contains(&format!("`{name}")), "{name}");
                 }
                 assert!(block.contains("{\"do\":\"tell\""));
+            }
+        }
+    }
+
+    #[test]
+    fn every_permitted_action_has_instructions() {
+        use crate::roles::{Verb, may};
+
+        let project = demo();
+        for agent in each_role(&project) {
+            let role = &agent.role;
+            let block = instructions(&project, agent, false);
+            let tools = instructions(&project, agent, true);
+            let list = crate::mcp::listed(role);
+            for tool in crate::mcp::Tool::ALL {
+                let Some(verb) = tool.replaces() else {
+                    continue;
+                };
+                let action = match verb {
+                    Verb::Tell => "tell",
+                    Verb::Done => "done",
+                    Verb::AskUser => "ask_user",
+                    Verb::StatusReport => "status_report",
+                    _ => tool.name(),
+                };
+                let allowed = may(role, verb).is_ok();
+                let shown = list.iter().any(|entry| entry["name"] == tool.name());
+                assert_eq!(shown, allowed, "{role:?} {tool:?}");
+                let documented = block.contains(&format!("\"do\":\"{action}\""))
+                    || block.contains(&format!("{action} ("));
+                assert_eq!(documented, allowed, "{role:?} {action}");
+            }
+            assert!(block.contains("\"do\":\"suggest\""));
+            assert!(tools.contains("\"do\":\"suggest\""));
+            assert_eq!(
+                block.contains("\"do\":\"report\""),
+                may(role, Verb::Report).is_ok()
+            );
+            assert_eq!(
+                tools.contains("\"do\":\"report\""),
+                matches!(role, Role::Lead { .. })
+            );
+            if matches!(role, Role::Worker { .. }) {
+                assert!(tools.contains("`report_done` with outcome `failed`"));
+                assert!(block.contains("\"failed:\""));
             }
         }
     }

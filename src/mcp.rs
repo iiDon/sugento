@@ -618,7 +618,7 @@ impl Tool {
                 json!([]),
             ),
             Tool::Send => (
-                "Message an agent by address, or `user`. A busy agent reads it when its current step ends.",
+                "Message any other agent by address, or `user`. A busy agent reads it when its current step ends.",
                 json!({"to": {"type": "string"}, "text": {"type": "string"}, "now": {"type": "boolean", "description": "Only if it cannot wait: cuts the agent's current step. Works from the orchestrator, and from a lead to its own workers."}}),
                 json!(["to", "text"]),
             ),
@@ -690,7 +690,7 @@ impl Tool {
                 json!(["title", "task"]),
             ),
             Tool::Queue => (
-                "Plan a task; the app starts it when it may. Refused when the issue already has a worker or a queued task.",
+                "Queue a task or replace a waiting one. Refused if the issue already has a worker.",
                 json!({
                     "title": {"type": "string"},
                     "task": {"type": "string", "description": "Self-contained instructions."},
@@ -922,14 +922,16 @@ impl Tool {
         ) {
             // Read exactly as in the block, so the two cannot drift apart.
             let mut call = given.clone();
-            // The four look tools keep `null` and empty text: they are how
-            // a part is cleared, and a missing key must stay an error.
+            // Empty text clears the status line. The four look tools also
+            // use empty text or null to clear a value.
             let look = matches!(
                 self,
                 Tool::SetProgress | Tool::SetNote | Tool::SetEmoji | Tool::SetAccent
             );
             if !look {
-                call.retain(|_, value| !value.is_null() && value.as_str() != Some(""));
+                call.retain(|_, value| {
+                    !value.is_null() && (self == Tool::SetStatusLine || value.as_str() != Some(""))
+                });
             }
             // `set_status` is the block's `status_report`.
             let verb = if self == Tool::SetStatus {
@@ -1363,12 +1365,18 @@ pub fn listed(role: &Role) -> Vec<Value> {
         .filter(|tool| tool.may(role).is_ok())
         .map(|tool| {
             let mut listing = tool.listing();
-            if matches!(role, Role::Worker { .. })
-                && let Some(properties) = listing["inputSchema"]["properties"].as_object_mut()
-            {
+            let schema = &mut listing["inputSchema"];
+            if matches!(role, Role::Worker { .. }) {
+                let properties = schema["properties"].as_object_mut().unwrap();
                 properties.remove("card");
                 if tool == Tool::Send {
                     properties.remove("now");
+                }
+            } else if schema["properties"].get("card").is_some() {
+                // Only a worker has an implicit card (card_design::card_for).
+                let required = schema["required"].as_array_mut().unwrap();
+                if !required.iter().any(|key| key == "card") {
+                    required.push(json!("card"));
                 }
             }
             listing
