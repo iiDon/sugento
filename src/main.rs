@@ -6924,7 +6924,7 @@ impl App {
             }
             HeldAct::Edit => {
                 if !self.input.trim().is_empty() || !self.images.is_empty() {
-                    self.notice = Some("Send or clear what you typed first.".to_owned());
+                    self.notice = Some(words::EDIT_BOX_BUSY.to_owned());
                     return Task::none();
                 }
                 match agent.unhold(held) {
@@ -6937,7 +6937,7 @@ impl App {
                             .filter_map(|path| paste::load_saved(path, folder.as_deref()?))
                             .collect();
                         if self.images.len() < card.images.len() {
-                            self.notice = Some("Some images could not be found again.".to_owned());
+                            self.notice = Some(words::EDIT_IMAGES_GONE.to_owned());
                         }
                         let task = self.update(Message::Input(card.text));
                         self.save();
@@ -7395,22 +7395,32 @@ impl App {
             self.notice = Some(words::EDIT_BOX_BUSY.to_owned());
             return Task::none();
         }
-        // The images come back from their saved files, as for a held message.
+        // The images come back from their saved files, as for a held message,
+        // but as copies: the files still belong to the message in the chat, so
+        // taking an image out of the box must not delete them. Sending saves
+        // them again.
         let folder = store::folder().map(|folder| folder.join("images"));
         self.images = paths
             .iter()
             .filter_map(|path| paste::load_saved(path, folder.as_deref()?))
+            .map(|mut image| {
+                image.saved = None;
+                image
+            })
             .collect();
         if self.images.len() < paths.len() {
             self.notice = Some(words::EDIT_IMAGES_GONE.to_owned());
         }
-        self.quote = quote.zip(self.here()).map(|(words, here)| Quoted {
-            project: here.0,
-            agent: here.1,
-            thread: here.2,
-            words,
-            reply: None,
-        });
+        // A message without a quote leaves a quote waiting in another chat.
+        if let Some((words, here)) = quote.zip(self.here()) {
+            self.quote = Some(Quoted {
+                project: here.0,
+                agent: here.1,
+                thread: here.2,
+                words,
+                reply: None,
+            });
+        }
         let input = self.update(Message::Input(words));
         self.walk = None;
         Task::batch([focus::composer(), input])
