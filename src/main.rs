@@ -3336,6 +3336,8 @@ impl App {
         let task = self.apply(message);
         let changed_project = self.project().map(|p| p.key) != project;
         if changed_project || chat != (self.selected, self.thread) {
+            // Entry ids belong to one chat. Never reuse a pending move in another.
+            self.moving = None;
             self.chat_rows.texts.deselect();
         }
         // A deletion can put a different project at the very same index.
@@ -4331,6 +4333,7 @@ impl App {
                     self.cancel_ask = None;
                 } else if self.moving.is_some() {
                     self.moving = None;
+                    return focus::composer();
                 } else if self.settings.is_some() {
                     self.settings = None;
                 } else if self.page == Page::Plan && self.plan_view.selected.is_some() {
@@ -5030,7 +5033,7 @@ impl App {
                 if self.moving.is_some() {
                     return iced::widget::operation::focus(ui::threads::PICK_ID);
                 }
-                Task::none()
+                focus::composer()
             }
             Message::MoveSearch(query) => {
                 if let Some(pick) = &mut self.moving {
@@ -5046,9 +5049,9 @@ impl App {
                 Task::none()
             }
             Message::MoveHover(at) => {
-                let count = self.move_choices().len();
                 if let Some(pick) = &mut self.moving {
-                    pick.hover(at, count);
+                    // Only rendered rows emit hover. Avoid ranking the whole board again.
+                    pick.picked = at;
                 }
                 Task::none()
             }
@@ -5064,6 +5067,9 @@ impl App {
                 }
             }
             Message::MoveTalk(entry, card) => {
+                if self.moving.as_ref().map(|pick| pick.entry) != Some(entry) {
+                    return Task::none();
+                }
                 self.moving = None;
                 let chief = self.selected;
                 let current = self.state.current;
@@ -5074,7 +5080,7 @@ impl App {
                         Err(why) => self.notice = Some(why),
                     }
                 }
-                Task::none()
+                focus::composer()
             }
             Message::Input(value) => {
                 self.editor = iced::widget::text_editor::Content::with_text(&value);

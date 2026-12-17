@@ -2123,6 +2123,43 @@ fn move_picker_escape_cancels_and_moves_nothing() {
 }
 
 #[test]
+fn move_picker_stays_behind_a_popup_and_drops_stale_moves_on_navigation() {
+    let mut app = chief_app();
+    let (first, _) = two_talks(&mut app);
+    let card = quiet_card(&app);
+    let _ = app.update(Message::MovePick(Some(first)));
+    let _ = app.update(Message::OpenCard(card));
+    assert!(app.popup.is_some());
+    let _ = app.update(Message::Escape);
+    assert!(app.popup.is_none());
+    assert!(app.moving.is_some());
+    let _ = app.update(Message::OpenThread(model::Thread::Card(card)));
+    assert!(app.moving.is_none());
+    let _ = app.update(Message::MoveTalk(first, card));
+    let chief = app.state.projects[0].chief().unwrap();
+    assert_eq!(chief.transcript[0].thread, model::Thread::General);
+}
+
+#[test]
+fn demo_picker_allows_search_but_neither_enter_nor_click_moves() {
+    let mut app = chief_app();
+    many_cards(&mut app, 2);
+    let (first, _) = two_talks(&mut app);
+    app.demo = true;
+    let _ = app.update(Message::MovePick(Some(first)));
+    let _ = app.update(Message::MoveSearch("extra task".into()));
+    let _ = app.update(Message::MoveStep(1));
+    assert_eq!(app.moving.as_ref().unwrap().picked, 1);
+    let card = app.move_choices()[1].id;
+    let _ = app.update(Message::MoveChoose);
+    let _ = app.update(Message::MoveTalk(first, card));
+    assert!(app.moving.is_some());
+    let chief = app.state.projects[0].chief().unwrap();
+    assert_eq!(chief.transcript[0].thread, model::Thread::General);
+    assert_eq!(chief.transcript.len(), 4);
+}
+
+#[test]
 fn move_picker_never_offers_archived_or_finished_cards() {
     let mut app = chief_app();
     many_cards(&mut app, 3);
