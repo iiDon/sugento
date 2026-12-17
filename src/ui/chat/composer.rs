@@ -415,6 +415,14 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     if !app.images.is_empty() {
         writing = writing.push(chips(&app.images));
     }
+    let edge = if can_send {
+        VIOLET.scale_alpha(alpha::BAR)
+    } else {
+        LINE
+    };
+    writing = writing.push(container(editor).max_height(170).clip(true));
+    // Below the editor, so the note coming and going never moves the editor
+    // in the widget tree (it would lose focus on every Ctrl+V).
     if app.adding_images > 0 {
         writing = writing.push(
             text(words::ADDING_IMAGE)
@@ -422,19 +430,10 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
                 .color(MUTED),
         );
     }
-    let edge = if can_send {
-        VIOLET.scale_alpha(alpha::BAR)
-    } else {
-        LINE
-    };
-    let composer = container(
-        writing
-            .push(container(editor).max_height(170).clip(true))
-            .push(buttons),
-    )
-    .width(Fill)
-    .padding(sp::S10)
-    .style(panel(BG, edge, radius::LG));
+    let composer = container(writing.push(buttons))
+        .width(Fill)
+        .padding(sp::S10)
+        .style(panel(BG, edge, radius::LG));
     let picker = mention_picker(app, is_chief);
     let mut all = column![].spacing(sp::S10);
     if !agent.held.is_empty() {
