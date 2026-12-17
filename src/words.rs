@@ -168,6 +168,11 @@ pub const CLOSED: &str = "Ended: its work folder was deleted";
 /// The same, with the way back.
 pub const CLOSED_RETRY: &str = "Ended: its work folder was deleted. Retry starts it again.";
 
+/// The card popup asks once before it removes a card.
+pub const REMOVE_ASK: &str = "Remove this card?";
+/// The same, for a card with an issue: removing the card leaves the issue.
+pub const REMOVE_ASK_ISSUE: &str = "Remove this card? The issue stays on GitHub.";
+
 /// What an agent that waits for nothing is, on the map.
 pub const READY: &str = "ready";
 

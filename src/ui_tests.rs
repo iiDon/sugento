@@ -6983,3 +6983,28 @@ fn a_retry_shows_live_progress_in_place_of_the_problem() {
     assert!(screen.find("Running cargo test").is_ok());
     assert!(screen.find("Testing").is_ok());
 }
+
+#[test]
+fn tab_reaches_a_card_popup_row_and_enter_opens_it() {
+    let mut app = demo_app();
+    let card = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.title == "Rate-limit the redeem endpoint")
+        .expect("the demo card");
+    let (id, pr) = (card.id, card.pr.as_ref().expect("its pull request").number);
+    let _ = app.update(Message::OpenCard(id));
+    app.popup_github = Some("acme/api".to_owned());
+    let wanted = format!("https://github.com/acme/api/pull/{pr}");
+    // Under the popup only its own buttons are stops: the close button, the
+    // status box, then the rows. One of the first few is the pull request.
+    let opened = (1..=6).any(|tabs| {
+        let mut keys = Keys::new(app.view());
+        for _ in 0..tabs {
+            keys.tab(false);
+        }
+        keys.key(Named::Enter);
+        matches!(keys.messages.as_slice(), [Message::Open(url)] if *url == wanted)
+    });
+    assert!(opened, "no Tab stop opened {wanted}");
+}

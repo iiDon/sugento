@@ -1116,6 +1116,9 @@ pub enum Message {
     Review(review::Msg),
     Merged(usize, Result<(), String>),
     DismissCard(u64),
+    /// The card popup's Remove card asks first (`Some`), or the user keeps
+    /// the card after all (`None`).
+    AskRemove(Option<u64>),
     /// The folder of a card to remove was looked at: has it unpushed work?
     RemoveChecked(usize, u64, bool),
     /// The processes in a folder to remove are gone: check it and remove it.
@@ -1312,6 +1315,8 @@ pub struct App {
     pub model_search: String,
     /// The card whose Cancel button was clicked once and waits for a yes.
     pub cancel_ask: Option<u64>,
+    /// The card whose popup asks "Remove this card?".
+    pub remove_ask: Option<u64>,
     /// Worker folders being checked for removal: no reopen meanwhile.
     pub tidying: InUse,
     /// At most one batch in flight per project and repo.
@@ -1516,6 +1521,7 @@ impl App {
             kept_looks: HashMap::new(),
             model_search: String::new(),
             cancel_ask: None,
+            remove_ask: None,
             tidying: Default::default(),
             base_checks: HashMap::new(),
             check_bases: true,
@@ -1586,7 +1592,8 @@ impl App {
         if demo {
             app.watch.write_line(0, "12:31");
         }
-        // For screenshots of the demo: `--popup` opens a card, `--solo` one board,
+        // For screenshots of the demo: `--popup` opens a card (`--remove` with
+        // its Remove card question), `--solo` one board,
         // `--plan` the Plan page.
         // `--ask` opens the chat of a worker with an open question.
         if demo && std::env::args().any(|arg| arg == "--ask") {
@@ -1625,6 +1632,10 @@ impl App {
             let card = app.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
             if let Some(id) = card {
                 let _ = app.update(Message::OpenCard(id));
+                // `--remove` shows its Remove card question.
+                if std::env::args().any(|arg| arg == "--remove") {
+                    app.remove_ask = Some(id);
+                }
             }
         }
         if demo && std::env::args().any(|arg| arg == "--plan") {
@@ -3100,6 +3111,7 @@ impl App {
                     | Message::Input(_)
                     | Message::Focus(_)
                     | Message::OpenCard(_)
+                    | Message::AskRemove(_)
                     | Message::ClosePopup
                     | Message::ChatWith(_)
                     | Message::OpenSettings
@@ -3407,6 +3419,7 @@ impl App {
                         .for_each(|a| a.remove_warned = false);
                 }
                 self.cancel_ask = None;
+                self.remove_ask = None;
                 self.popup = None;
                 self.agent_popup = None;
                 Task::none()
@@ -4750,7 +4763,12 @@ impl App {
                 }
                 Task::batch(tasks)
             }
+            Message::AskRemove(card) => {
+                self.remove_ask = card;
+                Task::none()
+            }
             Message::DismissCard(card_id) => {
+                self.remove_ask = None;
                 let Some(pi) = self.state.current else {
                     return Task::none();
                 };
