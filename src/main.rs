@@ -129,6 +129,15 @@ const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
 /// The time between two frames of a slide: about 60 a second.
 const GLIDE: Duration = ambient::GLIDE;
 
+/// A card's title as its card shows it: its emoji, if it has one, first.
+fn card_title(card: &Card) -> String {
+    if card.design.emoji.is_empty() {
+        card.title.clone()
+    } else {
+        format!("{} {}", card.design.emoji, card.title)
+    }
+}
+
 /// How many fast steps one tick stands for. Only real motion (flying cards,
 /// sliding panes) needs the fast tick; slow motion asks for its own frames
 /// (see `ambient`). A minimised window ticks slowly whatever moves on it.
@@ -632,6 +641,9 @@ pub struct Ghost {
     updated: u64,
     title: String,
     at: Instant,
+    /// The title cut to one line of the flying card, for each width it was
+    /// cut for. Cut once per flight, not on every frame (#471).
+    fitted: std::cell::RefCell<Vec<(f32, std::sync::Arc<str>)>>,
 }
 
 /// How long a leaving card's outline takes to fade.
@@ -960,8 +972,8 @@ pub enum Message {
     Ctrl(bool),
     /// The mouse wheel turned by this many lines. With Ctrl held it zooms the boards.
     Wheel(f32),
-    /// The cards of one column (repo, column) were scrolled this far down.
-    LaneScrolled(usize, u64, f32),
+    /// A lane scrolled down. The plain board combines all repos (None).
+    LaneScrolled(Option<usize>, u64, f32),
     /// Collapse a column (`true`) or open it again.
     FoldColumn(u64, bool),
     /// Scroll the boards sideways to here.
@@ -1344,7 +1356,7 @@ pub struct App {
     /// How far that list is unfolded (0 to 1), while it slides.
     pub tree: f32,
     /// How far each column's cards are scrolled down.
-    lane_at: HashMap<(usize, u64), f32>,
+    lane_at: HashMap<(Option<usize>, u64), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
     panes: [f32; 2],
     /// How far each card's progress bar has grown (0 to 100); it eases to
@@ -2332,7 +2344,7 @@ impl App {
     }
 
     /// How far the cards of a column are scrolled down.
-    pub fn lane_offset(&self, repo: usize, column: u64) -> f32 {
+    pub fn lane_offset(&self, repo: Option<usize>, column: u64) -> f32 {
         self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
     }
 
@@ -2371,6 +2383,35 @@ impl App {
                 )
             })
             .collect()
+    }
+
+    /// The title of a card on its way to another column, cut by `fit` to
+    /// `room` pixels. Cut once per flight and width, then reused, so a frame
+    /// of the flight measures no text (#471).
+    pub fn fly_title(
+        &self,
+        card: u64,
+        room: f32,
+        fit: impl FnOnce(&str, f32) -> String,
+    ) -> Option<std::sync::Arc<str>> {
+        let current = self.state.current;
+        let ghost = self
+            .ghosts
+            .iter()
+            .rev()
+            .find(|g| Some(g.project) == current && g.card == card)?;
+        let room = room.round();
+        let mut fitted = ghost.fitted.borrow_mut();
+        if let Some((_, title)) = fitted.iter().find(|(width, _)| *width == room) {
+            return Some(title.clone());
+        }
+        let title: std::sync::Arc<str> = fit(&ghost.title, room).into();
+        // A few widths at most: the old lane and the flight.
+        if fitted.len() >= 4 {
+            fitted.remove(0);
+        }
+        fitted.push((room, title.clone()));
+        Some(title)
     }
 
     /// How brightly a lead's board is lit by a worker landing on it (1 down
@@ -2524,7 +2565,10 @@ impl App {
                     && old != column
                     && old != 0
                 {
-                    // The card shrinks into a spark in its old place.
+                    // A second move supersedes the first flight, including
+                    // its reserved slot and cached title. Other cards keep flying.
+                    self.ghosts.retain(|g| (g.project, g.card) != key);
+                    // The card folds up in its old place and flies to its new one.
                     let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
                     self.ghosts.push(Ghost {
                         project: pi,
@@ -2534,12 +2578,13 @@ impl App {
                         how,
                         card: card.id,
                         updated,
-                        title: card.title.clone(),
+                        title: card_title(card),
                         at: now,
+                        fitted: Default::default(),
                     });
                 }
                 self.faces
-                    .insert(key, (card.repo, card.title.clone(), card.updated));
+                    .insert(key, (card.repo, card_title(card), card.updated));
             }
         }
         self.watched = true;
@@ -2552,6 +2597,7 @@ impl App {
             .copied()
             .collect();
         for key in gone {
+            self.ghosts.retain(|g| (g.project, g.card) != key);
             let column = self.seen.remove(&key);
             let face = self.faces.remove(&key);
             if !still && let (Some((column, _)), Some((repo, title, updated))) = (column, face) {
@@ -2565,6 +2611,7 @@ impl App {
                     updated,
                     title,
                     at: now,
+                    fitted: Default::default(),
                 });
             }
         }
@@ -8206,7 +8253,7 @@ impl App {
         }
         self.pulses.retain(|p| p.project != pi || p.lead != lead);
         self.issues.remove(&repo);
-        self.lane_at.retain(|(r, _), _| *r != repo);
+        self.lane_at.retain(|(r, _), _| *r != Some(repo));
         self.after_change(pi)
     }
 
@@ -10576,6 +10623,88 @@ pub(crate) mod tests {
         app.popup = Some((card + 1, Instant::now()));
         let _ = app.update(Message::DismissCard(card));
         assert_eq!(app.popup.unwrap().0, card + 1);
+    }
+
+    #[test]
+    fn rapid_moves_replace_only_the_same_cards_flight() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        project.cards.truncate(2);
+        for card in &mut project.cards {
+            card.marks = Default::default();
+            card.kind = Kind::Working;
+        }
+        let first = project.cards[0].id;
+        app.watch_cards();
+        for card in &mut app.state.projects[0].cards {
+            card.kind = Kind::InReview;
+        }
+        app.watch_cards();
+        assert_eq!(app.hops().len(), 2);
+        let card = &mut app.state.projects[0].cards[0];
+        card.kind = Kind::Working;
+        card.title = "Changed".into();
+        card.design.emoji.clear();
+        app.watch_cards();
+        assert_eq!(app.hops().len(), 2);
+        let title = app.fly_title(first, 180.0, |s, _| s.to_owned()).unwrap();
+        assert_eq!(&*title, "Changed");
+
+        let _ = app.update(Message::Resized(iced::Size::ZERO));
+        assert!(app.hops().is_empty());
+        let _ = app.update(Message::Resized(iced::Size::new(1100.0, 700.0)));
+        assert_eq!(app.arrive(first), 1.0);
+        app.state.projects[0].cards[0].kind = Kind::InReview;
+        app.watch_cards();
+        assert_eq!(app.hops().len(), 1);
+        let _ = app.update(Message::ToggleMotion);
+        assert!(app.hops().is_empty());
+        app.state.projects[0].cards[0].kind = Kind::Working;
+        app.watch_cards();
+        assert!(app.hops().is_empty());
+        assert_eq!(app.arrive(first), 1.0);
+    }
+
+    #[test]
+    fn a_flying_cards_title_is_cut_once_not_on_every_frame() {
+        let (mut app, card, _) = merged_app();
+        app.state.current = Some(0);
+        app.watch_cards();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Cancelled,
+            column: None,
+            summary: "x".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        app.state.projects[0].refresh_cards();
+        app.watch_cards();
+        let cuts = std::cell::Cell::new(0);
+        let fit = |title: &str, room: f32| {
+            cuts.set(cuts.get() + 1);
+            format!("{title} cut to {room}")
+        };
+        // Every board rebuild and frame of the flight asks again; only the
+        // first one cuts the title.
+        let first = app.fly_title(card, 180.2, fit).unwrap();
+        for _ in 0..60 {
+            let again = app.fly_title(card, 180.4, fit).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&first, &again));
+        }
+        assert_eq!(cuts.get(), 1);
+        assert!(first.ends_with("cut to 180"));
+        // The old lane is wider than the flight: cut once for it too.
+        let lane = app.fly_title(card, 230.0, fit).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &lane));
+        let _ = app.fly_title(card, 180.0, fit);
+        let _ = app.fly_title(card, 230.0, fit);
+        assert_eq!(cuts.get(), 2);
+        // A card that is not flying has no flying title.
+        assert!(app.fly_title(card + 1000, 180.0, fit).is_none());
     }
 
     #[test]

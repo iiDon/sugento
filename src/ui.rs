@@ -16,7 +16,7 @@ use crate::card_tools::Outcome;
 use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
-use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
+use crate::map::{self, Cheer, Flow, Hop, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
 use crate::model::{BoardColumn, EFFORTS, ModelSpec, Profile, Provider};
@@ -30,8 +30,8 @@ use crate::style::{
     card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::style::{
-    CARD_HOVER, CLAUDE, CONTROL_H, INK, SHADE, TEXT_2, icon_size, radius, semibold, sheet, soft,
-    soft_line, sp, text_size, wash,
+    CARD_HOVER, CLAUDE, CONTROL_H, INK, SHADE, TASK_LINE, TEXT_2, icon_size, radius, semibold,
+    sheet, soft, soft_line, sp, text_size, wash,
 };
 use crate::table::{self, Align};
 use crate::words;
@@ -39,6 +39,7 @@ use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Sett
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
 use iced::widget::{rich_text, span};
+use std::sync::Arc;
 
 /// The colour that goes with a state.
 fn outcome_color(outcome: Outcome) -> Color {
@@ -2143,8 +2144,38 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
     }
 }
 
-/// Where a card sits, measured from the top-left corner of the boards.
-/// `card` is its id; `None` means the top place of the column.
+/// The board viewport in the overlay's unzoomed coordinates.
+fn board_view(app: &App, size: iced::Size, inset: iced::Vector) -> iced::Rectangle {
+    iced::Rectangle {
+        x: (app.board_x() - inset.x) / z(1.0),
+        y: (app.board_offset().y - inset.y) / z(1.0),
+        width: size.width / z(1.0),
+        height: size.height / z(1.0),
+    }
+}
+
+/// The compact title line must be visible within both the lane and the
+/// outer board scroll area. Dives and cheers still use the card's middle.
+fn visible_slot(
+    slot: iced::Rectangle,
+    top: f32,
+    bottom: f32,
+    flight_view: Option<iced::Rectangle>,
+) -> Option<iced::Rectangle> {
+    let Some(view) = flight_view else {
+        return (top..=bottom).contains(&slot.center_y()).then_some(slot);
+    };
+    let y = slot.y + sp::S12;
+    let horizontal = view.x..view.x + view.width;
+    (horizontal.contains(&slot.center_x())
+        && y >= top.max(view.y)
+        && y + map::FLY_LINE <= bottom.min(view.y + view.height))
+    .then_some(slot)
+}
+
+/// Where a card sits, measured from the top-left corner of the boards. `card`
+/// is its id; `None` means the top place of the column.
+#[allow(clippy::too_many_arguments)]
 fn slot_of(
     app: &App,
     project: &Project,
@@ -2155,6 +2186,7 @@ fn slot_of(
     repo: usize,
     column: u64,
     card: Option<u64>,
+    flight_view: Option<iced::Rectangle>,
 ) -> Option<iced::Rectangle> {
     let place = shown.iter().position(|&r| r == repo)? as f32;
     let lane = lanes.iter().find(|l| l.column.id == column && !l.folded)?;
@@ -2168,20 +2200,18 @@ fn slot_of(
         .iter()
         .map(|(id, item)| item_height(app, *id, item) + sp::S10)
         .sum();
-    let y = top + LANE_HEAD + sp::HAIR + sp::S12 + above - app.lane_offset(repo, column);
+    let lane_top = top + LANE_HEAD + sp::HAIR / z(1.0);
+    let y = lane_top + sp::S12 + above - app.lane_offset(Some(repo), column);
     let height = card
         .and_then(|id| project.cards.iter().find(|c| c.id == id))
         .map_or(CARD_H, card_h);
-    // Not when the place is scrolled out of the column's window.
-    if y + height / 2.0 < top + LANE_HEAD + sp::HAIR || y + height / 2.0 > top + lane_h {
-        return None;
-    }
-    Some(iced::Rectangle {
+    let slot = iced::Rectangle {
         x: place * (board_width + GAP) + 1.0 + lane.x + sp::S12,
         y,
         width: lane.width - 2.0 * sp::S12,
         height,
-    })
+    };
+    visible_slot(slot, lane_top, top + lane_h, flight_view)
 }
 
 /// The colour of the column with this id.
@@ -2201,8 +2231,10 @@ fn sparks(
     lanes: &[columns::Lane<'_>],
     board_width: f32,
     lane_h: f32,
+    view: iced::Rectangle,
 ) -> Sparks {
     let mut all = Vec::new();
+    let mut hops = Vec::new();
     // New workers land in the first column for work.
     let working = project.column_of(Lane::Working).map_or(0, |c| c.id);
     for (repo, flight) in app.dives() {
@@ -2215,6 +2247,7 @@ fn sparks(
             lane_h,
             repo,
             working,
+            None,
             None,
         ) else {
             continue;
@@ -2241,6 +2274,7 @@ fn sparks(
             repo,
             from,
             Some(card),
+            Some(view),
         );
         let slot = slot_of(
             app,
@@ -2252,17 +2286,14 @@ fn sparks(
             repo,
             to,
             Some(card),
+            Some(view),
         );
         let (Some(start), Some(slot)) = (start, slot) else {
             continue;
         };
-        all.push(Spark {
-            from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
-            dive: false,
-            slot,
-            flight,
-            color: hop_color(project, to, how),
-        });
+        if let Some(hop) = hop(app, project, card, start, slot, to, how, flight) {
+            hops.push(hop);
+        }
     }
     let mut cheers = Vec::new();
     for (repo, from, card, start, end) in app.cheers() {
@@ -2276,6 +2307,7 @@ fn sparks(
             repo,
             from,
             Some(card),
+            None,
         ) {
             // The finished work rises to the top of its board, towards
             // the lead in the strip above.
@@ -2290,6 +2322,7 @@ fn sparks(
     }
     Sparks {
         sparks: all,
+        hops,
         cheers,
         zoom: z(1.0),
         live: app.live(),
@@ -2589,9 +2622,6 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .map(|&repo| board(app, project, repo, &lanes, board_width, lane_h)),
         )
         .spacing(z(GAP));
-        let effects = canvas(sparks(app, project, &shown, &lanes, board_width, lane_h))
-            .width(Fill)
-            .height(Fill);
         // Boards narrower than the window sit in its middle. Around them is
         // some empty room, so the view can be dragged freely, but not far.
         let spare = ((size.width - 2.0 * PAD - z(width)) / 2.0).max(0.0);
@@ -2601,12 +2631,24 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .set((2.0 * (PAD + slack_x + spare) + z(width) - size.width).max(0.0));
         app.board_rows
             .set((PAD + slack_y, PAD + slack_y + z(6.0 + lane_h), size.height));
+        let inset = iced::Vector::new(PAD + slack_x + spare, PAD + slack_y);
+        let effects = canvas(sparks(
+            app,
+            project,
+            &shown,
+            &lanes,
+            board_width,
+            lane_h,
+            board_view(app, size, inset),
+        ))
+        .width(Fill)
+        .height(Fill);
         let content = edge_fades(app, stack![boards, effects].into());
         let boards = scrollable(container(content).padding(Padding {
-            top: PAD + slack_y,
-            bottom: PAD + slack_y,
-            left: PAD + slack_x + spare,
-            right: PAD + slack_x + spare,
+            top: inset.y,
+            bottom: inset.y,
+            left: inset.x,
+            right: inset.x,
         }))
         .id(BOARD)
         .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
@@ -2973,6 +3015,24 @@ fn head<'a>(
     .into()
 }
 
+/// The map has one lane per repo, the plain board one for all repos.
+/// Track both without rebuilding just because an opening card grew.
+fn lane_scroll<'a>(app: &App, list: Column<'a, Message>, repo: Option<usize>, id: u64) -> El<'a> {
+    let cards = scrollable(list)
+        .width(Fill)
+        .height(Fill)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(sp::S4)
+                .scroller_width(sp::S4),
+        ))
+        .on_scroll(move |view| Message::LaneScrolled(repo, id, view.absolute_offset().y / z(1.0)));
+    crate::quiet::only(cards, app.lane_offset(repo, id), |message| match message {
+        Message::LaneScrolled(.., at) => Some(*at),
+        _ => None,
+    })
+}
+
 /// One repo's board: its columns in one frame with thin lines between them.
 fn board<'a>(
     app: &'a App,
@@ -3027,10 +3087,12 @@ fn board<'a>(
                 }
                 Item::Search => list = list.push(archive_search(app)),
                 Item::Past(card) => list = list.push(card_view(app, project, card)),
-                // A card that left: it shrinks into a spark right where it
-                // was. A moving one then flies off; a removed one fades.
+                // A card that left: a moving one folds up and flies off to
+                // its new place; a removed one shrinks away and fades.
                 Item::Gone(title, t, how) => {
                     list = list.push(gone_view(
+                        app,
+                        id,
                         title,
                         t,
                         how,
@@ -3041,26 +3103,7 @@ fn board<'a>(
                 }
             }
         }
-        // The cards scroll inside the lane; the lane itself stays put.
-        let column_id = setup.id;
-        let cards = scrollable(list)
-            .width(Fill)
-            .height(Fill)
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(sp::S4)
-                    .scroller_width(sp::S4),
-            ))
-            .on_scroll(move |view| {
-                Message::LaneScrolled(repo, column_id, view.absolute_offset().y / z(1.0))
-            });
-        // A card that leaves or opens changes the lane's height on every
-        // frame; only a real scroll is news (#366).
-        let known = app.lane_offset(repo, column_id);
-        let cards = crate::quiet::only(cards, known, |message| match message {
-            Message::LaneScrolled(.., at) => Some(*at),
-            _ => None,
-        });
+        let cards = lane_scroll(app, list, Some(repo), setup.id);
         let head = head(app, lane, count, flash, LANE_HEAD, corners);
         column![head, hline(), cards]
             .width(if last {
@@ -3105,7 +3148,30 @@ fn board<'a>(
         .into()
 }
 
-/// The colour of the spark on its way to column `to`.
+/// Card `card` flying from its old place `from` to `to` in column `column`:
+/// a compact copy of the card in the colour of the stage it goes to, with
+/// its title cut once for the flight (#471).
+#[allow(clippy::too_many_arguments)]
+fn hop(
+    app: &App,
+    project: &Project,
+    card: u64,
+    from: iced::Rectangle,
+    to: iced::Rectangle,
+    column: u64,
+    how: Left,
+    flight: map::Flight,
+) -> Option<Hop> {
+    Some(Hop {
+        from,
+        to,
+        flight,
+        accent: hop_color(project, column, how),
+        title: flying_title(app, card, from.width.min(to.width))?,
+    })
+}
+
+/// The colour of the stage a card on its way to column `to` goes to.
 fn hop_color(project: &Project, to: u64, how: Left) -> Color {
     match how {
         Left::Ended(outcome) => outcome_color(outcome),
@@ -3113,10 +3179,32 @@ fn hop_color(project: &Project, to: u64, how: Left) -> Color {
     }
 }
 
-/// A card that left its lane: it shrinks into a spark right where it was.
-/// A moving one then flies off; a removed one fades. `wide` is the card's
-/// width before zoom.
-fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wide: f32) -> El<'a> {
+/// The title of card `card` flying to another column, cut once to one line
+/// of a flying card `width` wide (#471).
+fn flying_title(app: &App, card: u64, width: f32) -> Option<Arc<str>> {
+    app.fly_title(card, map::fly_room(width), |title, room| {
+        // Canvas text honours hard line breaks even with unlimited width.
+        let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        fit::ellipsize(&line, |s| {
+            words_width(s, text_size::BODY, semibold(), f32::INFINITY) <= room
+        })
+    })
+}
+
+/// A card that left its lane. A moving one folds up into the compact card
+/// that then flies to its new place, drawn on top of the boards; a removed
+/// one shrinks away and fades. `wide` is the card's width before zoom.
+#[allow(clippy::too_many_arguments)]
+fn gone_view<'a>(
+    app: &App,
+    card: u64,
+    title: String,
+    t: f32,
+    how: Left,
+    tint: Color,
+    height: f32,
+    wide: f32,
+) -> El<'a> {
     // An ended card first shows its outcome in its place, then leaves.
     let outcome = match how {
         Left::Ended(outcome) => Some(outcome),
@@ -3141,6 +3229,46 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
         // The celebration is drawn on top; the place only stays open.
         Left::Shipped => 0.0,
     };
+    if matches!(how, Left::Moved | Left::Ended(_)) {
+        if fade == 0.0 {
+            // Keep only the gap. Even colour emoji must leave with the title.
+            return Space::new().width(Fill).height(z(height)).into();
+        }
+        // It keeps the look of a card and folds up to one line of title at
+        // the top of its place, where the flying card takes over (#471).
+        let title = flying_title(app, card, wide).map_or(title, |cut| cut.to_string());
+        let outline = match outcome {
+            Some(outcome) => mix(TASK_LINE, outcome_color(outcome), 0.6 * shown),
+            None => TASK_LINE,
+        };
+        let fill = match outcome {
+            Some(outcome) => mix(crate::style::TASK, outcome_color(outcome), 0.28 * shown),
+            None => crate::style::TASK,
+        };
+        let tall = height + (map::FLY_H - height) * k;
+        let shape = container(
+            text(title)
+                .size(z(text_size::BODY))
+                .font(semibold())
+                .color(TEXT.scale_alpha(1.0 - 0.4 * shown))
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Fill)
+        .height(Length::Fixed(z(tall)))
+        .padding(iced::Padding {
+            top: z(sp::S12),
+            right: z(sp::S12),
+            bottom: 0.0,
+            left: z(sp::S12 + (map::FLY_TEXT_X - sp::S12) * k),
+        })
+        .clip(true)
+        .style(panel(fill, outline, radius::LG));
+        return container(shape)
+            .width(Fill)
+            .height(Length::Fixed(z(height)))
+            .clip(true)
+            .into();
+    }
     let tint = match outcome {
         Some(outcome) => mix(tint, outcome_color(outcome), shown.max(k)),
         None if how == Left::Shipped => GREEN,
@@ -3237,6 +3365,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     // A merged card has no celebration here: it shrinks
                     // away in green.
                     Item::Gone(title, t, Left::Shipped) => list.push(gone_view(
+                        app,
+                        id,
                         title,
                         t,
                         Left::Removed,
@@ -3245,6 +3375,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                         lane.width - 2.0 * sp::S12,
                     )),
                     Item::Gone(title, t, how) => list.push(gone_view(
+                        app,
+                        id,
                         title,
                         t,
                         how,
@@ -3254,13 +3386,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     )),
                 };
             }
-            let cards = scrollable(list).width(Fill).height(Fill).direction(
-                scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new()
-                        .width(sp::S4)
-                        .scroller_width(sp::S4),
-                ),
-            );
+            let cards = lane_scroll(app, list, None, setup.id);
             let content = column![head, hline(), cards]
                 .width(if scrolls || !whole {
                     Length::Fixed(z(lane.width))
@@ -3270,8 +3396,12 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .height(Fill);
             lanes = lanes.push(columns::frame(app, content.into(), lane, slide));
         }
+        app.board_max_x.set((wide - size.width).max(0.0));
+        let height = (size.height - columns::SUMMARY_H).max(0.0);
+        let view = board_view(app, iced::Size::new(size.width, height), iced::Vector::ZERO);
         // Where a card sits in this layout, measured before zoom.
-        let slot = |column: u64, card: u64| -> Option<iced::Rectangle> {
+        // `top_only`: only its top line must be in view, as for a flying card.
+        let slot = |column: u64, card: u64, top_only: bool| -> Option<iced::Rectangle> {
             let lane = shown.iter().find(|l| l.column.id == column && !l.folded)?;
             let items = plain_items(app, project, &repos, column);
             let index = items.iter().position(|(id, _)| *id == card)?;
@@ -3279,38 +3409,30 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .iter()
                 .map(|(id, item)| item_height(app, *id, item) + sp::S10)
                 .sum();
-            let y = LANE_HEAD + 1.0 / z(1.0) + sp::S12 + above;
-            // Not when the place is below the window.
+            let top = LANE_HEAD + sp::HAIR / z(1.0);
+            let y = top + sp::S12 + above - app.lane_offset(None, column);
             let height = project
                 .cards
                 .iter()
                 .find(|c| c.id == card)
                 .map_or(CARD_H, card_h);
-            if y + height / 2.0 > (size.height - columns::SUMMARY_H) / z(1.0) {
-                return None;
-            }
-            Some(iced::Rectangle {
+            let slot = iced::Rectangle {
                 x: lane.x + sp::S12,
                 y,
                 width: lane.width - 2.0 * sp::S12,
                 height,
-            })
+            };
+            visible_slot(slot, top, view.height, top_only.then_some(view))
         };
         let mut flying = Vec::new();
         for (repo, from, to, card, flight, how) in app.hops() {
             if !repos.contains(&repo) {
                 continue;
             }
-            let (Some(start), Some(end)) = (slot(from, card), slot(to, card)) else {
+            let (Some(start), Some(end)) = (slot(from, card, true), slot(to, card, true)) else {
                 continue;
             };
-            flying.push(Spark {
-                from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
-                dive: false,
-                slot: end,
-                flight,
-                color: hop_color(project, to, how),
-            });
+            flying.extend(hop(app, project, card, start, end, to, how, flight));
         }
         let mut cheers = Vec::new();
         for (repo, from, card, start, end) in app.cheers() {
@@ -3319,7 +3441,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .cards
                 .iter()
                 .any(|c| c.id == card && c.marks.ended.is_some());
-            if let Some(slot) = slot(from, card).filter(|_| ended && repos.contains(&repo)) {
+            if let Some(slot) = slot(from, card, false).filter(|_| ended && repos.contains(&repo)) {
                 cheers.push(Cheer {
                     slot,
                     start,
@@ -3329,7 +3451,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             }
         }
         let effects = canvas(Sparks {
-            sparks: flying,
+            sparks: Vec::new(),
+            hops: flying,
             cheers,
             zoom: z(1.0),
             live: app.live(),
@@ -3337,7 +3460,6 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .width(Fill)
         .height(Fill);
         let content = stack![lanes, effects].width(wide).height(Fill);
-        app.board_max_x.set((wide - size.width).max(0.0));
         let boards = scrollable(edge_fades(app, content.into()))
             .id(BOARD)
             .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
@@ -7607,6 +7729,71 @@ mod tests {
         assert_eq!(ids(&app), [ARCHIVE_ID, SEARCH_ID]);
         let _ = app.update(Message::ArchiveCard(id, false));
         assert_eq!(ids(&app), [id]);
+    }
+
+    #[test]
+    fn flights_need_the_title_in_both_the_lane_and_the_board_view() {
+        let slot = iced::Rectangle {
+            x: 100.0,
+            y: 200.0,
+            width: 200.0,
+            height: CARD_H,
+        };
+        let view = iced::Rectangle::with_size(iced::Size::new(400.0, 300.0));
+        let bottom = slot.y + sp::S12 + map::FLY_LINE;
+        assert_eq!(visible_slot(slot, 40.0, bottom, Some(view)), Some(slot));
+        assert_eq!(visible_slot(slot, 40.0, bottom, None), None);
+        assert_eq!(visible_slot(slot, 40.0, bottom - 1.0, Some(view)), None);
+        assert_eq!(visible_slot(slot, 215.0, 400.0, Some(view)), None);
+        let short = iced::Rectangle {
+            height: bottom - 1.0,
+            ..view
+        };
+        let panned = iced::Rectangle { x: 305.0, ..view };
+        for clipped in [short, panned] {
+            assert_eq!(visible_slot(slot, 40.0, 400.0, Some(clipped)), None);
+        }
+    }
+
+    #[test]
+    fn a_flight_tracks_its_lane_until_the_lane_folds() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        project.cards.truncate(1);
+        let card = &mut project.cards[0];
+        let (id, repo) = (card.id, card.repo);
+        card.kind = Lane::Working;
+        card.marks = Default::default();
+        card.title = "مرحبا\nبالعالم ".repeat(30);
+        card.design.emoji.clear();
+        let from = project.column_of(Lane::Working).unwrap().id;
+        app.watch_cards();
+        app.state.projects[0].cards[0].kind = Lane::InReview;
+        app.watch_cards();
+        let view = iced::Rectangle::with_size(iced::Size::new(1600.0, 800.0));
+        let flights = |app: &App| {
+            let project = app.project().unwrap();
+            let (lanes, width) = columns::lanes(app, project, &[repo], 1400.0, 1400.0, None);
+            sparks(app, project, &[repo], &lanes, width, 500.0, view).hops
+        };
+        let title = flying_title(&app, id, 220.0).unwrap();
+        assert!(title.starts_with("مرحبا") && title.ends_with('…'));
+        assert!(!title.contains('\n'));
+        let _ = app.update(Message::LaneScrolled(None, from, 200.0));
+        assert_eq!(flights(&app).len(), 1);
+        let _ = app.update(Message::LaneScrolled(Some(repo), from, 200.0));
+        assert!(flights(&app).is_empty());
+        let _ = app.update(Message::LaneScrolled(Some(repo), from, 0.0));
+        assert_eq!(flights(&app).len(), 1);
+        app.state.projects[0]
+            .columns
+            .iter_mut()
+            .find(|c| c.id == from)
+            .unwrap()
+            .folded = Some(true);
+        assert!(flights(&app).is_empty());
     }
 
     #[test]

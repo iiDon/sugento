@@ -4386,7 +4386,7 @@ fn a_minimised_window_ticks_slowly_and_its_motion_asks_for_no_frames() {
         at: std::time::Instant::now() - std::time::Duration::from_secs(1),
     });
     assert_eq!(app.dives().len(), 1);
-    let _ = app.update(Message::LaneScrolled(0, 1, 42.0));
+    let _ = app.update(Message::LaneScrolled(Some(0), 1, 42.0));
 
     // Minimised on Windows: size 0. Slow tick, no frames asked; back at the
     // same size, the board is still where the user scrolled it.
@@ -4397,7 +4397,7 @@ fn a_minimised_window_ticks_slowly_and_its_motion_asks_for_no_frames() {
     assert!(!app.hidden);
     assert_eq!(app.tick_interval(), TICK);
     assert_eq!(app.board_at, scrolled);
-    assert_eq!(app.lane_offset(0, 1), 42.0);
+    assert_eq!(app.lane_offset(Some(0), 1), 42.0);
     assert!(app.dives().is_empty());
     assert_eq!(app.reveal(card), 1.0);
 
