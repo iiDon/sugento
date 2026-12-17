@@ -2821,19 +2821,19 @@ pub(crate) fn lead_target(app: &App, repo: usize, viewport: f32) -> Option<f32> 
     let project = app.project()?;
     let shown = shown_repos(app, project);
     let place = shown.iter().position(|&r| r == repo)?;
-    let right = app.pane(Side::Right);
-    // The chat as it shows in this window: whole, or a rail.
-    let chat = app.panes().chat;
-    let extra = if right > 0.01 {
-        let width = match chat {
-            crate::layout::Pane::Open(width) => width,
-            crate::layout::Pane::Rail => crate::layout::RAIL,
-        };
-        width * (1.0 - right)
-    } else {
-        chat.room()
-    };
-    let width = (viewport - extra).max(1.0);
+    let width = app
+        .board_width()
+        .unwrap_or_else(|| {
+            // With no window event yet, only the strip's viewport is known.
+            let right = app.pane(Side::Right);
+            let extra = if right > 0.01 {
+                app.pane_width(Side::Right) * (1.0 - right)
+            } else {
+                app.panes().chat.room()
+            };
+            viewport - extra
+        })
+        .max(1.0);
     let (_, board) = board_lanes(app, project, &shown, width);
     let zoom = app.state.board_zoom;
     let stride = (board + GAP) * zoom;
@@ -7773,9 +7773,9 @@ mod tests {
     /// coordinate translation after scrolling to the last lead.
     fn click_lead(app: &mut App, repo: usize, scroll: bool) {
         let size = iced::Size::new(1280.0, 800.0);
-        let left = app.state.sidebar + GRIP;
+        let left = app.panes().sidebar.room();
         let right = if app.state.chat_open {
-            app.state.chat + GRIP
+            app.panes().chat.room()
         } else {
             0.0
         };
@@ -7821,12 +7821,20 @@ mod tests {
         }
         let mut targets = Vec::new();
         for open in [true, false] {
-            app.state.chat_open = open;
+            if !open {
+                let _ = app.update(Message::TogglePane(Side::Right));
+            }
+            // With chat shut the project list is full width. Opening
+            // chat folds the list and constrains chat to the actual room.
+            let _ = app.update(Message::Resized(iced::Size::new(1280.0, 800.0)));
+            assert_eq!(app.panes().sidebar == crate::layout::Pane::Rail, open);
             app.panes = [1.0, if open { 1.0 } else { 0.0 }];
             app.selected = None;
             app.board_at = app.home();
             click_lead(&mut app, 1, false);
             assert!(app.board_at.x > app.home().x + 662.0);
+            assert_eq!(app.panes().sidebar, crate::layout::Pane::Rail);
+            assert!(app.pane_width(Side::Right) < app.state.chat);
             assert_eq!(app.focus, None);
             targets.push(app.board_at.x);
         }
