@@ -115,6 +115,14 @@ fn one_update_or_view_on_a_big_state_stays_fast() {
         .1,
     );
     check(
+        "open the 400-message chat",
+        time("open the 400-message chat", || {
+            app.chat_rows = Default::default();
+            app.sync_texts();
+        })
+        .1,
+    );
+    check(
         "chat sync and keep",
         time("chat sync and keep", || {
             app.sync_texts();

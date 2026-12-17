@@ -1,6 +1,7 @@
 //! The chat as rows (issue #132).
 //!
-//! `row` says what the rows are, `window` which of them to build, and `view`
+//! `row` says what the rows are, `window` which of them to build (and whose
+//! words to make: only those near the screen get editors), and `view`
 //! lists them. `message` draws one message, with `text` for its words as
 //! `markdown` reads them and `code` for the colours of its code, `tools` the
 //! steps and folded turns, `hover` its action bar, and `composer` the box the

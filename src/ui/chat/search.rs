@@ -15,7 +15,9 @@ use iced::widget::{Row as Line, container, text, text_input};
 use iced::{Center, Fill};
 
 use super::Event;
-use super::text::{Spots, Texts};
+use super::text::Spots;
+#[cfg(test)]
+use super::text::Texts;
 use super::window::Key;
 use crate::focus::button;
 use crate::icons::{Icon, icon};
@@ -101,9 +103,15 @@ impl Search {
         self.built == Some(stamp)
     }
 
-    /// Reads the words of these places. Words read before are kept; the
-    /// match the search was on stays, when it is still there.
-    pub fn index(&mut self, stamp: u64, places: Vec<Place>, texts: &Texts) {
+    /// Whether the words with this text key were read.
+    pub fn knows(&self, key: u64) -> bool {
+        self.words.contains_key(&key)
+    }
+
+    /// Reads the words of these places: those read before are kept, `read`
+    /// has the lines of the others (see `text::lines`). The match the search
+    /// was on stays, when it is still there.
+    pub fn index(&mut self, stamp: u64, places: Vec<Place>, mut read: Lines) {
         #[cfg(test)]
         BUILT.with(|n| n.set(n.get() + 1));
         let was = self.hit().map(|(place, nth)| (self.places[place].key, nth));
@@ -116,8 +124,7 @@ impl Search {
             if self.words.contains_key(&key) {
                 continue;
             }
-            // Words not made yet are read the next time.
-            if let Some(words) = old.remove(&key).or_else(|| read(texts, key)) {
+            if let Some(words) = old.remove(&key).or_else(|| read.remove(&key).map(words)) {
                 self.words.insert(key, words);
             }
         }
@@ -238,8 +245,10 @@ impl Search {
     }
 }
 
-fn read(texts: &Texts, key: u64) -> Option<Vec<Words>> {
-    let lines = texts.lines(key)?;
+/// The lines of messages' words by text key: (block, editor, line, words).
+pub type Lines = HashMap<u64, Vec<(usize, usize, usize, String)>>;
+
+fn words(lines: Vec<(usize, usize, usize, String)>) -> Vec<Words> {
     let words = lines.into_iter().map(|(part, editor, line, words)| {
         let (folded, map) = fold(&words);
         Words {
@@ -250,7 +259,7 @@ fn read(texts: &Texts, key: u64) -> Option<Vec<Words>> {
             map,
         }
     });
-    Some(words.collect())
+    words.collect()
 }
 
 /// Arabic short vowels and other marks over or under a letter, and the
@@ -420,7 +429,14 @@ mod tests {
             open: true,
             ..Search::default()
         };
-        search.index(1, places, &texts);
+        let read = all
+            .iter()
+            .map(|&(id, plain, words)| {
+                let key = crate::ui::chat::text::key(id, plain, words);
+                (key, crate::ui::chat::text::lines(plain, words))
+            })
+            .collect();
+        search.index(1, places, read);
         (search, texts)
     }
 

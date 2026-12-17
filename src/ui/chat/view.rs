@@ -44,6 +44,10 @@ const FLASH: Duration = Duration::from_millis(1600);
 const TOGETHER: u64 = 5 * 60;
 /// Scrolled up further than this, there is a button back to the newest.
 const AWAY: f32 = 80.0;
+/// How far the chat scrolls before the words near the screen are looked at
+/// again. Words are made `window::MAKE` past the screen, rows built only
+/// `window::OVER` past it, so this is far less than the difference.
+const STEP: f32 = 100.0;
 /// How long a code block's Copy button says "Copied".
 const COPIED: Duration = Duration::from_millis(1500);
 
@@ -194,18 +198,32 @@ fn refresh(app: &mut App) {
     if app.chat_rows.search.fresh(stamp) {
         return;
     }
-    let places = searched(app, project, agent, thread);
+    let (places, sources) = searched(app, project, agent, thread);
+    // Read from the words, not from what is on screen: most messages are
+    // off it, and have no editors.
+    let search = &app.chat_rows.search;
+    let read = sources
+        .into_iter()
+        .filter(|&(key, _, _)| !search.knows(key))
+        .map(|(key, plain, words)| (key, super::text::lines(plain, words)))
+        .collect();
     let view = &mut app.chat_rows;
-    view.search.index(stamp, places, &view.texts);
+    view.search.index(stamp, places, read);
     view.texts.paint(view.search.marks());
 }
 
 /// The messages search looks in, in the order the chat lists them: those of
 /// `thread` (or of every thread) as the chip narrows the chat, also those a
-/// finished turn folds away.
-fn searched(app: &App, project: &Project, agent: &Agent, thread: Option<Thread>) -> Vec<Place> {
+/// finished turn folds away. Also the words of each, by text key.
+fn searched<'a>(
+    app: &App,
+    project: &'a Project,
+    agent: &'a Agent,
+    thread: Option<Thread>,
+) -> (Vec<Place>, Vec<(u64, bool, &'a str)>) {
     let list = List::build(app, project, agent, |_| true, thread);
     let homes = project.homes();
+    let mut sources = Vec::new();
     let found = list
         .items
         .iter()
@@ -242,16 +260,21 @@ fn searched(app: &App, project: &Project, agent: &Agent, thread: Option<Thread>)
                 && entry.report.is_none()
                 && row.kind != Kind::System;
             let cut = chatlog::cut(words).filter(|_| cuts);
+            let full = super::text::key(row.id, plain, words);
+            let cut = cut.map(|cut| (super::text::key(row.id, plain, cut), cut));
+            sources.push((full, plain, words));
+            sources.extend(cut.map(|(key, cut)| (key, plain, cut)));
             Some(Place {
                 key,
                 thread: homes.of(row.thread),
                 fold,
                 more,
-                full: super::text::key(row.id, plain, words),
-                cut: cut.map(|cut| super::text::key(row.id, plain, cut)),
+                full,
+                cut: cut.map(|(key, _)| key),
             })
         });
-    found.collect()
+    let places = found.collect();
+    (places, sources)
 }
 
 /// Brings the match the search is on into view: its thread, the turn that
@@ -474,6 +497,7 @@ pub fn keep(app: &mut App) -> Task<Message> {
     if own {
         view.reading = None;
         view.from_end = 0.0;
+        sync_words(app);
         return scroll_to(0.0);
     }
     view.reading = reading;
@@ -481,7 +505,10 @@ pub fn keep(app: &mut App) -> Task<Message> {
         return Task::none();
     }
     view.from_end = (view.from_end + moved).max(0.0);
-    scroll_to(view.from_end)
+    let to = view.from_end;
+    // The words near where the list goes are made before it is drawn.
+    sync_words(app);
+    scroll_to(to)
 }
 
 /// Keeps the selectable words, and the search over them, in step with the
@@ -518,7 +545,6 @@ fn sync_words(app: &mut App) {
     if let Some(id) = lost {
         app.chat_rows.narrow(id, Filter::All);
     }
-    let view = &mut app.chat_rows;
     let found = app
         .state
         .current
@@ -526,7 +552,9 @@ fn sync_words(app: &mut App) {
         .zip(app.selected)
         .and_then(|(project, id)| Some((project, project.agent(id)?)));
     let Some((project, agent)) = found else {
+        let view = &mut app.chat_rows;
         view.synced = None;
+        view.made = None;
         view.texts.sync(std::iter::empty());
         return;
     };
@@ -538,15 +566,44 @@ fn sync_words(app: &mut App) {
         agent.transcript.len(),
         project.last_mail,
     );
-    if view.synced == Some(stamp) {
+    // Which of them are near the screen changes with the scrolling, the
+    // heights told, the thread, the chip, what is opened and a jump. A turn
+    // starting or ending folds its steps (and the messages between them)
+    // away or back, which moves what is near the screen.
+    let view = &app.chat_rows;
+    let jumping = view.jumping(agent.id);
+    let thread = (agent.role == Role::Chief).then(|| app.open_thread());
+    let mut hasher = DefaultHasher::new();
+    (
+        stamp,
+        (agent.busy, agent.turn_started),
+        thread,
+        view.filter_of(agent.id),
+        app.steps_open.len(),
+        jumping,
+        (view.from_end / STEP) as i64,
+        (view.height / STEP) as i64,
+        (view.under.get() / STEP) as i64,
+        view.measures(),
+    )
+        .hash(&mut hasher);
+    let near = hasher.finish();
+    if view.made == Some(near) {
         return;
     }
-    view.synced = Some(stamp);
-    let rows = rows_of(agent, 0);
-    let sent = sent_of(project, agent);
-    let words = rows
-        .iter()
-        .chain(&sent)
+    // Only the messages near the screen get editors: making one lays out all
+    // of its words, which for every message of a long chat took tens of
+    // milliseconds (#524). The rest are made as they come near.
+    let list = List::new(app, project, agent);
+    let heights = list.heights(view, agent.id);
+    let from_end = view.from_end - view.under.get();
+    let mut range = window::near(&heights, GAP, from_end, view.height, window::MAKE);
+    // As `log` builds everything under the message a jump goes to.
+    if let Some(at) = jumping.and_then(|key| list.keys.iter().position(|&k| k == key)) {
+        range = range.start.min(at)..list.items.len();
+    }
+    let words: Vec<(Id, bool, &str)> = range
+        .filter_map(|at| list.row(&list.items[at]))
         .filter_map(|row| Some((row.id, row.entry?)))
         .filter(|(_, entry)| entry.who != Who::Tool)
         .flat_map(|(id, entry)| {
@@ -556,8 +613,13 @@ fn sync_words(app: &mut App) {
                 .into_iter()
                 .flatten()
                 .map(move |words| (id, plain, words))
-        });
-    view.texts.sync(words);
+        })
+        .collect();
+    drop(list);
+    let view = &mut app.chat_rows;
+    view.synced = Some(stamp);
+    view.made = Some(near);
+    view.texts.sync(words.into_iter());
 }
 
 /// The lines above the messages (the help of an empty chat, see
@@ -1766,5 +1828,153 @@ mod tests {
             let found = list.target(chief, mail, &quoted(&project, mail));
             assert_eq!(found, Some(Key::Sent(mail)));
         }
+    }
+
+    /// The demo orchestrator's chat with `count` questions and answers, the
+    /// first answer about zebras, opened at its newest end on a screen 800
+    /// tall. Each answer ends its turn, so none is folded away. (A chat keeps
+    /// at most 400 entries.)
+    fn long_chat(count: usize) -> App {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let chief = &mut app.state.projects[0].agents[0];
+        chief.transcript.clear();
+        chief.busy = false;
+        for n in 0..count {
+            let topic = if n == 0 { "zebras" } else { "the plan" };
+            chief.push(Who::User, format!("Question {n}"));
+            chief.push(Who::Agent, format!("Answer {n} about {topic}."));
+        }
+        app.selected = Some(chief.id);
+        let _ = app.update(Message::ChatScrolled(0.0, 800.0));
+        app
+    }
+
+    /// The text key of answer `n` of `long_chat`.
+    fn answer(app: &App, n: usize) -> u64 {
+        let entry = &app.state.projects[0].agents[0].transcript[2 * n + 1];
+        super::super::text::key(Id::Entry(entry.id), false, &entry.text)
+    }
+
+    /// Whether the words of answer `n` of `long_chat` are made.
+    fn made(app: &App, n: usize) -> bool {
+        app.chat_rows.texts.has(answer(app, n))
+    }
+
+    #[test]
+    fn only_the_messages_near_the_screen_get_their_words_made() {
+        let before = super::super::text::MADE.with(|n| n.get());
+        let mut app = long_chat(200);
+        let made_now = |app: &App| app.chat_rows.texts.made();
+        // The newest end and some room above it; not the whole chat.
+        assert!(made(&app, 199));
+        assert!(!made(&app, 0));
+        let near = made_now(&app);
+        assert!((10..120).contains(&near), "{near} made");
+        let opened = super::super::text::MADE.with(|n| n.get()) - before;
+        assert_eq!(opened, near, "nothing else was made on the way");
+        // Updates that move nothing make nothing.
+        for _ in 0..3 {
+            let _ = app.update(Message::ChatScrolled(0.0, 800.0));
+            let _ = app.update(Message::Mouse(iced::mouse::Event::CursorMoved {
+                position: iced::Point::new(10.0, 10.0),
+            }));
+        }
+        let still = super::super::text::MADE.with(|n| n.get()) - before;
+        assert_eq!(still, opened);
+        // Scrolled to the oldest end: its words are made, the newest go.
+        let _ = app.update(Message::ChatScrolled(1.0e6, 800.0));
+        assert!(made(&app, 0));
+        assert!(!made(&app, 199));
+        assert!(made_now(&app) < 120);
+        // And back to the newest.
+        let _ = app.update(Message::Chat(Event::Latest));
+        assert!(made(&app, 199));
+        assert!(!made(&app, 0));
+    }
+
+    #[test]
+    fn rows_keep_their_heights_when_scrolled_away_and_back() {
+        let mut app = long_chat(200);
+        let (project, chief) = shown(&app).unwrap();
+        let id = chief.id;
+        let list = List::new(&app, project, chief);
+        // The rows built at the newest end come out 57 tall.
+        let near = window::visible(&list.heights(&app.chat_rows, id), GAP, 0.0, 800.0);
+        let keys: Vec<Key> = list.keys[near.clone()].to_vec();
+        drop(list);
+        for &key in &keys {
+            let _ = app.update(Message::ChatMeasured(id, key, 57.0));
+        }
+        let heights = |app: &App| {
+            let (project, chief) = shown(app).unwrap();
+            List::new(app, project, chief).heights(&app.chat_rows, id)
+        };
+        let first = heights(&app);
+        let near = window::visible(&first, GAP, 0.0, 800.0);
+        // To the oldest end and back: the words were dropped and made again,
+        // and every height is what it was.
+        let _ = app.update(Message::ChatScrolled(1.0e6, 800.0));
+        assert!(!made(&app, 199));
+        let _ = app.update(Message::Chat(Event::Latest));
+        assert!(made(&app, 199));
+        assert_eq!(heights(&app), first);
+        for &key in &keys {
+            assert_eq!(app.chat_rows.height_of(id, key), Some(57.0));
+        }
+        // The same rows are built where they were, with nothing moved.
+        let again = window::visible(&heights(&app), GAP, 0.0, 800.0);
+        assert_eq!(again, near);
+    }
+
+    #[test]
+    fn a_match_far_up_a_long_chat_is_made_marked_and_jumped_to() {
+        let mut app = long_chat(200);
+        let first = app.state.projects[0].agents[0].transcript[1].id;
+        assert!(!made(&app, 0));
+        let find = |find| Message::Chat(Event::Find(find));
+        let _ = app.update(find(Find::Open));
+        let _ = app.update(find(Find::Query("zebra".into())));
+        // Found without its words on screen, and jumped to.
+        assert_eq!(app.chat_rows.search.count(), (Some(1), 1));
+        let id = app.selected.unwrap();
+        assert_eq!(app.chat_rows.jumping(id), Some(Key::Entry(first)));
+        // The words under it are made for the jump, and the match is marked.
+        assert!(made(&app, 0));
+        assert!(made(&app, 100));
+        let key = answer(&app, 0);
+        assert_eq!(app.chat_rows.texts.found(key).len(), 1);
+        // The jump is over and the user goes to the newest end: the words go.
+        app.chat_rows.jump = None;
+        let _ = app.update(Message::Chat(Event::Latest));
+        assert!(!made(&app, 0));
+        // Scrolled back up, the words are made again, still marked.
+        let _ = app.update(Message::ChatScrolled(1.0e6, 800.0));
+        assert!(made(&app, 0));
+        assert_eq!(app.chat_rows.texts.found(key).len(), 1);
+    }
+
+    #[test]
+    fn a_turn_starting_or_ending_looks_at_the_words_near_the_screen_again() {
+        let mut app = long_chat(200);
+        let before = app.chat_rows.made;
+        assert!(before.is_some());
+        // The turns fold when the agent stops: what is listed moves.
+        app.state.projects[0].agents[0].busy = true;
+        sync(&mut app);
+        assert_ne!(app.chat_rows.made, before);
+    }
+
+    #[test]
+    fn a_selection_stays_when_its_message_scrolls_far_away() {
+        let mut app = long_chat(200);
+        let key = answer(&app, 199);
+        let select = Action::Select(iced::widget::text_editor::Motion::Right);
+        let _ = app.update(Message::Chat(Event::Select(key, 0, 0, select)));
+        assert_eq!(app.chat_rows.texts.selected(key), Some("A"));
+        let _ = app.update(Message::ChatScrolled(1.0e6, 800.0));
+        assert!(made(&app, 0));
+        assert_eq!(app.chat_rows.texts.selected(key), Some("A"));
     }
 }
