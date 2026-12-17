@@ -2091,15 +2091,48 @@ fn check_scrolled_caret(lines: &str, last_line: usize) {
 }
 
 #[test]
+fn rtl_composer_marks_a_selected_newline() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا\nاليوم");
+    layout_composer(&mut editor);
+    editor.perform(Action::Move(Motion::End));
+    let Selection::Caret(end) = editor.selection() else {
+        panic!("expected end of first line");
+    };
+    editor.perform(Action::Select(Motion::Left));
+    assert_eq!(editor.copy().as_deref(), Some("\n"));
+    let Selection::Range(spans) = editor.selection() else {
+        panic!("expected newline marker");
+    };
+    assert_eq!(spans.len(), 1);
+    assert!(spans[0].width > 0.0 && spans[0].height > 0.0);
+    assert_eq!(spans[0].y, end.y);
+    assert!((spans[0].x + spans[0].width - end.x).abs() < 1.0);
+}
+
+#[test]
 fn rtl_composer_collapses_english_selection_to_visual_edges() {
     use iced::advanced::text::{self, Editor};
     use iced::widget::text_editor::{Action, Motion, Selection};
     for (motion, prefix) in [(Motion::Left, "مرحبا R"), (Motion::Right, "مرحبا Rus")] {
         let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا Rust اليوم");
         layout_composer(&mut editor);
-        for _ in "مرحبا R".chars() {
+        for _ in "مرحبا ".chars() {
             editor.perform(Action::Move(Motion::Left));
         }
+        let x = |selection| match selection {
+            Selection::Caret(point) => point.x,
+            _ => panic!("expected caret"),
+        };
+        // Enter Rust from its visual right, then step left over s and back.
+        editor.perform(Action::Move(Motion::Left));
+        assert_eq!(editor.cursor().position.column, "مرحبا Rus".len());
+        let after_s = x(editor.selection());
+        editor.perform(Action::Move(Motion::Left));
+        assert!(x(editor.selection()) < after_s);
+        editor.perform(Action::Move(Motion::Right));
+        assert_eq!(x(editor.selection()), after_s);
         for _ in 0..2 {
             editor.perform(Action::Select(Motion::Left));
         }
@@ -2107,6 +2140,8 @@ fn rtl_composer_collapses_english_selection_to_visual_edges() {
         let Selection::Range(spans) = editor.selection() else {
             panic!("expected selected run");
         };
+        assert!(spans[0].x < after_s);
+        assert!((spans[0].x + spans[0].width - after_s).abs() < 1.0);
         let expected = if matches!(motion, Motion::Left) {
             spans[0].x
         } else {
@@ -2181,6 +2216,7 @@ fn rtl_composer_navigation_and_selection() {
     assert_eq!(edit(&mut app, Action::Move(Motion::Right)), 0);
 
     let _ = app.update(Message::Input("مرحبا Rust اليوم".into()));
+    drop(Keys::new(app.view()));
     edit(&mut app, Action::Move(Motion::Home));
     for _ in "مرحبا ".chars() {
         edit(&mut app, Action::Move(Motion::Left));

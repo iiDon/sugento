@@ -195,6 +195,31 @@ impl editor::Editor for Editor {
                         });
                     }
                     regions.extend(span);
+
+                    // A selected newline has no glyph. Mark it once, at
+                    // the trailing edge of the paragraph's last wrap.
+                    if run.line_i < end.line
+                        && buffer.lines[run.line_i]
+                            .layout_opt()
+                            .and_then(|rows| rows.last())
+                            .is_some_and(|last| {
+                                std::ptr::eq(last.glyphs.as_slice(), run.glyphs)
+                            })
+                    {
+                        let width =
+                            (run.line_height / 3.0).min(internal.bounds.width);
+                        let edge = if run.rtl {
+                            internal.bounds.width - run.line_w - width
+                        } else {
+                            run.line_w
+                        };
+                        regions.push(Rectangle {
+                            x: edge.clamp(0.0, internal.bounds.width - width),
+                            y: run.line_top,
+                            width,
+                            height: run.line_height,
+                        });
+                    }
                 }
                 Selection::Range(regions)
             }
@@ -354,15 +379,17 @@ impl editor::Editor for Editor {
                             }
                         }
                     } else {
+                        let motion = visual_motion(editor, motion);
                         editor.action(
                             font_system.raw(),
-                            cosmic_text::Action::Motion(to_motion(motion)),
+                            cosmic_text::Action::Motion(motion),
                         );
                     }
                 }
 
                 // Selection events
                 Action::Select(motion) => {
+                    let motion = visual_motion(editor, motion);
                     let cursor = editor.cursor();
 
                     if editor.selection_bounds().is_none() {
@@ -373,7 +400,7 @@ impl editor::Editor for Editor {
 
                     editor.action(
                         font_system.raw(),
-                        cosmic_text::Action::Motion(to_motion(motion)),
+                        cosmic_text::Action::Motion(motion),
                     );
 
                     // Deselect if selection matches cursor position
@@ -794,6 +821,56 @@ impl PartialEq for Weak {
             _ => false,
         }
     }
+}
+
+// cosmic-text 0.15 handles Left/Right by paragraph direction. In a
+// mixed row, step through the glyph on the requested side of the caret.
+// Next/Previous still handle grapheme boundaries within the cluster.
+fn visual_motion(
+    editor: &mut cosmic_text::Editor<'_>,
+    motion: Motion,
+) -> cosmic_text::Motion {
+    use cosmic_text::{Affinity, Motion as Step};
+    if !matches!(motion, Motion::Left | Motion::Right) {
+        return to_motion(motion);
+    }
+    let left = matches!(motion, Motion::Left);
+    let mut cursor = editor.cursor();
+    let line = &buffer_from_editor(editor).lines[cursor.line];
+    for row in line.layout_opt().into_iter().flatten() {
+        let Some(owner) = row.glyphs.iter().find(|g| match cursor.affinity {
+            Affinity::Before => g.start < cursor.index && cursor.index <= g.end,
+            Affinity::After => g.start <= cursor.index && cursor.index < g.end,
+        }) else {
+            continue;
+        };
+        if row.glyphs.iter().all(|g| {
+            g.level.is_rtl() == line.shape_opt().is_some_and(|s| s.rtl)
+        }) {
+            break;
+        }
+        let x = glyph_x(line.text(), owner, cursor.index);
+        let Some(target) = row.glyphs.iter().find(|g| {
+            let probe = x + if left { -0.01 } else { 0.01 };
+            g.x <= probe && probe < g.x + g.w
+        }) else {
+            break;
+        };
+        let forward = left == target.level.is_rtl();
+        // At a run boundary two logical positions share this x. Start
+        // from the target side before anchoring a new Shift selection.
+        if cursor.index < target.start || cursor.index > target.end {
+            cursor.index = if forward { target.start } else { target.end };
+            cursor.affinity = if forward {
+                Affinity::After
+            } else {
+                Affinity::Before
+            };
+            editor.set_cursor(cursor);
+        }
+        return if forward { Step::Next } else { Step::Previous };
+    }
+    to_motion(motion)
 }
 
 // A single directional run can be opposite to its paragraph. For

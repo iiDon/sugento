@@ -10,8 +10,9 @@ The composer uses iced's stock text_editor. Its public API exposes logical
 positions but no way to override selection rectangles or the caret.
 Use shaped rows for caret placement and visible runs for highlights.
 Collapse horizontal selections using the direction of the selected run.
-Keep cosmic-text's paragraph-based navigation, shaping, hit testing and
-wrapping.
+Use visual neighbors for Left and Right in mixed rows. Keep cosmic-text's
+grapheme stepping, shaping, hit testing and wrapping. Mark selected line
+breaks on the final wrapped row.
 
 When upgrading iced, remove the Cargo patch and this directory once
 cargo test rtl_composer passes against upstream and the mixed-direction
