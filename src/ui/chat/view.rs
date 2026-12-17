@@ -22,7 +22,7 @@ use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Who};
 use crate::question;
 use crate::status::State as Status;
 use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid, sp};
-use crate::style::{alpha, icon_size, radius, text_size};
+use crate::style::{alpha, icon_size, radius, text_size, tint};
 use crate::ui::{
     El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing, update_card,
 };
@@ -897,7 +897,7 @@ pub fn log<'a>(
             .align_y(Center),
         )
         .padding([sp::S6, sp::S12])
-        .style(solid(mix(CARD, VIOLET, 0.4)))
+        .style(solid(mix(CARD, VIOLET, tint::EDGE)))
         .on_press(Message::Chat(Event::Latest));
         container(back)
             .center_x(Fill)
@@ -1090,12 +1090,7 @@ mod tests {
         let chief = &mut project.agents[0];
         chief.transcript.clear();
         chief.push(Who::User, "أول رسالة");
-        chief.push(
-            Who::User,
-            "> افتح الملف
-
-راجع الإصدار 42",
-        );
+        chief.push(Who::User, "> افتح الملف\n\nراجع الإصدار 42");
         for entry in &mut chief.transcript {
             entry.thread = thread;
         }
