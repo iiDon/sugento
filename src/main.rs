@@ -1944,6 +1944,13 @@ impl App {
             start = app.update(Message::Shortcut(shortcuts::Shortcut::Palette));
             let _ = app.update(Message::Palette(palette::Msg::Query(words)));
         }
+        // `--find <words>` opens the chat search with the words typed in it.
+        if demo && let Some(words) = argument("--find") {
+            let find = |find| Message::Chat(ui::chat::Event::Find(find));
+            let open = app.update(Message::Shortcut(shortcuts::Shortcut::Find));
+            let shown = app.update(find(ui::chat::Find::Query(words)));
+            start = Task::batch([open, shown]);
+        }
         // What was cut off when the app last closed comes first.
         let recovered = if demo {
             Task::none()
@@ -2178,6 +2185,8 @@ impl App {
             palette::keys()
         } else if self.moving.is_some() {
             ui::threads::keys()
+        } else if self.chat_rows.search.open {
+            ui::chat::search_keys()
         } else {
             Subscription::none()
         };
@@ -4338,6 +4347,21 @@ impl App {
                 if shortcut == Shortcut::Help {
                     return self.update(Message::Help);
                 }
+                // The chat search, when the chat is on screen and nothing
+                // covers it.
+                if shortcut == Shortcut::Find {
+                    let covered = self.help
+                        || self.palette.open
+                        || self.popup.is_some()
+                        || self.agent_popup.is_some()
+                        || self.moving.is_some()
+                        || self.settings.is_some()
+                        || self.form.is_some();
+                    if covered || !self.chat_shown() || self.state.old_chat {
+                        return Task::none();
+                    }
+                    return self.update(Message::Chat(ui::chat::Event::Find(ui::chat::Find::Open)));
+                }
                 // The palette and Ctrl+J work over a card or team popup (they
                 // replace it), but never throw typed work away.
                 if shortcut.anywhere() && !self.help && !self.unsaved() {
@@ -4374,7 +4398,9 @@ impl App {
                         };
                         self.update(Message::ShowPage(page))
                     }
-                    Shortcut::Help | Shortcut::Palette | Shortcut::Next => Task::none(),
+                    Shortcut::Help | Shortcut::Palette | Shortcut::Next | Shortcut::Find => {
+                        Task::none()
+                    }
                 }
             }
             Message::Escape => {
@@ -4396,6 +4422,9 @@ impl App {
                     return focus::composer();
                 } else if self.settings.is_some() {
                     self.settings = None;
+                } else if self.chat_rows.search.open {
+                    return self
+                        .update(Message::Chat(ui::chat::Event::Find(ui::chat::Find::Close)));
                 } else if self.page == Page::Plan && self.plan_view.selected.is_some() {
                     self.plan_view.selected = None;
                 } else if let Some(id) = self.stoppable() {
@@ -6266,6 +6295,18 @@ impl App {
     pub fn stop_armed(&self, agent: AgentId) -> bool {
         self.escaped
             .is_some_and(|(id, at)| id == agent && at.elapsed() < ESC_AGAIN)
+    }
+
+    /// Whether a chat is on screen: the pane is open, wide enough for the
+    /// chat, and has an agent's chat in it.
+    fn chat_shown(&self) -> bool {
+        self.form.is_none()
+            && self.state.chat_open
+            && self.panes().chat != layout::Pane::Rail
+            && self
+                .project()
+                .zip(self.selected)
+                .is_some_and(|(p, id)| p.agent(id).is_some())
     }
 
     /// The agent Escape stops: the one whose chat is open, while it works.

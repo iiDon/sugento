@@ -15,7 +15,9 @@ use super::Event;
 use super::markdown::{self, Block, Line, Mark, Tone};
 use super::row::Id;
 use crate::Message;
-use crate::style::{BG, BLUE, LINE, MUTED, TEXT, VIOLET, bold, line, mix, panel};
+use crate::style::{
+    BG, BLUE, FOUND, FOUND_HERE, LINE, MUTED, TEXT, VIOLET, bold, line, mix, panel,
+};
 use crate::style::{alpha, radius, sp, text_size};
 use crate::table::Align;
 use crate::ui::{El, copy_button, grid, natural_widths, words_width};
@@ -23,10 +25,15 @@ use crate::ui::{El, copy_button, grid, natural_widths, words_width};
 /// The marked parts of every line of one editor.
 type Marks = Arc<Vec<Vec<(Range<usize>, Mark)>>>;
 
+/// What a chat search found in one editor: the line, the words in it, and
+/// whether it is the match the search is on.
+pub type Spots = Arc<Vec<(usize, Range<usize>, bool)>>;
+
 /// One editor's words and their marks.
 struct Editor {
     content: Content,
     marks: Marks,
+    found: Option<Spots>,
 }
 
 impl Editor {
@@ -35,6 +42,7 @@ impl Editor {
         Self {
             content: Content::with_text(&words.join("\n")),
             marks: Arc::new(lines.iter().map(|line| line.marks.clone()).collect()),
+            found: None,
         }
     }
 }
@@ -85,6 +93,8 @@ pub struct Texts {
     // Only one editor can own the selection. Read its words on input, so
     // drawing the Quote button never walks the message's blocks or cells.
     picked: Option<((u64, usize, usize), String)>,
+    /// The editors a search marked words in.
+    painted: Vec<(u64, usize, usize)>,
 }
 
 impl Texts {
@@ -140,6 +150,57 @@ impl Texts {
             content.perform(action);
             self.picked = content.selection().map(|words| (at, words));
         }
+    }
+
+    /// The lines of a message's words as its editors show them, without
+    /// markdown signs: (block, editor, line, words). None while the words
+    /// are not made yet.
+    pub fn lines(&self, key: u64) -> Option<Vec<(usize, usize, usize, String)>> {
+        let parts = self.parts.get(&key)?;
+        let mut all = Vec::new();
+        for (at, part) in parts.iter().enumerate() {
+            for (index, editor) in part.editors.iter().enumerate() {
+                for (line, words) in editor.content.lines().enumerate() {
+                    all.push((at, index, line, words.text.into_owned()));
+                }
+            }
+        }
+        Some(all)
+    }
+
+    /// Marks what a search found, by message, block and editor; the marks of
+    /// the search before go.
+    pub fn paint(&mut self, found: HashMap<(u64, usize, usize), Spots>) {
+        for at in std::mem::take(&mut self.painted) {
+            if let Some(editor) = self.editor_at(at) {
+                editor.found = None;
+            }
+        }
+        for (at, spots) in found {
+            if let Some(editor) = self.editor_at(at) {
+                editor.found = Some(spots);
+                self.painted.push(at);
+            }
+        }
+    }
+
+    fn editor_at(&mut self, (key, part, index): (u64, usize, usize)) -> Option<&mut Editor> {
+        self.parts
+            .get_mut(&key)?
+            .get_mut(part)?
+            .editors
+            .get_mut(index)
+    }
+
+    #[cfg(test)]
+    pub fn found(&self, key: u64) -> Vec<(usize, Range<usize>, bool)> {
+        let parts = self.parts.get(&key).into_iter().flatten();
+        let editors = parts.flat_map(|part| &part.editors);
+        editors
+            .filter_map(|editor| editor.found.as_deref())
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     pub fn selected(&self, key: u64) -> Option<&str> {
@@ -203,7 +264,20 @@ impl Default for Ink {
     }
 }
 
-fn format(mark: &Mark, _: &iced::Theme) -> highlighter::Format<Font> {
+/// How a run of words is painted: as its markdown marks it, or as a match of
+/// the chat search (`true` for the one the search is on) over the mark the
+/// words had, so a found word in code stays in code's font.
+#[derive(Clone, Copy)]
+enum Paint {
+    Mark(Mark),
+    Found(bool, Mark),
+}
+
+fn format(paint: &Paint, _: &iced::Theme) -> highlighter::Format<Font> {
+    let (mark, found) = match paint {
+        Paint::Mark(mark) => (mark, None),
+        Paint::Found(here, mark) => (mark, Some(*here)),
+    };
     let mut font = if mark.tone == Tone::Code {
         Font::MONOSPACE
     } else {
@@ -223,28 +297,41 @@ fn format(mark: &Mark, _: &iced::Theme) -> highlighter::Format<Font> {
         Tone::Bullet => Some(VIOLET),
     };
     let styled = mark.bold || mark.italic || mark.tone == Tone::Code;
+    let Some(here) = found else {
+        return highlighter::Format {
+            color,
+            font: styled.then_some(font),
+        };
+    };
+    // The match the search is on is bold; the font stays otherwise.
+    if here {
+        font.weight = font::Weight::Bold;
+    }
     highlighter::Format {
-        color,
-        font: styled.then_some(font),
+        color: Some(if here { FOUND_HERE } else { FOUND }),
+        font: (styled || here).then_some(font),
     }
 }
 
-/// Hands an editor the marks of its words, line by line.
+/// Hands an editor the marks of its words, line by line, and what a search
+/// found over them.
 struct Painter {
     marks: Marks,
+    found: Option<Spots>,
     line: usize,
 }
 
 impl iced::advanced::text::Highlighter for Painter {
     /// The message and editor first: a widget that is reused for other words
     /// then paints them anew.
-    type Settings = (u64, usize, usize, Marks);
-    type Highlight = Mark;
-    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, Mark)>;
+    type Settings = (u64, usize, usize, Marks, Option<Spots>);
+    type Highlight = Paint;
+    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, Paint)>;
 
     fn new(settings: &Self::Settings) -> Self {
         Self {
             marks: settings.3.clone(),
+            found: settings.4.clone(),
             line: 0,
         }
     }
@@ -258,9 +345,27 @@ impl iced::advanced::text::Highlighter for Painter {
     }
 
     fn highlight_line(&mut self, _line: &str) -> Self::Iterator<'_> {
-        let marks = self.marks.get(self.line).cloned().unwrap_or_default();
+        let marks = self.marks.get(self.line).map(Vec::as_slice).unwrap_or(&[]);
+        let mut paints: Vec<_> = marks
+            .iter()
+            .map(|(range, mark)| (range.clone(), Paint::Mark(*mark)))
+            .collect();
+        // Later runs win where they overlap: the found words come last, in
+        // the font of the words they start in.
+        let found = self.found.as_deref().into_iter().flatten();
+        paints.extend(
+            found
+                .filter(|(line, _, _)| *line == self.line)
+                .map(|(_, range, here)| {
+                    let base = marks
+                        .iter()
+                        .find(|(marked, _)| marked.contains(&range.start))
+                        .map_or_else(Mark::default, |(_, mark)| *mark);
+                    (range.clone(), Paint::Found(*here, base))
+                }),
+        );
         self.line += 1;
-        marks.into_iter()
+        paints.into_iter()
     }
 
     fn current_line(&self) -> usize {
@@ -279,7 +384,10 @@ fn selectable<'a>(
 ) -> iced::widget::TextEditor<'a, impl iced::advanced::text::Highlighter, Message> {
     iced::widget::text_editor(&editor.content)
         .on_action(move |action| Message::Chat(Event::Select(key, part, at, action)))
-        .highlight_with::<Painter>((key, part, at, editor.marks.clone()), format)
+        .highlight_with::<Painter>(
+            (key, part, at, editor.marks.clone(), editor.found.clone()),
+            format,
+        )
         .size(ink.size)
         .font(ink.font)
         .line_height(ink.line_height)

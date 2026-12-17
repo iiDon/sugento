@@ -63,6 +63,10 @@ pub const BROWN: Color = Color::from_rgb(0.70, 0.52, 0.38);
 /// An opaque highlight keeps selected chat text readable even on a violet
 /// message bubble. A translucent blue over that bubble was too light.
 pub const CHAT_SELECTION: Color = Color::from_rgb(0.02, 0.128, 0.35);
+/// Words a chat search found (#36), and the found words it is on now. The
+/// editor cannot paint behind words, so the words themselves change colour.
+pub const FOUND: Color = Color::from_rgb(0.86, 0.70, 0.42);
+pub const FOUND_HERE: Color = ORANGE;
 /// What a dot or a card lights up towards for a moment, when it flashes.
 pub const LIGHT: Color = Color::WHITE;
 
@@ -705,6 +709,30 @@ mod tests {
             for (ink, over) in inks {
                 let ratio = contrast(over, under);
                 assert!(ratio >= 4.5, "{ink} on {surface}: {ratio:.2}:1");
+            }
+        }
+    }
+
+    /// #36: words a chat search found, and the one it is on, stay readable
+    /// on every surface of the chat, also under the wash of the current one.
+    #[test]
+    fn found_words_pass_aa_on_the_chat_surfaces() {
+        let bubble = mix(CARD, VIOLET, alpha::FILL);
+        let surfaces = [
+            ("BG", BG),
+            ("PANEL", PANEL),
+            ("CARD", CARD),
+            ("TASK", TASK),
+            ("user bubble", bubble),
+            ("CHAT_SELECTION", CHAT_SELECTION),
+        ];
+        for (surface, under) in surfaces {
+            let washed = over(under, FOUND_HERE.scale_alpha(alpha::WASH));
+            for (name, ink) in [("FOUND", FOUND), ("FOUND_HERE", FOUND_HERE)] {
+                for (under, label) in [(under, surface), (washed, "its wash")] {
+                    let ratio = contrast(ink, under);
+                    assert!(ratio >= 4.5, "{name} on {label} of {surface}: {ratio:.2}:1");
+                }
             }
         }
     }

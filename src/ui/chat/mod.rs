@@ -4,8 +4,8 @@
 //! lists them. `message` draws one message, with `text` for its words as
 //! `markdown` reads them, `tools` the steps and folded turns, `hover` its
 //! action bar, and `composer` the box the user writes in. `filter` picks one
-//! conversation. This is a child of `ui`, so it can use its widgets without
-//! making them public.
+//! conversation, and `search` finds words in it (Ctrl+F). This is a child of
+//! `ui`, so it can use its widgets without making them public.
 
 mod composer;
 mod filter;
@@ -13,6 +13,7 @@ mod hover;
 mod markdown;
 mod message;
 mod row;
+mod search;
 mod text;
 mod tools;
 mod view;
@@ -23,5 +24,6 @@ pub use composer::suggestion_for;
 pub use composer::{recall, view as composer};
 pub use filter::Filter;
 pub use row::live_text;
+pub use search::{Find, keys as search_keys};
 pub use view::{Event, extras, follow, hold, keep, log, replies, sync, update};
 pub use window::{Key, View};
