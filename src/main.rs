@@ -7017,20 +7017,29 @@ impl App {
                     .iter_mut()
                     .find(|c| c.id == card)
                     .ok_or("Your task is not on the board any more.")?;
+                // Blocks can repeat a completion just like report_done.
+                if item.done {
+                    return Ok(Applied(None, None));
+                }
                 item.done = true;
                 item.finished = Some(true);
+                // A closed PR produces neither a merge nor a NoPr event.
+                let closed = item.pr.as_ref().is_some_and(|pr| pr.state == "CLOSED");
                 if let Some(parent) = project.parent_of(from) {
                     let text = format!("Task finished. {summary}");
                     let reply_to = answers(project, from, parent);
                     // Routine news: the app takes the pull request from here
                     // and wakes the lead when it merges, fails or is missing.
                     let lead = project.agent(parent).map(|a| a.role.clone());
-                    let routed =
-                        lead.map(|lead| route::route(role, &lead, true, route::Mail::Done));
-                    if routed == Some(Route::Quiet) {
+                    let mail = route::Mail::Done { summary: &summary };
+                    let routed = lead.map(|lead| route::route(role, &lead, true, mail));
+                    if routed == Some(Route::Quiet) && !closed {
                         project.deliver_quiet(parent, &from_name, &text, reply_to);
                     } else {
                         project.deliver_reply(parent, &from_name, &text, reply_to);
+                        if routed == Some(Route::Cut) {
+                            self.cut_for_mail(pi, parent, true);
+                        }
                     }
                 }
             }
@@ -12264,12 +12273,26 @@ pub(crate) mod tests {
         let done = Action::Done {
             summary: "Added the page; PR #4.".into(),
         };
-        let _ = app.apply_actions(0, worker, vec![done]);
+        let _ = app.apply_actions(0, worker, vec![done.clone(), done]);
         let agent = app.state.projects[0].agent(lead).unwrap();
         assert!(agent.inbox.is_empty(), "{:?}", agent.inbox);
-        assert!(agent.notes.iter().any(|n| n.contains("Task finished")));
+        assert_eq!(
+            agent
+                .notes
+                .iter()
+                .filter(|n| n.contains("Task finished"))
+                .count(),
+            1
+        );
         // It still shows in the lead's chat.
-        assert!(agent.transcript.iter().any(|e| e.text.contains("PR #4")));
+        assert_eq!(
+            agent
+                .transcript
+                .iter()
+                .filter(|e| e.text.contains("Added the page"))
+                .count(),
+            1
+        );
         // A question from the same worker still wakes it.
         let to = agent.name.clone();
         let ask = Action::Tell {

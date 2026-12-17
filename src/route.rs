@@ -33,7 +33,7 @@ pub enum Route {
 #[derive(Clone, Copy, Debug)]
 pub enum Mail<'a> {
     /// The `done` action: the task is finished and its pull request is open.
-    Done,
+    Done { summary: &'a str },
     /// A `tell`. `answers` when it answers mail from the lead; `tracked`
     /// when the app already follows the sender's pull request, so news about
     /// it is the app's to act on.
@@ -54,8 +54,9 @@ pub fn route(from: &Role, to: &Role, own_lead: bool, mail: Mail) -> Route {
         // A finished task with its pull request is the app's to take on: it
         // reviews it, merges it in Autopilot and tells the lead when it is
         // merged, fails, or turns out to have no pull request.
-        Mail::Done if own_lead => Route::Quiet,
-        Mail::Done => Route::Wake,
+        Mail::Done { summary } if is_question(summary) => Route::Cut,
+        Mail::Done { summary } if own_lead && !contradicts_success(summary) => Route::Quiet,
+        Mail::Done { .. } => Route::Wake,
         Mail::Tell { text, .. } if is_question(text) => Route::Cut,
         Mail::Tell {
             text,
@@ -96,6 +97,38 @@ fn asks_in_prose(text: &str) -> bool {
             || url[..end].ends_with('?')
             || url[end..].contains(['?', '？', '؟'])
     })
+}
+
+/// Unlike free-form mail, `done` explicitly declares success and includes
+/// a description of the work. Surface contradictory news even there.
+fn contradicts_success(summary: &str) -> bool {
+    let lower = summary.to_lowercase().replace('’', "'");
+    lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .any(|word| {
+            word.ends_with("n't")
+                || matches!(
+                    word,
+                    "but"
+                        | "except"
+                        | "red"
+                        | "not"
+                        | "never"
+                        | "cannot"
+                        | "unable"
+                        | "without"
+                        | "لكن"
+                        | "لم"
+                        | "لا"
+                        | "غير"
+                )
+                || [
+                    "fail", "block", "error", "conflict", "stuck", "need", "missing", "broken",
+                    "skip", "timeout", "فشل", "تعذر",
+                ]
+                .iter()
+                .any(|prefix| word.starts_with(prefix))
+        })
 }
 
 /// Plain good news that needs nobody to act: it says the work is finished,
@@ -152,7 +185,12 @@ mod tests {
 
     #[test]
     fn a_finished_task_starts_no_turn_for_its_lead() {
-        assert_eq!(route(&WORKER, &LEAD, true, Mail::Done), Route::Quiet);
+        let done = |summary| route(&WORKER, &LEAD, true, Mail::Done { summary });
+        assert_eq!(done("Added the page; PR #4."), Route::Quiet);
+        assert_eq!(done("Done but tests fail"), Route::Wake);
+        assert_eq!(done("PR open, checks red"), Route::Wake);
+        assert_eq!(done("Checks aren't green"), Route::Wake);
+        assert_eq!(done("هل أدمج؟"), Route::Cut);
     }
 
     #[test]
@@ -219,7 +257,8 @@ mod tests {
         assert_eq!(route(&LEAD, &chief, true, ask), Route::Wake);
         assert_eq!(route(&LEAD, &WORKER, false, ask), Route::Wake);
         assert_eq!(route(&WORKER, &WORKER, false, ask), Route::Wake);
-        assert_eq!(route(&chief, &LEAD, false, Mail::Done), Route::Wake);
+        let done = Mail::Done { summary: "Done" };
+        assert_eq!(route(&chief, &LEAD, false, done), Route::Wake);
     }
 
     #[test]
