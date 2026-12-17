@@ -9946,11 +9946,20 @@ fn a_pasted_image_lands_in_the_chat_it_was_pasted_in() {
     let chief = app.selected.unwrap();
     let worker = app.state.projects[0].agents[1].id;
     // Ctrl+V in the orchestrator's chat, then the user goes to a worker's
-    // chat before the image is ready.
+    // chat before the image is ready. The real message carries the chat.
+    let task = app.update(Message::PasteKey);
+    assert_eq!(task.units(), 1, "the image is read in the background");
     let pasted_in = app.draft_key();
     let _ = app.update(Message::ChatWith(worker));
-    let _ = app.paste_image_into(pasted_in, crate::paste::sample());
+    let _ = app.update(Message::ImagePasted(
+        pasted_in,
+        Ok(Some(crate::paste::sample())),
+    ));
     assert!(app.images.is_empty(), "not in the worker's box");
+    assert_eq!(app.adding_images, 0);
+    // Plain text pasted in the orchestrator's chat does not land here either.
+    let task = app.update(Message::ImagePasted(pasted_in, Ok(None)));
+    assert_eq!(task.units(), 0, "no clipboard read for another chat");
     // The worker's own paste still goes to its own box.
     let _ = app.paste_image(crate::paste::sample());
     assert_eq!(app.images.len(), 1);
