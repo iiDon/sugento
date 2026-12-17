@@ -20,7 +20,10 @@ use crate::model::PrInfo;
 const FRESH: u64 = 300;
 
 /// A git call that takes longer than this (a hung remote, say) is given up.
-const GIT_LIMIT: Duration = Duration::from_secs(30);
+/// Unit tests run real git on a machine that may be loaded; there a slow
+/// call must not be mistaken for a hung one (the hang itself is tested with
+/// its own short limit in `a_git_call_that_hangs_is_given_up`).
+const GIT_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 30 });
 
 /// What a look at the worker's folder found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1509,11 +1512,18 @@ mod tests {
     fn a_git_call_that_hangs_is_given_up() {
         let (root, work) = repo("slow");
         let mut command = crate::safe_git::command(&work);
-        command.args(["-c", "alias.slow=!sleep 20", "slow"]);
+        command.args(["-c", "alias.slow=!sleep 60", "slow"]);
+        // Left to run, the alias would end by itself after 60 s with `Ok`;
+        // the "took too long" error is the proof it was given up on. A give-up
+        // that still waited for the alias to end cannot return before its
+        // 60 s, so the bound holds that apart with no load margin needed.
         let began = Instant::now();
         let given_up = run(command, Duration::from_millis(500));
         assert_eq!(given_up, Err("took too long".to_owned()));
-        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "waited for the hang"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

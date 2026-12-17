@@ -734,10 +734,10 @@ pub(crate) mod tests {
             c
         };
         slow.current_dir(std::env::temp_dir());
-        let started = std::time::Instant::now();
+        // A command left to run would end with `Ok` after its 30 s; the
+        // "took longer" error is the proof it was killed, with no clock.
         let result = run_limited(slow, std::time::Duration::from_millis(300));
         assert!(result.unwrap_err().contains("took longer"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]

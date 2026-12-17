@@ -119,6 +119,10 @@ impl Fixture {
 
 type Act = fn(&mut dyn FnMut(&[&str], &str));
 
+/// Extra tries of the control run (about 1.1 s apart) before "the control did
+/// not run the program" is reported.
+const CONTROL_TRIES: u32 = 60;
+
 /// One vector: with plain git the marker must appear (the control), with
 /// the helper it must not.
 fn vector(name: &str, network: bool, prepare: fn(&Fixture), act: Act) {
@@ -154,9 +158,13 @@ fn vector_inner(name: &str, network: bool, prepare: fn(&Fixture), act: Act) {
         };
         act(&mut run);
         // Git can skip a content check it thinks it has done a moment ago
-        // (racy timestamps), most often when the machine is busy. The control
-        // is given three tries; the hardened run is not retried.
-        for _ in 0..2 {
+        // (racy timestamps), and a script that was only just written can be
+        // held shut for a moment by a scanner or a busy disk, most often when
+        // the machine is busy. The control is tried again until it runs the
+        // program: the number of tries only ends a control that can never run
+        // it, so a loaded machine cannot run it out. The hardened run is not
+        // retried.
+        for _ in 0..CONTROL_TRIES {
             if harden || fx.marker.exists() {
                 break;
             }
@@ -2350,10 +2358,12 @@ fn leaks(v: &Vector, how: u8) -> Option<bool> {
         let mut stdin = child.stdin.take().unwrap();
         let _ = stdin.write_all(input.as_bytes());
     }
-    // A fake server never answers: stop as soon as it is reached, or after 20 s.
+    // A fake server never answers: stop as soon as it is reached. On a busy
+    // machine git can take far longer than a few seconds to start; the long
+    // cap only guards against a hang.
     let started = std::time::Instant::now();
     let mut reached = false;
-    while started.elapsed() < std::time::Duration::from_secs(10) {
+    while started.elapsed() < std::time::Duration::from_secs(180) {
         if listener.accept().is_ok() {
             reached = true;
             break;
@@ -2700,18 +2710,18 @@ fn the_prefetch_returns_at_once_while_a_slow_git_reads() {
     prefetch_with(move || {
         let _ = background.set(read_user_with(&|args, folder| {
             let _ = reading.send(());
-            let _ = gate.recv_timeout(std::time::Duration::from_secs(20));
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(300));
             fake_user_git(args, folder)
         }));
     });
     // Git is inside its read and still waiting: the caller was not held up.
     entered
-        .recv_timeout(std::time::Duration::from_secs(20))
+        .recv_timeout(std::time::Duration::from_secs(300))
         .unwrap();
     assert!(cell.get().is_none());
     drop(release);
     let limit = std::time::Instant::now();
-    while cell.get().is_none() && limit.elapsed() < std::time::Duration::from_secs(20) {
+    while cell.get().is_none() && limit.elapsed() < std::time::Duration::from_secs(300) {
         std::thread::yield_now();
     }
     assert_eq!(cell.get().unwrap().ask_pass.as_deref(), Some("askme"));
