@@ -59,9 +59,20 @@ fn crash_probe(args: &[String]) -> Option<i32> {
             }
             return Some(1);
         }
-        // An address no program owns, out of sight of the optimiser.
+        // Ask the OS to deliver a fault instead of dereferencing an invalid
+        // Rust pointer (undefined even with write_volatile).
+        #[cfg(windows)]
         "access" => unsafe {
-            std::ptr::without_provenance_mut::<u8>(std::hint::black_box(16)).write_volatile(1)
+            windows_sys::Win32::System::Diagnostics::Debug::RaiseException(
+                0xC0000005,
+                1,
+                0,
+                std::ptr::null(),
+            );
+        },
+        #[cfg(unix)]
+        "access" => unsafe {
+            libc::raise(libc::SIGILL);
         },
         "abort" => std::process::abort(),
         _ => return Some(2),

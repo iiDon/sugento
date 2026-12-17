@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::os::fd::IntoRawFd;
 use std::sync::Once;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
 use libc::c_int;
 
@@ -19,7 +19,8 @@ const SIGNALS: [c_int; 5] = [
 ];
 
 static LOG: AtomicI32 = AtomicI32::new(-1);
-static mut PREVIOUS: [Option<libc::sigaction>; SIGNALS.len()] = [None; SIGNALS.len()];
+static PREVIOUS: [AtomicPtr<libc::sigaction>; SIGNALS.len()] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; SIGNALS.len()];
 
 const TEMPLATE: &[u8] = concat!(
     "signal=00 pid=0x00000000 version=",
@@ -54,13 +55,19 @@ fn install_once() {
         LOG.store(file.into_raw_fd(), Ordering::Release);
         for (at, &sig) in SIGNALS.iter().enumerate() {
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_signal as usize;
+            action.sa_sigaction = on_signal as *const () as usize;
             action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigemptyset(&mut action.sa_mask);
             let mut old: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(sig, &action, &mut old) == 0 {
-                (*(&raw mut PREVIOUS))[at] = Some(old);
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0
+                || old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
             }
+            // Another thread can take the signal as soon as sigaction runs.
+            // Publish its immutable, process-lifetime disposition first.
+            PREVIOUS[at].store(Box::into_raw(Box::new(old)), Ordering::Release);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
         }
     }
 }
@@ -78,33 +85,24 @@ fn fill(line: &mut [u8], sig: c_int) {
     line[8] = b'0' + sig % 10;
 }
 
-extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
     record(sig);
     let Some(at) = SIGNALS.iter().position(|&s| s == sig) else {
         return;
     };
-    // SAFETY: written once in `install_once`, before this handler was set.
-    let previous = unsafe { (*(&raw const PREVIOUS))[at] };
+    let previous = PREVIOUS[at].load(Ordering::Acquire);
+    // Let the kernel dispatch the previous handler with its own mask,
+    // flags and ABI. A hardware fault repeats at the faulting instruction,
+    // preserving the address Rust needs to recognize stack overflow.
     unsafe {
-        match previous {
-            Some(old) if old.sa_sigaction == libc::SIG_IGN => {}
-            Some(old) if old.sa_sigaction != libc::SIG_DFL => {
-                if old.sa_flags & libc::SA_SIGINFO != 0 {
-                    let call: extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) =
-                        std::mem::transmute(old.sa_sigaction);
-                    call(sig, info, context);
-                } else {
-                    let call: extern "C" fn(c_int) = std::mem::transmute(old.sa_sigaction);
-                    call(sig);
-                }
-            }
-            // Back to the default: a fault happens again on return and ends
-            // the app, and abort() raises again by itself.
-            _ => {
-                let mut default: libc::sigaction = std::mem::zeroed();
-                default.sa_sigaction = libc::SIG_DFL;
-                libc::sigaction(sig, &default, std::ptr::null_mut());
-            }
+        if previous.is_null() || libc::sigaction(sig, previous, std::ptr::null_mut()) != 0 {
+            libc::_exit(128 + sig);
+        }
+        // kill/raise do not repeat. User-originated codes are nonpositive
+        // on Linux and start at 0x10001 on Darwin. Queue the signal for
+        // delivery when this handler returns and unblocks it.
+        if sig == libc::SIGABRT || info.is_null() || !(1..0x10000).contains(&(*info).si_code) {
+            libc::raise(sig);
         }
     }
 }

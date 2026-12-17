@@ -16,6 +16,11 @@ fn crash(kind: &str) -> PathBuf {
         .status()
         .unwrap();
     assert!(!status.success(), "the probe did not crash: {status}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGILL));
+    }
     home
 }
 
