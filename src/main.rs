@@ -3261,10 +3261,15 @@ impl App {
             Task::none()
         };
         let project = self.project().map(|p| p.key);
+        let chat = (self.selected, self.thread);
         let task = self.apply(message);
+        let changed_project = self.project().map(|p| p.key) != project;
+        if changed_project || chat != (self.selected, self.thread) {
+            self.chat_rows.texts.deselect();
+        }
         // A deletion can put a different project at the very same index.
         // Drop both the cached rows and their expansion before the next draw.
-        if self.project().map(|p| p.key) != project {
+        if changed_project {
             self.strip = Default::default();
         }
         if check_palette && self.palette.open {

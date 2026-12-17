@@ -3748,7 +3748,7 @@ fn a_quote_goes_from_message_to_chip_to_prompt_to_bar() {
     let size = iced::Size::new(1024.0, 768.0);
     let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
     // The user's words, without the quote, are selectable.
-    assert!(app.chat_rows.texts.holds(true, "Please merge it"));
+    assert!(app.chat_rows.texts.holds("Please merge it"));
     screen
         .find(|c: Candidate<'_>| match c {
             Candidate::Text { content, .. } => content.starts_with("> ").then_some(()),
@@ -3992,7 +3992,7 @@ fn old_saved_chats_load_and_quote() {
     let size = iced::Size::new(1024.0, 768.0);
     let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
     // The user's words, without the quote, are selectable.
-    assert!(app.chat_rows.texts.holds(true, "Add a login page."));
+    assert!(app.chat_rows.texts.holds("Add a login page."));
     screen.find("Make it simple").expect("the quote above them");
     screen
         .find(|c: Candidate<'_>| match c {

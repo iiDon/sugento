@@ -182,14 +182,14 @@ pub fn bar<'a>() -> El<'a> {
 
 /// The Quote button and the Copy button of a message. With part of the words
 /// `picked` (selected), Quote takes only that part.
-fn copy_and_quote<'a>(words: &str, picked: Option<&str>) -> El<'a> {
+pub(super) fn copy_and_quote<'a>(words: &str, picked: Option<&str>) -> El<'a> {
     let (label, quote) = match picked {
         Some(picked) => (crate::words::QUOTE_SELECTION, picked),
         None => (crate::words::QUOTE, words),
     };
     row![
-        button(text(label).size(11).color(MUTED))
-            .padding([3, 6])
+        button(text(label).size(crate::style::SMALL).color(MUTED))
+            .padding(crate::style::sp::CHIP)
             .style(ghost(false))
             .on_press(Message::QuoteWords(quote.to_owned())),
         copy_button(words),
@@ -303,15 +303,16 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     } else {
         (None, words)
     };
-    // Words selected in the message: Quote takes only those.
-    let picked = if from_user {
-        look.texts.selected(true, words)
+    // Only the visible editor can supply a selection. A collapsed message
+    // must not quote a hidden selection from the expanded version.
+    let cut = if from_user { None } else { chatlog::cut(words) };
+    let shown = if look.open {
+        words
     } else {
-        look.texts
-            .selected(false, words)
-            .or_else(|| chatlog::cut(words).and_then(|first| look.texts.selected(false, first)))
+        cut.unwrap_or(words)
     };
-    let picked = picked.as_deref();
+    let key = super::text::key(said.id, from_user, shown);
+    let picked = look.texts.selected(key);
     let mut all = Column::new().spacing(6);
     if !look.stacked {
         let mut head = header(look.project, said);
@@ -352,7 +353,7 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
             line_height: 1.3,
             ..Ink::default()
         };
-        let bubble = container(container(look.texts.show(true, words, ink)).width(width))
+        let bubble = container(container(look.texts.show(key, words, ink)).width(width))
             .padding([9, 13])
             .style(panel(
                 mix(CARD, VIOLET, 0.30),
@@ -371,19 +372,16 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
         return container(all.max_width(WIDEST)).align_right(Fill).into();
     }
     if !words.is_empty() {
-        let body = match chatlog::cut(words) {
-            None => look.texts.show(false, words, Ink::default()),
-            Some(first) => {
-                let label = if look.open { "Show less" } else { "Show more" };
-                let more = button(text(label).size(12).color(BLUE))
-                    .padding([3, 6])
-                    .style(ghost(false))
-                    .on_press(look.toggle);
-                let shown = if look.open { words } else { first };
-                column![look.texts.show(false, shown, Ink::default()), more]
-                    .spacing(6)
-                    .into()
-            }
+        let body = look.texts.show(key, shown, Ink::default());
+        let body = if cut.is_some() {
+            let label = if look.open { "Show less" } else { "Show more" };
+            let more = button(text(label).size(12).color(BLUE))
+                .padding([3, 6])
+                .style(ghost(false))
+                .on_press(look.toggle);
+            column![body, more].spacing(6).into()
+        } else {
+            body
         };
         all = all.push(if look.stacked {
             row![container(body).width(Fill), copy_and_quote(words, picked)]
@@ -432,9 +430,10 @@ pub fn note<'a>(texts: &'a Texts, said: &Row<'a>) -> El<'a> {
     };
     // The room the buttons beside it leave.
     let width = words_width(&entry.text, 12.0, Font::DEFAULT, 300.0);
+    let key = super::text::key(said.id, false, &entry.text);
     let mut line = row![
         icon(Icon::Alert, 12.0, ORANGE.scale_alpha(0.8)),
-        container(texts.show(false, &entry.text, ink)).width(width),
+        container(texts.show(key, &entry.text, ink)).width(width),
     ]
     .spacing(8)
     .align_y(Center)

@@ -299,6 +299,7 @@ pub fn sync(app: &mut App) {
     };
     // The words only change when an entry or a piece of mail is added.
     let stamp = (
+        project.key,
         agent.id,
         agent.last_entry,
         agent.transcript.len(),
@@ -313,9 +314,9 @@ pub fn sync(app: &mut App) {
     let words = rows
         .iter()
         .chain(&sent)
-        .filter_map(|row| row.entry)
-        .filter(|entry| entry.who != Who::Tool)
-        .flat_map(|entry| {
+        .filter_map(|row| Some((row.id, row.entry?)))
+        .filter(|(_, entry)| entry.who != Who::Tool)
+        .flat_map(|(id, entry)| {
             // A question card shows the question without its buttons' line.
             let asked = entry.question.as_ref().map(|_| question::text(entry));
             let plain = entry.who == Who::User;
@@ -330,7 +331,7 @@ pub fn sync(app: &mut App) {
             [Some(words), chatlog::cut(words)]
                 .into_iter()
                 .flatten()
-                .map(move |words| (plain, words))
+                .map(move |words| (id, plain, words))
         });
     view.texts.sync(words);
 }
@@ -745,8 +746,10 @@ pub fn log<'a>(
                     && let Some(asked) = &entry.question
                 {
                     let words = question::text(entry);
-                    let words = view.texts.show(false, words, Default::default());
-                    return question_card(words, agent.id, entry, asked, speaker);
+                    let key = super::text::key(said.id, false, words);
+                    let actions = message::copy_and_quote(words, view.texts.selected(key));
+                    let words = view.texts.show(key, words, Default::default());
+                    return question_card(words, actions, agent.id, entry, asked, speaker);
                 }
                 if let Some(entry) = said.entry
                     && let Some(report) = &entry.report
