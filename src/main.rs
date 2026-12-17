@@ -929,6 +929,8 @@ pub enum Message {
     SelectProject(usize),
     /// Jump from the sidebar to a pending question without a board card.
     OpenQuestion(usize, AgentId),
+    /// "+N more" (or "Show less") under the status strip above the chat.
+    StripMore,
     /// Open a project and show only one of its repos.
     SelectRepo(usize, usize),
     NewProject,
@@ -3069,7 +3071,13 @@ impl App {
         } else {
             Task::none()
         };
+        let project = self.project().map(|p| p.key);
         let task = self.apply(message);
+        // A deletion can put a different project at the very same index.
+        // Drop both the cached rows and their expansion before the next draw.
+        if self.project().map(|p| p.key) != project {
+            self.strip = Default::default();
+        }
         if check_palette && self.palette.open {
             self.refresh_palette();
         }
@@ -3215,6 +3223,7 @@ impl App {
                     | Message::Copy(_)
                     | Message::SelectProject(_)
                     | Message::OpenQuestion(..)
+                    | Message::StripMore
                     | Message::SelectRepo(_, _)
                     | Message::Escape
                     | Message::Shortcut(_)
@@ -4366,6 +4375,10 @@ impl App {
             }
             Message::DeleteProject => {
                 self.delete_project();
+                Task::none()
+            }
+            Message::StripMore => {
+                self.strip.open = !self.strip.open;
                 Task::none()
             }
             Message::OpenQuestion(index, id) => {

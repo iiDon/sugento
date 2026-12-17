@@ -449,8 +449,7 @@ pub fn waiting(projects: &[Project]) -> Vec<Go> {
                 here.push((entry.at, Go::Question(project.key, agent.id)));
             }
         }
-        // Stable: equal waits keep the board's order.
-        here.sort_by_key(|(since, _)| *since);
+        digest::longest_wait_first(&mut here, |(since, _)| *since);
         all.extend(here.into_iter().map(|(_, go)| go));
     }
     all

@@ -13,7 +13,8 @@ use crate::style::{
     text_size,
 };
 
-fn look(mark: Mark) -> (Icon, Color) {
+/// The icon and colour of a line, also used by the status strip.
+pub(super) fn look(mark: Mark) -> (Icon, Color) {
     match mark {
         Mark::Done => (Icon::CheckCircle, GREEN),
         Mark::Waiting => (Icon::User, ORANGE),

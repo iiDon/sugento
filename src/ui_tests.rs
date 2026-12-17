@@ -7038,3 +7038,117 @@ fn popup_detail_rows_follow_tab_order_and_branch_copy_does_not_open_a_link() {
         assert!(matches!(sent, Message::Copy(value) if value == card.branch));
     }
 }
+
+fn strip_app() -> App {
+    let mut app = demo_app();
+    app.state.chat = 900.0;
+    let project = &mut app.state.projects[0];
+    for agent in &mut project.agents {
+        agent.busy = false;
+        agent.needs_user = false;
+        agent.inbox.clear();
+        agent.error.clear();
+        agent.transcript.clear();
+        agent.stopped_by_user = false;
+        agent.resume = Default::default();
+    }
+    project.cards.truncate(4);
+    for card in &mut project.cards {
+        card.merged = false;
+        card.closed = false;
+        card.pr = None;
+        card.done = false;
+        card.finished = Some(false);
+        card.marks.ended = None;
+    }
+    app.selected = project.chief().map(|a| a.id);
+    app
+}
+
+#[test]
+fn the_chat_strip_expands_and_collapses_only_in_this_project() {
+    let mut app = strip_app();
+    let project = &mut app.state.projects[0];
+    for i in 0..4 {
+        let id = project.cards[i].worker;
+        crate::ask_user(project, id, "Can I add a cache?", vec![]);
+    }
+    let mut other = project.clone();
+    other.key = model::fresh_key();
+    app.state.projects[1] = other;
+    let click = |app: &mut App, rows, label: &'static str| {
+        app.strip
+            .tick(false, &app.state.projects, app.state.current);
+        interact_sized(app, iced::Size::new(1600.0, 1000.0), |screen| {
+            assert_eq!(count_text(screen, "Choose Allow or Deny"), rows);
+            screen.click(label).expect("strip toggle");
+        });
+    };
+    click(&mut app, 3, "+1 more");
+    click(&mut app, 4, "Show less");
+    click(&mut app, 3, "+1 more");
+    assert!(app.strip.open);
+    let _ = app.update(Message::SelectProject(1));
+    click(&mut app, 3, "+1 more");
+}
+
+#[test]
+fn the_chat_strip_opens_the_orchestrators_card_thread_from_a_lead() {
+    let mut app = strip_app();
+    let project = &mut app.state.projects[0];
+    let chief = project.chief().unwrap().id;
+    app.selected = Some(project.lead_of(0).unwrap().id);
+    let thread = model::Thread::Card(project.cards[0].id);
+    crate::ask_user(project, chief, "Can I add a cache?", vec![]);
+    let entry = chief_mut(project).transcript.last_mut().unwrap();
+    entry.thread = thread;
+    let key = crate::ui::chat::Key::Entry(entry.id);
+    app.strip.tick(true, &app.state.projects, app.state.current);
+    interact_sized(&mut app, iced::Size::new(1600.0, 1000.0), |screen| {
+        click_nth(screen, "Choose Allow or Deny", 0);
+    });
+    assert_eq!(app.selected, Some(chief));
+    assert_eq!(app.open_thread(), thread);
+    assert_eq!(app.chat_rows.jumping(chief), Some(key));
+    assert!(app.popup.is_none());
+}
+
+/// The status strip above the chat lists what needs the user by its task's
+/// title and the one thing to do (#459), and a click on a row opens that
+/// card. With nothing to do it is not there at all.
+#[test]
+fn a_row_of_the_chat_strip_opens_its_card() {
+    let mut app = strip_app();
+    let shown = |app: &mut App, words: &'static str| {
+        app.strip.tick(true, &app.state.projects, app.state.current);
+        let mut screen = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1600.0, 1000.0),
+            app.view(),
+        );
+        count_text(&mut screen, words)
+    };
+    assert_eq!(shown(&mut app, "Choose Allow or Deny"), 0);
+
+    let project = &mut app.state.projects[0];
+    let (card, worker) = (project.cards[1].id, project.cards[1].worker);
+    let agent = project.agent_mut(worker).unwrap();
+    agent.needs_user = true;
+    crate::question::ask(agent, worker, "Can I add a cache?", Vec::new());
+    assert_eq!(shown(&mut app, "Choose Allow or Deny"), 1);
+    let messages: Vec<Message> = {
+        let mut screen = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1600.0, 1000.0),
+            app.view(),
+        );
+        click_nth(&mut screen, "Choose Allow or Deny", 0);
+        screen.into_messages().collect()
+    };
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::OpenCard(id) if *id == card)),
+        "{messages:?}"
+    );
+}
