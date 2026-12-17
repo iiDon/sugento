@@ -124,7 +124,10 @@ fn dump_of(dumps: &Path, run: &Unclean) -> Option<PathBuf> {
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|at| at >= since);
-        (name.to_string_lossy().ends_with(&suffix) && newer).then(|| entry.path())
+        (name.to_string_lossy().ends_with(&suffix)
+            && newer
+            && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+        .then(|| entry.path())
     })
 }
 

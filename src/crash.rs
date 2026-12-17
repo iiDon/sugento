@@ -29,8 +29,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_DWORD, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcessId, GetCurrentThreadId,
@@ -94,10 +94,13 @@ fn install_once() {
     // turns WER off for its children: no event, no LocalDumps dump.
     unsafe { SetErrorMode(GetErrorMode() & !SEM_NOGPFAULTERRORBOX) };
     let dumps = folder.join(DUMPS);
-    let _ = std::fs::create_dir_all(&dumps);
+    let available = std::fs::create_dir_all(&dumps).is_ok();
+    if available {
+        prune(&dumps);
+    }
     // WER reads LocalDumps per exe name. A dev build (and its crash test)
     // must not point the installed app's key at its own folder.
-    if !cfg!(debug_assertions) {
+    if available && !cfg!(any(debug_assertions, test)) {
         register_local_dumps(&dumps);
     }
     start_watcher(&folder);
@@ -152,8 +155,8 @@ fn exe_name() -> String {
         .unwrap_or_else(|| "sugento.exe".into())
 }
 
-/// Per user, so no admin rights. Rewritten on each start, so it follows a
-/// moved data folder.
+/// Initialize only a new per-user key. Even a partially configured key
+/// may intentionally inherit other values from the global WER settings.
 fn register_local_dumps(dumps: &Path) {
     let key = wide(format!(
         "Software\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\{}",
@@ -166,6 +169,7 @@ fn register_local_dumps(dumps: &Path) {
     let count = (KEEP_DUMPS as u32).to_le_bytes();
     let mini = 1u32.to_le_bytes();
     let mut handle = null_mut();
+    let mut disposition = 0;
     unsafe {
         if RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -176,7 +180,7 @@ fn register_local_dumps(dumps: &Path) {
             KEY_SET_VALUE,
             null(),
             &mut handle,
-            null_mut(),
+            &mut disposition,
         ) != ERROR_SUCCESS
         {
             return;
@@ -191,9 +195,11 @@ fn register_local_dumps(dumps: &Path) {
                 data.len() as u32,
             )
         };
-        set("DumpFolder", REG_EXPAND_SZ, &folder);
-        set("DumpCount", REG_DWORD, &count);
-        set("DumpType", REG_DWORD, &mini);
+        if disposition == REG_CREATED_NEW_KEY {
+            set("DumpFolder", REG_EXPAND_SZ, &folder);
+            set("DumpCount", REG_DWORD, &count);
+            set("DumpType", REG_DWORD, &mini);
+        }
         RegCloseKey(handle);
     }
 }
@@ -365,7 +371,8 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
         return;
     }
     let _ = std::fs::create_dir_all(dumps);
-    let Ok(file) = std::fs::File::create(dumps.join(dump_name(pid))) else {
+    let path = dumps.join(dump_name(pid));
+    let Ok(file) = std::fs::File::create(&path) else {
         return;
     };
     let info = MINIDUMP_EXCEPTION_INFORMATION {
@@ -374,7 +381,7 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
         // The pointers are addresses in the crashed process.
         ClientPointers: 1,
     };
-    unsafe {
+    let written = unsafe {
         MiniDumpWriteDump(
             process,
             pid,
@@ -383,10 +390,14 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
             &info,
             null(),
             null(),
-        );
-    }
+        )
+    };
     drop(file);
-    prune(dumps);
+    if written == 0 {
+        let _ = std::fs::remove_file(path);
+    } else {
+        prune(dumps);
+    }
 }
 
 /// Keeps the newest `KEEP_DUMPS` dumps.
@@ -394,14 +405,37 @@ fn prune(dumps: &Path) {
     let Ok(entries) = std::fs::read_dir(dumps) else {
         return;
     };
+    let prefix = format!("{}.", exe_name());
     let files = entries
         .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "dmp"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".dmp"))
+                .is_some_and(|pid| pid.parse::<u32>().is_ok())
+        })
         .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
         .collect();
     for old in crate::last_run::beyond_newest(files, KEEP_DUMPS) {
         let _ = std::fs::remove_file(old);
     }
+}
+
+#[test]
+fn pruning_leaves_unrelated_dumps_alone() {
+    let dir = std::env::temp_dir().join(format!("sugento-prune-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for pid in 1..=7 {
+        std::fs::write(dir.join(dump_name(pid)), b"dump").unwrap();
+    }
+    let unrelated = dir.join("other.exe.1.dmp");
+    std::fs::write(&unrelated, b"other").unwrap();
+    prune(&dir);
+    assert!(unrelated.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_DUMPS + 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
