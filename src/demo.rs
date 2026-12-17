@@ -56,6 +56,33 @@ pub fn sync(project: &mut Project) {
     }
 }
 
+/// Whether the demo shows an empty project (`--empty` or `--new`), which
+/// then stays still: no task arrives on its own.
+pub fn still() -> bool {
+    std::env::args().any(|arg| arg == "--empty" || arg == "--new")
+}
+
+/// Takes the tasks, the plan and the talk out of a project, for screenshots
+/// of its empty states. `new` takes its columns too, as in a project that
+/// was just made.
+pub fn empty(project: &mut Project, new: bool) {
+    project.cards.clear();
+    project.queue.clear();
+    project
+        .agents
+        .retain(|agent| !matches!(agent.role, Role::Worker { .. }));
+    for agent in &mut project.agents {
+        agent.transcript.clear();
+        agent.chats.clear();
+        agent.busy = false;
+        agent.activity.clear();
+        agent.error.clear();
+    }
+    if new {
+        project.columns.clear();
+    }
+}
+
 /// A status report with four lines, for screenshots of the card.
 pub fn status_report(agent: &mut Agent) {
     use crate::status_card::{Line, Mark, Report};

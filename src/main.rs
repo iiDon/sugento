@@ -940,6 +940,8 @@ pub enum Message {
     FormRemoveRepo(usize),
     FormBrowse(usize),
     FormBrowsed(usize, Option<PathBuf>),
+    /// Look at the picked repo folders again, after the user fixed one.
+    FormRecheck,
     FormChief(String),
     FormShowModels,
     FormToggleAccess,
@@ -1068,6 +1070,11 @@ pub enum Message {
     Grab(Side),
     /// Put a text on the clipboard.
     Copy(String),
+    /// Put words in the orchestrator's chat box, with its General chat in
+    /// view: the next step offered by an empty project, board or column.
+    AskChief(String),
+    /// Put words in the open chat's box: the next step of an empty chat.
+    Suggest(String),
     /// The mouse or keys moved in a message's text (message, block).
     Select(u64, usize, iced::widget::text_editor::Action),
     /// A column's name as the user types it, by column id.
@@ -1724,6 +1731,12 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--jump") {
             let _ = app.update(Message::Shortcut(shortcuts::Shortcut::Next));
         }
+        // `--empty` shows the first project with no tasks and no talk;
+        // `--new` shows it as just made, without columns too.
+        if demo && demo::still() {
+            let new = std::env::args().any(|arg| arg == "--new");
+            demo::empty(&mut app.state.projects[0], new);
+        }
         // Start-up options for scripts:
         //   --new-project <repo folder>   make a project from one repo
         //   --say "<text>"                send a first message to the orchestrator
@@ -1750,22 +1763,22 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--paste") {
             start = app.update(Message::PasteKey);
         }
-        if !demo {
-            // `--setup <step>` opens the guided setup at a step, with an
-            // optional `--repo <folder>` already filled in.
-            if let Some(step) = option("--setup").and_then(|raw| raw.parse::<usize>().ok()) {
-                let mut form = Form::default();
-                if let Some(repo) = option("--repo") {
-                    form.name = PathBuf::from(&repo)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    form.checks = vec![setup::inspect(&repo)];
-                    form.repos = vec![repo];
-                }
-                form.step = step.min(3);
-                app.form = Some(form);
+        // `--setup <step>` opens the guided setup at a step, with an
+        // optional `--repo <folder>` already filled in.
+        if let Some(step) = option("--setup").and_then(|raw| raw.parse::<usize>().ok()) {
+            let mut form = Form::default();
+            if let Some(repo) = option("--repo") {
+                form.name = PathBuf::from(&repo)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                form.checks = vec![setup::inspect(&repo)];
+                form.repos = vec![repo];
             }
+            form.step = step.min(3);
+            app.form = Some(form);
+        }
+        if !demo {
             if let Some(repo) = option("--new-project") {
                 let mut form = Form::default();
                 form.name = PathBuf::from(&repo)
@@ -1793,6 +1806,18 @@ impl App {
         let check = if demo {
             for tool in &mut app.tools {
                 tool.state = setup::ToolState::Ready("ready".to_owned());
+            }
+            // `--missing` shows the setup's fixes: one tool not installed,
+            // one signed out.
+            if std::env::args().any(|arg| arg == "--missing") {
+                for tool in &mut app.tools {
+                    match tool.key {
+                        "git" => tool.state = setup::ToolState::Missing,
+                        "gh" => tool.state = setup::ToolState::SignedOut,
+                        "codex" | "gemini" => tool.state = setup::ToolState::Missing,
+                        _ => {}
+                    }
+                }
             }
             let meter = |label: &str, percent: f32, hours: u64| usage::Meter {
                 label: label.to_owned(),
@@ -3221,6 +3246,8 @@ impl App {
                     | Message::Zoom(_)
                     | Message::Grab(_)
                     | Message::Copy(_)
+                    | Message::AskChief(_)
+                    | Message::Suggest(_)
                     | Message::SelectProject(_)
                     | Message::OpenQuestion(..)
                     | Message::StripMore
@@ -3274,7 +3301,9 @@ impl App {
                     }
                     // `--ended` holds the demo still, then ends its cards after a
                     // moment, so only their way to the done column moves.
-                    if !std::env::args().any(|arg| arg == "--ended") {
+                    if demo::still() {
+                        // An empty project stays empty.
+                    } else if !std::env::args().any(|arg| arg == "--ended") {
                         self.demo_tick();
                     } else if before < END_AT && ticks >= END_AT {
                         demo::end_cards(&mut self.state.projects[0]);
@@ -3804,6 +3833,21 @@ impl App {
             Message::Copy(text) => {
                 self.notice = Some("Copied.".to_owned());
                 iced::clipboard::write(text)
+            }
+            Message::AskChief(words) => {
+                if let Some(chief) = self.project().and_then(Project::chief).map(|a| a.id) {
+                    self.selected = Some(chief);
+                }
+                self.state.chat_open = true;
+                if self.thread != model::Thread::General {
+                    let _ = self.update(Message::OpenThread(model::Thread::General));
+                }
+                let _ = self.update(Message::Input(words));
+                focus::composer()
+            }
+            Message::Suggest(words) => {
+                let _ = self.update(Message::Input(words));
+                focus::composer()
             }
             Message::Select(key, part, action) => {
                 self.texts.perform(key, part, action);
@@ -4454,10 +4498,14 @@ impl App {
             }),
             Message::FormFirst(value) => self.edit_form(|form| form.first = value),
             Message::FormCreateStart => {
+                // Nothing typed: the first suggestion, shown as chosen.
                 let first = self
                     .form
                     .as_ref()
-                    .map(|form| form.first.trim().to_owned())
+                    .map(|form| match form.first.trim() {
+                        "" => words::STARTERS[0].to_owned(),
+                        typed => typed.to_owned(),
+                    })
                     .unwrap_or_default();
                 let looking = self.create_project();
                 if self.form.is_none() && !first.is_empty() {
@@ -4542,6 +4590,7 @@ impl App {
                     }
                 }
             }),
+            Message::FormRecheck => self.edit_form(|_| {}),
             Message::FormShowModels => self.edit_form(|form| form.show_models = true),
             Message::FormChief(value) => self.edit_form(|form| {
                 form.chief = value;

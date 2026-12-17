@@ -195,6 +195,62 @@ pub fn more(count: usize) -> String {
 /// The same link once the whole list shows.
 pub const FEWER: &str = "Show less";
 
+// ------------------------------------------------------------ empty states
+//
+// Each empty place says what is missing in one sentence and offers the one
+// next step as a button, so a new user never reaches a dead end.
+
+/// First tasks for a new project. The first is the default: it is safe on
+/// any repo and shows what the team can do.
+pub const STARTERS: [&str; 3] = [
+    "Read the repos and tell me what this project is and what state it is in.",
+    "List the open GitHub issues and propose a plan to close the top three.",
+    "Find the three riskiest bugs and open an issue for each.",
+];
+
+/// A project without repos.
+pub const NO_REPOS: &str = "This project has no repos yet. Add the folder you cloned from GitHub.";
+pub const ADD_REPO: &str = "Add a repo";
+
+/// A new project: no columns and no tasks yet.
+pub const START_HERE: &str = "Start here";
+pub const START_SAYS: &str = "Ask the orchestrator for a first task. Pick one to put it in the chat box, then press Enter to send it.";
+
+/// A board with columns but no tasks.
+pub const NO_TASKS: &str = "No tasks yet.";
+pub const ASK_FIRST: &str = "Ask for a first task";
+
+/// What the board's button asks for a repo without tasks.
+pub fn first_task_for(repo: &str) -> String {
+    format!("Find the most useful first task in the {repo} repo and start it.")
+}
+
+/// One empty column on a board that has tasks elsewhere: the button, and
+/// what it puts in the orchestrator's chat box.
+pub fn lane_step(kind: crate::model::Kind) -> (&'static str, &'static str) {
+    use crate::model::Kind;
+    match kind {
+        Kind::Working | Kind::Shipped => {
+            ("Start the next task", "Start the next most useful task.")
+        }
+        Kind::NeedsYou | Kind::InReview | Kind::Ready => (
+            "Ask for an update",
+            "Give me a short update: what is running, what is waiting, and what is next?",
+        ),
+    }
+}
+
+/// The orchestrator's chat before the first message.
+pub const CHAT_START: &str = "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests.";
+/// The chat of a team lead or a worker before the first message.
+pub const CHAT_AGENT: &str = "No messages yet. Write below to talk to this agent directly.";
+pub const ASK_STATUS: &str = "Ask what it is doing";
+pub const STATUS_PROMPT: &str = "What are you working on, and what is next?";
+/// Under an empty chat's button: the words it puts in the box.
+pub fn puts(words: &str) -> String {
+    format!("Puts this in the box: \u{201c}{words}\u{201d}")
+}
+
 /// Words that are only for the app and its agents. None may reach the
 /// screen: the tests look for them.
 #[cfg(test)]

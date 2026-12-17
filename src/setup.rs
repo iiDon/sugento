@@ -30,9 +30,9 @@ pub struct Tool {
     pub key: &'static str,
     pub name: &'static str,
     pub why: &'static str,
-    /// What to do when it is missing.
+    /// The command that installs it on this computer.
     pub install: &'static str,
-    /// What to do when it is installed but signed out.
+    /// The command that signs in, when it is installed but signed out.
     pub sign_in: &'static str,
     /// Agent tools are optional one by one; one of them is enough.
     pub required: bool,
@@ -49,12 +49,23 @@ pub fn tools() -> Vec<Tool> {
         required,
         state: ToolState::Checking,
     };
+    // Each system's own installer, so the command can be pasted as it is.
+    let (git, gh) = if cfg!(windows) {
+        (
+            "winget install --id Git.Git -e",
+            "winget install --id GitHub.cli -e",
+        )
+    } else if cfg!(target_os = "macos") {
+        ("brew install git", "brew install gh")
+    } else {
+        ("sudo apt install git", "sudo apt install gh")
+    };
     vec![
         tool(
             "git",
             "Git",
             "Every worker gets its own branch and folder.",
-            "Install it from git-scm.com",
+            git,
             "",
             true,
         ),
@@ -62,8 +73,8 @@ pub fn tools() -> Vec<Tool> {
             "gh",
             "GitHub CLI",
             "Creates issues, opens and merges pull requests.",
-            "Install it from cli.github.com",
-            "Run: gh auth login",
+            gh,
+            "gh auth login",
             true,
         ),
         tool(
@@ -71,7 +82,7 @@ pub fn tools() -> Vec<Tool> {
             "Claude Code",
             "Runs agents on your Claude subscription.",
             "npm install -g @anthropic-ai/claude-code",
-            "Run: claude",
+            "claude",
             false,
         ),
         tool(
@@ -79,7 +90,7 @@ pub fn tools() -> Vec<Tool> {
             "Codex CLI",
             "Runs agents on your ChatGPT subscription.",
             "npm install -g @openai/codex",
-            "Run: codex",
+            "codex login",
             false,
         ),
         tool(
@@ -87,10 +98,82 @@ pub fn tools() -> Vec<Tool> {
             "Gemini CLI",
             "Runs agents on your Google account.",
             "npm install -g @google/gemini-cli",
-            "Run: gemini",
+            "gemini",
             false,
         ),
     ]
+}
+
+/// What a failed check means in plain words, and exactly how to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    /// What is wrong.
+    pub problem: String,
+    /// What to do about it.
+    pub step: String,
+    /// A command to paste in a terminal, when one fixes it.
+    pub command: Option<String>,
+}
+
+/// How to fix a tool that cannot be used yet; `None` when it is fine or
+/// still being checked.
+pub fn tool_fix(tool: &Tool) -> Option<Fix> {
+    let npm = tool.install.starts_with("npm ");
+    match &tool.state {
+        ToolState::Ready(_) | ToolState::Checking => None,
+        ToolState::Missing => Some(Fix {
+            problem: if tool.required {
+                format!("{} is not installed. Sugento needs it.", tool.name)
+            } else {
+                format!(
+                    "{} is not installed. You need only one agent tool.",
+                    tool.name
+                )
+            },
+            step: if npm {
+                "Run this in a terminal (it needs Node.js from nodejs.org), then press Check again."
+            } else {
+                "Run this in a terminal, then press Check again."
+            }
+            .to_owned(),
+            command: Some(tool.install.to_owned()),
+        }),
+        ToolState::SignedOut => Some(Fix {
+            problem: format!("{} is installed, but you are not signed in.", tool.name),
+            step: "Run this in a terminal and follow its steps, then press Check again.".to_owned(),
+            command: (!tool.sign_in.is_empty()).then(|| tool.sign_in.to_owned()),
+        }),
+    }
+}
+
+/// The command that puts a local repo on GitHub, run inside its folder.
+pub const PUBLISH: &str = "gh repo create --source . --private --push";
+
+/// How to fix a repo folder that cannot be used; `None` when it is fine
+/// or nothing is typed yet.
+pub fn repo_fix(check: &RepoCheck) -> Option<Fix> {
+    let pick = "Pick the folder you cloned from GitHub.".to_owned();
+    match check {
+        RepoCheck::Empty | RepoCheck::Good(_) => None,
+        RepoCheck::Missing => Some(Fix {
+            problem: "There is no folder at this path.".to_owned(),
+            step: pick,
+            command: None,
+        }),
+        RepoCheck::NotGit => Some(Fix {
+            problem: "This folder isn't a Git repo.".to_owned(),
+            step: pick,
+            command: None,
+        }),
+        RepoCheck::NoGithub => Some(Fix {
+            problem:
+                "This is a Git repo, but it is not on GitHub. Issues and pull requests need GitHub."
+                    .to_owned(),
+            step: "To put it on GitHub, run this inside the folder, then press Check again."
+                .to_owned(),
+            command: Some(PUBLISH.to_owned()),
+        }),
+    }
 }
 
 /// True when the tools allow a first project: Git, a signed-in GitHub CLI,
@@ -231,13 +314,13 @@ fn github_name(line: &str) -> Option<String> {
 /// Says what stops the repo list from being used, if anything.
 pub fn repos_ok(checks: &[RepoCheck]) -> Result<(), String> {
     if checks.contains(&RepoCheck::Missing) {
-        return Err("One of the folders does not exist.".to_owned());
+        return Err("One of the folders does not exist. Fix it above to go on.".to_owned());
     }
     if checks.contains(&RepoCheck::NotGit) {
-        return Err("One of the folders is not a git repo.".to_owned());
+        return Err("One of the folders isn't a Git repo. Fix it above to go on.".to_owned());
     }
     if checks.iter().all(|c| *c == RepoCheck::Empty) {
-        return Err("Add at least one repo folder.".to_owned());
+        return Err("Pick the folder you cloned from GitHub to go on.".to_owned());
     }
     Ok(())
 }
@@ -483,7 +566,7 @@ mod tests {
         let checks = [RepoCheck::Good("acme/api".to_owned()), RepoCheck::Missing];
         assert_eq!(
             repos_ok(&checks),
-            Err("One of the folders does not exist.".to_owned())
+            Err("One of the folders does not exist. Fix it above to go on.".to_owned())
         );
     }
 
@@ -492,7 +575,7 @@ mod tests {
         let checks = [RepoCheck::Good("acme/api".to_owned()), RepoCheck::NotGit];
         assert_eq!(
             repos_ok(&checks),
-            Err("One of the folders is not a git repo.".to_owned())
+            Err("One of the folders isn't a Git repo. Fix it above to go on.".to_owned())
         );
     }
 
@@ -500,7 +583,7 @@ mod tests {
     fn repos_ok_asks_for_a_folder_when_the_list_is_empty() {
         assert_eq!(
             repos_ok(&[]),
-            Err("Add at least one repo folder.".to_owned())
+            Err("Pick the folder you cloned from GitHub to go on.".to_owned())
         );
     }
 
@@ -509,8 +592,64 @@ mod tests {
         let checks = [RepoCheck::Empty, RepoCheck::Empty];
         assert_eq!(
             repos_ok(&checks),
-            Err("Add at least one repo folder.".to_owned())
+            Err("Pick the folder you cloned from GitHub to go on.".to_owned())
         );
+    }
+
+    /// Every way a check can fail says what is wrong and what to do, and a
+    /// command it names is one that can be pasted as it is.
+    #[test]
+    fn every_failed_tool_check_has_a_fix_line() {
+        for tool in tools() {
+            for state in [ToolState::Missing, ToolState::SignedOut] {
+                if state == ToolState::SignedOut && tool.sign_in.is_empty() {
+                    continue;
+                }
+                let tool = Tool {
+                    state: state.clone(),
+                    ..tool_copy(&tool)
+                };
+                let fix = tool_fix(&tool).expect("a fix");
+                assert!(fix.problem.contains(tool.name), "{fix:?}");
+                assert!(fix.step.ends_with("press Check again."), "{fix:?}");
+                let command = fix.command.expect("a command to paste");
+                assert!(
+                    !command.contains("Run:") && !command.is_empty(),
+                    "{command}"
+                );
+            }
+            for fine in [ToolState::Ready("1.0".into()), ToolState::Checking] {
+                let tool = Tool {
+                    state: fine,
+                    ..tool_copy(&tool)
+                };
+                assert_eq!(tool_fix(&tool), None);
+            }
+        }
+    }
+
+    fn tool_copy(tool: &Tool) -> Tool {
+        Tool {
+            state: tool.state.clone(),
+            ..*tool
+        }
+    }
+
+    #[test]
+    fn every_failed_repo_check_has_a_fix_line() {
+        for check in [RepoCheck::Missing, RepoCheck::NotGit, RepoCheck::NoGithub] {
+            let fix = repo_fix(&check).expect("a fix");
+            assert!(!fix.problem.is_empty() && !fix.step.is_empty(), "{fix:?}");
+        }
+        let not_git = repo_fix(&RepoCheck::NotGit).unwrap();
+        assert_eq!(not_git.problem, "This folder isn't a Git repo.");
+        assert_eq!(not_git.step, "Pick the folder you cloned from GitHub.");
+        assert_eq!(
+            repo_fix(&RepoCheck::NoGithub).unwrap().command.as_deref(),
+            Some(PUBLISH)
+        );
+        assert_eq!(repo_fix(&RepoCheck::Empty), None);
+        assert_eq!(repo_fix(&RepoCheck::Good("a/b".into())), None);
     }
 
     #[test]

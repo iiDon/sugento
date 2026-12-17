@@ -7152,3 +7152,246 @@ fn a_row_of_the_chat_strip_opens_its_card() {
         "{messages:?}"
     );
 }
+
+// ---- Empty states and setup fixes (#462): one sentence, one next step ----
+
+/// Every text on a screen of this size.
+fn all_texts(app: &App, size: iced::Size) -> Vec<String> {
+    texts_at(app, size)
+        .into_iter()
+        .map(|(words, _)| words)
+        .collect()
+}
+
+const WIDE: iced::Size = iced::Size::new(2400.0, 1400.0);
+
+/// The messages a click on the `nth` text reading `words` sends, without
+/// running them.
+fn messages_of_click(app: &App, size: iced::Size, words: &'static str, nth: usize) -> Vec<Message> {
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    click_nth(&mut screen, words, nth);
+    screen.into_messages().collect()
+}
+
+#[test]
+fn a_new_project_offers_the_starter_tasks_and_a_click_fills_the_chat() {
+    let mut app = demo_app();
+    demo::empty(&mut app.state.projects[0], true);
+    // A team lead's chat is open and the chat pane is tucked away.
+    let lead = app.state.projects[0].lead_of(0).unwrap().id;
+    app.selected = Some(lead);
+    app.state.chat_open = false;
+    let texts = all_texts(&app, WIDE);
+    assert!(texts.iter().any(|t| t == crate::words::START_HERE));
+    for task in crate::words::STARTERS {
+        assert!(texts.iter().any(|t| t == task), "{task}");
+    }
+    let task = crate::words::STARTERS[1];
+    let units = interact_sized(&mut app, WIDE, |screen| click_nth(screen, task, 0));
+    // The only async work is moving the keyboard to the chat box.
+    assert_eq!(units, 1);
+    assert_eq!(app.input, task);
+    assert_eq!(app.selected, Some(chief_id(&app)));
+    assert!(app.state.chat_open);
+}
+
+#[test]
+fn a_project_without_repos_offers_add_a_repo() {
+    let mut app = demo_app();
+    demo::empty(&mut app.state.projects[0], true);
+    app.state.projects[0].repos.clear();
+    app.selected = Some(chief_id(&app));
+    let texts = all_texts(&app, WIDE);
+    assert!(texts.iter().any(|t| t == crate::words::NO_REPOS));
+    let sent = messages_of_click(&app, WIDE, crate::words::ADD_REPO, 1);
+    assert!(matches!(sent.as_slice(), [Message::AddRepo]), "{sent:?}");
+}
+
+#[test]
+fn a_board_without_tasks_asks_for_a_first_task() {
+    let mut app = demo_app();
+    demo::empty(&mut app.state.projects[0], false);
+    app.state.chat_open = false;
+    // On the map every repo's board asks in its first column.
+    let shown = app.state.projects[0].repos.len().min(crate::ui::MAX_BOARDS);
+    let asks = |app: &App| {
+        all_texts(app, WIDE)
+            .iter()
+            .filter(|t| *t == crate::words::ASK_FIRST)
+            .count()
+    };
+    assert_eq!(asks(&app), shown);
+    // One board for every repo asks once, for the whole project.
+    app.state.show_map = false;
+    assert_eq!(asks(&app), 1);
+    let _ = interact_sized(&mut app, WIDE, |screen| {
+        click_nth(screen, crate::words::ASK_FIRST, 0)
+    });
+    assert_eq!(app.input, crate::words::first_task_for("Acme Store"));
+}
+
+#[test]
+fn an_empty_column_on_a_busy_board_offers_its_next_step() {
+    let mut app = demo_app();
+    (app.state.show_map, app.state.chat_open) = (false, false);
+    let _ = app.update(Message::LaneAdd(model::Kind::Ready));
+    let (label, prompt) = crate::words::lane_step(model::Kind::Ready);
+    assert!(all_texts(&app, WIDE).iter().any(|t| t == label));
+    // No board here is without tasks, so none asks for a first one.
+    assert!(
+        !all_texts(&app, WIDE)
+            .iter()
+            .any(|t| t == crate::words::ASK_FIRST)
+    );
+    let _ = interact_sized(&mut app, WIDE, |screen| click_nth(screen, label, 0));
+    assert_eq!(app.input, prompt);
+}
+
+#[test]
+fn an_empty_chat_offers_a_sample_message_for_its_box() {
+    let mut app = demo_app();
+    let chief = chief_id(&app);
+    app.selected = Some(chief);
+    chief_mut(&mut app.state.projects[0]).transcript.clear();
+    let sample = crate::words::STARTERS[0];
+    let texts = all_texts(&app, WIDE);
+    assert!(texts.iter().any(|t| *t == crate::words::puts(sample)));
+    let _ = interact_sized(&mut app, WIDE, |screen| {
+        click_nth(screen, crate::words::ASK_FIRST, 0)
+    });
+    assert_eq!(app.input, sample);
+
+    // A team lead's empty chat asks it what it is doing, in its own chat.
+    let lead = app.state.projects[0].lead_of(0).unwrap().id;
+    app.selected = Some(lead);
+    let _ = app.update(Message::Input(String::new()));
+    let project = &mut app.state.projects[0];
+    project.agent_mut(lead).unwrap().transcript.clear();
+    let _ = interact_sized(&mut app, WIDE, |screen| {
+        click_nth(screen, crate::words::ASK_STATUS, 0)
+    });
+    assert_eq!(app.input, crate::words::STATUS_PROMPT);
+    assert_eq!(app.selected, Some(lead));
+}
+
+#[test]
+fn each_tool_problem_shows_its_fix_a_command_to_copy_and_check_again() {
+    let mut app = test_app();
+    let _ = app.update(Message::NewProject);
+    for tool in &mut app.tools {
+        tool.state = match tool.key {
+            "git" => ToolState::Missing,
+            "gh" => ToolState::SignedOut,
+            "codex" => ToolState::Missing,
+            _ => ToolState::Ready("1.0".to_owned()),
+        };
+    }
+    let tall = iced::Size::new(1024.0, 3000.0);
+    let texts = all_texts(&app, tall);
+    let mut failing = 0;
+    for tool in &app.tools {
+        let Some(fix) = crate::setup::tool_fix(tool) else {
+            continue;
+        };
+        failing += 1;
+        assert!(texts.contains(&fix.problem), "{}", fix.problem);
+        assert!(texts.contains(&fix.step), "{}", fix.step);
+        assert!(texts.contains(&fix.command.unwrap()), "{}", tool.name);
+    }
+    assert_eq!(failing, 3);
+    let count = |words: &str| texts.iter().filter(|t| *t == words).count();
+    assert_eq!(count("Copy"), failing);
+    assert_eq!(count("Check again"), 1);
+    // A ready tool says so, with its version on hover only.
+    assert!(count("Installed") >= 1);
+    assert_eq!(count("1.0"), 0);
+    // Copy puts the command on the clipboard.
+    let sent = messages_of_click(&app, tall, "Copy", 0);
+    assert!(matches!(sent.as_slice(), [Message::Copy(c)] if !c.is_empty()));
+    // Check again looks at every tool again.
+    let units = interact_sized(&mut app, tall, |screen| click_nth(screen, "Check again", 0));
+    assert_eq!(units, 1);
+    assert!(app.tools.iter().all(|t| t.state == ToolState::Checking));
+}
+
+#[test]
+fn a_bad_repo_folder_says_what_to_do_and_next_waits_until_it_is_fixed() {
+    let folder = std::env::temp_dir().join(format!(
+        "sugento-ui-462-{}-{}",
+        std::process::id(),
+        model::now()
+    ));
+    std::fs::create_dir_all(&folder).unwrap();
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _gone = Gone(folder.clone());
+    let mut app = test_app();
+    let _ = app.update(Message::NewProject);
+    let _ = app.update(Message::FormStep(1));
+    let path = folder.display().to_string();
+    let _ = app.update(Message::FormRepo(0, path));
+    let _ = app.update(Message::FormName("shop".to_owned()));
+    let size = iced::Size::new(1024.0, 1400.0);
+    let texts = all_texts(&app, size);
+    let fix = crate::setup::repo_fix(&crate::setup::RepoCheck::NotGit).unwrap();
+    for words in [&fix.problem, &fix.step] {
+        assert!(texts.contains(words), "{words}");
+    }
+    assert!(texts.iter().any(|t| t == "Pick another folder"));
+    assert!(texts.iter().any(|t| t == "Check again"));
+    // Next is off, and says why.
+    let sent = messages_of_click(&app, size, "Next", 0);
+    assert!(sent.is_empty(), "{sent:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("isn't a Git repo. Fix it above"))
+    );
+    // Pick another folder opens the folder picker for this row.
+    let sent = messages_of_click(&app, size, "Pick another folder", 0);
+    assert!(
+        matches!(sent.as_slice(), [Message::FormBrowse(0)]),
+        "{sent:?}"
+    );
+
+    // Fixed outside the app: Check again sees it, and Next goes on.
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    std::fs::write(
+        folder.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/acme/shop.git\n",
+    )
+    .unwrap();
+    interact_sized(&mut app, size, |screen| click_nth(screen, "Check again", 0));
+    assert!(all_texts(&app, size).contains(&"GitHub repo acme/shop".to_owned()));
+    interact_sized(&mut app, size, |screen| click_nth(screen, "Next", 0));
+    assert_eq!(app.form.as_ref().unwrap().step, 2);
+}
+
+#[test]
+fn the_first_task_step_starts_the_chosen_idea_and_preselects_let_the_ai_decide() {
+    let mut app = test_app();
+    let _ = app.update(Message::NewProject);
+    app.form.as_mut().unwrap().step = 3;
+    let size = iced::Size::new(1024.0, 1400.0);
+    // Nothing typed: Create and start is on, and starts the first idea.
+    let sent = messages_of_click(&app, size, "Create and start", 0);
+    assert!(
+        matches!(sent.as_slice(), [Message::FormCreateStart]),
+        "{sent:?}"
+    );
+    // The ideas are buttons that fill the box.
+    let idea = crate::words::STARTERS[2];
+    interact_sized(&mut app, size, |screen| click_nth(screen, idea, 0));
+    assert_eq!(app.form.as_ref().unwrap().first, idea);
+    // "You are" shows a choice even before the user picks one.
+    assert_eq!(app.state.profile, None);
+    assert!(
+        all_texts(&app, size)
+            .iter()
+            .any(|t| t == "Let the AI decide")
+    );
+}

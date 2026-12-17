@@ -84,7 +84,7 @@ const POPUP_MAX_H: f32 = 720.0;
 /// The square with an agent's icon at the top of its popup.
 const AVATAR: f32 = 44.0;
 /// "All" shows at most this many boards side by side.
-const MAX_BOARDS: usize = 3;
+pub(crate) const MAX_BOARDS: usize = 3;
 
 type El<'a> = Element<'a, Message>;
 
@@ -1899,8 +1899,9 @@ const MAX_LANE: f32 = 330.0;
 const MIN_LANE_H: f32 = 320.0;
 /// Height of a lane's title bar on the plain board.
 const LANE_HEAD: f32 = 44.0;
-/// Height of the hint in a lane without cards.
-const HINT_H: f32 = 60.0;
+/// Height of the hint in a lane without cards: a short sentence and a
+/// small button.
+const HINT_H: f32 = 96.0;
 
 /// Something in a lane: a card, or the place a card just left.
 enum Item<'a> {
@@ -2684,14 +2685,8 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     });
     let body: El<'a> = if app.page == Page::Plan {
         plan::view(app, project)
-    } else if project.columns.is_empty() {
-        center(
-            text("Describe your project and the columns will be set up")
-                .size(text_size::BODY)
-                .color(MUTED),
-        )
-        .padding(PAD)
-        .into()
+    } else if project.columns.is_empty() || project.repos.is_empty() {
+        empty::project(project)
     } else if !app.state.show_map {
         plain_board(app, project)
     } else {
@@ -3048,6 +3043,10 @@ fn board<'a>(
         .map(|lead| app.landing(lead.id))
         .unwrap_or(0.0);
     let working = project.column_of(Lane::Working).map(|c| c.id);
+    // A board with no tasks asks for a first one in its first open column.
+    let board_empty = !project.cards.iter().any(|c| c.repo == repo);
+    let first_open = lanes.iter().find(|l| !l.folded).map(|l| l.column.id);
+    let repo_name = project.repos.get(repo).map_or("", |r| r.name.as_str());
     let slides = columns::slides(app, lanes);
     // `corners` says which top corners of the board this column touches, so
     // its title bar follows the round frame; `last` takes what is left.
@@ -3065,16 +3064,13 @@ fn board<'a>(
         }
         let mut list = Column::new().spacing(z(sp::S10)).padding(z(sp::S12));
         if items.is_empty() {
+            let first = (first_open == Some(setup.id)).then_some(repo_name);
             list = list.push(
-                container(
-                    text(&setup.meaning)
-                        .size(z(text_size::CAPTION))
-                        .color(MUTED),
-                )
-                .width(Fill)
-                .height(z(HINT_H))
-                .padding([z(sp::S6), z(sp::S4)])
-                .clip(true),
+                container(empty::lane(&setup.meaning, setup.kind, board_empty, first))
+                    .width(Fill)
+                    .height(z(HINT_H))
+                    .padding([z(sp::S6), z(sp::S4)])
+                    .clip(true),
             );
         }
         for (id, item) in items {
@@ -3323,6 +3319,13 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let wide = if scrolls { z(total) } else { size.width };
         let whole = shown.iter().all(|l| l.grow >= 1.0);
         let slides = columns::slides(app, &shown);
+        let board_empty = !project.cards.iter().any(|c| repos.contains(&c.repo));
+        let first_open = shown.iter().find(|l| !l.folded).map(|l| l.column.id);
+        // One board for several repos: the first task is for the project.
+        let repo_name = match repos.as_slice() {
+            [one] => project.repos.get(*one).map_or("", |r| r.name.as_str()),
+            _ => project.name.as_str(),
+        };
         let mut lanes = Row::new().width(wide).height(Fill);
         for (place, (lane, slide)) in shown.iter().zip(slides).enumerate() {
             let setup = lane.column;
@@ -3344,14 +3347,11 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let head = head(app, lane, cards_here, flash, LANE_HEAD, (false, false));
             let mut list = Column::new().spacing(z(sp::S10)).padding(z(sp::S12));
             if items.is_empty() {
+                let first = (first_open == Some(setup.id)).then_some(repo_name);
                 list = list.push(
-                    container(
-                        text(&setup.meaning)
-                            .size(z(text_size::CAPTION))
-                            .color(MUTED),
-                    )
-                    .center_x(Fill)
-                    .padding([z(sp::S28), z(sp::S8)]),
+                    container(empty::lane(&setup.meaning, setup.kind, board_empty, first))
+                        .center_x(Fill)
+                        .padding([z(sp::S28), z(sp::S8)]),
                 );
             }
             for (id, item) in items {
@@ -5533,6 +5533,7 @@ fn message_view<'a>(
 pub mod chat;
 mod columns;
 mod digest_card;
+mod empty;
 mod fit;
 mod plan;
 pub mod strip;
@@ -5723,11 +5724,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     );
 
     // The lines around the messages: the same in both views.
-    let help = agent.transcript.is_empty().then_some(if is_chief {
-        "This is your one chat. Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests."
-    } else {
-        "No messages yet. Write below to talk to this agent directly."
-    });
+    let help = agent.transcript.is_empty().then(|| empty::chat(is_chief));
     let (above, below) = chat::extras(app, agent, &status, &speaker, help);
     let log = chat_log(app, project, agent, &speaker, above, below);
 
@@ -5912,14 +5909,6 @@ fn mode_picker<'a>(mode: Mode) -> El<'a> {
     .padding(sp::S4)
     .style(panel(CARD, LINE, radius::LG))
     .into()
-}
-
-fn profile_choice<'a>(label: &'a str, value: Profile) -> El<'a> {
-    button(text(label).size(text_size::LABEL).font(bold()))
-        .padding([sp::S8, sp::S16])
-        .style(ghost(false))
-        .on_press(Message::SetProfile(value))
-        .into()
 }
 
 fn profile_picker<'a>(profile: Profile) -> El<'a> {
@@ -6962,8 +6951,8 @@ fn model_picker<'a>(
 /// What to tell the user about a tool that cannot be used yet, or nothing.
 fn tool_warning(tool: &Tool) -> String {
     match &tool.state {
-        ToolState::Missing => format!("Not installed. {}", tool.install),
-        ToolState::SignedOut => format!("Not signed in. {}", tool.sign_in),
+        ToolState::Missing => format!("Not installed. Run: {}", tool.install),
+        ToolState::SignedOut => format!("Not signed in. Run: {}", tool.sign_in),
         ToolState::Checking => "Checking…".to_owned(),
         ToolState::Ready(_) => String::new(),
     }
@@ -7119,31 +7108,55 @@ fn wizard_steps<'a>(current: usize) -> El<'a> {
     bar.into()
 }
 
-/// One tool on the first setup step: is it there, and if not, what to do.
+/// One tool on the first setup step: is it there, and if not, what is
+/// wrong and exactly what to do.
 fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
-    let (mark, note, tint): (El<'a>, String, Color) = match &tool.state {
-        ToolState::Checking => (spinner(app, MUTED), "Checking…".to_owned(), MUTED),
-        ToolState::Ready(version) => (
-            icon(Icon::CheckCircle, icon_size::MD, GREEN),
-            version.clone(),
-            MUTED,
+    let tint = match &tool.state {
+        ToolState::Missing if tool.required => RED,
+        ToolState::Missing | ToolState::SignedOut => ORANGE,
+        ToolState::Checking => MUTED,
+        ToolState::Ready(_) => GREEN,
+    };
+    let (mark, note): (El<'a>, El<'a>) = match &tool.state {
+        ToolState::Checking => (
+            spinner(app, MUTED),
+            text("Checking…")
+                .size(text_size::CAPTION)
+                .color(MUTED)
+                .into(),
         ),
-        ToolState::SignedOut => (
-            icon(Icon::Alert, icon_size::MD, ORANGE),
-            format!("Not signed in. {}", tool.sign_in),
-            ORANGE,
-        ),
-        ToolState::Missing => {
-            let tint = if tool.required { RED } else { MUTED };
+        // The version, or the account, is there on hover.
+        ToolState::Ready(detail) => {
+            let said = if detail.starts_with("signed in") {
+                "Signed in"
+            } else {
+                "Installed"
+            };
             (
-                icon(Icon::Alert, icon_size::MD, tint),
-                format!("Not found. {}", tool.install),
-                tint,
+                icon(Icon::CheckCircle, icon_size::MD, GREEN),
+                tip(
+                    text(said).size(text_size::CAPTION).color(GREEN),
+                    detail.clone(),
+                ),
             )
         }
+        ToolState::SignedOut => (
+            icon(Icon::Alert, icon_size::MD, tint),
+            text("Not signed in")
+                .size(text_size::CAPTION)
+                .color(tint)
+                .into(),
+        ),
+        ToolState::Missing => (
+            icon(Icon::Alert, icon_size::MD, tint),
+            text("Not installed")
+                .size(text_size::CAPTION)
+                .color(tint)
+                .into(),
+        ),
     };
     let need = if tool.required { "needed" } else { "optional" };
-    container(
+    let mut body = column![
         row![
             mark,
             column![
@@ -7157,20 +7170,24 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
             ]
             .spacing(sp::S4)
             .width(Fill),
-            container(
-                text(note)
-                    .size(text_size::CAPTION)
-                    .font(iced::Font::MONOSPACE)
-                    .color(tint)
-            )
-            .max_width(330),
+            note,
         ]
         .spacing(sp::S14)
-        .align_y(Center),
-    )
-    .padding(sp::S14)
-    .style(panel(PANEL, LINE, radius::LG))
-    .into()
+        .align_y(Center)
+    ]
+    .spacing(sp::S12);
+    if let Some(fix) = setup::tool_fix(tool) {
+        body = body.push(
+            container(empty::fix(fix, tint, Vec::new())).padding(Padding {
+                left: sp::S16 + sp::S14,
+                ..Padding::ZERO
+            }),
+        );
+    }
+    container(body)
+        .padding(sp::S14)
+        .style(panel(PANEL, LINE, radius::LG))
+        .into()
 }
 
 /// The guided setup of a new project, one small step at a time.
@@ -7200,29 +7217,28 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             }
             content = content.push(list);
             let checking = app.tools.iter().any(|t| t.state == ToolState::Checking);
+            let failing = !checking && !setup::ready(&app.tools);
             let verdict: El<'a> = if checking {
                 text("Checking…").size(text_size::LABEL).color(MUTED).into()
-            } else if setup::ready(&app.tools) {
+            } else if !failing {
                 fact(Icon::CheckCircle, "You are ready to go.".to_owned(), GREEN)
             } else {
                 fact(
                     Icon::Alert,
-                    "Fix the marked items in a terminal, then check again.".to_owned(),
+                    "Fix the marked items, then press Check again.".to_owned(),
                     ORANGE,
                 )
             };
+            // While something fails, checking again is the next step.
             content = content.push(
                 row![
                     verdict,
                     space::horizontal(),
-                    button(labeled(Icon::Refresh, "Check again", MUTED))
-                        .padding(sp::BUTTON)
-                        .style(ghost(true))
-                        .on_press(Message::CheckTools)
+                    empty::fix_button(Icon::Refresh, "Check again", Message::CheckTools, failing)
                 ]
                 .align_y(Center),
             );
-            if !checking && !setup::ready(&app.tools) {
+            if failing {
                 next_label = "Continue anyway";
             }
         }
@@ -7233,23 +7249,40 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             ));
             let mut repos = Column::new().spacing(sp::S12);
             for (index, path) in form.repos.iter().enumerate() {
-                let verdict: El<'a> = match form.checks.get(index) {
-                    Some(RepoCheck::Good(name)) => {
+                let check = form.checks.get(index);
+                let verdict: El<'a> = match (check, check.and_then(setup::repo_fix)) {
+                    (Some(RepoCheck::Good(name)), _) => {
                         fact(Icon::CheckCircle, format!("GitHub repo {name}"), GREEN)
                     }
-                    Some(RepoCheck::NoGithub) => fact(
-                        Icon::Alert,
-                        "A git repo, but no GitHub address was found. Issues and pull requests need one.".to_owned(),
+                    // Not on GitHub: a warning, it can still be used.
+                    (Some(RepoCheck::NoGithub), Some(fix)) => empty::fix(
+                        fix,
                         ORANGE,
+                        vec![empty::fix_button(
+                            Icon::Refresh,
+                            "Check again",
+                            Message::FormRecheck,
+                            false,
+                        )],
                     ),
-                    Some(RepoCheck::NotGit) => fact(
-                        Icon::Alert,
-                        "This folder is not a git repo.".to_owned(),
+                    (_, Some(fix)) => empty::fix(
+                        fix,
                         RED,
+                        vec![
+                            empty::fix_button(
+                                Icon::Folder,
+                                "Pick another folder",
+                                Message::FormBrowse(index),
+                                true,
+                            ),
+                            empty::fix_button(
+                                Icon::Refresh,
+                                "Check again",
+                                Message::FormRecheck,
+                                false,
+                            ),
+                        ],
                     ),
-                    Some(RepoCheck::Missing) => {
-                        fact(Icon::Alert, "There is no such folder.".to_owned(), RED)
-                    }
                     _ => Space::new().height(0).into(),
                 };
                 repos = repos.push(
@@ -7374,11 +7407,6 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 ));
         }
         _ => {
-            const IDEAS: [&str; 3] = [
-                "Read the repos and tell me what this project is and what state it is in.",
-                "List the open GitHub issues and propose a plan to close the top three.",
-                "Find the three riskiest bugs and open an issue for each.",
-            ];
             content = content.push(title(
                 "Give the first task",
                 "Say what you want in plain words. The orchestrator writes a plan, the team leads turn it into GitHub issues, and workers open the pull requests. You can also skip this and write later.",
@@ -7394,12 +7422,20 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 .size(text_size::TITLE)
                 .style(input),
             );
+            // Nothing typed: the first idea is the one Create and start sends.
+            let typed = form.first.trim();
             let mut ideas = column![section("OR START WITH ONE OF THESE")].spacing(sp::S8);
-            for idea in IDEAS {
+            for (place, idea) in words::STARTERS.into_iter().enumerate() {
+                let chosen = typed == idea || (typed.is_empty() && place == 0);
+                let mark = if chosen {
+                    Icon::CheckCircle
+                } else {
+                    Icon::Chat
+                };
                 ideas = ideas.push(
                     button(
                         row![
-                            icon(Icon::Chat, icon_size::SM, VIOLET),
+                            icon(mark, icon_size::SM, VIOLET),
                             text(idea).size(text_size::LABEL).color(TEXT)
                         ]
                         .spacing(sp::S10)
@@ -7407,7 +7443,13 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     )
                     .width(Fill)
                     .padding([sp::S10, sp::S12])
-                    .style(ghost(form.first == idea))
+                    .style(move |theme, status| {
+                        if chosen {
+                            soft(VIOLET)(theme, status)
+                        } else {
+                            ghost(true)(theme, status)
+                        }
+                    })
                     .on_press(Message::FormFirst(idea.to_owned())),
                 );
             }
@@ -7419,18 +7461,12 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
         content = content.push(fact(Icon::Alert, error.clone(), RED));
     }
     let mut nav = Row::new().spacing(sp::S10).align_y(Center);
-    // Asked once, before the first request.
-    if form.step == 3 && app.state.profile.is_none() {
+    // "Let the AI decide" is what a project gets until the user picks.
+    if form.step == 3 {
         content = content.push(setting(
             "You are",
             "Sets the words on your boards. You can change it in Settings.",
-            row![
-                profile_choice("A developer", Profile::Developer),
-                profile_choice("Not a coder", Profile::NotCoder),
-                profile_choice("Let the AI decide", Profile::Auto)
-            ]
-            .spacing(sp::S4)
-            .into(),
+            profile_picker(app.state.profile.unwrap_or_default()),
         ));
     }
     if form.step > 0 {
@@ -7448,31 +7484,51 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             .on_press(Message::FormCancel),
     );
     nav = nav.push(space::horizontal());
+    // The Repos step lets you on only once its folders are fine, and says why.
+    let blocked = (form.step == 1)
+        .then(|| match setup::repos_ok(&form.checks) {
+            Err(why) => Some(why),
+            Ok(()) if form.name.trim().is_empty() => {
+                Some("Give the project a name to go on.".to_owned())
+            }
+            Ok(()) => None,
+        })
+        .flatten();
     if form.step < 3 {
+        // Tools that still fail make "Continue anyway" the quiet choice.
+        let anyway = next_label != "Next";
+        if let Some(why) = &blocked {
+            nav = nav.push(text(why.clone()).size(text_size::CAPTION).color(MUTED));
+        }
         nav = nav.push(
             button(text(next_label).size(text_size::BODY).font(bold()))
                 .padding([sp::S10, sp::S24])
-                .style(solid(VIOLET))
-                .on_press(Message::FormStep(form.step + 1)),
+                .style(move |theme, status| {
+                    if anyway {
+                        ghost(true)(theme, status)
+                    } else {
+                        solid(VIOLET)(theme, status)
+                    }
+                })
+                .on_press_maybe(
+                    blocked
+                        .is_none()
+                        .then_some(Message::FormStep(form.step + 1)),
+                ),
         );
     } else {
-        let start = !form.first.trim().is_empty();
         nav = nav
             .push(
                 button(text("Create without a task").size(text_size::BODY))
                     .padding([sp::S10, sp::S16])
-                    .style(ghost(true))
+                    .style(ghost(false))
                     .on_press(Message::FormCreate),
             )
             .push(
-                button(labeled(
-                    Icon::Send,
-                    "Create and start",
-                    if start { INK } else { MUTED },
-                ))
-                .padding([sp::S10, sp::S20])
-                .style(solid(VIOLET))
-                .on_press_maybe(start.then_some(Message::FormCreateStart)),
+                button(labeled(Icon::Send, "Create and start", INK))
+                    .padding([sp::S10, sp::S20])
+                    .style(solid(VIOLET))
+                    .on_press(Message::FormCreateStart),
             );
     }
     content = content.push(nav);
