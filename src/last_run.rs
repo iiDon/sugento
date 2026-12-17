@@ -93,8 +93,8 @@ fn parse(line: &str) -> Option<(u64, u32, &str)> {
 pub fn exit_label(code: u32) -> &'static str {
     match code {
         0 => "normal exit",
-        // taskkill /F and Task Manager's End task both use 1.
-        1 => "forced to close by another program",
+        // Also used by programs returning a generic failure.
+        1 => "error or forced close",
         3 => "aborted",
         101 => "an internal error (panic)",
         0xC000_0005 => "memory access error",
@@ -219,6 +219,12 @@ mod tests {
             unclean("10 pid=7 clean quit\n11 pid=8 event loop ended\n"),
             None
         );
+        // A late watcher from the previous run cannot change this one's outcome.
+        let log = format!(
+            "10 pid=4 start v1\n20 pid=9 start v1\n21 pid=4 {}\n22 pid=9 clean quit\n",
+            ended_line(1)
+        );
+        assert_eq!(unclean(&log), None);
         // Another copy's line (other pid) does not end this run.
         let log = "20 pid=9 start v1\n21 pid=4 event loop ended\n";
         assert_eq!(unclean(log).unwrap().pid, 9);
@@ -244,7 +250,7 @@ mod tests {
     #[test]
     fn exit_codes_have_plain_names() {
         assert_eq!(exit_label(0xC000_0005), "memory access error");
-        assert_eq!(exit_label(1), "forced to close by another program");
+        assert_eq!(exit_label(1), "error or forced close");
         assert_eq!(exit_label(0xDEAD), "unexpected exit");
         assert_eq!(
             ended_line(0xC000_0005),

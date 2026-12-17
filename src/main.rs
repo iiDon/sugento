@@ -1716,15 +1716,16 @@ impl App {
         } else {
             Task::perform(setup::check_all(), Message::ToolsChecked)
         };
-        if !demo && app.state.live_flip_said {
+        // Give the crash notice priority. The live sessions announcement
+        // can wait until the next launch without losing its marker.
+        if !demo && app.notice.is_none() {
+            app.notice = last_run::NOTICE.get().cloned();
+        }
+        if !demo && app.state.live_flip_said && app.notice.is_none() {
             app.state.live_flip_said = false;
             app.notice = Some(LIVE_FLIP_NOTICE.to_owned());
             // The marker reaches the disk now, so this is said only once.
             app.save();
-        }
-        // The last run did not close normally: where its log or dump is.
-        if !demo && app.notice.is_none() {
-            app.notice = last_run::NOTICE.get().cloned();
         }
         app.sync_texts();
         if !demo {
