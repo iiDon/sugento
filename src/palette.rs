@@ -83,9 +83,16 @@ impl Go {
                 .and_then(|p| p.agent(id))
                 .and_then(question::pending)
                 .is_some(),
-            Go::Retry(key, id) => !app.is_demo() && project(key).is_some_and(|p| {
-                p.cards.iter().find(|c| c.worker == id).and_then(|c| retry_state(p, c)).is_some()
-            }),
+            Go::Retry(key, id) => {
+                !app.is_demo()
+                    && project(key).is_some_and(|p| {
+                        p.cards
+                            .iter()
+                            .find(|c| c.worker == id)
+                            .and_then(|c| retry_state(p, c))
+                            .is_some()
+                    })
+            }
             Go::Do(Act::Next) => app.state.projects.iter().any(|p| {
                 p.cards.iter().any(|c| your_call(p, c))
                     || p.agents.iter().any(|a| {
@@ -152,8 +159,8 @@ pub struct Palette {
     pub open: bool,
     pub query: String,
     items: Vec<Item>,
-    /// The results of the search, best first, as places in `items`.
-    hits: Vec<usize>,
+    /// Best first. The item index breaks ties in the original order.
+    hits: Vec<(Reverse<i32>, usize)>,
     /// The picked result, as a place in `hits`.
     pub picked: usize,
     /// The first result on screen.
@@ -187,16 +194,27 @@ impl Palette {
 
     /// Scores every item against the search. Ties keep the list's order.
     fn filter(&mut self) {
-        let mut scored: Vec<(Reverse<i32>, usize)> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(at, item)| Some((Reverse(rank(&self.query, item)?), at)))
-            .collect();
-        scored.sort_unstable();
-        scored.truncate(MOST);
         self.hits.clear();
-        self.hits.extend(scored.into_iter().map(|(_, at)| at));
+        self.hits.reserve(MOST);
+        // Reuse a bounded buffer, even when every task matches.
+        if self.query.trim().is_empty() {
+            self.hits
+                .extend((0..self.items.len().min(MOST)).map(|at| (Reverse(0), at)));
+        } else {
+            for (at, item) in self.items.iter().enumerate() {
+                let Some(score) = rank(&self.query, item) else {
+                    continue;
+                };
+                let hit = (Reverse(score), at);
+                let place = self.hits.partition_point(|other| *other < hit);
+                if place < MOST {
+                    if self.hits.len() == MOST {
+                        self.hits.pop();
+                    }
+                    self.hits.insert(place, hit);
+                }
+            }
+        }
         self.picked = 0;
         self.top = 0;
     }
@@ -224,7 +242,7 @@ impl Palette {
 
     /// The result at this place, or the picked one.
     pub fn chosen(&self, at: Option<usize>) -> Option<Go> {
-        let hit = self.hits.get(at.unwrap_or(self.picked))?;
+        let (_, hit) = self.hits.get(at.unwrap_or(self.picked))?;
         Some(self.items[*hit].go)
     }
 
@@ -240,7 +258,7 @@ impl Palette {
             .enumerate()
             .skip(self.top)
             .take(ROWS)
-            .map(|(at, hit)| (at, &self.items[*hit]))
+            .map(|(at, (_, hit))| (at, &self.items[*hit]))
     }
 }
 
@@ -363,13 +381,7 @@ fn rank(query: &str, item: &Item) -> Option<i32> {
         (Some(a), Some(b)) => a.max(b),
         (a, b) => a.or(b)?,
     };
-    // An empty search keeps the list's own order.
-    let boost = if query.trim().is_empty() {
-        0
-    } else {
-        item.boost
-    };
-    Some(best + boost)
+    Some(best + item.boost)
 }
 
 /// The byte ranges of `text` that the query matched, to light them up.
@@ -778,7 +790,12 @@ pub fn messages(app: &App, go: Go) -> Vec<Message> {
         }
         Go::Agent(key, id) => {
             if enter(key, &mut out) {
-                let agent = app.state.projects.iter().find(|p| p.key == key).and_then(|p| p.agent(id));
+                let agent = app
+                    .state
+                    .projects
+                    .iter()
+                    .find(|p| p.key == key)
+                    .and_then(|p| p.agent(id));
                 if agent.is_some_and(|a| matches!(a.role, Role::Worker { .. })) {
                     out.push(Message::SelectAgent(id));
                 } else {
@@ -812,17 +829,17 @@ pub fn messages(app: &App, go: Go) -> Vec<Message> {
                 }
             }
             out.push(match act {
-            Act::Next => Message::Shortcut(Shortcut::Next),
-            Act::NewProject => Message::Shortcut(Shortcut::NewProject),
-            Act::Settings => Message::OpenSettings,
-            Act::Boards => Message::Shortcut(Shortcut::Boards),
-            Act::Plan => Message::Shortcut(Shortcut::Plan),
-            Act::Map => Message::ToggleMap,
-            Act::Fit => Message::FitBoard,
-            Act::Refresh => Message::RefreshAll,
-            Act::Chat => Message::TogglePane(Side::Right),
-            Act::Sidebar => Message::TogglePane(Side::Left),
-            Act::Keys => Message::Help,
+                Act::Next => Message::Shortcut(Shortcut::Next),
+                Act::NewProject => Message::Shortcut(Shortcut::NewProject),
+                Act::Settings => Message::OpenSettings,
+                Act::Boards => Message::Shortcut(Shortcut::Boards),
+                Act::Plan => Message::Shortcut(Shortcut::Plan),
+                Act::Map => Message::ToggleMap,
+                Act::Fit => Message::FitBoard,
+                Act::Refresh => Message::RefreshAll,
+                Act::Chat => Message::TogglePane(Side::Right),
+                Act::Sidebar => Message::TogglePane(Side::Left),
+                Act::Keys => Message::Help,
             });
         }
     }
@@ -831,7 +848,11 @@ pub fn messages(app: &App, go: Go) -> Vec<Message> {
 
 impl App {
     pub(crate) fn refresh_palette(&mut self) {
-        if self.palette.rows().any(|(_, item)| !item.go.available(self)) {
+        if self
+            .palette
+            .rows()
+            .any(|(_, item)| !item.go.available(self))
+        {
             self.palette.items = items(self);
             self.palette.filter();
         }
@@ -1095,7 +1116,7 @@ mod tests {
         palette
             .hits
             .iter()
-            .map(|at| palette.items[*at].title.as_str())
+            .map(|(_, at)| palette.items[*at].title.as_str())
             .collect()
     }
 
@@ -1127,11 +1148,34 @@ mod tests {
 
     #[test]
     fn letters_match_in_any_case_and_script() {
+        assert_eq!(score("", ""), Some(0));
+        assert_eq!(score("أ", ""), None);
+        let mixed = "🧭 أهلاً Gift";
+        let matched: String = marks("أهG", mixed)
+            .into_iter()
+            .map(|range| &mixed[range])
+            .collect();
+        assert_eq!(matched, "أهG");
         assert!(score("ÉTÉ", "un été chaud").is_some());
         assert!(score("مرحبا", "قل مرحبا للعالم").is_some());
         assert_eq!(marks("gift", "The Gift card"), vec![4..8]);
         assert_eq!(marks("gc", "gift card"), vec![0..1, 5..6]);
         assert!(marks("zz", "gift").is_empty());
+    }
+
+    #[test]
+    fn a_broad_search_keeps_the_best_fifty_without_growing_the_buffer() {
+        let mut palette = Palette::default();
+        let mut items = vec![item("A task", None); 5_000];
+        items.push(item("Task", None));
+        palette.show(items);
+        let capacity = palette.hits.capacity();
+        assert_eq!(palette.count(), MOST);
+        palette.search("task".into());
+        assert_eq!(palette.hits.capacity(), capacity);
+        assert_eq!(palette.count(), MOST);
+        assert_eq!(palette.hits[0].1, 5_000);
+        assert_eq!(palette.hits[MOST - 1].1, MOST - 2);
     }
 
     #[test]

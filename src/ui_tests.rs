@@ -6609,8 +6609,13 @@ fn only_the_platform_command_chord_interrupts_chat_typing() {
             },
             Modifiers::COMMAND,
         ] {
-            let mut event = key_event(Key::Character(letter.into()), Physical::Code(code), modifiers);
-            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { text, .. }) = &mut event
+            let mut event = key_event(
+                Key::Character(letter.into()),
+                Physical::Code(code),
+                modifiers,
+            );
+            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { text, .. }) =
+                &mut event
             {
                 *text = Some(letter.into());
             }
@@ -6620,7 +6625,12 @@ fn only_the_platform_command_chord_interrupts_chat_typing() {
             } else if modifiers.is_empty() {
                 assert!(matches!(keys.messages.as_slice(), [Message::Edit(_)]));
             } else {
-                assert!(!keys.messages.iter().any(|m| matches!(m, Message::Shortcut(_))));
+                assert!(
+                    !keys
+                        .messages
+                        .iter()
+                        .any(|m| matches!(m, Message::Shortcut(_)))
+                );
             }
             keys.messages.clear();
         }
