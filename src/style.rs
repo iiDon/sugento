@@ -493,7 +493,9 @@ pub fn choice(chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style 
             (true, button::Status::Hovered) => (Some(CHOSEN_HOVER), CHOSEN_HOVER, ON_CHOSEN),
             (true, _) => (Some(CHOSEN), CHOSEN, ON_CHOSEN),
             (false, button::Status::Disabled) => (None, LINE, MUTED),
-            (false, button::Status::Pressed) => (Some(mix(BG, VIOLET, tint::PRESS)), CHOSEN_INK, TEXT),
+            (false, button::Status::Pressed) => {
+                (Some(mix(BG, VIOLET, tint::PRESS)), CHOSEN_INK, TEXT)
+            }
             (false, button::Status::Hovered) => (Some(CARD_HOVER), EDGE, TEXT),
             (false, _) => (None, EDGE, TEXT_2),
         };
@@ -729,11 +731,12 @@ mod tests {
         let mut found = Vec::new();
         let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-                let path = entry.path();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
                 if path.is_dir() {
                     dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("style.rs")
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.ends_with("src/style.rs")
                 {
                     let code = std::fs::read_to_string(&path).unwrap();
                     found.push((path.display().to_string(), code));
@@ -743,55 +746,79 @@ mod tests {
         found
     }
 
-    /// #461: screens take every chosen, on and Save look from this file.
-    /// `ghost` is never given a state, no button paints its own violet,
-    /// every segmented control and switch goes through its one helper, and
-    /// there is one Save button.
-    #[test]
-    fn screens_take_the_chosen_look_from_here() {
-        let mut saves = 0;
-        for (path, code) in sources() {
-            let mut in_style = 0usize;
-            for (at, line) in code.lines().enumerate() {
-                let line = line.trim();
-                if line.starts_with("//") {
-                    continue;
-                }
-                let place = format!("{path}:{}", at + 1);
-                if let Some(rest) = line.split("ghost(").nth(1) {
-                    assert!(
-                        rest.starts_with("true)") || rest.starts_with("false)"),
-                        "{place}: ghost() takes no state; use choice() or nav()"
-                    );
-                }
+    /// Inspect balanced groups, including the expressions in row! and column!.
+    /// Comments, unrelated strings and how rustfmt breaks a line do not count.
+    fn scan(path: &str, tokens: proc_macro2::TokenStream, counts: &mut [usize; 4]) {
+        use proc_macro2::{Delimiter, TokenTree};
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        for (i, token) in tokens.iter().enumerate() {
+            let TokenTree::Group(group) = token else {
+                continue;
+            };
+            let body = group.stream();
+            scan(path, body.clone(), counts);
+            let Some(TokenTree::Ident(name)) = i.checked_sub(1).and_then(|j| tokens.get(j)) else {
+                continue;
+            };
+            if group.delimiter() == Delimiter::Brace
+                && name == "Style"
+                && i >= 4
+                && matches!(&tokens[i - 4], TokenTree::Ident(id) if id == "button")
+            {
+                let fields = body.to_string();
                 assert!(
-                    !line.contains("toolbar_style"),
-                    "{place}: the bar uses nav()"
+                    !["VIOLET", "CHOSEN", "tint ::"]
+                        .iter()
+                        .any(|ink| fields.contains(ink)),
+                    "{path}: use nav() or choice() instead of painting a button by hand"
                 );
-                // Inside a hand-made button look, no violet of its own.
-                if line.contains("button::Style {") {
-                    in_style = 14;
+            }
+            if group.delimiter() != Delimiter::Parenthesis {
+                continue;
+            }
+            match name.to_string().as_str() {
+                "ghost" => assert!(
+                    matches!(
+                        body.to_string().as_str(),
+                        "true" | "false" | "true ," | "false ,"
+                    ),
+                    "{path}: ghost({body}) takes no state; use choice() or nav()"
+                ),
+                "toolbar_style" => panic!("{path}: the bar uses nav()"),
+                "text" | "button" if body.to_string().trim_end_matches(" ,") == r#""Save""# => {
+                    counts[0] += 1;
                 }
-                if in_style > 0 {
-                    in_style -= 1;
-                    assert!(
-                        !line.contains("VIOLET"),
-                        "{place}: a chosen look is painted by hand; use nav() or choice()"
-                    );
-                }
-                for helper in ["style(choice(", "style(switch_track(", "style(switch_knob("] {
-                    if line.contains(helper) {
-                        assert!(
-                            path.ends_with("ui.rs"),
-                            "{place}: use segmented() or switch() in ui.rs"
-                        );
+                "style" => {
+                    // Both choice(on) and crate::style::choice(on) end in the same call.
+                    let mut args = body.into_iter().collect::<Vec<_>>();
+                    if matches!(args.last(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
+                        args.pop();
+                    }
+                    if let [.., TokenTree::Ident(helper), TokenTree::Group(_)] = args.as_slice() {
+                        for (slot, expected) in
+                            ["choice", "switch_track", "switch_knob"].iter().enumerate()
+                        {
+                            if helper == *expected {
+                                assert!(
+                                    std::path::Path::new(path).ends_with("src/ui.rs"),
+                                    "{path}: use segmented() or switch()"
+                                );
+                                counts[slot + 1] += 1;
+                            }
+                        }
                     }
                 }
-                if line.contains("text(\"Save\")") {
-                    saves += 1;
-                }
+                _ => {}
             }
         }
-        assert_eq!(saves, 1, "one Save button: ui::save_button");
+    }
+
+    #[test]
+    fn screens_take_the_chosen_look_from_here() {
+        let mut counts = [0; 4];
+        for (path, code) in sources() {
+            scan(&path, code.parse().expect(&path), &mut counts);
+        }
+        assert_eq!(counts, [1; 4], "one Save, choice, switch track and knob");
     }
 }

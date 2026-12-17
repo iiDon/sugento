@@ -871,7 +871,7 @@ fn click_save_of(screen: &mut Simulator<'_, Message>, shown: &str) {
             }
             _ => None,
         })
-        .expect("the repo name box");
+        .expect("the name box");
     let found = screen
         .find(move |c: Candidate<'_>| match c {
             Candidate::Text {
@@ -881,7 +881,7 @@ fn click_save_of(screen: &mut Simulator<'_, Message>, shown: &str) {
             } if (bounds.center_y() - y).abs() < 15.0 => Some(bounds),
             _ => None,
         })
-        .expect("the Save button of that repo");
+        .expect("the Save button on the same row");
     screen.point_at(found.center());
     let _ = screen.simulate(iced_test::simulator::click());
 }

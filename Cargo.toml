@@ -68,6 +68,8 @@ lto = "thin"
 strip = "symbols"
 
 [dev-dependencies]
+# Check UI style calls across line breaks and nested Rust expressions.
+proc-macro2 = "1"
 # Headless UI tests: builds the real screen, clicks and types in it, and
 # shows no window.
 iced_test = "=0.14.0"
