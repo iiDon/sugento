@@ -1574,15 +1574,23 @@ impl crate::App {
         &mut self,
         (pi, id): (usize, AgentId),
     ) -> (Result<String, String>, Task<crate::Message>) {
-        let agent = self
-            .state
-            .projects
-            .get_mut(pi)
-            .and_then(|p| p.agent_mut(id));
-        let Some(agent) = agent.filter(|a| !a.inbox.is_empty()) else {
+        let project = &mut self.state.projects[pi];
+        let Some(index) = project.agents.iter().position(|a| a.id == id) else {
             return (Ok("No new messages.".to_owned()), Task::none());
         };
-        let mail: Vec<String> = agent.inbox.drain(..).collect();
+        let inbox = std::mem::take(&mut project.agents[index].inbox);
+        let agent = &project.agents[index];
+        // Match the prompt's chat, even if a new report moved reply_thread.
+        // Other chats need their reports as mail, since deltas omit them.
+        let (mail, waiting): (Vec<_>, Vec<_>) = inbox.into_iter().partition(|line| {
+            agent.role != Role::Chief
+                || crate::thread_brief::thread_of(project, agent, line) == agent.cut_thread
+        });
+        let agent = &mut project.agents[index];
+        agent.inbox = waiting.into();
+        if mail.is_empty() {
+            return (Ok("No new messages.".to_owned()), Task::none());
+        }
         // So a reply can name what it answers.
         let ids = agent.mail_ids(mail.iter());
         agent.turn_mail.extend(ids);
