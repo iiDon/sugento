@@ -1540,8 +1540,8 @@ fn nothing_but_the_readme_is_staged_by_the_app() {
         ("managed_seed.rs", "\"worktree\",\"add\"", 1),
         ("managed_seed/tests.rs", "\"worktree\",\"add\"", 2),
         ("managed_seed/tests.rs", "[\"add\",\".\"]", 3),
-        ("keep.rs", "\"worktree\",\"add\"", 2), // one is a test fixture
-        ("keep.rs", "[\"stash\"]", 1),          // a test fixture
+        ("keep.rs", "\"worktree\",\"add\"", 3), // two are test fixtures
+        ("keep.rs", "[\"stash\"]", 6),          // test fixtures
         ("keep.rs", "[\"add\",\"-A\"]", 1),     // a test fixture on plain git
         ("keep.rs", "[\"add\",\"big.bin\"]", 1), // a test fixture
         ("keep.rs", "[\"add\",\"real.bin\"]", 1), // a test fixture

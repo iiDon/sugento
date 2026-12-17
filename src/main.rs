@@ -5814,7 +5814,11 @@ impl App {
                     // `clean` looks again (seed copy, links, git) before it deletes.
                     match build_clean::clean(&repo, &tree, &folders) {
                         Ok(n) => freed += n,
-                        Err(e) => why.push(e),
+                        // One stuck folder does not stop the others; say which.
+                        Err(e) => why.push(format!(
+                            "{}: {e}",
+                            tree.file_name().unwrap_or_default().to_string_lossy()
+                        )),
                     }
                 }
                 (freed, (!why.is_empty()).then(|| why.join("; ")))
