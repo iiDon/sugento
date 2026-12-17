@@ -41,10 +41,9 @@ struct Editor {
 }
 
 impl Editor {
-    fn new(lines: &[Line]) -> Self {
-        let words: Vec<&str> = lines.iter().map(|line| line.words.as_str()).collect();
+    fn new(words: &str, lines: &[Line]) -> Self {
         Self {
-            content: Content::with_text(&words.join("\n")),
+            content: Content::with_text(words),
             marks: Arc::new(lines.iter().map(|line| line.marks.clone()).collect()),
             found: None,
         }
@@ -61,9 +60,10 @@ struct Part {
 
 fn part(block: Block, colours: &mut Colours) -> Part {
     let mut language = None;
+    let words = editor_words(&block);
     let editors = match &block {
-        Block::Heading(_, title) => vec![Editor::new(std::slice::from_ref(title))],
-        Block::Text(lines) | Block::Quote(lines) => vec![Editor::new(lines)],
+        Block::Heading(_, title) => vec![Editor::new(&words[0], std::slice::from_ref(title))],
+        Block::Text(lines) | Block::Quote(lines) => vec![Editor::new(&words[0], lines)],
         Block::Code(info, code) => {
             let named = code::language(info);
             // Coloured once here, and kept: a frame only reads the colours.
@@ -72,7 +72,7 @@ fn part(block: Block, colours: &mut Colours) -> Part {
                 .unwrap_or_else(|| Arc::new(code.split('\n').map(|_| Vec::new()).collect()));
             language = Some(named);
             vec![Editor {
-                content: Content::with_text(code),
+                content: Content::with_text(&words[0]),
                 marks,
                 found: None,
             }]
@@ -80,7 +80,8 @@ fn part(block: Block, colours: &mut Colours) -> Part {
         Block::Table(_, rows) => rows
             .iter()
             .flatten()
-            .map(|cell| Editor::new(std::slice::from_ref(cell)))
+            .zip(&words)
+            .map(|(cell, words)| Editor::new(words, std::slice::from_ref(cell)))
             .collect(),
         Block::Rule => Vec::new(),
     };
@@ -91,6 +92,71 @@ fn part(block: Block, colours: &mut Colours) -> Part {
     }
 }
 
+/// A message's blocks: the user's words are not read as markdown.
+fn blocks_of(plain: bool, source: &str) -> Vec<Block> {
+    if plain {
+        let lines = source.split('\n').map(|words| Line {
+            words: words.trim_end_matches('\r').to_owned(),
+            marks: Vec::new(),
+        });
+        vec![Block::Text(lines.collect())]
+    } else {
+        markdown::blocks(source)
+    }
+}
+
+/// The words each editor of a block holds.
+fn editor_words(block: &Block) -> Vec<String> {
+    let joined = |lines: &[Line]| {
+        let words: Vec<&str> = lines.iter().map(|line| line.words.as_str()).collect();
+        words.join("\n")
+    };
+    match block {
+        Block::Heading(_, title) => vec![title.words.clone()],
+        Block::Text(lines) | Block::Quote(lines) => vec![joined(lines)],
+        Block::Code(_, code) => vec![code.clone()],
+        Block::Table(_, rows) => rows.iter().flatten().map(|c| c.words.clone()).collect(),
+        Block::Rule => Vec::new(),
+    }
+}
+
+/// The lines of an editor's words, split where the editor splits them: at
+/// `\n`, `\r\n`, `\n\r` or a lone `\r`.
+fn split_lines(words: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = words;
+    while let Some(at) = rest.find(['\r', '\n']) {
+        lines.push(&rest[..at]);
+        let after = &rest[at..];
+        let ending = if after.starts_with("\r\n") || after.starts_with("\n\r") {
+            2
+        } else {
+            1
+        };
+        rest = &after[ending..];
+    }
+    if !rest.is_empty() {
+        lines.push(rest);
+    }
+    lines
+}
+
+/// The lines of a message's words as its editors show them, without
+/// markdown signs: (block, editor, line, words). Read from the words
+/// themselves, so a message whose editors are not made (it is off screen)
+/// can be searched too.
+pub fn lines(plain: bool, source: &str) -> Vec<(usize, usize, usize, String)> {
+    let mut all = Vec::new();
+    for (at, block) in blocks_of(plain, source).iter().enumerate() {
+        for (index, words) in editor_words(block).iter().enumerate() {
+            for (line, words) in split_lines(words).into_iter().enumerate() {
+                all.push((at, index, line, words.to_owned()));
+            }
+        }
+    }
+    all
+}
+
 /// Identical messages have independent cursors. The words distinguish the
 /// expanded and collapsed versions of one reply.
 pub fn key(id: Id, plain: bool, source: &str) -> u64 {
@@ -99,15 +165,22 @@ pub fn key(id: Id, plain: bool, source: &str) -> u64 {
     hasher.finish()
 }
 
-/// The editor contents of the messages in the open chat.
+#[cfg(test)]
+thread_local! {
+    /// How many messages had their contents made.
+    pub static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The editor contents of the messages near the screen in the open chat.
 #[derive(Default)]
 pub struct Texts {
     parts: HashMap<u64, Vec<Part>>,
     // Only one editor can own the selection. Read its words on input, so
     // drawing the Quote button never walks the message's blocks or cells.
     picked: Option<((u64, usize, usize), String)>,
-    /// The editors a search marked words in.
-    painted: Vec<(u64, usize, usize)>,
+    /// What the search found, by message, block and editor: also in
+    /// messages whose editors are not made yet, for when they are.
+    found: HashMap<(u64, usize, usize), Spots>,
     /// The colours of code blocks, kept for when they are shown again.
     colours: Colours,
     /// The code block (message, block) whose code was just copied, and
@@ -116,33 +189,56 @@ pub struct Texts {
 }
 
 impl Texts {
-    /// Makes contents for new words and drops those no longer shown.
+    /// Makes contents for new words and drops those no longer shown. Only
+    /// the messages near the screen are given: making a content lays out
+    /// all of its words. The message with the selection is kept, so that
+    /// it is not lost by scrolling away.
     pub fn sync<'a>(&mut self, shown: impl Iterator<Item = (Id, bool, &'a str)>) {
         let mut kept = HashMap::new();
-        let colours = &mut self.colours;
+        let Self {
+            parts,
+            found,
+            colours,
+            ..
+        } = self;
         for (id, plain, source) in shown {
             let key = key(id, plain, source);
             kept.entry(key).or_insert_with(|| {
                 // Keep the old content, and with it the selection.
-                self.parts.remove(&key).unwrap_or_else(|| {
-                    if plain {
-                        let lines = source.split('\n').map(|words| Line {
-                            words: words.trim_end_matches('\r').to_owned(),
-                            marks: Vec::new(),
-                        });
-                        vec![part(Block::Text(lines.collect()), colours)]
-                    } else {
-                        let blocks = markdown::blocks(source).into_iter();
-                        blocks.map(|block| part(block, colours)).collect()
+                parts.remove(&key).unwrap_or_else(|| {
+                    #[cfg(test)]
+                    MADE.with(|made| made.set(made.get() + 1));
+                    let blocks = blocks_of(plain, source).into_iter();
+                    let mut made: Vec<Part> = blocks.map(|block| part(block, colours)).collect();
+                    // What a search found before the message came on screen.
+                    for (at, part) in made.iter_mut().enumerate() {
+                        for (index, editor) in part.editors.iter_mut().enumerate() {
+                            editor.found = found.get(&(key, at, index)).cloned();
+                        }
                     }
+                    made
                 })
             });
         }
+        if let Some(((picked, _, _), _)) = &self.picked
+            && !kept.contains_key(picked)
+            && let Some(old) = self.parts.remove(picked)
+        {
+            kept.insert(*picked, old);
+        }
         self.parts = kept;
-        self.picked = self
-            .picked
-            .take()
-            .filter(|((key, _, _), _)| self.parts.contains_key(key));
+    }
+
+    /// How many messages have their contents made.
+    #[cfg(test)]
+    pub fn made(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether the message with this text key has its contents made.
+    #[cfg(test)]
+    pub fn has(&self, key: u64) -> bool {
+        self.parts.contains_key(&key)
     }
 
     fn editor(&mut self, (key, part, index): (u64, usize, usize)) -> Option<&mut Content> {
@@ -172,36 +268,20 @@ impl Texts {
         }
     }
 
-    /// The lines of a message's words as its editors show them, without
-    /// markdown signs: (block, editor, line, words). None while the words
-    /// are not made yet.
-    pub fn lines(&self, key: u64) -> Option<Vec<(usize, usize, usize, String)>> {
-        let parts = self.parts.get(&key)?;
-        let mut all = Vec::new();
-        for (at, part) in parts.iter().enumerate() {
-            for (index, editor) in part.editors.iter().enumerate() {
-                for (line, words) in editor.content.lines().enumerate() {
-                    all.push((at, index, line, words.text.into_owned()));
-                }
-            }
-        }
-        Some(all)
-    }
-
     /// Marks what a search found, by message, block and editor; the marks of
-    /// the search before go.
+    /// the search before go. Messages not made yet get theirs when they are.
     pub fn paint(&mut self, found: HashMap<(u64, usize, usize), Spots>) {
-        for at in std::mem::take(&mut self.painted) {
+        for at in std::mem::take(&mut self.found).into_keys() {
             if let Some(editor) = self.editor_at(at) {
                 editor.found = None;
             }
         }
-        for (at, spots) in found {
+        for (&at, spots) in &found {
             if let Some(editor) = self.editor_at(at) {
-                editor.found = Some(spots);
-                self.painted.push(at);
+                editor.found = Some(spots.clone());
             }
         }
+        self.found = found;
     }
 
     fn editor_at(&mut self, (key, part, index): (u64, usize, usize)) -> Option<&mut Editor> {

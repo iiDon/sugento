@@ -29,6 +29,9 @@ pub enum Key {
 
 /// Rows are built this far past both edges of the screen.
 pub const OVER: f32 = 600.0;
+/// The words of messages are made this far past both edges: further than
+/// rows are built, so that a row is never built before its words.
+pub const MAKE: f32 = 2.0 * OVER;
 
 /// What the app keeps for the new chat between frames.
 pub struct View {
@@ -44,8 +47,10 @@ pub struct View {
     pub jump: Option<Jump>,
     /// Where the user is reading while scrolled up.
     pub reading: Option<Reading>,
-    /// What the words were last made for.
+    /// The messages the words were last made for.
     pub synced: Option<(u64, AgentId, u64, usize, u64)>,
+    /// The part of the chat near the screen the words were last made for.
+    pub made: Option<u64>,
     /// The conversation picked with a chip, for each chat that is narrowed.
     pub filters: HashMap<AgentId, Filter>,
     /// The room under the newest item, as the last drawing had it.
@@ -86,6 +91,7 @@ impl Default for View {
             jump: None,
             reading: None,
             synced: None,
+            made: None,
             filters: HashMap::new(),
             under: Cell::new(0.0),
             search: Search::default(),
@@ -144,15 +150,28 @@ impl View {
     pub fn height_of(&self, agent: AgentId, key: Key) -> Option<f32> {
         self.heights.get(&(agent, key)).copied()
     }
+
+    /// Changes when a height is told: what is near the screen may have moved.
+    pub fn measures(&self) -> (usize, i64) {
+        (
+            self.heights.len(),
+            self.heights.values().sum::<f32>() as i64,
+        )
+    }
 }
 
 /// The items to build. `heights` are the items' heights from the oldest to the
 /// newest, with `gap` between two. The screen is `view` tall and ends
 /// `from_end` above the end of the list.
 pub fn visible(heights: &[f32], gap: f32, from_end: f32, view: f32) -> Range<usize> {
+    near(heights, gap, from_end, view, OVER)
+}
+
+/// The items within `over` of the screen.
+pub fn near(heights: &[f32], gap: f32, from_end: f32, view: f32, over: f32) -> Range<usize> {
     // A scroll position left from a longer chat must not hide this one.
     let from_end = from_end.min(space(heights, gap) - view).max(0.0);
-    let (low, high) = (from_end - OVER, from_end + view + OVER);
+    let (low, high) = (from_end - over, from_end + view + over);
     let mut below = 0.0;
     let (mut start, mut end) = (0, 0);
     for (at, height) in heights.iter().enumerate().rev() {
