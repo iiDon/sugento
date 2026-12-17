@@ -1645,7 +1645,8 @@ pub(crate) async fn open_fake_codex(live: &Live, session: Option<&str>) {
     let request = codex_request(session);
     let child = live.0.tree.spawn(&mut fake("codex", 0)).unwrap();
     live.attach(child, None).unwrap();
-    let config = runner::codex_live_config(&request).await.unwrap();
+    // No real `codex mcp list` here: the fake lists no server.
+    let config = runner::codex_live_config_with(&request, &[]).unwrap();
     live.open_chat(&request, config).await.unwrap();
 }
 
@@ -1979,11 +1980,10 @@ fn the_codex_live_chat_gets_the_exec_settings_on_standard_input() {
     assert_eq!(command.as_std().get_program(), "codex");
     let args: Vec<_> = command.as_std().get_args().collect();
     assert_eq!(args, ["app-server"]);
-    let config = |full_access| {
-        runtime()
-            .block_on(runner::codex_live_config(&request(full_access)))
-            .unwrap()
-    };
+    // As `codex mcp list` would say for a user's server (#241).
+    let listed = ["user_marker".to_owned()];
+    let config =
+        |full_access| runner::codex_live_config_with(&request(full_access), &listed).unwrap();
     let safe = config(false);
     assert_eq!(safe["model_reasoning_effort"], "low");
     assert_eq!(safe["sandbox_workspace_write.network_access"], true);
@@ -1999,6 +1999,13 @@ fn the_codex_live_chat_gets_the_exec_settings_on_standard_input() {
     assert_eq!(open["params"]["approvalPolicy"], "never");
     assert_eq!(open["params"]["model"], "gpt-5.5");
     assert_eq!(open["params"]["config"], full);
+    // The user's servers and plugins are off in the opening itself, also
+    // with no Sugento server (#241).
+    assert_eq!(open["params"]["config"]["features.plugins"], false);
+    assert_eq!(
+        open["params"]["config"]["mcp_servers"]["user_marker"]["enabled"],
+        false
+    );
     let (tx, _rx) = oneshot::channel();
     let lines = codex.open(&codex_request(Some("th-9")), safe, tx);
     let open: Value = serde_json::from_str(&lines[1]).unwrap();
