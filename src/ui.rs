@@ -7485,15 +7485,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
     );
     nav = nav.push(space::horizontal());
     // The Repos step lets you on only once its folders are fine, and says why.
-    let blocked = (form.step == 1)
-        .then(|| match setup::repos_ok(&form.checks) {
-            Err(why) => Some(why),
-            Ok(()) if form.name.trim().is_empty() => {
-                Some("Give the project a name to go on.".to_owned())
-            }
-            Ok(()) => None,
-        })
-        .flatten();
+    let blocked = (form.step == 1).then(|| form.repo_problem()).flatten();
     if form.step < 3 {
         // Tools that still fail make "Continue anyway" the quiet choice.
         let anyway = next_label != "Next";

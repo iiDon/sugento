@@ -200,6 +200,9 @@ pub const FEWER: &str = "Show less";
 // Each empty place says what is missing in one sentence and offers the one
 // next step as a button, so a new user never reaches a dead end.
 
+pub const CHECKING: &str = "Checking…";
+pub const NAME_REQUIRED: &str = "Give the project a name to go on.";
+
 /// First tasks for a new project. The first is the default: it is safe on
 /// any repo and shows what the team can do.
 pub const STARTERS: [&str; 3] = [

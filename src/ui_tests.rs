@@ -7314,6 +7314,17 @@ fn each_tool_problem_shows_its_fix_a_command_to_copy_and_check_again() {
     assert!(app.tools.iter().all(|t| t.state == ToolState::Checking));
 }
 
+/// Run the real asynchronous folder inspection and deliver its result.
+fn finish_folder_check(app: &mut App, task: iced::Task<Message>) {
+    use iced::futures::StreamExt;
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let mut stream = iced_runtime::task::into_stream(task).expect("folder check");
+    let Some(iced_runtime::Action::Output(result)) = runtime.block_on(stream.next()) else {
+        panic!("expected a folder result");
+    };
+    let _ = app.update(result);
+}
+
 #[test]
 fn a_bad_repo_folder_says_what_to_do_and_next_waits_until_it_is_fixed() {
     let folder = std::env::temp_dir().join(format!(
@@ -7333,7 +7344,10 @@ fn a_bad_repo_folder_says_what_to_do_and_next_waits_until_it_is_fixed() {
     let _ = app.update(Message::NewProject);
     let _ = app.update(Message::FormStep(1));
     let path = folder.display().to_string();
-    let _ = app.update(Message::FormRepo(0, path));
+    let stale = app.update(Message::FormRepo(0, format!("{path}-missing")));
+    let check = app.update(Message::FormRepo(0, path));
+    finish_folder_check(&mut app, check);
+    finish_folder_check(&mut app, stale);
     let _ = app.update(Message::FormName("shop".to_owned()));
     let size = iced::Size::new(1024.0, 1400.0);
     let texts = all_texts(&app, size);
@@ -7365,7 +7379,10 @@ fn a_bad_repo_folder_says_what_to_do_and_next_waits_until_it_is_fixed() {
         "[remote \"origin\"]\n\turl = https://github.com/acme/shop.git\n",
     )
     .unwrap();
-    interact_sized(&mut app, size, |screen| click_nth(screen, "Check again", 0));
+    let retry = messages_of_click(&app, size, "Check again", 0).pop().unwrap();
+    let check = app.update(retry);
+    assert!(messages_of_click(&app, size, "Next", 0).is_empty());
+    finish_folder_check(&mut app, check);
     assert!(all_texts(&app, size).contains(&"GitHub repo acme/shop".to_owned()));
     interact_sized(&mut app, size, |screen| click_nth(screen, "Next", 0));
     assert_eq!(app.form.as_ref().unwrap().step, 2);

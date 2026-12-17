@@ -665,6 +665,8 @@ pub struct Form {
     pub step: usize,
     /// What each repo folder turned out to be.
     pub checks: Vec<setup::RepoCheck>,
+    /// Only results for the latest folder edit or retry may enable Next.
+    pending_check: Option<u64>,
     /// The first request for the orchestrator.
     pub first: String,
     /// The user picked models by hand, so do not change them for them.
@@ -674,6 +676,15 @@ pub struct Form {
 }
 
 impl Form {
+    fn repo_problem(&self) -> Option<String> {
+        if self.pending_check.is_some() {
+            return Some(words::CHECKING.to_owned());
+        }
+        setup::repos_ok(&self.checks).err().or_else(|| {
+            self.name.trim().is_empty().then(|| words::NAME_REQUIRED.to_owned())
+        })
+    }
+
     /// Did the user type or pick anything yet?
     pub fn has_input(&self) -> bool {
         let fresh = Form::default();
@@ -698,6 +709,7 @@ impl Default for Form {
             error: None,
             step: 0,
             checks: vec![setup::RepoCheck::Empty],
+            pending_check: None,
             first: String::new(),
             touched: false,
             show_models: false,
@@ -942,6 +954,7 @@ pub enum Message {
     FormBrowsed(usize, Option<PathBuf>),
     /// Look at the picked repo folders again, after the user fixed one.
     FormRecheck,
+    FormChecked(u64, Vec<setup::RepoCheck>),
     FormChief(String),
     FormShowModels,
     FormToggleAccess,
@@ -4558,13 +4571,13 @@ impl App {
                 Task::perform(setup::check_all(), Message::ToolsChecked)
             }
             Message::FormName(value) => self.edit_form(|form| form.name = value),
-            Message::FormRepo(index, value) => self.edit_form(|form| {
+            Message::FormRepo(index, value) => self.edit_repos(|form| {
                 if let Some(slot) = form.repos.get_mut(index) {
                     *slot = value;
                 }
             }),
-            Message::FormAddRepo => self.edit_form(|form| form.repos.push(String::new())),
-            Message::FormRemoveRepo(index) => self.edit_form(|form| {
+            Message::FormAddRepo => self.edit_repos(|form| form.repos.push(String::new())),
+            Message::FormRemoveRepo(index) => self.edit_repos(|form| {
                 if form.repos.len() > 1 && index < form.repos.len() {
                     form.repos.remove(index);
                 }
@@ -4579,7 +4592,7 @@ impl App {
                 },
                 move |path| Message::FormBrowsed(index, path),
             ),
-            Message::FormBrowsed(index, path) => self.edit_form(|form| {
+            Message::FormBrowsed(index, path) => self.edit_repos(|form| {
                 if let (Some(path), Some(slot)) = (path, form.repos.get_mut(index)) {
                     *slot = path.display().to_string();
                     // Save the user a step: name the project after its first folder.
@@ -4590,7 +4603,16 @@ impl App {
                     }
                 }
             }),
-            Message::FormRecheck => self.edit_form(|_| {}),
+            Message::FormRecheck => self.edit_repos(|_| {}),
+            Message::FormChecked(id, checks) => {
+                if let Some(form) = &mut self.form
+                    && form.pending_check == Some(id)
+                {
+                    form.checks = checks;
+                    form.pending_check = None;
+                }
+                Task::none()
+            }
             Message::FormShowModels => self.edit_form(|form| form.show_models = true),
             Message::FormChief(value) => self.edit_form(|form| {
                 form.chief = value;
@@ -5464,9 +5486,26 @@ impl App {
     fn edit_form(&mut self, change: impl FnOnce(&mut Form)) -> Task<Message> {
         if let Some(form) = &mut self.form {
             change(form);
-            form.checks = form.repos.iter().map(|raw| setup::inspect(raw)).collect();
+            form.error = None;
         }
         Task::none()
+    }
+
+    /// A folder may be on a slow network drive. Never probe it on the UI thread.
+    fn edit_repos(&mut self, change: impl FnOnce(&mut Form)) -> Task<Message> {
+        let Some(form) = &mut self.form else {
+            return Task::none();
+        };
+        change(form);
+        form.error = None;
+        form.checks.clear();
+        let id = model::fresh_key();
+        form.pending_check = Some(id);
+        let repos = form.repos.clone();
+        Task::perform(
+            safe_git::built(move || repos.iter().map(|raw| setup::inspect(raw)).collect()),
+            move |checks| Message::FormChecked(id, checks),
+        )
     }
 
     /// Picks default models from the tools that are really installed, so a
@@ -5497,12 +5536,8 @@ impl App {
         };
         form.error = None;
         if step > form.step && form.step == 1 {
-            if let Err(problem) = setup::repos_ok(&form.checks) {
+            if let Some(problem) = form.repo_problem() {
                 form.error = Some(problem);
-                return;
-            }
-            if form.name.trim().is_empty() {
-                form.error = Some("Give the project a name.".to_owned());
                 return;
             }
         }
