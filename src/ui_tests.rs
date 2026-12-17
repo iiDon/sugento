@@ -3768,7 +3768,7 @@ fn the_goal_is_in_every_brief_and_told_again_only_when_it_changes() {
 
 #[test]
 fn the_decisions_list_and_the_goal_are_capped() {
-    use crate::thread_brief::{DECISION_CHARS, GOAL_CHARS, KEEP_DECISIONS, edit_decisions, note};
+    use crate::thread_brief::{DECISION_CHARS, DecisionDraft, GOAL_CHARS, KEEP_DECISIONS, note};
     let (mut app, _) = quiet_chief_app();
     let project = &mut app.state.projects[0];
     for n in 0..20 {
@@ -3791,10 +3791,84 @@ fn the_decisions_list_and_the_goal_are_capped() {
     assert_eq!(project.goal.chars().count(), GOAL_CHARS);
     // The user's own list is held to the same cap.
     let lines: Vec<String> = (0..30).map(|n| format!("mine {n}")).collect();
-    let seen = project.decided;
-    assert!(edit_decisions(project, &lines, seen));
+    let mut draft = DecisionDraft::new(project);
+    draft.lines = lines;
+    assert!(draft.save(project));
     assert_eq!(project.decisions.len(), KEEP_DECISIONS);
     assert_eq!(project.decisions[0], "mine 18");
+}
+
+#[test]
+fn brief_save_buttons_and_unsaved_shortcuts_use_the_same_cleaned_values() {
+    let (mut app, _) = quiet_chief_app();
+    crate::thread_brief::note(&mut app.state.projects[0], None, "Keep this").unwrap();
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::BriefDecision(0, " Keep   this ".into()));
+    let _ = app.update(Message::BriefGoal(" \n ".into()));
+    assert!(!app.unsaved());
+    let _ = app.update(Message::BriefGoal(format!("  A\n{}", "g".repeat(300))));
+    let _ = app.update(Message::BriefDecision(
+        0,
+        format!(" B\n{}", "d".repeat(300)),
+    ));
+    assert!(app.unsaved());
+    let _ = app.update(Message::SaveGoal);
+    assert!(app.unsaved(), "the decision is still pending");
+    let _ = app.update(Message::SaveDecisions);
+    assert!(!app.unsaved());
+    let saved = crate::store::load();
+    assert_eq!(saved.projects[0].goal, format!("A {}", "g".repeat(238)));
+    assert_eq!(
+        saved.projects[0].decisions[0],
+        format!("B {}", "d".repeat(158))
+    );
+}
+
+#[test]
+fn settings_edits_win_over_late_writes_and_keep_unrelated_appends_at_capacity() {
+    use crate::actions::Action;
+    use crate::thread_brief::{KEEP_DECISIONS, note};
+    let (mut app, chief) = quiet_chief_app();
+    for n in 0..KEEP_DECISIONS {
+        note(&mut app.state.projects[0], None, &format!("choice {n}")).unwrap();
+    }
+    say(&mut app, chief, model::Thread::General, "start");
+    give_session(&mut app, chief, "general");
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::BriefGoal("My goal".into()));
+    let _ = app.update(Message::BriefDecision(0, "My choice".into()));
+    note(&mut app.state.projects[0], None, "Another choice").unwrap();
+    let _ = app.update(Message::SaveGoal);
+    let _ = app.update(Message::SaveDecisions);
+    let _ = app.apply_actions(
+        0,
+        chief,
+        vec![
+            Action::SetGoal {
+                text: "Stale goal".into(),
+            },
+            Action::NoteDecision {
+                text: "choice 0".into(),
+                card: None,
+            },
+        ],
+    );
+    let project = &app.state.projects[0];
+    assert_eq!(project.goal, "My goal");
+    assert_eq!(project.decisions.len(), KEEP_DECISIONS);
+    assert_eq!(project.decisions[0], "My choice");
+    assert_eq!(project.decisions.last().unwrap(), "Another choice");
+    assert!(!project.decisions.iter().any(|s| s == "choice 0"));
+    end_turn(&mut app, chief);
+    say(&mut app, chief, model::Thread::General, "next");
+    let _ = app.apply_actions(
+        0,
+        chief,
+        vec![Action::SetGoal {
+            text: "Next goal".into(),
+        }],
+    );
+    assert_eq!(app.state.projects[0].goal, "Next goal");
 }
 
 #[test]

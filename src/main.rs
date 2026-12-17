@@ -869,20 +869,29 @@ pub struct Settings {
 #[derive(Default, Clone, Debug)]
 pub struct BriefTyped {
     pub goal: Option<String>,
-    /// The lines, and `Project::decided` when the edit began: lines written
-    /// after that are kept when the user saves.
-    pub decisions: Option<(u64, Vec<String>)>,
+    pub decisions: Option<thread_brief::DecisionDraft>,
 }
 
 impl BriefTyped {
-    /// The lines being edited, begun from the project's.
     fn lines(&mut self, project: Option<&Project>) -> &mut Vec<String> {
         &mut self
             .decisions
             .get_or_insert_with(|| {
-                project.map_or_else(Default::default, |p| (p.decided, p.decisions.clone()))
+                project.map_or_else(Default::default, thread_brief::DecisionDraft::new)
             })
-            .1
+            .lines
+    }
+
+    fn goal_dirty(&self, project: &Project) -> bool {
+        self.goal.as_ref().is_some_and(|goal| {
+            thread_brief::one_line(goal, thread_brief::GOAL_CHARS) != project.goal
+        })
+    }
+
+    fn decisions_dirty(&self) -> bool {
+        self.decisions
+            .as_ref()
+            .is_some_and(thread_brief::DecisionDraft::dirty)
     }
 }
 
@@ -2184,6 +2193,8 @@ impl App {
             return false;
         };
         settings.name.trim() != project.name
+            || settings.brief.goal_dirty(project)
+            || settings.brief.decisions_dirty()
             || settings.chief != project.chief_spec.label()
             || settings.repo_names.iter().any(|(path, typed)| {
                 project
@@ -5773,15 +5784,23 @@ impl App {
             return;
         };
         if which == Saved::Goal {
+            if !settings.brief.goal_dirty(project) {
+                return;
+            }
             let Some(goal) = settings.brief.goal.take() else {
                 return;
             };
             thread_brief::set_goal(project, &goal);
+            if let Some(chief) = project.agents.iter_mut().find(|a| a.role == Role::Chief) {
+                chief.goal_edited = chief.in_flight;
+            }
         } else {
-            let Some((seen, lines)) = settings.brief.decisions.take() else {
+            let Some(draft) = settings.brief.decisions.take() else {
                 return;
             };
-            thread_brief::edit_decisions(project, &lines, seen);
+            if !draft.save(project) {
+                return;
+            }
         }
         settings.error = None;
         settings.saved = Some(which);
@@ -7278,6 +7297,8 @@ impl App {
             agent.in_flight = true;
             agent.turn_thread = agent.reply_thread;
             agent.cut_thread = agent.turn_thread;
+            agent.goal_edited = false;
+            agent.removed_decisions.clear();
             // A new turn proposes again, or the box has no suggestion.
             agent.suggestion = None;
             // Started by a message of the user, or only by mail?
@@ -8314,6 +8335,11 @@ impl App {
                 self.knows_own_brief(pi, from, &before);
             }
             Action::SetGoal { text } => {
+                if sender.goal_edited {
+                    return Err(
+                        "The user changed the goal during this turn. Their edit stands.".into(),
+                    );
+                }
                 let before = thread_brief::Shared::of(project);
                 thread_brief::set_goal(project, &text);
                 self.knows_own_brief(pi, from, &before);

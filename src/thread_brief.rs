@@ -2,7 +2,7 @@
 //! General history: one card's brief and a small brief of the project.
 //! Also what every thread shares: the project goal and the decisions list.
 //! The orchestrator writes them (`note`, `set_goal`); the user can change
-//! both in Settings, and the user's edit wins (`edit_decisions`).
+//! both in Settings, and the user's edit wins (`DecisionDraft::save`).
 //!
 //! A new chat gets the whole brief. After that a chat is told only what
 //! changed since its last turn, so a report or a moved card does not send
@@ -49,11 +49,11 @@ pub struct Told {
 /// Writes one decision line for the other threads to know. The same line is
 /// not written twice in a row.
 pub fn decide(project: &mut Project, card: u64, what: &str) {
-    let _ = note(project, Some(card), what);
+    let _ = record(project, Some(card), what, false);
 }
 
 /// One line on one row, cut to `chars`.
-fn one_line(text: &str, chars: usize) -> String {
+pub(crate) fn one_line(text: &str, chars: usize) -> String {
     let line: String = crate::card_design::clean(text)
         .chars()
         .take(chars)
@@ -65,6 +65,15 @@ fn one_line(text: &str, chars: usize) -> String {
 /// after the card's title when it is about a card. The newest
 /// `KEEP_DECISIONS` are kept.
 pub fn note(project: &mut Project, card: Option<u64>, what: &str) -> Result<(), String> {
+    record(project, card, what, true)
+}
+
+fn record(
+    project: &mut Project,
+    card: Option<u64>,
+    what: &str,
+    from_chat: bool,
+) -> Result<(), String> {
     let what = crate::card_design::clean(what);
     if what.is_empty() {
         return Err("The decision is empty. Write it in one line.".to_owned());
@@ -83,6 +92,13 @@ pub fn note(project: &mut Project, card: Option<u64>, what: &str) -> Result<(), 
         }
         None => one_line(&what, DECISION_CHARS),
     };
+    if from_chat
+        && project
+            .chief()
+            .is_some_and(|a| a.removed_decisions.contains(&line))
+    {
+        return Err("The user changed that decision during this turn. Their edit stands.".into());
+    }
     if project.decisions.last() != Some(&line) {
         push(project, line);
     }
@@ -95,29 +111,73 @@ pub fn set_goal(project: &mut Project, goal: &str) {
     project.goal = one_line(goal, GOAL_CHARS);
 }
 
-/// The user's own list from Settings. It wins over what the agents wrote:
-/// every chat is told the whole list again. Lines written after the user
-/// began to edit (`seen`, a count of `Project::decided`) are kept after it.
-/// Returns whether the list changed.
-pub fn edit_decisions(project: &mut Project, lines: &[String], seen: u64) -> bool {
-    let mut kept: Vec<String> = lines
-        .iter()
-        .map(|line| one_line(line, DECISION_CHARS))
-        .filter(|line| !line.is_empty())
-        .collect();
-    kept.extend(decided_since(project, seen).iter().cloned());
-    let extra = kept.len().saturating_sub(KEEP_DECISIONS);
-    kept.drain(..extra);
-    if kept == project.decisions {
-        return false;
+/// Snapshot the list on first input. A concurrent append must neither make
+/// the editor dirty nor shift a row the user is still working on.
+#[derive(Clone, Debug, Default)]
+pub struct DecisionDraft {
+    seen: u64,
+    original: Vec<String>,
+    pub lines: Vec<String>,
+}
+
+impl DecisionDraft {
+    pub fn new(project: &Project) -> Self {
+        Self {
+            seen: project.decided,
+            original: project.decisions.clone(),
+            lines: project.decisions.clone(),
+        }
     }
-    project.decisions = kept;
-    project.brief_edits += 1;
-    // The whole edited list replaces the lines General has not heard yet.
-    if let Some(chief) = project.agents.iter_mut().find(|a| a.role == Role::Chief) {
-        chief.pending_decisions.clear();
+
+    fn cleaned(&self) -> impl Iterator<Item = String> + '_ {
+        self.lines
+            .iter()
+            .map(|s| one_line(s, DECISION_CHARS))
+            .filter(|s| !s.is_empty())
     }
-    true
+
+    pub fn dirty(&self) -> bool {
+        self.cleaned().ne(self.original.iter().cloned())
+    }
+
+    pub fn save(self, project: &mut Project) -> bool {
+        if !self.dirty() {
+            return false;
+        }
+        let mut kept: Vec<_> = self.cleaned().collect();
+        let edited = kept.len();
+        for line in decided_since(project, self.seen) {
+            if !self.original.contains(line) && !kept.contains(line) {
+                kept.push(line.clone());
+            }
+        }
+        // Prefer a user's replacement to an older untouched row when
+        // concurrent writes fill the list. Keep the newest additions.
+        let mut extra = kept.len().saturating_sub(KEEP_DECISIONS);
+        let mut index = 0;
+        kept.retain(|line| {
+            let drop = extra > 0 && (index >= edited || self.original.contains(line));
+            index += 1;
+            extra -= usize::from(drop);
+            !drop
+        });
+        kept.drain(..extra);
+        if kept == project.decisions {
+            return false;
+        }
+        if let Some(chief) = project.agents.iter_mut().find(|a| a.role == Role::Chief) {
+            chief.pending_decisions.clear();
+            if chief.in_flight {
+                chief
+                    .removed_decisions
+                    .extend(self.original.into_iter().filter(|s| !kept.contains(s)));
+            }
+        }
+        project.decided = project.decided.max(kept.len() as u64);
+        project.decisions = kept;
+        project.brief_edits += 1;
+        true
+    }
 }
 
 /// Adds one decision line and drops the oldest past `KEEP_DECISIONS`.

@@ -6428,10 +6428,7 @@ fn brief_group<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
     let goal = settings.brief.goal.as_deref().unwrap_or(&project.goal);
     let goal_row = row![
         container(text_field(words::GOAL_HINT, goal, Message::BriefGoal)).width(Fill),
-        save_button(
-            settings.brief.goal.is_some() && goal.trim() != project.goal,
-            Message::SaveGoal
-        ),
+        save_button(settings.brief.goal_dirty(project), Message::SaveGoal),
         saved_note(settings, Saved::Goal),
     ]
     .spacing(sp::S8)
@@ -6440,7 +6437,7 @@ fn brief_group<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
         .brief
         .decisions
         .as_ref()
-        .map_or(&project.decisions, |(_, lines)| lines);
+        .map_or(&project.decisions, |draft| &draft.lines);
     let mut list = Column::new().spacing(sp::S8);
     if lines.is_empty() {
         list = list.push(
@@ -6462,7 +6459,7 @@ fn brief_group<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
             .align_y(Center),
         );
     }
-    let changed = settings.brief.decisions.is_some() && *lines != project.decisions;
+    let changed = settings.brief.decisions_dirty();
     list = list.push(
         row![
             save_button(changed, Message::SaveDecisions),

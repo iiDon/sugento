@@ -541,6 +541,8 @@ mod tests {
             let agent = agent.as_object_mut().unwrap();
             agent.remove("goal_told");
             agent.remove("edits_told");
+            agent.remove("goal_edited");
+            agent.remove("removed_decisions");
         }
         // One card chat saved before the goal, and an older one that kept
         // the whole brief as text.

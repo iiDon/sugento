@@ -307,6 +307,12 @@ pub struct Agent {
     /// edit by the user sends it the whole decisions list again.
     #[serde(default)]
     pub edits_told: u64,
+    /// User edits made during this turn take priority over late tools and
+    /// action blocks, including blocks recovered from the saved outbox.
+    #[serde(default)]
+    pub goal_edited: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_decisions: Vec<String>,
     /// The thread the agent's next words go to: where the user last wrote.
     #[serde(skip)]
     pub reply_thread: Thread,
@@ -473,6 +479,8 @@ impl Agent {
             pending_decisions: Vec::new(),
             goal_told: String::new(),
             edits_told: 0,
+            goal_edited: false,
+            removed_decisions: Vec::new(),
             reply_thread: Thread::General,
             turn_thread: Thread::General,
             cut_thread: Thread::General,
