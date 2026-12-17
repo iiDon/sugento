@@ -218,13 +218,6 @@ impl Picker {
         }
     }
 
-    /// The mouse is on this result.
-    pub fn hover(&mut self, at: usize, count: usize) {
-        if at < count {
-            self.picked = at;
-        }
-    }
-
     /// The picked card among these results, if there is one.
     pub fn chosen<'a>(&self, found: &[&'a Card]) -> Option<&'a Card> {
         let last = found.len().checked_sub(1)?;
@@ -238,10 +231,14 @@ impl Picker {
 /// The title is matched as in the command palette, and so is a number
 /// typed with or without `#`.
 pub fn choices<'a>(project: &'a Project, query: &str) -> Vec<&'a Card> {
-    let mut found: Vec<(Reverse<i32>, usize, &Card)> = project
+    let open = project
         .cards
         .iter()
-        .filter(|card| !card.is_over() && !card.is_archived())
+        .filter(|card| !card.is_over() && !card.is_archived());
+    if query.trim().is_empty() {
+        return open.collect();
+    }
+    let mut found: Vec<(Reverse<i32>, usize, &Card)> = open
         .enumerate()
         .filter_map(|(at, card)| {
             let title = palette::score(query, &card.title);
@@ -275,7 +272,9 @@ fn picker<'a>(project: &'a Project, pick: &'a Picker) -> El<'a> {
     let found = choices(project, &pick.query);
     let picked = pick.picked.min(found.len().saturating_sub(1));
     let mut list = Column::new().spacing(sp::S2);
-    for (at, card) in found.iter().enumerate().skip(pick.top).take(palette::ROWS) {
+    // A card can close while the last page is visible.
+    let top = pick.top.min(found.len().saturating_sub(palette::ROWS));
+    for (at, card) in found.iter().enumerate().skip(top).take(palette::ROWS) {
         let tag = number(card).map(|n| format!("#{n}")).unwrap_or_default();
         let body = row![
             dot(column_color(card.kind)),
@@ -304,14 +303,14 @@ fn picker<'a>(project: &'a Project, pick: &'a Picker) -> El<'a> {
         );
     }
     let foot = row![
-        palette::keycap("Up"),
-        palette::keycap("Down"),
+        palette::keycap(words::KEY_UP),
+        palette::keycap(words::KEY_DOWN),
         hint(words::MOVE_KEYS_PICK),
         space::horizontal().width(sp::S8),
-        palette::keycap("Enter"),
+        palette::keycap(words::KEY_ENTER),
         hint(words::MOVE_KEYS_MOVE),
         space::horizontal().width(sp::S8),
-        palette::keycap("Esc"),
+        palette::keycap(words::KEY_ESC),
         hint(words::MOVE_KEYS_CANCEL),
     ]
     .spacing(sp::S6)
