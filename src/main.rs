@@ -1218,6 +1218,8 @@ pub struct Quoted {
     agent: AgentId,
     thread: model::Thread,
     words: String,
+    // Only a keyboard quote continues a cycle, in the same conversation.
+    reply: Option<(u64, ui::chat::Filter)>,
 }
 
 /// Folders being cleaned, counted: two jobs (the normal cleanup and 'Free now')
@@ -3312,7 +3314,7 @@ impl App {
 
     /// What the agent and other agents said in the open chat, as it shows
     /// them, oldest first: what Ctrl+R quotes.
-    fn replies_here(&self) -> Vec<String> {
+    fn replies_here(&self) -> Vec<(u64, &str)> {
         ui::chat::replies(self)
     }
 
@@ -4962,26 +4964,45 @@ impl App {
                     agent,
                     thread,
                     words,
+                    reply: None,
                 });
-                Task::none()
+                // Adding or removing the chip moves the editor in the widget tree.
+                focus::composer()
             }
             Message::RemoveQuote => {
                 self.quote = None;
-                Task::none()
+                focus::composer()
             }
             Message::QuoteReply => {
+                let Some((project, agent, thread)) = self.here() else {
+                    return Task::none();
+                };
+                let filter = self.chat_rows.filter_of(agent);
                 let replies = self.replies_here();
-                let now = self.quote_here();
-                // Again on a quoted reply: the one before it, round to the newest.
-                let at = now
-                    .and_then(|now| replies.iter().rposition(|said| said == now.trim()))
-                    .and_then(|at| at.checked_sub(1))
-                    .or(replies.len().checked_sub(1));
-                let words = at.map(|at| replies[at].clone());
-                match words {
-                    Some(words) => self.apply_message(Message::QuoteWords(words)),
-                    None => Task::none(),
-                }
+                // Identical replies are still different entries. If the entry
+                // disappeared or the conversation changed, start at the newest.
+                let earlier = self.quote.as_ref().and_then(|quote| {
+                    let (id, chip) = quote.reply.as_ref()?;
+                    if (quote.project, quote.agent, quote.thread) != (project, agent, thread)
+                        || chip != filter
+                    {
+                        return None;
+                    }
+                    let at = replies.iter().position(|(entry, _)| entry == id)?;
+                    replies[..at].last()
+                });
+                let Some(&(id, words)) = earlier.or(replies.last()) else {
+                    return Task::none();
+                };
+                self.quote = Some(Quoted {
+                    project,
+                    agent,
+                    thread,
+                    words: words.to_owned(),
+                    reply: Some((id, filter.clone())),
+                });
+                self.chat_rows.texts.deselect();
+                focus::composer()
             }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {

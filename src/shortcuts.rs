@@ -128,10 +128,7 @@ pub fn list() -> Vec<(String, &'static str)> {
             "Press the control with the ring",
         ),
         ("Esc".to_owned(), "Close what is open on top"),
-        (
-            format!("{m}+R"),
-            "In the message box: quote the last reply (again: the one before)",
-        ),
+        (format!("{m}+R"), crate::words::QUOTE_HELP),
     ]
 }
 

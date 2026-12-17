@@ -104,21 +104,39 @@ fn shown(app: &App) -> Option<(&Project, &Agent)> {
 
 /// What the agent and other agents said in the open chat, as it lists them
 /// (its thread and chip), oldest first: what Ctrl+R quotes.
-pub fn replies(app: &App) -> Vec<String> {
+pub fn replies(app: &App) -> Vec<(u64, &str)> {
     let Some((project, agent)) = shown(app) else {
         return Vec::new();
     };
+    fn reply(entry: &Entry) -> Option<(u64, &str)> {
+        let words = chatlog::copy_text(entry).trim();
+        (matches!(entry.who, Who::Agent | Who::From(_)) && !words.is_empty())
+            .then_some((entry.id, words))
+    }
+    if app.state.old_chat {
+        // The classic log has its own window and fold keys, and no chips.
+        let skip = agent.transcript.len().saturating_sub(crate::ui::CHAT_SHOWN);
+        let entries = &agent.transcript[skip..];
+        let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
+        return entries
+            .iter()
+            .zip(folds)
+            .filter(|(_, first)| {
+                first.is_none_or(|at| {
+                    app.steps_open
+                        .contains(&(agent.id, (skip + at) | chatlog::TURN))
+                })
+            })
+            .filter_map(|(entry, _)| reply(entry))
+            .collect();
+    }
     let list = List::new(app, project, agent);
     list.items
         .iter()
         .filter_map(|item| match *item {
-            Item::Entry(at) => list.rows[at].entry,
+            Item::Entry(at) => reply(list.rows[at].entry?),
             _ => None,
         })
-        .filter(|entry| matches!(entry.who, Who::Agent | Who::From(_)))
-        .map(|entry| chatlog::copy_text(entry).trim())
-        .filter(|words| !words.is_empty())
-        .map(str::to_owned)
         .collect()
 }
 

@@ -166,6 +166,10 @@ pub fn quote_keys() -> String {
     format!("{m}+R: earlier reply  ·  Backspace: remove")
 }
 
+/// Composer shortcut in the F1 list.
+pub const QUOTE_HELP: &str =
+    "In the message box, quote the latest reply. Press again for an older one.";
+
 /// The Quote button of a message.
 pub const QUOTE: &str = "Quote";
 

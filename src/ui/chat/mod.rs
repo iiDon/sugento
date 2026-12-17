@@ -19,6 +19,7 @@ mod window;
 #[cfg(test)]
 pub use composer::suggestion_for;
 pub use composer::{recall, view as composer};
+pub use filter::Filter;
 pub use row::live_text;
 pub use view::{Event, extras, follow, hold, keep, log, replies, sync, update};
 pub use window::{Key, View};

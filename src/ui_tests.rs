@@ -3872,6 +3872,80 @@ fn ctrl_r_quotes_the_last_reply_and_the_agent_gets_it() {
     );
 }
 
+#[test]
+fn reply_keys_need_focus_and_keep_it_across_chip_changes() {
+    use iced::futures::{FutureExt, StreamExt};
+    let mut app = demo_app();
+    let agent = &mut app.state.projects[0].agents[1];
+    agent.busy = false;
+    agent.held.clear();
+    agent.transcript.clear();
+    agent.push(model::Who::Agent, "First");
+    agent.push(model::Who::User, "Then?");
+    agent.push(model::Who::Agent, "Last");
+    app.selected = Some(agent.id);
+    let mut keys = composer_keys(&app, Default::default());
+    keys.command_char("r");
+    assert!(keys.messages.is_empty(), "the editor has no focus");
+    keys.tab(false);
+    for expected in [Some("Last"), Some("First"), None] {
+        if expected.is_some() {
+            keys.command_char("r");
+        } else {
+            keys.key(Named::Backspace);
+        }
+        let (cache, mut messages) = keys.finish();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let task = app.update(messages.pop().unwrap());
+        assert_eq!(app.quote_here(), expected);
+        keys = composer_keys(&app, cache);
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while let Some(Some(action)) = stream.next().now_or_never() {
+                if let iced_runtime::Action::Widget(mut op) = action {
+                    keys.ui.operate(&keys.renderer, op.as_mut());
+                }
+            }
+        }
+    }
+    keys.send(&iced_test::simulator::typewrite("x").collect::<Vec<_>>());
+    assert!(matches!(keys.messages.as_slice(), [Message::Edit(_)]));
+}
+
+#[test]
+fn reply_cycle_tracks_entries_and_restarts_in_a_new_conversation() {
+    use crate::ui::chat::{Event, Filter};
+    use model::{Thread, Who};
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.transcript.clear();
+    agent.push(Who::From("lead:web".into()), "Mail");
+    for words in ["Oldest", "Done", "Done", "On the card"] {
+        agent.push(Who::User, "Ready?");
+        agent.push(Who::Agent, words);
+    }
+    agent.transcript.last_mut().unwrap().thread = Thread::Card(card);
+    app.selected = Some(chief);
+    let reply = |app: &mut App, expected: &str| {
+        let _ = app.update(Message::QuoteReply);
+        assert_eq!(app.quote_here(), Some(expected));
+    };
+    reply(&mut app, "Done");
+    reply(&mut app, "Done");
+    reply(&mut app, "Oldest");
+    let _ = app.update(Message::Chat(Event::Filter(Filter::Me)));
+    reply(&mut app, "Done");
+    let _ = app.update(Message::Chat(Event::Filter(Filter::With(
+        "lead:web".into(),
+    ))));
+    reply(&mut app, "Mail");
+    let _ = app.update(Message::Chat(Event::Filter(Filter::All)));
+    let _ = app.update(Message::OpenThread(Thread::Card(card)));
+    reply(&mut app, "On the card");
+    let _ = app.update(Message::OpenThread(Thread::General));
+    reply(&mut app, "Done");
+}
+
 /// A removed quote is not sent; Ctrl+R in a chat with no reply quotes nothing.
 #[test]
 fn a_removed_quote_is_not_sent() {

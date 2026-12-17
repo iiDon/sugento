@@ -79,6 +79,13 @@ fn keys(
     unquote: bool,
     recalls: impl Fn(bool) -> bool,
 ) -> Option<Binding<Message>> {
+    // iced also calls custom bindings on an unfocused editor.
+    if !matches!(
+        press.status,
+        iced::widget::text_editor::Status::Focused { .. }
+    ) {
+        return None;
+    }
     let plain = press.modifiers.is_empty();
     if is_reply_key(&press) {
         return Some(Binding::Custom(Message::QuoteReply));
@@ -122,7 +129,9 @@ fn is_reply_key(press: &KeyPress) -> bool {
     }
     match &press.key {
         Key::Character(c) if c.is_ascii() => c.eq_ignore_ascii_case("r"),
-        _ => press.physical_key == Physical::Code(Code::KeyR),
+        Key::Character(_) => press.physical_key == Physical::Code(Code::KeyR),
+        // Dead keys and IME processing events belong to the input method.
+        _ => false,
     }
 }
 
@@ -337,7 +346,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
             look.value = TEXT;
             look
         });
-    let (tips, ink) = if quoted && !agent.busy {
+    let (tips, ink) = if unquote && !agent.busy {
         (crate::words::quote_keys(), MUTED)
     } else if hint_ghost.is_some() && !agent.busy {
         ("Tab takes the suggestion  ·  Enter sends".to_owned(), MUTED)
@@ -516,6 +525,13 @@ mod tests {
             pressed(r(Modifiers::empty(), Code::KeyR)),
             Some(Binding::Insert('r'))
         ));
+        for key in [
+            r(Modifiers::COMMAND | Modifiers::ALT, Code::KeyR),
+            r(Modifiers::COMMAND | Modifiers::SHIFT, Code::KeyR),
+            press(Key::Unidentified, Code::KeyR, Modifiers::COMMAND, ""),
+        ] {
+            assert!(!matches!(pressed(key), Some(Binding::Custom(_))));
+        }
         // On an Arabic layout the key's place counts.
         let arabic = press(
             Key::Character("ق".into()),

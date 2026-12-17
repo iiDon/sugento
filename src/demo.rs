@@ -835,7 +835,7 @@ pub fn quote_reply(app: &mut App) {
     let Some(earlier) = replies.iter().rev().nth(1).or(replies.last()) else {
         return;
     };
-    let sent = crate::quote::with_quote("Yes, go ahead with that.", earlier);
+    let sent = crate::quote::with_quote("Yes, go ahead with that.", earlier.1);
     let thread = app.open_thread();
     let (Some(at), Some(id)) = (app.state.current, app.selected) else {
         return;
