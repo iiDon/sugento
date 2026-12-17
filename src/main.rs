@@ -453,9 +453,10 @@ fn main() -> iced::Result {
         Some(Ok(taken)) => taken.lock(),
         None => None,
     };
-    // Drop before releasing the lock, including when main unwinds.
     #[cfg(windows)]
-    let _recorder = _lock.as_ref().map(|_| crash::install());
+    if _lock.is_some() {
+        crash::install();
+    }
     // A copy running without the lock must leave the owner's log alone.
     if let Some(owner) = &_lock {
         store::start_exit_log(owner);
