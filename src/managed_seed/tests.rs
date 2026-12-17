@@ -1030,24 +1030,22 @@ fn the_app_seed_wins_over_the_main_checkout_and_no_seed_means_no_copy() {
 
 #[test]
 fn the_consent_box_looks_at_the_disk_for_a_moment_only() {
-    let t = Temp::new("look");
-    for i in 0..50 {
-        fs::write(t.0.join(format!("f{i}")), "x").unwrap();
-    }
-    // A deadline already passed: it gives up at once and says it is partial.
-    let (bytes, whole) = folder_bytes_until(&t.0, Some(std::time::Instant::now()));
-    assert!(!whole && bytes < 50);
-    let (bytes, whole) = folder_bytes_until(&t.0, None);
-    assert!(whole && bytes == 50);
-    // And the real consent call is quick on a large folder.
     let (_t, repo, seeds) = layout("look-consent");
-    fs::create_dir_all(repo.join("target")).unwrap();
-    for i in 0..3000 {
-        fs::write(repo.join(format!("target/f{i}")), "x").unwrap();
+    let target = repo.join("target");
+    fs::create_dir_all(&target).unwrap();
+    for i in 0..3 {
+        fs::write(target.join(format!("f{i}")), "x").unwrap();
     }
-    let began = std::time::Instant::now();
-    assert!(consent(&repo, &seeds).is_some());
-    assert!(began.elapsed() < Duration::from_millis(500));
+    assert_eq!(folder_bytes_until(&target, || true), (0, false));
+    assert_eq!(folder_bytes_until(&target, || false), (3, true));
+
+    // Set the deadline, count one file, then reach the deadline exactly.
+    let start = std::time::Instant::now();
+    let mut ticks = [start, start, start + LOOK].into_iter();
+    let partial = consent_with_clock(&repo, &seeds, || ticks.next().unwrap()).unwrap();
+    assert!(partial.disk.starts_with("at least"), "{}", partial.disk);
+    let whole = consent_with_clock(&repo, &seeds, || start).unwrap();
+    assert!(whole.disk.starts_with("about"), "{}", whole.disk);
 }
 
 #[test]

@@ -12452,45 +12452,39 @@ pub(crate) mod tests {
 
     #[test]
     fn a_worker_waits_for_a_slow_lfs_answer_without_holding_the_window() {
-        let mut app = test_app();
-        app.demo = true;
-        app.state = demo::state();
-        app.state.current = Some(0);
-        let worker = app.state.projects[0]
-            .agents
-            .iter()
-            .find(|a| matches!(a.role, Role::Worker { .. }))
-            .unwrap()
-            .id;
-        let Role::Worker { repo, .. } = app.state.projects[0].agent(worker).unwrap().role else {
-            panic!("not a worker");
-        };
-        let dir = std::env::temp_dir().join(format!("sugento-lfs-pump-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
-        app.state.projects[0].repos[repo].path = dir.clone();
-        let agent = app.state.projects[0].agent_mut(worker).unwrap();
-        agent.busy = false;
-        agent.ready = true;
-        agent.inbox.clear();
-        app.demo = false;
-        // Git takes 600 ms here.
-        prompts::LFS_SLOW.lock().unwrap().push((dir.clone(), 600));
+        use iced::futures::{FutureExt, StreamExt};
+
+        let (mut app, dir, ids, gate) = lfs_gate_app("pump", 600_000);
+        let worker = ids[0];
         app.state.projects[0].deliver(worker, "lead", "go");
-        let started = std::time::Instant::now();
-        let _ = app.pump(0, None);
-        let _ = app.pump(0, None);
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
-        assert!(!app.turns.contains_key(&(0, worker)), "started too early");
-        assert!(
-            !app.state.projects[0]
-                .agent(worker)
-                .unwrap()
-                .inbox
-                .is_empty()
-        );
-        // The answer arrives (this is what the background task does).
-        assert!(prompts::lfs_scan(&dir));
+        let tasks = app.pump(0, None);
+        assert!(tasks.units() > 0);
+        assert_eq!(lfs_line(&app, worker), prompts::LFS_WAIT_LINE);
+
+        // Poll just the lookup: polling the whole batch would also start
+        // the ten-minute wake-up timer on the blocking pool.
+        let runtime = runner::tree::tests::runtime();
+        runtime.block_on(async {
+            let mut lookup = iced_runtime::task::into_stream(lfs_look(dir.clone())).unwrap();
+            assert!(lookup.next().now_or_never().is_none());
+            let _ = app.pump(0, None);
+            assert_eq!(prompts::lfs_answer(&dir), None);
+            assert!(!app.turns.contains_key(&(0, worker)), "started too early");
+            assert!(
+                !app.state.projects[0]
+                    .agent(worker)
+                    .unwrap()
+                    .inbox
+                    .is_empty()
+            );
+
+            drop(gate);
+            assert!(matches!(
+                lookup.next().await,
+                Some(iced_runtime::Action::Output(Message::LfsKnown))
+            ));
+            assert_eq!(prompts::lfs_answer(&dir), Some(true));
+        });
         let _ = app.update(Message::LfsKnown);
         assert!(app.turns.contains_key(&(0, worker)), "did not start");
         let turn = app.last_turn;
@@ -12504,8 +12498,11 @@ pub(crate) mod tests {
 
     /// An app with a worker (and optionally a second one) whose repo is a
     /// temp folder that uses LFS, behind a stub git that ends only when
-    /// released, with a 1 ms limit.
-    fn lfs_gate_app(tag: &str) -> (App, std::path::PathBuf, [AgentId; 2], prompts::LfsGate) {
+    /// released, with a configurable wait limit.
+    fn lfs_gate_app(
+        tag: &str,
+        limit_ms: u64,
+    ) -> (App, std::path::PathBuf, [AgentId; 2], prompts::LfsGate) {
         let mut app = test_app();
         app.demo = true;
         app.state = demo::state();
@@ -12540,15 +12537,11 @@ pub(crate) mod tests {
             agent.inbox.clear();
         }
         app.demo = false;
-        let gate: prompts::LfsGate = Default::default();
-        prompts::LFS_GATE
-            .lock()
-            .unwrap()
-            .push((dir.clone(), gate.clone()));
+        let gate = prompts::lfs_gate(dir.clone());
         prompts::LFS_LIMIT_TEST
             .lock()
             .unwrap()
-            .push((dir.clone(), 1));
+            .push((dir.clone(), limit_ms));
         (app, dir, [worker, second], gate)
     }
 
@@ -12569,7 +12562,7 @@ pub(crate) mod tests {
 
     #[test]
     fn workers_start_without_the_lfs_line_when_the_check_never_ends() {
-        let (mut app, dir, ids, gate) = lfs_gate_app("limit");
+        let (mut app, dir, ids, gate) = lfs_gate_app("limit", 1);
         for id in ids {
             app.state.projects[0].deliver(id, "lead", "go");
         }
@@ -12587,7 +12580,7 @@ pub(crate) mod tests {
         let _ = app.update(Message::LfsKnown);
         assert_eq!(app.last_turn, turn, "started twice");
         // Later the check ends: its answer is kept for later prompts.
-        prompts::lfs_release(&gate);
+        drop(gate);
         assert!(prompts::lfs_scan(&dir));
         assert_eq!(prompts::lfs_answer(&dir), Some(true));
         for id in ids {
@@ -12600,8 +12593,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_worker_started_through_the_pump_with_a_known_lfs_answer_gets_the_pull_line() {
-        let (mut app, dir, ids, gate) = lfs_gate_app("known");
-        prompts::lfs_release(&gate);
+        let (mut app, dir, ids, gate) = lfs_gate_app("known", 1);
+        drop(gate);
         assert!(prompts::lfs_scan(&dir));
         app.state.projects[0].deliver(ids[0], "lead", "go");
         let _ = app.pump(0, None);
@@ -12618,16 +12611,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_stop_while_waiting_for_the_lfs_check_clears_the_card_line() {
-        let (mut app, dir, ids, _gate) = lfs_gate_app("stop");
-        // A long limit here: the worker stays waiting.
-        prompts::LFS_LIMIT_TEST
-            .lock()
-            .unwrap()
-            .retain(|(p, _)| p != &dir);
-        prompts::LFS_LIMIT_TEST
-            .lock()
-            .unwrap()
-            .push((dir.clone(), 600_000));
+        let (mut app, dir, ids, _gate) = lfs_gate_app("stop", 600_000);
         app.state.projects[0].deliver(ids[0], "lead", "go");
         let _ = app.pump(0, None);
         assert_eq!(lfs_line(&app, ids[0]), prompts::LFS_WAIT_LINE);

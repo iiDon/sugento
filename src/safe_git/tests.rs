@@ -2743,17 +2743,15 @@ fn building_a_command_never_blocks_the_polling_thread() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut slow = Box::pin(super::built(|| {
-            std::thread::sleep(std::time::Duration::from_millis(400));
+        let poller = std::thread::current().id();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut slow = Box::pin(super::built(move || {
+            assert_ne!(std::thread::current().id(), poller);
+            wait.recv().unwrap();
             7
         }));
-        let start = std::time::Instant::now();
         assert!(slow.as_mut().now_or_never().is_none());
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(100),
-            "the first poll waited for the slow build: {:?}",
-            start.elapsed()
-        );
+        release.send(()).unwrap();
         assert_eq!(slow.await, 7);
     });
 }

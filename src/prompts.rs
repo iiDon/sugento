@@ -433,18 +433,36 @@ static LFS_SEEN: std::sync::Mutex<Vec<LfsSeen>> = std::sync::Mutex::new(Vec::new
 pub static LFS_SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// A stub git that never ends until a test lets it go: tests only.
+/// Dropping the guard releases git, including on test unwinding.
 #[cfg(test)]
-pub type LfsGate = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
-#[cfg(test)]
-pub static LFS_GATE: std::sync::Mutex<Vec<(std::path::PathBuf, LfsGate)>> =
-    std::sync::Mutex::new(Vec::new());
+pub struct LfsGate(std::sync::Arc<std::sync::OnceLock<()>>);
 
-/// Lets the stub git of a repo end.
 #[cfg(test)]
-pub fn lfs_release(gate: &LfsGate) {
-    *gate.0.lock().unwrap() = true;
-    gate.1.notify_all();
+impl Drop for LfsGate {
+    fn drop(&mut self) {
+        let _ = self.0.set(());
+    }
+}
+
+#[cfg(test)]
+struct StubGit {
+    repo: std::path::PathBuf,
+    window: std::thread::ThreadId,
+    release: std::sync::Arc<std::sync::OnceLock<()>>,
+}
+
+#[cfg(test)]
+static LFS_GATE: std::sync::Mutex<Vec<StubGit>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn lfs_gate(repo: std::path::PathBuf) -> LfsGate {
+    let gate = LfsGate(Default::default());
+    LFS_GATE.lock().unwrap().push(StubGit {
+        repo,
+        window: std::thread::current().id(),
+        release: gate.0.clone(),
+    });
+    gate
 }
 
 /// The repo of a worker, whose prompt says whether it uses LFS.
@@ -468,7 +486,7 @@ pub fn lfs_answer(repo: &std::path::Path) -> Option<bool> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|(path, _)| path == repo)
+            .any(|stub| stub.repo == repo)
     {
         return Some(lfs_look(repo));
     }
@@ -567,22 +585,15 @@ fn lfs_look(repo: &std::path::Path) -> bool {
     #[cfg(test)]
     let gate = LFS_GATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap()
         .iter()
-        .find(|(path, _)| path == repo)
-        .map(|(_, g)| g.clone());
+        .find(|stub| stub.repo == repo)
+        .map(|stub| (stub.window, stub.release.clone()));
     #[cfg(test)]
-    if let Some(gate) = gate {
-        let mut open = gate.0.lock().unwrap();
-        while !*open {
-            let (guard, timeout) = gate
-                .1
-                .wait_timeout(open, std::time::Duration::from_secs(30))
-                .unwrap();
-            open = guard;
-            if timeout.timed_out() {
-                break;
-            }
+    if let Some((window, release)) = gate {
+        if release.get().is_none() {
+            assert_ne!(std::thread::current().id(), window, "git ran inline");
+            release.wait();
         }
     }
     #[cfg(test)]
