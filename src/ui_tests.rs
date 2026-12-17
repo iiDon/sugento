@@ -2048,11 +2048,8 @@ impl Keys<'_> {
     }
 }
 
-#[test]
-fn rtl_composer_highlight_joins_the_two_caret_positions() {
-    use iced::advanced::text::{self, Editor};
-    use iced::widget::text_editor::{Action, Motion, Selection};
-    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا بالعالم");
+fn layout_composer(editor: &mut impl iced::advanced::text::Editor<Font = iced::Font>) {
+    use iced::advanced::text;
     editor.update(
         iced::Size::new(500.0, 80.0),
         iced::Font::DEFAULT,
@@ -2061,6 +2058,40 @@ fn rtl_composer_highlight_joins_the_two_caret_positions() {
         text::Wrapping::default(),
         &mut text::highlighter::PlainText,
     );
+}
+
+#[test]
+fn rtl_composer_scrolling_away_keeps_the_caret_outside_the_view() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    let lines = ["مرحبا"; 40].join("\n");
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text(&lines);
+    let caret_y = |selection| match selection {
+        Selection::Caret(point) => point.y,
+        _ => panic!("expected caret"),
+    };
+    layout_composer(&mut editor);
+    assert_eq!(caret_y(editor.selection()), 0.0);
+    editor.perform(Action::Scroll { lines: 40 });
+    layout_composer(&mut editor);
+    assert_eq!(editor.cursor().position.line, 0);
+    assert!(caret_y(editor.selection()) <= -14.0);
+
+    editor.perform(Action::Move(Motion::DocumentEnd));
+    layout_composer(&mut editor);
+    assert!((0.0..80.0).contains(&caret_y(editor.selection())));
+    editor.perform(Action::Scroll { lines: -40 });
+    layout_composer(&mut editor);
+    assert_eq!(editor.cursor().position.line, 39);
+    assert!(caret_y(editor.selection()) >= 80.0);
+}
+
+#[test]
+fn rtl_composer_highlight_joins_the_two_caret_positions() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا بالعالم");
+    layout_composer(&mut editor);
     let caret = |selection| match selection {
         Selection::Caret(point) => point.x,
         _ => panic!("expected caret"),

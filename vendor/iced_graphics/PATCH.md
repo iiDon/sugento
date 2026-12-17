@@ -3,6 +3,8 @@
 Source is the crates.io iced_graphics 0.14.0 package (iced-rs/iced
 3997291f318a8bc06fa522f5579836fb3feb94df). Only src/text/editor.rs
 differs in the library. The MIT license comes from that revision.
+The bundled Fira Sans Regular font is licensed under the SIL Open Font
+License, version 1.1 or later, as recorded in its font metadata.
 
 The composer uses iced's stock text_editor. Its public API exposes logical
 positions but no way to override selection rectangles or the caret.

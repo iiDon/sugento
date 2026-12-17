@@ -203,7 +203,16 @@ impl editor::Editor for Editor {
                 // neighboring glyph owns the caret. Fall back to the nearest
                 // logical edge for trimmed spaces and paragraph endpoints.
                 let mut best = None;
-                let mut point = Point::ORIGIN;
+                // layout_runs only yields visible lines. Keep the caret
+                // outside the clip when scrolling away from its line.
+                let mut point = Point::new(
+                    0.0,
+                    if cursor.line < buffer.scroll().line {
+                        -buffer.metrics().line_height
+                    } else {
+                        internal.bounds.height
+                    },
+                );
                 let max_x = (internal.bounds.width - 1.0).max(0.0);
                 for run in
                     buffer.layout_runs().filter(|run| run.line_i == cursor.line)
