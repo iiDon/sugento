@@ -1,0 +1,10 @@
+[package]
+name = "iced-rtl-repro"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+iced = "0.14"
+
+# Not part of any workspace.
+[workspace]
