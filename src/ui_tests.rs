@@ -6837,6 +6837,188 @@ fn a_drag_in_the_map_keeps_the_board_scroll() {
     }
 }
 
+/// The real screen with its widget state kept between steps, run like the
+/// window does: the scrolls a task asks for are done on it, and what it says
+/// on each redraw (such as where the board is scrolled) goes back to the app.
+struct LiveBoard {
+    size: iced::Size,
+    cache: iced_runtime::user_interface::Cache,
+    renderer: iced::Renderer,
+}
+
+impl LiveBoard {
+    fn new(size: iced::Size) -> Self {
+        use iced::advanced::renderer::Headless;
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+        Self {
+            size,
+            cache: iced_runtime::user_interface::Cache::default(),
+            renderer,
+        }
+    }
+
+    /// Gives `message` to the app, then runs its task and every task the
+    /// redraws after it make, until the screen has nothing more to say.
+    fn send(&mut self, app: &mut App, message: Message) {
+        use iced::futures::{FutureExt, StreamExt};
+        let mut tasks = vec![app.update(message)];
+        for _ in 0..20 {
+            let mut operations = Vec::new();
+            for task in tasks.drain(..) {
+                let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(Some(action)) = stream.next().now_or_never() {
+                    if let iced_runtime::Action::Widget(op) = action {
+                        operations.push(op);
+                    }
+                }
+            }
+            let mut said = Vec::new();
+            for mut op in operations {
+                said.extend(self.redraw(app, Some(op.as_mut())));
+            }
+            said.extend(self.redraw(app, None));
+            if said.is_empty() {
+                return;
+            }
+            tasks = said.into_iter().map(|m| app.update(m)).collect();
+        }
+    }
+
+    fn redraw(
+        &mut self,
+        app: &App,
+        operation: Option<&mut dyn iced::advanced::widget::Operation>,
+    ) -> Vec<Message> {
+        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        board_step(
+            app,
+            self.size,
+            &mut self.cache,
+            &mut self.renderer,
+            operation,
+            &[redraw],
+            iced::mouse::Cursor::Unavailable,
+        )
+    }
+
+    /// The board's view on screen, and every text on it with the part of
+    /// it that shows and its whole width.
+    fn texts(&mut self, app: &App) -> (iced::Rectangle, Vec<(String, iced::Rectangle, f32)>) {
+        use iced::advanced::widget::{Id, operation::black_box};
+        use iced_test::selector::Selector;
+        let board = Id::new(crate::BOARD);
+        let mut view = None;
+        let mut all = Vec::new();
+        let mut find = (|c: Candidate<'_>| -> Option<()> {
+            match c {
+                Candidate::Scrollable { id, bounds, .. } if id == Some(&board) => {
+                    view = Some(bounds);
+                }
+                Candidate::Text {
+                    content,
+                    bounds,
+                    visible_bounds: Some(shown),
+                    ..
+                } => all.push((content.to_owned(), shown, bounds.width)),
+                _ => {}
+            }
+            None
+        })
+        .find();
+        let mut blind = black_box::<_, ()>(&mut find);
+        let _ = self.redraw(app, Some(&mut blind));
+        drop(blind);
+        drop(find);
+        (view.expect("the board's scroll view"), all)
+    }
+}
+
+/// #506: the board starts at its left edge, at common window widths, with
+/// all repos shown, after a lead is picked in the map, and when a popup
+/// was open while the board first appeared (`--demo --lead`, where the
+/// columns started at x=620 with empty room before them). When the window
+/// is wide enough for a whole board, its last column is not cut off.
+#[test]
+fn the_board_starts_at_its_left_edge_and_fits_its_columns() {
+    let lead = |app: &App| {
+        let project = &app.state.projects[0];
+        let mut all = project.agents.iter();
+        let found = all.find(|a| matches!(a.role, model::Role::Lead { repo: 0 }));
+        found.expect("the demo's first team lead").id
+    };
+    for (width, height) in [(1280.0, 800.0), (1920.0, 1080.0), (2335.0, 1333.0)] {
+        for case in ["all repos", "lead picked", "popup at start"] {
+            let mut app = demo_app();
+            assert!(app.state.show_map && app.state.chat_open);
+            let web = lead(&app);
+            let size = iced::Size::new(width, height);
+            let mut screen = LiveBoard::new(size);
+            if case == "popup at start" {
+                screen.send(&mut app, Message::OpenAgent(web));
+            }
+            screen.send(&mut app, Message::Resized(size));
+            screen.send(&mut app, Message::Tick);
+            if case == "lead picked" {
+                screen.send(&mut app, Message::ShowLead(web, 0, width));
+            }
+            screen.send(&mut app, Message::ClosePopup);
+            let (view, texts) = screen.texts(&app);
+            let project = app.project().expect("a project");
+            let open: Vec<&str> = project
+                .columns
+                .iter()
+                .filter(|c| project.shows(c) && c.folded != Some(true))
+                .map(|c| c.name.as_str())
+                .collect();
+            // A column's title in its head, maybe cut short with "…". The
+            // summary chips above the boards say the same names, so the
+            // heads are the lowest of them; the first board is on the left.
+            let head = |name: &str| {
+                let titled: Vec<_> = texts
+                    .iter()
+                    .filter(|(t, ..)| {
+                        t == name
+                            || t.strip_suffix('\u{2026}')
+                                .is_some_and(|cut| name.starts_with(cut))
+                    })
+                    .map(|(_, at, whole)| (*at, *whole))
+                    .collect();
+                let low = titled.iter().map(|(at, _)| at.y).fold(f32::MIN, f32::max);
+                titled
+                    .into_iter()
+                    .filter(|(at, _)| (at.y - low).abs() < 1.0)
+                    .min_by(|a, b| a.0.x.total_cmp(&b.0.x))
+            };
+            let what = format!("{width} px, {case}");
+            let (first, whole) = head(open[0]).unwrap_or_else(|| panic!("{what}: no first column"));
+            // The frame is PAD in, and the title sits after the dot. A
+            // title cut by the edge would start at the edge.
+            let gap = first.x - view.x;
+            assert!(
+                (0.0..100.0).contains(&gap) && first.width + 0.5 >= whole,
+                "{what}: the first column starts {gap} px from the board's left edge"
+            );
+            if view.width >= crate::layout::room_for(open.len()) {
+                let (last, whole) = head(open[open.len() - 1])
+                    .unwrap_or_else(|| panic!("{what}: the last column is out of sight"));
+                assert!(
+                    last.width + 0.5 >= whole,
+                    "{what}: the last column is cut off ({last:?} in {view:?})"
+                );
+            }
+        }
+    }
+}
+
 /// Pulling the board far down must not save a place below the bottom: the
 /// next arrow or chip would scroll to it and the board would jump.
 #[test]

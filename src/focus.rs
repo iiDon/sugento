@@ -343,6 +343,32 @@ impl Operation for Unfocus {
     }
 }
 
+/// Passes on what an operation does to scroll views (a `scroll_to`, a
+/// `snap_to`) and hides everything else: focus, text boxes, texts and
+/// custom state. So Tab and a focus request cannot reach a widget under a
+/// popup, but the board under it still goes where the app sends it.
+struct ScrollOnly<'b>(&'b mut dyn Operation);
+
+impl Operation for ScrollOnly<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        self.0
+            .traverse(&mut |inner| operate(&mut ScrollOnly(inner)));
+    }
+    fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: Rectangle) {
+        self.0.container(id, bounds);
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        bounds: Rectangle,
+        content: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.0.scrollable(id, bounds, content, translation, state);
+    }
+}
+
 impl iced::advanced::Widget<Message, Theme, Renderer> for Inert<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<InertState>()
@@ -397,10 +423,17 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Inert<'_> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        if !self.blocked {
+        let child = &mut tree.children[0];
+        if self.blocked {
+            // Only the keyboard is shut out. A scroll sent while a popup
+            // is up must still move the board under it (#506).
             self.child
                 .as_widget_mut()
-                .operate(&mut tree.children[0], layout, renderer, operation);
+                .operate(child, layout, renderer, &mut ScrollOnly(operation));
+        } else {
+            self.child
+                .as_widget_mut()
+                .operate(child, layout, renderer, operation);
         }
     }
     fn update(
