@@ -839,6 +839,9 @@ async fn read(
             pending.clear();
             if end {
                 error = None;
+                // A working line racing interrupt() may have marked it busy
+                // again. Settle both flags before admitting the next send.
+                shared.busy.store(false, Ordering::SeqCst);
                 shared.cut.store(false, Ordering::SeqCst);
             }
             continue;

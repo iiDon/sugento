@@ -270,7 +270,9 @@ impl Codex {
                 if turn["status"] == "interrupted" && error.is_none() {
                     *error = Some("Codex interrupted the turn.".to_owned());
                 }
-                if turn["status"] == "failed" && error.is_none() {
+                if turn["status"] == "failed"
+                    && (error.is_none() || turn["error"]["codexErrorInfo"] == "usageLimitExceeded")
+                {
                     *error = Some(failure(&turn["error"]));
                 }
                 // The chat's total, as `codex exec` gives it: only what is
