@@ -1032,6 +1032,36 @@ impl Cheer {
             (t / CHEER).min(1.0)
         }
     }
+
+    /// The green spark that rises to the lead and its tail, when `leave`
+    /// (0 to 1) of the way is done.
+    fn dots(&self, leave: f32) -> Vec<Dot> {
+        let center = self.slot.center();
+        let bright = mix(GREEN, Color::WHITE, 0.45);
+        let c1 = Point::new(center.x, center.y - 90.0);
+        let c2 = Point::new(self.lead.x, self.lead.y + 120.0);
+        let at = leave * leave * (3.0 - 2.0 * leave);
+        let path = |t: f32| bezier(center, c1, c2, self.lead, t);
+        let mut dots: Vec<Dot> = (1..14)
+            .rev()
+            .filter_map(|tail| {
+                let behind = at - tail as f32 * 0.02;
+                let fade = 1.0 - tail as f32 / 14.0;
+                (behind >= 0.0).then(|| {
+                    let color = GREEN.scale_alpha(fade * fade * 0.85);
+                    (path(behind), 1.2 + 4.4 * fade, color)
+                })
+            })
+            .collect();
+        let head = path(at);
+        dots.extend([
+            (head, 18.0, GREEN.scale_alpha(0.12)),
+            (head, 11.0, GREEN.scale_alpha(0.25)),
+            (head, 5.0, bright),
+            (head, 2.3, Color::WHITE),
+        ]);
+        dots
+    }
 }
 
 /// Lies on top of the map and the boards. Draws the sparks that fly into the
@@ -1045,6 +1075,10 @@ pub struct Sparks {
     pub sparks: Vec<Spark>,
     pub hops: Vec<Hop>,
     pub cheers: Vec<Cheer>,
+    /// The boxes of the cards on screen. A spark's trail passes under them:
+    /// no dot of it is drawn over a card, so it never hides card text
+    /// (#466). Measured when the board is built, not in every frame.
+    pub cards: Vec<Rectangle>,
     pub zoom: f32,
     /// False when motion is reduced or the window is hidden: then it asks
     /// for no frames of its own.
@@ -1103,7 +1137,7 @@ impl canvas::Program<Message> for Sparks {
         let now = Instant::now();
         for spark in &self.sparks {
             let (fly, open) = spark.flight.at(now);
-            draw_spark(&mut frame, spark, fly, open);
+            draw_spark(&mut frame, spark, fly, open, &self.cards);
         }
         let visible = |hop: &Hop| {
             let (fly, open) = hop.flight.at(now);
@@ -1118,7 +1152,7 @@ impl canvas::Program<Message> for Sparks {
             }
         }
         for cheer in &self.cheers {
-            draw_cheer(&mut frame, cheer, cheer.at(now));
+            draw_cheer(&mut frame, cheer, cheer.at(now), &self.cards);
         }
         vec![frame.into_geometry()]
     }
@@ -1146,6 +1180,31 @@ fn trail(points: &[Point], length: f32) -> Path {
             left -= step;
         }
     })
+}
+
+/// One round dot of a moving trail: where it is, how big, what colour.
+type Dot = (Point, f32, Color);
+
+/// Whether a dot of radius `r` at `at` stays off every card. A merged
+/// card's own place is a gap, not a card, so it celebrates there.
+fn clear_of(cards: &[Rectangle], at: Point, r: f32) -> bool {
+    cards.iter().all(|card| {
+        let near = Point::new(
+            at.x.clamp(card.x, card.x + card.width),
+            at.y.clamp(card.y, card.y + card.height),
+        );
+        near.distance(at) >= r
+    })
+}
+
+/// Draws the dots that are clear of the cards: the trail seems to pass
+/// under a card and come out on its other side (#466).
+fn fill_dots(frame: &mut Frame, dots: &[Dot], cards: &[Rectangle]) {
+    for &(at, r, color) in dots {
+        if clear_of(cards, at, r) {
+            frame.fill(&Path::circle(at, r), color);
+        }
+    }
 }
 
 /// Half of a rounded box's outline: from the middle of the top edge round
@@ -1179,7 +1238,7 @@ fn half_outline(slot: Rectangle, side: f32) -> Vec<Point> {
 /// Task done. A green line runs round the card from the top, a ring and a
 /// check mark draw themselves, and then the finished work rises as a green
 /// spark to its team lead.
-fn draw_cheer(frame: &mut Frame, cheer: &Cheer, t: f32) {
+fn draw_cheer(frame: &mut Frame, cheer: &Cheer, t: f32, cards: &[Rectangle]) {
     if t <= 0.0 || t >= 1.0 {
         return;
     }
@@ -1288,25 +1347,7 @@ fn draw_cheer(frame: &mut Frame, cheer: &Cheer, t: f32) {
 
     // 3. The finished work rises to its team lead as a green spark.
     if leave > 0.0 {
-        let c1 = Point::new(center.x, center.y - 90.0);
-        let c2 = Point::new(cheer.lead.x, cheer.lead.y + 120.0);
-        let at = leave * leave * (3.0 - 2.0 * leave);
-        for tail in (1..14).rev() {
-            let behind = at - tail as f32 * 0.02;
-            if behind < 0.0 {
-                continue;
-            }
-            let fade = 1.0 - tail as f32 / 14.0;
-            frame.fill(
-                &Path::circle(bezier(center, c1, c2, cheer.lead, behind), 1.2 + 4.4 * fade),
-                GREEN.scale_alpha(fade * fade * 0.85),
-            );
-        }
-        let head = bezier(center, c1, c2, cheer.lead, at);
-        frame.fill(&Path::circle(head, 18.0), GREEN.scale_alpha(0.12));
-        frame.fill(&Path::circle(head, 11.0), GREEN.scale_alpha(0.25));
-        frame.fill(&Path::circle(head, 5.0), bright);
-        frame.fill(&Path::circle(head, 2.3), Color::WHITE);
+        fill_dots(frame, &cheer.dots(leave), cards);
         // The lead lights up as it arrives.
         let arrive = part(0.9, 1.0);
         if arrive > 0.0 {
@@ -1323,6 +1364,32 @@ fn draw_cheer(frame: &mut Frame, cheer: &Cheer, t: f32) {
 impl Spark {
     fn target(&self) -> Point {
         Point::new(self.slot.center_x(), self.slot.y + 6.0)
+    }
+
+    /// The spark and its tail when `fly` (0 to 1) of the way is done.
+    fn dots(&self, fly: f32) -> Vec<Dot> {
+        let bright = mix(self.color, Color::WHITE, 0.55);
+        // Slow at the start, fast at the end, like something falling.
+        let at = fly * (0.35 + 0.65 * fly);
+        let mut dots: Vec<Dot> = (1..14)
+            .rev()
+            .filter_map(|tail| {
+                let behind = at - tail as f32 * 0.022;
+                let fade = 1.0 - tail as f32 / 14.0;
+                (behind >= 0.0).then(|| {
+                    let color = self.color.scale_alpha(fade * fade * 0.85);
+                    (self.position(behind), 1.2 + 4.6 * fade, color)
+                })
+            })
+            .collect();
+        let head = self.position(at);
+        dots.extend([
+            (head, 20.0, self.color.scale_alpha(0.10)),
+            (head, 12.0, self.color.scale_alpha(0.22)),
+            (head, 5.5, bright),
+            (head, 2.5, Color::WHITE),
+        ]);
+        dots
     }
 
     fn position(&self, progress: f32) -> Point {
@@ -1411,88 +1478,80 @@ fn draw_hop(frame: &mut Frame, hop: &Hop, at: HopFrame, title_alpha: f32) {
     });
 }
 
-fn draw_spark(frame: &mut Frame, spark: &Spark, fly: f32, open: f32) {
+fn draw_spark(frame: &mut Frame, spark: &Spark, fly: f32, open: f32, cards: &[Rectangle]) {
     let slot = spark.slot;
     let target = spark.target();
     let color = spark.color;
     let bright = mix(color, Color::WHITE, 0.55);
     if fly > 0.0 && open <= 0.0 {
-        // Slow at the start, fast at the end, like something falling.
-        let at = fly * (0.35 + 0.65 * fly);
-        for tail in (1..14).rev() {
-            let behind = at - tail as f32 * 0.022;
-            if behind < 0.0 {
-                continue;
-            }
-            let fade = 1.0 - tail as f32 / 14.0;
-            frame.fill(
-                &Path::circle(spark.position(behind), 1.2 + 4.6 * fade),
-                color.scale_alpha(fade * fade * 0.85),
-            );
-        }
-        let head = spark.position(at);
-        frame.fill(&Path::circle(head, 20.0), color.scale_alpha(0.10));
-        frame.fill(&Path::circle(head, 12.0), color.scale_alpha(0.22));
-        frame.fill(&Path::circle(head, 5.5), bright);
-        frame.fill(&Path::circle(head, 2.5), Color::WHITE);
+        fill_dots(frame, &spark.dots(fly), cards);
     }
     if open > 0.0 && open < 1.0 {
         let left = 1.0 - open;
         // First the spark stretches sideways into a bar, then the bar
         // opens downward into the card.
+        // The board grows the real card in its own time, so the bar is
+        // left out while it would lie over a card still there (#466).
         let wide = 1.0 - (1.0 - (open / 0.3).min(1.0)).powi(3);
         let half = (slot.width / 2.0 * wide).max(4.0);
         let depth = (open * slot.height).max(5.0);
-        let shape = Path::rounded_rectangle(
-            Point::new(target.x - half, slot.y),
-            iced::Size::new(half * 2.0, depth),
-            12.0.into(),
+        let bar = Rectangle::new(
+            Point::new(target.x - half - 2.0, slot.y - 2.0),
+            iced::Size::new(half * 2.0 + 4.0, depth + 4.0),
         );
-        frame.fill(&shape, color.scale_alpha(0.16 * left));
-        frame.stroke(
-            &shape,
-            Stroke::default()
-                .with_color(bright.scale_alpha(left))
-                .with_width(1.0 + 2.0 * left),
-        );
-        // The bright edge where the card is still opening.
-        let edge = Path::line(
-            Point::new(target.x - half + 8.0, slot.y + depth),
-            Point::new(target.x + half - 8.0, slot.y + depth),
-        );
-        frame.stroke(
-            &edge,
-            Stroke::default()
-                .with_color(Color::WHITE.scale_alpha(left * left))
-                .with_width(2.5)
-                .with_line_cap(canvas::LineCap::Round),
-        );
-        // The spark itself melts into the card.
-        frame.fill(
-            &Path::circle(target, 5.5 * (1.0 - wide) + 0.1),
-            Color::WHITE.scale_alpha(1.0 - wide),
-        );
-        // Bits fly off where it hit.
-        let out = 1.0 - left.powi(3);
-        for bit in 0..14 {
-            let angle = bit as f32 / 14.0 * std::f32::consts::TAU + 0.4;
-            let reach = 8.0 + (40.0 + 26.0 * (bit % 3) as f32) * out;
-            let at = Point::new(
-                target.x + angle.cos() * reach * 1.6,
-                target.y + 10.0 + angle.sin() * reach * 0.7,
+        if !cards.iter().any(|card| card.intersects(&bar)) {
+            let shape = Path::rounded_rectangle(
+                Point::new(target.x - half, slot.y),
+                iced::Size::new(half * 2.0, depth),
+                12.0.into(),
             );
-            frame.fill(
-                &Path::circle(at, 2.6 * left + 0.4),
-                bright.scale_alpha(left),
+            frame.fill(&shape, color.scale_alpha(0.16 * left));
+            frame.stroke(
+                &shape,
+                Stroke::default()
+                    .with_color(bright.scale_alpha(left))
+                    .with_width(1.0 + 2.0 * left),
+            );
+            // The bright edge where the card is still opening.
+            let edge = Path::line(
+                Point::new(target.x - half + 8.0, slot.y + depth),
+                Point::new(target.x + half - 8.0, slot.y + depth),
+            );
+            frame.stroke(
+                &edge,
+                Stroke::default()
+                    .with_color(Color::WHITE.scale_alpha(left * left))
+                    .with_width(2.5)
+                    .with_line_cap(canvas::LineCap::Round),
             );
         }
-        // A ring that spreads out from the hit.
-        frame.stroke(
-            &Path::circle(target, 8.0 + 60.0 * out),
-            Stroke::default()
-                .with_color(color.scale_alpha(0.5 * left * left))
-                .with_width(2.0),
-        );
+        // The spark itself melts into the card.
+        let melt = Color::WHITE.scale_alpha(1.0 - wide);
+        fill_dots(frame, &[(target, 5.5 * (1.0 - wide) + 0.1, melt)], cards);
+        // Bits fly off where it hit, under the cards next to it.
+        let out = 1.0 - left.powi(3);
+        let bits: Vec<Dot> = (0..14)
+            .map(|bit| {
+                let angle = bit as f32 / 14.0 * std::f32::consts::TAU + 0.4;
+                let reach = 8.0 + (40.0 + 26.0 * (bit % 3) as f32) * out;
+                let at = Point::new(
+                    target.x + angle.cos() * reach * 1.6,
+                    target.y + 10.0 + angle.sin() * reach * 0.7,
+                );
+                (at, 2.6 * left + 0.4, bright.scale_alpha(left))
+            })
+            .collect();
+        fill_dots(frame, &bits, cards);
+        // A ring that spreads out from the hit, while it is off the cards.
+        let ring = 8.0 + 60.0 * out;
+        if clear_of(cards, target, ring + 1.0) {
+            frame.stroke(
+                &Path::circle(target, ring),
+                Stroke::default()
+                    .with_color(color.scale_alpha(0.5 * left * left))
+                    .with_width(2.0),
+            );
+        }
     }
 }
 
@@ -1559,6 +1618,7 @@ mod tests {
             sparks: vec![spark(flight)],
             hops: Vec::new(),
             cheers: Vec::new(),
+            cards: Vec::new(),
             zoom: 1.0,
             live: true,
         };
@@ -1573,6 +1633,7 @@ mod tests {
             sparks: Vec::new(),
             hops: Vec::new(),
             cheers: Vec::new(),
+            cards: Vec::new(),
             zoom: 1.0,
             live: true,
         };
@@ -1599,11 +1660,80 @@ mod tests {
             sparks: Vec::new(),
             hops: Vec::new(),
             cheers: vec![ended],
+            cards: Vec::new(),
             zoom: 1.0,
             live: true,
         };
         assert!(sparks.next_frame(after(start, 0.5)).is_some());
         assert_eq!(sparks.next_frame(after(start, 1.2)), None);
+    }
+
+    /// #466: a trail passes under the cards. At every moment of its way, no
+    /// dot that is drawn touches a card other than its own, checked on the
+    /// dot's outline, not with the code that hides it.
+    #[test]
+    fn no_trail_dot_is_drawn_over_a_card() {
+        // Three columns of three cards, as on a board.
+        let size = iced::Size::new(260.0, 120.0);
+        let cards: Vec<Rectangle> = (0..3)
+            .flat_map(|column| {
+                (0..3).map(move |row| {
+                    let x = 12.0 + column as f32 * 296.0;
+                    Rectangle::new(Point::new(x, 60.0 + row as f32 * 130.0), size)
+                })
+            })
+            .collect();
+        // As in the issue: a finished task in the middle column rises to its
+        // lead, above the right column, across the card above it.
+        let cheer = Cheer {
+            slot: cards[4],
+            start: Instant::now(),
+            end: CHEER,
+            lead: Point::new(700.0, 0.0),
+        };
+        // A new worker dives from the board's top into the first column.
+        let mut dive = spark(Flight {
+            start: Instant::now(),
+            fly: 0.35,
+            open: 0.5,
+        });
+        dive.dive = true;
+        dive.from = Point::new(450.0, 0.0);
+        dive.slot = cards[0];
+        // The merged card's place is a gap on the board, not a card.
+        let around: Vec<Rectangle> = cards.iter().copied().filter(|c| *c != cheer.slot).collect();
+        let over = |board: &[Rectangle], (at, r, _): Dot| {
+            let outline = (0..32).map(|k| {
+                let angle = k as f32 / 32.0 * std::f32::consts::TAU;
+                Point::new(at.x + r * angle.cos(), at.y + r * angle.sin())
+            });
+            let points: Vec<Point> = outline.chain([at]).collect();
+            board
+                .iter()
+                .any(|card| points.iter().any(|p| card.contains(*p)))
+        };
+        let (mut drawn, mut hidden) = (0, 0);
+        for step in 1..=60 {
+            let t = step as f32 / 60.0;
+            for (board, dots) in [(&around, cheer.dots(t)), (&cards, dive.dots(t))] {
+                for dot in dots {
+                    if clear_of(board, dot.0, dot.1) {
+                        drawn += 1;
+                        assert!(!over(board, dot), "a dot at {:?} covers a card", dot.0);
+                    } else {
+                        hidden += 1;
+                    }
+                }
+            }
+        }
+        // The trail did cross a card, and still shows in the gaps.
+        assert!(
+            hidden > 0 && drawn > hidden,
+            "{drawn} drawn, {hidden} hidden"
+        );
+        // With no cards on the way, nothing is hidden.
+        let free = cheer.dots(0.5);
+        assert!(free.iter().all(|d| clear_of(&[], d.0, d.1)));
     }
 
     fn hop(flight: Flight) -> Hop {
@@ -1680,6 +1810,7 @@ mod tests {
             sparks: Vec::new(),
             hops: vec![hop(flight)],
             cheers: Vec::new(),
+            cards: Vec::new(),
             zoom: 1.0,
             live: true,
         };

@@ -307,6 +307,10 @@ pub const HIDE_CHAT: &str = "Hide the chat";
 pub const TALK_ABOUT_CARD: &str = "Talk about this card";
 /// A thread or card waits for the user's answer.
 pub const NEEDS_YOU: &str = "Needs you";
+/// Plan page filters: only issues a worker is on, and closed issues too.
+pub const HAS_WORKER: &str = "Has a worker";
+pub const SHOW_CLOSED: &str = "Show closed";
+pub const CLEAR_FILTERS: &str = "Clear filters";
 pub const THREAD_GENERAL: &str = "General";
 pub const KEY_UP: &str = "Up";
 pub const KEY_DOWN: &str = "Down";
