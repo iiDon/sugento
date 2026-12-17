@@ -359,29 +359,14 @@ fn fix_path() {
 /// folders Windows has on record now.
 #[cfg(windows)]
 fn fix_path() {
-    use std::os::windows::process::CommandExt;
-    let recorded = |key: &str| -> Vec<String> {
-        let found = std::process::Command::new("reg")
-            .args(["query", key, "/v", "Path"])
-            .creation_flags(0x0800_0000)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let Ok(output) = found else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.lines()
-            .find_map(|line| line.split_once("_SZ"))
-            .map(|(_, folders)| {
-                folders
-                    .trim()
-                    .split(';')
-                    .map(|folder| expand(folder.trim()))
-                    .filter(|folder| !folder.is_empty())
-                    .collect()
-            })
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let recorded = |root, key: &str| -> Vec<String> {
+        registry_path(root, key)
             .unwrap_or_default()
+            .split(';')
+            .map(|folder| expand(folder.trim()))
+            .filter(|folder| !folder.is_empty())
+            .collect()
     };
     let mut folders: Vec<String> = std::env::var("PATH")
         .unwrap_or_default()
@@ -395,11 +380,14 @@ fn fix_path() {
             .iter()
             .any(|have| have.trim_end_matches('\\').eq_ignore_ascii_case(plain))
     };
-    for key in [
-        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        r"HKCU\Environment",
+    for (root, key) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (HKEY_CURRENT_USER, "Environment"),
     ] {
-        for folder in recorded(key) {
+        for folder in recorded(root, key) {
             if !known(&folders, &folder) {
                 folders.push(folder);
             }
@@ -407,6 +395,60 @@ fn fix_path() {
     }
     // Safe: nothing else runs yet; this is the first thing `main` does.
     unsafe { std::env::set_var("PATH", folders.join(";")) };
+}
+
+/// The `Path` value of a registry key as it is stored, with names such as
+/// `%USERPROFILE%` not filled in. Read in place: starting `reg.exe` for it,
+/// twice, held the window back by 0.1 to 1 s at every start.
+#[cfg(windows)]
+fn registry_path(root: windows_sys::Win32::System::Registry::HKEY, key: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(key), wide("Path"));
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let read = |buffer: &mut [u16], bytes: &mut u32| {
+        // SAFETY: both names end in a 0; the buffer holds `bytes` bytes, or
+        // is null to ask for the size alone.
+        unsafe {
+            RegGetValueW(
+                root,
+                key.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                if buffer.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buffer.as_mut_ptr().cast()
+                },
+                bytes,
+            )
+        }
+    };
+    let mut bytes = 0;
+    if read(&mut [], &mut bytes) != ERROR_SUCCESS {
+        return None;
+    }
+    // The value may grow between the two reads: ask again with its new size.
+    for _ in 0..3 {
+        let mut buffer = vec![0u16; (bytes as usize).div_ceil(2).max(1)];
+        bytes = (buffer.len() * 2) as u32;
+        match read(&mut buffer, &mut bytes) {
+            ERROR_SUCCESS => {
+                buffer.truncate(bytes as usize / 2);
+                while buffer.last() == Some(&0) {
+                    buffer.pop();
+                }
+                return Some(String::from_utf16_lossy(&buffer));
+            }
+            ERROR_MORE_DATA => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Fills in names such as `%USERPROFILE%` in a folder from the registry.
@@ -11033,6 +11075,28 @@ fn worker_branch(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The registry is read in place, and finds the same `Path` that
+    /// `reg query` prints. A key that is not there gives nothing.
+    #[cfg(windows)]
+    #[test]
+    fn the_registry_path_is_read_without_starting_a_program() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        let system = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        let read = registry_path(HKEY_LOCAL_MACHINE, system).expect("the system Path");
+        assert!(read.contains(';'), "{read}");
+        let printed = std::process::Command::new("reg")
+            .args(["query", &format!(r"HKLM\{system}"), "/v", "Path"])
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
+        let printed = printed.lines().find_map(|l| l.split_once("_SZ")).unwrap().1;
+        assert_eq!(read.trim(), printed.trim());
+        assert_eq!(
+            registry_path(HKEY_CURRENT_USER, r"Software\Sugento\NoSuchKey"),
+            None
+        );
+    }
 
     /// A click on a link runs one program with the address as one argument,
     /// never a shell, so `&calc.exe` stays part of the address.
