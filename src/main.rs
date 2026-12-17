@@ -6046,8 +6046,8 @@ impl App {
                 }
                 self.editor = iced::widget::text_editor::Content::new();
                 // Told before the turn starts, which takes the notes.
-                if in_chief && let Some(pi) = self.state.current {
-                    self.tell_card(pi, id, thread);
+                if in_chief {
+                    self.tell_card(id, thread);
                 }
                 let task = self.answer_in(id, &text, in_chief.then_some(thread));
                 if in_chief {
@@ -6254,8 +6254,12 @@ impl App {
 
     /// In a card thread the orchestrator is told which card the message is
     /// about. Call before `answer`: the turn it starts takes the notes.
-    fn tell_card(&mut self, pi: usize, id: AgentId, thread: model::Thread) {
-        let Some(project) = self.state.projects.get_mut(pi) else {
+    fn tell_card(&mut self, id: AgentId, thread: model::Thread) {
+        let Some(project) = self
+            .state
+            .current
+            .and_then(|at| self.state.projects.get_mut(at))
+        else {
             return;
         };
         let model::Thread::Card(card) = thread else {
@@ -6278,8 +6282,12 @@ impl App {
 
     /// The message the user just wrote to the orchestrator belongs to the
     /// thread it was written in, and the answer will go there too.
-    fn file_message(&mut self, pi: usize, id: AgentId, thread: model::Thread) {
-        let Some(project) = self.state.projects.get_mut(pi) else {
+    fn file_message(&mut self, id: AgentId, thread: model::Thread) {
+        let Some(project) = self
+            .state
+            .current
+            .and_then(|at| self.state.projects.get_mut(at))
+        else {
             return;
         };
         let Some(agent) = project.agent_mut(id) else {
@@ -6302,12 +6310,6 @@ impl App {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
-        self.choose_at(pi, id, question, button)
-    }
-
-    /// `choose`, in the project at `pi`, which need not be the open one: a
-    /// question answered from another app (#130).
-    fn choose_at(&mut self, pi: usize, id: AgentId, question: u64, button: usize) -> Task<Message> {
         let Some(agent) = self.state.projects[pi].agent_mut(id) else {
             return Task::none();
         };
@@ -6355,8 +6357,8 @@ impl App {
             let what = format!("asked \"{asked}\", answered \"{}\"", choice.label);
             thread_brief::decide(&mut self.state.projects[pi], card, &what);
         }
-        self.tell_card(pi, id, thread);
-        self.answer_at(pi, id, &choice.reply, Some(thread))
+        self.tell_card(id, thread);
+        self.answer_in(id, &choice.reply, Some(thread))
     }
 
     /// Gives an agent a message from the user and lets it carry on.
@@ -6375,24 +6377,11 @@ impl App {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
-        self.answer_at(pi, id, text, thread)
-    }
-
-    /// `answer_in`, in the project at `pi`, which need not be the open one:
-    /// a message from another app (#130).
-    fn answer_at(
-        &mut self,
-        pi: usize,
-        id: AgentId,
-        text: &str,
-        thread: Option<model::Thread>,
-    ) -> Task<Message> {
         let steered = self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
         // A running live turn is not cut by a message: it waits as a held
         // message and goes out as the next turn on the same process when the
         // turn ends. "Send now" on the card (or `now` on a tell) cuts it.
-        let live = self.turns.contains_key(&(pi, id)) && self.lives.contains_key(&(pi, id));
-        if steered && live {
+        if steered && self.has_live_turn(id) {
             let thread = thread.unwrap_or(self.thread);
             if let Some(agent) = self.state.projects[pi].agent_mut(id) {
                 agent.queue(text.to_owned(), thread);
@@ -6405,7 +6394,7 @@ impl App {
         let steered = steered && self.interrupt_for_message(pi, id);
         self.deliver_user(pi, id, text);
         if let Some(thread) = thread {
-            self.file_message(pi, id, thread);
+            self.file_message(id, thread);
         }
         self.after_change_steering(pi, steered.then_some(id))
     }
