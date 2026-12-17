@@ -533,44 +533,69 @@ fn selectable<'a>(
 }
 
 /// A block with its links under it, one button each: Tab reaches them, and
-/// Enter or a click opens the address in the browser.
+/// Enter or a click opens the address in the browser. A button shows where it
+/// goes (the host in punycode), with the whole address on hover; past
+/// `MOST_LINKS` the rest are counted, so a long list of links stays short
+/// (Copy still gives every one).
 fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink, copied: bool) -> El<'a> {
     let body = body(key, at, part, ink, copied);
     if part.links.is_empty() {
         return body;
     }
-    let buttons = part.links.iter().enumerate().map(|(index, link)| {
-        let label: String = if link.label.chars().count() > LINK_CHARS {
-            let cut: String = link.label.chars().take(LINK_CHARS).collect();
-            format!("{}…", cut.trim_end())
-        } else {
-            link.label.clone()
-        };
-        button(
-            row![
-                icon(Icon::Open, icon_size::XS, BLUE),
-                text(label)
-                    .size(text_size::CAPTION)
-                    .color(BLUE)
-                    .shaping(text::Shaping::Advanced)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(sp::S4)
-            .align_y(Center),
+    let buttons = part
+        .links
+        .iter()
+        .take(MOST_LINKS)
+        .enumerate()
+        .map(|(index, link)| {
+            let whole = markdown::shown(&link.address);
+            let label: String = if whole.chars().count() > LINK_CHARS {
+                let cut: String = whole.chars().take(LINK_CHARS).collect();
+                format!("{}…", cut.trim_end())
+            } else {
+                whole.clone()
+            };
+            let tip: String = whole.chars().take(TIP_CHARS).collect();
+            let control = button(
+                row![
+                    icon(Icon::Open, icon_size::XS, BLUE),
+                    text(label)
+                        .size(text_size::CAPTION)
+                        .color(BLUE)
+                        .shaping(text::Shaping::Advanced)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(sp::S4)
+                .align_y(Center),
+            )
+            .padding(sp::CHIP)
+            .style(ghost(false))
+            .id(format!("chat-link-{key}-{at}-{index}"))
+            .on_press(Message::Chat(Event::OpenLink(link.address.clone())));
+            crate::ui::tip(control, tip)
+        });
+    let more = part.links.len().saturating_sub(MOST_LINKS);
+    let more = (more > 0).then(|| {
+        container(
+            text(words::more_links(more))
+                .size(text_size::CAPTION)
+                .color(MUTED),
         )
         .padding(sp::CHIP)
-        .style(ghost(false))
-        .id(format!("chat-link-{key}-{at}-{index}"))
-        .on_press(Message::Chat(Event::OpenLink(link.address.clone())))
         .into()
     });
+    let buttons = buttons.chain(more);
     column![body, Row::with_children(buttons).spacing(sp::S4).wrap()]
         .spacing(sp::S4)
         .into()
 }
 
-/// The longest label a link button shows.
+/// The longest address a link button shows.
 const LINK_CHARS: usize = 40;
+/// The longest address its tooltip shows.
+const TIP_CHARS: usize = 300;
+/// The most link buttons under one block.
+const MOST_LINKS: usize = 6;
 
 fn body<'a>(key: u64, at: usize, part: &'a Part, ink: Ink, copied: bool) -> El<'a> {
     let first = || selectable(key, at, 0, &part.editors[0], ink);
@@ -919,7 +944,12 @@ mod tests {
         let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
         assert!(screen.find("run this").is_err(), "no button for a bad link");
         assert!(screen.find("open this").is_err(), "no button for a file");
-        screen.click("the PR").expect("link button");
+        // The button names where it goes; the words name the link once.
+        assert!(
+            screen.find("x.dev/pr/1").is_ok(),
+            "the button shows the address"
+        );
+        screen.click("x.dev/pr/1").expect("link button");
         let messages: Vec<_> = screen.into_messages().collect();
         let sent: Vec<&str> = messages
             .iter()
