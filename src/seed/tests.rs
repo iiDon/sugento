@@ -1046,6 +1046,7 @@ fn measure_worker_start_by_hand() {
             worktree.clone(),
             format!("measure-start-{tag}-{}", job.folders.len()),
             job,
+            None,
         ));
         eprintln!(
             "MEASURE {label}: add_worktree {:?} in {:?}",

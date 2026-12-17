@@ -49,11 +49,15 @@ async fn finish(program: &str, mut command: Command, args: &[&str]) -> Result<St
 ///
 /// A new folder is then seeded with `seed` (repo-relative build folders, see
 /// `seed.rs`). That is bounded by a timeout and never makes this fail.
+///
+/// `start`: a newer commit of the default branch that the base was only
+/// behind (see `base.rs`); the branch starts there.
 pub async fn add_worktree(
     repo: PathBuf,
     worktree: PathBuf,
     branch: String,
     seed: crate::seed::Job,
+    start: Option<String>,
 ) -> Result<(), String> {
     if worktree.exists() {
         return Ok(());
@@ -76,7 +80,9 @@ pub async fn add_worktree(
             .await
             .map_err(|second| format!("{first}\n{second}"))?;
     }
-    if let Err(error) = run_git(&worktree, &["reset", "--hard", "-q"]).await {
+    let mut reset = vec!["reset", "--hard", "-q"];
+    reset.extend(start.as_deref());
+    if let Err(error) = run_git(&worktree, &reset).await {
         let kept = discard_new_worktree(&repo, &worktree).await;
         return Err(match kept {
             Some(line) => format!("{error}\n{line}"),

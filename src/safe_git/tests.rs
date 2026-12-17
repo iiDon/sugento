@@ -1532,8 +1532,9 @@ fn include_targets_are_resolved_from_the_file_that_names_them() {
 #[test]
 fn nothing_but_the_readme_is_staged_by_the_app() {
     // (file, text, how many times)
-    let allowed: [(&str, &str, usize); 14] = [
+    let allowed: [(&str, &str, usize); 15] = [
         ("add_repo.rs", "[\"add\",\"README.md\"]", 1),
+        ("base.rs", "\"remote\",\"add\"", 1), // a test fixture
         ("github.rs", "\"worktree\",\"add\"", 2),
         ("keep.rs", "\"remote\",\"add\"", 1),
         // The app seed's detached worktree, and its test fixtures.

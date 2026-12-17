@@ -8,6 +8,7 @@
 mod actions;
 mod add_repo;
 mod ambient;
+mod base;
 mod board;
 mod build_clean;
 mod card_design;
@@ -77,7 +78,7 @@ mod usage;
 mod volume_tests;
 mod words;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1091,6 +1092,8 @@ pub enum Message {
     Run(usize, AgentId, u64, RunEvent),
     /// A worker's worktree was created (or not).
     Worktree(usize, u64, Result<(), String>),
+    /// The base of the queued task (repo, issue) was checked before its start.
+    BaseChecked(usize, usize, u64, base::Base),
     PollGithub,
     Prs(usize, usize, Result<Vec<PrInfo>, String>),
     Merge(u64),
@@ -1293,6 +1296,11 @@ pub struct App {
     pub cancel_ask: Option<u64>,
     /// Worker folders being checked for removal: no reopen meanwhile.
     pub tidying: InUse,
+    /// Queued tasks (project, repo, issue) whose base is being checked.
+    base_checks: HashSet<(usize, usize, u64)>,
+    /// Check a queued task's base before it starts. Off in most tests, which
+    /// have no real repos.
+    check_bases: bool,
     /// 'Free now' is running: a second press does nothing.
     pub freeing: bool,
     pub page: Page,
@@ -1490,6 +1498,8 @@ impl App {
             model_search: String::new(),
             cancel_ask: None,
             tidying: Default::default(),
+            base_checks: HashSet::new(),
+            check_bases: true,
             freeing: false,
             page: Page::Board,
             issues: HashMap::new(),
@@ -4530,6 +4540,9 @@ impl App {
             }
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
             Message::Worktree(pi, card_id, result) => self.on_worktree(pi, card_id, result),
+            Message::BaseChecked(pi, repo, issue, base) => {
+                self.on_base_checked(pi, repo, issue, base)
+            }
             Message::PollGithub => self.poll_all(),
             Message::Prs(pi, repo, Ok(prs)) => {
                 self.poll_done(pi, repo);
@@ -5992,7 +6005,7 @@ impl App {
         }
         queue::reopen(project, card);
         let task = Task::perform(
-            github::add_worktree(repo, worktree, branch, seed),
+            github::add_worktree(repo, worktree, branch, seed, None),
             move |result| Message::Worktree(pi, card, result),
         );
         Task::batch([task, self.after_change(pi)])
@@ -6183,21 +6196,87 @@ impl App {
         queue::report_blocked(project);
         let mut tasks = Vec::new();
         for item in queue::ready(project) {
-            let Some(lead) = self.state.projects[pi].lead_of(item.repo).map(|a| a.id) else {
+            let project = &self.state.projects[pi];
+            let Some(lead) = project.lead_of(item.repo).map(|a| a.id) else {
                 continue;
             };
-            tasks.push(self.start_worker(
-                pi,
-                lead,
-                item.repo,
-                item.title,
-                item.task,
-                item.branch,
-                item.model,
-                Some(item.issue),
-            ));
+            if !self.check_bases {
+                tasks.push(self.start_worker(
+                    pi,
+                    lead,
+                    item.repo,
+                    item.title,
+                    item.task,
+                    item.branch,
+                    item.model,
+                    Some(item.issue),
+                    None,
+                ));
+                continue;
+            }
+            // Its base is checked first; the answer starts it, or holds it.
+            let (repo, issue) = (item.repo, item.issue);
+            let Some(path) = project.repos.get(repo).map(|r| r.path.clone()) else {
+                continue;
+            };
+            if !self.base_checks.insert((pi, repo, issue)) {
+                continue;
+            }
+            let title = card_design::clean(&item.title);
+            let branch = worker_branch(project, repo, item.branch.as_deref(), &title, 0);
+            let check = async move {
+                tokio::task::spawn_blocking(move || base::check(&path, &branch)).await
+            };
+            tasks.push(Task::perform(check, move |base| {
+                // A check that broke down knows nothing: start as before.
+                let base = base.unwrap_or(base::Base::Ready(None));
+                Message::BaseChecked(pi, repo, issue, base)
+            }));
         }
         Task::batch(tasks)
+    }
+
+    /// The base of a queued task was checked. It starts now if it still may;
+    /// a base behind main holds it, which uses up no attempt.
+    fn on_base_checked(
+        &mut self,
+        pi: usize,
+        repo: usize,
+        issue: u64,
+        base: base::Base,
+    ) -> Task<Message> {
+        self.base_checks.remove(&(pi, repo, issue));
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return Task::none();
+        };
+        // Meanwhile the user may have cancelled it, or its slot is gone.
+        let item = queue::ready(project)
+            .into_iter()
+            .find(|item| item.repo == repo && item.issue == issue);
+        let lead = project.lead_of(repo).map(|a| a.id);
+        let (Some(item), Some(lead)) = (item, lead) else {
+            return self.after_change(pi);
+        };
+        match base {
+            base::Base::Behind(why) => {
+                queue::hold(project, repo, issue, &why, model::now());
+                self.after_change(pi)
+            }
+            base::Base::Ready(start) => {
+                let task = self.start_worker(
+                    pi,
+                    lead,
+                    item.repo,
+                    item.title,
+                    item.task,
+                    item.branch,
+                    item.model,
+                    Some(item.issue),
+                    start,
+                );
+                Task::batch([task, self.after_change(pi)])
+            }
+        }
     }
 
     /// Spawns a worker, notes it in the queue and animates its new card.
@@ -6212,11 +6291,14 @@ impl App {
         branch: Option<String>,
         model: Option<String>,
         issue: Option<u64>,
+        start: Option<String>,
     ) -> Task<Message> {
         let print = outbox::spawn_print(&title, &task, branch.as_deref(), issue);
         let project = &mut self.state.projects[pi];
         let before = project.cards.len();
-        let worktree = spawn_worker(project, pi, lead, repo, title, task, branch, model, issue);
+        let worktree = spawn_worker(
+            project, pi, lead, repo, title, task, branch, model, issue, start,
+        );
         if project.cards.len() > before
             && let Some(card) = project.cards.last_mut()
         {
@@ -7342,7 +7424,8 @@ impl App {
                 if let Some(note) = issue.and_then(|n| queue::spawn_refusal(project, repo, n)) {
                     return Err(note.into());
                 }
-                let task = self.start_worker(pi, from, repo, title, task, branch, model, issue);
+                let task =
+                    self.start_worker(pi, from, repo, title, task, branch, model, issue, None);
                 return Ok(Applied(Some(task), None));
             }
             Action::Queue {
@@ -9451,6 +9534,7 @@ fn spawn_worker(
     branch: Option<String>,
     model: Option<String>,
     issue: Option<u64>,
+    start: Option<String>,
 ) -> Task<Message> {
     // One plain line: the title is quoted in notes to agents.
     let title = card_design::clean(&title);
@@ -9471,14 +9555,7 @@ fn spawn_worker(
     }
     let card_id = project.next();
     let worker_id = project.next();
-    let mut branch = model::slug(branch.as_deref().unwrap_or(&title));
-    if project
-        .cards
-        .iter()
-        .any(|c| c.repo == repo && c.branch == branch)
-    {
-        branch = format!("{branch}-{card_id}");
-    }
+    let branch = worker_branch(project, repo, branch.as_deref(), &title, card_id);
     // Worktrees live next to the repo, in one shared folder.
     let repo_slug = rename::slug(&repo_info.name);
     let folder = format!("{repo_slug}-{}", branch.replace('/', "-"));
@@ -9559,9 +9636,29 @@ fn spawn_worker(
     );
     let seed = seed::Job::for_repo(&repo_info, project.full_access);
     Task::perform(
-        github::add_worktree(repo_info.path, worktree, branch, seed),
+        github::add_worktree(repo_info.path, worktree, branch, seed, start),
         move |result| Message::Worktree(pi, card_id, result),
     )
+}
+
+/// The branch of a new worker: the asked name or its title, with the card id
+/// added when another card of the repo has that branch.
+fn worker_branch(
+    project: &Project,
+    repo: usize,
+    branch: Option<&str>,
+    title: &str,
+    card_id: u64,
+) -> String {
+    let branch = model::slug(branch.unwrap_or(title));
+    if project
+        .cards
+        .iter()
+        .any(|c| c.repo == repo && c.branch == branch)
+    {
+        return format!("{branch}-{card_id}");
+    }
+    branch
 }
 
 #[cfg(test)]
@@ -9813,6 +9910,8 @@ pub(crate) mod tests {
         app.state = Default::default();
         app.selected = None;
         app.turns.clear();
+        // The demo's repos are not real: queued tasks start at once.
+        app.check_bases = false;
         app
     }
 
@@ -10772,6 +10871,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_task_on_a_base_behind_main_waits_and_uses_no_attempt() {
+        let mut app = queue_app(0);
+        app.check_bases = true;
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        // The base is checked first; nothing starts meanwhile, and only once.
+        let _ = app.start_queued(0);
+        let _ = app.start_queued(0);
+        assert!(app.state.projects[0].cards.is_empty());
+        assert_eq!(app.base_checks.len(), 1);
+        let why = "its base `main` is 2 commits behind origin/main and has 1 commit of its own";
+        let _ = app.on_base_checked(0, 0, 7, base::Base::Behind(why.to_owned()));
+        let project = &app.state.projects[0];
+        assert!(project.cards.is_empty());
+        let item = &project.queue[0];
+        assert_eq!((item.failed, item.held.as_str()), (0, why));
+        assert!(queue::broken_note(project, 0, 7).is_none());
+        // The queue says why, the lead hears it once, and no new check runs
+        // until the wait is over.
+        assert_eq!(queue::blocked(project, item).as_deref(), Some(why));
+        let heard = |app: &App| {
+            let lead = app.state.projects[0].lead_of(0).unwrap();
+            let mail = lead.transcript.iter().filter(|e| e.who == Who::System);
+            mail.filter(|e| e.text.contains("was not started")).count()
+        };
+        assert_eq!(heard(&app), 1);
+        assert!(app.base_checks.is_empty());
+        // Later the base is up to date: it starts, from main's newer commit.
+        app.state.projects[0].queue[0].held_at = 0;
+        let _ = app.start_queued(0);
+        assert_eq!(app.base_checks.len(), 1);
+        let _ = app.on_base_checked(0, 0, 7, base::Base::Ready(Some("abc".to_owned())));
+        let project = &app.state.projects[0];
+        assert_eq!(project.cards.len(), 1);
+        let item = &project.queue[0];
+        assert_eq!(item.card, Some(project.cards[0].id));
+        assert_eq!((item.failed, item.held.as_str()), (0, ""));
+        assert_eq!(heard(&app), 1);
+    }
+
+    #[test]
+    fn a_task_cancelled_while_its_base_is_checked_never_starts() {
+        let mut app = queue_app(0);
+        app.check_bases = true;
+        app.state.projects[0].queue[0].task = "do it".to_owned();
+        let _ = app.start_queued(0);
+        app.state.projects[0].queue[0].cancelled = true;
+        let _ = app.on_base_checked(0, 0, 7, base::Base::Ready(None));
+        let project = &app.state.projects[0];
+        assert!(project.cards.is_empty());
+        assert!(project.queue[0].held.is_empty());
+        assert!(app.base_checks.is_empty());
+    }
+
+    #[test]
     fn spawn_is_refused_for_a_queued_or_held_issue_and_names_the_holder() {
         let mut app = queue_app(0);
         // Waiting in the queue: the lead is named.
@@ -10852,6 +11005,7 @@ pub(crate) mod tests {
             None,
             None,
             Some(7),
+            None,
         );
         let new = app.state.projects[0].cards[1].id;
         assert_eq!(app.state.projects[0].queue[0].card, Some(new));
