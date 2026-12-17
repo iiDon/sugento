@@ -2972,9 +2972,10 @@ impl App {
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
         // These alone change no card's state.
-        if !matches!(
+        let board_change = !matches!(
             message,
             Message::Tick
+                | Message::Palette(_)
                 | Message::Frame
                 | Message::LaneScrolled(..)
                 | Message::BoardScrolled(_)
@@ -2984,9 +2985,12 @@ impl App {
                 | Message::WindowFocus(..)
                 | Message::Minimized(_)
                 | Message::Run(.., RunEvent::Delta(_))
-        ) {
+        );
+        if board_change {
             self.strip.changed();
         }
+        let check_palette = self.palette.open
+            && (board_change || matches!(message, Message::Tick | Message::Palette(_)));
         // News from the GitHub threads may give the orchestrator a message to
         // act on, so it must start a turn like after any other change.
         let news = if matches!(message, Message::Tick) {
@@ -2995,6 +2999,9 @@ impl App {
             Task::none()
         };
         let task = self.apply(message);
+        if check_palette && self.palette.open {
+            self.refresh_palette();
+        }
         self.sync_texts();
         let kept = ui::chat::keep(self);
         Task::batch([news, task, kept])

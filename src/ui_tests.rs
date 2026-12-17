@@ -6738,6 +6738,80 @@ fn the_open_palette_draws_and_a_click_opens_a_result() {
 }
 
 #[test]
+fn the_palette_opens_worker_chat_and_skips_disabled_demo_actions() {
+    use crate::palette::{Act, Go, Msg};
+    let mut app = demo_app();
+    app.demo = true;
+    app.state.chat_open = false;
+    let project = &app.state.projects[0];
+    let worker = project.agent(project.cards[0].worker).unwrap();
+    let id = worker.id;
+    let name = crate::words::agent(&worker.name);
+    let expected = Go::Agent(project.key, id);
+    assert!(!crate::palette::items(&app).iter().any(|item| matches!(
+        item.go,
+        Go::Do(Act::NewProject | Act::Refresh) | Go::Retry(..)
+    )));
+    let _ = app.toggle_palette();
+    let _ = app.update(Message::Palette(Msg::Query(name)));
+    assert_eq!(app.palette.chosen(None), Some(expected));
+    let _ = app.update(Message::Palette(Msg::Run(None)));
+    assert_eq!(app.selected, Some(id));
+    assert!(app.state.chat_open && app.agent_popup.is_none());
+}
+
+#[test]
+fn a_removed_card_and_a_recovered_worker_stop_being_actions() {
+    use crate::palette::{Go, Msg};
+    let mut app = demo_app();
+    let _ = app.toggle_palette();
+    let _ = app.update(Message::Palette(Msg::Query("retry".into())));
+    let Some(retry @ Go::Retry(_, worker)) = app.palette.chosen(None) else {
+        panic!("expected a retry");
+    };
+    app.state.projects[0].agent_mut(worker).unwrap().busy = true;
+    let _ = app.update(Message::Palette(Msg::Run(Some(retry))));
+    assert!(app.palette.open);
+    assert!(app.palette.rows().all(|(_, item)| item.go != retry));
+
+    let _ = app.update(Message::Palette(Msg::Query("gift".into())));
+    let Some(Go::Card(_, id)) = app.palette.chosen(None) else {
+        panic!("expected a gift card");
+    };
+    app.state.projects[0].cards.retain(|c| c.id != id);
+    let _ = app.update(Message::Palette(Msg::Run(None)));
+    assert!(app.palette.open && app.popup.is_none());
+}
+
+#[test]
+fn ctrl_j_uses_open_questions_and_jumps_to_the_oldest_thread() {
+    use crate::palette::Go;
+    let mut app = demo_app();
+    let project = &mut app.state.projects[0];
+    let key = project.key;
+    let chief = project.chief().unwrap().id;
+    let lead = project.agents[1].id;
+    let thread = model::Thread::Card(project.cards.iter().find(|c| !c.is_over()).unwrap().id);
+    for (id, at) in [(lead, 2), (chief, 1)] {
+        let agent = project.agent_mut(id).unwrap();
+        crate::question::ask(agent, at, "Go ahead?", vec![]);
+        let entry = agent.transcript.last_mut().unwrap();
+        entry.at = at;
+        entry.thread = thread;
+        agent.needs_user = false;
+    }
+    app.state.chat_open = false;
+    let _ = app.next_needing();
+    assert_eq!(app.palette.jumped, Some(Go::Question(key, chief)));
+    assert_eq!(app.open_thread(), thread);
+    assert!(app.state.chat_open);
+    let _ = app.next_needing();
+    assert_eq!(app.palette.jumped, Some(Go::Question(key, lead)));
+    crate::question::cancel(app.state.projects[0].agent_mut(lead).unwrap());
+    assert!(!crate::palette::waiting(&app.state.projects).contains(&Go::Question(key, lead)));
+}
+
+#[test]
 fn ctrl_j_cycles_everything_that_needs_you_in_order() {
     use crate::palette::Go;
     use crate::shortcuts::Shortcut as S;
@@ -6755,9 +6829,9 @@ fn ctrl_j_cycles_everything_that_needs_you_in_order() {
         .state
         .projects
         .iter()
-        .flat_map(|p| p.agents.iter().map(move |a| (p, a)))
-        .filter(|(_, a)| !matches!(a.role, model::Role::Worker { .. }))
-        .filter(|(p, a)| crate::status::of_agent(p, a).needs_you())
+        .flat_map(|p| &p.agents)
+        .filter(|a| !matches!(a.role, model::Role::Worker { .. }))
+        .filter(|a| crate::question::pending(a).is_some())
         .count();
     let jumps_to_cards = all.iter().filter(|g| matches!(g, Go::Card(..))).count();
     assert_eq!((jumps_to_cards, all.len() - jumps_to_cards), (cards, asks));
@@ -6772,7 +6846,7 @@ fn ctrl_j_cycles_everything_that_needs_you_in_order() {
                 assert_eq!(app.project().map(|p| p.key), Some(key));
                 assert_eq!(app.popup.map(|(id, _)| id), Some(card));
             }
-            Go::Chat(_, agent, _) => {
+            Go::Question(_, agent) => {
                 assert_eq!(app.selected, Some(agent));
                 assert!(app.popup.is_none());
             }

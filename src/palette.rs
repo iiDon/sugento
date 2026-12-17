@@ -1,7 +1,7 @@
 //! The command palette (Ctrl+K, Cmd+K on a Mac) and the jump to the next
 //! thing that needs the user (Ctrl+J).
 //!
-//! The palette is one search box over projects, tasks, team leads, the
+//! The palette is one search box over projects, tasks, agents, the
 //! settings pages and the common actions. Each result only sends messages
 //! the app already has, so nothing here does the work a second time.
 //!
@@ -20,7 +20,7 @@ use iced::widget::{
 use iced::{Background, Border, Center, Color, Element, Fill, Font, Padding, Task, Theme};
 
 use crate::icons::{Icon, icon};
-use crate::model::{AgentId, Card, Kind, Project, Role, Thread};
+use crate::model::{AgentId, Card, Kind, Project, Role};
 use crate::shortcuts::{Shortcut, modifier};
 use crate::style::{
     CARD, GREEN, LINE, MUTED, ORANGE, RED, SHADE, TEXT, TEXT_2, VIOLET, icon_size, input, line,
@@ -47,11 +47,10 @@ pub enum Go {
     Project(u64),
     /// Open a task's popup: project key and card id.
     Card(u64, u64),
-    /// Open the popup of the orchestrator or a team lead.
+    /// Open the orchestrator or team lead popup, or a worker's chat.
     Agent(u64, AgentId),
-    /// The chat of an agent that asked the user something, at the thread of
-    /// the question (the orchestrator's chat has threads).
-    Chat(u64, AgentId, Option<Thread>),
+    /// Jump to the open question, just like the sidebar's Reply button.
+    Question(u64, AgentId),
     /// Try a stuck task again, by its worker.
     Retry(u64, AgentId),
     /// A page of the settings, by its place.
@@ -66,9 +65,36 @@ impl Go {
             Go::Project(key)
             | Go::Card(key, _)
             | Go::Agent(key, _)
-            | Go::Chat(key, ..)
+            | Go::Question(key, _)
             | Go::Retry(key, _) => Some(key),
             Go::Page(_) | Go::Do(_) => None,
+        }
+    }
+
+    // The board can change while a search is open. Recheck only the rows
+    // being shown, and the chosen target before dispatching its messages.
+    fn available(self, app: &App) -> bool {
+        let project = |key| app.state.projects.iter().find(|p| p.key == key);
+        match self {
+            Go::Project(key) => project(key).is_some(),
+            Go::Card(key, id) => project(key).is_some_and(|p| p.cards.iter().any(|c| c.id == id)),
+            Go::Agent(key, id) => project(key).and_then(|p| p.agent(id)).is_some(),
+            Go::Question(key, id) => project(key)
+                .and_then(|p| p.agent(id))
+                .and_then(question::pending)
+                .is_some(),
+            Go::Retry(key, id) => !app.is_demo() && project(key).is_some_and(|p| {
+                p.cards.iter().find(|c| c.worker == id).and_then(|c| retry_state(p, c)).is_some()
+            }),
+            Go::Do(Act::Next) => app.state.projects.iter().any(|p| {
+                p.cards.iter().any(|c| your_call(p, c))
+                    || p.agents.iter().any(|a| {
+                        !matches!(a.role, Role::Worker { .. }) && question::pending(a).is_some()
+                    })
+            }),
+            Go::Do(Act::NewProject | Act::Refresh) => !app.is_demo(),
+            Go::Do(Act::Keys) => true,
+            Go::Page(_) | Go::Do(_) => app.project().is_some(),
         }
     }
 }
@@ -117,7 +143,7 @@ pub enum Msg {
     /// The mouse is on this result.
     Pick(usize),
     /// Enter (`None`, the picked result) or a click on a result.
-    Run(Option<usize>),
+    Run(Option<Go>),
     Close,
 }
 
@@ -382,7 +408,8 @@ pub fn marks(query: &str, text: &str) -> Vec<Range<usize>> {
 /// where every card count on the board and the red badge come from, so
 /// Ctrl+J stops at exactly the cards those numbers count.
 fn your_call(project: &Project, card: &Card) -> bool {
-    !card.is_archived()
+    card.repo < project.repos.len()
+        && !card.is_archived()
         && project
             .column_for(card)
             .is_some_and(|column| column.kind == Kind::NeedsYou)
@@ -406,16 +433,9 @@ pub fn waiting(projects: &[Project]) -> Vec<Go> {
             .iter()
             .filter(|a| !matches!(a.role, Role::Worker { .. }));
         for agent in bosses {
-            if !status::of_agent(project, agent).needs_you() {
-                continue;
+            if let Some((entry, _)) = question::pending(agent) {
+                here.push((entry.at, Go::Question(project.key, agent.id)));
             }
-            let asked = question::pending(agent);
-            let since = asked.map_or(0, |(entry, _)| entry.at);
-            // The orchestrator's question lives in a thread of its chat.
-            let thread = asked
-                .filter(|_| agent.role == Role::Chief)
-                .map(|(entry, _)| project.home(entry.thread));
-            here.push((since, Go::Chat(project.key, agent.id, thread)));
         }
         // Stable: equal waits keep the board's order.
         here.sort_by_key(|(since, _)| *since);
@@ -494,8 +514,9 @@ pub fn items(app: &App) -> Vec<Item> {
                 over.push(item);
                 continue;
             }
-            let state = status::of_card(project, card);
-            if state.is_problem() && project.agent(card.worker).is_some() {
+            if !app.is_demo()
+                && let Some(state) = retry_state(project, card)
+            {
                 retry.push(Item {
                     go: Go::Retry(project.key, card.worker),
                     icon: Icon::Refresh,
@@ -531,10 +552,10 @@ pub fn items(app: &App) -> Vec<Item> {
     for project in &app.state.projects {
         let here = current.is_some_and(|c| c.key == project.key);
         for agent in &project.agents {
-            let tint = match agent.role {
-                Role::Chief => VIOLET,
-                Role::Lead { .. } => GREEN,
-                Role::Worker { .. } => continue,
+            let (tint, hint) = match agent.role {
+                Role::Chief => (VIOLET, "Open"),
+                Role::Lead { .. } => (GREEN, "Open"),
+                Role::Worker { .. } => (crate::style::BLUE, "Open chat"),
             };
             let model = words::model(&agent.spec);
             out.push(Item {
@@ -547,7 +568,7 @@ pub fn items(app: &App) -> Vec<Item> {
                 } else {
                     format!("{model} \u{b7} {}", project.name)
                 },
-                hint: "Open",
+                hint,
                 number: None,
                 key: None,
                 boost: 0,
@@ -581,6 +602,14 @@ pub fn items(app: &App) -> Vec<Item> {
         }
     }
     out
+}
+
+fn retry_state(project: &Project, card: &Card) -> Option<status::State> {
+    if card.is_over() || project.agent(card.worker)?.busy {
+        return None;
+    }
+    let state = status::of_card(project, card);
+    state.is_problem().then_some(state)
 }
 
 /// A task as a result. `elsewhere` names its project when it is not the
@@ -634,13 +663,15 @@ fn actions(app: &App, out: &mut Vec<Item>) {
             boost: 0,
         });
     };
-    add(
-        Act::NewProject,
-        Icon::Plus,
-        "New project",
-        Some("N"),
-        "Start",
-    );
+    if !app.is_demo() {
+        add(
+            Act::NewProject,
+            Icon::Plus,
+            "New project",
+            Some("N"),
+            "Start",
+        );
+    }
     if has_project {
         let state = &app.state;
         add(
@@ -667,13 +698,16 @@ fn actions(app: &App, out: &mut Vec<Item>) {
         let (map, chat, list) = (state.show_map, state.chat_open, state.sidebar_open);
         let flip = |on: bool, what: &str| format!("{} {what}", if on { "Hide" } else { "Show" });
         add(Act::Map, Icon::Map, &flip(map, "the map"), None, "Switch");
-        add(
-            Act::Fit,
-            Icon::Fit,
-            "Fit all boards in the window",
-            None,
-            "Fit",
-        );
+        // Fit uses measurements taken while laying out the boards.
+        if app.settings.is_none() && app.form.is_none() && app.page == crate::Page::Board {
+            add(
+                Act::Fit,
+                Icon::Fit,
+                "Fit all boards in the window",
+                None,
+                "Fit",
+            );
+        }
         add(
             Act::Chat,
             Icon::PanelRight,
@@ -689,13 +723,15 @@ fn actions(app: &App, out: &mut Vec<Item>) {
             "Switch",
         );
     }
-    add(
-        Act::Refresh,
-        Icon::Refresh,
-        "Refresh: read GitHub again",
-        None,
-        "Refresh",
-    );
+    if !app.is_demo() {
+        add(
+            Act::Refresh,
+            Icon::Refresh,
+            "Refresh: read GitHub again",
+            None,
+            "Refresh",
+        );
+    }
     add(
         Act::Keys,
         Icon::Search,
@@ -742,13 +778,17 @@ pub fn messages(app: &App, go: Go) -> Vec<Message> {
         }
         Go::Agent(key, id) => {
             if enter(key, &mut out) {
-                out.push(Message::OpenAgent(id));
+                let agent = app.state.projects.iter().find(|p| p.key == key).and_then(|p| p.agent(id));
+                if agent.is_some_and(|a| matches!(a.role, Role::Worker { .. })) {
+                    out.push(Message::SelectAgent(id));
+                } else {
+                    out.push(Message::OpenAgent(id));
+                }
             }
         }
-        Go::Chat(key, id, thread) => {
-            if enter(key, &mut out) {
-                out.push(Message::SelectAgent(id));
-                out.extend(thread.map(Message::OpenThread));
+        Go::Question(key, id) => {
+            if let Some(index) = app.state.projects.iter().position(|p| p.key == key) {
+                out.push(Message::OpenQuestion(index, id));
             }
         }
         Go::Retry(key, id) => {
@@ -762,7 +802,16 @@ pub fn messages(app: &App, go: Go) -> Vec<Message> {
             }
             out.push(Message::SettingsPage(page));
         }
-        Go::Do(act) => out.push(match act {
+        Go::Do(act) => {
+            if matches!(act, Act::Map | Act::Chat | Act::Sidebar)
+                && let Some(project) = app.project()
+            {
+                enter(project.key, &mut out);
+                if act == Act::Map && app.page != crate::Page::Board {
+                    out.push(Message::ShowPage(crate::Page::Board));
+                }
+            }
+            out.push(match act {
             Act::Next => Message::Shortcut(Shortcut::Next),
             Act::NewProject => Message::Shortcut(Shortcut::NewProject),
             Act::Settings => Message::OpenSettings,
@@ -774,12 +823,20 @@ pub fn messages(app: &App, go: Go) -> Vec<Message> {
             Act::Chat => Message::TogglePane(Side::Right),
             Act::Sidebar => Message::TogglePane(Side::Left),
             Act::Keys => Message::Help,
-        }),
+            });
+        }
     }
     out
 }
 
 impl App {
+    pub(crate) fn refresh_palette(&mut self) {
+        if self.palette.rows().any(|(_, item)| !item.go.available(self)) {
+            self.palette.items = items(self);
+            self.palette.filter();
+        }
+    }
+
     /// Ctrl+K: opens the palette over whatever is on screen, or closes it.
     pub(crate) fn toggle_palette(&mut self) -> Task<Message> {
         if self.palette.open {
@@ -797,15 +854,21 @@ impl App {
     }
 
     pub(crate) fn palette_update(&mut self, msg: Msg) -> Task<Message> {
+        if !self.palette.open {
+            return Task::none();
+        }
         match msg {
             Msg::Query(query) => self.palette.search(query),
             Msg::Move(by) => self.palette.step(by),
             Msg::Pick(at) => self.palette.pick(at),
             Msg::Close => self.palette.close(),
-            Msg::Run(at) => {
-                let Some(go) = self.palette.chosen(at) else {
+            Msg::Run(clicked) => {
+                let Some(go) = clicked.or_else(|| self.palette.chosen(None)) else {
                     return Task::none();
                 };
+                if !go.available(self) {
+                    return Task::none();
+                }
                 self.palette.close();
                 return self.go(go);
             }
@@ -892,8 +955,8 @@ fn title<'a>(query: &str, words: &'a str) -> Element<'a, Message> {
 fn result<'a>(palette: &'a Palette, at: usize, item: &'a Item) -> Element<'a, Message> {
     let picked = at == palette.picked;
     let mark = container(icon(item.icon, icon_size::MD, item.tint))
-        .center_x(28)
-        .center_y(28)
+        .center_x(sp::S28)
+        .center_y(sp::S28)
         .style(wash(item.tint, 0.14, radius::SM));
     let words = row![
         title(&palette.query, &item.title),
@@ -930,7 +993,7 @@ fn result<'a>(palette: &'a Palette, at: usize, item: &'a Item) -> Element<'a, Me
             .width(Fill)
             .padding([sp::S8, sp::S12])
             .style(nav(picked))
-            .on_press(Message::Palette(Msg::Run(Some(at)))),
+            .on_press(Message::Palette(Msg::Run(Some(item.go)))),
     )
     .on_enter(Message::Palette(Msg::Pick(at)))
     .into()
@@ -1144,7 +1207,7 @@ mod tests {
 
     #[test]
     fn next_goes_on_from_the_last_and_wraps() {
-        let all = [Go::Card(1, 10), Go::Chat(1, 5, None), Go::Card(2, 3)];
+        let all = [Go::Card(1, 10), Go::Question(1, 5), Go::Card(2, 3)];
         // First press: the first thing in the open project.
         assert_eq!(next(&all, None, Some(2)), Some(2));
         assert_eq!(next(&all, None, Some(1)), Some(0));
