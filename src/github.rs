@@ -49,13 +49,32 @@ async fn finish(program: &str, mut command: Command, args: &[&str]) -> Result<St
 ///
 /// A new folder is then seeded with `seed` (repo-relative build folders, see
 /// `seed.rs`). That is bounded by a timeout and never makes this fail.
+///
+/// `start`: a newer commit of the default branch that the base was only
+/// behind (see `base.rs`); the branch starts there.
 pub async fn add_worktree(
     repo: PathBuf,
     worktree: PathBuf,
     branch: String,
     seed: crate::seed::Job,
+    start: Option<String>,
 ) -> Result<(), String> {
     if worktree.exists() {
+        if let Some(target) = start {
+            // A saved folder may contain work or even belong to another repo.
+            let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            let head = run_git(&worktree, &["symbolic-ref", "HEAD"]).await?;
+            if head.trim() != format!("refs/heads/{branch}")
+                || run_git(&worktree, &common).await? != run_git(&repo, &common).await?
+                || !run_git(&worktree, &["rev-parse", "--show-prefix"])
+                    .await?
+                    .trim()
+                    .is_empty()
+            {
+                return Err("The saved folder belongs to a different branch or repo.".into());
+            }
+            fast_forward(&worktree, &target).await?;
+        }
         return Ok(());
     }
     if let Some(parent) = worktree.parent() {
@@ -69,19 +88,28 @@ pub async fn add_worktree(
     // main folder and true here, so the files are written only after the
     // helper has read the config from inside the new folder.
     // New branch first; if the branch already exists, check it out instead.
-    let args = ["worktree", "add", "--no-checkout", "-b", &branch, &path];
-    if let Err(first) = run_git(&repo, &args).await {
+    let mut args = vec!["worktree", "add", "--no-checkout", "-b", &branch, &path];
+    args.extend(start.as_deref());
+    let existing = if let Err(first) = run_git(&repo, &args).await {
         let args = ["worktree", "add", "--no-checkout", &path, &branch];
         run_git(&repo, &args)
             .await
             .map_err(|second| format!("{first}\n{second}"))?;
-    }
+        true
+    } else {
+        false
+    };
+    // Only populate the newly created empty folder. Never reset an existing
+    // branch to the fetched commit: it could have moved during the check.
     if let Err(error) = run_git(&worktree, &["reset", "--hard", "-q"]).await {
         let kept = discard_new_worktree(&repo, &worktree).await;
         return Err(match kept {
             Some(line) => format!("{error}\n{line}"),
             None => error,
         });
+    }
+    if existing && let Some(target) = start {
+        fast_forward(&worktree, &target).await?;
     }
     // The worker starts now; the copy runs on its own, in the background.
     if seed.managed && crate::managed_seed::allowed(&repo) {
@@ -92,6 +120,30 @@ pub async fn add_worktree(
         let active = crate::seed::register(&worktree);
         tokio::spawn(seed_new_folder(repo, worktree, seed, active));
     }
+    Ok(())
+}
+
+/// A late edit or a newly diverged branch must survive the update.
+async fn fast_forward(worktree: &Path, target: &str) -> Result<(), String> {
+    if !run_git(worktree, &["status", "--porcelain"])
+        .await?
+        .is_empty()
+    {
+        return Err(
+            "The worker folder changed while the task was starting. Its changes were kept.".into(),
+        );
+    }
+    run_git(
+        worktree,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            target,
+        ],
+    )
+    .await?;
     Ok(())
 }
 

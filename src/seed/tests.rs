@@ -526,12 +526,19 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
             && !before.lines().any(|l| l.contains("Compiling seedprobe")),
         "the seed must make the unedited crate Fresh:\n{before}"
     );
-    // Edit a source file in the new folder (a different length, a new time).
+    // Make the edit strictly newer than Cargo's copied fingerprint, even
+    // when both writes fall in the same filesystem timestamp tick.
     fs::write(
         tree.0.join("src/main.rs"),
         "fn main() { println!(\"edited in the new folder\"); }\n",
     )
     .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(tree.0.join("src/main.rs"))
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(3))
+        .unwrap();
     let log = cargo(&tree.0, &["build", "-v"]);
     assert!(
         log.lines().any(|l| l.contains("Compiling seedprobe")),
@@ -1046,6 +1053,7 @@ fn measure_worker_start_by_hand() {
             worktree.clone(),
             format!("measure-start-{tag}-{}", job.folders.len()),
             job,
+            None,
         ));
         eprintln!(
             "MEASURE {label}: add_worktree {:?} in {:?}",

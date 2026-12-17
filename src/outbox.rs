@@ -164,6 +164,7 @@ impl crate::App {
                         card.worktree.clone(),
                         card.branch.clone(),
                         crate::seed::Job::for_repo(repo, project.full_access),
+                        None,
                     ),
                     move |result| crate::Message::Worktree(pi, id, result),
                 ));

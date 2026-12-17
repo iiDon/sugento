@@ -137,6 +137,7 @@ fn check_worktree(args: &[String]) -> Option<i32> {
                 worktree.clone(),
                 branch.clone(),
                 Default::default(),
+                None,
             ))
         });
     let mut code = 0;

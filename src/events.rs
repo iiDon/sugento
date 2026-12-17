@@ -26,6 +26,11 @@ pub enum Event {
         issue: u64,
         reason: String,
     },
+    /// A queued task that was not started yet, and is tried again by itself.
+    Waits {
+        issue: u64,
+        reason: String,
+    },
     Paused {
         worker: String,
     },
@@ -45,6 +50,9 @@ impl Event {
             Event::Blocked { issue, reason } => format!(
                 "Queued task #{issue} is blocked: {reason}. Queue it again to change what it comes after."
             ),
+            Event::Waits { issue, reason } => {
+                format!("Queued task #{issue} was not started: {reason}.")
+            }
             Event::Paused { worker } => format!("{worker} is paused by a usage limit"),
             Event::Resumed { worker } => format!("{worker} resumed after a usage limit"),
         }

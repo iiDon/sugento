@@ -34,11 +34,21 @@ pub struct Item {
     pub cancelled: bool,
     /// Why it is blocked, as the lead was last told.
     pub told: String,
+    /// Why it was not started at its last try, such as a base behind main.
+    /// It is tried again after `RECHECK`; this never uses up an attempt.
+    pub held: String,
+    /// When it was held, in Unix seconds.
+    pub held_at: u64,
 }
 
 impl Item {
     pub fn waiting(&self) -> bool {
         self.card.is_none() && !self.merged && !self.cancelled
+    }
+
+    /// Held back at `now`: not tried again yet.
+    fn held_at(&self, now: u64) -> bool {
+        !self.held.is_empty() && self.held_at <= now && now < self.held_at.saturating_add(RECHECK)
     }
 
     /// It failed too often, so nothing but the user may try it again.
@@ -62,6 +72,9 @@ impl Item {
 
 /// How many failed attempts open the breaker.
 pub const MAX_FAILURES: u32 = 3;
+
+/// How long a held task waits before it is tried again, in seconds.
+pub const RECHECK: u64 = 120;
 
 /// Why an attempt failed when the app closed during its turn.
 pub const RESTART: &str = "its turn was cut when the app closed";
@@ -328,6 +341,11 @@ pub fn next_to_start(
 
 /// `next_to_start` for a project as it is now.
 pub fn ready(project: &Project) -> Vec<Item> {
+    ready_at(project, crate::model::now())
+}
+
+/// `ready` at the time `now`: a held task waits out its `RECHECK`.
+fn ready_at(project: &Project, now: u64) -> Vec<Item> {
     let running: Vec<Running> = project
         .cards
         .iter()
@@ -343,12 +361,13 @@ pub fn ready(project: &Project) -> Vec<Item> {
                 .unwrap_or_default(),
         })
         .collect();
-    next_to_start(
-        &project.queue,
-        &running,
-        &merged_issues(project),
-        &slots(project),
-    )
+    let queue: Vec<Item> = project
+        .queue
+        .iter()
+        .filter(|item| !item.held_at(now))
+        .cloned()
+        .collect();
+    next_to_start(&queue, &running, &merged_issues(project), &slots(project))
 }
 
 fn merged_issues(project: &Project) -> Vec<(usize, u64)> {
@@ -517,6 +536,24 @@ pub fn started(project: &mut Project, repo: usize, issue: u64, card: u64) {
     for item in &mut project.queue {
         if item.repo == repo && item.issue == issue {
             item.card = Some(card);
+            item.held.clear();
+            item.held_at = 0;
+        }
+    }
+}
+
+/// The waiting task for this issue was not started, for the reason `why`. It
+/// is tried again after `RECHECK`. No attempt is used and no breaker opens.
+pub fn hold(project: &mut Project, repo: usize, issue: u64, why: &str, now: u64) {
+    for item in &mut project.queue {
+        if item.repo == repo && item.issue == issue && item.waiting() {
+            // Changing commit counts update the panel without notifying the
+            // lead again during the same wait.
+            if !item.held.is_empty() && item.told == item.held {
+                item.told = why.trim().to_owned();
+            }
+            item.held = why.trim().to_owned();
+            item.held_at = now;
         }
     }
 }
@@ -591,6 +628,9 @@ pub fn blocked(project: &Project, item: &Item) -> Option<String> {
     }
     if project.lead_of(item.repo).is_none() {
         return Some("its repo has no team lead".to_owned());
+    }
+    if !item.held.is_empty() {
+        return Some(item.held.clone());
     }
     let merged = merged_issues(project);
     why(
@@ -668,9 +708,11 @@ pub fn report_blocked(project: &mut Project) {
         }
         let (repo, issue) = (item.repo, item.issue);
         if !reason.is_empty() {
-            let event = Event::Blocked {
-                issue,
-                reason: reason.clone(),
+            let reason = reason.clone();
+            let event = if reason == item.held {
+                Event::Waits { issue, reason }
+            } else {
+                Event::Blocked { issue, reason }
             };
             events::tell_lead(project, repo, &event);
         }
@@ -917,6 +959,39 @@ mod tests {
         assert!(item.waiting());
         assert_eq!(item.failed, 0);
         assert!(item.last_failure.is_empty());
+        assert!(item.held.is_empty());
+    }
+
+    #[test]
+    fn a_held_task_uses_no_attempt_and_waits_before_it_is_tried_again() {
+        let mut project = bare();
+        add(&mut project, item(1, &[], &[])).unwrap();
+        let why = "its base `main` is 2 commits behind origin/main";
+        hold(&mut project, 0, 1, why, 1_000);
+        let held = &project.queue[0];
+        assert_eq!((held.failed, held.waiting()), (0, true));
+        assert!(ready_at(&project, 1_000 + RECHECK - 1).is_empty());
+        assert_eq!(issues(ready_at(&project, 1_000 + RECHECK)), [1]);
+        // The queue says why, and the lead hears it once.
+        assert_eq!(reason(&project, 0).unwrap(), why);
+        let mail = heard(&mut project);
+        assert_eq!(mail.len(), 1);
+        assert!(mail[0].contains(&format!("#1 was not started: {why}.")));
+        hold(&mut project, 0, 1, "now three commits behind", 1_120);
+        assert_eq!(heard(&mut project).len(), 1);
+        assert_eq!(
+            reason(&project, 0).as_deref(),
+            Some("now three commits behind")
+        );
+        // An up-to-date base starts it, and the reason is gone.
+        started(&mut project, 0, 1, 42);
+        assert!(project.queue[0].held.is_empty());
+        assert_eq!(project.queue[0].failed, 0);
+        // A cancelled task is never held, so never tried again.
+        project.queue[0].card = None;
+        project.queue[0].cancelled = true;
+        hold(&mut project, 0, 1, why, 2_000);
+        assert!(project.queue[0].held.is_empty());
     }
 
     /// A project whose queued task #7 a worker has now. Returns its card.
