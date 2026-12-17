@@ -4,6 +4,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::card_tools;
 use crate::model::{self, State};
@@ -144,6 +145,8 @@ pub(crate) struct TestFolder(pub(crate) PathBuf);
 #[cfg(test)]
 impl Drop for TestFolder {
     fn drop(&mut self) {
+        // A save still on its way would make the folder again.
+        WRITER.flush(Some(&self.0.join("state.json")), LOAD_WAIT);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -227,17 +230,222 @@ fn file() -> Option<PathBuf> {
 /// Saving then does nothing for the rest of this run, so the file stays.
 static BLOCKED: AtomicBool = AtomicBool::new(false);
 
+/// One backup for each start of the app.
+static BACKED_UP: AtomicBool = AtomicBool::new(false);
+
+/// The one writer of `state.json` (#525).
+static WRITER: Writer = Writer::new(Duration::from_secs(1));
+
+/// How long Quit waits for the last save. A busy disk once took 22 s for one
+/// write; longer than this and the user would think the app hangs.
+const QUIT_WAIT: Duration = Duration::from_secs(15);
+
+/// How long a load waits for a save of the same file that is still going.
+const LOAD_WAIT: Duration = Duration::from_secs(30);
+
 pub fn load() -> State {
     file()
-        .map(|path| load_from(&path, &BLOCKED, keep_bad_copy))
+        .map(|path| {
+            // A save still on its way is read back, not an older file.
+            WRITER.flush(Some(&path), LOAD_WAIT);
+            load_from(&path, &BLOCKED, keep_bad_copy)
+        })
         .unwrap_or_default()
 }
 
-/// Says whether the data reached the disk.
+/// Makes the JSON text here and hands it to the writer thread: the UI thread
+/// never waits for the disk (#525). False when nothing will be saved, or
+/// when the last write failed (the writer keeps trying).
 pub fn save(state: &State) -> bool {
-    // One backup for each start of the app.
-    static BACKED_UP: AtomicBool = AtomicBool::new(false);
-    file().is_some_and(|path| save_to(&path, state, &BLOCKED, &BACKED_UP))
+    if BLOCKED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some(path) = file() else {
+        return false;
+    };
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let started = *STARTED
+        .get_or_init(|| WRITER.start(|path, text| save_text(path, text, &BLOCKED, &BACKED_UP)));
+    if !started {
+        // No thread could be made: write here, as before.
+        return save_to(&path, state, &BLOCKED, &BACKED_UP);
+    }
+    // The text costs the same as a deep copy of the data (see `perf_tests`),
+    // and a replaced text is cheap to free, so it is made here.
+    let text = match serde_json::to_vec(state) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("Could not save {}: {error}", path.display());
+            return false;
+        }
+    };
+    WRITER.put(path, text);
+    !WRITER.failing()
+}
+
+/// The old way: writes on the calling thread (for `perf_tests`).
+#[cfg(test)]
+pub(crate) fn save_here(state: &State) -> bool {
+    file().is_some_and(|path| save_to(&path, state, &BLOCKED, &AtomicBool::new(true)))
+}
+
+/// True while the newest data could not be written; the writer tries again.
+pub fn save_failing() -> bool {
+    WRITER.failing()
+}
+
+/// On Quit: waits until the last save is on the disk, at most `QUIT_WAIT`.
+/// Says whether everything was written.
+pub fn finish() -> bool {
+    let done = WRITER.flush(None, QUIT_WAIT);
+    if !done {
+        eprintln!("The last save did not reach the disk in {QUIT_WAIT:?}.");
+        log_exit("quit: the last save did not finish");
+    }
+    done
+}
+
+/// Writes saves on its own thread. Only the newest data for a file waits:
+/// an older one is dropped when a newer one comes, so saves never go out of
+/// order and a slow disk never builds a queue. A failed write is tried
+/// again, after a wait that doubles each time (up to 32 times `retry`),
+/// unless something waits in `flush`.
+struct Writer {
+    queue: Mutex<Queue>,
+    /// Told when data comes, a write ends or a flush starts.
+    changed: std::sync::Condvar,
+    /// The last write failed. Read without the lock, on every tick.
+    failing: AtomicBool,
+    retry: Duration,
+}
+
+struct Queue {
+    /// The newest data not yet written, for each file.
+    pending: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    /// The file being written now.
+    writing: Option<PathBuf>,
+    /// Failed writes in a row, and when the last one failed.
+    failures: u32,
+    failed_at: Option<Instant>,
+    /// Calls waiting in `flush`: while there are any, a failed write is
+    /// tried again after `retry`, not the longer wait.
+    flushing: u32,
+}
+
+impl Writer {
+    const fn new(retry: Duration) -> Self {
+        Self {
+            queue: Mutex::new(Queue {
+                pending: std::collections::BTreeMap::new(),
+                writing: None,
+                failures: 0,
+                failed_at: None,
+                flushing: 0,
+            }),
+            changed: std::sync::Condvar::new(),
+            failing: AtomicBool::new(false),
+            retry,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts the thread. False when it could not be made.
+    fn start(&'static self, write: impl Fn(&Path, &[u8]) -> bool + Send + 'static) -> bool {
+        std::thread::Builder::new()
+            .name("state-writer".into())
+            .spawn(move || self.run(write))
+            .is_ok()
+    }
+
+    fn put(&self, path: PathBuf, text: Vec<u8>) {
+        // An older text that was never written is dropped.
+        self.lock().pending.insert(path, text);
+        self.changed.notify_all();
+    }
+
+    fn failing(&self) -> bool {
+        self.failing.load(Ordering::SeqCst)
+    }
+
+    fn run(&self, write: impl Fn(&Path, &[u8]) -> bool) {
+        let mut queue = self.lock();
+        loop {
+            if let Some(at) = queue.failed_at {
+                let doubled = self
+                    .retry
+                    .saturating_mul(1u32 << (queue.failures.clamp(1, 6) - 1));
+                loop {
+                    let wait = if queue.flushing > 0 {
+                        self.retry
+                    } else {
+                        doubled
+                    };
+                    let left = wait.saturating_sub(at.elapsed());
+                    if left.is_zero() {
+                        break;
+                    }
+                    queue = self
+                        .changed
+                        .wait_timeout(queue, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+            let Some((path, text)) = queue.pending.pop_first() else {
+                queue = self
+                    .changed
+                    .wait_while(queue, |queue| queue.pending.is_empty())
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            queue.writing = Some(path.clone());
+            drop(queue);
+            // A panic in a write must not end the thread: later saves would
+            // then wait for ever.
+            let written =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&path, &text)))
+                    .unwrap_or(false);
+            queue = self.lock();
+            queue.writing = None;
+            if written {
+                queue.failures = 0;
+                queue.failed_at = None;
+            } else {
+                queue.failures = queue.failures.saturating_add(1);
+                queue.failed_at = Some(Instant::now());
+                // Kept for the next try, unless newer data came meanwhile.
+                queue.pending.entry(path).or_insert(text);
+            }
+            self.failing.store(!written, Ordering::SeqCst);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits until the data for `path` (all files when `None`) is written,
+    /// at most `timeout`. Says whether it was.
+    fn flush(&self, path: Option<&Path>, timeout: Duration) -> bool {
+        let busy = |queue: &Queue| match path {
+            Some(path) => {
+                queue.pending.contains_key(path) || queue.writing.as_deref() == Some(path)
+            }
+            None => !queue.pending.is_empty() || queue.writing.is_some(),
+        };
+        let mut queue = self.lock();
+        if !busy(&queue) {
+            return true;
+        }
+        queue.flushing += 1;
+        self.changed.notify_all();
+        let (mut queue, _) = self
+            .changed
+            .wait_timeout_while(queue, timeout, |queue| busy(queue))
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.flushing -= 1;
+        !busy(&queue)
+    }
 }
 
 /// Reads the data. A file that is there but cannot be read is copied aside
@@ -298,6 +506,18 @@ fn keep_bad_copy(path: &Path) -> bool {
 }
 
 fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicBool) -> bool {
+    match serde_json::to_vec(state) {
+        Ok(text) => save_text(path, &text, blocked, backed_up),
+        Err(error) => {
+            eprintln!("Could not save {}: {error}", path.display());
+            false
+        }
+    }
+}
+
+/// Backs up the old file once per start, then writes `text` (#525: on the
+/// writer thread).
+fn save_text(path: &Path, text: &[u8], blocked: &AtomicBool, backed_up: &AtomicBool) -> bool {
     if blocked.load(Ordering::SeqCst) {
         return false;
     }
@@ -311,22 +531,44 @@ fn save_to(path: &Path, state: &State, blocked: &AtomicBool, backed_up: &AtomicB
             Err(error) => eprintln!("Could not back up {}: {error}", path.display()),
         }
     }
-    let written = write(path, state);
+    let written = write(path, text);
     if let Err(error) = &written {
         eprintln!("Could not save {}: {error}", path.display());
     }
     written.is_ok()
 }
 
-fn write(path: &Path, state: &State) -> std::io::Result<()> {
-    let text = serde_json::to_string(state)?;
+fn write(path: &Path, text: &[u8]) -> std::io::Result<()> {
     // One write at a time: two would share the second file.
     static WRITING: Mutex<()> = Mutex::new(());
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     // Write to a second file first, so a crash never leaves half a file.
     let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, text)?;
-    rename(&temporary, path)
+    write_synced(&temporary, text)?;
+    rename(&temporary, path)?;
+    sync_folder(path);
+    Ok(())
+}
+
+/// Writes a file and waits until the disk has it, so the rename after it
+/// can never point at a file whose bytes are not stored yet.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// On Unix a rename is only kept after a crash once the folder is synced.
+/// Windows has no such step. A failure here is not a failed save.
+fn sync_folder(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(folder) = std::fs::File::open(parent)
+    {
+        let _ = folder.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Copies the file to `state.json.bak`. A file that does not load as a `State`
@@ -343,7 +585,7 @@ fn back_up(path: &Path) -> std::io::Result<()> {
     }
     // A copy that fails halfway must not damage the older backup.
     let temporary = path.with_extension("json.bak.tmp");
-    std::fs::write(&temporary, bytes)?;
+    write_synced(&temporary, &bytes)?;
     rename(&temporary, &path.with_extension("json.bak"))
 }
 
@@ -820,6 +1062,211 @@ mod tests {
         assert!(backed_up.load(Ordering::SeqCst));
         assert!(folder.join("state.json.bak").exists());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A writer of its own, so a test never waits for another test's saves.
+    fn own_writer(
+        retry: Duration,
+        write: impl Fn(&Path, &[u8]) -> bool + Send + 'static,
+    ) -> &'static Writer {
+        let writer: &'static Writer = Box::leak(Box::new(Writer::new(retry)));
+        assert!(writer.start(write));
+        writer
+    }
+
+    /// Data told apart by its zoom value.
+    fn marked_state(mark: f32) -> State {
+        State {
+            scale: mark,
+            ..State::default()
+        }
+    }
+
+    /// The text of `marked_state`.
+    fn marked(mark: f32) -> Vec<u8> {
+        serde_json::to_vec(&marked_state(mark)).unwrap()
+    }
+
+    fn mark_of(text: &[u8]) -> f32 {
+        serde_json::from_slice::<State>(text).unwrap().scale
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn saves_that_queue_up_while_one_is_written_are_written_once_newest_only() {
+        let (gate, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let written = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = written.clone();
+        let writer = own_writer(Duration::from_millis(10), move |_, text| {
+            let mark = mark_of(text);
+            seen.lock().unwrap().push(mark);
+            // The first write is slow until the test lets it end.
+            if mark == 1.0 {
+                wait.lock().unwrap().recv().unwrap();
+            }
+            true
+        });
+        let path = PathBuf::from("coalesce").join("state.json");
+        writer.put(path.clone(), marked(1.0));
+        // Wait until the first write has started.
+        let started = Instant::now();
+        while written.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < LONG, "the writer never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for mark in 2..=5 {
+            writer.put(path.clone(), marked(mark as f32));
+        }
+        gate.send(()).unwrap();
+        assert!(writer.flush(None, LONG));
+        assert_eq!(*written.lock().unwrap(), [1.0, 5.0]);
+    }
+
+    #[test]
+    fn a_reader_never_sees_half_a_file() {
+        let folder = temp_folder("atomic");
+        let path = folder.join("state.json");
+        let mut big = crate::demo::state();
+        let copy = big.projects[0].clone();
+        big.projects.extend(std::iter::repeat_n(copy, 20));
+        save_once(&path, &big);
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (path, done) = (path.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0;
+                while !done.load(Ordering::SeqCst) {
+                    // A read can be refused while the file is replaced
+                    // (Windows); a read that works must be whole.
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        serde_json::from_slice::<State>(&bytes).expect("a whole file");
+                        reads += 1;
+                    }
+                }
+                reads
+            })
+        };
+        let writer = own_writer(Duration::from_millis(10), |path, text| {
+            write(path, text).is_ok()
+        });
+        for mark in 0..30 {
+            big.scale = mark as f32;
+            writer.put(path.clone(), serde_json::to_vec(&big).unwrap());
+            assert!(writer.flush(Some(&path), LONG));
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(reader.join().unwrap() > 0, "the reader read the file");
+        assert_eq!(load(&path).scale, 29.0);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn quit_waits_for_the_last_save_and_gives_up_after_the_wait() {
+        let folder = temp_folder("quit");
+        let path = folder.join("state.json");
+        let writer = own_writer(Duration::from_millis(10), |path, text| {
+            // A busy disk.
+            std::thread::sleep(Duration::from_millis(if mark_of(text) == 9.0 {
+                2000
+            } else {
+                200
+            }));
+            write(path, text).is_ok()
+        });
+        writer.put(path.clone(), marked(2.0));
+        assert!(writer.flush(None, LONG), "the last save is waited for");
+        assert_eq!(load(&path).scale, 2.0);
+        // A write longer than the wait: the quit is not held for ever.
+        writer.put(path.clone(), marked(9.0));
+        let started = Instant::now();
+        assert!(!writer.flush(None, Duration::from_millis(100)));
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert!(writer.flush(None, LONG));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_and_tried_again() {
+        let fixed = std::sync::Arc::new(AtomicBool::new(false));
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (ok, count) = (fixed.clone(), tries.clone());
+        let writer = own_writer(Duration::from_millis(20), move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            ok.load(Ordering::SeqCst)
+        });
+        let path = PathBuf::from("fails").join("state.json");
+        writer.put(path.clone(), marked(1.0));
+        let started = Instant::now();
+        while tries.load(Ordering::SeqCst) < 3 {
+            assert!(started.elapsed() < LONG, "the write is not tried again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(writer.failing());
+        assert!(!writer.flush(None, Duration::from_millis(50)));
+        // A newer save while it fails replaces the one that waits.
+        writer.put(path.clone(), marked(2.0));
+        fixed.store(true, Ordering::SeqCst);
+        assert!(writer.flush(None, LONG));
+        assert!(!writer.failing());
+        assert!(writer.lock().pending.is_empty());
+    }
+
+    #[test]
+    fn a_panicking_write_does_not_stop_the_writer() {
+        let writer = own_writer(Duration::from_millis(10), |_, text| {
+            assert!(mark_of(text) != 1.0, "a write that panics");
+            true
+        });
+        writer.put(PathBuf::from("panics").join("state.json"), marked(1.0));
+        let started = Instant::now();
+        while !writer.failing() {
+            assert!(started.elapsed() < LONG);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        writer.put(PathBuf::from("panics").join("state.json"), marked(2.0));
+        assert!(writer.flush(None, LONG));
+        assert!(!writer.failing());
+    }
+
+    #[test]
+    fn old_data_saved_in_the_background_loads_again() {
+        let folder = temp_folder("old-through-writer");
+        let path = folder.join("state.json");
+        std::fs::write(&path, include_str!("testdata/state-0.10.13.json")).unwrap();
+        let old = load(&path);
+        assert_eq!(old.projects[0].name, "shop");
+        let writer = own_writer(Duration::from_millis(10), |path, text| {
+            save_text(path, text, &AtomicBool::new(false), &AtomicBool::new(false))
+        });
+        writer.put(path.clone(), serde_json::to_vec(&old).unwrap());
+        assert!(writer.flush(Some(&path), LONG));
+        let again = load(&path);
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&old).unwrap()
+        );
+        // The file from before the save is the backup.
+        let backup: State =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("state.json.bak")).unwrap())
+                .unwrap();
+        assert_eq!(backup.projects[0].name, "shop");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The app's own path: `save` returns at once, `load` and `finish` read
+    /// back what it handed over.
+    #[test]
+    fn save_hands_over_and_load_reads_it_back() {
+        let _app = crate::tests::test_app();
+        let path = file().unwrap();
+        assert!(save(&marked_state(1.5)));
+        assert!(finish());
+        let raw: State = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw.scale, 1.5);
+        assert!(save(&marked_state(1.25)));
+        assert_eq!(super::load().scale, 1.25);
     }
 
     #[test]
