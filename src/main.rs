@@ -76,6 +76,7 @@ mod update;
 mod usage;
 #[cfg(test)]
 mod volume_tests;
+mod window_size;
 mod words;
 
 use std::collections::{BTreeMap, HashMap};
@@ -283,9 +284,6 @@ fn tint_title_bar(window: &dyn iced::window::Window) {
         }
     }
 }
-
-#[cfg(not(windows))]
-fn tint_title_bar(_window: &dyn iced::window::Window) {}
 
 /// The board view's resting place: the boards in the window, the empty
 /// room out of sight.
@@ -509,21 +507,28 @@ fn main() -> iced::Result {
     }
     // The window is drawn from this thread; safe_git checks it in debug builds.
     safe_git::mark_ui_thread();
+    #[cfg(windows)]
+    window_size::windows::watch_creation();
     let result = iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
         .subscription(App::subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(1480.0, 880.0),
+            size: window_size::START,
             // Closing goes through `Message::Quit`, which stops the agents.
             exit_on_close_request: false,
-            min_size: Some(iced::Size::new(1100.0, 640.0)),
+            min_size: Some(window_size::MIN),
+            // Fit the outer frame to the work area before showing it.
+            visible: !cfg!(windows),
+            max_size: Some(window_size::largest(1.0)),
             icon: iced::window::icon::from_rgba(ICON.to_vec(), 64, 64).ok(),
             ..iced::window::Settings::default()
         })
         .antialiasing(true)
         .scale_factor(App::scale)
         .run();
+    #[cfg(windows)]
+    window_size::windows::stop_watching();
     // iced can also return without either of our explicit exit tasks.
     if _lock.is_some() {
         match &result {
@@ -1788,9 +1793,11 @@ impl App {
         } else {
             recover_task(&app.state)
         };
+        // iced runs the boot task as soon as the main window exists.
+        let fit = window_size::fit(app.scale());
         (
             app,
-            Task::batch([serving, recovered, start, check, origins, half_made]),
+            Task::batch([fit, serving, recovered, start, check, origins, half_made]),
         )
     }
 
@@ -3219,14 +3226,6 @@ impl App {
                             Task::done(Message::Minimized(answer))
                         }
                     }));
-                }
-                if before < 2 && ticks >= 2 {
-                    // Colour the window's title bar like the app.
-                    tasks.push(
-                        iced::window::latest()
-                            .and_then(|id| iced::window::run(id, tint_title_bar))
-                            .map(|()| Message::Frame),
-                    );
                 }
                 let key = Some((
                     self.state.current,
