@@ -885,3 +885,94 @@ pub fn quote_reply(app: &mut App) {
     }
     let _ = app.update(Message::QuoteReply);
 }
+
+/// `--big`: a large, still state for speed checks (`--demo --big`): eight
+/// projects, about 400 cards and full chats, without the demo's motion.
+pub fn big() -> bool {
+    static BIG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BIG.get_or_init(|| std::env::args().any(|arg| arg == "--big"))
+}
+
+/// Grows the demo state to the size `big` describes. Each agent's chat is
+/// as full as the app keeps one (see `Agent::push`).
+pub fn make_big(state: &mut State) {
+    const NAMES: [&str; 8] = [
+        "Acme Store",
+        "Northwind Bank",
+        "Pixel Studio",
+        "Harbor Health",
+        "Juniper Maps",
+        "Orbit Games",
+        "Summit Travel",
+        "Willow School",
+    ];
+    let base = state.projects[0].clone();
+    state.projects = NAMES
+        .iter()
+        .map(|name| {
+            let mut project = base.clone();
+            project.key = crate::model::fresh_key();
+            project.name = (*name).to_owned();
+            let originals = project.cards.clone();
+            while project.cards.len() < 50 {
+                let mut card = originals[project.cards.len() % originals.len()].clone();
+                card.id = project.next();
+                card.title = format!("{} {}", card.title, project.cards.len());
+                project.cards.push(card);
+            }
+            for agent in &mut project.agents {
+                let count = match agent.role {
+                    Role::Chief => 400,
+                    Role::Lead { .. } => 200,
+                    Role::Worker { .. } => 40,
+                };
+                for n in 0..count {
+                    let (who, text) = big_talk(n);
+                    agent.push(who, text);
+                }
+            }
+            project.refresh_cards();
+            sync(&mut project);
+            project
+        })
+        .collect();
+    state.current = Some(0);
+}
+
+/// One message of a long chat: asks, steps, short and long replies.
+fn big_talk(n: usize) -> (Who, String) {
+    match n % 6 {
+        0 => (
+            Who::User,
+            format!(
+                "Can you look at the checkout again? Order {n} still shows the old price after a refresh."
+            ),
+        ),
+        1 => (Who::Tool, format!("Reading web/src/checkout/Cart{n}.tsx")),
+        2 => (Who::Tool, "Running npm test -- checkout".to_owned()),
+        3 => (
+            Who::Agent,
+            format!(
+                "**Found it** (order {n})\n\nThe cart keeps the price it read when the page opened. \
+                 A refresh reads the cached copy, so the new price never shows.\n\n\
+                 - **web**: read the price again when the cart opens\n\
+                 - **api**: send `Cache-Control: no-store` on `/cart`\n\
+                 - **tests**: one for a price that changes while the cart is open\n\n\
+                 ```ts\nconst price = await api.get(`/cart/${{id}}/price`, {{ cache: \"no-store\" }});\n\
+                 setTotal(price.total);\n```\n\n\
+                 I told lead:web and lead:api. Both start now; I will report when the pull requests are up."
+            ),
+        ),
+        4 => (
+            Who::From("lead:web".into()),
+            format!(
+                "Pull request #{} is ready: the cart reads the price again when it opens.",
+                100 + n
+            ),
+        ),
+        _ => (
+            Who::Agent,
+            "Done. The fix is merged and the board is up to date.".to_owned(),
+        ),
+    }
+}

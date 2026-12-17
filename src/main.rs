@@ -40,6 +40,7 @@ mod model;
 mod outbox;
 mod palette;
 mod paste;
+mod perf;
 #[cfg(test)]
 mod perf_tests;
 mod plan_cache;
@@ -462,12 +463,14 @@ fn lock_and_record(folder: Option<PathBuf>) -> Result<Option<lock::Lock>, String
 }
 
 fn main() -> iced::Result {
+    perf::start();
     // The crash watcher is this exe too: it must not open a window.
     #[cfg(windows)]
     if let Some(code) = crash::watcher() {
         std::process::exit(code);
     }
     fix_path();
+    perf::mark("PATH fixed");
     // Reads the user's git settings in the background, so no UI-thread call
     // finds the read still to do (a slow git would freeze the window).
     safe_git::prefetch();
@@ -543,6 +546,7 @@ fn main() -> iced::Result {
     safe_git::mark_ui_thread();
     #[cfg(windows)]
     window_size::windows::watch_creation();
+    perf::mark("window opens");
     let result = iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
@@ -1126,6 +1130,8 @@ pub enum Message {
     ToggleTree,
     /// A screen frame passed while something slides; only redraws.
     Frame,
+    /// One step of the `--demo --big --bench` speed script.
+    Bench(u32),
     /// A filter, grouping or issue on the Plan tab was picked.
     Plan(plan_view::Msg),
     /// Show or fold the older cards of a done column.
@@ -1605,12 +1611,18 @@ pub struct App {
 
 impl App {
     fn boot() -> (Self, Task<Message>) {
-        slow::timed("boot", String::new(), Self::boot_timed)
+        perf::mark("boot starts");
+        let booted = slow::timed("boot", String::new(), Self::boot_timed);
+        perf::mark("boot ends");
+        booted
     }
 
     fn boot_timed() -> (Self, Task<Message>) {
         let demo = std::env::args().any(|arg| arg == "--demo");
         let mut state = if demo { demo::state() } else { store::load() };
+        if demo && demo::big() {
+            demo::make_big(&mut state);
+        }
         metrics::loaded(&mut state.projects);
         // Repos with no record yet are looked at off the UI thread, below.
         let mut unrecorded = if demo {
@@ -1946,6 +1958,10 @@ impl App {
                 let _ = app.update(Message::MoveSearch(words));
             }
         }
+        // `--big --bench` runs the speed script (see `bench`).
+        if demo && demo::big() && std::env::args().any(|arg| arg == "--bench") {
+            start = Task::done(Message::Bench(0));
+        }
         if demo && let Some(words) = argument("--palette") {
             start = app.update(Message::Shortcut(shortcuts::Shortcut::Palette));
             let _ = app.update(Message::Palette(palette::Msg::Query(words)));
@@ -2216,7 +2232,7 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        slow::timed("view", String::new(), || ui::view(self))
+        perf::root(slow::timed("view", String::new(), || ui::view(self)))
     }
 
     fn save(&self) {
@@ -2412,7 +2428,7 @@ impl App {
     /// True while something moves that needs full frame rate: flying cards
     /// and sparks, sliding panes, bars, step ticks, or the demo.
     fn fast_motion(&self) -> bool {
-        self.demo
+        (self.demo && !demo::big())
             || self.ticks < 3
             || self.sliding()
             || !self.pulses.is_empty()
@@ -3647,6 +3663,7 @@ impl App {
                     | Message::MoveHover(_)
                     | Message::Help
                     | Message::Tab(_)
+                    | Message::Bench(_)
             )
         {
             return Task::none();
@@ -3685,7 +3702,8 @@ impl App {
                 if !self.sliding() {
                     self.last_frame = Instant::now();
                 }
-                if self.demo {
+                // `--big` holds still, for speed checks.
+                if self.demo && !demo::big() {
                     if before < BORN_TICK && ticks >= BORN_TICK && !self.born_later.is_empty() {
                         self.state.projects[0].columns = std::mem::take(&mut self.born_later);
                     }
@@ -5467,6 +5485,7 @@ impl App {
                 iced::clipboard::write(running.token_text())
             }
             Message::Outside(call) => self.on_outside(call),
+            Message::Bench(step) => self.bench(step),
             Message::Quit => {
                 let _ = EXIT_REASON.set("event loop ended: window close request");
                 store::log_exit("clean quit");
@@ -7175,6 +7194,133 @@ impl App {
         // messages go into the next turn again.
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             outbox::put_back(agent);
+        }
+    }
+
+    /// One step of the speed script of `--demo --big --bench` with
+    /// `SUGENTO_PERF=1`: it waits, does one thing and prints what it cost.
+    fn bench(&mut self, step: u32) -> Task<Message> {
+        use iced::widget::text_editor::{Action, Edit};
+        let wait = |ms: u64, next: u32| {
+            Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |()| {
+                Message::Bench(next)
+            })
+        };
+        let chief = self.project().and_then(|p| p.chief()).map(|a| a.id);
+        let lead = self.project().and_then(|p| {
+            let mut all = p.agents.iter();
+            all.find(|a| matches!(a.role, Role::Lead { .. }))
+                .map(|a| a.id)
+        });
+        let act = |app: &mut Self, name: &str, message: Message| {
+            perf::action(name);
+            app.update(message)
+        };
+        match step {
+            0 => {
+                perf::report("start");
+                wait(8000, 1)
+            }
+            1 => {
+                perf::report("settling after start (8 s)");
+                wait(10_000, 2)
+            }
+            2 => {
+                perf::report("idle, nothing moving (10 s)");
+                // What one save of this state costs (the demo saves nothing).
+                let start = Instant::now();
+                let text = serde_json::to_string(&self.state).unwrap_or_default();
+                let serialized = start.elapsed();
+                let path = std::env::temp_dir().join("sugento-bench-state.json");
+                let _ = std::fs::write(&path, &text);
+                let _ = std::fs::remove_file(&path);
+                eprintln!(
+                    "PERF save: {} KB, serialize {:.1} ms, serialize and write {:.1} ms",
+                    text.len() / 1024,
+                    serialized.as_secs_f64() * 1000.0,
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+                perf::report("save");
+                let card = self.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
+                let open = card.map_or(Task::none(), |id| {
+                    act(self, "open a card popup", Message::OpenCard(id))
+                });
+                Task::batch([open, wait(2000, 3)])
+            }
+            3 => {
+                perf::report("card popup open (2 s)");
+                let close = act(self, "close the popup", Message::ClosePopup);
+                Task::batch([close, wait(2000, 4)])
+            }
+            4 => {
+                perf::report("popup closed (2 s)");
+                let switch = act(self, "switch project", Message::SelectProject(1));
+                Task::batch([switch, wait(2000, 5)])
+            }
+            5 => {
+                perf::report("other project (2 s)");
+                let back = act(self, "switch project back", Message::SelectProject(0));
+                Task::batch([back, wait(2000, 6)])
+            }
+            6 => {
+                perf::report("first project again (2 s)");
+                let open = act(
+                    self,
+                    "open Ctrl+K",
+                    Message::Shortcut(shortcuts::Shortcut::Palette),
+                );
+                Task::batch([open, wait(2000, 7)])
+            }
+            7 => {
+                perf::report("Ctrl+K open (2 s)");
+                let close = self.update(Message::Shortcut(shortcuts::Shortcut::Palette));
+                // A short chat now, so the next step opens the long one.
+                let short = lead.map_or(Task::none(), |id| {
+                    act(
+                        self,
+                        "close Ctrl+K, open a short chat",
+                        Message::SelectAgent(id),
+                    )
+                });
+                Task::batch([close, short, wait(2000, 8)])
+            }
+            8 => {
+                perf::report("short chat open (2 s)");
+                let open = chief.map_or(Task::none(), |id| {
+                    act(self, "open a long chat", Message::SelectAgent(id))
+                });
+                Task::batch([open, wait(3000, 9)])
+            }
+            9 => {
+                perf::report("long chat open (3 s)");
+                wait(0, 100)
+            }
+            100..200 => {
+                let key = if step % 10 == 9 { ' ' } else { 'a' };
+                let typed = act(self, "type", Message::Edit(Action::Edit(Edit::Insert(key))));
+                let next = if step < 199 {
+                    wait(100, step + 1)
+                } else {
+                    wait(1000, 200)
+                };
+                Task::batch([typed, next])
+            }
+            200 => {
+                perf::typing();
+                perf::report("typing 100 keys, 10 a second, in a long chat (11 s)");
+                wait(5000, 201)
+            }
+            201 => {
+                perf::report("idle with the long chat and typed text (5 s)");
+                // Reduce motion stops the spinners and the working cards'
+                // pulse: nothing on screen moves any more.
+                self.state.reduce_motion = true;
+                wait(10_000, 202)
+            }
+            _ => {
+                perf::report("idle, nothing moves (Reduce motion on, 10 s)");
+                iced::exit()
+            }
         }
     }
 
