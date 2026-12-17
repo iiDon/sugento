@@ -3893,6 +3893,11 @@ fn outcome_badge<'a>(outcome: Outcome) -> El<'a> {
 
 // ----------------------------------------------------------- card popup
 
+/// Keep the existing limits on long messages without splitting a word or emoji.
+fn popup_excerpt(source: &str, limit: usize) -> String {
+    fit::ellipsize(source, |s| s.chars().count() <= limit)
+}
+
 /// One row of the card popup: what it is, its value, and what a click does.
 fn link_row<'a>(
     which: Icon,
@@ -3911,12 +3916,12 @@ fn link_row<'a>(
     if copy {
         // Reserve room for Copy even when a long branch fills the row.
         line = line
-            .push(
-                text(value.clone())
-                    .size(text_size::LABEL)
-                    .color(tint)
-                    .width(Fill),
-            )
+            .push(fit::line(
+                value.clone(),
+                text_size::LABEL,
+                iced::Font::DEFAULT,
+                tint,
+            ))
             .push(
                 button(icon(Icon::Copy, icon_size::XS, MUTED))
                     .padding(sp::CHIP)
@@ -4011,10 +4016,7 @@ fn verdict(
     // What only the state knows comes first: a question, a failure, a stop.
     match state {
         Status::NeedsAnswer { question, .. } => {
-            let mut cut: String = question.chars().take(200).collect();
-            if cut.len() < question.len() {
-                cut.push('…');
-            }
+            let cut = popup_excerpt(question, 200);
             return (format!("The worker asks: {cut}"), Next::Answer);
         }
         Status::Failed(why) | Status::StoppedEarly(why) => {
@@ -4037,8 +4039,8 @@ fn verdict(
                     "It did not answer its reminders. Write to it to wake it.".to_owned()
                 } else {
                     format!(
-                        "It did not answer its reminders. {} acts next. Nothing for you to do.",
-                        words::agent(boss)
+                        "It did not answer its reminders. {}. Nothing for you to do.",
+                        words::acts_next(boss)
                     )
                 },
                 Next::Chat,
@@ -4325,7 +4327,7 @@ fn card_popup<'a>(
         );
     }
     if let Some(entry) = brief {
-        let cut: String = entry.text.chars().take(700).collect();
+        let cut = popup_excerpt(&entry.text, 700);
         body = body.push(
             column![section("THE TASK"), rich(&cut)]
                 .spacing(sp::S8)
@@ -4348,7 +4350,7 @@ fn card_popup<'a>(
             .spacing(sp::S8)
             .padding([0.0, sp::S10]);
         for (who, what) in talk.iter().rev().take(8).rev() {
-            let cut: String = what.chars().take(600).collect();
+            let cut = popup_excerpt(what, 600);
             thread = thread.push(
                 container(
                     column![
@@ -5673,11 +5675,8 @@ fn entry_view(entry: &Entry, limit: usize) -> El<'_> {
     let shown: String = if entry.text.is_empty() {
         let chips: Vec<String> = entry.chips.iter().map(|c| words::chip(c)).collect();
         chips.join(" · ")
-    } else if entry.text.chars().count() > limit {
-        let cut: String = entry.text.chars().take(limit).collect();
-        format!("{cut}…")
     } else {
-        entry.text.clone()
+        popup_excerpt(&entry.text, limit)
     };
     let body = column![
         text(name)
