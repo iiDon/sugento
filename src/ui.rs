@@ -30,8 +30,8 @@ use crate::style::{
     card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::style::{
-    BROWN, CHOSEN_INK, GREY, LIGHT, TEAL, alpha, choice, mark, note_box, shade, switch_knob,
-    switch_track, well,
+    BROWN, CHOSEN_INK, GREY, LIGHT, ON_CHOSEN, TEAL, alpha, choice, mark, note_box, shade,
+    switch_knob, switch_track, well,
 };
 use crate::style::{
     CARD_HOVER, CLAUDE, CONTROL_H, INK, TASK_LINE, TEXT_2, icon_size, radius, semibold, sheet,
@@ -2301,6 +2301,61 @@ fn visible_slot(
     .then_some(slot)
 }
 
+/// The boxes of the items of one column that lie between `top` and
+/// `bottom`: `x` and `width` are the column's, `y` is where its first item
+/// starts. Trails pass under them (#466). A place a card left is only a gap.
+fn item_boxes(
+    app: &App,
+    items: &[(u64, Item)],
+    (x, width): (f32, f32),
+    mut y: f32,
+    (top, bottom): (f32, f32),
+) -> Vec<iced::Rectangle> {
+    let mut boxes = Vec::new();
+    for (id, item) in items {
+        let height = item_height(app, *id, item);
+        let solid = !matches!(item, Item::Gone(..));
+        if solid && height > 0.0 && y < bottom && y + height > top {
+            boxes.push(iced::Rectangle {
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+        y += height + sp::S10;
+    }
+    boxes
+}
+
+/// The boxes of the cards on the shown boards, measured like [`slot_of`].
+fn card_boxes(
+    app: &App,
+    project: &Project,
+    shown: &[usize],
+    lanes: &[columns::Lane<'_>],
+    board_width: f32,
+    lane_h: f32,
+) -> Vec<iced::Rectangle> {
+    let top = 1.0;
+    let lane_top = top + LANE_HEAD + sp::HAIR / z(1.0);
+    let mut boxes = Vec::new();
+    for (place, &repo) in shown.iter().enumerate() {
+        for lane in lanes.iter().filter(|l| !l.folded) {
+            let column = lane.column.id;
+            let x = place as f32 * (board_width + GAP) + 1.0 + lane.x + sp::S12;
+            boxes.extend(item_boxes(
+                app,
+                &lane_items(app, project, repo, column),
+                (x, lane.width - 2.0 * sp::S12),
+                lane_top + sp::S12 - app.lane_offset(Some(repo), column),
+                (lane_top, top + lane_h),
+            ));
+        }
+    }
+    boxes
+}
+
 /// Where a card sits, measured from the top-left corner of the boards. `card`
 /// is its id; `None` means the top place of the column.
 #[allow(clippy::too_many_arguments)]
@@ -2448,10 +2503,17 @@ fn sparks(
             });
         }
     }
+    // Only a moving trail needs the cards it passes under.
+    let cards = if all.is_empty() && cheers.is_empty() {
+        Vec::new()
+    } else {
+        card_boxes(app, project, shown, lanes, board_width, lane_h)
+    };
     Sparks {
         sparks: all,
         hops,
         cheers,
+        cards,
         zoom: z(1.0),
         live: app.live(),
     }
@@ -3762,10 +3824,29 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 });
             }
         }
+        let cards = if cheers.is_empty() {
+            Vec::new()
+        } else {
+            let top = LANE_HEAD + sp::HAIR / z(1.0);
+            let lanes = shown.iter().filter(|l| !l.folded);
+            lanes
+                .flat_map(|lane| {
+                    let column = lane.column.id;
+                    item_boxes(
+                        app,
+                        &plain_items(app, project, &repos, column),
+                        (lane.x + sp::S12, lane.width - 2.0 * sp::S12),
+                        top + sp::S12 - app.lane_offset(None, column),
+                        (top, view.height),
+                    )
+                })
+                .collect()
+        };
         let effects = canvas(Sparks {
             sparks: Vec::new(),
             hops: flying,
             cheers,
+            cards,
             zoom: z(1.0),
             live: app.live(),
         })
@@ -6249,16 +6330,55 @@ fn segmented<'a>(
     };
     let mut line = Row::new().spacing(sp::S4).align_y(Center);
     for (label, on, message) in options {
-        line = line.push(
-            button(text(label).size(size).font(semibold()))
-                .padding(pad)
-                .style(choice(on))
-                // Keep the ring on this option across the selection change.
-                .id(format!("segment:{message:?}"))
-                .on_press(if on { Message::AlreadyChosen } else { message }),
-        );
+        let press = if on {
+            Message::AlreadyChosen
+        } else {
+            message.clone()
+        };
+        line = line.push(option_button(
+            text(label).size(size).font(semibold()),
+            on,
+            pad,
+            format!("segment:{message:?}"),
+            press,
+        ));
     }
     line.wrap().into()
+}
+
+/// One option drawn as chosen or not: the only button painted with
+/// [`choice`], so "on" looks the same everywhere. `id` keeps the keyboard
+/// ring on it when it changes.
+fn option_button<'a>(
+    content: impl Into<El<'a>>,
+    on: bool,
+    pad: [f32; 2],
+    id: String,
+    message: Message,
+) -> crate::focus::Button<'a> {
+    button(content)
+        .padding(pad)
+        .style(choice(on))
+        .id(id)
+        .on_press(message)
+}
+
+/// A filter that is on or off, such as "Needs you" on the Plan page. On, it
+/// is filled like a chosen option and shows a check; off, it is outlined
+/// (#466). Pressing it, or Space or Enter on it, flips it.
+pub(crate) fn toggle_chip<'a>(label: &'a str, on: bool, message: Message) -> El<'a> {
+    let check = on.then(|| icon(Icon::Check, icon_size::SM, ON_CHOSEN));
+    let content = row![check, text(label).size(text_size::CAPTION).font(semibold())]
+        .spacing(sp::S4)
+        .align_y(Center);
+    option_button(
+        content,
+        on,
+        [sp::S4, sp::S10],
+        format!("toggle:{label}"),
+        message,
+    )
+    .into()
 }
 
 /// The Save button of a field: filled when there is a change to save, flat
@@ -8037,24 +8157,26 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             let mut ideas = column![section(hint)].spacing(sp::S8);
             for idea in words::STARTERS {
                 let chosen = form.first_task() == idea;
-                let mark = if chosen {
-                    Icon::CheckCircle
+                let (mark, tint) = if chosen {
+                    (Icon::CheckCircle, ON_CHOSEN)
                 } else {
-                    Icon::Chat
+                    (Icon::Chat, VIOLET)
                 };
+                // Outlined buttons, the chosen one filled (#466).
                 ideas = ideas.push(
-                    button(
+                    option_button(
                         row![
-                            icon(mark, icon_size::SM, VIOLET),
-                            text(idea).size(text_size::LABEL).color(TEXT)
+                            icon(mark, icon_size::SM, tint),
+                            text(idea).size(text_size::LABEL)
                         ]
                         .spacing(sp::S10)
                         .align_y(Center),
+                        chosen,
+                        [sp::S10, sp::S12],
+                        format!("starter:{idea}"),
+                        Message::FormFirst(idea.to_owned()),
                     )
-                    .width(Fill)
-                    .padding([sp::S10, sp::S12])
-                    .style(nav(chosen))
-                    .on_press(Message::FormFirst(idea.to_owned())),
+                    .width(Fill),
                 );
             }
             content = content.push(ideas);
@@ -8429,6 +8551,72 @@ mod tests {
         for clipped in [short, panned] {
             assert_eq!(visible_slot(slot, 40.0, 400.0, Some(clipped)), None);
         }
+    }
+
+    /// #466: the spark of a merged card knows where the other cards are,
+    /// measured like their own places, so its trail passes under them.
+    #[test]
+    fn a_rising_spark_knows_the_cards_it_passes_under() {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        app.watch_cards();
+        let project = &mut app.state.projects[0];
+        let card = project
+            .cards
+            .iter_mut()
+            .find(|c| c.kind == Lane::Working && !c.is_over())
+            .unwrap();
+        let (id, repo) = (card.id, card.repo);
+        card.kind = Lane::Shipped;
+        card.marks = Default::default();
+        app.watch_cards();
+        let project = app.project().unwrap();
+        let (lanes, width) = columns::lanes(&app, project, &[repo], 1400.0, 1400.0, None);
+        let view = iced::Rectangle::with_size(iced::Size::new(1600.0, 800.0));
+        // A tall lane, so every card of the demo is in view.
+        let tall = 5000.0;
+        let effects = sparks(&app, project, &[repo], &lanes, width, tall, view);
+        assert_eq!((effects.cheers.len(), app.cheers().len()), (1, 1));
+        let own = effects.cheers[0].slot;
+        // Its place is a gap now, not a card.
+        assert!(effects.cards.iter().all(|b| (b.x, b.y) != (own.x, own.y)));
+        let others: Vec<_> = project
+            .cards
+            .iter()
+            .filter(|c| c.repo == repo && c.id != id)
+            .filter_map(|c| {
+                let column = project.column_for(c)?.id;
+                slot_of(
+                    &app,
+                    project,
+                    &[repo],
+                    &lanes,
+                    width,
+                    tall,
+                    repo,
+                    column,
+                    Some(c.id),
+                    None,
+                )
+            })
+            .collect();
+        assert!(!others.is_empty());
+        for slot in others {
+            assert!(
+                effects
+                    .cards
+                    .iter()
+                    .any(|b| (b.x, b.y, b.width) == (slot.x, slot.y, slot.width)),
+                "no box for the card at {slot:?}"
+            );
+        }
+        // Nothing moves, nothing is measured.
+        app.ghosts.clear();
+        let project = app.project().unwrap();
+        let (lanes, width) = columns::lanes(&app, project, &[repo], 1400.0, 1400.0, None);
+        let still = sparks(&app, project, &[repo], &lanes, width, tall, view);
+        assert!(still.cards.is_empty());
     }
 
     #[test]

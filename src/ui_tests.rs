@@ -2646,6 +2646,66 @@ fn a_segment_keeps_keyboard_focus_after_selection() {
     assert_eq!(keys.stops().1, Some(0));
 }
 
+/// #466: the Plan filters are chips. Space on the focused one flips it, the
+/// ring stays on it, and "on" is drawn filled where "off" is only outlined.
+#[test]
+fn a_plan_filter_chip_toggles_and_shows_its_state() {
+    use crate::plan_view::Msg;
+    use crate::ui::toggle_chip;
+    let chip = |on| toggle_chip(crate::words::NEEDS_YOU, on, Message::Plan(Msg::NeedsYou));
+    let mut keys = Keys::new(chip(false));
+    let off = keys.pixels();
+    keys.tab(false);
+    keys.key(Named::Space);
+    assert!(matches!(
+        keys.messages.as_slice(),
+        [Message::Plan(Msg::NeedsYou)]
+    ));
+    keys.messages.clear();
+    keys = keys.redraw(chip(true));
+    assert_eq!(keys.stops().1, Some(0), "the ring stays on the chip");
+    keys.key(Named::Enter);
+    assert!(matches!(
+        keys.messages.as_slice(),
+        [Message::Plan(Msg::NeedsYou)]
+    ));
+    // Drawn without the focus ring, so only on and off differ.
+    let on = Keys::new(chip(true)).pixels();
+    let lit = |rgba: &[u8]| {
+        let bg = crate::style::BG;
+        let (r, g, b) = (bg.r * 255.0, bg.g * 255.0, bg.b * 255.0);
+        rgba.chunks(4)
+            .filter(|p| {
+                (p[0] as f32 - r).abs() + (p[1] as f32 - g).abs() + (p[2] as f32 - b).abs() > 24.0
+            })
+            .count()
+    };
+    let (on, off) = (lit(&on), lit(&off));
+    assert!(on > 2 * off, "on {on} px, off {off} px");
+}
+
+#[test]
+fn the_plan_filters_flip_when_clicked() {
+    let mut app = demo_app();
+    let _ = app.update(Message::ShowPage(Page::Plan));
+    let one = Issue {
+        number: 1,
+        title: "One".to_owned(),
+        open: true,
+        ..Issue::default()
+    };
+    app.issues.insert(0, vec![one]);
+    let press = |app: &mut App, label: &'static str| {
+        interact(app, |screen| {
+            screen.click(label).expect("the chip");
+        });
+        (app.plan_view.has_worker, app.plan_view.closed)
+    };
+    assert_eq!(press(&mut app, crate::words::HAS_WORKER), (true, false));
+    assert_eq!(press(&mut app, crate::words::SHOW_CLOSED), (true, true));
+    assert_eq!(press(&mut app, crate::words::HAS_WORKER), (false, true));
+}
+
 #[test]
 fn tab_walks_the_buttons_of_the_board_and_back() {
     let app = demo_app();
@@ -2722,8 +2782,8 @@ fn tab_message_moves_focus_and_is_allowed_in_the_demo() {
 }
 
 impl Keys<'_> {
-    /// Saves what the screen looks like now, as a PNG in `dir`.
-    fn save(&mut self, dir: &str, name: &str) {
+    /// What the screen looks like now: RGBA, 2048 by 1536, at scale 2.
+    fn pixels(&mut self) -> Vec<u8> {
         use iced::advanced::renderer::Headless;
         use iced::theme::Base;
         let theme = crate::style::theme();
@@ -2737,7 +2797,13 @@ impl Keys<'_> {
             iced::mouse::Cursor::Unavailable,
         );
         let size = iced::Size::new(2048u32, 1536u32);
-        let rgba = self.renderer.screenshot(size, 2.0, base.background_color);
+        self.renderer.screenshot(size, 2.0, base.background_color)
+    }
+
+    /// Saves what the screen looks like now, as a PNG in `dir`.
+    fn save(&mut self, dir: &str, name: &str) {
+        let size = iced::Size::new(2048u32, 1536u32);
+        let rgba = self.pixels();
         let file = std::fs::File::create(std::path::Path::new(dir).join(format!("{name}.png")))
             .expect("create the picture");
         let mut encoder = png::Encoder::new(file, size.width, size.height);

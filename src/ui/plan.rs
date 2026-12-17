@@ -229,11 +229,11 @@ fn filters<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             &view.release,
             Msg::Release,
         ),
-        chip("Has a worker", view.has_worker, send(Msg::HasWorker)),
-        chip("Needs you", view.needs_you, send(Msg::NeedsYou)),
-        chip("Show closed", view.closed, send(Msg::Closed)),
+        toggle_chip(words::HAS_WORKER, view.has_worker, send(Msg::HasWorker)),
+        toggle_chip(words::NEEDS_YOU, view.needs_you, send(Msg::NeedsYou)),
+        toggle_chip(words::SHOW_CLOSED, view.closed, send(Msg::Closed)),
         view.filtering()
-            .then(|| chip("Clear filters", false, send(Msg::ClearFilters))),
+            .then(|| chip(words::CLEAR_FILTERS, false, send(Msg::ClearFilters))),
     ]
     .spacing(sp::S6)
     .align_y(Center)

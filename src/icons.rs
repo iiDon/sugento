@@ -33,6 +33,8 @@ pub enum Icon {
     Eye,
     User,
     CheckCircle,
+    /// A plain check mark: a filter chip that is on.
+    Check,
     Trash,
     Back,
     Cpu,
@@ -132,6 +134,7 @@ fn source(icon: Icon) -> &'static str {
         Icon::CheckCircle => {
             icon_svg!(r#"<circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/>"#)
         }
+        Icon::Check => icon_svg!(r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#),
         Icon::Trash => {
             icon_svg!(r#"<path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 12.5h9l1-12.5"/>"#)
         }
