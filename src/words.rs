@@ -277,6 +277,21 @@ pub const PICK_REPOS: &str = "Which repos the board shows";
 pub const FIND: &str = "Find";
 pub const FIND_HINT: &str = "Find a project, task, agent or action";
 pub const NEXT_HINT: &str = "Next thing that needs you";
+
+/// The search bar over a chat (#36).
+pub const SEARCH_CHAT: &str = "Search this chat";
+pub const SEARCH_EVERY_THREAD: &str = "All threads";
+pub const SEARCH_EVERY_THREAD_TIP: &str = "Also search the other threads of this chat";
+pub const SEARCH_NONE: &str = "No matches";
+pub const SEARCH_OLDER: &str = "Previous match (Shift+Enter or Up)";
+pub const SEARCH_NEWER: &str = "Next match (Enter or Down)";
+pub const SEARCH_CLOSE: &str = "Close the search (Esc)";
+pub const SEARCH_HELP: &str = "Search the open chat. Enter and Shift+Enter go through the matches.";
+
+/// Which match of how many the chat search is on: "3 of 12".
+pub fn search_count(at: usize, of: usize) -> String {
+    format!("{at} of {of}")
+}
 pub const MAP: &str = "Map";
 pub const SHOW_MAP: &str = "Show the team map";
 pub const HIDE_MAP: &str = "Hide the team map: plain board";

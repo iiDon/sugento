@@ -1,5 +1,6 @@
 //! The list of the chat: which things are in it, and the scrolling.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use crate::focus::button;
@@ -14,14 +15,15 @@ use super::message::{self, Look};
 use super::row::{
     Id, Kind, Party, Quote, Row, live_text, quote as quoted, rows as rows_of, sent as sent_of,
 };
+use super::search::{self, Find, Place};
 use super::tools;
 use super::window::{self, Jump, Key, Reading, View};
 use crate::chatlog;
 use crate::icons::{Icon, icon};
-use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Who};
+use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Thread, Who};
 use crate::question;
 use crate::status::State as Status;
-use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid, sp};
+use crate::style::{BLUE, CARD, FOUND_HERE, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid, sp};
 use crate::style::{alpha, icon_size, radius, text_size, tint};
 use crate::ui::{
     El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing, update_card,
@@ -53,6 +55,8 @@ pub enum Event {
     Latest,
     /// A click on a chip, to read one conversation.
     Filter(Filter),
+    /// The search bar over the chat (Ctrl+F).
+    Find(Find),
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -98,7 +102,152 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             });
             follow(app)
         }
+        Event::Find(find) => self::find(app, find),
     }
+}
+
+/// What the search bar does. Every move shows the match it lands on.
+fn find(app: &mut App, find: Find) -> Task<Message> {
+    let search = &mut app.chat_rows.search;
+    let mut focus = Task::none();
+    match find {
+        Find::Open => {
+            search.open = true;
+            refresh(app);
+            focus = Task::batch([
+                iced::widget::operation::focus(search::INPUT),
+                iced::widget::operation::select_all(search::INPUT),
+            ]);
+        }
+        Find::Close => {
+            search.close();
+            let view = &mut app.chat_rows;
+            view.texts.paint(view.search.marks());
+            return crate::focus::composer();
+        }
+        Find::Query(query) => search.look_for(query),
+        Find::Next => search.step(1),
+        Find::Prev => search.step(-1),
+        Find::Everywhere(on) => {
+            search.everywhere = on;
+            refresh(app);
+        }
+    }
+    let view = &mut app.chat_rows;
+    view.texts.paint(view.search.marks());
+    Task::batch([focus, show(app)])
+}
+
+/// Reads the chat into the search index again when it changed since the
+/// last time: a new message, another chat, thread or chip. Runs on updates,
+/// never on drawing, and does nothing while the chat stays the same.
+fn refresh(app: &mut App) {
+    if !app.chat_rows.search.open {
+        return;
+    }
+    let Some((project, agent)) = shown(app) else {
+        return;
+    };
+    let everywhere = app.chat_rows.search.everywhere;
+    let thread = (agent.role == Role::Chief && !everywhere).then(|| app.open_thread());
+    let mut hasher = DefaultHasher::new();
+    let open_cards = project.cards.iter().filter(|card| !card.is_over());
+    (
+        app.chat_rows.synced,
+        agent.busy,
+        agent.turn_started,
+        thread,
+        everywhere,
+        app.chat_rows.filter_of(agent.id),
+        open_cards.map(|card| card.id).collect::<Vec<_>>(),
+    )
+        .hash(&mut hasher);
+    let stamp = hasher.finish();
+    if app.chat_rows.search.fresh(stamp) {
+        return;
+    }
+    let places = searched(app, project, agent, thread);
+    let view = &mut app.chat_rows;
+    view.search.index(stamp, places, &view.texts);
+    view.texts.paint(view.search.marks());
+}
+
+/// The messages search looks in, in the order the chat lists them: those of
+/// `thread` (or of every thread) as the chip narrows the chat, also those a
+/// finished turn folds away.
+fn searched(app: &App, project: &Project, agent: &Agent, thread: Option<Thread>) -> Vec<Place> {
+    let list = List::build(app, project, agent, |_| true, thread);
+    let homes = project.homes();
+    let found = list
+        .items
+        .iter()
+        .zip(&list.keys)
+        .filter_map(|(item, &key)| {
+            let (row, fold, more) = match *item {
+                Item::Entry(at) => {
+                    let fold = list.folds[at].map(|first| list.entry_key(first) | chatlog::TURN);
+                    (&list.rows[at], fold, list.entry_key(at) | chatlog::MORE)
+                }
+                Item::Sent(at) => {
+                    let row = &list.sent[at];
+                    let more =
+                        row.mail.unwrap_or_default() as usize | chatlog::MORE | chatlog::TURN;
+                    (row, None, more)
+                }
+                Item::Fold(_) | Item::Steps { .. } => return None,
+            };
+            let entry = row.entry?;
+            if entry.who == Who::Tool || entry.moved_to.is_some() {
+                return None;
+            }
+            let (plain, words) = words_of(entry);
+            // Only answers and mail are shown cut (see `message::view`).
+            let cuts = !plain
+                && entry.question.is_none()
+                && entry.report.is_none()
+                && row.kind != Kind::System;
+            let cut = chatlog::cut(words).filter(|_| cuts);
+            Some(Place {
+                key,
+                thread: homes.of(row.thread),
+                fold,
+                more,
+                full: super::text::key(row.id, plain, words),
+                cut: cut.map(|cut| super::text::key(row.id, plain, cut)),
+            })
+        });
+    found.collect()
+}
+
+/// Brings the match the search is on into view: its thread, the turn that
+/// folds it and the rest of a long message open, and the list scrolls to it.
+fn show(app: &mut App) -> Task<Message> {
+    let Some((_, chat)) = shown(app) else {
+        return Task::none();
+    };
+    let Some((place, hidden)) = app.chat_rows.search.target() else {
+        return Task::none();
+    };
+    let (agent, threads) = (chat.id, chat.role == Role::Chief);
+    let (key, thread) = (place.key, place.thread);
+    let opens: Vec<usize> = place
+        .fold
+        .into_iter()
+        .chain(hidden.then_some(place.more))
+        .collect();
+    if threads && thread != app.open_thread() {
+        let _ = app.apply(Message::OpenThread(thread));
+    }
+    app.steps_open
+        .extend(opens.into_iter().map(|key| (agent, key)));
+    let view = &mut app.chat_rows;
+    view.reading = None;
+    view.jump = Some(Jump {
+        agent,
+        key,
+        until: Instant::now() + FLASH,
+    });
+    follow(app)
 }
 
 /// The open project and the agent whose chat is shown.
@@ -278,8 +427,30 @@ pub fn keep(app: &mut App) -> Task<Message> {
     scroll_to(view.from_end)
 }
 
-/// Keeps the selectable words in step with the chat on screen.
+/// Keeps the selectable words, and the search over them, in step with the
+/// chat on screen.
 pub fn sync(app: &mut App) {
+    sync_words(app);
+    refresh(app);
+}
+
+/// The words a message shows, and whether they are plain: the user's are
+/// not read as markdown.
+fn words_of(entry: &Entry) -> (bool, &str) {
+    // A question card shows the question without its buttons' line.
+    let asked = entry.question.as_ref().map(|_| question::text(entry));
+    let plain = entry.who == Who::User;
+    let words = asked.unwrap_or(&entry.text);
+    // The user's words are shown without their images and quote.
+    let words = if plain {
+        crate::quote::split_quote(crate::paste::split_attached(words).0).1
+    } else {
+        words
+    };
+    (plain, words)
+}
+
+fn sync_words(app: &mut App) {
     // A chip whose conversation is gone has no way back: show everything. The
     // list is only built while a chip is on.
     let lost = shown(app).and_then(|(project, agent)| {
@@ -322,17 +493,8 @@ pub fn sync(app: &mut App) {
         .filter_map(|row| Some((row.id, row.entry?)))
         .filter(|(_, entry)| entry.who != Who::Tool)
         .flat_map(|(id, entry)| {
-            // A question card shows the question without its buttons' line.
-            let asked = entry.question.as_ref().map(|_| question::text(entry));
-            let plain = entry.who == Who::User;
+            let (plain, words) = words_of(entry);
             // A long reply is also shown cut, until it is opened.
-            let words = asked.unwrap_or(&entry.text);
-            // The user's words are shown without their images and quote.
-            let words = if plain {
-                crate::quote::split_quote(crate::paste::split_attached(words).0).1
-            } else {
-                words
-            };
             [Some(words), chatlog::cut(words)]
                 .into_iter()
                 .flatten()
@@ -574,6 +736,26 @@ fn in_thread(
 
 impl<'a> List<'a> {
     fn new(app: &App, project: &'a Project, agent: &'a Agent) -> Self {
+        let entries = &agent.transcript[..];
+        // What the user unfolded is remembered by entry id.
+        let opened = |first: usize| {
+            let key = entries[first].id as usize | chatlog::TURN;
+            app.steps_open.contains(&(agent.id, key))
+        };
+        // The orchestrator's chat shows one thread.
+        let thread = (agent.role == Role::Chief).then(|| app.open_thread());
+        Self::build(app, project, agent, opened, thread)
+    }
+
+    /// The chat with the turns that `opened` says are open, and only the
+    /// messages of `thread`, when there is one.
+    fn build(
+        app: &App,
+        project: &'a Project,
+        agent: &'a Agent,
+        opened: impl Fn(usize) -> bool,
+        thread: Option<Thread>,
+    ) -> Self {
         // Every entry is listed: only the rows near the screen are built.
         let entries = &agent.transcript[..];
         // The words being written are under the list, with the other live
@@ -597,11 +779,6 @@ impl<'a> List<'a> {
         } else {
             vec![None; rows.len()]
         };
-        // What the user unfolded is remembered by entry id.
-        let opened = |first: usize| {
-            let key = entries[first].id as usize | chatlog::TURN;
-            app.steps_open.contains(&(agent.id, key))
-        };
         let mut items = items(&rows, &before, &folds, opened);
         if filter != Filter::All {
             items.retain(|item| match *item {
@@ -610,10 +787,9 @@ impl<'a> List<'a> {
                 Item::Fold(_) | Item::Steps { .. } => false,
             });
         }
-        // The orchestrator's chat shows one thread; the tool steps belong to
-        // General.
-        if agent.role == Role::Chief {
-            in_thread(&mut items, &rows, &sent, project, app.open_thread());
+        // The tool steps belong to General.
+        if let Some(thread) = thread {
+            in_thread(&mut items, &rows, &sent, project, thread);
         }
         let keys = items
             .iter()
@@ -740,6 +916,8 @@ pub fn log<'a>(
     };
     view.under.set(under);
     let mut shown = window::visible(&heights, GAP, view.from_end - under, view.height);
+    // The search bar's match, and where it lands while it scrolls there.
+    let found = view.search.current();
     // A jump needs the real heights of everything under its message.
     let jumping = view.jumping(agent.id);
     if let Some(at) = jumping.and_then(|key| list.keys.iter().position(|&k| k == key)) {
@@ -859,7 +1037,9 @@ pub fn log<'a>(
             return Space::new().height(heights[at]).into();
         }
         let key = list.keys[at];
-        let tint = if jumping == Some(key) {
+        let tint = if found == Some(key) {
+            FOUND_HERE.scale_alpha(alpha::WASH)
+        } else if jumping == Some(key) {
             BLUE.scale_alpha(alpha::TINT)
         } else {
             Color::TRANSPARENT
@@ -907,7 +1087,11 @@ pub fn log<'a>(
     } else {
         Space::new().into()
     };
-    column![chips, stack![list, over]].into()
+    let bar = view.search.open.then(|| {
+        let threads = agent.role == Role::Chief;
+        column![search::bar(&view.search, threads), crate::ui::hline()]
+    });
+    column![bar, chips, stack![list, over]].into()
 }
 
 #[cfg(test)]
@@ -1321,6 +1505,116 @@ mod tests {
         let _ = update(&mut app, Event::Jump(Key::Entry(asked)));
         assert_eq!(*app.chat_rows.filter_of(lead), Filter::All);
         assert_eq!(app.chat_rows.jumping(lead), Some(Key::Entry(asked)));
+    }
+
+    /// The demo orchestrator's chat, with `say` as its messages, and the
+    /// search bar open on `words`.
+    fn searching(say: &[(Who, &str)], words: &str) -> App {
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let chief = &mut app.state.projects[0].agents[0];
+        chief.transcript.clear();
+        for (who, words) in say {
+            chief.push(who.clone(), *words);
+        }
+        app.selected = Some(chief.id);
+        app.chat_rows.height = 800.0;
+        let find = |find| Message::Chat(Event::Find(find));
+        let _ = app.update(find(Find::Open));
+        let _ = app.update(find(Find::Query(words.to_owned())));
+        app
+    }
+
+    #[test]
+    fn the_chat_is_read_once_and_never_on_drawing() {
+        use iced_test::Simulator;
+        let built = || search::BUILT.with(|n| n.get());
+        let said = [(Who::User, "a gift"), (Who::Agent, "two gift cards")];
+        let mut app = searching(&said, "GIFT");
+        assert_eq!(app.chat_rows.search.count(), (Some(2), 2));
+        let before = built();
+        // Updates and drawings that change no message read nothing.
+        for _ in 0..5 {
+            let _ = app.update(Message::ChatScrolled(0.0, 800.0));
+            let (project, agent) = shown(&app).unwrap();
+            let chat = log(&app, project, agent, "Orchestrator", None, Vec::new());
+            let size = Size::new(crate::layout::CHAT_MIN, 800.0);
+            let mut screen = Simulator::with_size(iced::Settings::default(), size, chat);
+            screen.find("2 of 2").expect("the count in the bar");
+        }
+        assert_eq!(built(), before);
+        // A new message is read, and found.
+        app.state.projects[0].agents[0].push(Who::Agent, "one more gift");
+        let _ = app.update(Message::ChatScrolled(0.0, 800.0));
+        assert_eq!(built(), before + 1);
+        assert_eq!(app.chat_rows.search.count().1, 3);
+        // Typing scans what was read; it reads nothing again.
+        let _ = app.update(Message::Chat(Event::Find(Find::Query("cards".into()))));
+        assert_eq!(built(), before + 1);
+        assert_eq!(app.chat_rows.search.count(), (Some(1), 1));
+    }
+
+    #[test]
+    fn a_match_opens_the_turn_and_the_long_message_it_is_in() {
+        let list: String = (1..=45).map(|n| format!("- Check {n}\n")).collect();
+        let long = format!("**Checklist**\n{list}");
+        let said = [
+            (Who::User, "go"),
+            (Who::Agent, "first thoughts about zebras"),
+            (Who::Tool, "Reading a"),
+            (Who::Agent, long.as_str()),
+        ];
+        let mut app = searching(&said, "zebra");
+        let chief = &app.state.projects[0].agents[0];
+        let (id, thoughts, long) = (chief.id, chief.transcript[1].id, chief.transcript[3].id);
+        assert_eq!(app.chat_rows.search.count(), (Some(1), 1));
+        // The finished turn folded the thoughts away: the search opens it.
+        assert!(
+            app.steps_open
+                .contains(&(id, thoughts as usize | chatlog::TURN))
+        );
+        assert_eq!(app.chat_rows.jumping(id), Some(Key::Entry(thoughts)));
+        assert_eq!(app.chat_rows.search.current(), Some(Key::Entry(thoughts)));
+        // A match in the first lines of a long reply leaves it cut.
+        let more = (id, long as usize | chatlog::MORE);
+        let _ = app.update(Message::Chat(Event::Find(Find::Query("checklist".into()))));
+        assert_eq!(app.chat_rows.search.count(), (Some(1), 1));
+        assert!(!app.steps_open.contains(&more));
+        // One past them shows all of it.
+        let _ = app.update(Message::Chat(Event::Find(Find::Query("check 45".into()))));
+        assert_eq!(app.chat_rows.search.count(), (Some(1), 1));
+        assert!(app.steps_open.contains(&more));
+    }
+
+    #[test]
+    fn all_threads_finds_the_other_threads_and_opens_them() {
+        let mut app = searching(&[(Who::User, "hello"), (Who::User, "hello card")], "");
+        let card = app.state.projects[0].cards[0].id;
+        app.state.projects[0].agents[0].transcript[1].thread = Thread::Card(card);
+        let find = |find| Message::Chat(Event::Find(find));
+        let _ = app.update(find(Find::Close));
+        let _ = app.update(find(Find::Open));
+        assert_eq!(app.chat_rows.search.query, "", "the words stay");
+        let _ = app.update(find(Find::Query("hello".into())));
+        // The open thread only: General.
+        assert_eq!(app.chat_rows.search.count(), (Some(1), 1));
+        let _ = app.update(find(Find::Everywhere(true)));
+        assert_eq!(app.chat_rows.search.count(), (Some(1), 2));
+        let _ = app.update(find(Find::Next));
+        assert_eq!(app.chat_rows.search.count().0, Some(2));
+        assert_eq!(
+            app.open_thread(),
+            Thread::Card(card),
+            "the card's thread opened"
+        );
+        let _ = app.update(find(Find::Next));
+        assert_eq!(app.open_thread(), Thread::General);
+        assert_eq!(
+            app.chat_rows.search.count().0,
+            Some(1),
+            "round to the oldest"
+        );
     }
 
     #[test]

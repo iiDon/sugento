@@ -2,7 +2,9 @@
 //! Windows and Linux, Cmd on a Mac, plus one key. None of them is a key a
 //! text box uses, and none fires while a text box has the keyboard or while a
 //! popup is open, except the command palette (Ctrl+K) and the jump to the
-//! next thing that needs you (Ctrl+J): those work from anywhere.
+//! next thing that needs you (Ctrl+J): those work from anywhere. The chat
+//! search (Ctrl+F) works while typing too, as the chat box usually has the
+//! keyboard.
 
 use iced::advanced::layout::{Layout, Limits, Node};
 use iced::advanced::widget::{Operation, Tree, operation, tree};
@@ -26,6 +28,8 @@ pub enum Shortcut {
     Palette,
     /// Go to the next thing that needs the user.
     Next,
+    /// Search the open chat.
+    Find,
 }
 
 impl Shortcut {
@@ -59,6 +63,7 @@ impl Shortcut {
             (None, Physical::Code(Code::Slash)) => "/".to_owned(),
             (None, Physical::Code(Code::KeyK)) => "k".to_owned(),
             (None, Physical::Code(Code::KeyJ)) => "j".to_owned(),
+            (None, Physical::Code(Code::KeyF)) => "f".to_owned(),
             _ => return None,
         };
         match place.as_str() {
@@ -69,6 +74,7 @@ impl Shortcut {
             "/" => Some(Self::Help),
             "k" => Some(Self::Palette),
             "j" => Some(Self::Next),
+            "f" => Some(Self::Find),
             _ => None,
         }
     }
@@ -77,6 +83,12 @@ impl Shortcut {
     /// box usually has the keyboard, and neither key is one it uses.
     pub fn anywhere(self) -> bool {
         matches!(self, Self::Palette | Self::Next)
+    }
+
+    /// Works while a text box has the keyboard, but not over a popup: the
+    /// keys of the chat itself.
+    pub fn while_typing(self) -> bool {
+        self.anywhere() || self == Self::Find
     }
 }
 
@@ -100,6 +112,7 @@ pub fn keys(shortcut: Shortcut) -> String {
         Shortcut::Help => "F1".to_owned(),
         Shortcut::Palette => format!("{m}+K"),
         Shortcut::Next => format!("{m}+J"),
+        Shortcut::Find => format!("{m}+F"),
     }
 }
 
@@ -129,6 +142,7 @@ pub fn list() -> Vec<(String, &'static str)> {
         ),
         ("Esc".to_owned(), "Close what is open on top"),
         (format!("{m}+R"), crate::words::QUOTE_HELP),
+        (keys(Shortcut::Find), crate::words::SEARCH_HELP),
     ]
 }
 
@@ -301,7 +315,7 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Listen<'_> {
             _ => None,
         };
         if let Some((shortcut, repeat)) = pressed
-            && shortcut.anywhere()
+            && shortcut.while_typing()
             && !shell.is_event_captured()
         {
             if !repeat {

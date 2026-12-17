@@ -9691,3 +9691,67 @@ fn board_zoom_has_minus_and_plus_in_settings() {
     assert_eq!(app.state.board_zoom, 1.0);
     assert_eq!(crate::store::load().board_zoom, 1.0);
 }
+
+// ---- Search inside a chat (#36) ----
+
+#[test]
+fn ctrl_f_searches_the_chat_and_leaves_ctrl_k_j_and_r_alone() {
+    use crate::shortcuts::Shortcut as S;
+    use crate::ui::chat::{Event, Find};
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Physical};
+    let mut app = demo_app();
+    let agent = &mut app.state.projects[0].agents[1];
+    agent.busy = false;
+    agent.held.clear();
+    agent.transcript.clear();
+    agent.push(model::Who::Agent, "The release is ready");
+    app.selected = Some(agent.id);
+    // In the chat box, where the keyboard usually is, each key does its own
+    // thing.
+    let mut keys = Keys::new(app.view());
+    keys.tab(true);
+    for key in ["k", "j", "f", "r"] {
+        keys.command_char(key);
+    }
+    assert!(
+        matches!(
+            keys.messages.as_slice(),
+            [
+                Message::Shortcut(S::Palette),
+                Message::Shortcut(S::Next),
+                Message::Shortcut(S::Find),
+                Message::QuoteReply
+            ]
+        ),
+        "{:?}",
+        keys.messages
+    );
+    drop(keys);
+    // On an Arabic layout the place of the key counts, as for the others.
+    let sent = shortcut_of(&app, |k| {
+        k.send(&[key_event(
+            Key::Character("ب".into()),
+            Physical::Code(Code::KeyF),
+            Modifiers::COMMAND,
+        )])
+    });
+    assert!(
+        matches!(sent.as_slice(), [Message::Shortcut(S::Find)]),
+        "{sent:?}"
+    );
+    let _ = app.update(Message::Shortcut(S::Find));
+    assert!(app.chat_rows.search.open);
+    let _ = app.update(Message::Chat(Event::Find(Find::Query("RELEASE".into()))));
+    assert_eq!(app.chat_rows.search.count(), (Some(1), 1));
+    // Esc closes the bar, and does not start stopping the agent.
+    app.state.projects[0].agents[1].busy = true;
+    let _ = app.update(Message::Escape);
+    assert!(!app.chat_rows.search.open);
+    assert!(app.escaped.is_none());
+    // Under a card popup, Ctrl+F does nothing.
+    let card = app.state.projects[0].cards[0].id;
+    let _ = app.update(Message::OpenCard(card));
+    let _ = app.update(Message::Shortcut(S::Find));
+    assert!(!app.chat_rows.search.open);
+}

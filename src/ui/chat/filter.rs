@@ -15,7 +15,7 @@ use crate::ui::{El, nav};
 /// At most this many agents get a chip: the ones heard from last.
 const MOST: usize = 5;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Filter {
     #[default]
     All,

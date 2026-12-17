@@ -63,6 +63,10 @@ pub const BROWN: Color = Color::from_rgb(0.70, 0.52, 0.38);
 /// An opaque highlight keeps selected chat text readable even on a violet
 /// message bubble. A translucent blue over that bubble was too light.
 pub const CHAT_SELECTION: Color = Color::from_rgb(0.02, 0.128, 0.35);
+/// Words a chat search found (#36), and the found words it is on now. The
+/// editor cannot paint behind words, so the words themselves change colour.
+pub const FOUND: Color = Color::from_rgb(0.86, 0.70, 0.42);
+pub const FOUND_HERE: Color = ORANGE;
 /// What a dot or a card lights up towards for a moment, when it flashes.
 pub const LIGHT: Color = Color::WHITE;
 

@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::time::Instant;
 
 use super::filter::Filter;
+use super::search::Search;
 use super::text::Texts;
 
 use crate::model::AgentId;
@@ -49,6 +50,8 @@ pub struct View {
     pub filters: HashMap<AgentId, Filter>,
     /// The room under the newest item, as the last drawing had it.
     pub under: Cell<f32>,
+    /// The search bar over the chat (Ctrl+F) and what it found.
+    pub search: Search,
 }
 
 /// The newest item when the user scrolled up, and how tall what is under it
@@ -82,6 +85,7 @@ impl Default for View {
             synced: None,
             filters: HashMap::new(),
             under: Cell::new(0.0),
+            search: Search::default(),
         }
     }
 }
