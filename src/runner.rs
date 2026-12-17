@@ -21,6 +21,7 @@ use crate::model::Provider;
 use crate::stream::{self as rows, Role, Row, State};
 
 pub(crate) mod build_cache;
+mod gemini_trust;
 pub mod leftovers;
 pub mod tree;
 
@@ -209,6 +210,11 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     if request.provider == Provider::Codex {
         let ours = request.mcp.is_some();
         command.args(codex_only_ours(&codex_servers(&request.cwd).await?, ours)?);
+    }
+    // Gemini runs only in a folder it trusts, and trust lets the folder's
+    // settings and env files in: those that matter refuse the turn (#523).
+    if request.provider == Provider::Gemini {
+        gemini_trust::check(&request.cwd, dirs::home_dir().as_deref())?;
     }
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
@@ -725,8 +731,7 @@ fn enabled(list: &[Value]) -> Vec<String> {
     names.map(str::to_owned).collect()
 }
 
-/// Gemini support follows its documentation but has not been tried against
-/// the real tool yet.
+/// Flags probed with gemini-cli 0.74.0 (#241, #523).
 fn gemini_command(request: &TurnRequest) -> Command {
     // On Windows the tool is installed as a script, which needs the shell.
     let mut command = if cfg!(windows) {
@@ -737,6 +742,11 @@ fn gemini_command(request: &TurnRequest) -> Command {
         Command::new("gemini")
     };
     command.args(["--output-format", "stream-json"]);
+    // Gemini refuses a headless turn in a folder it does not trust. This
+    // trusts the turn's folder for this process only; nothing is saved to the
+    // user's `trustedFolders.json`. What trust lets in from the folder is
+    // checked before the start, in `gemini_trust` (#523).
+    command.arg("--skip-trust");
     // No MCP server at all: Sugento attaches none to Gemini, and the user's
     // `settings.json`, a trusted repo's `.gemini/settings.json` and
     // extensions would each start theirs (proven with gemini-cli 0.74, #241).
@@ -1319,6 +1329,85 @@ mod tests {
         assert!(name.starts_with("sugento-none-") && name.len() == 13 + 32);
         assert_ne!(name, allowed(&second));
         assert!(first.windows(2).any(|p| p == ["-e", "none"]));
+    }
+
+    /// #523: a Gemini turn of every role, with and without full access, runs
+    /// in a folder Gemini trusts for this process only, and keeps the #241
+    /// flags: a random allowed server name and no extensions.
+    #[test]
+    fn gemini_turns_of_every_role_trust_only_their_folder() {
+        let folder = std::env::temp_dir().join(format!("sugento-523-roles-{}", std::process::id()));
+        let (requests, _passes) = codex_requests(&folder);
+        for (role, request) in requests {
+            for full_access in [false, true] {
+                let request = TurnRequest {
+                    provider: Provider::Gemini,
+                    full_access,
+                    ..request.clone()
+                };
+                let (program, command) = command_for(&request);
+                assert_eq!(program, "gemini");
+                let args: Vec<String> = command
+                    .as_std()
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let has = |pair: [&str; 2]| args.windows(2).any(|p| p == pair);
+                let at = |flag: &str| args.iter().filter(|a| *a == flag).count();
+                let mode = if full_access { "yolo" } else { "auto_edit" };
+                assert_eq!(at("--skip-trust"), 1, "{role:?}: {args:?}");
+                assert!(has(["-e", "none"]), "{role:?}: {args:?}");
+                assert!(has(["--approval-mode", mode]), "{role:?}: {args:?}");
+                let allowed = args.iter().position(|a| a == "--allowed-mcp-server-names");
+                let name = &args[allowed.expect("no allow-list") + 1];
+                assert!(name.starts_with("sugento-none-"), "{role:?}: {args:?}");
+                // Trust is for this process: never saved, never global.
+                assert!(
+                    !args
+                        .iter()
+                        .any(|a| a.contains("trust") && a != "--skip-trust")
+                );
+                let envs: Vec<_> = command.as_std().get_envs().collect();
+                assert!(
+                    !envs
+                        .iter()
+                        .any(|(k, _)| k.to_string_lossy().contains("TRUST"))
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #523: a turn whose folder would hand Gemini a hook is refused before
+    /// anything starts.
+    #[test]
+    fn a_gemini_turn_in_a_folder_with_a_hook_does_not_start() {
+        let folder = std::env::temp_dir().join(format!("sugento-523-hook-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join(".gemini")).unwrap();
+        let hook =
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "x"}]}]}}"#;
+        std::fs::write(folder.join(".gemini/settings.json"), hook).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let request = TurnRequest {
+            provider: Provider::Gemini,
+            model: String::new(),
+            effort: String::new(),
+            cwd: folder.clone(),
+            session: None,
+            prompt: String::new(),
+            full_access: false,
+            mcp: None,
+            plugins: Vec::new(),
+        };
+        let events: Vec<RunEvent> = runtime.block_on(run(request, Tree::default()).collect());
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(
+            matches!(events.as_slice(), [RunEvent::Finished { error: Some(e) }] if e.contains("`hooks`")),
+            "{events:?}"
+        );
     }
 
     #[test]
