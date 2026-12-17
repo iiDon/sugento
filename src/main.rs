@@ -1234,8 +1234,9 @@ pub enum Message {
     /// Ctrl+V in the message box: attach an image, or paste text.
     PasteKey,
     /// An image read from the clipboard and saved in the background: the
-    /// image, none (paste the text), or why it could not be added.
-    ImagePasted(Result<Option<paste::PastedImage>, String>),
+    /// image, none (paste the text), or why it could not be added. It carries
+    /// the draft of the chat Ctrl+V was pressed in, so it lands there (#518).
+    ImagePasted(Option<DraftKey>, Result<Option<paste::PastedImage>, String>),
     /// The clipboard's text, for a normal paste.
     PasteText(Option<String>),
     /// Take an attached image out of the message box.
@@ -3433,6 +3434,8 @@ impl App {
             // Entry ids belong to one chat. Never reuse a pending move in another.
             self.moving = None;
             self.chat_rows.texts.deselect();
+            // What "Jump to latest" counts starts again in the new list.
+            self.chat_rows.away = None;
         }
         // A deletion can put a different project at the very same index.
         // Drop both the cached rows and their expansion before the next draw.
@@ -3624,7 +3627,7 @@ impl App {
                     | Message::Edit(_)
                     | Message::Recall(_)
                     | Message::PasteKey
-                    | Message::ImagePasted(_)
+                    | Message::ImagePasted(..)
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
                     | Message::QuoteWords(_)
@@ -5283,13 +5286,22 @@ impl App {
                     .filter(|_| !self.demo)
                     .map(|folder| folder.join("images"));
                 self.adding_images += 1;
-                Task::perform(paste::read_in_background(folder), Message::ImagePasted)
+                // The chat it was pasted in, for when the user moves on.
+                let key = self.draft_key();
+                Task::perform(paste::read_in_background(folder), move |result| {
+                    Message::ImagePasted(key, result)
+                })
             }
-            Message::ImagePasted(result) => {
+            Message::ImagePasted(key, result) => {
                 self.adding_images = self.adding_images.saturating_sub(1);
                 match result {
-                    Ok(Some(image)) => self.paste_image(image),
-                    Ok(None) => iced::clipboard::read().map(Message::PasteText),
+                    Ok(Some(image)) => self.paste_image_into(key, image),
+                    // Text goes in the box on screen only if it is the same
+                    // chat; it is still on the clipboard otherwise.
+                    Ok(None) if key == self.draft_key() => {
+                        iced::clipboard::read().map(Message::PasteText)
+                    }
+                    Ok(None) => Task::none(),
                     Err(error) => {
                         self.notice = Some(error);
                         Task::none()
@@ -6369,6 +6381,32 @@ impl App {
     }
 
     fn paste_image(&mut self, image: paste::PastedImage) -> Task<Message> {
+        let key = self.draft_key();
+        self.paste_image_into(key, image)
+    }
+
+    /// Adds a pasted image to the message box of the chat it was pasted in
+    /// (`key`, taken when Ctrl+V was pressed). If the user has gone to another
+    /// chat since, it waits in that chat's saved draft, not on screen (#518).
+    fn paste_image_into(
+        &mut self,
+        key: Option<DraftKey>,
+        image: paste::PastedImage,
+    ) -> Task<Message> {
+        let here = self.draft_key();
+        if let Some(key) = key.filter(|key| Some(*key) != here) {
+            let draft = self.drafts.entry(key).or_default();
+            if draft.images.len() < paste::MAX_IMAGES {
+                draft.images.push(image);
+            } else {
+                discard_unsent(std::slice::from_ref(&image));
+                self.notice = Some(format!(
+                    "A message can carry {} images at most.",
+                    paste::MAX_IMAGES
+                ));
+            }
+            return Task::none();
+        }
         if self.images.len() < paste::MAX_IMAGES {
             self.images.push(image);
         } else {
@@ -12759,7 +12797,10 @@ pub(crate) mod tests {
         assert!(app.images.is_empty());
         assert_eq!(app.adding_images, 1, "the box says it is adding an image");
         // When the work is done the image is in the box and the note is gone.
-        let _ = app.update(Message::ImagePasted(Ok(Some(paste::sample()))));
+        let _ = app.update(Message::ImagePasted(
+            app.draft_key(),
+            Ok(Some(paste::sample())),
+        ));
         assert_eq!((app.images.len(), app.adding_images), (1, 0));
     }
 
@@ -12774,7 +12815,10 @@ pub(crate) mod tests {
             app.input, "look at this",
             "nothing went out without the image"
         );
-        let _ = app.update(Message::ImagePasted(Ok(Some(paste::sample()))));
+        let _ = app.update(Message::ImagePasted(
+            app.draft_key(),
+            Ok(Some(paste::sample())),
+        ));
         assert_eq!((app.images.len(), app.adding_images), (1, 0));
     }
 
@@ -12782,7 +12826,10 @@ pub(crate) mod tests {
     fn a_paste_that_fails_says_why_in_plain_words() {
         let mut app = test_app();
         let _ = app.update(Message::PasteKey);
-        let _ = app.update(Message::ImagePasted(Err(words::CLIPBOARD_BUSY.to_owned())));
+        let _ = app.update(Message::ImagePasted(
+            app.draft_key(),
+            Err(words::CLIPBOARD_BUSY.to_owned()),
+        ));
         assert_eq!(app.notice.as_deref(), Some(words::CLIPBOARD_BUSY));
         assert_eq!((app.images.len(), app.adding_images), (0, 0));
     }

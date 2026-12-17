@@ -197,6 +197,17 @@ pub const COPY: &str = "Copy";
 pub const COPY_CODE: &str = "Copy code";
 pub const COPIED: &str = "Copied";
 
+/// The button over a chat that is scrolled up, with nothing new below.
+pub const JUMP_TO_LATEST: &str = "Jump to latest";
+
+/// The same button once messages came in below: it says how many.
+pub fn new_messages(count: usize) -> String {
+    match count {
+        1 => "1 new message".to_owned(),
+        n => format!("{n} new messages"),
+    }
+}
+
 pub fn recipient(name: &str) -> String {
     format!("→ {name}")
 }

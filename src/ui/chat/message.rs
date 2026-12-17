@@ -78,6 +78,28 @@ fn time<'a>(at: u64) -> Option<El<'a>> {
     )
 }
 
+/// The exact time of a message that has no header of its own (it is stacked
+/// under the one above), for its action bar: shown on hover and on Tab.
+fn bar_time<'a>(stacked: bool, at: u64) -> Option<El<'a>> {
+    let (_, exact) = times(at).filter(|_| stacked)?;
+    Some(
+        container(text(exact).size(text_size::CAPTION).color(MUTED))
+            .padding(sp::CHIP)
+            .into(),
+    )
+}
+
+/// The things after Copy in an action bar, side by side; none when empty.
+fn after_copy<'a>(items: impl IntoIterator<Item = El<'a>>) -> Option<El<'a>> {
+    let items: Vec<El<'a>> = items.into_iter().collect();
+    (!items.is_empty()).then(|| {
+        iced::widget::Row::with_children(items)
+            .spacing(sp::S2)
+            .align_y(Center)
+            .into()
+    })
+}
+
 /// The model an agent runs on, small and quiet: its tool's initial and the
 /// short name. The full name is on hover.
 fn model<'a>(project: &Project, party: Party) -> Option<El<'a>> {
@@ -476,7 +498,8 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     let Frame::Card { mine } = card else {
         // The agent's own replies lie on the chat itself.
         let answer = all.max_width(WIDEST).width(Fill);
-        return with_actions(answer, words, picked, None, side);
+        let when = after_copy(bar_time(look.stacked, said.at));
+        return with_actions(answer, words, picked, when, side);
     };
     // Mail is a compact card, tinted and set to the side it came from.
     let tint = if mine { GREEN } else { BLUE };
@@ -485,7 +508,8 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
         .max_width(WIDEST)
         .padding([sp::S8, sp::S12])
         .style(note_box(tint));
-    let card = with_actions(card, words, picked, None, side);
+    let when = after_copy(bar_time(look.stacked, said.at));
+    let card = with_actions(card, words, picked, when, side);
     let aside = if mine {
         Padding::ZERO.left(ASIDE)
     } else {
@@ -550,7 +574,12 @@ fn bubble<'a>(
         );
     }
     let movable = look.movable && entry.thread == crate::model::Thread::General;
-    let extra = movable.then(|| move_button(entry));
+    let extra = after_copy(
+        movable
+            .then(|| move_button(entry))
+            .into_iter()
+            .chain(bar_time(look.stacked, said.at)),
+    );
     let side = Side::Before {
         stacked: look.stacked,
     };
@@ -616,6 +645,19 @@ mod tests {
         let year = at(1_797_000_000 - 400 * 86_400);
         assert!(stamp(&year, &now).contains("2025"));
         assert_eq!(times(0), None);
+    }
+
+    #[test]
+    fn a_stacked_message_has_its_exact_time_in_its_action_bar() {
+        // Under another message's header it has no time of its own.
+        assert!(bar_time(true, 1_797_000_000).is_some());
+        // With a header of its own the time is there already.
+        assert!(bar_time(false, 1_797_000_000).is_none());
+        // Never saved: nothing to show.
+        assert!(bar_time(true, 0).is_none());
+        let (_, exact) = times(1_797_000_000).unwrap();
+        assert!(exact.contains(':'), "{exact}");
+        assert_eq!(exact.matches(':').count(), 2, "seconds are shown: {exact}");
     }
 
     #[test]
