@@ -5892,6 +5892,25 @@ impl App {
         true
     }
 
+    /// A worker question must not discard a lead's unfinished block or
+    /// actions saved for the end of its turn. The inbox already holds the
+    /// question, so the lead can finish safely and read it next.
+    fn cut_for_mail(&mut self, pi: usize, target: AgentId, question: bool) -> bool {
+        let Some(agent) = self.state.projects[pi].agent(target) else {
+            return false;
+        };
+        if question
+            && (agent.outbox.waiting().next().is_some()
+                || actions::writing_block(&agent.turn_text, &agent.live))
+        {
+            return false;
+        }
+        agent.busy
+            && self.turns.contains_key(&(pi, target))
+            && self.lives.contains_key(&(pi, target))
+            && self.interrupt_for_message(pi, target)
+    }
+
     /// Stops a turn because the user has something new to say.
     fn interrupt(&mut self, pi: usize, id: AgentId) {
         self.stop_turn(pi, id, "Interrupted to read your message.");
@@ -6898,15 +6917,8 @@ impl App {
                 // the busy lead like a message from the user does.
                 let asks = routed == Route::Cut;
                 if now || asks {
-                    let cut = self.state.projects[pi]
-                        .agent(target)
-                        .is_some_and(|a| a.busy && (asks || sends_down(&caller.role, &a.role)))
-                        && self.turns.contains_key(&(pi, target))
-                        && self.lives.contains_key(&(pi, target));
-                    // Only a successful cut counts: if the interrupt itself
-                    // fails (the turn runs on the per-turn runner, or an
-                    // earlier cut is still open) nothing is done.
-                    let cut = cut && self.interrupt_for_message(pi, target);
+                    let cut = (asks || sends_down(role, &target_role))
+                        && self.cut_for_mail(pi, target, asks);
                     said = match (cut, asks) {
                         (true, true) => Some(
                             "interrupted: your question cut its running step; it reads it next.",
@@ -12172,19 +12184,8 @@ pub(crate) mod tests {
     fn a_workers_question_cuts_its_busy_live_lead_like_a_user_message() {
         let rt = session::tests::runtime();
         let _guard = rt.enter();
-        let (mut app, worker) = resumed_worker();
-        let lead = app.state.projects[0].lead_of(0).unwrap().id;
-        let agent = app.state.projects[0].agent_mut(lead).unwrap();
-        agent.busy = false;
-        agent.ready = true;
-        agent.inbox.clear();
-        let _ = app.answer(lead, "go");
-        let live = session::tests::started(0);
-        live.send("slow job", true, None).unwrap();
-        app.lives.insert((0, lead), live.clone());
-        app.state.projects[0].agent_mut(lead).unwrap().busy = true;
+        let (mut app, worker, lead, live) = busy_live_lead();
         let to = app.state.projects[0].agent(lead).unwrap().name.clone();
-        // No `now`: a question is urgent by itself.
         let tell = Action::Tell {
             to,
             text: "Which endpoint returns the users?".to_owned(),
@@ -12201,6 +12202,55 @@ pub(crate) mod tests {
         let agent = app.state.projects[0].agent(lead).unwrap();
         assert!(!agent.busy && !agent.stopped_by_user);
         assert!(agent.inbox.iter().any(|m| m.contains("Which endpoint")));
+        app.halt_all();
+    }
+
+    fn busy_live_lead() -> (App, AgentId, AgentId, session::Live) {
+        let (mut app, worker) = resumed_worker();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let agent = app.state.projects[0].agent_mut(lead).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(lead, "go");
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert((0, lead), live.clone());
+        app.state.projects[0].agent_mut(lead).unwrap().busy = true;
+        (app, worker, lead, live)
+    }
+
+    #[test]
+    fn a_question_waits_for_a_streaming_or_pending_action() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker, lead, live) = busy_live_lead();
+        let number = app.turns[&(0, lead)].number;
+        let to = app.state.projects[0].agent(lead).unwrap().name.clone();
+        let block = "```sugento\n{\"do\":\"report\",\"text\":\"ready\"}\n```";
+        for (text, event) in [
+            ("أي فرع؟", RunEvent::Delta("```sugento\n{".into())),
+            ("Which endpoint?", RunEvent::Text(block.into())),
+        ] {
+            let _ = app.on_run(0, lead, number, event);
+            let tell = Action::Tell {
+                to: to.clone(),
+                text: text.into(),
+                now: false,
+            };
+            let _ = app.apply_actions(0, worker, vec![tell]);
+            assert!(!live.was_cut());
+            assert!(
+                app.state.projects[0]
+                    .agent(lead)
+                    .unwrap()
+                    .inbox
+                    .iter()
+                    .any(|m| m.contains(text))
+            );
+        }
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert_eq!(agent.outbox.waiting().count(), 1);
         app.halt_all();
     }
 

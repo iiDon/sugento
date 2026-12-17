@@ -289,6 +289,14 @@ pub fn chips(text: &str, shown: impl Fn(&Action) -> bool) -> Vec<String> {
 const OPEN: &str = "```sugento";
 const CLOSE: &str = "```";
 
+/// A streaming block is not in the outbox until its text arrives.
+pub fn writing_block(text: &str, live: &str) -> bool {
+    live.contains(OPEN)
+        || text
+            .rsplit_once(OPEN)
+            .is_some_and(|(_, tail)| !tail.contains(CLOSE))
+}
+
 /// Splits a reply into the text for people and the JSON blocks.
 fn split(text: &str) -> (String, Vec<String>) {
     let mut clean = String::new();
