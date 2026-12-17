@@ -2251,7 +2251,7 @@ fn sparks(
         let x = board_middle(shown, repo, board_width).unwrap_or(slot.x + slot.width / 2.0);
         all.push(Spark {
             from: iced::Point::new(x, 0.0),
-            plug: Some(iced::Point::new(x, 0.0)),
+            dive: true,
             slot,
             flight,
             color: VIOLET,
@@ -2285,7 +2285,7 @@ fn sparks(
         };
         all.push(Spark {
             from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
-            plug: None,
+            dive: false,
             slot,
             flight,
             color: hop_color(project, to, how),
@@ -3313,7 +3313,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             };
             flying.push(Spark {
                 from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
-                plug: None,
+                dive: false,
                 slot: end,
                 flight,
                 color: hop_color(project, to, how),

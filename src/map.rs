@@ -884,8 +884,8 @@ impl Flight {
 /// One spark on its way to a card's place on the board.
 pub struct Spark {
     pub from: Point,
-    /// Where the lead's line enters the board; the spark passes through it.
-    pub plug: Option<Point>,
+    /// New workers dive from the board's top. Other cards hop between lanes.
+    pub dive: bool,
     /// The card's place: its top-left corner and its width.
     pub slot: Rectangle,
     pub flight: Flight,
@@ -1185,37 +1185,33 @@ fn draw_cheer(frame: &mut Frame, cheer: &Cheer, t: f32) {
     }
 }
 
+impl Spark {
+    fn target(&self) -> Point {
+        Point::new(self.slot.center_x(), self.slot.y + 6.0)
+    }
+
+    fn position(&self, progress: f32) -> Point {
+        let target = self.target();
+        let (leave, arrive) = if self.dive {
+            (40.0, 44.0)
+        } else {
+            (-54.0, 70.0)
+        };
+        bezier(
+            self.from,
+            Point::new(self.from.x, self.from.y + leave),
+            Point::new(target.x, target.y - arrive),
+            target,
+            progress.clamp(0.0, 1.0),
+        )
+    }
+}
+
 fn draw_spark(frame: &mut Frame, spark: &Spark, fly: f32, open: f32) {
     let slot = spark.slot;
+    let target = spark.target();
     let color = spark.color;
     let bright = mix(color, Color::WHITE, 0.55);
-    let target = Point::new(slot.x + slot.width / 2.0, slot.y + 6.0);
-    let place = |u: f32| -> Point {
-        let u = u.clamp(0.0, 1.0);
-        match spark.plug {
-            Some(plug) if u < 0.35 => {
-                let t = u / 0.35;
-                Point::new(
-                    spark.from.x + (plug.x - spark.from.x) * t,
-                    spark.from.y + (plug.y - spark.from.y) * t,
-                )
-            }
-            Some(plug) => bezier(
-                plug,
-                Point::new(plug.x, plug.y + 40.0),
-                Point::new(target.x, target.y - 44.0),
-                target,
-                (u - 0.35) / 0.65,
-            ),
-            None => bezier(
-                spark.from,
-                Point::new(spark.from.x, spark.from.y - 54.0),
-                Point::new(target.x, target.y - 70.0),
-                target,
-                u,
-            ),
-        }
-    };
     if fly > 0.0 && open <= 0.0 {
         // Slow at the start, fast at the end, like something falling.
         let at = fly * (0.35 + 0.65 * fly);
@@ -1226,11 +1222,11 @@ fn draw_spark(frame: &mut Frame, spark: &Spark, fly: f32, open: f32) {
             }
             let fade = 1.0 - tail as f32 / 14.0;
             frame.fill(
-                &Path::circle(place(behind), 1.2 + 4.6 * fade),
+                &Path::circle(spark.position(behind), 1.2 + 4.6 * fade),
                 color.scale_alpha(fade * fade * 0.85),
             );
         }
-        let head = place(at);
+        let head = spark.position(at);
         frame.fill(&Path::circle(head, 20.0), color.scale_alpha(0.10));
         frame.fill(&Path::circle(head, 12.0), color.scale_alpha(0.22));
         frame.fill(&Path::circle(head, 5.5), bright);
@@ -1305,7 +1301,7 @@ mod tests {
     fn spark(flight: Flight) -> Spark {
         Spark {
             from: Point::ORIGIN,
-            plug: None,
+            dive: false,
             slot: Rectangle::new(Point::new(0.0, 100.0), iced::Size::new(200.0, 80.0)),
             flight,
             color: VIOLET,
@@ -1314,6 +1310,20 @@ mod tests {
 
     fn after(start: Instant, seconds: f32) -> Instant {
         start + Duration::from_secs_f32(seconds)
+    }
+
+    #[test]
+    fn a_new_worker_leaves_the_board_edge_immediately() {
+        let mut worker = spark(Flight {
+            start: Instant::now(),
+            fly: 0.35,
+            open: 0.5,
+        });
+        worker.dive = true;
+        worker.from = Point::new(420.0, 0.0);
+        assert_eq!(worker.position(0.0), worker.from);
+        assert!(worker.position(0.1).y > 0.0);
+        assert_eq!(worker.position(1.0), Point::new(100.0, 106.0));
     }
 
     #[test]
