@@ -916,6 +916,8 @@ fn only_this_folder_starts_git_or_gh() {
                 "setup.rs",
                 "update.rs",
                 "main.rs",
+                // Starts this exe again as the crash watcher.
+                "crash.rs",
                 "runner/leftovers.rs",
                 // Test only: starts this test binary as the fake Claude.
                 "session/tests.rs",

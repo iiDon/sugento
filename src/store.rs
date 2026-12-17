@@ -189,18 +189,24 @@ pub fn log_line(name: &str, reason: &str) {
     let Some(path) = folder().map(|f| f.join(name)) else {
         return;
     };
+    append_line(&path, std::process::id(), reason);
+}
+
+/// `log_line` for a given file and pid: the crash watcher writes the app's
+/// end into the app's log after the app is gone.
+pub fn append_line(path: &Path, pid: u32, reason: &str) {
     let reason: String = reason.chars().take(300).collect();
     let reason = reason.as_str();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let reason = reason.replace(['\r', '\n'], " ");
-    let line = format!("{now} pid={} {reason}", std::process::id());
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let line = format!("{now} pid={pid} {reason}");
+    let old = std::fs::read_to_string(path).unwrap_or_default();
     let mut lines: Vec<&str> = old.lines().collect();
     lines.push(&line);
     let from = lines.len().saturating_sub(50);
-    let _ = std::fs::write(&path, lines[from..].join("\n") + "\n");
+    let _ = std::fs::write(path, lines[from..].join("\n") + "\n");
 }
 
 fn file() -> Option<PathBuf> {

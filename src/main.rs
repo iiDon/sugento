@@ -16,6 +16,8 @@ mod claude_files;
 mod column_actions;
 #[cfg(windows)]
 mod crash;
+#[cfg(unix)]
+mod crash_unix;
 mod demo;
 mod digest;
 mod events;
@@ -24,6 +26,7 @@ mod github;
 mod heartbeat;
 mod icons;
 mod keep;
+mod last_run;
 mod lock;
 mod managed_seed;
 mod map;
@@ -398,6 +401,11 @@ fn expand(folder: &str) -> String {
 static EXIT_REASON: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 fn main() -> iced::Result {
+    // The crash watcher is this exe too: it must not open a window.
+    #[cfg(windows)]
+    if let Some(code) = crash::watcher() {
+        std::process::exit(code);
+    }
     fix_path();
     // Reads the user's git settings in the background, so no UI-thread call
     // finds the read still to do (a slow git would freeze the window).
@@ -460,8 +468,16 @@ fn main() -> iced::Result {
     if _lock.is_some() {
         crash::install();
     }
+    #[cfg(unix)]
+    if _lock.is_some() {
+        crash_unix::install();
+    }
     // A copy running without the lock must leave the owner's log alone.
     if let Some(owner) = &_lock {
+        // Read before this run's start line goes in.
+        if let Some(folder) = store::folder() {
+            last_run::remember(&folder);
+        }
         store::start_exit_log(owner);
         slow::watch();
         let before = std::panic::take_hook();
@@ -1702,6 +1718,10 @@ impl App {
             app.notice = Some(LIVE_FLIP_NOTICE.to_owned());
             // The marker reaches the disk now, so this is said only once.
             app.save();
+        }
+        // The last run did not close normally: where its log or dump is.
+        if !demo && app.notice.is_none() {
+            app.notice = last_run::NOTICE.get().cloned();
         }
         app.sync_texts();
         if !demo {

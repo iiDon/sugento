@@ -13,6 +13,7 @@ type Handler = fn(&[String]) -> Option<i32>;
 
 const SWITCHES: &[(&str, Handler)] = &[
     ("--check-worktree", check_worktree),
+    ("--crash-probe", crash_probe),
     ("--guard-probe", guard_probe),
     ("--mail-once", mail_once),
 ];
@@ -24,6 +25,30 @@ pub fn run(args: &[String]) -> Option<i32> {
         .find(|(name, _)| args.iter().any(|a| a == name))?;
     crate::store::enter_test_only_switch();
     handler(args)
+}
+
+/// `sugento --crash-probe <access|abort> <folder>`: sets up the crash records
+/// in the given folder, then crashes on purpose (see tests/crash_probe.rs).
+/// On Windows `abort` is a fast fail, which no handler in the app sees.
+fn crash_probe(args: &[String]) -> Option<i32> {
+    let at = args.iter().position(|a| a == "--crash-probe")?;
+    let (Some(kind), Some(home)) = (args.get(at + 1), args.get(at + 2)) else {
+        return Some(2);
+    };
+    crate::store::use_explicit_test_folder(std::path::Path::new(home));
+    #[cfg(windows)]
+    crate::crash::install();
+    #[cfg(unix)]
+    crate::crash_unix::install();
+    match kind.as_str() {
+        // An address no program owns, out of sight of the optimiser.
+        "access" => unsafe {
+            std::ptr::without_provenance_mut::<u8>(std::hint::black_box(16)).write_volatile(1)
+        },
+        "abort" => std::process::abort(),
+        _ => return Some(2),
+    }
+    Some(0)
 }
 
 /// Test helper for the guard: a switch that forgets to pass its own folder and
@@ -318,7 +343,12 @@ mod tests {
     #[test]
     fn every_test_only_switch_goes_through_the_guard() {
         let names: Vec<&str> = super::SWITCHES.iter().map(|(name, _)| *name).collect();
-        for name in ["--check-worktree", "--mail-once", "--guard-probe"] {
+        for name in [
+            "--check-worktree",
+            "--crash-probe",
+            "--mail-once",
+            "--guard-probe",
+        ] {
             assert!(names.contains(&name), "{name} is not in SWITCHES");
         }
     }
