@@ -118,8 +118,10 @@ pub fn sent_to(to: &str) -> String {
     let to = to.trim();
     if to == "chief" {
         "sent to the orchestrator".to_owned()
-    } else if to == "lead" || to.starts_with("lead:") {
-        format!("sent to the {}", agent(to).to_lowercase())
+    } else if to == "lead" {
+        "sent to the team lead".to_owned()
+    } else if to.starts_with("lead:") {
+        format!("sent to the {}", agent(to))
     } else {
         format!("sent to {}", agent(to))
     }
@@ -128,6 +130,9 @@ pub fn sent_to(to: &str) -> String {
 /// An action chip as the screen shows it. Chips are saved with the chat, and
 /// older versions saved the address itself (`told lead:web`).
 pub fn chip(saved: &str) -> String {
+    if let Some(title) = saved.strip_prefix("started worker: ") {
+        return format!("Started a worker for {title}");
+    }
     match saved.strip_prefix("told ") {
         Some(to) => capital(&sent_to(to)),
         None => capital(saved),
@@ -136,7 +141,9 @@ pub fn chip(saved: &str) -> String {
 
 /// The keys under the message box while the agent works. Short, so the
 /// Stop and Send buttons keep their room; the first Esc says how to stop.
-pub const BUSY_KEYS: &str = "Enter: add now  ·  Queue: send later";
+pub const BUSY_KEYS: &str = "Enter: send now  ·  Queue: later";
+/// Live sessions take Enter next even after a failure. Queue waits for success.
+pub const LIVE_KEYS: &str = "Enter: next  ·  Queue: after success";
 
 /// A task whose work folder is gone, in short (cards, the chat header).
 pub const CLOSED: &str = "Ended: its work folder was deleted";
@@ -214,6 +221,7 @@ mod tests {
         assert_eq!(sent_to("chief"), "sent to the orchestrator");
         // Saved by an older version, or by this one.
         assert_eq!(chip("told lead:api"), "Sent to the api team lead");
+        assert_eq!(chip("told lead:API"), "Sent to the API team lead");
         assert_eq!(chip("sent to Worker 5"), "Sent to Worker 5");
         assert_eq!(chip("done"), "Done");
         assert_eq!(chip(""), "");

@@ -786,7 +786,10 @@ fn close(project: &mut Project, id: u64) {
     tell_lead(
         project,
         repo,
-        format!("The task \"{title}\" ended: its work folder was deleted."),
+        format!("The task \"{title}\" was closed: its folder was removed."),
+        Some(format!(
+            "The task \"{title}\" ended: its work folder was deleted."
+        )),
     );
 }
 
@@ -830,16 +833,17 @@ pub fn reopen(project: &mut Project, id: u64) -> bool {
         project,
         repo,
         format!("The task \"{title}\" is open again."),
+        None,
     );
     true
 }
 
-fn tell_lead(project: &mut Project, repo: usize, text: String) {
+fn tell_lead(project: &mut Project, repo: usize, text: String, display: Option<String>) {
     if let Some(lead) = project.lead_of(repo).map(|a| a.id)
         && let Some(lead) = project.agent_mut(lead)
     {
         lead.notes.push(format!("[from system] {text}"));
-        lead.push(Who::System, text);
+        lead.push(Who::System, display.unwrap_or(text));
     }
 }
 
@@ -1279,6 +1283,13 @@ mod tests {
         assert!(!closed.needs_user);
         assert_eq!(closed.kind, Kind::Shipped);
         assert_eq!(closed.label, crate::words::CLOSED);
+        let lead = project.lead_of(0).unwrap();
+        let title = &closed.title;
+        let note =
+            format!("[from system] The task \"{title}\" was closed: its folder was removed.");
+        assert!(lead.notes.contains(&note));
+        let shown = format!("The task \"{title}\" ended: its work folder was deleted.");
+        assert!(lead.transcript.iter().any(|entry| entry.text == shown));
         // The worker and its chat stay.
         let agent = project.agent(closed.worker).unwrap();
         assert!(

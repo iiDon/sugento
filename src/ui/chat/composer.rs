@@ -318,6 +318,8 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         ("Enter sends  ·  Shift+Enter: new line", MUTED)
     } else if app.stop_armed(agent.id) {
         ("Press Esc again to stop", ORANGE)
+    } else if app.has_live_turn(agent.id) {
+        (crate::words::LIVE_KEYS, MUTED)
     } else {
         (crate::words::BUSY_KEYS, MUTED)
     };
