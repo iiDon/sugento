@@ -800,7 +800,7 @@ pub struct Project {
     /// The orchestrator and the leads never get anything else.
     #[serde(default)]
     pub sugento_tools_only: bool,
-    /// Keep one Claude process open per agent instead of starting one for
+    /// Keep one Claude or Codex process open per agent instead of starting one for
     /// every message (#111). On unless the user turned it off.
     #[serde(default = "default_live")]
     pub live_session: bool,

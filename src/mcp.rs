@@ -81,6 +81,25 @@ pub struct Attach {
     pub token: Secret,
 }
 
+impl Attach {
+    /// Sugento's server of a Codex pass, as `codex app-server` takes it: one
+    /// key of the chat's `config`, sent on standard input (`-p` is refused
+    /// there). The address is read from the pass's own profile file, so it is
+    /// the same server and token; the token is in no argument or variable.
+    pub fn codex_server(&self) -> Option<(String, Value)> {
+        let text = std::fs::read_to_string(&self.config).ok()?;
+        let url = text
+            .lines()
+            .find_map(|line| line.strip_prefix("url = \"")?.strip_suffix('"'))?;
+        let server = json!({
+            "url": url,
+            "http_headers": {"Authorization": format!("Bearer {}", self.token.0)},
+            "default_tools_approval_mode": "approve",
+        });
+        Some((format!("mcp_servers.{NAME}"), server))
+    }
+}
+
 /// The turn number of a token that is bound to no turn (between the turns of
 /// a live session). Real turns count from 1.
 pub const IDLE: u64 = 0;
@@ -185,13 +204,24 @@ impl Pass {
         self.attach.clone()
     }
 
+    pub fn listed(&self) -> bool {
+        lock(&self.tokens)
+            .get(&self.attach.token)
+            .is_some_and(|(_, _, listed, _)| *listed)
+    }
+
     /// Makes the token work for this turn of a live session, and nothing
     /// else: the entry of the token now names this owner and role. Called
     /// under the session's lock, before the message is written.
     pub fn bind(&self, owner: Owner, role: Role) {
         let mut tokens = lock(&self.tokens);
         let count = changed(&self.drain);
-        tokens.insert(self.attach.token.clone(), (owner, role, false, count));
+        // A live client can list once while opening the chat, before the
+        // first bind, and use that same list for every turn.
+        let listed = tokens
+            .get(&self.attach.token)
+            .is_some_and(|(_, previous, listed, _)| *listed && previous == &role);
+        tokens.insert(self.attach.token.clone(), (owner, role, listed, count));
     }
 
     /// The turn is over: a tool call with the token is refused until the next
@@ -389,12 +419,12 @@ impl Server {
             .is_none_or(|(.., changed)| *changed > accepted)
     }
 
-    /// Did the tool ask for our tools with this token? For a tool that does
-    /// not report which servers connected, that is the sign.
-    pub fn listed(&self, token: &Secret) -> bool {
+    /// The pass may belong to the turn, the live process, or the fallback
+    /// stream. The owner identifies it in all three cases.
+    pub fn listed(&self, owner: Owner) -> bool {
         lock(&self.tokens)
-            .get(token)
-            .is_some_and(|(_, _, listed, _)| *listed)
+            .values()
+            .any(|(bound, _, listed, _)| *listed && *bound == owner)
     }
 
     pub(crate) fn log(&self, line: &str) {

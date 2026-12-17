@@ -1162,6 +1162,29 @@ fn a_codex_turn_leaves_the_users_files_as_they_were() {
 }
 
 #[test]
+fn a_live_codex_chat_gets_the_same_server_and_token_as_the_profile() {
+    let folder = folder("codex-live");
+    let home = fake_home(&folder);
+    let (mut server, _listener) = Server::bind(folder.join("mcp")).unwrap();
+    server.use_codex_home(home.clone());
+    let pass = server.pass_codex(owner(1), Role::Chief).unwrap();
+    let attach = pass.attach();
+    let (key, value) = attach.codex_server().unwrap();
+    assert_eq!(key, format!("mcp_servers.{NAME}"));
+    let profile = std::fs::read_to_string(&attach.config).unwrap();
+    let url = value["url"].as_str().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    assert!(profile.contains(&format!("url = \"{url}\"")));
+    let header = value["http_headers"]["Authorization"].as_str().unwrap();
+    assert!(profile.contains(header), "the same token");
+    assert_eq!(value["default_tools_approval_mode"], "approve");
+    // The file goes with the pass: nothing to read after it.
+    drop(pass);
+    assert!(attach.codex_server().is_none());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn only_profiles_of_processes_that_are_gone_are_removed() {
     let folder = folder("codex-pids");
     let home = fake_home(&folder);
@@ -1205,6 +1228,66 @@ fn start_codex(app: &mut App, id: AgentId) {
     agent.spec.provider = crate::model::Provider::Codex;
     app.state.projects[0].deliver(id, "user", "go");
     let _ = app.after_change(0);
+}
+
+#[test]
+fn live_codex_can_list_before_binding_and_call_across_turns() {
+    let (mut app, folder) = app("codex-list");
+    let (_, worker, _) = team(&mut app);
+    app.state.projects[0].live_session = true;
+    let home = fake_home(&folder);
+    let (mut server, listener) = Server::bind(folder.join("live")).unwrap();
+    server.use_codex_home(home);
+    serving(&server, listener);
+    app.mcp = Some(server);
+    start_codex(&mut app, worker);
+    let key = (0, worker);
+    let live = app.lives[&key].clone();
+    let server = app.mcp.as_ref().unwrap();
+    let token = lock(&server.tokens)
+        .iter()
+        .find(|(_, (owner, ..))| owner.agent == worker)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(stamp_of(&app, &token).turn, IDLE);
+    assert_eq!(
+        post(server.port, &token.0, &rpc("tools/list", json!({}))).0,
+        200
+    );
+    let role = app.state.projects[0].agent(worker).unwrap().role.clone();
+    let rt = crate::session::tests::runtime();
+    rt.block_on(async {
+        crate::session::tests::open_fake_codex(&live, None).await;
+        for prompt in ["first", "second"] {
+            let number = app.turns[&key].number;
+            let owner = Owner {
+                project: 0,
+                agent: worker,
+                turn: number,
+            };
+            live.send("slow", true, Some((owner, role.clone())))
+                .unwrap();
+            let mut events = std::pin::pin!(live.events());
+            let event = timeout(Duration::from_secs(10), events.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(event, RunEvent::Session(_)));
+            let _ = app.on_run(0, worker, number, event);
+            assert!(ask(&mut app, &token, json!({})).is_ok(), "{prompt}");
+            assert!(app.turns[&key].connected);
+            if prompt == "first" {
+                assert!(live.interrupt());
+                assert!(live.settled().await);
+                assert!(ask(&mut app, &token, json!({})).is_err());
+                end(&mut app, worker, "ok");
+                start_codex(&mut app, worker);
+            }
+        }
+        app.halt_all();
+    });
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[test]

@@ -30,7 +30,7 @@ const INTERRUPT_SPAN: Duration = Duration::from_secs(60 * 60);
 
 /// With mail waiting, a turn with no stream event for this long is stuck,
 /// whatever the CPU says: a tool in a busy loop must not run for ever.
-const NO_EVENT_CEILING: Duration = Duration::from_secs(90 * 60);
+pub(crate) const NO_EVENT_CEILING: Duration = Duration::from_secs(90 * 60);
 
 /// A rise of CPU time at least this big between two looks is a sign of life.
 const CPU_LIFE: Duration = Duration::from_millis(50);

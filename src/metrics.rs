@@ -309,6 +309,18 @@ pub fn codex_usage(line: &Value) -> Option<Tokens> {
     split_cached(&line["usage"], "cached_input_tokens")
 }
 
+/// The token count of a live Codex process (`codex app-server`): the chat's
+/// running total in a `thread/tokenUsage/updated` line, as `codex exec` gives
+/// it in `turn.completed`.
+pub fn codex_live_usage(total: &Value) -> Option<Tokens> {
+    let usage = serde_json::json!({
+        "input_tokens": total["inputTokens"],
+        "cached_input_tokens": total["cachedInputTokens"],
+        "output_tokens": total["outputTokens"],
+    });
+    split_cached(&usage, "cached_input_tokens")
+}
+
 /// The token count in Gemini's `result` line, as its documentation has it.
 pub fn gemini_usage(line: &Value) -> Option<Tokens> {
     if line["type"].as_str() != Some("result") {

@@ -1333,7 +1333,7 @@ pub struct App {
     demo_step: u64,
     /// The turn each busy agent is running.
     turns: HashMap<(usize, AgentId), Turn>,
-    /// The open Claude process of an agent, when live sessions are on.
+    /// The open Claude or Codex process of an agent, when live sessions are on.
     lives: HashMap<(usize, AgentId), session::Live>,
     /// Turns in a row, by agent, whose live session started without Sugento's
     /// tools.
@@ -6421,7 +6421,7 @@ impl App {
             // Whether this turn has Sugento's tools, with a pass of its own or
             // the live process's.
             let tools = pass.is_some();
-            // A live session only when switched on, for Claude, and when this
+            // A live session only when switched on, for Claude or Codex, and when this
             // turn can use the open process; otherwise the usual per-turn
             // runner, which is also the fallback for any error. Nothing is
             // opened for an agent that may not start now.
@@ -6436,7 +6436,7 @@ impl App {
                 );
             }
             let wants_live = project.live_session
-                && request.provider == Provider::Claude
+                && matches!(request.provider, Provider::Claude | Provider::Codex)
                 && allowed
                 && !self.live_off.contains(&(pi, id));
             if !wants_live
@@ -6561,10 +6561,17 @@ impl App {
         let Some(turn) = self.turns.get_mut(&key) else {
             return;
         };
-        if turn.requested_spec.provider == Provider::Codex
-            && let (Some(server), Some(pass)) = (&self.mcp, &turn.pass)
+        if !turn.connected
+            && turn.requested_spec.provider == Provider::Codex
+            && let Some(server) = &self.mcp
         {
-            turn.connected |= server.listed(&pass.attach().token);
+            // A fast turn can already be unbound when its text reaches the UI.
+            turn.connected |= self.lives.get(&key).and_then(session::Live::connected) == Some(true)
+                || server.listed(mcp::Owner {
+                    project: key.0,
+                    agent: key.1,
+                    turn: turn.number,
+                });
         }
     }
 
@@ -6888,6 +6895,15 @@ impl App {
                         .is_some_and(|a| a.inbox.is_empty() && !a.needs_user);
                     if let Some(why) = broke.as_ref().filter(|_| over) {
                         self.attempt_failed(pi, card, why);
+                    }
+                    // A worker that reported completion need not hold a live
+                    // slot (and its process tree) until the idle sweep.
+                    if self.state.projects[pi]
+                        .cards
+                        .iter()
+                        .any(|c| c.id == card && (c.is_finished() || c.is_over()))
+                    {
+                        end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                     }
                     tasks.push(self.poll_repo(pi, repo));
                 }
@@ -12080,6 +12096,8 @@ pub(crate) mod tests {
         let rt = session::tests::runtime();
         let _guard = rt.enter();
         let (mut app, worker, open) = app_for_the_cap(true);
+        app.state.projects[0].agent_mut(worker).unwrap().spec =
+            ModelSpec::parse("codex:gpt-5").unwrap();
         let _ = app.answer(worker, "go");
         // It started, but without a live process: the four are untouched.
         assert!(app.turns.contains_key(&(0, worker)));
@@ -12094,6 +12112,8 @@ pub(crate) mod tests {
         let rt = session::tests::runtime();
         let _guard = rt.enter();
         let (mut app, worker, open) = app_for_the_cap(false);
+        app.state.projects[0].agent_mut(worker).unwrap().spec =
+            ModelSpec::parse("codex:gpt-5").unwrap();
         let _ = app.answer(worker, "go");
         assert!(app.turns.contains_key(&(0, worker)));
         assert_eq!(app.lives.len(), 4);
@@ -12322,6 +12342,49 @@ pub(crate) mod tests {
                 .any(|m| m.contains("urgent from below"))
         );
         app.halt_all();
+    }
+
+    #[test]
+    fn a_workers_question_interrupts_a_codex_lead_and_reuses_the_chat() {
+        use iced::futures::StreamExt;
+        session::tests::runtime().block_on(async {
+            let (mut app, worker) = resumed_worker();
+            let project = &mut app.state.projects[0];
+            project.live_session = true;
+            let lead = project.lead_of(0).unwrap().id;
+            let agent = project.agent_mut(lead).unwrap();
+            agent.spec = ModelSpec::parse("codex:gpt-5").unwrap();
+            agent.busy = false;
+            agent.ready = true;
+            agent.inbox.clear();
+            agent.session = None;
+            let to = agent.name.clone();
+            let _ = app.answer(lead, "go");
+            let key = (0, lead);
+            let live = app.lives[&key].clone();
+            session::tests::open_fake_codex(&live, None).await;
+            live.send("slow job", true, None).unwrap();
+            let mut events = Box::pin(live.events());
+            let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(event, RunEvent::Session(_)));
+            let _ = app.on_run(0, lead, app.turns[&key].number, event);
+            let tell = Action::Tell {
+                to,
+                text: "Which endpoint returns the users?".into(),
+                now: false,
+            };
+            let _ = app.apply_actions(0, worker, vec![tell]);
+            assert!(live.was_cut() && !app.turns.contains_key(&key));
+            assert!(live.settled().await);
+            let _ = app.after_change(0);
+            assert!(app.turns[&key].prompt.contains("Which endpoint"));
+            assert!(app.lives[&key].tree().same(&live.tree()));
+            assert!(!live.is_over());
+            app.halt_all();
+        });
     }
 
     #[test]
@@ -12917,8 +12980,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn codex_and_gemini_agents_never_get_a_live_session() {
-        for spec in ["codex:gpt-5", "gemini:gemini-2.5-pro"] {
+    fn gemini_agents_never_get_a_live_session() {
+        for spec in ["gemini:gemini-2.5-pro"] {
             let (mut app, id) = resumed_worker();
             finish_with(&mut app, id, &[]);
             app.state.projects[0].live_session = true;
@@ -12929,6 +12992,40 @@ pub(crate) mod tests {
             assert!(!app.turns[&(0, id)].live, "{spec}");
             assert!(app.lives.is_empty(), "{spec}");
         }
+    }
+
+    #[test]
+    fn codex_agents_get_a_live_session_unless_it_is_off() {
+        for on in [true, false] {
+            let (mut app, id) = resumed_worker();
+            finish_with(&mut app, id, &[]);
+            app.state.projects[0].live_session = on;
+            app.state.projects[0].agent_mut(id).unwrap().spec =
+                ModelSpec::parse("codex:gpt-5").unwrap();
+            app.state.projects[0].deliver(id, "user", "next");
+            let _ = app.after_change(0);
+            assert!(app.turns.contains_key(&(0, id)));
+            assert_eq!(app.turns[&(0, id)].live, on);
+            assert_eq!(app.lives.len(), usize::from(on));
+            // Closing the app ends it like a Claude process.
+            app.halt_all();
+            assert!(app.lives.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_finished_codex_worker_releases_its_live_slot() {
+        let (mut app, id) = resumed_worker();
+        finish_with(&mut app, id, &[]);
+        app.state.projects[0].live_session = true;
+        app.state.projects[0].agent_mut(id).unwrap().spec =
+            ModelSpec::parse("codex:gpt-5").unwrap();
+        let _ = app.answer(id, "go");
+        let live = app.lives[&(0, id)].clone();
+        app.state.projects[0].cards[0].done = true;
+        finish_with(&mut app, id, &[]);
+        assert!(live.is_over() && !app.lives.contains_key(&(0, id)));
+        assert!(!app.live_off.contains(&(0, id)));
     }
 
     #[test]

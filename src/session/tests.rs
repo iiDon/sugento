@@ -27,6 +27,10 @@ fn fake_claude() {
         return;
     }
     std::thread::sleep(Duration::from_millis(start));
+    if mode == "codex" {
+        fake_codex();
+        return;
+    }
     let mut out = std::io::stdout();
     let pid = std::process::id();
     let echo_line = |out: &mut std::io::Stdout, text: &str| {
@@ -1421,6 +1425,817 @@ fn real_session_keeps_its_token_and_a_refused_call_fails_cleanly() {
             "a call passed with the token unbound: {said:?}"
         );
         assert!(!said[2].0.contains("tester-4711"), "{said:?}");
+    });
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+// ---- Codex (`codex app-server`) -------------------------------------------
+
+/// The fake `codex app-server`: answers the JSON-RPC lines the way codex-cli
+/// 0.178 does (recorded here), one turn per `turn/start`. Prompts with
+/// "slow" run until `turn/interrupt`, "ask" first asks the app for an
+/// approval, "refuse" gets an error answer, "limit" fails like a usage
+/// limit, "die" exits mid-turn.
+fn fake_codex() {
+    use std::io::{BufRead, Write};
+    let pid = std::process::id();
+    let mut out = std::io::stdout();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    fn say(out: &mut std::io::Stdout, value: Value) {
+        writeln!(out, "{value}").unwrap();
+        out.flush().unwrap();
+    }
+    let mut thread = String::new();
+    let mut total = 0u64;
+    let mut turns = 0u64;
+    let mut held: Option<String> = None;
+    let mut asking: Option<(String, String)> = None;
+    let finish = |out: &mut std::io::Stdout,
+                  thread: &str,
+                  turn: &str,
+                  prompt: &str,
+                  total: &mut u64| {
+        say(
+            out,
+            serde_json::json!({"method": "item/started", "params": {"item": {"type": "commandExecution", "id": "c1", "command": "echo hi", "status": "inProgress"}}}),
+        );
+        say(
+            out,
+            serde_json::json!({"method": "item/completed", "params": {"item": {"type": "agentMessage", "id": "m1", "text": format!("pid {pid} {prompt}"), "phase": "final_answer"}}}),
+        );
+        *total += 100;
+        say(
+            out,
+            serde_json::json!({"method": "thread/tokenUsage/updated", "params": {"threadId": thread, "turnId": turn, "tokenUsage": {"total": {"totalTokens": *total + 10, "inputTokens": *total, "cachedInputTokens": *total / 2, "outputTokens": 10}, "last": {}}}}),
+        );
+        say(
+            out,
+            serde_json::json!({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "completed", "error": null}}}),
+        );
+    };
+    while let Ok(line) = rx.recv() {
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let id = value["id"].clone();
+        let params = &value["params"];
+        match value["method"].as_str() {
+            Some("initialize") => say(
+                &mut out,
+                serde_json::json!({"id": id, "result": {"userAgent": "fake"}}),
+            ),
+            Some("initialized") => {}
+            Some("thread/start") => {
+                thread = "th-new".to_owned();
+                say(
+                    &mut out,
+                    serde_json::json!({"id": id, "result": {"thread": {"id": thread}}}),
+                );
+            }
+            Some("thread/resume") => {
+                thread = params["threadId"].as_str().unwrap().to_owned();
+                // The saved chat's total so far, said on resume.
+                total = 1000;
+                say(
+                    &mut out,
+                    serde_json::json!({"method": "thread/tokenUsage/updated", "params": {"threadId": thread, "turnId": "old", "tokenUsage": {"total": {"inputTokens": total, "cachedInputTokens": total / 2, "outputTokens": 0}}}}),
+                );
+                say(
+                    &mut out,
+                    serde_json::json!({"id": id, "result": {"thread": {"id": thread}}}),
+                );
+            }
+            Some("turn/start") => {
+                assert_eq!(params["threadId"], thread.as_str());
+                let prompt = params["input"][0]["text"].as_str().unwrap().to_owned();
+                if prompt == "unanswered" {
+                    continue;
+                }
+                if prompt == "refuse" {
+                    say(
+                        &mut out,
+                        serde_json::json!({"id": id, "error": {"code": -32600, "message": "turn refused"}}),
+                    );
+                    continue;
+                }
+                turns += 1;
+                let turn = format!("turn-{turns}");
+                say(
+                    &mut out,
+                    serde_json::json!({"id": id, "result": {"turn": {"id": turn, "status": "inProgress"}}}),
+                );
+                say(
+                    &mut out,
+                    serde_json::json!({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn, "status": "inProgress"}}}),
+                );
+                if prompt.contains("die") {
+                    std::process::exit(3);
+                }
+                if prompt.contains("limit") {
+                    let message = "You've hit your usage limit. Try again at 3:00 PM.";
+                    say(
+                        &mut out,
+                        serde_json::json!({"method": "error", "params": {"threadId": thread, "turnId": turn, "willRetry": true, "error": {"message": "Reconnecting... 1/5"}}}),
+                    );
+                    say(
+                        &mut out,
+                        serde_json::json!({"method": "error", "params": {"threadId": thread, "turnId": turn, "willRetry": false, "error": {"message": message}}}),
+                    );
+                    say(
+                        &mut out,
+                        serde_json::json!({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "failed", "error": {"message": message}}}}),
+                    );
+                    continue;
+                }
+                if prompt.contains("ask") {
+                    say(
+                        &mut out,
+                        serde_json::json!({"id": 990, "method": "item/commandExecution/requestApproval", "params": {"threadId": thread, "turnId": turn, "itemId": "c9"}}),
+                    );
+                    asking = Some((turn, prompt));
+                    continue;
+                }
+                if prompt.contains("slow") {
+                    say(
+                        &mut out,
+                        serde_json::json!({"method": "item/started", "params": {"item": {"type": "commandExecution", "id": "c2", "command": "sleep 60", "status": "inProgress"}}}),
+                    );
+                    held = Some(turn);
+                    continue;
+                }
+                finish(&mut out, &thread, &turn, &prompt, &mut total);
+            }
+            Some("turn/interrupt") => {
+                say(&mut out, serde_json::json!({"id": id, "result": {}}));
+                if let Some(turn) = held.take() {
+                    assert_eq!(params["turnId"], turn.as_str());
+                    say(
+                        &mut out,
+                        serde_json::json!({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "interrupted", "error": null}}}),
+                    );
+                }
+            }
+            // The app's answer to the approval request: refused, so the turn
+            // goes on.
+            None if id == 990 => {
+                assert!(value.get("error").is_some(), "{value}");
+                let (turn, prompt) = asking.take().unwrap();
+                finish(&mut out, &thread, &turn, &prompt, &mut total);
+            }
+            other => panic!("unexpected line {other:?}: {line}"),
+        }
+    }
+}
+
+fn codex_request(session: Option<&str>) -> TurnRequest {
+    TurnRequest {
+        provider: Provider::Codex,
+        model: "gpt-5.5".to_owned(),
+        session: session.map(str::to_owned),
+        ..request("")
+    }
+}
+
+/// A live Codex session on the fake, with its chat open.
+pub(crate) async fn codex_started(session: Option<&str>) -> Live {
+    let request = codex_request(session);
+    let live = Live::new(&request);
+    open_fake_codex(&live, session).await;
+    live
+}
+
+pub(crate) async fn open_fake_codex(live: &Live, session: Option<&str>) {
+    let request = codex_request(session);
+    let child = live.0.tree.spawn(&mut fake("codex", 0)).unwrap();
+    live.attach(child, None).unwrap();
+    let config = runner::codex_live_config(&request).await.unwrap();
+    live.open_chat(&request, config).await.unwrap();
+}
+
+fn usage_of(events: &[RunEvent]) -> Vec<(u64, bool)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Usage {
+                tokens,
+                running_total,
+            } => Some((tokens.total(), *running_total)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn codex_three_messages_are_one_process_on_one_chat() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        let mut pids = Vec::new();
+        let mut totals = Vec::new();
+        for n in 0..3 {
+            let events = one(&live, &format!("message {n}")).await;
+            assert!(
+                matches!(events.last(), Some(RunEvent::Finished { error: None })),
+                "{events:?}"
+            );
+            let ends = events
+                .iter()
+                .filter(|e| matches!(e, RunEvent::Finished { .. }))
+                .count();
+            assert_eq!(ends, 1);
+            // The delivery ack: the chat id, as `codex exec` gives it.
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, RunEvent::Session(s) if s == "th-new"))
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, RunEvent::Tool(t) if t == "Running echo hi"))
+            );
+            let said = texts(&events);
+            assert_eq!(said.len(), 1);
+            assert!(said[0].ends_with(&format!("message {n}")), "{said:?}");
+            pids.push(said[0].split_whitespace().nth(1).unwrap().to_owned());
+            // One count per turn, as the chat's running total.
+            let usage = usage_of(&events);
+            assert_eq!(usage.len(), 1, "{events:?}");
+            assert!(usage[0].1);
+            totals.push(usage[0].0);
+        }
+        assert_eq!(pids[0], pids[1]);
+        assert_eq!(pids[1], pids[2]);
+        assert!(totals.windows(2).all(|w| w[0] < w[1]), "{totals:?}");
+        live.halt();
+    });
+}
+
+#[test]
+fn codex_resumes_the_saved_chat_and_counts_only_new_tokens() {
+    runtime().block_on(async {
+        let live = codex_started(Some("th-old")).await;
+        assert!(live.fits(&codex_request(Some("th-old"))));
+        assert!(!live.fits(&codex_request(Some("th-other"))));
+        assert!(!live.fits(&codex_request(None)));
+        let events = one(&live, "hello").await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Session(s) if s == "th-old"))
+        );
+        // The total said on resume is not a turn of its own: the first turn
+        // hands on one total, which the card turns into what is new.
+        let mut metrics = crate::metrics::Metrics::default();
+        metrics.used(
+            crate::metrics::Tokens {
+                input: 500,
+                cached: 500,
+                output: 0,
+            },
+            true,
+        );
+        let before = metrics.tokens.unwrap().total();
+        assert!(usage_of(&events).iter().all(|(_, running)| *running));
+        for event in &events {
+            if let RunEvent::Usage {
+                tokens,
+                running_total,
+            } = event
+            {
+                metrics.used(*tokens, *running_total);
+            }
+        }
+        assert_eq!(metrics.tokens.unwrap().total() - before, 110);
+        live.halt();
+    });
+}
+
+#[test]
+fn codex_asks_nothing_that_could_hang_the_turn() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        let events = one(&live, "ask first").await;
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        assert_eq!(texts(&events).len(), 1);
+        live.halt();
+    });
+}
+
+#[test]
+fn codex_interrupt_ends_the_turn_and_the_process_answers_the_next_message() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        let first = texts(&one(&live, "hello").await)[0].clone();
+        assert!(!live.interrupt(), "nothing runs, nothing to cut");
+        live.send("slow job", true, None).unwrap();
+        // Codex must have said which turn runs before it can be cut.
+        for _ in 0..200 {
+            if lock(&live.0.codex).turn.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(live.interrupt());
+        let events = one(&live, "next").await;
+        let said = texts(&events);
+        assert_eq!(said.len(), 1, "{events:?}");
+        assert!(said[0].ends_with("next"), "{said:?}");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        let pid = |t: &str| t.split_whitespace().nth(1).unwrap().to_owned();
+        assert_eq!(pid(&first), pid(&said[0]));
+        assert!(!live.is_over());
+        live.halt();
+    });
+}
+
+#[test]
+fn codex_times_out_a_missing_start_or_completion_without_replaying() {
+    runtime().block_on(async {
+        for prompt in ["unanswered", "slow"] {
+            let live = codex_started(None).await;
+            live.send(prompt, true, None).unwrap();
+            let short = Duration::from_millis(200);
+            let start = if prompt == "slow" { OPEN_WAIT } else { short };
+            let events = tokio::time::timeout(
+                Duration::from_secs(10),
+                live.events_with_wait(start, short).collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(events.len(), if prompt == "slow" { 3 } else { 1 });
+            assert!(matches!(events.last(), Some(RunEvent::Finished { error: Some(e) }) if e.contains("stopped responding")));
+            assert!(live.is_over());
+        }
+    });
+}
+
+#[test]
+fn codex_keeps_large_lines_intact() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        let prompt = "界\n".repeat(80_000);
+        let events = one(&live, &prompt).await;
+        assert!(texts(&events)[0].ends_with(&prompt));
+        live.halt();
+    });
+}
+
+#[test]
+fn codex_ignores_late_replies_and_unrelated_notifications() {
+    use super::codex::{Codex, Seen};
+    use serde_json::json;
+    let mut codex = Codex::default();
+    codex.thread = Some("chat".into());
+    let mut pending = VecDeque::new();
+    let mut error = None;
+    let run = |codex: &mut Codex| {
+        let request: Value = serde_json::from_str(&codex.turn_start("go").unwrap()).unwrap();
+        request["id"].clone()
+    };
+    let first = run(&mut codex);
+    let mut read = |codex: &mut Codex, line: Value| codex.read(&line, &mut pending, &mut error);
+    assert_eq!(
+        read(
+            &mut codex,
+            json!({"method":"turn/started","params":{"turn":{"id":"a"}}})
+        ),
+        Seen::Working
+    );
+    assert_eq!(
+        read(
+            &mut codex,
+            json!({"method":"turn/completed","params":{"turn":{"id":"a"}}})
+        ),
+        Seen::TurnEnd
+    );
+    let second = run(&mut codex);
+    for line in [
+        json!({"id":first,"result":{"turn":{"id":"a"}}}),
+        json!({"method":"turn/started","params":{"turn":{"id":"a"}}}),
+        json!({"method":"turn/started","params":{"threadId":"child","turn":{"id":"x"}}}),
+        json!({"method":"turn/completed","params":{"turn":{"id":"a"}}}),
+    ] {
+        assert_eq!(read(&mut codex, line), Seen::Nothing);
+    }
+    assert_eq!(
+        read(
+            &mut codex,
+            json!({"id":second,"result":{"turn":{"id":"b"}}})
+        ),
+        Seen::Working
+    );
+    for line in [
+        json!({"method":"turn/started","params":{"turn":{"id":"b"}}}),
+        json!({"method":"error","params":{"turnId":"a","error":{"message":"old"}}}),
+        json!({"method":"turn/completed","params":{"turn":{"id":"a"}}}),
+        json!({"method":"item/completed","params":{"threadId":"child","item":{"type":"agentMessage","text":"wrong"}}}),
+        json!({"method":"future/notification"}),
+    ] {
+        assert_eq!(read(&mut codex, line), Seen::Nothing);
+    }
+    let answer = read(&mut codex, json!({"id":"q","method":"future/approval"}));
+    assert!(
+        matches!(answer, Seen::Answer(s) if serde_json::from_str::<Value>(&s).unwrap()["id"] == "q")
+    );
+    assert_eq!(
+        read(
+            &mut codex,
+            json!({"method":"turn/completed","params":{"turn":{"id":"b","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded","message":"Try again in 2 hours."}}}})
+        ),
+        Seen::TurnEnd
+    );
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending
+            .iter()
+            .all(|event| matches!(event, RunEvent::Session(id) if id == "chat"))
+    );
+    assert!(crate::resume::limit(&error.unwrap(), true, 1_800_000_000, 0).is_some());
+}
+
+#[test]
+fn codex_a_refused_turn_fails_and_the_process_stays() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        let events = one(&live, "refuse").await;
+        assert!(
+            matches!(events.last(), Some(RunEvent::Finished { error: Some(e) }) if e == "turn refused"),
+            "{events:?}"
+        );
+        assert_eq!(texts(&one(&live, "after").await).len(), 1);
+        live.halt();
+    });
+}
+
+#[test]
+fn codex_a_usage_limit_fails_the_turn_with_the_limit_text() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        let events = one(&live, "limit").await;
+        let Some(RunEvent::Finished { error: Some(error) }) = events.last() else {
+            panic!("{events:?}");
+        };
+        // A retry Codex makes by itself is not the error.
+        assert!(error.contains("usage limit"), "{error}");
+        assert!(crate::resume::limit(error, true, 1_800_000_000, 0).is_some());
+        live.halt();
+    });
+}
+
+#[test]
+fn codex_a_process_that_dies_mid_turn_fails_the_turn_and_is_over() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        let events = one(&live, "die now").await;
+        assert!(
+            matches!(events.last(), Some(RunEvent::Finished { error: Some(_) })),
+            "{events:?}"
+        );
+        for _ in 0..200 {
+            if live.is_over() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(live.is_over());
+        assert_eq!(live.send("again", true, None), Err(Refused::Closed));
+    });
+}
+
+#[test]
+fn codex_a_stop_wins_and_nothing_is_sent_after_it() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        live.halt();
+        assert_eq!(live.send("hi", true, None), Err(Refused::Stopped));
+        assert!(live.is_over());
+    });
+}
+
+#[test]
+fn codex_and_claude_processes_never_serve_each_other() {
+    let claude = Live::new(&request(""));
+    let codex = Live::new(&codex_request(None));
+    assert!(!claude.fits(&codex_request(None)));
+    assert!(!codex.fits(&request("")));
+    assert!(codex.fits(&codex_request(Some("th-1"))));
+    let mut lower = codex_request(None);
+    lower.effort = "low".to_owned();
+    assert!(!codex.fits(&lower));
+}
+
+#[test]
+fn the_codex_live_chat_gets_the_exec_settings_on_standard_input() {
+    let request = |full_access: bool| TurnRequest {
+        effort: "low".to_owned(),
+        full_access,
+        ..codex_request(None)
+    };
+    // Nothing but the mode on the command line: `-p` is refused there.
+    let command = runner::codex_live_command(&request(false));
+    assert_eq!(command.as_std().get_program(), "codex");
+    let args: Vec<_> = command.as_std().get_args().collect();
+    assert_eq!(args, ["app-server"]);
+    let config = |full_access| {
+        runtime()
+            .block_on(runner::codex_live_config(&request(full_access)))
+            .unwrap()
+    };
+    let safe = config(false);
+    assert_eq!(safe["model_reasoning_effort"], "low");
+    assert_eq!(safe["sandbox_workspace_write.network_access"], true);
+    let full = config(true);
+    assert!(full.get("sandbox_workspace_write.network_access").is_none());
+    // The sandbox and the approval policy go with the opening of the chat.
+    let mut codex = super::codex::Codex::default();
+    let (tx, _rx) = oneshot::channel();
+    let lines = codex.open(&request(true), full.clone(), tx);
+    let open: Value = serde_json::from_str(&lines[1]).unwrap();
+    assert_eq!(open["method"], "thread/start");
+    assert_eq!(open["params"]["sandbox"], "danger-full-access");
+    assert_eq!(open["params"]["approvalPolicy"], "never");
+    assert_eq!(open["params"]["model"], "gpt-5.5");
+    assert_eq!(open["params"]["config"], full);
+    let (tx, _rx) = oneshot::channel();
+    let lines = codex.open(&codex_request(Some("th-9")), safe, tx);
+    let open: Value = serde_json::from_str(&lines[1]).unwrap();
+    assert_eq!(open["method"], "thread/resume");
+    assert_eq!(open["params"]["threadId"], "th-9");
+    assert_eq!(open["params"]["sandbox"], "workspace-write");
+}
+
+#[test]
+fn codex_lines_are_read_like_the_exec_turn() {
+    use super::codex::{Codex, Seen};
+    let mut codex = Codex::default();
+    codex.turn = Some("t".into());
+    let mut pending = VecDeque::new();
+    let mut error = None;
+    let read = |line: &str,
+                codex: &mut Codex,
+                pending: &mut VecDeque<RunEvent>,
+                error: &mut Option<String>| {
+        let value: Value = serde_json::from_str(line).unwrap();
+        codex.read(&value, pending, error)
+    };
+    // A retry Codex makes by itself is no error; one it gives up on is.
+    read(
+        r#"{"method":"error","params":{"willRetry":true,"error":{"message":"retrying"}}}"#,
+        &mut codex,
+        &mut pending,
+        &mut error,
+    );
+    read(
+        r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","server":"sugento","tool":"whoami","arguments":{}}}}"#,
+        &mut codex,
+        &mut pending,
+        &mut error,
+    );
+    // Another server's tool shows nothing.
+    read(
+        r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","server":"other","tool":"x","arguments":{}}}}"#,
+        &mut codex,
+        &mut pending,
+        &mut error,
+    );
+    read(
+        r#"{"method":"item/completed","params":{"item":{"type":"fileChange","changes":[]}}}"#,
+        &mut codex,
+        &mut pending,
+        &mut error,
+    );
+    // An empty message is not a text.
+    read(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","text":""}}}"#,
+        &mut codex,
+        &mut pending,
+        &mut error,
+    );
+    let end = read(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"t","status":"failed","error":{"message":"boom"}}}}"#,
+        &mut codex,
+        &mut pending,
+        &mut error,
+    );
+    assert_eq!(end, Seen::TurnEnd);
+    assert_eq!(error.as_deref(), Some("boom"));
+    let tools: Vec<_> = pending
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Tool(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tools.len(), 2, "{pending:?}");
+    assert_eq!(tools[1], "Editing files");
+    assert!(!pending.iter().any(|e| matches!(e, RunEvent::Text(_))));
+    // A question from Codex gets an answer line, never silence.
+    let asked = read(
+        r#"{"id":7,"method":"item/tool/requestUserInput","params":{}}"#,
+        &mut codex,
+        &mut pending,
+        &mut error,
+    );
+    let Seen::Answer(answer) = asked else {
+        panic!("{asked:?}");
+    };
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["id"], 7);
+    assert!(answer["error"]["message"].is_string());
+}
+
+/// The proof run with the real tool: a few Codex tokens. Run it with
+/// `cargo test real_codex -- --ignored --nocapture`. Three messages on one
+/// `codex app-server` against three `codex exec` runs on one chat: the time
+/// from send to the first text and to the end of the turn, and the tokens of
+/// each turn.
+#[test]
+#[ignore = "uses the real codex tool and a few tokens"]
+fn real_codex_live_against_per_turn() {
+    let folder = std::env::temp_dir().join(format!("sugento-real-codex-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let base = TurnRequest {
+        effort: "low".to_owned(),
+        model: String::new(),
+        cwd: folder.clone(),
+        ..codex_request(None)
+    };
+    let ask = |n: usize| format!("Reply with just the word hi{n}.");
+    // (first text, end of turn, tokens of the turn) per message.
+    let row = |events: &[(Duration, RunEvent)], before: &mut crate::metrics::Metrics| {
+        let first = events
+            .iter()
+            .find(|(_, e)| matches!(e, RunEvent::Text(_)))
+            .map(|(t, _)| *t);
+        let end = events.last().map(|(t, _)| *t);
+        let old = before.tokens.map_or(0, |t| t.total());
+        for (_, event) in events {
+            if let RunEvent::Usage {
+                tokens,
+                running_total,
+            } = event
+            {
+                before.used(*tokens, *running_total);
+            }
+        }
+        let new = before.tokens.map_or(0, |t| t.total()) - old;
+        (first, end, new)
+    };
+    runtime().block_on(async {
+        // Before: one `codex exec` per message.
+        let mut per_turn = Vec::new();
+        let mut metrics = crate::metrics::Metrics::default();
+        let mut session = None;
+        for n in 0..3 {
+            let request = TurnRequest {
+                prompt: ask(n),
+                session: session.clone(),
+                ..base.clone()
+            };
+            let sent = Instant::now();
+            let events: Vec<(Duration, RunEvent)> = runner::run(request, Tree::default())
+                .map(|e| (sent.elapsed(), e))
+                .collect()
+                .await;
+            for (_, event) in &events {
+                if let RunEvent::Session(id) = event {
+                    session = Some(id.clone());
+                }
+            }
+            assert!(
+                matches!(events.last(), Some((_, RunEvent::Finished { error: None }))),
+                "{events:?}"
+            );
+            per_turn.push(row(&events, &mut metrics));
+        }
+        // After: one `codex app-server` for all three, on a new chat.
+        let mut live_rows = Vec::new();
+        let mut metrics = crate::metrics::Metrics::default();
+        let live = Live::new(&base);
+        for n in 0..3 {
+            let request = TurnRequest {
+                prompt: ask(n),
+                ..base.clone()
+            };
+            let sent = Instant::now();
+            let events: Vec<(Duration, RunEvent)> =
+                turn(live.clone(), request, true, None, Tree::default(), Vec::new())
+                    .map(|e| (sent.elapsed(), e))
+                    .collect()
+                    .await;
+            assert!(
+                matches!(events.last(), Some((_, RunEvent::Finished { error: None }))),
+                "{events:?}"
+            );
+            live_rows.push(row(&events, &mut metrics));
+        }
+        let ended = live.is_over();
+        live.halt();
+        println!("| message | per turn: first text | per turn: turn end | per turn: tokens | live: first text | live: turn end | live: tokens |");
+        for (n, (a, b)) in per_turn.iter().zip(&live_rows).enumerate() {
+            println!(
+                "| {} | {:.1} s | {:.1} s | {} | {:.1} s | {:.1} s | {} |",
+                n + 1,
+                a.0.unwrap_or_default().as_secs_f64(),
+                a.1.unwrap_or_default().as_secs_f64(),
+                a.2,
+                b.0.unwrap_or_default().as_secs_f64(),
+                b.1.unwrap_or_default().as_secs_f64(),
+                b.2
+            );
+        }
+        assert!(!ended, "the live process ended between turns");
+    });
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// The proof that a live Codex chat reaches Sugento's server with the
+/// process's token, which works only while a turn is bound. Run it with
+/// `cargo test real_codex_session -- --ignored --nocapture`.
+#[test]
+#[ignore = "uses the real codex tool and a few tokens"]
+fn real_codex_session_reaches_sugentos_server_only_while_bound() {
+    use crate::mcp::{Owner, Server};
+    use crate::model::Role;
+    use std::sync::atomic::AtomicUsize;
+    let folder =
+        std::env::temp_dir().join(format!("sugento-real-codex-mcp-{}", std::process::id()));
+    let home = folder.join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (mut server, listener) = Server::bind(folder.join("mcp")).unwrap();
+    server.use_codex_home(home);
+    let owner = |turn| Owner {
+        project: 0,
+        agent: 1,
+        turn,
+    };
+    let role = Role::Lead { repo: 0 };
+    let pass = server.pass_codex(owner(1), role.clone()).unwrap();
+    let request = TurnRequest {
+        effort: "low".to_owned(),
+        model: String::new(),
+        cwd: folder.clone(),
+        mcp: Some(pass.attach()),
+        ..codex_request(None)
+    };
+    let live = Live::new(&request);
+    live.adopt(pass);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let serving = server.serve(listener);
+    runtime().block_on(async {
+        tokio::spawn(serving.for_each(move |call| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async move { call.answer(Ok("You are tester-4711.".to_owned())) }
+        }));
+        let ask = "Call the `whoami` tool of the `sugento` MCP server once and reply with \
+                   exactly what it says. If the tool fails, reply with exactly: TOOL FAILED.";
+        let mut said = Vec::new();
+        for (n, bound) in [(1, true), (2, false)] {
+            let before = calls.load(Ordering::SeqCst);
+            let events: Vec<RunEvent> = tokio::time::timeout(
+                Duration::from_secs(240),
+                turn(
+                    live.clone(),
+                    TurnRequest {
+                        prompt: ask.to_owned(),
+                        ..request.clone()
+                    },
+                    true,
+                    bound.then(|| (owner(n), role.clone())),
+                    Tree::default(),
+                    Vec::new(),
+                )
+                .collect(),
+            )
+            .await
+            .expect("the turn stalled");
+            let text = texts(&events).join(" ");
+            println!(
+                "turn {n}: bound={bound} calls={} text={text}",
+                calls.load(Ordering::SeqCst) - before
+            );
+            assert!(
+                matches!(events.last(), Some(RunEvent::Finished { error: None })),
+                "{events:?}"
+            );
+            said.push(text);
+        }
+        assert!(!live.is_over(), "one process for both turns");
+        live.halt();
+        assert!(said[0].contains("tester-4711"), "{said:?}");
+        assert!(!said[1].contains("tester-4711"), "{said:?}");
     });
     let _ = std::fs::remove_dir_all(folder);
 }
