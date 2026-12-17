@@ -3,9 +3,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iced::widget::image::Handle;
+
+use crate::words;
 
 /// The most images one message can carry.
 pub const MAX_IMAGES: usize = 10;
@@ -52,17 +54,49 @@ impl PastedImage {
 /// The image on the clipboard, if a paste should attach one. Text wins:
 /// some programs (spreadsheets, word processors) also put a picture of the
 /// copied text on the clipboard, and that must still paste as text.
-pub fn clipboard_image() -> Option<PastedImage> {
-    let mut clipboard = arboard::Clipboard::new().ok()?;
+/// `Err` is a plain-words reason when there is an image but it cannot be read.
+pub fn clipboard_image() -> Result<Option<PastedImage>, String> {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return Ok(None);
+    };
     if clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
-        return None;
+        return Ok(None);
     }
-    let image = clipboard.get_image().ok()?;
-    Some(PastedImage::new(
-        u32::try_from(image.width).ok()?,
-        u32::try_from(image.height).ok()?,
+    let image = match clipboard.get_image() {
+        Ok(image) => image,
+        Err(arboard::Error::ClipboardOccupied) => return Err(words::CLIPBOARD_BUSY.to_owned()),
+        Err(_) => return Ok(None),
+    };
+    let (Ok(width), Ok(height)) = (u32::try_from(image.width), u32::try_from(image.height)) else {
+        return Err(words::IMAGE_UNREADABLE.to_owned());
+    };
+    Ok(Some(PastedImage::new(
+        width,
+        height,
         image.bytes.into_owned(),
-    ))
+    )))
+}
+
+/// A paste of an image, all of it: read the clipboard, make the small copy
+/// and, when `folder` is given, save the PNG there at once so that sending
+/// the message later has no picture to encode. Slow for a big screenshot, so
+/// call it off the UI thread (see `read_in_background`).
+pub fn read_and_save(folder: Option<&Path>) -> Result<Option<PastedImage>, String> {
+    let Some(mut image) = clipboard_image()? else {
+        return Ok(None);
+    };
+    if let Some(folder) = folder {
+        let path = save(folder, &image).map_err(|error| words::image_not_saved(&error))?;
+        image.saved = Some(path);
+    }
+    Ok(Some(image))
+}
+
+/// `read_and_save` on a thread of its own, as a future for an iced task.
+pub async fn read_in_background(folder: Option<PathBuf>) -> Result<Option<PastedImage>, String> {
+    tokio::task::spawn_blocking(move || read_and_save(folder.as_deref()))
+        .await
+        .unwrap_or_else(|_| Err(words::IMAGE_UNREADABLE.to_owned()))
 }
 
 /// A small made-up image, for demo screenshots.
@@ -184,9 +218,103 @@ pub fn is_saved_image(path: &Path, folder: &Path) -> bool {
             .is_some_and(|name| name.starts_with("image-") && name.ends_with(".png"))
 }
 
+/// How old a saved image must be before it may be removed.
+pub const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Which of the saved images (name and age) to remove: the app's own images
+/// that are at least `keep` old and are not named in `saved`, the text of the
+/// saved chats. Pure, so it can be tested without a disk.
+pub fn stale(files: &[(String, Duration)], saved: &str, keep: Duration) -> Vec<String> {
+    files
+        .iter()
+        .filter(|(name, age)| {
+            name.starts_with("image-")
+                && name.ends_with(".png")
+                && *age >= keep
+                && !saved.contains(name.as_str())
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// At app start: removes the images in `folder` that are older than `keep`
+/// and that no saved chat message points to. `state_file` is the saved data
+/// (`state.json`); when it cannot be read nothing is removed, because then
+/// there is no telling what is still in use. Every error is ignored.
+pub fn remove_old(folder: &Path, state_file: &Path, keep: Duration) {
+    let Ok(mut saved) = std::fs::read_to_string(state_file) else {
+        return;
+    };
+    // The copy kept beside it may still name images the newest file dropped.
+    if let Ok(backup) = std::fs::read_to_string(state_file.with_extension("json.bak")) {
+        saved.push_str(&backup);
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let files: Vec<(String, Duration)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            // `symlink_metadata` does not follow: a link is never removed.
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let age = meta.modified().ok()?.elapsed().ok()?;
+            Some((entry.file_name().into_string().ok()?, age))
+        })
+        .collect();
+    for name in stale(&files, &saved, keep) {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn days(count: u64) -> Duration {
+        Duration::from_secs(count * 24 * 60 * 60)
+    }
+
+    #[test]
+    fn only_old_unused_images_are_stale() {
+        let files = [
+            ("image-1-0.png".to_owned(), days(40)),
+            ("image-2-0.png".to_owned(), days(40)),
+            ("image-3-0.png".to_owned(), days(5)),
+            ("image-4-0.png".to_owned(), KEEP),
+            ("notes.txt".to_owned(), days(90)),
+            ("photo.png".to_owned(), days(90)),
+        ];
+        let saved = r#"{"text":"look\n\nAttached image: C:/data/images/image-2-0.png"}"#;
+        assert_eq!(
+            stale(&files, saved, KEEP),
+            ["image-1-0.png", "image-4-0.png"]
+        );
+        // With nothing saved, every old image of the app goes; others never.
+        assert_eq!(stale(&files, "", KEEP).len(), 3);
+    }
+
+    #[test]
+    fn old_files_are_removed_from_the_folder_unless_a_chat_uses_them() {
+        let root = std::env::temp_dir().join(format!("sugento-old-{}", std::process::id()));
+        let folder = root.join("images");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["image-1-0.png", "image-2-0.png", "other.txt"] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        let state = root.join("state.json");
+        // Without readable data nothing is removed.
+        remove_old(&folder, &state, Duration::ZERO);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+        std::fs::write(&state, "Attached image: image-2-0.png").unwrap();
+        remove_old(&folder, &state, Duration::ZERO);
+        assert!(!folder.join("image-1-0.png").exists());
+        assert!(folder.join("image-2-0.png").exists());
+        assert!(folder.join("other.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn file_names_are_unique_safe_png_names() {

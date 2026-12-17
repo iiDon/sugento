@@ -19,6 +19,7 @@ use crate::question;
 use crate::style::{BG, CARD, LINE, MUTED, ORANGE, RED, SMALL, TEXT, VIOLET, ghost, panel, solid};
 use crate::style::{INK, alpha, icon_size, radius, sp, text_size};
 use crate::ui::{El, labeled};
+use crate::words;
 use crate::{App, HeldAct, Message};
 
 /// What the user said to this agent, the newest first, each only once.
@@ -413,6 +414,13 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     }
     if !app.images.is_empty() {
         writing = writing.push(chips(&app.images));
+    }
+    if app.adding_images > 0 {
+        writing = writing.push(
+            text(words::ADDING_IMAGE)
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        );
     }
     let edge = if can_send {
         VIOLET.scale_alpha(alpha::BAR)
