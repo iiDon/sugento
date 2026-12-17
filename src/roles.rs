@@ -56,6 +56,8 @@ pub enum Verb {
     ReopenCard,
     MoveCard,
     MoveToThread,
+    /// The project goal and the decisions list.
+    Brief,
     RequestReview,
     /// GitHub sub-issues and labels.
     Issues,
@@ -93,6 +95,7 @@ impl Verb {
             Action::ReopenCard { .. } => Self::ReopenCard,
             Action::MoveCard { .. } => Self::MoveCard,
             Action::MoveToThread { .. } => Self::MoveToThread,
+            Action::NoteDecision { .. } | Action::SetGoal { .. } => Self::Brief,
             Action::RequestReview { .. } => Self::RequestReview,
             Action::SubIssue { .. } | Action::SetLabels { .. } => Self::Issues,
             Action::StatusReport(_) => Self::StatusReport,
@@ -115,7 +118,7 @@ use Reach::{No, OwnCard, OwnRepo, Yes};
 
 /// Columns: orchestrator, team lead, worker.
 #[rustfmt::skip]
-pub const MAY: [(Verb, [Reach; 3]); 27] = [
+pub const MAY: [(Verb, [Reach; 3]); 28] = [
     (Verb::Tell,       [Yes, Yes,     Yes]),
     (Verb::AskUser,    [Yes, Yes,     Yes]),
     (Verb::Report,     [No,  Yes,     OwnCard]),
@@ -140,6 +143,7 @@ pub const MAY: [(Verb, [Reach; 3]); 27] = [
     (Verb::ReopenCard, [Yes, OwnRepo, No]),
     (Verb::MoveCard,   [Yes, OwnRepo, No]),
     (Verb::MoveToThread, [Yes, No,    No]),
+    (Verb::Brief,      [Yes, No,      No]),
     (Verb::RequestReview, [No, OwnRepo, No]),
     (Verb::Issues,     [No,  OwnRepo, No]),
     (Verb::StatusReport, [Yes, No,    No]),
@@ -190,6 +194,7 @@ pub fn may(role: &Role, verb: Verb) -> Result<(), &'static str> {
             "Only team leads and the orchestrator move, end or reopen cards."
         }
         Verb::MoveToThread => "Only the orchestrator moves talk between threads.",
+        Verb::Brief => "Only the orchestrator writes decisions and the project goal.",
         Verb::RequestReview => "Only team leads can ask for a review.",
         Verb::Issues => "Only team leads organise issues and labels.",
         Verb::StatusReport => "Only the orchestrator writes status reports.",
@@ -244,6 +249,7 @@ mod tests {
             (Verb::ReopenCard, Yes, OwnRepo, No),
             (Verb::MoveCard, Yes, OwnRepo, No),
             (Verb::MoveToThread, Yes, No, No),
+            (Verb::Brief, Yes, No, No),
             (Verb::RequestReview, No, OwnRepo, No),
             (Verb::Issues, No, OwnRepo, No),
             (Verb::StatusReport, Yes, No, No),

@@ -461,6 +461,9 @@ pub enum Tool {
     ReopenCard,
     /// Orchestrator only: the user's latest message is about a card.
     MoveToThread,
+    /// Orchestrator only: the decisions list and the project goal.
+    NoteDecision,
+    SetGoal,
     /// Team lead only: start or plan a worker, and ask for a review.
     Spawn,
     Queue,
@@ -493,7 +496,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 32] = [
+    pub const ALL: [Tool; 34] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -503,6 +506,8 @@ impl Tool {
         Tool::FinishCard,
         Tool::ReopenCard,
         Tool::MoveToThread,
+        Tool::NoteDecision,
+        Tool::SetGoal,
         Tool::Spawn,
         Tool::Queue,
         Tool::RequestReview,
@@ -539,6 +544,8 @@ impl Tool {
             Tool::FinishCard => "finish_card",
             Tool::ReopenCard => "reopen_card",
             Tool::MoveToThread => "move_to_thread",
+            Tool::NoteDecision => "note_decision",
+            Tool::SetGoal => "set_goal",
             Tool::Spawn => "spawn",
             Tool::Queue => "queue",
             Tool::RequestReview => "request_review",
@@ -580,6 +587,7 @@ impl Tool {
             Tool::FinishCard => Some(Verb::FinishCard),
             Tool::ReopenCard => Some(Verb::ReopenCard),
             Tool::MoveToThread => Some(Verb::MoveToThread),
+            Tool::NoteDecision | Tool::SetGoal => Some(Verb::Brief),
             Tool::Spawn => Some(Verb::Spawn),
             Tool::Queue => Some(Verb::Queue),
             Tool::RequestReview => Some(Verb::RequestReview),
@@ -659,6 +667,16 @@ impl Tool {
                 "Move the user's latest General message, and your answer, to this card's thread.",
                 json!({"card": {"type": "integer"}}),
                 json!(["card"]),
+            ),
+            Tool::NoteDecision => (
+                "Record a decision in one line; every thread is told it once. `card`: by default this thread's.",
+                json!({"text": {"type": "string"}, "card": {"type": "integer"}}),
+                json!(["text"]),
+            ),
+            Tool::SetGoal => (
+                "Set the project goal in one or two lines; every thread is told it. Empty clears it.",
+                json!({"text": {"type": "string"}}),
+                json!(["text"]),
             ),
             Tool::FinishCard => (
                 "End a card's task. Its worker is stopped and the card rests in a done column.",
@@ -931,7 +949,9 @@ impl Tool {
             );
             if !look {
                 call.retain(|_, value| {
-                    !value.is_null() && (self == Tool::SetStatusLine || value.as_str() != Some(""))
+                    !value.is_null()
+                        && (matches!(self, Tool::SetStatusLine | Tool::SetGoal)
+                            || value.as_str() != Some(""))
                 });
             }
             // `set_status` is the block's `status_report`.
@@ -1398,8 +1418,9 @@ pub fn listed(role: &Role) -> Vec<Value> {
                 if tool == Tool::Send {
                     properties.remove("now");
                 }
-            } else if schema["properties"].get("card").is_some() {
+            } else if schema["properties"].get("card").is_some() && tool != Tool::NoteDecision {
                 // Only a worker has an implicit card (card_design::card_for).
+                // A decision is about the thread's card, or about no card.
                 let required = schema["required"].as_array_mut().unwrap();
                 if !required.iter().any(|key| key == "card") {
                     required.push(json!("card"));

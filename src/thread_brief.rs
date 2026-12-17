@@ -1,6 +1,8 @@
 //! What a card thread's own orchestrator chat is told instead of the whole
 //! General history: one card's brief and a small brief of the project.
-//! Also the decisions list the threads share.
+//! Also what every thread shares: the project goal and the decisions list.
+//! The orchestrator writes them (`note`, `set_goal`); the user can change
+//! both in Settings, and the user's edit wins (`edit_decisions`).
 //!
 //! A new chat gets the whole brief. After that a chat is told only what
 //! changed since its last turn, so a report or a moved card does not send
@@ -11,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Agent, Project, Role, Thread, Who};
 
 /// Decisions kept, newest last. Older ones fall off.
-const KEEP_DECISIONS: usize = 12;
+pub const KEEP_DECISIONS: usize = 12;
 /// Longest decision line, in characters.
-const DECISION_CHARS: usize = 160;
+pub const DECISION_CHARS: usize = 160;
+/// Longest project goal, in characters: one or two lines.
+pub const GOAL_CHARS: usize = 240;
 /// Most steps named in a brief.
 const MAX_STEPS: usize = 8;
 /// Longest last report in a brief, in characters.
@@ -32,31 +36,89 @@ pub struct Told {
     /// `Project::decided` when it was told: later decisions are new to it.
     #[serde(default)]
     pub decided: u64,
+    /// The project goal it was told.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub goal: String,
+    /// `Project::brief_edits` when it was told: a later edit by the user
+    /// sends the whole decisions list again.
+    #[serde(default)]
+    pub edits: u64,
 }
 
 /// Writes one decision line for the other threads to know. The same line is
 /// not written twice in a row.
 pub fn decide(project: &mut Project, card: u64, what: &str) {
-    let Some(title) = project
-        .cards
-        .iter()
-        .find(|c| c.id == card)
-        .map(|c| &c.title)
-    else {
-        return;
-    };
-    let title = crate::card_design::clean(title);
+    let _ = note(project, Some(card), what);
+}
+
+/// One line on one row, cut to `chars`.
+fn one_line(text: &str, chars: usize) -> String {
+    let line: String = crate::card_design::clean(text)
+        .chars()
+        .take(chars)
+        .collect();
+    line.trim_end().to_owned()
+}
+
+/// The orchestrator's `note_decision`: one line every thread is told once,
+/// after the card's title when it is about a card. The newest
+/// `KEEP_DECISIONS` are kept.
+pub fn note(project: &mut Project, card: Option<u64>, what: &str) -> Result<(), String> {
     let what = crate::card_design::clean(what);
     if what.is_empty() {
-        return;
+        return Err("The decision is empty. Write it in one line.".to_owned());
     }
-    let line: String = format!("{title}: {what}")
-        .chars()
-        .take(DECISION_CHARS)
+    let line = match card {
+        Some(card) => {
+            let title = project
+                .cards
+                .iter()
+                .find(|c| c.id == card)
+                .map(|c| crate::card_design::clean(&c.title))
+                .ok_or(format!("There is no card {card}."))?;
+            one_line(&format!("{title}: {what}"), DECISION_CHARS)
+        }
+        None => one_line(&what, DECISION_CHARS),
+    };
+    if project.decisions.last() != Some(&line) {
+        push(project, line);
+    }
+    Ok(())
+}
+
+/// The orchestrator's `set_goal`, and the user's edit in Settings: the
+/// project goal in one or two lines. Empty clears it.
+pub fn set_goal(project: &mut Project, goal: &str) {
+    project.goal = one_line(goal, GOAL_CHARS);
+}
+
+/// The user's own list from Settings. It wins over what the agents wrote:
+/// every chat is told the whole list again. Lines written after the user
+/// began to edit (`seen`, a count of `Project::decided`) are kept after it.
+/// Returns whether the list changed.
+pub fn edit_decisions(project: &mut Project, lines: &[String], seen: u64) -> bool {
+    let mut kept: Vec<String> = lines
+        .iter()
+        .map(|line| one_line(line, DECISION_CHARS))
+        .filter(|line| !line.is_empty())
         .collect();
-    if project.decisions.last() == Some(&line) {
-        return;
+    kept.extend(decided_since(project, seen).iter().cloned());
+    let extra = kept.len().saturating_sub(KEEP_DECISIONS);
+    kept.drain(..extra);
+    if kept == project.decisions {
+        return false;
     }
+    project.decisions = kept;
+    project.brief_edits += 1;
+    // The whole edited list replaces the lines General has not heard yet.
+    if let Some(chief) = project.agents.iter_mut().find(|a| a.role == Role::Chief) {
+        chief.pending_decisions.clear();
+    }
+    true
+}
+
+/// Adds one decision line and drops the oldest past `KEEP_DECISIONS`.
+fn push(project: &mut Project, line: String) {
     project.decisions.push(line);
     project.decided += 1;
     let extra = project.decisions.len().saturating_sub(KEEP_DECISIONS);
@@ -114,11 +176,39 @@ fn board(project: &Project) -> String {
     text
 }
 
-/// The small brief every card thread shares: the project, columns with
-/// counts, and the decisions so far.
+/// What a chat is told when the goal is not the one it knows.
+fn goal_change(told: &str, goal: &str) -> String {
+    if told == goal {
+        String::new()
+    } else if goal.is_empty() {
+        "\nThe project goal was removed.".to_owned()
+    } else {
+        format!("\nProject goal: {goal}")
+    }
+}
+
+/// The whole decisions list after the user edited it.
+fn edited(project: &Project) -> String {
+    if project.decisions.is_empty() {
+        "\nThe user removed all decisions.".to_owned()
+    } else {
+        listed(
+            "The user edited the decisions. Decisions now:",
+            &project.decisions,
+        )
+    }
+}
+
+/// The small brief every card thread shares: the project, its goal, columns
+/// with counts, and the decisions so far.
 pub fn project_brief(project: &Project) -> String {
+    let goal = if project.goal.is_empty() {
+        String::new()
+    } else {
+        format!("Goal: {}\n", project.goal)
+    };
     format!(
-        "Project {}. {}{}",
+        "Project {}. {goal}{}{}",
         crate::quoted(&project.name),
         board(project),
         listed("Decisions so far:", &project.decisions)
@@ -211,7 +301,8 @@ pub fn brief(project: &Project, card: u64) -> Option<String> {
 
 /// What a card thread's chat is told as its turn starts, and what it knows
 /// after. A new chat (`told` is None) gets the whole brief. A chat that has
-/// one gets only what changed: the card, the column counts, new decisions.
+/// one gets only what changed: the card, the column counts, the goal, new
+/// decisions (all of them after the user edited the list).
 /// It is not told the last report again: that came to it as mail. Nothing is
 /// said when nothing changed. None when the card is gone or over.
 pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option<String>, Told)> {
@@ -219,6 +310,8 @@ pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option
         card: card_line(project, card)?,
         board: board(project),
         decided: project.decided,
+        goal: project.goal.clone(),
+        edits: project.brief_edits,
     };
     // An older save (or an interrupted turn) can have a session id but
     // no trustworthy baseline for this chat.
@@ -232,10 +325,15 @@ pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option
     if now.board != told.board {
         text.push_str(&format!("\n{}", now.board));
     }
-    text.push_str(&listed(
-        "New decisions:",
-        decided_since(project, told.decided),
-    ));
+    text.push_str(&goal_change(&told.goal, &now.goal));
+    if now.edits == told.edits {
+        text.push_str(&listed(
+            "New decisions:",
+            decided_since(project, told.decided),
+        ));
+    } else {
+        text.push_str(&edited(project));
+    }
     let said = (!text.is_empty()).then(|| format!("[from system] Since your last message:{text}"));
     Some((said, now))
 }
@@ -243,52 +341,147 @@ pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option
 /// A session id acknowledges the prompt, but a later empty Claude result
 /// or limit can explicitly reject it. Keep enough to undo that acknowledgement.
 pub struct General {
-    through: u64,
-    before: u64,
+    through: Heard,
+    before: Heard,
+}
+
+/// What the General chat has heard of the shared brief.
+#[derive(Default)]
+struct Heard {
+    decided: u64,
+    goal: String,
+    edits: u64,
+}
+
+impl Heard {
+    fn of(agent: &Agent) -> Self {
+        Self {
+            decided: agent.decided,
+            goal: agent.goal_told.clone(),
+            edits: agent.edits_told,
+        }
+    }
+
+    fn put(&self, agent: &mut Agent) {
+        agent.decided = self.decided;
+        agent.goal_told.clone_from(&self.goal);
+        agent.edits_told = self.edits;
+    }
 }
 
 impl General {
     pub fn new(project: &Project, agent: &Agent) -> Self {
         Self {
-            through: project.decided,
-            before: agent.session.as_ref().map_or(0, |_| agent.decided),
+            through: Heard {
+                decided: project.decided,
+                goal: project.goal.clone(),
+                edits: project.brief_edits,
+            },
+            before: agent
+                .session
+                .as_ref()
+                .map_or_else(Heard::default, |_| Heard::of(agent)),
         }
     }
 
     pub fn received(&self, agent: &mut Agent) {
-        agent.decided = self.through;
+        self.through.put(agent);
     }
 
     pub fn finish(&self, agent: &mut Agent, rejected: bool) {
         if rejected {
-            agent.decided = self.before;
+            self.before.put(agent);
         }
         agent.pending_decisions.retain(|(n, _)| *n > agent.decided);
     }
+
+    /// This turn wrote to the brief: see `knows`.
+    pub fn knows(&mut self, before: &Shared, now: &Shared) {
+        before.moved(now, &mut self.through.decided, &mut self.through.goal);
+    }
+}
+
+/// The shared brief at one moment: taken just before and just after a chat
+/// wrote a decision or the goal, so that chat is not told back what it
+/// wrote itself.
+pub struct Shared {
+    decided: u64,
+    goal: String,
+}
+
+impl Shared {
+    pub fn of(project: &Project) -> Self {
+        Self {
+            decided: project.decided,
+            goal: project.goal.clone(),
+        }
+    }
+
+    /// Moves what a chat heard (`decided`, `goal`) past its own change, from
+    /// `self` to `now`. A chat that had not heard every decision before
+    /// still hears the rest.
+    fn moved(&self, now: &Shared, decided: &mut u64, goal: &mut String) {
+        if *decided == self.decided {
+            *decided = now.decided;
+        }
+        if self.goal != now.goal {
+            goal.clone_from(&now.goal);
+        }
+    }
+}
+
+/// A card thread's chat wrote to the brief: it knows what it wrote.
+pub fn knows(told: &mut Told, before: &Shared, now: &Shared) {
+    before.moved(now, &mut told.decided, &mut told.goal);
+}
+
+/// The General chat wrote to the brief, after the tool had its prompt: it
+/// knows what it wrote.
+pub fn general_knows(agent: &mut Agent, before: &Shared, now: &Shared) {
+    if agent.session.is_some() {
+        before.moved(now, &mut agent.decided, &mut agent.goal_told);
+    }
+}
+
+/// What the General chat is told as its turn starts: the goal when it is
+/// not the one it knows, and the decisions it has not heard (all of them
+/// after the user edited the list). None when there is nothing.
+pub fn for_general_chat(project: &Project, agent: &Agent) -> Option<String> {
+    let new = agent.session.is_none();
+    let goal = if new { "" } else { agent.goal_told.as_str() };
+    let mut text = goal_change(goal, &project.goal);
+    if !new && agent.edits_told != project.brief_edits {
+        text.push_str(&edited(project));
+    } else {
+        text.push_str(&general_decisions(project, (!new).then_some(agent.decided)));
+    }
+    (!text.is_empty()).then(|| format!("[from system]{text}"))
 }
 
 /// The decisions the General chat has not been told yet: all of them for a
 /// new chat (`seen` is None), else the ones written after it saw `seen`.
 /// None when there is nothing new.
+#[cfg(test)]
 pub fn for_general(project: &Project, seen: Option<u64>) -> Option<String> {
+    let text = general_decisions(project, seen);
+    (!text.is_empty()).then(|| format!("[from system]{text}"))
+}
+
+/// The lines of `for_general`, under their heading, or nothing.
+fn general_decisions(project: &Project, seen: Option<u64>) -> String {
     let (head, lines) = match seen {
-        None => (
-            "Decisions made in card threads so far:",
-            &project.decisions[..],
-        ),
-        Some(seen) => (
-            "New decisions made in card threads:",
-            decided_since(project, seen),
-        ),
+        None => ("Decisions so far:", &project.decisions[..]),
+        Some(seen) => ("New decisions:", decided_since(project, seen)),
     };
-    let chief = project.chief()?;
+    let Some(chief) = project.chief() else {
+        return String::new();
+    };
     let older = chief
         .pending_decisions
         .iter()
         .filter(|(n, _)| *n > chief.decided)
         .map(|(_, line)| line);
-    let text = listed(head, older.chain(lines));
-    (!text.is_empty()).then(|| format!("[from system]{text}"))
+    listed(head, older.chain(lines))
 }
 
 /// The thread one waiting message belongs to, by what it says. Mail is filed

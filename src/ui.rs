@@ -6380,9 +6380,11 @@ pub(crate) const SETTINGS_PAGES: [SettingsPage; 6] = [
 /// Every setting that is always shown, by the page it is on. A setting
 /// has one home: the tests check each one is drawn on its page and on no
 /// other, and the command palette finds it by its name.
-pub(crate) const SETTINGS_ROWS: [(usize, &str); 29] = [
+pub(crate) const SETTINGS_ROWS: [(usize, &str); 31] = [
     (PAGE_PROJECT, "Name"),
     (PAGE_PROJECT, "Decisions"),
+    (PAGE_PROJECT, words::PROJECT_GOAL),
+    (PAGE_PROJECT, words::DECISIONS_MADE),
     (PAGE_PROJECT, "Add a repo"),
     (PAGE_PROJECT, "Workers at the same time, whole project"),
     (PAGE_PROJECT, "Orchestrator checks the team leads"),
@@ -6418,6 +6420,64 @@ fn debug_settings() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("SUGENTO_DEBUG").is_some());
     *ON
+}
+
+/// The project brief: the goal and the decisions every chat is told. What
+/// the user types shows until it is saved; before that, the project's own.
+fn brief_group<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
+    let goal = settings.brief.goal.as_deref().unwrap_or(&project.goal);
+    let goal_row = row![
+        container(text_field(words::GOAL_HINT, goal, Message::BriefGoal)).width(Fill),
+        save_button(
+            settings.brief.goal.is_some() && goal.trim() != project.goal,
+            Message::SaveGoal
+        ),
+        saved_note(settings, Saved::Goal),
+    ]
+    .spacing(sp::S8)
+    .align_y(Center);
+    let lines = settings
+        .brief
+        .decisions
+        .as_ref()
+        .map_or(&project.decisions, |(_, lines)| lines);
+    let mut list = Column::new().spacing(sp::S8);
+    if lines.is_empty() {
+        list = list.push(
+            text(words::NO_DECISIONS)
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        );
+    }
+    for (at, line) in lines.iter().enumerate() {
+        list = list.push(
+            row![
+                container(text_field("", line, move |value| Message::BriefDecision(
+                    at, value
+                )))
+                .width(Fill),
+                icon_button(Icon::Close, Message::BriefRemove(at)),
+            ]
+            .spacing(sp::S8)
+            .align_y(Center),
+        );
+    }
+    let changed = settings.brief.decisions.is_some() && *lines != project.decisions;
+    list = list.push(
+        row![
+            save_button(changed, Message::SaveDecisions),
+            saved_note(settings, Saved::Decisions),
+        ]
+        .spacing(sp::S8)
+        .align_y(Center),
+    );
+    settings_group(
+        words::PROJECT_BRIEF,
+        vec![
+            field(words::PROJECT_GOAL, words::GOAL_HELP, goal_row.into()),
+            field(words::DECISIONS_MADE, words::DECISIONS_HELP, list.into()),
+        ],
+    )
 }
 
 /// A heading over a group of rows.
@@ -6974,6 +7034,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         ),
                     ],
                 ),
+                brief_group(settings, project),
                 settings_group("REPOS", repos),
                 settings_group(
                     "WORKERS AND CHECKS",

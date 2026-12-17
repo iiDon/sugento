@@ -300,6 +300,13 @@ pub struct Agent {
     /// Lines evicted from the short card brief before General heard them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_decisions: Vec<(u64, String)>,
+    /// The project goal the General chat was told (`Project::goal`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub goal_told: String,
+    /// `Project::brief_edits` when the General chat was last told: a later
+    /// edit by the user sends it the whole decisions list again.
+    #[serde(default)]
+    pub edits_told: u64,
     /// The thread the agent's next words go to: where the user last wrote.
     #[serde(skip)]
     pub reply_thread: Thread,
@@ -464,6 +471,8 @@ impl Agent {
             chats: BTreeMap::new(),
             decided: 0,
             pending_decisions: Vec::new(),
+            goal_told: String::new(),
+            edits_told: 0,
             reply_thread: Thread::General,
             turn_thread: Thread::General,
             cut_thread: Thread::General,
@@ -883,6 +892,14 @@ pub struct Project {
     /// list: a chat that saw this many has heard every decision.
     #[serde(default)]
     pub decided: u64,
+    /// What the project is for, in one or two lines. Every thread is told
+    /// it; the orchestrator sets it and the user can edit it in Settings.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub goal: String,
+    /// How many times the user edited the decisions in Settings: a chat
+    /// told an older list is told the whole list again.
+    #[serde(default)]
+    pub brief_edits: u64,
 }
 
 /// A number no other project has: counted up from the start time.
@@ -1888,6 +1905,8 @@ pub(super) mod lane_tests {
             queue: Vec::new(),
             decisions: Vec::new(),
             decided: 0,
+            goal: String::new(),
+            brief_edits: 0,
         }
     }
 

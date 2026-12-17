@@ -105,10 +105,10 @@ fn handout(tools: bool, chief: bool) -> String {
     let thread = match (chief, tools) {
         (false, _) => String::new(),
         (true, true) => {
-            " When the user writes in General about one card, answer with one line, then call `move_to_thread`.".to_owned()
+            " When the user writes in General about one card, answer with one line, then call `move_to_thread`.\n- Every thread is told the project goal and the decisions. Record a decision the user makes in talk ('use Postgres') with `note_decision`, and the goal with `set_goal`.".to_owned()
         }
         (true, false) => {
-            " When the user writes in General about one card, answer with one line, then {\"do\":\"move_to_thread\",\"card\":12}: the message and your answer move to that card thread.".to_owned()
+            " When the user writes in General about one card, answer with one line, then {\"do\":\"move_to_thread\",\"card\":12}: the message and your answer move to that card thread.\n- Every thread is told the project goal and the decisions. Record a decision the user makes in talk: {\"do\":\"note_decision\",\"text\":\"Use Postgres\"} (\"card\":12 when it is another card's). The goal, in one or two lines: {\"do\":\"set_goal\",\"text\":\"...\"}.".to_owned()
         }
     };
     format!(
@@ -859,8 +859,9 @@ mod tests {
         // Orchestrator, team lead, worker: with tools, then with the block.
         // Before #131: 4675, 4227, 3192 with tools; 2032, 1906, 1526 with the block.
         // Lead budgets include GitHub sub-issues and labels (#488).
-        const WITH_TOOLS: [usize; 3] = [3500, 3600, 2175];
-        const WITH_BLOCK: [usize; 3] = [2075, 2150, 1600];
+        // The orchestrator's include `note_decision` and `set_goal` (#498).
+        const WITH_TOOLS: [usize; 3] = [3600, 3600, 2175];
+        const WITH_BLOCK: [usize; 3] = [2125, 2150, 1600];
         let project = demo();
         for (i, agent) in each_role(&project).into_iter().enumerate() {
             let (text, list) = cost(&project, agent, true);

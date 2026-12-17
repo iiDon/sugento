@@ -779,6 +779,8 @@ pub enum Row {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Saved {
     Name,
+    Goal,
+    Decisions,
     Chief,
     Workers,
     Reviewer,
@@ -857,6 +859,31 @@ pub struct Settings {
     /// What the repo rows show about the app seed, by repo index, looked up
     /// when the page opens and now and then, never when it is drawn.
     pub seed_info: Vec<SeedInfo>,
+    /// The project brief being edited.
+    pub brief: BriefTyped,
+}
+
+/// The project goal and decisions as the user edits them in Settings. Until
+/// the user types, each shows what the project has, so a decision the
+/// orchestrator writes meanwhile shows at once.
+#[derive(Default, Clone, Debug)]
+pub struct BriefTyped {
+    pub goal: Option<String>,
+    /// The lines, and `Project::decided` when the edit began: lines written
+    /// after that are kept when the user saves.
+    pub decisions: Option<(u64, Vec<String>)>,
+}
+
+impl BriefTyped {
+    /// The lines being edited, begun from the project's.
+    fn lines(&mut self, project: Option<&Project>) -> &mut Vec<String> {
+        &mut self
+            .decisions
+            .get_or_insert_with(|| {
+                project.map_or_else(Default::default, |p| (p.decided, p.decisions.clone()))
+            })
+            .1
+    }
 }
 
 /// Deletes the file of each image taken out of the box without being sent.
@@ -911,6 +938,13 @@ pub enum Message {
     SetRepoName(usize, String),
     SaveRepoName(usize),
     SaveSettings,
+    /// The project brief in Settings: the goal and the decisions typed, a
+    /// decision taken out, and the Save of each.
+    BriefGoal(String),
+    BriefDecision(usize, String),
+    BriefRemove(usize),
+    SaveGoal,
+    SaveDecisions,
     ToggleAccess,
     /// Whether workers also get their repo's `.mcp.json`.
     ToggleProjectTools,
@@ -2192,6 +2226,7 @@ impl App {
             page: 0,
             seed_consent: None,
             seed_info: Vec::new(),
+            brief: BriefTyped::default(),
         };
         change(&mut settings);
         let open = self.settings.replace(settings);
@@ -4301,6 +4336,7 @@ impl App {
                     page: 0,
                     seed_consent: None,
                     seed_info: Vec::new(),
+                    brief: BriefTyped::default(),
                 });
                 self.count_build_folders()
             }
@@ -4370,6 +4406,40 @@ impl App {
             }
             Message::SaveSettings => {
                 self.save_settings(Saved::Name);
+                Task::none()
+            }
+            Message::BriefGoal(value) => self.edit_settings(|s| s.brief.goal = Some(value)),
+            Message::BriefDecision(at, value) => {
+                let project = self
+                    .state
+                    .current
+                    .and_then(|pi| self.state.projects.get(pi));
+                if let Some(settings) = &mut self.settings
+                    && let Some(line) = settings.brief.lines(project).get_mut(at)
+                {
+                    *line = value;
+                }
+                self.edit_settings(|_| {})
+            }
+            Message::BriefRemove(at) => {
+                let project = self
+                    .state
+                    .current
+                    .and_then(|pi| self.state.projects.get(pi));
+                if let Some(settings) = &mut self.settings {
+                    let lines = settings.brief.lines(project);
+                    if at < lines.len() {
+                        lines.remove(at);
+                    }
+                }
+                self.edit_settings(|_| {})
+            }
+            Message::SaveGoal => {
+                self.save_brief(Saved::Goal);
+                Task::none()
+            }
+            Message::SaveDecisions => {
+                self.save_brief(Saved::Decisions);
                 Task::none()
             }
             Message::ApproveMcp(folder, hash) => {
@@ -5688,6 +5758,31 @@ impl App {
             }
         }
         project.chief_spec = chief;
+        settings.error = None;
+        settings.saved = Some(which);
+        self.save();
+    }
+
+    /// Saves the goal or the decisions typed in Settings. The user's edit
+    /// wins: every chat is told it on its next turn.
+    fn save_brief(&mut self, which: Saved) {
+        let (Some(pi), Some(settings)) = (self.state.current, &mut self.settings) else {
+            return;
+        };
+        let Some(project) = self.state.projects.get_mut(pi) else {
+            return;
+        };
+        if which == Saved::Goal {
+            let Some(goal) = settings.brief.goal.take() else {
+                return;
+            };
+            thread_brief::set_goal(project, &goal);
+        } else {
+            let Some((seen, lines)) = settings.brief.decisions.take() else {
+                return;
+            };
+            thread_brief::edit_decisions(project, &lines, seen);
+        }
         settings.error = None;
         settings.saved = Some(which);
         self.save();
@@ -7162,10 +7257,7 @@ impl App {
                 .then(|| thread_brief::General::new(project, agent));
             let said = match &told {
                 Some((_, said, _)) => said.clone(),
-                None if general.is_some() => {
-                    let seen = agent.session.is_some().then_some(agent.decided);
-                    thread_brief::for_general(project, seen)
-                }
+                None if general.is_some() => thread_brief::for_general_chat(project, agent),
                 None => None,
             };
             let brief = told.map(|(card, _, told)| (card, told));
@@ -8211,6 +8303,23 @@ impl App {
                     .ok_or("This turn was not started by a message of the user, so there is nothing to move. Only an answer to the user can move to a card's thread.")?;
                 project.move_talk(from, entry, card)?;
             }
+            Action::NoteDecision { card, text } => {
+                // By default the decision is about the thread's own card.
+                let card = card.or_else(|| match project.agent(from)?.turn_thread {
+                    model::Thread::Card(card) => {
+                        project.cards.iter().any(|c| c.id == card).then_some(card)
+                    }
+                    model::Thread::General => None,
+                });
+                let before = thread_brief::Shared::of(project);
+                thread_brief::note(project, card, &text)?;
+                self.knows_own_brief(pi, from, &before);
+            }
+            Action::SetGoal { text } => {
+                let before = thread_brief::Shared::of(project);
+                thread_brief::set_goal(project, &text);
+                self.knows_own_brief(pi, from, &before);
+            }
             Action::RequestReview { card } => {
                 return Ok(Applied(Some(self.request_review(pi, from, card)?), None));
             }
@@ -8319,6 +8428,34 @@ impl App {
             }
         }
         Ok(Applied(None, said))
+    }
+
+    /// The chat that wrote a decision or the goal is not told it back: what
+    /// its running turn and its saved chat heard moves past its own change.
+    fn knows_own_brief(&mut self, pi: usize, from: AgentId, before: &thread_brief::Shared) {
+        let project = &mut self.state.projects[pi];
+        let now = thread_brief::Shared::of(project);
+        if let Some(turn) = self.turns.get_mut(&(pi, from)) {
+            if let Some((_, told)) = &mut turn.chat {
+                thread_brief::knows(told, before, &now);
+            }
+            if let Some(general) = &mut turn.general {
+                general.knows(before, &now);
+            }
+        }
+        let Some(agent) = project.agent_mut(from) else {
+            return;
+        };
+        match agent.turn_thread {
+            model::Thread::Card(card) => {
+                if let Some(chat) = agent.chats.get_mut(&card)
+                    && !chat.told.card.is_empty()
+                {
+                    thread_brief::knows(&mut chat.told, before, &now);
+                }
+            }
+            model::Thread::General => thread_brief::general_knows(agent, before, &now),
+        }
     }
 
     /// The orchestrator asked for a new repo: in `Ask me` the user approves
@@ -9467,6 +9604,8 @@ fn build_project(form: &Form) -> Result<Project, (usize, String)> {
         queue: Vec::new(),
         decisions: Vec::new(),
         decided: 0,
+        goal: String::new(),
+        brief_edits: 0,
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();

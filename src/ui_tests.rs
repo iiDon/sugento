@@ -3603,6 +3603,221 @@ fn general_hears_each_decision_made_in_a_card_thread_once() {
     assert!(!prompt_of(&app, chief).contains("dark mode first"));
 }
 
+/// Starts the chat of each thread, so later turns are told only what changed.
+fn start_chats(app: &mut App, chief: u64, threads: &[model::Thread]) {
+    for (n, thread) in threads.iter().enumerate() {
+        say(app, chief, *thread, "hello");
+        give_session(app, chief, &format!("chat-{n}"));
+        end_turn(app, chief);
+    }
+}
+
+/// One turn in a thread: what it was told. The chat keeps its session.
+fn turn_in(app: &mut App, chief: u64, threads: &[model::Thread], at: usize, text: &str) -> String {
+    say(app, chief, threads[at], text);
+    let told = prompt_of(app, chief);
+    give_session(app, chief, &format!("chat-{at}"));
+    end_turn(app, chief);
+    told
+}
+
+/// General and two open card threads.
+fn three_threads(app: &App) -> [model::Thread; 3] {
+    let open: Vec<u64> = app.state.projects[0]
+        .cards
+        .iter()
+        .filter(|c| !c.is_over())
+        .map(|c| c.id)
+        .take(2)
+        .collect();
+    [
+        model::Thread::General,
+        model::Thread::Card(open[0]),
+        model::Thread::Card(open[1]),
+    ]
+}
+
+#[test]
+fn a_decision_the_orchestrator_notes_reaches_each_other_thread_once() {
+    let (mut app, chief) = quiet_chief_app();
+    let threads = three_threads(&app);
+    let model::Thread::Card(card) = threads[1] else {
+        unreachable!()
+    };
+    start_chats(&mut app, chief, &threads);
+    // The user decides in card one's thread, and the orchestrator notes it
+    // with the tool while the turn runs.
+    say(&mut app, chief, threads[1], "we pick the elephant database");
+    give_session(&mut app, chief, "chat-1");
+    let note = crate::actions::Action::NoteDecision {
+        card: None,
+        text: "Use Postgres".into(),
+    };
+    let _ = app.apply_actions(0, chief, vec![note]);
+    end_turn(&mut app, chief);
+    let project = &app.state.projects[0];
+    let title = &project.cards.iter().find(|c| c.id == card).unwrap().title;
+    assert_eq!(
+        project.decisions.last().unwrap(),
+        &format!("{}: Use Postgres", crate::card_design::clean(title))
+    );
+    // Each other thread hears it once; the one that wrote it is not told it
+    // back.
+    for at in [2, 0, 1] {
+        let first = turn_in(&mut app, chief, &threads, at, "next");
+        let heard = first.matches("Use Postgres").count();
+        assert_eq!(heard, usize::from(at != 1), "{:?}: {first}", threads[at]);
+        let again = turn_in(&mut app, chief, &threads, at, "and then");
+        assert!(!again.contains("Use Postgres"), "{again}");
+    }
+    // In General, without a card, it is the line as written.
+    say(&mut app, chief, threads[0], "and the hosting?");
+    let note = crate::actions::Action::NoteDecision {
+        card: None,
+        text: "Host it in the EU".into(),
+    };
+    let _ = app.apply_actions(0, chief, vec![note]);
+    let project = &app.state.projects[0];
+    assert_eq!(project.decisions.last().unwrap(), "Host it in the EU");
+    // A team lead may not write one.
+    let lead = project.lead_of(0).unwrap().id;
+    let before = project.decisions.clone();
+    let note = crate::actions::Action::NoteDecision {
+        card: None,
+        text: "Mine".into(),
+    };
+    let _ = app.apply_actions(0, lead, vec![note]);
+    assert_eq!(app.state.projects[0].decisions, before);
+}
+
+#[test]
+fn the_goal_is_in_every_brief_and_told_again_only_when_it_changes() {
+    let (mut app, chief) = quiet_chief_app();
+    let threads = three_threads(&app);
+    start_chats(&mut app, chief, &threads[..2]);
+    // Set in General: General is not told it back.
+    say(&mut app, chief, threads[0], "it is a shop");
+    give_session(&mut app, chief, "chat-0");
+    let goal = crate::actions::Action::SetGoal {
+        text: "A shop app\npeople can pay in".into(),
+    };
+    let _ = app.apply_actions(0, chief, vec![goal]);
+    end_turn(&mut app, chief);
+    assert_eq!(app.state.projects[0].goal, "A shop app people can pay in");
+    assert!(!turn_in(&mut app, chief, &threads, 0, "next").contains("shop app"));
+    // A card chat hears it once.
+    let first = turn_in(&mut app, chief, &threads, 1, "next");
+    assert_eq!(
+        first
+            .matches("Project goal: A shop app people can pay in")
+            .count(),
+        1,
+        "{first}"
+    );
+    assert!(!turn_in(&mut app, chief, &threads, 1, "again").contains("shop app"));
+    // A new card chat has it in its whole brief.
+    let new = turn_in(&mut app, chief, &threads, 2, "hello");
+    assert!(new.contains("Goal: A shop app people can pay in"), "{new}");
+    // The user changes it in Settings: every chat is told the new goal once.
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::BriefGoal("A shop app with gift cards".into()));
+    let _ = app.update(Message::SaveGoal);
+    assert_eq!(app.state.projects[0].goal, "A shop app with gift cards");
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Goal)
+    );
+    for at in 0..3 {
+        let told = turn_in(&mut app, chief, &threads, at, "news?");
+        let line = "Project goal: A shop app with gift cards";
+        assert_eq!(told.matches(line).count(), 1, "{told}");
+        assert!(!turn_in(&mut app, chief, &threads, at, "more?").contains("gift cards"));
+    }
+}
+
+#[test]
+fn the_decisions_list_and_the_goal_are_capped() {
+    use crate::thread_brief::{DECISION_CHARS, GOAL_CHARS, KEEP_DECISIONS, edit_decisions, note};
+    let (mut app, _) = quiet_chief_app();
+    let project = &mut app.state.projects[0];
+    for n in 0..20 {
+        note(project, None, &format!("choice {n:02}")).unwrap();
+    }
+    assert_eq!(project.decisions.len(), KEEP_DECISIONS);
+    assert_eq!(project.decisions[0], "choice 08");
+    assert_eq!(project.decided, 20);
+    // The same line twice in a row is written once.
+    note(project, None, "choice 19").unwrap();
+    assert_eq!(project.decided, 20);
+    // One line, cut to its length.
+    note(project, None, &format!("long\n{}", "x".repeat(1000))).unwrap();
+    let last = project.decisions.last().unwrap();
+    assert_eq!(last.chars().count(), DECISION_CHARS);
+    assert!(!last.contains('\n'));
+    assert!(note(project, None, " \n ").is_err());
+    assert!(note(project, Some(987_654), "a choice").is_err());
+    crate::thread_brief::set_goal(project, &"g".repeat(1000));
+    assert_eq!(project.goal.chars().count(), GOAL_CHARS);
+    // The user's own list is held to the same cap.
+    let lines: Vec<String> = (0..30).map(|n| format!("mine {n}")).collect();
+    let seen = project.decided;
+    assert!(edit_decisions(project, &lines, seen));
+    assert_eq!(project.decisions.len(), KEEP_DECISIONS);
+    assert_eq!(project.decisions[0], "mine 18");
+}
+
+#[test]
+fn the_users_edit_of_the_decisions_wins_and_every_chat_hears_the_new_list() {
+    let (mut app, chief) = quiet_chief_app();
+    let threads = three_threads(&app);
+    let project = &mut app.state.projects[0];
+    crate::thread_brief::note(project, None, "Use Postgres").unwrap();
+    crate::thread_brief::note(project, None, "Ship on Fridays").unwrap();
+    start_chats(&mut app, chief, &threads[..2]);
+    // The user rewords one decision and takes out the other. Meanwhile the
+    // orchestrator writes a new one: it is kept.
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::BriefDecision(0, "Use SQLite".into()));
+    crate::thread_brief::note(&mut app.state.projects[0], None, "Dark mode first").unwrap();
+    let _ = app.update(Message::BriefRemove(1));
+    let _ = app.update(Message::SaveDecisions);
+    assert_eq!(
+        app.state.projects[0].decisions,
+        ["Use SQLite", "Dark mode first"]
+    );
+    assert_eq!(
+        app.settings.as_ref().unwrap().saved,
+        Some(crate::Saved::Decisions)
+    );
+    // Each chat is told the edited list once, and never the old lines.
+    for at in 0..2 {
+        let told = turn_in(&mut app, chief, &threads, at, "news?");
+        assert!(told.contains("The user edited the decisions"), "{told}");
+        assert_eq!(told.matches("Use SQLite").count(), 1, "{told}");
+        assert_eq!(told.matches("Dark mode first").count(), 1, "{told}");
+        assert!(
+            !told.contains("- Use Postgres") && !told.contains("Fridays"),
+            "{told}"
+        );
+        let again = turn_in(&mut app, chief, &threads, at, "more?");
+        assert!(!again.contains("SQLite"), "{again}");
+    }
+    // A new chat gets the edited list. Its instructions use "Use Postgres" as
+    // their example, so the list line is looked for.
+    let new = turn_in(&mut app, chief, &threads, 2, "hello");
+    assert!(
+        new.contains("- Use SQLite") && !new.contains("- Use Postgres") && !new.contains("Fridays"),
+        "{new}"
+    );
+    // Taking every line out is an edit too.
+    let _ = app.update(Message::BriefRemove(0));
+    let _ = app.update(Message::BriefRemove(0));
+    let _ = app.update(Message::SaveDecisions);
+    assert!(app.state.projects[0].decisions.is_empty());
+    let told = turn_in(&mut app, chief, &threads, 1, "news?");
+    assert!(told.contains("The user removed all decisions."), "{told}");
+}
+
 #[test]
 fn a_dropped_general_prompt_replays_only_the_unheard_decisions_even_after_restart() {
     let (mut app, chief) = quiet_chief_app();

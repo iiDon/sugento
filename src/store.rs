@@ -522,6 +522,52 @@ mod tests {
     }
 
     #[test]
+    fn a_save_from_before_the_project_goal_still_loads() {
+        let path = temp_folder("old-brief").join("state.json");
+        let demo = crate::demo::state();
+        let chief = demo.projects[0]
+            .agents
+            .iter()
+            .position(|a| a.role == Role::Chief)
+            .unwrap();
+        let mut saved = serde_json::to_value(demo).unwrap();
+        let project = &mut saved["projects"][0];
+        let object = project.as_object_mut().unwrap();
+        object.remove("goal");
+        object.remove("brief_edits");
+        project["decisions"] = serde_json::json!(["Use Postgres"]);
+        project["decided"] = serde_json::json!(1);
+        for agent in project["agents"].as_array_mut().unwrap() {
+            let agent = agent.as_object_mut().unwrap();
+            agent.remove("goal_told");
+            agent.remove("edits_told");
+        }
+        // One card chat saved before the goal, and an older one that kept
+        // the whole brief as text.
+        project["agents"][chief]["chats"] = serde_json::json!({
+            "7": {"session": "older", "brief": "the whole old brief"},
+            "8": {"session": "newer", "told": {"card": "a card", "board": "a board", "decided": 1}},
+        });
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let state = load(&path);
+        let project = &state.projects[0];
+        assert_eq!(project.goal, "");
+        assert_eq!(project.brief_edits, 0);
+        assert_eq!(project.decisions, ["Use Postgres"]);
+        let chief = project.chief().unwrap();
+        assert_eq!(chief.goal_told, "");
+        assert_eq!(chief.edits_told, 0);
+        assert_eq!(chief.chats[&7].told, crate::thread_brief::Told::default());
+        let newer = &chief.chats[&8].told;
+        assert_eq!(
+            (newer.decided, newer.edits, newer.goal.as_str()),
+            (1, 0, "")
+        );
+        // No goal line in the brief while there is no goal.
+        assert!(!crate::thread_brief::project_brief(project).contains("Goal"));
+    }
+
+    #[test]
     fn saved_decisions_before_the_counter_are_new_to_general() {
         let path = temp_folder("old-decisions").join("state.json");
         let mut saved = serde_json::to_value(crate::demo::state()).unwrap();
