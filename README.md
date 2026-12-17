@@ -165,6 +165,10 @@ The first run needs no setup. Everything else is in **Settings**, one click away
 | Zoom | 100% | Fit more boards on screen |
 | Repos | | Add a repo to a project at any time |
 
+### Slow or broken start on Windows
+
+To start faster, Sugento looks for a real GPU in Vulkan first and then sets up only Vulkan; without one, over Remote Desktop, or if the check fails, it sets up every graphics backend as before. If the window never opens or looks wrong after an update, set `SUGENTO_ALL_GPU_BACKENDS=1` (or `WGPU_BACKEND=vulkan,dx12,gl`, or any `WGPU_BACKEND` or `ICED_BACKEND` of your own) to get the old start back. A start that died before its window opened turns the Vulkan-only start off by itself: it leaves a `gpu-vulkan-unfinished` file in the data folder; delete that file to try again.
+
 ## Build from source
 
 ```

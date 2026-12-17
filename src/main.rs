@@ -26,6 +26,7 @@ mod digest;
 mod events;
 mod focus;
 mod github;
+mod gpu;
 mod heartbeat;
 mod icons;
 mod keep;
@@ -569,6 +570,8 @@ fn main() -> iced::Result {
         }
         return Ok(());
     }
+    // Checks Vulkan while the app starts, to set up only it (#527).
+    gpu::start();
     // The grammars for coloured code, read while the window opens.
     ui::chat::warm();
     // One app for each data folder.
@@ -1709,6 +1712,8 @@ impl App {
         perf::mark("boot starts");
         let booted = slow::timed("boot", String::new(), Self::boot_timed);
         perf::mark("boot ends");
+        // iced sets up the GPU next.
+        gpu::choose();
         booted
     }
 
@@ -2353,6 +2358,7 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        gpu::ready();
         perf::root(slow::timed("view", String::new(), || ui::view(self)))
     }
 
