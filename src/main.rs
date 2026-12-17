@@ -120,7 +120,7 @@ struct KeptLook {
 const SLOW_STEPS: u64 = 30;
 const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
 /// The time between two frames of a slide or a glow: about 60 a second.
-const GLIDE: Duration = Duration::from_millis(16);
+const GLIDE: Duration = Duration::from_nanos(16_666_667);
 
 /// How many fast steps one tick stands for. Only real motion (flying cards,
 /// sliding panes) needs the fast tick; slow motion asks for its own frames
@@ -1008,7 +1008,7 @@ pub enum Message {
     /// The window got a new size.
     Resized(iced::Size),
     /// The window got (true) or lost (false) the keyboard focus.
-    WindowFocus(bool),
+    WindowFocus(iced::window::Id, bool),
     /// The answer to "is the window minimised?", asked while it has no focus.
     Minimized(Option<bool>),
     /// Show or tuck away a side pane.
@@ -1229,9 +1229,9 @@ pub struct App {
     /// The window is minimised (or has no size): nothing on it moves, and
     /// the tick is slow (#358).
     pub hidden: bool,
-    /// The window has the keyboard focus. Without it, the tick asks now
-    /// and then whether the window was minimised.
-    focused: bool,
+    /// The unfocused window to check for minimisation. None while focused
+    /// or after the platform reports that it cannot tell (Wayland).
+    poll_window: Option<iced::window::Id>,
     /// The furthest the board view can scroll sideways, as worked out the
     /// last time it was drawn. iced pulls the real offset back when the
     /// content shrinks; this keeps our copy true.
@@ -1453,7 +1453,7 @@ impl App {
             edges: std::cell::Cell::new((false, false)),
             window: None,
             hidden: false,
-            focused: true,
+            poll_window: None,
             board_max_x: std::cell::Cell::new(f32::MAX),
             board_rows: std::cell::Cell::new((0.0, 0.0, 0.0)),
             usage: Vec::new(),
@@ -1789,7 +1789,7 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let escape = iced::event::listen_with(|event, status, _window| match event {
+        let escape = iced::event::listen_with(|event, status, window| match event {
             // Tab walks the focus through the buttons and inputs. A text box
             // that took the key for itself is left alone.
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
@@ -1797,9 +1797,11 @@ impl App {
                 modifiers,
                 ..
             }) if status == iced::event::Status::Ignored => Some(Message::Tab(modifiers.shift())),
-            iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocus(true)),
+            iced::Event::Window(iced::window::Event::Focused) => {
+                Some(Message::WindowFocus(window, true))
+            }
             iced::Event::Window(iced::window::Event::Unfocused) => {
-                Some(Message::WindowFocus(false))
+                Some(Message::WindowFocus(window, false))
             }
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -2014,6 +2016,26 @@ impl App {
     /// Should the visible widgets animate and ask for their own frames?
     pub fn live(&self) -> bool {
         !self.hidden && !self.state.reduce_motion
+    }
+
+    /// Discard transient effects when hidden. On return take the current
+    /// board as the starting point, including changes since the last tick.
+    fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.pulses.clear();
+        self.births.clear();
+        self.ghosts.clear();
+        self.moved.clear();
+        self.step_pops.clear();
+        self.bars.clear();
+        if hidden {
+            self.motion = Default::default();
+        } else {
+            self.watch_cards();
+        }
+        self.hidden = hidden;
     }
 
     /// The time between two ticks now.
@@ -2370,7 +2392,7 @@ impl App {
     /// Notices cards and columns that are new or changed place, so they can
     /// move there and light up.
     fn watch_cards(&mut self) {
-        let still = self.state.reduce_motion;
+        let still = !self.live();
         let now = Instant::now();
         let mut live = std::collections::HashSet::new();
         for (pi, project) in self.state.projects.iter().enumerate() {
@@ -2875,7 +2897,7 @@ impl App {
                 | Message::Mouse(_)
                 | Message::Ctrl(_)
                 | Message::Wheel(_)
-                | Message::WindowFocus(_)
+                | Message::WindowFocus(..)
                 | Message::Minimized(_)
                 | Message::Run(.., RunEvent::Delta(_))
         ) {
@@ -2998,7 +3020,7 @@ impl App {
                     | Message::UpdateNow
                     | Message::Updated(_)
                     | Message::Resized(_)
-                    | Message::WindowFocus(_)
+                    | Message::WindowFocus(..)
                     | Message::Minimized(_)
                     | Message::ModelSearch(_)
                     | Message::Plan(_)
@@ -3072,14 +3094,14 @@ impl App {
                     self.last_frame = Instant::now();
                 }
                 if self.demo {
-                    if self.ticks == BORN_TICK && !self.born_later.is_empty() {
+                    if before < BORN_TICK && ticks >= BORN_TICK && !self.born_later.is_empty() {
                         self.state.projects[0].columns = std::mem::take(&mut self.born_later);
                     }
                     // `--ended` holds the demo still, then ends its cards after a
                     // moment, so only their way to the done column moves.
                     if !std::env::args().any(|arg| arg == "--ended") {
                         self.demo_tick();
-                    } else if self.ticks == END_AT {
+                    } else if before < END_AT && ticks >= END_AT {
                         demo::end_cards(&mut self.state.projects[0]);
                     }
                     demo::sync(&mut self.state.projects[0]);
@@ -3118,14 +3140,20 @@ impl App {
                 if crossed(before, ticks, 900, 45) && !self.demo && !self.looking {
                     tasks.push(self.look_at_folders());
                 }
-                // About once a second without the focus: was the window
-                // minimised? A Mac or Linux says so only when asked.
-                if !self.focused && crossed(before, ticks, 30, 13) {
-                    tasks.push(
-                        iced::window::latest()
-                            .and_then(iced::window::is_minimized)
-                            .map(Message::Minimized),
-                    );
+                // Windows reports a zero size. Elsewhere ask the unfocused
+                // window once a second. Unchanged replies need no rebuild.
+                if !cfg!(windows)
+                    && let Some(id) = self.poll_window
+                    && crossed(before, ticks, 30, 13)
+                {
+                    let hidden = self.hidden;
+                    tasks.push(iced::window::is_minimized(id).then(move |answer| {
+                        if answer == Some(hidden) {
+                            Task::none()
+                        } else {
+                            Task::done(Message::Minimized(answer))
+                        }
+                    }));
                 }
                 if before < 2 && ticks >= 2 {
                     // Colour the window's title bar like the app.
@@ -3503,7 +3531,7 @@ impl App {
             Message::Resized(size) => {
                 // Windows says size 0 when the window is minimised. That
                 // only hides the screen: the board stays where it was.
-                self.hidden = size.width < 1.0 || size.height < 1.0;
+                self.set_hidden(size.width < 1.0 || size.height < 1.0);
                 if self.hidden {
                     return Task::none();
                 }
@@ -3521,20 +3549,25 @@ impl App {
                 self.board_at = self.home();
                 iced::widget::operation::scroll_to(BOARD, self.home())
             }
-            Message::WindowFocus(focused) => {
-                self.focused = focused;
-                // A window that gets the focus is on the screen.
+            Message::WindowFocus(id, focused) => {
+                self.poll_window = (!focused).then_some(id);
                 if focused {
-                    self.hidden = false;
+                    self.set_hidden(false);
                 }
                 Task::none()
             }
-            Message::Minimized(minimized) => {
-                if let Some(minimized) = minimized {
-                    self.hidden = minimized;
+            Message::Minimized(answer) => {
+                // A reply can arrive after focus was restored. It must not
+                // hide the window again when there will be no further poll.
+                if self.poll_window.is_some() {
+                    match answer {
+                        Some(hidden) => self.set_hidden(hidden),
+                        None => self.poll_window = None,
+                    }
                 }
                 Task::none()
             }
+            Message::Frame if self.hidden => Task::none(),
             Message::Frame => {
                 // Between ticks, move sliding things by the real time that
                 // passed, so they glide on every screen frame.

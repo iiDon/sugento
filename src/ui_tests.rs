@@ -4319,16 +4319,47 @@ fn a_minimised_window_ticks_slowly_and_its_motion_asks_for_no_frames() {
 
     // Elsewhere: the focus goes, the tick asks, the answer hides it; the
     // focus coming back shows it again. No answer changes nothing.
-    let _ = app.update(Message::WindowFocus(false));
+    let window = iced::window::Id::unique();
+    let _ = app.update(Message::WindowFocus(window, false));
     let _ = app.update(Message::Minimized(Some(true)));
     assert!(app.hidden);
-    let _ = app.update(Message::Minimized(None));
-    assert!(app.hidden);
-    let _ = app.update(Message::WindowFocus(true));
-    assert!(!app.hidden);
-    let _ = app.update(Message::WindowFocus(false));
+    let _ = app.update(Message::WindowFocus(window, true));
+    let _ = app.update(Message::Minimized(Some(true)));
+    assert!(!app.hidden, "a late poll cannot undo a restore");
+    let _ = app.update(Message::WindowFocus(window, false));
+    let _ = app.update(Message::Minimized(Some(true)));
     let _ = app.update(Message::Minimized(Some(false)));
     assert!(!app.hidden && app.live());
+    let _ = app.update(Message::Minimized(None));
+    assert!(app.poll_window.is_none(), "stop polling an unsupported API");
+}
+
+#[test]
+fn a_hidden_demo_cannot_skip_the_tick_that_creates_its_columns() {
+    let mut app = demo_app();
+    app.demo = true;
+    app.ticks = crate::BORN_TICK - 1;
+    app.born_later = std::mem::take(&mut app.state.projects[0].columns);
+    app.set_hidden(true);
+    let _ = app.update(Message::Tick);
+    assert!(app.ticks > crate::BORN_TICK);
+    app.set_hidden(false);
+    assert!(!app.state.projects[0].columns.is_empty());
+    assert!(!app.motion.moving());
+}
+
+#[test]
+fn restore_shows_current_progress_without_replaying_hidden_changes() {
+    let mut app = demo_app();
+    app.state.projects[0].cards[0].design.progress = Some(10);
+    app.grow_bars();
+    app.set_hidden(true);
+    app.state.projects[0].cards[0].design.progress = Some(70);
+    app.grow_bars();
+    app.state.projects[0].cards[0].design.progress = Some(90);
+    app.set_hidden(false);
+    assert_eq!(app.bar(&app.state.projects[0].cards[0]), 90.0);
+    assert!(!app.card_motion());
 }
 
 #[test]
