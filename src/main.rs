@@ -3162,6 +3162,7 @@ impl App {
                 // About once a second: retries after a limit, and the watchdog.
                 if crossed(before, ticks, 30, 7) && !self.demo {
                     tasks.push(self.resume_tick());
+                    tasks.extend(self.cut_waiting_leads(Instant::now()));
                 }
                 // About twice a minute: are the cards' folders still there?
                 // Every few seconds while the settings are open: a build may
@@ -6016,6 +6017,12 @@ impl App {
     /// turn; only a Stop halts a live process. True when the turn was cut or
     /// stopped. Never a Stop: no mark, and a later Stop still wins.
     fn interrupt_for_message(&mut self, pi: usize, id: AgentId) -> bool {
+        self.interrupt_saying(pi, id, "Interrupted to read your message.")
+    }
+
+    /// `interrupt_for_message`, saying `why` in the agent's chat when a live
+    /// step is cut.
+    fn interrupt_saying(&mut self, pi: usize, id: AgentId, why: &str) -> bool {
         let key = (pi, id);
         if !self.lives.contains_key(&key) {
             self.interrupt(pi, id);
@@ -6030,30 +6037,90 @@ impl App {
             drop(turn.pass);
             turn.handle.abort();
         }
-        self.reset_turn(pi, id, "Interrupted to read your message.");
-        if let Some(agent) = self.state.projects[pi].agent_mut(id) {
+        self.reset_turn(pi, id, why);
+        let project = &mut self.state.projects[pi];
+        if let Some(agent) = project.agent_mut(id)
+            && agent.unsent.is_some()
+        {
             outbox::put_back(agent);
+            project.order_lead_mail(id);
         }
         true
     }
 
-    /// A worker question must not discard a lead's unfinished block or
-    /// actions saved for the end of its turn. The inbox already holds the
-    /// question, so the lead can finish safely and read it next.
-    fn cut_for_mail(&mut self, pi: usize, target: AgentId, question: bool) -> bool {
+    /// Only an explicit urgent message from above can bypass the lead's
+    /// safe point. Automatic pauses must preserve pending actions.
+    fn cut_for_mail(&mut self, pi: usize, target: AgentId, pause: Option<route::Pause>) -> bool {
+        let key = (pi, target);
         let Some(agent) = self.state.projects[pi].agent(target) else {
             return false;
         };
-        if question
+        let Some(turn) = self.turns.get(&key) else {
+            return false;
+        };
+        if !agent.busy || !self.lives.contains_key(&key) {
+            return false;
+        }
+        if pause.is_some()
             && (agent.outbox.waiting().next().is_some()
                 || actions::writing_block(&agent.turn_text, &agent.live))
         {
             return false;
         }
-        agent.busy
-            && self.turns.contains_key(&(pi, target))
-            && self.lives.contains_key(&(pi, target))
-            && self.interrupt_for_message(pi, target)
+        // A question can also arrive directly after the ten-minute mark.
+        let pause = match pause {
+            Some(_) if turn.sent.elapsed().as_secs() >= route::LONG_STEP => {
+                Some(route::Pause::LongStep)
+            }
+            other => other,
+        };
+        let why = match pause {
+            None => "Interrupted to read your message.",
+            Some(route::Pause::Question) => QUESTION_CUT,
+            Some(route::Pause::LongStep) => LONG_STEP_CUT,
+        };
+        if !self.interrupt_saying(pi, target, why) {
+            return false;
+        }
+        if pause == Some(route::Pause::LongStep)
+            && let Some(agent) = self.state.projects[pi].agent_mut(target)
+        {
+            agent.notes.push(CARRY_ON.to_owned());
+        }
+        true
+    }
+
+    /// Retry questions that arrived during a cut or an action block. Only
+    /// inspect live turns, and only schedule work for projects we changed.
+    fn cut_waiting_leads(&mut self, now: Instant) -> Vec<Task<Message>> {
+        let mut due = BTreeMap::<usize, Vec<_>>::new();
+        for &(pi, id) in self.lives.keys() {
+            let Some(turn) = self.turns.get(&(pi, id)) else {
+                continue;
+            };
+            let Some(project) = self.state.projects.get(pi) else {
+                continue;
+            };
+            let Some(agent) = project.agent(id).filter(|a| a.busy && !a.inbox.is_empty()) else {
+                continue;
+            };
+            let waiting = agent.inbox.iter().map(|line| project.worker_asks(line));
+            let ran = now.saturating_duration_since(turn.sent).as_secs();
+            if let Some(why) = route::pause(&agent.role, ran, waiting) {
+                due.entry(pi).or_default().push((id, why));
+            }
+        }
+        let mut tasks = Vec::new();
+        for (pi, leads) in due {
+            let mut cut = false;
+            for (id, why) in leads {
+                cut |= self.cut_for_mail(pi, id, Some(why));
+            }
+            if cut {
+                tasks.push(self.after_change(pi));
+            }
+        }
+        tasks
     }
 
     /// Stops a turn because the user has something new to say.
@@ -6565,7 +6632,8 @@ impl App {
                     connected: live_connected,
                     used: Vec::new(),
                     answers: HashMap::new(),
-                    sent: Some(Instant::now()),
+                    sent: Instant::now(),
+                    answered: false,
                     resumed,
                     output: false,
                     empty: false,
@@ -6650,10 +6718,10 @@ impl App {
         if matches!(
             event,
             RunEvent::Delta(_) | RunEvent::Text(_) | RunEvent::Tool(_) | RunEvent::Row(_)
-        ) && let Some(sent) = turn.sent.take()
+        ) && !std::mem::replace(&mut turn.answered, true)
             && let Some(card) = project.cards.iter_mut().find(|c| c.worker == id)
         {
-            card.metrics.answered(sent.elapsed());
+            card.metrics.answered(turn.sent.elapsed());
         }
         let Some(agent) = project.agent_mut(id) else {
             return Task::none();
@@ -7083,6 +7151,9 @@ impl App {
                 let routed = route::route(role, &target_role, own_lead, mail);
                 if routed == Route::Quiet {
                     project.deliver_quiet(target, &from_name, &text, reply_to);
+                } else if routed == Route::Cut {
+                    // Read first when the step ends, if it can't be cut.
+                    project.deliver_question(target, &from_name, &text, reply_to);
                 } else {
                     project.deliver_reply(target, &from_name, &text, reply_to);
                 }
@@ -7101,7 +7172,7 @@ impl App {
                 let asks = routed == Route::Cut;
                 if now || asks {
                     let cut = (asks || sends_down(role, &target_role))
-                        && self.cut_for_mail(pi, target, asks);
+                        && self.cut_for_mail(pi, target, asks.then_some(route::Pause::Question));
                     said = match (cut, asks) {
                         (true, true) => Some(
                             "interrupted: your question cut its running step; it reads it next.",
@@ -7218,11 +7289,11 @@ impl App {
                     let routed = lead.map(|lead| route::route(role, &lead, true, mail));
                     if routed == Some(Route::Quiet) && !closed {
                         project.deliver_quiet(parent, &from_name, &text, reply_to);
+                    } else if routed == Some(Route::Cut) {
+                        project.deliver_question(parent, &from_name, &text, reply_to);
+                        self.cut_for_mail(pi, parent, Some(route::Pause::Question));
                     } else {
                         project.deliver_reply(parent, &from_name, &text, reply_to);
-                        if routed == Some(Route::Cut) {
-                            self.cut_for_mail(pi, parent, true);
-                        }
                     }
                 }
             }
@@ -8947,8 +9018,9 @@ struct Turn {
     answers: HashMap<String, Result<String, String>>,
     /// The version of the instructions in its prompt, if it has them.
     instructions: Option<String>,
-    /// When the prompt was sent; taken at the first output.
-    sent: Option<Instant>,
+    /// Monotonic start time, kept after first output for long lead steps.
+    sent: Instant,
+    answered: bool,
     /// The turn continued a saved chat (`--resume`).
     resumed: bool,
     /// The tool gave text or a tool call.
@@ -8990,6 +9062,10 @@ fn end_leftovers(projects: &[Project]) {
         .collect();
     runner::leftovers::start(folder.join("running"), &worktrees);
 }
+
+const QUESTION_CUT: &str = "Paused to read a worker's question.";
+const LONG_STEP_CUT: &str = "Paused after 10 minutes to read messages. Work will resume afterward.";
+const CARRY_ON: &str = "Your last step ran for at least 10 minutes. Read the messages below, reply where needed, then continue where you left off.";
 
 /// May this agent start a turn? Only workers count toward the limit and wait;
 /// the orchestrator and the leads never do. `team` is every agent's role and
@@ -12414,6 +12490,18 @@ pub(crate) mod tests {
             let _ = app.after_change(0);
             assert!(app.turns[&key].prompt.contains("Which endpoint"));
             assert!(app.lives[&key].tree().same(&live.tree()));
+            // Even once the replacement turn is interruptible, its own
+            // question must not trigger another cut.
+            let next = app.turns[&key].number;
+            live.send("slow job", true, None).unwrap();
+            let mut events = Box::pin(live.events());
+            let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = app.on_run(0, lead, next, event);
+            let _ = app.cut_waiting_leads(Instant::now());
+            assert_eq!(app.turns[&key].number, next);
             assert!(!live.is_over());
             app.halt_all();
         });
@@ -12441,6 +12529,7 @@ pub(crate) mod tests {
         let agent = app.state.projects[0].agent(lead).unwrap();
         assert!(!agent.busy && !agent.stopped_by_user);
         assert!(agent.inbox.iter().any(|m| m.contains("Which endpoint")));
+        assert!(agent.transcript.iter().any(|e| e.text == QUESTION_CUT));
         app.halt_all();
     }
 
@@ -12460,6 +12549,108 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_question_left_waiting_cuts_the_leads_step_on_the_tick() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker, lead, live) = busy_live_lead();
+        app.state.projects[0].live_session = true;
+        let key = (0, lead);
+        let number = app.turns[&key].number;
+        // The question came while an earlier cut was still open, so it could
+        // not cut the step then and waits in the inbox, ahead of older mail.
+        let project = &mut app.state.projects[0];
+        let name = project.agent(worker).unwrap().name.clone();
+        project.deliver(lead, "lead:api", "The API moved to v2.");
+        project.deliver_question(lead, &name, "Which endpoint returns the users?", None);
+        let inbox = &app.state.projects[0].agent(lead).unwrap().inbox;
+        assert!(inbox[0].contains("Which endpoint"), "{inbox:?}");
+        let _ = app.cut_waiting_leads(Instant::now());
+        assert!(live.was_cut());
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(agent.transcript.iter().any(|e| e.text == QUESTION_CUT));
+        // The restored user prompt stays ahead of the question.
+        let turn = &app.turns[&key];
+        let user = turn.prompt.find("[from user] go").unwrap();
+        assert!(user < turn.prompt.find("Which endpoint").unwrap());
+        assert_ne!(turn.number, number);
+        assert_eq!(turn.prompt.matches("Which endpoint").count(), 1);
+        assert!(turn.prompt.find("Which endpoint") < turn.prompt.find("The API moved"));
+        // Read now: the tick does not cut for it again.
+        let next = turn.number;
+        assert!(app.state.projects[0].agent(lead).unwrap().inbox.is_empty());
+        let _ = app.cut_waiting_leads(Instant::now());
+        assert_eq!(app.turns[&key].number, next);
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_lead_step_over_ten_minutes_is_cut_to_read_waiting_mail() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, _worker, lead, live) = busy_live_lead();
+        app.state.projects[0].live_session = true;
+        let key = (0, lead);
+        let number = app.turns[&key].number;
+        let started = app.turns[&key].sent;
+        let ten_minutes = started + Duration::from_secs(route::LONG_STEP);
+        // First output and wall-clock changes must not reset or age the step.
+        let _ = app.on_run(0, lead, number, RunEvent::Text("Still working.".into()));
+        app.state.projects[0].agent_mut(lead).unwrap().turn_started = 0;
+        assert!(app.cut_waiting_leads(ten_minutes).is_empty());
+        app.state.projects[0].deliver(lead, "lead:api", "The API moved to v2.");
+        let _ = app.cut_waiting_leads(ten_minutes - Duration::from_millis(1));
+        assert!(!live.was_cut());
+        assert_eq!(app.turns[&key].number, number);
+        // Ten minutes in, with mail waiting: cut, and told to carry on.
+        let _ = app.cut_waiting_leads(ten_minutes);
+        assert!(live.was_cut());
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(agent.transcript.iter().any(|e| e.text == LONG_STEP_CUT));
+        let turn = &app.turns[&key];
+        assert_ne!(turn.number, number);
+        assert!(turn.prompt.contains(CARRY_ON) && turn.prompt.contains("The API moved"));
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_question_to_a_lead_without_a_live_process_is_read_first_when_its_step_ends() {
+        let (mut app, worker) = resumed_worker();
+        let project = &mut app.state.projects[0];
+        project.live_session = false;
+        let lead = project.lead_of(0).unwrap().id;
+        let agent = project.agent_mut(lead).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let to = agent.name.clone();
+        let _ = app.answer(lead, "go");
+        let key = (0, lead);
+        assert!(app.turns.contains_key(&key) && !app.lives.contains_key(&key));
+        let number = app.turns[&key].number;
+        app.state.projects[0].deliver(lead, "lead:api", "The API moved to v2.");
+        let tell = Action::Tell {
+            to,
+            text: "Which endpoint returns the users?".into(),
+            now: false,
+        };
+        let _ = app.apply_actions(0, worker, vec![tell]);
+        // Its step can't be cut: it runs on, with the question first in line.
+        let _ = app.cut_waiting_leads(Instant::now());
+        assert_eq!(app.turns[&key].number, number);
+        let inbox = &app.state.projects[0].agent(lead).unwrap().inbox;
+        assert!(inbox[0].contains("Which endpoint"), "{inbox:?}");
+        // The step ends: the next one starts at once and reads it first.
+        finish_with(
+            &mut app,
+            lead,
+            &[RunEvent::Text("Planned the work.".into())],
+        );
+        let prompt = &app.turns[&key].prompt;
+        let ask = prompt.find("Which endpoint").unwrap();
+        assert!(ask < prompt.find("The API moved").unwrap(), "{prompt}");
+    }
+
+    #[test]
     fn a_question_waits_for_a_streaming_or_pending_action() {
         let rt = session::tests::runtime();
         let _guard = rt.enter();
@@ -12468,7 +12659,8 @@ pub(crate) mod tests {
         let to = app.state.projects[0].agent(lead).unwrap().name.clone();
         let block = "```sugento\n{\"do\":\"report\",\"text\":\"ready\"}\n```";
         for (text, event) in [
-            ("أي فرع؟", RunEvent::Delta("```sugento\n{".into())),
+            ("Which branch?", RunEvent::Delta("```sug".into())),
+            ("أي فرع؟", RunEvent::Delta("ento\n{".into())),
             ("Which endpoint?", RunEvent::Text(block.into())),
         ] {
             let _ = app.on_run(0, lead, number, event);
@@ -12478,6 +12670,8 @@ pub(crate) mod tests {
                 now: false,
             };
             let _ = app.apply_actions(0, worker, vec![tell]);
+            let later = Instant::now() + Duration::from_secs(route::LONG_STEP);
+            let _ = app.cut_waiting_leads(later);
             assert!(!live.was_cut());
             assert!(
                 app.state.projects[0]

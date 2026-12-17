@@ -14,8 +14,67 @@
 //!
 //! Only worker-to-lead mail is routed here; every other message keeps its
 //! old way.
+//!
+//! A question also goes ahead of the other mail in the lead's inbox, so a
+//! lead whose step cannot be cut (no live process, as on Gemini) reads it
+//! first when the step ends. Once a second the app looks again at every busy
+//! lead (`pause`): a question that came while an earlier cut was still open
+//! cuts the new step, and a step that has run for ten minutes is cut when
+//! mail waits, so a long step never keeps everything else waiting.
 
 use crate::model::Role;
+
+/// A lead step that has run this long (in seconds) is cut at a safe point
+/// when mail waits for it.
+pub const LONG_STEP: u64 = 10 * 60;
+
+/// Why a busy lead's running step is cut on the tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    /// A worker's question waits in its inbox.
+    Question,
+    /// The step ran for `LONG_STEP` and mail waits.
+    LongStep,
+}
+
+/// Should the running step of a busy agent with `role` be cut now? `ran`:
+/// seconds since the step started. `waiting`: its inbox, one entry per
+/// message, true when the message is a worker's question. Only leads are
+/// cut, and only for mail that is still unread: mail the step already took
+/// (as its prompt or with `check_mail`) is not in the inbox, so it is never
+/// answered twice.
+pub fn pause(role: &Role, ran: u64, waiting: impl IntoIterator<Item = bool>) -> Option<Pause> {
+    if !matches!(role, Role::Lead { .. }) {
+        return None;
+    }
+    let mut waiting = waiting.into_iter();
+    if ran >= LONG_STEP {
+        return waiting.next().map(|_| Pause::LongStep);
+    }
+    waiting.any(|question| question).then_some(Pause::Question)
+}
+
+/// Is this inbox line (`[from name] text`) a worker's question? `worker`
+/// tells whether `name` belongs to a worker.
+pub fn asks(line: &str, worker: impl Fn(&str) -> bool) -> bool {
+    line.strip_prefix("[from ")
+        .and_then(|rest| rest.split_once("] "))
+        .is_some_and(|(from, text)| is_question(text) && worker(from))
+}
+
+/// Keep arrival order within each group, even when a restored prompt or
+/// a later user message left priority mail behind an ordinary update.
+pub fn order_mail(mail: &mut [String], question: impl Fn(&str) -> bool) {
+    mail.sort_by_cached_key(|line| {
+        if line.starts_with("[from user]") {
+            0
+        } else if question(line) {
+            1
+        } else {
+            2
+        }
+    });
+}
 
 /// What the app does with a message to a lead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +359,62 @@ mod tests {
         let report = "PR open, checks green. ".repeat(500);
         assert!(is_question(&format!("{report}هل أدمج؟ {report}")));
         assert!(is_question("Unclosed `example. Which branch?"));
+    }
+
+    #[test]
+    fn a_long_lead_step_is_cut_only_when_mail_waits() {
+        let ran = |secs, waiting: &[bool]| pause(&LEAD, secs, waiting.iter().copied());
+        // Ten minutes in, with mail waiting: cut.
+        assert_eq!(ran(LONG_STEP, &[false]), Some(Pause::LongStep));
+        assert_eq!(ran(LONG_STEP * 3, &[false, false]), Some(Pause::LongStep));
+        // Not yet ten minutes, or nothing to read: it runs on.
+        assert_eq!(ran(LONG_STEP - 1, &[false]), None);
+        assert_eq!(ran(LONG_STEP * 3, &[]), None);
+        // Workers and the orchestrator are never cut for this.
+        assert_eq!(pause(&WORKER, LONG_STEP * 3, [false]), None);
+        assert_eq!(pause(&Role::Chief, LONG_STEP * 3, [false]), None);
+    }
+
+    #[test]
+    fn a_waiting_question_cuts_a_lead_step_at_any_age() {
+        let ran = |secs, waiting: &[bool]| pause(&LEAD, secs, waiting.iter().copied());
+        // Seconds into a new step (an earlier cut was still open when the
+        // question came): it is cut now, not when the step ends.
+        assert_eq!(ran(2, &[true]), Some(Pause::Question));
+        assert_eq!(ran(2, &[false, true]), Some(Pause::Question));
+        assert_eq!(ran(LONG_STEP, &[false, true]), Some(Pause::LongStep));
+        // Already read by the step: nothing left, nothing cut again.
+        assert_eq!(ran(2, &[]), None);
+        assert_eq!(pause(&WORKER, 2, [true]), None);
+    }
+
+    #[test]
+    fn only_a_workers_question_in_the_inbox_counts() {
+        let worker = |name: &str| name == "web-7";
+        assert!(asks("[from web-7] Which branch?", worker));
+        assert!(asks("[from web-7] Task finished. Merge it now?", worker));
+        assert!(!asks("[from web-7] PR open, checks green.", worker));
+        assert!(!asks("[from web-7] Fixed `a?.b`.", worker));
+        // The user and other agents are not workers.
+        assert!(!asks("[from user] Which branch?", worker));
+        assert!(!asks("[from lead:web] Which branch?", worker));
+        assert!(!asks("Which branch?", worker));
+    }
+
+    #[test]
+    fn a_question_goes_ahead_of_other_mail_but_behind_the_user() {
+        let mut mail = [
+            "[from app] PR merged.",
+            "[from web-7] Which branch?",
+            "[from user] Look at the logs.",
+            "[from app] Checks failed.",
+            "[from web-8] Which port?",
+            "[from user] Also check the build.",
+        ]
+        .map(String::from);
+        let original = mail.clone();
+        order_mail(&mut mail, |line| line.ends_with('?'));
+        assert_eq!(mail, [2, 5, 1, 4, 0, 3].map(|i| original[i].clone()));
     }
 
     #[test]

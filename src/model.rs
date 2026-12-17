@@ -530,11 +530,15 @@ impl Agent {
 
     /// The newest mail from `from` that the latest turn was told.
     pub fn heard_from(&self, from: &str) -> Option<MailId> {
+        if self.turn_mail.is_empty() {
+            return None;
+        }
         let who = sender(from);
-        self.turn_mail.iter().rev().copied().find(|id| {
-            self.transcript
-                .iter()
-                .any(|entry| entry.mail == Some(*id) && entry.who == who)
+        // A lead reads questions first, so prompt order can differ from
+        // arrival order. The transcript still has the newest message last.
+        self.transcript.iter().rev().find_map(|entry| {
+            let id = entry.mail?;
+            (entry.who == who && self.turn_mail.contains(&id)).then_some(id)
         })
     }
 
@@ -1275,12 +1279,52 @@ impl Project {
     /// Like `deliver`, for mail that answers an earlier one.
     pub fn deliver_reply(&mut self, to: AgentId, from: &str, text: &str, reply_to: Option<MailId>) {
         self.deliver_as(to, from, text, reply_to, true);
+        if from == "user" {
+            self.order_lead_mail(to);
+        }
     }
 
     /// Like `deliver_reply`, for news that needs no turn: it shows in the
     /// agent's chat and is read with its next turn, but starts none.
     pub fn deliver_quiet(&mut self, to: AgentId, from: &str, text: &str, reply_to: Option<MailId>) {
         self.deliver_as(to, from, text, reply_to, false);
+    }
+
+    /// Like `deliver_reply`, for a worker's question to a lead: it goes
+    /// ahead of the other waiting mail (behind the user's messages and
+    /// earlier questions), so the lead reads it first when its step ends,
+    /// even when that step could not be cut.
+    pub fn deliver_question(
+        &mut self,
+        to: AgentId,
+        from: &str,
+        text: &str,
+        reply_to: Option<MailId>,
+    ) {
+        self.deliver_reply(to, from, text, reply_to);
+        self.order_lead_mail(to);
+    }
+
+    pub fn order_lead_mail(&mut self, to: AgentId) {
+        let Some(index) = self.agents.iter().position(|a| a.id == to) else {
+            return;
+        };
+        let agent = &mut self.agents[index];
+        if !matches!(agent.role, Role::Lead { .. }) || agent.inbox.len() < 2 {
+            return;
+        }
+        let mut inbox = std::mem::take(&mut agent.inbox);
+        crate::route::order_mail(inbox.make_contiguous(), |line| self.worker_asks(line));
+        self.agents[index].inbox = inbox;
+    }
+
+    /// Is this inbox line a question from one of this project's workers?
+    pub fn worker_asks(&self, line: &str) -> bool {
+        crate::route::asks(line, |name| {
+            self.agents
+                .iter()
+                .any(|a| a.name == name && matches!(a.role, Role::Worker { .. }))
+        })
     }
 
     fn deliver_as(
@@ -1645,6 +1689,23 @@ mod mail_tests {
         assert_eq!(chief.transcript[1].reply_to, Some(1));
         let lead = project.agent(lead).unwrap();
         assert_eq!(lead.mail_ids(lead.inbox.iter()), [1, 2]);
+    }
+
+    #[test]
+    fn a_lead_reads_user_mail_then_questions_but_replies_to_the_latest_message() {
+        let (mut project, _, lead) = two_agents();
+        let worker = project.cards[0].worker;
+        let name = project.agent(worker).unwrap().name.clone();
+        project.deliver(lead, &name, "Build started.");
+        project.deliver_question(lead, &name, "Which branch?", None);
+        let question = project.last_mail;
+        project.deliver(lead, "user", "Check the build.");
+        let agent = project.agent_mut(lead).unwrap();
+        assert!(agent.inbox[0].starts_with("[from user]"));
+        assert!(agent.inbox[1].ends_with("Which branch?"));
+        assert!(agent.inbox[2].ends_with("Build started."));
+        agent.turn_mail = agent.mail_ids(agent.inbox.iter());
+        assert_eq!(agent.heard_from(&name), Some(question));
     }
 
     #[test]
