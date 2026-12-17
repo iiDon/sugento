@@ -4,7 +4,7 @@
 //! a message to any agent.
 
 use crate::card_design::clean;
-use crate::model::{Project, Thread};
+use crate::model::{Card, Project, Thread};
 use crate::question;
 use crate::status::{self, Attention, State};
 use crate::status_card::{TITLE, short};
@@ -31,6 +31,10 @@ pub struct Line {
     pub text: String,
     /// The card the line is about; the line opens it.
     pub card: Option<u64>,
+    /// A question from the orchestrator opens its thread, not the worker.
+    pub thread: Option<Thread>,
+    /// Unix time of the event, independent of edits to the card.
+    at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +64,8 @@ impl Digest {
                 mark: Mark::More,
                 text: format!("and {more} more"),
                 card: None,
+                thread: None,
+                at: 0,
             });
         }
         lines
@@ -97,89 +103,179 @@ pub fn away(last: u64, now: u64) -> bool {
     last > 0 && now.saturating_sub(last) >= AWAY
 }
 
+// Titles, failure messages and summaries can contain agent addresses.
+fn plain(text: &str) -> String {
+    clean(text)
+        .split_whitespace()
+        .map(|word| {
+            let token = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            if token == "needs_user" {
+                word.replace(token, "needs your input")
+            } else if token.starts_with("worker:") || token.starts_with("lead:") {
+                word.replace(token, &crate::words::agent(token))
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn name(title: &str) -> String {
-    short(&clean(title), TITLE).0
+    short(&plain(title), TITLE).0
+}
+
+impl Line {
+    /// Render elapsed time when the card is drawn, even hours after delivery.
+    pub fn label(&self, now: u64) -> String {
+        let seconds = now.saturating_sub(self.at);
+        if self.mark == Mark::Waiting && self.at > 0 && seconds >= 60 {
+            let elapsed = if seconds >= 86_400 {
+                format!("{}d", seconds / 86_400)
+            } else {
+                crate::metrics::span(seconds)
+            };
+            format!("{} (waiting {elapsed})", self.text)
+        } else {
+            self.text.clone()
+        }
+    }
 }
 
 /// What changed in `project` after `since` (unix seconds). None if nothing.
 pub fn build(project: &Project, since: u64) -> Option<Digest> {
-    let mut waiting = Vec::new();
-    let mut failed = Vec::new();
-    let mut merged = Vec::new();
+    let lines = changes(project, crate::model::now(), since, None, false);
+    (!lines.is_empty()).then_some(Digest { lines })
+}
+
+fn changes(
+    project: &Project,
+    now: u64,
+    since: u64,
+    old: Option<&Digest>,
+    report: bool,
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    // The away digest is a list of changes. A periodic report also includes
+    // ongoing work, even when it started before the previous report.
+    let mut add = |line: Line, ongoing: bool| {
+        if line.at <= now
+            && (line.at > since
+                || (report && ongoing)
+                || old.is_some_and(|d| d.lines.contains(&line)))
+        {
+            lines.push(line);
+        }
+    };
+    let chief = project
+        .chief()
+        .and_then(question::pending)
+        .filter(|(entry, _)| entry.at <= now);
+    let thread = chief.map(|(entry, _)| project.home(entry.thread));
+    if let (Some((entry, question)), Some(thread)) = (chief, thread) {
+        let card = match thread {
+            Thread::Card(id) => project.cards.iter().find(|c| c.id == id),
+            Thread::General => None,
+        };
+        let title = card.map_or_else(|| "Orchestrator".to_owned(), |c| name(&c.title));
+        let action = answer(question::text(entry), question);
+        add(
+            Line {
+                mark: Mark::Waiting,
+                text: format!("Needs you: {title}. {action}"),
+                card: card.map(|c| c.id),
+                thread: Some(thread),
+                at: entry.at,
+            },
+            true,
+        );
+    }
     for card in &project.cards {
-        // A merged card counts from its merge time, not from a later edit.
-        let changed = if card.merged && card.merged_at > 0 {
-            card.merged_at
+        // A question in the card's thread wins over a failure on that card.
+        if card.closed || thread == Some(Thread::Card(card.id)) {
+            continue;
+        }
+        let at = if card.merged {
+            merge_time(card)
         } else {
             card.updated
         };
-        if changed <= since {
+        // Most of a long-running board can be archived tasks. Skip their
+        // text entirely unless they are new or in the undismissed digest.
+        if card.is_over()
+            && at <= since
+            && !old.is_some_and(|d| d.lines.iter().any(|l| l.card == Some(card.id)))
+        {
             continue;
         }
-        if card.merged && !card.closed {
+        let mut line = Line {
+            mark: Mark::Done,
+            text: String::new(),
+            card: Some(card.id),
+            thread: None,
+            at,
+        };
+        if card.merged {
             let link = card
                 .pr
                 .as_ref()
                 .map(|pr| format!(" (#{})", pr.number))
                 .unwrap_or_default();
-            merged.push(Line {
-                mark: Mark::Done,
-                text: format!("Merged: {}{link}", name(&card.title)),
-                card: Some(card.id),
-            });
-        } else if let Some(ended) = card.marks.ended.as_ref().filter(|_| !card.merged) {
-            let line = ended_line(card, ended);
-            if line.mark == Mark::Failed {
-                failed.push(line);
-            } else {
-                merged.push(line);
-            }
-        } else if !card.is_over() {
-            let state = status::of_card(project, card);
-            if let Some(action) = action(&state) {
-                waiting.push(Line {
-                    mark: Mark::Waiting,
-                    text: format!("Needs you: {}. {action}", name(&card.title)),
-                    card: Some(card.id),
-                });
+            line.text = format!("Merged: {}{link}", name(&card.title));
+        } else if let Some(ended) = &card.marks.ended {
+            (line.mark, line.text) = ended_line(card, ended);
+        } else {
+            let state = status::of_card_at(project, card, now);
+            if let Some((action, at)) = action(project, card, &state) {
+                line.mark = Mark::Waiting;
+                line.text = format!("Needs you: {}. {action}", name(&card.title));
+                if at > 0 {
+                    line.at = at;
+                }
             } else if let Some(why) = stuck(&state) {
-                failed.push(Line {
-                    mark: Mark::Failed,
-                    text: format!("Stuck: {}. {why}", name(&card.title)),
-                    card: Some(card.id),
-                });
+                line.mark = Mark::Failed;
+                line.text = format!("Stuck: {}. {why}", name(&card.title));
+                if let State::WaitingFor { since, .. } = state
+                    && since > 0
+                {
+                    line.at = since;
+                }
+            } else if matches!(state, State::Done { ready: false }) {
+                line.text = format!("Finished: {}", name(&card.title));
+            } else if report && let Some(text) = moving(project, card, state) {
+                line.mark = Mark::Moving;
+                line.text = format!("Moving: {text}");
+            } else {
+                continue;
             }
         }
+        let ongoing = !card.is_over() && line.mark != Mark::Done;
+        add(line, ongoing);
     }
-    // A question the orchestrator asked in General, or for a card that has no
-    // line yet.
-    if let Some(chief) = project.chief()
-        && let Some((entry, _)) = question::pending(chief)
-        && entry.at > since
-    {
-        let card = match project.home(entry.thread) {
-            Thread::Card(id) => Some(id),
-            Thread::General => None,
-        };
-        if card.is_none_or(|id| waiting.iter().all(|l| l.card != Some(id))) {
-            waiting.push(Line {
-                mark: Mark::Waiting,
-                text: "A question is waiting for your answer".to_owned(),
-                card,
-            });
-        }
-    }
-    let lines: Vec<Line> = waiting.into_iter().chain(failed).chain(merged).collect();
-    (!lines.is_empty()).then_some(Digest { lines })
+    lines
 }
 
-/// The one thing the user should do about a card in `state`, if it waits
-/// for them. Only a real decision counts, as in the needs-you column.
-fn action(state: &State) -> Option<&'static str> {
+fn answer(text: &str, question: &question::Question) -> &'static str {
+    if !question.options.is_empty() {
+        "Choose an option in chat"
+    } else if !question::choices(text, &[]).is_empty() {
+        "Choose Allow or Deny"
+    } else {
+        "Answer in chat"
+    }
+}
+
+fn action(project: &Project, card: &Card, state: &State) -> Option<(&'static str, u64)> {
     match state {
-        State::NeedsAnswer { yes_no: true, .. } => Some("Answer yes or no"),
-        State::NeedsAnswer { .. } => Some("Answer its question"),
-        State::LostToUser => Some("Its agent stopped replying: retry or end it"),
+        State::NeedsAnswer { question, .. } => Some(
+            question::pending(project.agent(card.worker)?)
+                .map(|(entry, open)| (answer(question, open), entry.at))
+                .unwrap_or(("Answer in chat", card.updated)),
+        ),
+        State::LostToUser => Some((
+            "No reply to reminders. Write to the worker in chat",
+            project.agent(card.worker)?.resume.told_at,
+        )),
         _ => None,
     }
 }
@@ -187,10 +283,16 @@ fn action(state: &State) -> Option<&'static str> {
 /// Why a card is stuck, in one plain sentence, if it is: it failed, ended
 /// early, waits out a usage limit, or its agent went quiet.
 fn stuck(state: &State) -> Option<String> {
-    if matches!(state, State::Lost { .. }) || state.attention() == Some(Attention::Problem) {
+    if let State::WaitingFor { name, .. } = state {
+        return Some(format!("Waiting for {}", crate::words::agent(name)));
+    }
+    if matches!(state, State::Lost { .. }) {
+        return Some("No reply to reminders".to_owned());
+    }
+    if state.attention() == Some(Attention::Problem) {
         let text = state.text(crate::resume::local_offset());
         let why = text.strip_prefix("Problem: ").unwrap_or(&text);
-        let mut why = why.trim_end_matches('.').to_owned();
+        let mut why = plain(why.trim_end_matches('.'));
         if let Some(first) = why.get(..1).map(str::to_uppercase) {
             why.replace_range(..1, &first);
         }
@@ -200,40 +302,28 @@ fn stuck(state: &State) -> Option<String> {
 }
 
 /// The line of a task its lead ended: done, or given up with its reason.
-fn ended_line(card: &crate::model::Card, ended: &crate::card_tools::Ended) -> Line {
+fn ended_line(card: &Card, ended: &crate::card_tools::Ended) -> (Mark, String) {
     use crate::card_tools::Outcome;
     let title = name(&card.title);
-    let why = short(&clean(&ended.summary), TITLE).0;
-    let (mark, text) = match ended.outcome {
+    let why = name(&ended.summary);
+    match ended.outcome {
         Outcome::Success => (Mark::Done, format!("Finished: {title}")),
         Outcome::Cancelled => (Mark::Done, format!("Cancelled: {title}")),
         Outcome::Failed if why.is_empty() => (Mark::Failed, format!("Gave up: {title}")),
         Outcome::Failed => (Mark::Failed, format!("Gave up: {title}. {why}")),
-    };
-    Line {
-        mark,
-        text,
-        card: Some(card.id),
     }
 }
 
 /// What a card is doing now, if it is moving: its live stage ("Testing",
 /// "CI 3/5 passed"), a review, or ready to merge. None for a card that is
 /// stuck, waits for the user, or has not started.
-fn moving(project: &Project, card: &crate::model::Card) -> Option<String> {
-    if card.is_over() || card.closed {
-        return None;
-    }
-    let state = status::of_card(project, card);
-    if state.attention().is_some() || state.needs_you() {
-        return None;
-    }
+fn moving(project: &Project, card: &Card, state: State) -> Option<String> {
     let live = project
         .agent(card.worker)
         .filter(|a| a.busy)
         .and_then(|a| crate::stage::word(a.stage, card));
     let doing = match state {
-        State::Working { step, .. } => live.unwrap_or(step),
+        State::Working { step, .. } => live.unwrap_or_else(|| plain(&step)),
         State::ChecksRunning { passed, total } => format!("CI {passed}/{total} passed"),
         State::WaitingForReview => "Waiting for review".to_owned(),
         State::Done { ready: true } => "Ready to merge".to_owned(),
@@ -248,32 +338,15 @@ fn moving(project: &Project, card: &crate::model::Card) -> Option<String> {
 pub fn update_all(projects: &[Project], since: u64, old: Vec<(u64, Digest)>) -> Vec<(u64, Digest)> {
     let mut out = Vec::new();
     for project in projects {
-        let new = build(project, since);
-        let kept = old
-            .iter()
-            .find(|(key, _)| *key == project.key)
-            .map(|(_, d)| {
-                let now_true = build(project, 0).map(|d| d.lines).unwrap_or_default();
-                let mut kept = d.lines.clone();
-                kept.retain(|l| {
-                    l.mark == Mark::Done
-                        || now_true
-                            .iter()
-                            .any(|n| n.mark == l.mark && n.card == l.card && n.text == l.text)
-                });
-                kept
-            });
-        let mut lines = kept.unwrap_or_default();
-        for line in new.into_iter().flat_map(|d| d.lines) {
-            let same = |l: &Line| match line.card {
-                Some(_) => l.card == line.card && l.mark == line.mark,
-                None => l.card.is_none() && l.text == line.text,
-            };
-            lines.retain(|l| !same(l));
-            lines.push(line);
-        }
-        if !lines.is_empty() {
-            out.push((project.key, Digest { lines }));
+        let digest = match old.iter().find(|(key, _)| *key == project.key) {
+            None => build(project, since),
+            Some((_, old)) => {
+                let lines = changes(project, crate::model::now(), since, Some(old), false);
+                (!lines.is_empty()).then_some(Digest { lines })
+            }
+        };
+        if let Some(digest) = digest {
+            out.push((project.key, digest));
         }
     }
     out
@@ -330,6 +403,14 @@ pub fn running(project: &Project) -> bool {
     project.agents.iter().any(|a| a.busy)
 }
 
+fn merge_time(card: &Card) -> u64 {
+    if card.merged_at > 0 {
+        card.merged_at
+    } else {
+        card.updated
+    }
+}
+
 /// The report of `project` since `since`, if one is due. `old` is the report
 /// the user has not dismissed yet: its "Merged" lines are kept. The cheap
 /// gates run first, so the board is walked only when a report is possible.
@@ -352,48 +433,19 @@ pub fn report(
     if !should_report(base, now) {
         return None;
     }
-    let fresh = build(project, since)?;
-    let milestone = fresh.lines.iter().any(|l| l.mark == Mark::Done);
+    let milestone = project.cards.iter().any(|card| {
+        let at = merge_time(card);
+        card.merged && !card.closed && at > since && at <= now
+    });
     if !should_report(Facts { milestone, ..base }, now) {
         return None;
     }
-    let mut lines = fresh.lines;
-    // A card that still waits for the user is always listed, with how long.
-    for line in build(project, 0).into_iter().flat_map(|d| d.lines) {
-        if line.mark == Mark::Waiting && !lines.iter().any(|l| l.card == line.card) {
-            lines.push(line);
-        }
-    }
-    for line in &mut lines {
-        if line.mark != Mark::Waiting {
-            continue;
-        }
-        if let Some(card) = line
-            .card
-            .and_then(|id| project.cards.iter().find(|c| c.id == id))
-            && card.updated > 0
-        {
-            line.text = format!("{} (since {})", line.text, crate::model::ago(card.updated));
-        }
-    }
-    // What is moving now. It alone never makes a report: `fresh` did.
-    for card in &project.cards {
-        if lines.iter().any(|l| l.card == Some(card.id)) {
-            continue;
-        }
-        if let Some(text) = moving(project, card) {
-            lines.push(Line {
-                mark: Mark::Moving,
-                text: format!("Moving: {text}"),
-                card: Some(card.id),
-            });
-        }
-    }
-    // What was merged and not yet seen stays, within the cap `shown` applies.
-    for line in old.into_iter().flat_map(|d| d.lines.iter()) {
-        if line.mark == Mark::Done && !lines.iter().any(|l| l.card == line.card) {
-            lines.push(line.clone());
-        }
+    let lines = changes(project, now, since, old, true);
+    if !lines
+        .iter()
+        .any(|line| line.mark != Mark::Moving && line.at > since)
+    {
+        return None;
     }
     Some(Digest { lines })
 }
@@ -403,7 +455,12 @@ pub fn report(
 pub fn demo(project: &mut Project) -> Option<Digest> {
     project.mode = crate::model::Mode::Autopilot;
     let now = crate::model::now();
-    report(project, project.report_minutes, now - 3600, now, None)
+    // Demo cards dated in the future are pinned there to prevent demo moves.
+    let mut sample = project.clone();
+    for card in &mut sample.cards {
+        card.updated = card.updated.min(now);
+    }
+    report(&sample, sample.report_minutes, now - 3600, now, None)
 }
 
 #[cfg(test)]
@@ -485,6 +542,14 @@ mod report_tests {
         assert!(should_report(f, 1000 + 60));
     }
 
+    #[test]
+    fn an_older_project_defaults_to_hourly_reports() {
+        let mut saved = serde_json::to_value(project(true)).unwrap();
+        saved.as_object_mut().unwrap().remove("report_minutes");
+        let restored: Project = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.report_minutes, 60);
+    }
+
     fn project(autopilot: bool) -> Project {
         let mut app = crate::demo::state().projects.remove(0);
         if autopilot {
@@ -521,8 +586,8 @@ mod report_tests {
             c.updated = 10;
         }
         p.cards[0].merged = true;
-        p.cards[0].merged_at = 2000;
-        p.cards[0].updated = 2000;
+        p.cards[0].merged_at = 1200;
+        p.cards[0].updated = 1200;
         // Before the milestone gap: nothing. After it: a report with the merge.
         assert!(report(&p, 60, 1000, 1000 + MILESTONE_GAP - 1, None).is_none());
         let d = report(&p, 60, 1000, 1000 + MILESTONE_GAP, None).unwrap();
@@ -544,7 +609,7 @@ mod report_tests {
         p.cards[0].merged_at = 2000;
         let first = report(&p, 60, 1000, 1000 + 3600, None).unwrap();
         p.cards[1].merged = true;
-        p.cards[1].merged_at = 9000;
+        p.cards[1].merged_at = 8000;
         let second = report(&p, 60, 5000, 5000 + 3600, Some(&first)).unwrap();
         let done = |d: &Digest| d.lines.iter().filter(|l| l.mark == Mark::Done).count();
         assert_eq!(done(&second), 2);
@@ -568,6 +633,7 @@ mod report_tests {
         let mut p = project(true);
         p.cards.retain(|c| !c.is_over());
         assert!(p.cards.len() >= 4, "the demo has four open cards");
+        p.cards.truncate(4);
         for a in &mut p.agents {
             a.busy = false;
             a.ready = true;
@@ -586,7 +652,10 @@ mod report_tests {
         p.cards[0].pr = Some(pr(0));
         p.cards[1].updated = 2000;
         let asker = p.cards[1].worker;
-        crate::question::ask(p.agent_mut(asker).unwrap(), 1, "Can I add a cache?", vec![]);
+        let worker = p.agent_mut(asker).unwrap();
+        worker.needs_user = true;
+        question::ask(worker, 1, "Can I add a cache?", vec![]);
+        worker.transcript.last_mut().unwrap().at = 2000;
         p.cards[2].updated = 2000;
         p.cards[2].done = true;
         p.cards[2].pr = Some(pr(1));
@@ -618,8 +687,9 @@ mod report_tests {
         // One action for the user, with how long it has waited.
         let ask = line_of(&d, ids[1]);
         assert_eq!(ask.mark, Mark::Waiting);
-        assert!(ask.text.contains(". Answer yes or no"), "{}", ask.text);
-        assert!(ask.text.contains("(since "), "{}", ask.text);
+        assert!(ask.text.ends_with(". Choose Allow or Deny"), "{}", ask.text);
+        assert!(ask.label(4600).ends_with("(waiting 43m)"));
+        assert!(ask.label(9200).ends_with("(waiting 2h 00m)"));
         // Stuck, and why, without the "Problem:" prefix.
         let stuck = line_of(&d, ids[2]);
         assert_eq!(stuck.mark, Mark::Failed);
@@ -640,6 +710,96 @@ mod report_tests {
         if let (Some(done), Some(moving)) = (rank(Mark::Done), rank(Mark::Moving)) {
             assert!(done < moving);
         }
+    }
+
+    #[test]
+    fn a_thread_question_wins_over_a_failed_check_and_opens_the_right_chat() {
+        let mut p = board();
+        let id = p.cards[2].id;
+        let chief = p.chief().unwrap().id;
+        let a = p.agent_mut(chief).unwrap();
+        question::ask(a, 9, "Can I proceed?", vec!["Later".into(), "Now".into()]);
+        let entry = a.transcript.last_mut().unwrap();
+        entry.thread = Thread::Card(id);
+        entry.at = 1800;
+        let d = report(&p, 60, 1000, 4600, None).unwrap();
+        assert_eq!(d.lines.iter().filter(|l| l.card == Some(id)).count(), 1);
+        let line = line_of(&d, id);
+        assert_eq!(line.thread, Some(Thread::Card(id)));
+        assert_eq!(line.mark, Mark::Waiting);
+        assert!(line.text.ends_with("Choose an option in chat"));
+        assert_eq!(line.at, 1800);
+    }
+
+    #[test]
+    fn the_question_clock_survives_card_edits_and_does_not_repeat() {
+        let mut p = board();
+        p.cards[0].merged_at = 10;
+        p.cards[1].updated = 10;
+        p.cards[2].updated = 10;
+        let d = report(&p, 60, 1900, 5500, None).unwrap();
+        assert_eq!(line_of(&d, p.cards[1].id).at, 2000);
+        p.cards[1].updated = 6000;
+        assert!(report(&p, 60, 5500, 9100, Some(&d)).is_none());
+        p.cards[0].merged_at = 9500;
+        assert!(report(&p, 60, 5500, 9100, None).is_none());
+    }
+
+    #[test]
+    fn an_escalation_asks_for_a_message_and_starts_the_wait_clock() {
+        let mut p = board();
+        let card = &mut p.cards[2];
+        card.done = false;
+        card.finished = Some(false);
+        card.pr = None;
+        let (id, worker) = (card.id, card.worker);
+        let a = p.agent_mut(worker).unwrap();
+        a.resume.lost = true;
+        a.resume.escalated = 2;
+        a.resume.told_at = 3000;
+        let d = report(&p, 60, 2500, 6100, None).unwrap();
+        let line = line_of(&d, id);
+        assert_eq!(line.at, 3000);
+        assert!(line.text.ends_with("Write to the worker in chat"));
+    }
+
+    #[test]
+    fn ending_is_not_a_merge_and_reopening_replaces_an_old_completion() {
+        let mut p = board();
+        p.cards[0].merged_at = 20;
+        p.cards[2].marks.ended = Some(crate::card_tools::Ended {
+            outcome: crate::card_tools::Outcome::Cancelled,
+            summary: "Cancelled".into(),
+            column: 0,
+            cancelled_issue: false,
+        });
+        assert!(report(&p, 60, 1000, 2000, None).is_none());
+        let old = report(&p, 60, 1000, 4600, None).unwrap();
+        let id = p.cards[2].id;
+        assert_eq!(line_of(&old, id).mark, Mark::Done);
+        p.cards[2].marks.ended = None;
+        p.cards[2].updated = 6000;
+        let away = update_all(&[p.clone()], 4600, vec![(p.key, old.clone())]);
+        let next = report(&p, 60, 4600, 8200, Some(&old)).unwrap();
+        for d in [&away[0].1, &next] {
+            assert_eq!(d.lines.iter().filter(|l| l.card == Some(id)).count(), 1);
+            assert_eq!(line_of(d, id).mark, Mark::Failed);
+        }
+    }
+
+    #[test]
+    fn an_overflow_keeps_decisions_ahead_of_moving_lines() {
+        let mut p = board();
+        p.cards[1].title = "worker:45 needs_user".into();
+        let mut d = report(&p, 60, 1000, 4600, None).unwrap();
+        let moving = line_of(&d, p.cards[3].id).clone();
+        d.lines.splice(0..0, vec![moving; MOST_LINES]);
+        let shown = d.shown();
+        assert_eq!(shown.len(), MOST_LINES);
+        assert_eq!(shown.last().unwrap().mark, Mark::More);
+        assert_eq!(shown[0].mark, Mark::Waiting);
+        assert!(shown[0].text.contains("Worker 45 needs your input"));
+        assert!(shown.iter().any(|l| l.mark == Mark::Moving));
     }
 
     #[test]
@@ -694,6 +854,8 @@ mod report_tests {
             mark,
             text: String::new(),
             card: None,
+            thread: None,
+            at: 0,
         };
         let d = Digest {
             lines: vec![
