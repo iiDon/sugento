@@ -972,8 +972,8 @@ pub enum Message {
     Ctrl(bool),
     /// The mouse wheel turned by this many lines. With Ctrl held it zooms the boards.
     Wheel(f32),
-    /// The cards of one column (repo, column) were scrolled this far down.
-    LaneScrolled(usize, u64, f32),
+    /// A lane scrolled down. The plain board combines all repos (None).
+    LaneScrolled(Option<usize>, u64, f32),
     /// Collapse a column (`true`) or open it again.
     FoldColumn(u64, bool),
     /// Scroll the boards sideways to here.
@@ -1356,7 +1356,7 @@ pub struct App {
     /// How far that list is unfolded (0 to 1), while it slides.
     pub tree: f32,
     /// How far each column's cards are scrolled down.
-    lane_at: HashMap<(usize, u64), f32>,
+    lane_at: HashMap<(Option<usize>, u64), f32>,
     /// How far open the left and right panes are (0 to 1), while they slide.
     panes: [f32; 2],
     /// How far each card's progress bar has grown (0 to 100); it eases to
@@ -2344,7 +2344,7 @@ impl App {
     }
 
     /// How far the cards of a column are scrolled down.
-    pub fn lane_offset(&self, repo: usize, column: u64) -> f32 {
+    pub fn lane_offset(&self, repo: Option<usize>, column: u64) -> f32 {
         self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
     }
 
@@ -8253,7 +8253,7 @@ impl App {
         }
         self.pulses.retain(|p| p.project != pi || p.lead != lead);
         self.issues.remove(&repo);
-        self.lane_at.retain(|(r, _), _| *r != repo);
+        self.lane_at.retain(|(r, _), _| *r != Some(repo));
         self.after_change(pi)
     }
 

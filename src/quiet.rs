@@ -184,7 +184,7 @@ mod tests {
         let cards = scrollable(container(text("card")).height(400.0))
             .width(200.0)
             .height(100.0)
-            .on_scroll(|view| Message::LaneScrolled(0, 1, view.absolute_offset().y));
+            .on_scroll(|view| Message::LaneScrolled(None, 1, view.absolute_offset().y));
         let Some(known) = known else {
             return cards.into();
         };
@@ -221,7 +221,7 @@ mod tests {
         use Message::LaneScrolled;
         assert!(matches!(
             sent[..],
-            [LaneScrolled(0, 1, 300.0), LaneScrolled(0, 1, 0.0)]
+            [LaneScrolled(None, 1, 300.0), LaneScrolled(None, 1, 0.0)]
         ));
     }
 
@@ -236,7 +236,7 @@ mod tests {
         });
         let sent = scrolled(Some(0.0), vec![wheel]);
         assert!(
-            matches!(sent[..], [Message::LaneScrolled(0, 1, at)] if at > 0.0),
+            matches!(sent[..], [Message::LaneScrolled(None, 1, at)] if at > 0.0),
             "{sent:?}"
         );
     }
