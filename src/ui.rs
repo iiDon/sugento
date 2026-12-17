@@ -4055,10 +4055,17 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         );
     }
     if let Some(issue) = item.issue {
+        // A sub-issue names its parent: `#12 of #5`. The issues read last
+        // are of the open project only.
+        let read = app
+            .project()
+            .is_some_and(|open| open.key == project.key)
+            .then(|| app.issues.get(&item.repo).map(Vec::as_slice))
+            .flatten();
         numbers = numbers.push(
             row![
                 icon(Icon::Alert, z(icon_size::SM), MUTED),
-                text(format!("#{issue}"))
+                text(crate::tracker::issue_line(read, issue))
                     .size(z(text_size::CAPTION))
                     .color(MUTED)
             ]

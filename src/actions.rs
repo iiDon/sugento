@@ -134,6 +134,29 @@ pub enum Action {
     /// Leads only: look at a card's pull request now, so a review starts as
     /// soon as the app's own rules allow one.
     RequestReview { card: u64 },
+    /// Leads only: put an issue under a parent issue as a GitHub sub-issue.
+    /// `issue` names an existing issue; without it a new one is made from
+    /// `title` and `body`. `labels` go on it too (made when missing).
+    SubIssue {
+        parent: u64,
+        #[serde(default)]
+        issue: Option<u64>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        labels: Vec<String>,
+    },
+    /// Leads only: add `labels` to an issue (made when missing) and take
+    /// `remove` off. Its other labels stay.
+    SetLabels {
+        issue: u64,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
     /// Leads and the orchestrator: put a card in another column.
     MoveCard {
         card: u64,
@@ -265,6 +288,13 @@ fn label(action: &Action) -> String {
         Action::MoveCard { card, column, .. } => format!("moved card {card} to {column}"),
         Action::MoveToThread { card } => format!("moved to card {card}"),
         Action::RequestReview { card } => format!("asked for a review of card {card}"),
+        Action::SubIssue {
+            parent,
+            issue: Some(issue),
+            ..
+        } => format!("put #{issue} under #{parent}"),
+        Action::SubIssue { parent, .. } => format!("new sub-issue of #{parent}"),
+        Action::SetLabels { issue, .. } => format!("labelled #{issue}"),
         Action::SetSteps { .. } => "set steps".into(),
         Action::UpdateStep { index, .. } => format!("updated step {index}"),
         Action::SetBadges { .. } => "set badges".into(),
@@ -437,6 +467,27 @@ mod tests {
                 files: vec!["src/ui.rs".into()],
                 after: vec![5, 6],
             }]
+        );
+    }
+
+    #[test]
+    fn reads_the_issue_actions() {
+        let reply = "```sugento\n[{\"do\":\"sub_issue\",\"parent\":5,\"title\":\"Login\",\"labels\":[\"bug\",\"P2 next\"]},{\"do\":\"sub_issue\",\"parent\":5,\"issue\":7},{\"do\":\"set_labels\",\"issue\":7,\"labels\":[\"P1 now\"],\"remove\":[\"P2 next\"]},{\"do\":\"set_labels\",\"labels\":[\"x\"]}]\n```";
+        let (actions, errors) = parse(reply);
+        assert_eq!((actions.len(), errors.len()), (3, 1));
+        assert_eq!(
+            actions[0],
+            Action::SubIssue {
+                parent: 5,
+                issue: None,
+                title: Some("Login".into()),
+                body: String::new(),
+                labels: vec!["bug".into(), "P2 next".into()],
+            }
+        );
+        assert_eq!(
+            chips(reply, |_| true),
+            ["new sub-issue of #5", "put #7 under #5", "labelled #7"]
         );
     }
 
