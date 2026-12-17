@@ -554,36 +554,48 @@ fn in_pull_request(worktree: &Path, head: &str, number: u64) -> bool {
 }
 
 /// The branch a stash message names: "WIP on <branch>: ..." or
-/// "On <branch>: ...". A branch name cannot hold a colon, so the first one ends
-/// it. Any other message (made by `git stash store`) names none.
+/// "On <branch>: ...". A branch name cannot hold a colon or a space, so the
+/// first colon ends it. `None` when the message names no branch we can match:
+/// a custom one (made by `git stash store`) or a detached HEAD ("(no branch)").
+/// The caller keeps the folder for those: it cannot tell whose they are.
 fn stash_branch(message: &str) -> Option<&str> {
     let rest = message
         .strip_prefix("WIP on ")
         .or_else(|| message.strip_prefix("On "))?;
-    rest.split_once(':').map(|(name, _)| name)
+    let (name, _) = rest.split_once(':')?;
+    (!name.is_empty() && name != "(no branch)").then_some(name)
 }
 
-/// How many stash entries were made on `own` or on a branch this worktree has
-/// been on (its HEAD reflog is its own). Entries of other branches, made in
-/// other worktrees or the main checkout, are not this folder's business.
+/// How many stash entries may be this worktree's: made on `own` or on a
+/// branch this worktree has been on (its HEAD reflog is its own), or ones
+/// whose message names no branch. Entries of other branches, made in other
+/// worktrees or the main checkout, are not this folder's business. An empty
+/// HEAD reflog (turned off or expired) is an error: we cannot tell, so keep.
 fn own_stashes(worktree: &Path, own: &str) -> Result<u64, String> {
     let mut names: Vec<String> = vec![own.to_owned()];
     let head = git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     names.push(head.trim().to_owned());
+    // Without its own reflog, `log -g HEAD` quietly reads the branch's one,
+    // which has no checkouts: ask git first if HEAD's own is there.
+    git(worktree, &["reflog", "exists", "HEAD"]).map_err(|_| "no HEAD reflog".to_owned())?;
     let log = git(worktree, &["log", "-g", "--format=%gs", "HEAD"])?;
     for line in log.lines() {
-        if let Some((from, to)) = line
+        let moved = line
             .strip_prefix("checkout: moving from ")
-            .and_then(|line| line.split_once(" to "))
-        {
+            .and_then(|line| line.split_once(" to "));
+        // `git branch -m` while on it: "Branch: renamed refs/heads/a to refs/heads/b".
+        let renamed = line
+            .strip_prefix("Branch: renamed refs/heads/")
+            .or_else(|| line.strip_prefix("branch: renamed refs/heads/"))
+            .and_then(|line| line.split_once(" to refs/heads/"));
+        if let Some((from, to)) = moved.or(renamed) {
             names.extend([from.to_owned(), to.to_owned()]);
         }
     }
     let stashes = git(worktree, &["log", "-g", "--format=%gs", "refs/stash"])?;
     Ok(stashes
         .lines()
-        .filter_map(stash_branch)
-        .filter(|name| names.iter().any(|seen| seen == *name))
+        .filter(|line| stash_branch(line).is_none_or(|name| names.iter().any(|seen| seen == name)))
         .count() as u64)
 }
 
@@ -1069,16 +1081,62 @@ mod tests {
     #[test]
     fn stash_messages_name_their_branch() {
         assert_eq!(stash_branch("WIP on wt: abc1234 start"), Some("wt"));
+        assert_eq!(stash_branch("On wt: my note"), Some("wt"));
         assert_eq!(
             stash_branch("On feature/x: my note: more"),
             Some("feature/x")
         );
         assert_eq!(
-            stash_branch("WIP on (no branch): abc start"),
-            Some("(no branch)")
+            stash_branch("WIP on sugento/card-12/فرع: abc start"),
+            Some("sugento/card-12/فرع")
         );
+        // Names none we can match: the caller keeps the folder.
+        assert_eq!(stash_branch("WIP on (no branch): abc start"), None);
         assert_eq!(stash_branch("made by store"), None);
         assert_eq!(stash_branch("On nowhere"), None);
+        assert_eq!(stash_branch("On : empty"), None);
+        assert_eq!(stash_branch(""), None);
+    }
+
+    #[test]
+    fn a_stash_it_cannot_place_keeps_the_folder() {
+        // A stash made on a detached HEAD, anywhere in the repo.
+        let (root, work, tree) = worktree("rm-detached-stash");
+        git(&work, &["checkout", "-q", "--detach"]).unwrap();
+        std::fs::write(work.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&work, &["stash"]).unwrap();
+        assert_eq!(
+            kept(&work, &tree),
+            "kept: 1 stash entry saved on its branch"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stash_of_its_branch_before_a_rename_keeps_the_folder() {
+        let (root, work, tree) = worktree("rm-renamed-stash");
+        git(&tree, &["checkout", "-q", "-b", "old"]).unwrap();
+        std::fs::write(tree.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&tree, &["stash"]).unwrap();
+        git(&tree, &["branch", "-m", "old", "new"]).unwrap();
+        git(&tree, &["checkout", "-q", "wt"]).unwrap();
+        assert_eq!(
+            kept(&work, &tree),
+            "kept: 1 stash entry saved on its branch"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn without_a_head_reflog_a_stash_keeps_the_folder() {
+        let (root, work, tree) = worktree("rm-no-reflog");
+        std::fs::write(work.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&work, &["stash"]).unwrap();
+        let dir = git(&tree, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        std::fs::remove_file(PathBuf::from(dir.trim()).join("logs").join("HEAD")).unwrap();
+        assert_eq!(kept(&work, &tree), "kept: could not be checked");
+        assert!(tree.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
