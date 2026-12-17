@@ -1598,12 +1598,9 @@ fn fade_shift(strip: iced::Rectangle, view: iced::Rectangle, left: bool) -> iced
 /// The board's scroll view, which only reports a real scroll: a column
 /// that grows or closes changes its width on every frame (#366).
 fn quiet_board<'a>(app: &App, boards: impl Into<El<'a>>) -> El<'a> {
-    let known = app.board_offset();
-    crate::quiet::only(boards, move |message| match message {
-        Message::BoardScrolled(at) => {
-            crate::quiet::moved(known.x, at.x) || crate::quiet::moved(known.y, at.y)
-        }
-        _ => true,
+    crate::quiet::only(boards, app.board_offset(), |message| match message {
+        Message::BoardScrolled(at) => Some(*at),
+        _ => None,
     })
 }
 
@@ -3049,9 +3046,9 @@ fn board<'a>(
         // A card that leaves or opens changes the lane's height on every
         // frame; only a real scroll is news (#366).
         let known = app.lane_offset(repo, column_id);
-        let cards = crate::quiet::only(cards, move |message| match message {
-            Message::LaneScrolled(.., at) => crate::quiet::moved(known, *at),
-            _ => true,
+        let cards = crate::quiet::only(cards, known, |message| match message {
+            Message::LaneScrolled(.., at) => Some(*at),
+            _ => None,
         });
         let head = head(
             app,

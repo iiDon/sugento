@@ -14,20 +14,25 @@ use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, mou
 
 use crate::Message;
 
-/// `content` with every message that `fresh` says is old news dropped.
-pub fn only<'a>(
+/// Compare with the last offset sent, starting at the app's offset. iced
+/// can deliver multiple events before rebuilding the view, including a
+/// scroll away and back. Keep unrelated messages from child widgets.
+pub fn only<'a, T: PartialEq + 'a>(
     content: impl Into<Element<'a, Message>>,
-    fresh: impl Fn(&Message) -> bool + 'a,
+    mut known: T,
+    offset: impl Fn(&Message) -> Option<T> + 'a,
 ) -> Element<'a, Message> {
     Element::new(Quiet {
         content: content.into(),
-        fresh: Box::new(fresh),
+        fresh: Box::new(move |message| {
+            let Some(at) = offset(message) else {
+                return true;
+            };
+            let moved = at != known;
+            known = at;
+            moved
+        }),
     })
-}
-
-/// Is this scroll offset news, next to the one the app keeps?
-pub fn moved(known: f32, now: f32) -> bool {
-    (known - now).abs() > 0.01
 }
 
 /// Passes everything through to `content` unchanged; only the messages
@@ -35,7 +40,7 @@ pub fn moved(known: f32, now: f32) -> bool {
 /// scroll view keeps its offset.
 struct Quiet<'a> {
     content: Element<'a, Message>,
-    fresh: Box<dyn Fn(&Message) -> bool + 'a>,
+    fresh: Box<dyn FnMut(&Message) -> bool + 'a>,
 }
 
 impl Widget<Message, Theme, Renderer> for Quiet<'_> {
@@ -180,9 +185,12 @@ mod tests {
             .width(200.0)
             .height(100.0)
             .on_scroll(|view| Message::LaneScrolled(0, 1, view.absolute_offset().y));
-        only(cards, move |message| match message {
-            Message::LaneScrolled(.., at) => known.is_none_or(|known| moved(known, *at)),
-            _ => true,
+        let Some(known) = known else {
+            return cards.into();
+        };
+        only(cards, known, |message| match message {
+            Message::LaneScrolled(.., at) => Some(*at),
+            _ => None,
         })
     }
 
@@ -202,11 +210,19 @@ mod tests {
     }
 
     #[test]
-    fn only_a_real_scroll_is_news() {
-        assert!(!moved(120.0, 120.0));
-        assert!(!moved(120.0, 120.004));
-        assert!(moved(120.0, 121.0));
-        assert!(moved(0.0, 0.5));
+    fn scrolling_back_before_a_rebuild_reports_both_edges() {
+        fn wheel(y: f32) -> Event {
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+            })
+        }
+        let events = vec![redraw(), wheel(-500.0), wheel(500.0), redraw()];
+        let sent = scrolled(Some(0.0), events);
+        use Message::LaneScrolled;
+        assert!(matches!(
+            sent[..],
+            [LaneScrolled(0, 1, 300.0), LaneScrolled(0, 1, 0.0)]
+        ));
     }
 
     #[test]
