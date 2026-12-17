@@ -291,7 +291,10 @@ const CLOSE: &str = "```";
 
 /// A streaming block is not in the outbox until its text arrives.
 pub fn writing_block(text: &str, live: &str) -> bool {
+    // A delta can end partway through the opening fence. The final Text
+    // event clears the live buffer if this turns out to be ordinary prose.
     live.contains(OPEN)
+        || (1..OPEN.len()).any(|n| live.ends_with(&OPEN[..n]))
         || text
             .rsplit_once(OPEN)
             .is_some_and(|(_, tail)| !tail.contains(CLOSE))

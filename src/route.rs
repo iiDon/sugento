@@ -33,7 +33,7 @@ pub const LONG_STEP: u64 = 10 * 60;
 pub enum Pause {
     /// A worker's question waits in its inbox.
     Question,
-    /// The step ran for `LONG_STEP` and other mail waits.
+    /// The step ran for `LONG_STEP` and mail waits.
     LongStep,
 }
 
@@ -47,14 +47,11 @@ pub fn pause(role: &Role, ran: u64, waiting: impl IntoIterator<Item = bool>) -> 
     if !matches!(role, Role::Lead { .. }) {
         return None;
     }
-    let mut mail = false;
-    for question in waiting {
-        if question {
-            return Some(Pause::Question);
-        }
-        mail = true;
+    let mut waiting = waiting.into_iter();
+    if ran >= LONG_STEP {
+        return waiting.next().map(|_| Pause::LongStep);
     }
-    (mail && ran >= LONG_STEP).then_some(Pause::LongStep)
+    waiting.any(|question| question).then_some(Pause::Question)
 }
 
 /// Is this inbox line (`[from name] text`) a worker's question? `worker`
@@ -62,7 +59,7 @@ pub fn pause(role: &Role, ran: u64, waiting: impl IntoIterator<Item = bool>) -> 
 pub fn asks(line: &str, worker: impl Fn(&str) -> bool) -> bool {
     line.strip_prefix("[from ")
         .and_then(|rest| rest.split_once("] "))
-        .is_some_and(|(from, text)| worker(from) && is_question(text))
+        .is_some_and(|(from, text)| is_question(text) && worker(from))
 }
 
 /// Keep arrival order within each group, even when a restored prompt or
@@ -385,7 +382,7 @@ mod tests {
         // question came): it is cut now, not when the step ends.
         assert_eq!(ran(2, &[true]), Some(Pause::Question));
         assert_eq!(ran(2, &[false, true]), Some(Pause::Question));
-        assert_eq!(ran(LONG_STEP, &[false, true]), Some(Pause::Question));
+        assert_eq!(ran(LONG_STEP, &[false, true]), Some(Pause::LongStep));
         // Already read by the step: nothing left, nothing cut again.
         assert_eq!(ran(2, &[]), None);
         assert_eq!(pause(&WORKER, 2, [true]), None);
