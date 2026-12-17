@@ -1280,7 +1280,18 @@ struct Ended {
     card: u64,
 }
 
+type DraftKey = (u64, AgentId, model::Thread);
+
+#[derive(Default)]
+struct Draft {
+    input: String,
+    editor: iced::widget::text_editor::Content,
+    images: Vec<paste::PastedImage>,
+    quote: Option<Quoted>,
+}
+
 pub struct App {
+    drafts: HashMap<DraftKey, Draft>,
     pub state: State,
     pub form: Option<Form>,
     pub selected: Option<AgentId>,
@@ -1569,6 +1580,7 @@ impl App {
             state,
             form: None,
             selected: None,
+            drafts: HashMap::new(),
             input: String::new(),
             editor: iced::widget::text_editor::Content::new(),
             texts: Default::default(),
@@ -3328,9 +3340,49 @@ impl App {
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
+        let navigating = matches!(
+            message,
+            Message::ChatWith(_)
+                | Message::SelectAgent(_)
+                | Message::ShowLead(..)
+                | Message::OpenAgent(_)
+                | Message::SelectProject(_)
+                | Message::OpenThread(_)
+        );
+        let before = navigating.then(|| self.draft_key());
         let task = self.apply_message(message);
         self.fix_thread();
+        if let Some(old) = before {
+            self.switch_draft(old);
+        }
         task
+    }
+
+    // Only the orchestrator has threads. Returning to a worker from any
+    // card should bring back the same editor, including its cursor.
+    fn draft_key(&self) -> Option<DraftKey> {
+        let (project, agent, mut thread) = self.here()?;
+        if self.project()?.chief()?.id != agent {
+            thread = model::Thread::General;
+        }
+        Some((project, agent, thread))
+    }
+
+    fn switch_draft(&mut self, old: Option<DraftKey>) {
+        let new = self.draft_key();
+        if old == new {
+            return;
+        }
+        let mut draft = new.and_then(|k| self.drafts.remove(&k)).unwrap_or_default();
+        std::mem::swap(&mut self.input, &mut draft.input);
+        std::mem::swap(&mut self.editor, &mut draft.editor);
+        std::mem::swap(&mut self.images, &mut draft.images);
+        std::mem::swap(&mut self.quote, &mut draft.quote);
+        if let Some(key) = old
+            && (!draft.input.is_empty() || !draft.images.is_empty() || draft.quote.is_some())
+        {
+            self.drafts.insert(key, draft);
+        }
     }
 
     /// The thread the orchestrator chat shows: General when it is of another
@@ -4093,14 +4145,13 @@ impl App {
             }
             Message::AskChief(words) => {
                 if let Some(chief) = self.project().and_then(Project::chief).map(|a| a.id) {
-                    self.selected = Some(chief);
+                    let _ = self.apply(Message::SelectAgent(chief));
                 }
                 self.state.chat_open = true;
                 if self.thread != model::Thread::General {
                     let _ = self.update(Message::OpenThread(model::Thread::General));
                 }
-                let _ = self.update(Message::Input(words));
-                focus::composer()
+                self.update(Message::Suggest(words))
             }
             Message::Suggest(words) => {
                 let _ = self.update(Message::Input(words));
@@ -4926,8 +4977,8 @@ impl App {
                 let Some(chief) = self.project().and_then(Project::chief).map(|a| a.id) else {
                     return Task::none();
                 };
-                let _ = self.update(Message::ChatWith(chief));
-                let _ = self.update(Message::OpenThread(model::Thread::Card(card)));
+                let _ = self.apply(Message::ChatWith(chief));
+                let _ = self.apply(Message::OpenThread(model::Thread::Card(card)));
                 focus::composer()
             }
             Message::MovePick(entry) => {
@@ -5931,6 +5982,9 @@ impl App {
         self.input.clear();
         self.editor = iced::widget::text_editor::Content::new();
         discard_unsent(&std::mem::take(&mut self.images));
+        for (_, draft) in self.drafts.drain() {
+            discard_unsent(&draft.images);
+        }
         self.pulses.clear();
         self.births.clear();
         self.ghosts.clear();

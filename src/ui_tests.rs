@@ -1117,6 +1117,7 @@ fn the_card_popup_opens_that_cards_thread_and_makes_it_on_the_first_message() {
     let thread = model::Thread::Card(id);
     let chief_agent = project.chief().unwrap();
     assert!(!chief_agent.transcript.iter().any(|e| e.thread == thread));
+    assert!(!chief_agent.seen.contains_key(&id));
     let lines = crate::ui::threads::lines(project, chief_agent, app.open_thread());
     assert!(lines.iter().any(|l| l.thread == thread));
     let texts = texts_on_screen(&app);
@@ -1149,6 +1150,34 @@ fn talking_about_a_card_unfolds_a_chat_folded_to_its_rail() {
     let _ = app.update(Message::TalkAboutCard(id));
     assert_eq!(app.panes().chat, Pane::Open(app.state.chat));
     assert_eq!(app.open_thread(), model::Thread::Card(id));
+    let _ = app.update(Message::Resized(iced::Size::new(1120.0, 700.0)));
+    assert_eq!(app.panes().chat, Pane::Rail);
+}
+
+#[test]
+fn talking_about_a_card_keeps_each_chats_draft_and_leaves_no_empty_thread() {
+    let mut app = chief_app();
+    let id = quiet_card(&app);
+    let worker = app.state.projects[0].agents[1].id;
+    let _ = app.update(Message::Input("general".into()));
+    let _ = app.update(Message::ChatWith(worker));
+    let _ = app.update(Message::Input("worker".into()));
+    let _ = app.update(Message::TalkAboutCard(id));
+    assert!(app.input.is_empty());
+    assert!(app.editor.text().trim().is_empty());
+    let _ = app.update(Message::Input("card".into()));
+    let _ = app.update(Message::OpenThread(model::Thread::General));
+    assert_eq!(app.input, "general");
+    let project = app.project().unwrap();
+    let chief = project.chief().unwrap();
+    assert!(!chief.seen.contains_key(&id));
+    let lines = crate::ui::threads::lines(project, chief, app.open_thread());
+    assert!(!lines.iter().any(|l| l.thread == model::Thread::Card(id)));
+    let _ = app.update(Message::TalkAboutCard(id));
+    assert_eq!(app.input, "card");
+    assert_eq!(app.editor.text().trim_end(), "card");
+    let _ = app.update(Message::SelectAgent(worker));
+    assert_eq!(app.input, "worker");
 }
 
 #[test]
