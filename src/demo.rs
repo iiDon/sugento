@@ -464,12 +464,12 @@ pub fn state() -> State {
         column_time: Default::default(),
         mode: Default::default(),
         queue: Vec::new(),
+        talk_in_general: Some(Default::default()),
+        open_threads: Default::default(),
         decisions: Vec::new(),
         decided: 0,
         goal: String::new(),
         brief_edits: 0,
-        talk_in_general: Some(Default::default()),
-        open_threads: Default::default(),
     };
 
     let id = project.next();

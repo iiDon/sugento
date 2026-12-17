@@ -892,6 +892,16 @@ pub struct Project {
     /// The tasks the leads planned, in the order they should start.
     #[serde(default)]
     pub queue: Vec<crate::queue::Item>,
+    /// Cards whose talk is shown in General, as it was before a closed
+    /// card's thread was archived (#497): the ones already over when this
+    /// version first loaded the project. `None` in data from before that,
+    /// where every card that is over is one, until `keep_old_talk` fills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_in_general: Option<BTreeSet<u64>>,
+    /// The open cards as last seen, so a card that closes is noticed once:
+    /// its thread is archived with one quiet line in General.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub open_threads: BTreeSet<u64>,
     /// One line for each decision made in a card thread, so the other
     /// threads know it. Newest last; see `thread_brief`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -908,16 +918,6 @@ pub struct Project {
     /// told an older list is told the whole list again.
     #[serde(default)]
     pub brief_edits: u64,
-    /// Cards whose talk is shown in General, as it was before a closed
-    /// card's thread was archived (#497): the ones already over when this
-    /// version first loaded the project. `None` in data from before that,
-    /// where every card that is over is one, until `keep_old_talk` fills it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub talk_in_general: Option<BTreeSet<u64>>,
-    /// The open cards as last seen, so a card that closes is noticed once:
-    /// its thread is archived with one quiet line in General.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub open_threads: BTreeSet<u64>,
 }
 
 /// A number no other project has: counted up from the start time.
@@ -2006,12 +2006,12 @@ pub(super) mod lane_tests {
             column_time: Default::default(),
             mode: Mode::default(),
             queue: Vec::new(),
+            talk_in_general: Some(BTreeSet::new()),
+            open_threads: BTreeSet::new(),
             decisions: Vec::new(),
             decided: 0,
             goal: String::new(),
             brief_edits: 0,
-            talk_in_general: Some(BTreeSet::new()),
-            open_threads: BTreeSet::new(),
         }
     }
 

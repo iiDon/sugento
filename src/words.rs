@@ -230,6 +230,10 @@ pub const READY: &str = "ready";
 /// The collapsed group of the threads of closed cards, in the thread list.
 pub const ARCHIVED: &str = "Archived";
 
+pub fn archived_count(count: usize) -> String {
+    format!("({count})")
+}
+
 /// A closed card's thread, in the Ctrl+K search.
 pub const ARCHIVED_THREAD: &str = "Archived thread";
 

@@ -1203,12 +1203,12 @@ pub enum Message {
     SelectAgent(AgentId),
     /// A map lead, its repo and the width available before opening chat.
     ShowLead(AgentId, usize, f32),
+    /// Show or hide the threads of closed cards in the thread list.
+    ArchivedThreads,
     /// Show one thread of the orchestrator chat.
     OpenThread(model::Thread),
     /// From a card's popup: the orchestrator chat, on that card's thread.
     TalkAboutCard(u64),
-    /// Show or hide the threads of closed cards in the thread list.
-    ArchivedThreads,
     /// Start (or end) choosing a card for one message of the user.
     MovePick(Option<u64>),
     /// Move the talk from this chat entry to the thread of this card.
@@ -3540,9 +3540,9 @@ impl App {
                     | Message::Quit
                     | Message::SelectAgent(_)
                     | Message::ShowLead(..)
+                    | Message::ArchivedThreads
                     | Message::OpenThread(_)
                     | Message::TalkAboutCard(_)
-                    | Message::ArchivedThreads
                     | Message::Select(..)
                     | Message::Input(_)
                     | Message::Focus(_)
@@ -5104,6 +5104,10 @@ impl App {
                 }
                 iced::widget::operation::scroll_to(BOARD, self.board_at)
             }
+            Message::ArchivedThreads => {
+                self.archived_open = !self.archived_open;
+                Task::none()
+            }
             Message::OpenThread(thread) => {
                 let before = std::mem::replace(&mut self.thread, thread);
                 self.thread_project = self.project().map_or(0, |p| p.key);
@@ -5121,10 +5125,6 @@ impl App {
                 let _ = self.apply(Message::ChatWith(chief));
                 let _ = self.apply(Message::OpenThread(model::Thread::Card(card)));
                 focus::composer()
-            }
-            Message::ArchivedThreads => {
-                self.archived_open = !self.archived_open;
-                Task::none()
             }
             Message::MovePick(entry) => {
                 self.moving = entry.map(ui::threads::Picker::new);
@@ -9801,12 +9801,12 @@ fn build_project(form: &Form) -> Result<Project, (usize, String)> {
         column_time: Default::default(),
         mode: Default::default(),
         queue: Vec::new(),
+        talk_in_general: Some(Default::default()),
+        open_threads: Default::default(),
         decisions: Vec::new(),
         decided: 0,
         goal: String::new(),
         brief_edits: 0,
-        talk_in_general: Some(Default::default()),
-        open_threads: Default::default(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
