@@ -822,17 +822,23 @@ mod tests {
     /// Every `.rs` file under `src`, but this one, with its path.
     fn sources() -> Vec<(String, String)> {
         let mut found = Vec::new();
-        let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dirs = vec![root.join("src")];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs")
-                    && !path.ends_with("src/style.rs")
+                    && path != root.join("src/style.rs")
                 {
                     let code = std::fs::read_to_string(&path).unwrap();
-                    found.push((path.display().to_string(), code));
+                    let relative = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    found.push((relative, code));
                 }
             }
         }
@@ -909,19 +915,24 @@ mod tests {
     /// The files that draw something, other than this one and the tests.
     /// The map keeps its own look: its numbers draw a picture, they are not
     /// sizes of text or boxes.
-    fn ui_sources() -> Vec<(String, String)> {
-        const KEEPS_ITS_LOOK: [&str; 1] = ["src/map.rs"];
-        sources()
-            .into_iter()
-            .filter(|(path, code)| {
-                let path = path.replace('\\', "/");
-                let test = path.ends_with("tests.rs") || path.contains("/tests/");
-                let draws = path.contains("/src/ui/")
-                    || code.contains("iced::widget")
-                    || code.contains("widget::{");
-                draws && !test && !KEEPS_ITS_LOOK.iter().any(|kept| path.ends_with(kept))
-            })
-            .collect()
+    fn is_ui_source(path: &str, code: &str) -> bool {
+        let test =
+            path.ends_with("_tests.rs") || path.ends_with("/tests.rs") || path.contains("/tests/");
+        let draws = path == "src/ui.rs"
+            || path.starts_with("src/ui/")
+            || code.contains("iced::widget")
+            || code.contains("widget::{");
+        draws && !test && path != "src/map.rs"
+    }
+
+    #[test]
+    fn only_the_root_map_keeps_its_own_style() {
+        let draws = "use iced::widget::text;";
+        assert!(!is_ui_source("src/map.rs", draws));
+        assert!(is_ui_source("src/ui/map.rs", ""));
+        assert!(is_ui_source("src/nested/src/map.rs", draws));
+        assert!(is_ui_source("src/ui/contests.rs", ""));
+        assert!(!is_ui_source("src/ui_tests.rs", draws));
     }
 
     /// A number other than zero, as written: `12`, `0.3`, `-4.0`.
@@ -929,12 +940,25 @@ mod tests {
         use proc_macro2::TokenTree;
         let literal = match tokens {
             [TokenTree::Literal(l)] => l.to_string(),
+            [TokenTree::Ident(id), TokenTree::Group(g)] if id == "z" => {
+                return number(&g.stream().into_iter().collect::<Vec<_>>());
+            }
+            [TokenTree::Group(g)] if g.delimiter() == proc_macro2::Delimiter::Parenthesis => {
+                return number(&g.stream().into_iter().collect::<Vec<_>>());
+            }
             [TokenTree::Punct(p), TokenTree::Literal(l)] if p.as_char() == '-' => l.to_string(),
             _ => return None,
         };
-        let digits = literal.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
-        let value: f64 = digits.parse().ok()?;
-        (value != 0.0).then_some(literal)
+        // Rust numeric literals start with a digit, including 12_u16 and 0.5f32.
+        if !literal.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let digits = literal
+            .split(['f', 'i', 'u'])
+            .next()
+            .unwrap()
+            .replace('_', "");
+        (digits.parse::<f64>() != Ok(0.0)).then_some(literal)
     }
 
     /// The arguments of a call, split at the top-level commas. A `[a, b]`
@@ -963,63 +987,83 @@ mod tests {
     /// Calls that take a size, a gap, a radius, a strength or a colour. A
     /// bare number there must be a token from this file instead. A sum with
     /// a moving value (an animation) is fine.
-    const TAKES_A_TOKEN: [&str; 17] = [
-        "size",
-        "text_size",
-        "spacing",
-        "gap",
-        "padding",
-        "left",
-        "right",
-        "top",
-        "bottom",
-        "expand",
-        "icon",
-        "logo",
-        "panel",
-        "wash",
-        "scale_alpha",
-        "words_width",
-        "clipped",
-    ];
-
-    /// What a UI file must not write by hand; each problem with its place.
     fn raw_values(path: &str, tokens: proc_macro2::TokenStream, found: &mut Vec<String>) {
+        scan_values(path, tokens, "", found);
+    }
+
+    fn scan_values(
+        path: &str,
+        tokens: proc_macro2::TokenStream,
+        owner: &str,
+        found: &mut Vec<String>,
+    ) {
         use proc_macro2::{Delimiter, TokenTree};
         let tokens: Vec<_> = tokens.into_iter().collect();
         for (i, token) in tokens.iter().enumerate() {
             let before = |back: usize| i.checked_sub(back).and_then(|j| tokens.get(j));
             match token {
                 TokenTree::Group(group) => {
+                    let name = match before(1) {
+                        Some(TokenTree::Ident(id)) => id.to_string(),
+                        _ => String::new(),
+                    };
+                    if group.delimiter() == Delimiter::Brace {
+                        if name == "tests"
+                            && matches!(before(2), Some(TokenTree::Ident(id)) if id == "mod")
+                        {
+                            continue;
+                        }
+                        scan_values(path, group.stream(), &name, found);
+                        continue;
+                    }
                     raw_values(path, group.stream(), found);
                     if group.delimiter() != Delimiter::Parenthesis {
                         continue;
                     }
-                    let Some(TokenTree::Ident(name)) = before(1) else {
-                        continue;
-                    };
-                    let name = name.to_string();
-                    if TAKES_A_TOKEN.contains(&name.as_str()) {
-                        // `words_width` and `clipped` take a width as well;
-                        // only their text size must be a token.
-                        let args = arguments(group.stream());
-                        let checked = match name.as_str() {
-                            "words_width" | "clipped" => {
-                                &args[1.min(args.len())..2.min(args.len())]
-                            }
-                            _ => &args[..],
-                        };
-                        let raw: Vec<_> = checked.iter().filter_map(|arg| number(arg)).collect();
-                        if !raw.is_empty() {
-                            found.push(format!("{path}: {name}({}) needs a token", raw.join(", ")));
+                    let method =
+                        matches!(before(2), Some(TokenTree::Punct(p)) if p.as_char() == '.');
+                    // Some helpers also accept unrelated numbers, for example a
+                    // maximum width. Only inspect their size argument.
+                    let slot = match name.as_str() {
+                        "size" | "text_size" | "spacing" | "gap" | "padding" | "left" | "right"
+                        | "top" | "bottom" | "expand" | "scale_alpha" | "radius"
+                            if method =>
+                        {
+                            None
                         }
+                        "new" | "from" if matches!(before(4), Some(TokenTree::Ident(id)) if id == "Padding") => {
+                            None
+                        }
+                        "logo" | "panel" | "wash" => None,
+                        "words_width" | "clipped" | "icon" | "provider_mark" | "model_chip"
+                        | "inline" => Some(1),
+                        "chat_text" => Some(3),
+                        "color" => {
+                            let body = group.stream().to_string();
+                            if body.contains("alpha ::") && body.contains("scale_alpha (") {
+                                found.push(format!(
+                                    "{path}: faded text ({body}) uses TEXT_2 or MUTED, not an alpha"
+                                ));
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let args = arguments(group.stream());
+                    let checked = match slot {
+                        Some(i) => args.get(i..=i).unwrap_or_default(),
+                        None => &args[..],
+                    };
+                    let raw: Vec<_> = checked.iter().filter_map(|arg| number(arg)).collect();
+                    if !raw.is_empty() {
+                        found.push(format!("{path}: {name}({}) needs a token", raw.join(", ")));
                     }
-                    let body = group.stream().to_string();
-                    if name == "color" && body.contains("scale_alpha (alpha ::") {
-                        found.push(format!(
-                            "{path}: faded text ({body}) uses TEXT_2 or MUTED, not an alpha"
-                        ));
-                    }
+                }
+                TokenTree::Punct(p)
+                    if p.as_char() == '!'
+                        && matches!(before(1), Some(TokenTree::Ident(id)) if id == "color") =>
+                {
+                    found.push(format!("{path}: color! needs a colour token"));
                 }
                 // `Color::WHITE`, `Color::from_rgb(..)`: a colour by hand.
                 TokenTree::Ident(id)
@@ -1030,6 +1074,7 @@ mod tests {
                         "from_rgba",
                         "from_rgb8",
                         "from_rgba8",
+                        "from_linear_rgba",
                     ]
                     .contains(&id.to_string().as_str())
                         && matches!(before(3), Some(TokenTree::Ident(c)) if c == "Color") =>
@@ -1040,7 +1085,13 @@ mod tests {
                 TokenTree::Literal(_)
                     if matches!(before(1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
                         && !matches!(before(2), Some(TokenTree::Punct(p)) if p.as_char() == ':')
-                        && matches!(before(2), Some(TokenTree::Ident(f)) if f == "size" || f == "radius") =>
+                        && matches!(before(2), Some(TokenTree::Ident(f)) if match owner {
+                            "Ink" | "Text" => f == "size",
+                            "Border" => f == "radius",
+                            "Color" => matches!(f.to_string().as_str(), "r" | "g" | "b" | "a"),
+                            "Padding" => matches!(f.to_string().as_str(), "top" | "bottom" | "left" | "right"),
+                            _ => false,
+                        }) =>
                 {
                     if let Some(n) = number(std::slice::from_ref(token)) {
                         found.push(format!("{path}: {} {n} needs a token", tokens[i - 2]));
@@ -1056,8 +1107,10 @@ mod tests {
     #[test]
     fn screens_take_sizes_and_colours_from_here() {
         let mut found = Vec::new();
-        for (path, code) in ui_sources() {
-            raw_values(&path, code.parse().expect(&path), &mut found);
+        for (path, code) in sources() {
+            if is_ui_source(&path, &code) {
+                raw_values(&path, code.parse().expect(&path), &mut found);
+            }
         }
         assert!(found.is_empty(), "raw values:\n{}", found.join("\n"));
     }
@@ -1073,6 +1126,14 @@ mod tests {
         };
         for bad in [
             "text(a).size(11)",
+            "text(a).size(11_u16)",
+            "text(a).size(z(11.0))",
+            "provider_mark(tool, 18.0)",
+            "Padding::from([8, 10])",
+            "Padding { left: 8.0, ..Padding::ZERO }",
+            "color!(0xff0000)",
+            "Color { a: 0.3, ..TEXT }",
+            "MUTED.scale_alpha(0.7f32)",
             "row![].spacing(6)",
             "b.padding([3, 6])",
             "panel(CARD, LINE, 8.0)",
@@ -1082,6 +1143,7 @@ mod tests {
             "Ink { size: 12.0 }",
             "Border { radius: 8.0.into() }",
             "text(a).color(MUTED.scale_alpha(alpha::BAR))",
+            "text(a).color(MUTED.scale_alpha(crate::style::alpha::BAR))",
         ] {
             assert_eq!(caught(bad), 1, "{bad}");
         }
@@ -1089,6 +1151,11 @@ mod tests {
             "text(a).size(text_size::CAPTION)",
             "b.padding([0.0, sp::S12])",
             "b.padding(0)",
+            "b.padding(0_u16)",
+            "Archive { size: 1024 }",
+            "gap(6)",
+            "size(42)",
+            "#[cfg(test)] mod tests { fn sample() { text(a).size(11); } }",
             "tint.scale_alpha(0.25 * glow)",
             "panel(tint, tint, radius::ROUND)",
             "Color::TRANSPARENT",
