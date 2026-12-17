@@ -61,13 +61,45 @@ pub static NOTICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// the lock could not be kept, and the app starts anyway.
 pub fn acquire(folder: &Path) -> Result<Taken, String> {
     let handover = std::env::var(HANDOVER).ok().and_then(|v| v.parse().ok());
-    acquire_with(
+    acquire_asking(
         folder,
         std::process::id(),
         handover,
         &start_time,
-        Duration::from_secs(10),
+        HANDOVER_WAIT,
+        &ask_to_keep_waiting,
     )
+}
+
+/// How long the new copy waits for the old copy after an update. The old copy
+/// may wait `QUIT_WAIT` for its last save, so this is longer, with a margin
+/// for the rest of its exit (#534).
+pub const HANDOVER_WAIT: Duration =
+    Duration::from_secs(crate::store::QUIT_WAIT.as_secs() + HANDOVER_MARGIN_SECS);
+const HANDOVER_MARGIN_SECS: u64 = 15;
+
+/// After the wait, with the old copy still there: asks whether to wait again.
+/// Nothing is killed; the old copy may be in the middle of a write.
+fn ask_to_keep_waiting() -> bool {
+    // Tests set this so nothing waits for a click.
+    if std::env::var_os("SUGENTO_NO_DIALOG").is_some() {
+        return false;
+    }
+    // No screen (a CI box over SSH): a dialog could not be answered.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
+    }
+    let keep = crate::words::UPDATE_KEEP_WAITING;
+    let answer = rfd::MessageDialog::new()
+        .set_title("Sugento")
+        .set_description(crate::words::UPDATE_STUCK)
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+            keep.to_owned(),
+            crate::words::UPDATE_CLOSE.to_owned(),
+        ))
+        .show();
+    answer == rfd::MessageDialogResult::Custom(keep.to_owned())
 }
 
 fn refusal(folder: &Path, pid: u32) -> String {
@@ -86,6 +118,19 @@ fn acquire_with(
     handover: Option<u32>,
     probe: &dyn Fn(u32) -> Option<String>,
     wait: Duration,
+) -> Result<Taken, String> {
+    acquire_asking(folder, me, handover, probe, wait, &|| false)
+}
+
+/// `acquire_with`, and `ask` says whether to wait another `wait` when the old
+/// copy of an update is still there after the first one.
+fn acquire_asking(
+    folder: &Path,
+    me: u32,
+    handover: Option<u32>,
+    probe: &dyn Fn(u32) -> Option<String>,
+    wait: Duration,
+    ask: &dyn Fn() -> bool,
 ) -> Result<Taken, String> {
     if let Err(e) = std::fs::create_dir_all(folder) {
         eprintln!("Lock: cannot create the folder ({e}); starting without a lock.");
@@ -133,10 +178,15 @@ fn acquire_with(
                     return Err(refusal(folder, *pid));
                 }
                 // The app that started us is closing: wait for it.
-                let until = Instant::now() + wait;
+                eprintln!("{}", crate::words::UPDATE_FINISHING);
+                let mut until = Instant::now() + wait;
                 while alive(*pid) {
                     if Instant::now() >= until {
-                        return Err(refusal(folder, *pid));
+                        // Still saving, maybe. Never ended by force.
+                        if !ask() {
+                            return Err(crate::words::UPDATE_STILL_SAVING.to_owned());
+                        }
+                        until = Instant::now() + wait;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -404,6 +454,111 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(NAME), "1\na\n").unwrap();
         assert!(acquire_with(&dir, 9, Some(1), &fake, SHORT).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The old app (pid 1) is alive until `gone` after `began`, like a copy
+    /// stuck on a slow disk write; other pids follow `fake`.
+    fn slow_old_app(began: Instant, gone: Duration) -> impl Fn(u32) -> Option<String> {
+        move |pid| {
+            if pid == 1 {
+                (began.elapsed() < gone).then(|| "a".to_owned())
+            } else {
+                fake(pid)
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_app_waits_longer_than_the_old_app_does_for_its_save() {
+        assert!(HANDOVER_WAIT >= crate::store::QUIT_WAIT + Duration::from_secs(10));
+    }
+
+    #[test]
+    fn opening_the_app_twice_refuses_at_once_without_the_update_wait() {
+        let dir = temp("twice");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), "1\na\n").unwrap();
+        let asked = Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        // No handover, or a handover from some other process: no update.
+        for handover in [None, Some(7)] {
+            let began = Instant::now();
+            let error = acquire_asking(&dir, 9, handover, &fake, HANDOVER_WAIT, &ask)
+                .err()
+                .unwrap();
+            assert!(began.elapsed() < Duration::from_secs(5));
+            assert!(error.contains("already running"));
+        }
+        assert_eq!(asked.get(), 0);
+        assert_eq!(read(&dir), "1\na\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slow_old_app_that_exits_within_the_wait_is_not_asked_about() {
+        let dir = temp("slow-in-time");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), "1\na\n").unwrap();
+        let probe = slow_old_app(Instant::now(), Duration::from_millis(600));
+        let asked = Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let lock = acquire_asking(&dir, 9, Some(1), &probe, Duration::from_secs(5), &ask)
+            .unwrap()
+            .lock();
+        assert!(lock.is_some());
+        assert_eq!(asked.get(), 0);
+        assert_eq!(read(&dir), "9\na\n");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stuck_old_app_gets_a_question_and_the_answer_to_wait_works() {
+        let dir = temp("slow-asked");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), "1\na\n").unwrap();
+        // Gone after about two waits of 300 ms.
+        let probe = slow_old_app(Instant::now(), Duration::from_millis(500));
+        let asked = Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let lock = acquire_asking(&dir, 9, Some(1), &probe, SHORT, &ask)
+            .unwrap()
+            .lock();
+        assert!(lock.is_some());
+        assert_eq!(asked.get(), 1);
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_leaves_the_old_app_and_its_lock_alone_and_says_why() {
+        let dir = temp("slow-close");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), "1\na\n").unwrap();
+        let probe = slow_old_app(Instant::now(), Duration::from_secs(3600));
+        let asked = Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let error = acquire_asking(&dir, 9, Some(1), &probe, SHORT, &ask)
+            .err()
+            .unwrap();
+        assert_eq!(asked.get(), 1);
+        assert_eq!(error, crate::words::UPDATE_STILL_SAVING);
+        assert!(!error.contains("already running"));
+        // The old app's lock is untouched: nothing was taken over.
+        assert_eq!(read(&dir), "1\na\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

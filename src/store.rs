@@ -238,7 +238,7 @@ static WRITER: Writer = Writer::new(Duration::from_secs(1));
 
 /// How long Quit waits for the last save. A busy disk once took 22 s for one
 /// write; longer than this and the user would think the app hangs.
-const QUIT_WAIT: Duration = Duration::from_secs(15);
+pub(crate) const QUIT_WAIT: Duration = Duration::from_secs(15);
 
 /// How long a load waits for a save of the same file that is still going.
 const LOAD_WAIT: Duration = Duration::from_secs(30);

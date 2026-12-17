@@ -563,8 +563,12 @@ fn main() -> iced::Result {
         Ok(lock) => lock,
         Err(message) => {
             eprintln!("{message}");
-            // Tests set this so the refusal does not wait for a click.
-            if std::env::var_os("SUGENTO_NO_DIALOG").is_none() {
+            // Tests set this so the refusal does not wait for a click. After
+            // "Close" in the update question the user has already read why,
+            // so one dialog is enough (#534).
+            if std::env::var_os("SUGENTO_NO_DIALOG").is_none()
+                && message != words::UPDATE_STILL_SAVING
+            {
                 rfd::MessageDialog::new()
                     .set_title("Sugento")
                     .set_description(&message)

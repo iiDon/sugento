@@ -568,6 +568,14 @@ pub const NO_DECISIONS: &str =
 pub const FASTER_REPLIES: &str = "Faster replies";
 pub const BOARD_ZOOM: &str = "Board zoom";
 
+/// After an update: the new copy waits for the old copy to finish saving (#534).
+pub const UPDATE_FINISHING: &str = "Finishing the update…";
+pub const UPDATE_STUCK: &str = "Finishing the update is taking longer than usual. The old Sugento is still saving your work to the disk, and it is safe to wait. Keep waiting, or close this copy and open Sugento again in a minute. Nothing is lost either way.";
+pub const UPDATE_KEEP_WAITING: &str = "Keep waiting";
+pub const UPDATE_CLOSE: &str = "Close";
+/// The text after "Close", and when no question can be asked.
+pub const UPDATE_STILL_SAVING: &str = "The old Sugento is still saving your work, so this copy did not open. Nothing is lost. Wait a minute, then open Sugento again.";
+
 /// Disk space shown in Settings, in decimal units.
 pub fn disk_space(bytes: u64) -> String {
     match bytes {
