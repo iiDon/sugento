@@ -2747,12 +2747,11 @@ fn building_a_command_never_blocks_the_polling_thread() {
             std::thread::sleep(std::time::Duration::from_millis(400));
             7
         }));
-        let start = std::time::Instant::now();
-        assert!(slow.as_mut().now_or_never().is_none());
+        // A build run inline would be ready (Some) after the poll; a build
+        // on a blocking thread is still pending, however fast the machine.
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(100),
-            "the first poll waited for the slow build: {:?}",
-            start.elapsed()
+            slow.as_mut().now_or_never().is_none(),
+            "the first poll waited for the slow build"
         );
         assert_eq!(slow.await, 7);
     });

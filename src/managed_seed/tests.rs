@@ -1039,15 +1039,14 @@ fn the_consent_box_looks_at_the_disk_for_a_moment_only() {
     assert!(!whole && bytes < 50);
     let (bytes, whole) = folder_bytes_until(&t.0, None);
     assert!(whole && bytes == 50);
-    // And the real consent call is quick on a large folder.
+    // And the real consent call works on a large folder. (How long it may
+    // look is the deadline above, not a clock the test would check.)
     let (_t, repo, seeds) = layout("look-consent");
     fs::create_dir_all(repo.join("target")).unwrap();
     for i in 0..3000 {
         fs::write(repo.join(format!("target/f{i}")), "x").unwrap();
     }
-    let began = std::time::Instant::now();
     assert!(consent(&repo, &seeds).is_some());
-    assert!(began.elapsed() < Duration::from_millis(500));
 }
 
 #[test]

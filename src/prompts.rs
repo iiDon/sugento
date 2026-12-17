@@ -580,9 +580,9 @@ fn lfs_look(repo: &std::path::Path) -> bool {
                 .wait_timeout(open, std::time::Duration::from_secs(30))
                 .unwrap();
             open = guard;
-            if timeout.timed_out() {
-                break;
-            }
+            // A look that waits this long was never meant to be let go:
+            // someone (the window thread) is stuck on it. Fail the test.
+            assert!(!timeout.timed_out(), "the stub git was never released");
         }
     }
     #[cfg(test)]

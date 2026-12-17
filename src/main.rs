@@ -12337,35 +12337,24 @@ pub(crate) mod tests {
 
     #[test]
     fn a_worker_waits_for_a_slow_lfs_answer_without_holding_the_window() {
-        let mut app = test_app();
-        app.demo = true;
-        app.state = demo::state();
-        app.state.current = Some(0);
-        let worker = app.state.projects[0]
-            .agents
-            .iter()
-            .find(|a| matches!(a.role, Role::Worker { .. }))
+        // The stub git is held shut (no clock): if the window thread ever
+        // waited for it, this test would stall (and fail) right here.
+        let (mut app, dir, ids, gate) = lfs_gate_app("pump");
+        let worker = ids[0];
+        // A long limit, so the wait cannot run out on a busy machine.
+        prompts::LFS_LIMIT_TEST
+            .lock()
             .unwrap()
-            .id;
-        let Role::Worker { repo, .. } = app.state.projects[0].agent(worker).unwrap().role else {
-            panic!("not a worker");
-        };
-        let dir = std::env::temp_dir().join(format!("sugento-lfs-pump-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
-        app.state.projects[0].repos[repo].path = dir.clone();
-        let agent = app.state.projects[0].agent_mut(worker).unwrap();
-        agent.busy = false;
-        agent.ready = true;
-        agent.inbox.clear();
-        app.demo = false;
-        // Git takes 600 ms here.
-        prompts::LFS_SLOW.lock().unwrap().push((dir.clone(), 600));
+            .retain(|(p, _)| p != &dir);
+        prompts::LFS_LIMIT_TEST
+            .lock()
+            .unwrap()
+            .push((dir.clone(), 600_000));
         app.state.projects[0].deliver(worker, "lead", "go");
-        let started = std::time::Instant::now();
         let _ = app.pump(0, None);
         let _ = app.pump(0, None);
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        // Both pumps returned while git is still unanswered.
+        assert_eq!(prompts::lfs_answer(&dir), None, "git was not released");
         assert!(!app.turns.contains_key(&(0, worker)), "started too early");
         assert!(
             !app.state.projects[0]
@@ -12374,7 +12363,9 @@ pub(crate) mod tests {
                 .inbox
                 .is_empty()
         );
-        // The answer arrives (this is what the background task does).
+        // Git answers now, and the answer is kept (this is what the
+        // background task does).
+        prompts::lfs_release(&gate);
         assert!(prompts::lfs_scan(&dir));
         let _ = app.update(Message::LfsKnown);
         assert!(app.turns.contains_key(&(0, worker)), "did not start");
