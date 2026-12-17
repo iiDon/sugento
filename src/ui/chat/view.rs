@@ -567,13 +567,16 @@ fn sync_words(app: &mut App) {
         project.last_mail,
     );
     // Which of them are near the screen changes with the scrolling, the
-    // heights told, the thread, the chip, what is opened and a jump.
+    // heights told, the thread, the chip, what is opened and a jump. A turn
+    // starting or ending folds its steps (and the messages between them)
+    // away or back, which moves what is near the screen.
     let view = &app.chat_rows;
     let jumping = view.jumping(agent.id);
     let thread = (agent.role == Role::Chief).then(|| app.open_thread());
     let mut hasher = DefaultHasher::new();
     (
         stamp,
+        (agent.busy, agent.turn_started),
         thread,
         view.filter_of(agent.id),
         app.steps_open.len(),
@@ -1950,6 +1953,17 @@ mod tests {
         let _ = app.update(Message::ChatScrolled(1.0e6, 800.0));
         assert!(made(&app, 0));
         assert_eq!(app.chat_rows.texts.found(key).len(), 1);
+    }
+
+    #[test]
+    fn a_turn_starting_or_ending_looks_at_the_words_near_the_screen_again() {
+        let mut app = long_chat(200);
+        let before = app.chat_rows.made;
+        assert!(before.is_some());
+        // The turns fold when the agent stops: what is listed moves.
+        app.state.projects[0].agents[0].busy = true;
+        sync(&mut app);
+        assert_ne!(app.chat_rows.made, before);
     }
 
     #[test]
