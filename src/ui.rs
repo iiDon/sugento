@@ -791,6 +791,40 @@ fn bar<'a>(content: impl Into<El<'a>>) -> El<'a> {
 
 // --------------------------------------------------------------- sidebar
 
+/// The two badges of a project, or of one of its repos: the cards in "Your
+/// call" (red, the same number as that column on the board) and the open
+/// tasks (grey).
+pub(crate) fn sidebar_counts(project: &Project, repo: Option<usize>) -> (usize, usize) {
+    let repos: Vec<usize> = match repo {
+        Some(repo) => vec![repo],
+        None => (0..project.repos.len()).collect(),
+    };
+    let open = project
+        .cards
+        .iter()
+        .filter(|c| repos.contains(&c.repo) && !c.is_over())
+        .count();
+    (crate::stage::your_call(project, &repos), open)
+}
+
+/// The red badge: how many cards wait in "Your call", by its name on the
+/// board.
+fn your_call_pill<'a>(project: &Project, cards: usize) -> El<'a> {
+    let column = project
+        .columns
+        .iter()
+        .filter(|c| c.kind == Lane::NeedsYou && project.shows(c))
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let words = if cards == 1 {
+        format!("1 card in {column}")
+    } else {
+        format!("{cards} cards in {column}")
+    };
+    tip(pill(cards.to_string(), RED), words)
+}
+
 /// The projects, and the repos of the open one.
 fn project_list(app: &App) -> El<'_> {
     let mut list = column![
@@ -806,8 +840,7 @@ fn project_list(app: &App) -> El<'_> {
     .spacing(sp::S6);
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
-        let waiting = status::needs_you_count(project, None);
-        let tasks = project.cards.iter().filter(|c| !c.is_over()).count();
+        let (waiting, tasks) = sidebar_counts(project, None);
         // A project with several repos opens up to show them. Clicking the
         // project shows all boards; clicking a repo shows only that one.
         let many = project.repos.len() > 1;
@@ -851,7 +884,7 @@ fn project_list(app: &App) -> El<'_> {
         .spacing(sp::S6)
         .align_y(Center);
         if waiting > 0 {
-            item = item.push(pill(waiting.to_string(), RED));
+            item = item.push(your_call_pill(project, waiting));
         }
         if many {
             let arrow = if active && app.tree_open {
@@ -877,6 +910,29 @@ fn project_list(app: &App) -> El<'_> {
             .padding(sp::S6)
             .style(nav(whole))
             .on_press(Message::SelectProject(index));
+        // Leads and the orchestrator have no cards. Keep their questions
+        // reachable even when the project is closed or the map is hidden.
+        let mut head = column![head].spacing(sp::S2);
+        for agent in &project.agents {
+            if matches!(agent.role, Role::Worker { .. }) || question::pending(agent).is_none() {
+                continue;
+            }
+            let reply = format!("Reply to {}", words::agent(&agent.name));
+            head = head.push(
+                button(
+                    row![
+                        icon(Icon::Chat, icon_size::SM, ORANGE),
+                        text(reply).size(text_size::CAPTION).color(ORANGE),
+                    ]
+                    .spacing(sp::S6)
+                    .align_y(Center),
+                )
+                .width(Fill)
+                .padding(sp::BUTTON_SM)
+                .style(ghost(false))
+                .on_press(Message::OpenQuestion(index, agent.id)),
+            );
+        }
         let unfolded = app.tree * app.tree * (3.0 - 2.0 * app.tree);
         if !(active && many) || unfolded < 0.01 {
             list = list.push(head);
@@ -887,12 +943,7 @@ fn project_list(app: &App) -> El<'_> {
         let mut branches = Column::new().spacing(sp::S2);
         for (place, repo) in project.repos.iter().enumerate() {
             let picked = app.focus == Some(place);
-            let asks = status::needs_you_count(project, Some(place));
-            let open = project
-                .cards
-                .iter()
-                .filter(|c| c.repo == place && !c.is_over())
-                .count();
+            let (asks, open) = sidebar_counts(project, Some(place));
             // The dot says what the repo's team lead is doing.
             let state = project
                 .lead_of(place)
@@ -918,13 +969,19 @@ fn project_list(app: &App) -> El<'_> {
             .spacing(sp::S8)
             .align_y(Center);
             if asks > 0 {
-                line = line.push(pill(asks.to_string(), RED));
+                line = line.push(your_call_pill(project, asks));
             }
-            line = line.push(
+            let tasks = if open == 1 {
+                "1 open task".to_owned()
+            } else {
+                format!("{open} open tasks")
+            };
+            line = line.push(tip(
                 container(text(open.to_string()).size(SMALL).color(MUTED))
                     .padding(sp::CHIP)
                     .style(panel(CARD, LINE, radius::MD)),
-            );
+                tasks,
+            ));
             branches = branches.push(
                 button(line)
                     .width(Fill)
@@ -1492,91 +1549,16 @@ pub(crate) fn cut_title(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
     format!("{}\u{2026}", kept.trim_end()).into()
 }
 
-/// What the header of the column for questions counts, on the boards of
-/// `repos`: questions for the user, problems, and cards the user stopped.
-/// The first is the same number as in the sidebar.
-fn call_counts(project: &Project, repos: &[usize]) -> [usize; 2] {
-    // The orchestrator is in no repo: it counts when every board is shown.
-    let needs = if repos.len() == project.repos.len() {
-        status::needs_you_count(project, None)
-    } else {
-        repos
-            .iter()
-            .map(|&repo| status::needs_you_count(project, Some(repo)))
-            .sum()
-    };
-    let mut stopped = 0;
-    for card in &project.cards {
-        if card.is_over() || card.kind != Lane::NeedsYou || !repos.contains(&card.repo) {
-            continue;
-        }
-        stopped += usize::from(status::of_card(project, card) == Status::StoppedByUser);
-    }
-    [needs, stopped]
-}
-
-/// What a column's header counts besides its cards. With one column for
-/// questions it says the same as the sidebar; with several, each says its
-/// own problems and stopped cards.
-fn header_counts(project: &Project, repos: &[usize], column: &BoardColumn) -> [usize; 3] {
-    let of_kind = project.columns.iter().filter(|c| c.kind == column.kind);
-    let single = of_kind.count() < 2;
-    let [mut needs, mut problems, mut stopped] = [0; 3];
-    if column.kind == Lane::NeedsYou && single {
-        let [n, s] = call_counts(project, repos);
-        (needs, stopped) = (n, s);
-    }
-    for card in &project.cards {
-        let here = project.column_for(card).is_some_and(|c| c.id == column.id);
-        if card.merged || !here || !repos.contains(&card.repo) {
-            continue;
-        }
-        let state = status::of_card(project, card);
-        // A problem is counted in the column its card sits in.
-        problems += usize::from(state.attention() == Some(Attention::Problem));
-        if column.kind == Lane::NeedsYou && !single {
-            needs += usize::from(state.needs_you());
-            stopped += usize::from(state == Status::StoppedByUser);
-        }
-    }
-    [needs, problems, stopped]
-}
-
-/// The number in a column's header. The column for questions also holds
-/// problems, so it says which is which: "1 needs you · 1 problem".
-fn lane_count<'a>(counts: [usize; 3], cards: usize, plain: Color) -> El<'a> {
-    let part = |words: String, color: Color| -> El<'a> {
-        text(words)
-            .size(z(text_size::CAPTION))
-            .font(bold())
-            .color(color)
-            .wrapping(text::Wrapping::None)
-            .into()
-    };
-    let [needs, problems, stopped] = counts;
-    let mut parts = Vec::new();
-    if needs > 0 {
-        let verb = if needs == 1 { "needs" } else { "need" };
-        parts.push((format!("{needs} {verb} you"), RED));
-    }
-    if problems > 0 {
-        let noun = if problems == 1 { "problem" } else { "problems" };
-        parts.push((format!("{problems} {noun}"), ORANGE));
-    }
-    if stopped > 0 {
-        parts.push((format!("{stopped} stopped"), MUTED));
-    }
-    if parts.is_empty() {
-        return part(cards.to_string(), plain);
-    }
-    let mut line = Row::new().spacing(z(sp::S6));
-    for (at, (words, color)) in parts.into_iter().enumerate() {
-        if at > 0 {
-            line = line.push(part("·".to_owned(), MUTED));
-        }
-        line = line.push(part(words, color));
-    }
-    line.into()
+/// The number in a column's header: its cards, from `stage::counts`, as in
+/// the summary row. "Your call" turns red while it holds a card.
+fn lane_count<'a>(column: &BoardColumn, cards: usize, plain: Color) -> El<'a> {
+    let asks = column.kind == Lane::NeedsYou && cards > 0;
+    text(cards.to_string())
+        .size(z(text_size::CAPTION))
+        .font(bold())
+        .color(if asks { RED } else { plain })
+        .wrapping(text::Wrapping::None)
+        .into()
 }
 
 /// How far to move a fade strip so it sits on the edge of the view. A strip
@@ -2046,7 +2028,9 @@ fn add_archive<'a>(
     }
 }
 
-/// How many cards a lane holds, the folded ones too.
+/// How many cards a lane draws, the folded ones too. The board shows
+/// `stage::counts`; tests check the two agree.
+#[cfg(test)]
 fn cards_in(items: &[(u64, Item)]) -> usize {
     items
         .iter()
@@ -2520,41 +2504,14 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     .align_y(Center))
 }
 
-/// The one line that says how the whole project is doing. It has a row of its
-/// own, so no window width cuts it off.
-fn status_line<'a>(project: &Project) -> El<'a> {
-    let states = status::of_project(project);
-    let mut parts = status::summary_parts(&states);
-    let ready = states
-        .iter()
-        .filter(|s| matches!(s, Status::Done { ready: true }))
-        .count();
-    if ready > 0 {
-        parts.push((format!("{ready} ready to ship"), None));
-    }
-    let mut spans: Vec<Span<'a, (), iced::Font>> = Vec::new();
-    for (words, attention) in parts {
-        if !spans.is_empty() {
-            spans.push(span(" · ").color(MUTED));
-        }
-        spans.push(span(words).color(match attention {
-            Some(Attention::Problem) => ORANGE,
-            Some(Attention::NeedsYou) => RED,
-            _ => TEXT_2,
-        }));
-    }
-    container(rich_text(spans).size(text_size::CAPTION))
-        .width(Fill)
-        .padding([sp::S8, PAD])
-        .into()
-}
-
 fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let header = container(iced::widget::responsive(move |size| {
         project_header(app, project, size.width)
     }))
     .height(BAR);
     let body = iced::widget::responsive(move |size| {
+        // The summary row takes the top; the boards get the rest.
+        let size = iced::Size::new(size.width, (size.height - columns::SUMMARY_H).max(0.0));
         // Zoomed in, the same window holds less; zoomed out, more.
         let width = (size.width - 2.0 * PAD) / z(1.0);
         let shown = shown_repos(app, project);
@@ -2681,16 +2638,9 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     } else {
         body.into()
     };
-    // What the last scheduled check saw, above the boards.
-    let check: El<'a> = match app.state.current.and_then(|pi| app.watch.line(pi)) {
-        Some(line) if app.page == Page::Board => {
-            container(text(line).size(text_size::CAPTION).color(MUTED))
-                .padding([sp::S4, sp::S16])
-                .into()
-        }
-        _ => column![].into(),
-    };
-    column![header, hline(), status_line(project), hline(), check, body]
+    // The board's one summary, with what the last scheduled check saw, is
+    // the row of column counts above the boards (`columns::around`).
+    column![header, hline(), body]
         .width(Fill)
         .height(Fill)
         .into()
@@ -2908,11 +2858,8 @@ fn switcher<'a>(app: &'a App, project: &'a Project) -> El<'a> {
 
 /// A column's title bar: a dot, the name, the number of cards and the button
 /// that collapses it.
-#[allow(clippy::too_many_arguments)]
 fn head<'a>(
     app: &'a App,
-    project: &'a Project,
-    repos: &[usize],
     lane: &columns::Lane<'a>,
     cards: usize,
     flash: f32,
@@ -2921,13 +2868,11 @@ fn head<'a>(
 ) -> El<'a> {
     let column = lane.column;
     let tint = column_color(column.kind);
-    let counts = header_counts(project, repos, column);
-    // A column with something to act on has a long count and stays open, so
-    // the button gives way.
-    let fold = if counts == [0; 3] {
-        columns::fold_button(column.id)
-    } else {
+    // A column that waits for the user stays open.
+    let fold = if column.kind == Lane::NeedsYou && cards > 0 {
         Space::new().width(0).into()
+    } else {
+        columns::fold_button(column.id)
     };
     container(
         row![
@@ -2945,7 +2890,7 @@ fn head<'a>(
             columns::title(app, column, lane.width, mix(TEXT, tint, flash)),
             space::horizontal(),
             container(lane_count(
-                counts,
+                column,
                 cards,
                 mix(TEXT, tint, 0.5 + 0.5 * flash)
             ))
@@ -3004,7 +2949,7 @@ fn board<'a>(
     let lane_view = |lane: &columns::Lane<'a>, corners: (bool, bool), last: bool| -> El<'a> {
         let setup = lane.column;
         let items = lane_items(app, project, repo, setup.id);
-        let count = cards_in(&items);
+        let count = crate::stage::in_column(project, &[repo], setup.id);
         let tint = column_color(setup.kind);
         // The title lights up when a card arrives in this column.
         let flash = app
@@ -3071,16 +3016,7 @@ fn board<'a>(
             Message::LaneScrolled(.., at) => Some(*at),
             _ => None,
         });
-        let head = head(
-            app,
-            project,
-            &[repo],
-            lane,
-            count,
-            flash,
-            LANE_HEAD,
-            corners,
-        );
+        let head = head(app, lane, count, flash, LANE_HEAD, corners);
         column![head, hline(), cards]
             .width(if last {
                 Fill
@@ -3219,7 +3155,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let setup = lane.column;
             let tint = column_color(setup.kind);
             let items = plain_items(app, project, &repos, setup.id);
-            let cards_here = cards_in(&items);
+            let cards_here = crate::stage::in_column(project, &repos, setup.id);
             let flash = repos
                 .iter()
                 .map(|&repo| app.lane_flash(repo, setup.id))
@@ -3232,16 +3168,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 lanes = lanes.push(columns::frame(app, strip, lane, slide));
                 continue;
             }
-            let head = head(
-                app,
-                project,
-                &repos,
-                lane,
-                cards_here,
-                flash,
-                LANE_HEAD,
-                (false, false),
-            );
+            let head = head(app, lane, cards_here, flash, LANE_HEAD, (false, false));
             let mut list = Column::new().spacing(z(sp::S10)).padding(z(sp::S12));
             if items.is_empty() {
                 list = list.push(
@@ -3314,7 +3241,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .iter()
                 .find(|c| c.id == card)
                 .map_or(CARD_H, card_h);
-            if y + height / 2.0 > size.height / z(1.0) {
+            if y + height / 2.0 > (size.height - columns::SUMMARY_H) / z(1.0) {
                 return None;
             }
             Some(iced::Rectangle {
@@ -7471,37 +7398,41 @@ mod tests {
     }
 
     #[test]
-    fn the_column_header_says_the_same_needs_you_number_as_the_sidebar() {
-        let mut project = crate::demo::state().projects.remove(0);
+    fn a_column_header_and_the_sidebar_count_the_cards_in_your_call() {
+        let project = crate::demo::state().projects.remove(0);
         let all: Vec<usize> = (0..project.repos.len()).collect();
-        for agent in &mut project.agents {
-            agent.needs_user = false;
-            agent.busy = false;
-            agent.inbox.clear();
-            agent.error.clear();
-            agent.resume = Default::default();
-        }
-        let mut cards = project.cards.iter().filter(|c| c.repo == 0 && !c.merged);
-        let (asking, broken) = (cards.next().unwrap().worker, cards.next().unwrap().worker);
-        project.agent_mut(broken).unwrap().error = "No network.".to_owned();
-        // A lead has no card, and its question still counts.
-        for id in [asking, project.lead_of(0).unwrap().id] {
-            let agent = project.agent_mut(id).unwrap();
-            agent.needs_user = true;
-            crate::question::ask(agent, id, "Which one?", Vec::new());
-        }
-        project.refresh_cards();
-        let [needs, _] = call_counts(&project, &all);
-        assert_eq!(needs, status::needs_you_count(&project, None));
-        assert_eq!(needs, 2);
-        // A problem an agent can fix is counted in the column it sits in.
-        let broken_card = project.cards.iter().find(|c| c.worker == broken).unwrap();
-        let column = project.column_for(broken_card).unwrap();
-        assert_ne!(column.kind, Lane::NeedsYou);
-        assert!(header_counts(&project, &all, column)[1] >= 1);
+        let your_call = |repos: &[usize]| -> usize {
+            project
+                .columns
+                .iter()
+                .filter(|c| c.kind == Lane::NeedsYou)
+                .map(|c| crate::stage::in_column(&project, repos, c.id))
+                .sum()
+        };
+        let (whole, sidebar) = (your_call(&all), sidebar_counts(&project, None));
+        assert!(whole > 0);
+        assert_eq!(sidebar.0, whole);
         for &repo in &all {
-            let [needs, _] = call_counts(&project, &[repo]);
-            assert_eq!(needs, status::needs_you_count(&project, Some(repo)));
+            assert_eq!(sidebar_counts(&project, Some(repo)).0, your_call(&[repo]));
+        }
+        // Each board counts the cards it draws; together they make the
+        // number in the summary row.
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        for column in &project.columns {
+            let mut boards = 0;
+            for &repo in &all {
+                let drawn = cards_in(&plain_items(&app, &project, &[repo], column.id));
+                assert_eq!(
+                    drawn,
+                    crate::stage::in_column(&project, &[repo], column.id),
+                    "{} on board {repo}",
+                    column.name
+                );
+                boards += drawn;
+            }
+            assert_eq!(boards, crate::stage::in_column(&project, &all, column.id));
         }
     }
 

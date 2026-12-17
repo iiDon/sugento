@@ -1078,6 +1078,50 @@ fn a_title_names_a_card_and_an_unknown_card_stays_in_general() {
 }
 
 #[test]
+fn sidebar_questions_open_the_right_chat_without_changing_card_counts() {
+    let mut app = demo_app();
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.state.current = Some(1);
+    let project = &mut app.state.projects[0];
+    let before = crate::ui::sidebar_counts(project, None);
+    let lead = project.lead_of(0).unwrap().id;
+    let chief = project.chief().unwrap().id;
+    let thread = model::Thread::Card(project.cards[0].id);
+    crate::ask_user(project, lead, "Which layout?", vec![]);
+    crate::ask_user(project, chief, "Ship today?", vec![]);
+    project
+        .agent_mut(chief)
+        .unwrap()
+        .transcript
+        .last_mut()
+        .unwrap()
+        .thread = thread;
+    assert_eq!(crate::ui::sidebar_counts(project, None), before);
+
+    for id in [lead, chief] {
+        let agent = app.state.projects[0].agent(id).unwrap();
+        let label = format!("Reply to {}", crate::words::agent(&agent.name));
+        let entry = crate::question::pending(agent).unwrap().0.id;
+        interact_sized(&mut app, iced::Size::new(1600.0, 1000.0), |screen| {
+            screen.click(label.as_str()).expect("sidebar reply");
+        });
+        assert_eq!(app.state.current, Some(0));
+        assert!(app.state.chat_open);
+        assert_eq!(app.selected, Some(id));
+        assert_eq!(
+            app.chat_rows.jumping(id),
+            Some(crate::ui::chat::Key::Entry(entry))
+        );
+        crate::question::cancel(app.state.projects[0].agent_mut(id).unwrap());
+        interact_sized(&mut app, iced::Size::new(1600.0, 1000.0), |screen| {
+            assert!(screen.find(label.as_str()).is_err());
+        });
+    }
+    assert_eq!(app.open_thread(), thread);
+}
+
+#[test]
 fn a_question_for_a_card_marks_its_thread_until_answered() {
     let mut app = chief_app();
     let title = "Checkout accepts gift cards";
@@ -5153,16 +5197,40 @@ fn text_boxes_in_settings_and_setup_block_shortcuts() {
     panic!("no setup step has a text box that blocks shortcuts");
 }
 
-/// Counted with and without the zero-size skip: the same, so it loses none.
-const BOARD_STOPS: usize = 68;
-
 #[test]
 fn the_board_keeps_a_stop_for_every_visible_button() {
+    use iced::advanced::widget::{Id, Operation};
+    #[derive(Default)]
+    struct Buttons(Vec<iced::Rectangle>);
+    impl Operation for Buttons {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn custom(
+            &mut self,
+            _: Option<&Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if state.is::<crate::focus::EnabledButton>() {
+                self.0.push(bounds);
+            }
+        }
+    }
     let app = demo_app();
     let mut keys = Keys::new(app.view());
-    let stops = keys.stop_bounds();
+    let mut buttons = Buttons::default();
+    keys.ui.operate(&keys.renderer, &mut buttons);
+    let mut stops = keys.stop_bounds();
     assert!(stops.iter().all(|s| s.width >= 1.0 && s.height >= 1.0));
-    assert_eq!(stops.len(), BOARD_STOPS, "the board's stops changed");
+    assert!(!buttons.0.is_empty());
+    for button in buttons.0 {
+        let at = stops
+            .iter()
+            .position(|s| *s == button)
+            .unwrap_or_else(|| panic!("missing stop for {button:?}"));
+        stops.swap_remove(at);
+    }
 }
 
 // ---- Tab accepts the suggested next message (#66) ----
@@ -6216,11 +6284,168 @@ fn the_header_counts_working_cards_in_their_visible_columns() {
             "Show balance in the header" | "Scan gift card QR code" | "Checkout accepts gift cards"
         )
     });
-    let summary = crate::status::summary(&crate::status::of_project(project));
-    assert!(
-        summary.starts_with("1 working · 2 waiting for review"),
-        "{summary}"
+    let all: Vec<usize> = (0..project.repos.len()).collect();
+    let of_kind = |kind: model::Kind| -> usize {
+        crate::stage::counts(project, &all)
+            .into_iter()
+            .filter(|&(id, _)| project.column(id).is_some_and(|c| c.kind == kind))
+            .map(|(_, many)| many)
+            .sum()
+    };
+    // Testing is building; opening a pull request and watching its checks
+    // are checking, whatever the worker is doing.
+    assert_eq!(
+        (
+            of_kind(model::Kind::Working),
+            of_kind(model::Kind::InReview)
+        ),
+        (1, 2)
     );
+}
+
+#[test]
+fn summary_jumps_to_the_last_column_even_when_collapsed_or_without_a_map() {
+    for map in [false, true] {
+        for folded in [false, true] {
+            let mut app = board_app(4, false);
+            app.state.show_map = map;
+            app.state.board_zoom = 1.5;
+            let last = &mut app.state.projects[0].columns[3];
+            last.name = "Release".into();
+            last.folded = Some(folded);
+            let size = iced::Size::new(1200.0, 800.0);
+            interact_sized(&mut app, size, |screen| {
+                screen.click("Release").expect("last summary chip");
+            });
+            assert!(app.board_max_x.get() > 100.0);
+            // The map has extra scrollable space after the last column.
+            let slack = if map { crate::SLACK.0 } else { 0.0 };
+            assert!(
+                app.board_x() >= app.board_max_x.get() - slack - 30.0,
+                "map {map}, folded {folded}: {} of {}",
+                app.board_x(),
+                app.board_max_x.get()
+            );
+        }
+    }
+}
+
+/// Every text on screen, with where it is.
+fn texts_at(app: &App, size: iced::Size) -> Vec<(String, iced::Rectangle)> {
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    let mut all = Vec::new();
+    let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+        if let Candidate::Text {
+            content, bounds, ..
+        } = c
+        {
+            all.push((content.to_owned(), bounds));
+        }
+        None
+    });
+    all
+}
+
+/// The whole numbers on the same line right of `of`, nearest first.
+fn numbers_right_of(texts: &[(String, iced::Rectangle)], of: iced::Rectangle) -> Vec<usize> {
+    let mut found: Vec<(f32, usize)> = texts
+        .iter()
+        .filter(|(_, at)| at.x >= of.x + of.width && (at.center_y() - of.center_y()).abs() < 12.0)
+        .filter_map(|(words, at)| Some((at.x, words.parse().ok()?)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, n)| n).collect()
+}
+
+/// The number next to each text that reads `name`, top to bottom.
+fn counts_by(texts: &[(String, iced::Rectangle)], name: &str) -> Vec<usize> {
+    let mut found: Vec<(f32, f32, usize)> = texts
+        .iter()
+        .filter(|(words, _)| words == name)
+        .filter_map(|(_, at)| Some((at.y, at.x, *numbers_right_of(texts, *at).first()?)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    found.into_iter().map(|(.., n)| n).collect()
+}
+
+// #455: the board is summed up once. Each number on screen for a column, in
+// the summary row, in its headers and in the sidebar, is the number of cards
+// in that column, from `stage::counts`.
+#[test]
+fn every_count_on_the_board_is_the_cards_in_its_column() {
+    let mut app = demo_app();
+    let project = app.state.projects[0].clone();
+    let all: Vec<usize> = (0..project.repos.len()).collect();
+    let shown: Vec<&model::BoardColumn> = project
+        .columns
+        .iter()
+        .filter(|c| project.shows(c))
+        .collect();
+    let cards = |column: &model::BoardColumn| crate::stage::in_column(&project, &all, column.id);
+    // Every repo on one board: a header counts what its chip counts.
+    app.state.show_map = false;
+    let texts = texts_at(&app, iced::Size::new(2400.0, 1200.0));
+    for &column in &shown {
+        let cards = cards(column);
+        assert_eq!(
+            counts_by(&texts, &column.name),
+            [cards, cards],
+            "{}",
+            column.name
+        );
+    }
+    // The old summaries are gone: no sentence, no second set of numbers.
+    for gone in [
+        "ready to ship",
+        "need you",
+        "with a problem",
+        "Done today",
+        "Last check",
+    ] {
+        let found: Vec<&String> = texts
+            .iter()
+            .map(|(w, _)| w)
+            .filter(|w| w.contains(gone))
+            .collect();
+        assert!(found.is_empty(), "{gone}: {found:?}");
+    }
+    // The sidebar's red badges count the same cards as "Your call".
+    let sidebar = |name: &str| -> Vec<usize> {
+        texts
+            .iter()
+            .filter(|(words, at)| words == name && at.x < app.state.sidebar)
+            .flat_map(|(_, at)| numbers_right_of(&texts, *at))
+            .collect()
+    };
+    let asks = crate::stage::your_call(&project, &all);
+    assert!(asks > 0);
+    assert_eq!(sidebar(&project.name), [asks]);
+    for (place, repo) in project.repos.iter().enumerate() {
+        let (asks, open) = crate::ui::sidebar_counts(&project, Some(place));
+        assert_eq!(asks, crate::stage::your_call(&project, &[place]));
+        let badges = if asks > 0 {
+            vec![asks, open]
+        } else {
+            vec![open]
+        };
+        assert_eq!(sidebar(&repo.name), badges, "{}", repo.name);
+    }
+
+    // With the map, each repo has its own board: the chip on top counts
+    // them all, and the headers of the boards add up to it.
+    app.state.show_map = true;
+    let texts = texts_at(&app, iced::Size::new(4200.0, 1400.0));
+    for &column in &shown {
+        let numbers = counts_by(&texts, &column.name);
+        assert_eq!(numbers.len(), 1 + all.len(), "{}: {numbers:?}", column.name);
+        assert_eq!(numbers[0], cards(column), "{}", column.name);
+        assert_eq!(
+            numbers[1..].iter().sum::<usize>(),
+            cards(column),
+            "{}",
+            column.name
+        );
+    }
 }
 
 /// Every plain text on screen, in a window the size of the UX review's.

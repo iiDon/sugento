@@ -3,7 +3,7 @@
 //! column that stage belongs in. Only real events move a card: nothing here
 //! is timed or made up.
 
-use crate::model::{Card, Kind, PrInfo};
+use crate::model::{Card, Kind, PrInfo, Project};
 use crate::review::Verdict;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -199,6 +199,50 @@ pub fn checks(card: &Card) -> Option<String> {
     open(card)
         .filter(|pr| pr.checks_total > 0)
         .map(|pr| format!("{}/{}", pr.checks_passed, pr.checks_total))
+}
+
+/// The number of cards of these repos in each column, in board order. A card
+/// counts in the column it is drawn in (`Project::column_for`, which follows
+/// its stage); archived cards are not drawn, so they do not count.
+///
+/// Every number on the board that counts cards comes from here: the summary
+/// row, the column headers, the collapsed strips and the red sidebar badge.
+pub fn counts(project: &Project, repos: &[usize]) -> Vec<(u64, usize)> {
+    let mut counts: Vec<(u64, usize)> = project.columns.iter().map(|c| (c.id, 0)).collect();
+    for card in &project.cards {
+        if !repos.contains(&card.repo) || card.is_archived() {
+            continue;
+        }
+        let Some(column) = project.column_for(card) else {
+            continue;
+        };
+        if let Some((_, many)) = counts.iter_mut().find(|(id, _)| *id == column.id) {
+            *many += 1;
+        }
+    }
+    counts
+}
+
+/// The cards of these repos in one column.
+pub fn in_column(project: &Project, repos: &[usize], column: u64) -> usize {
+    counts(project, repos)
+        .into_iter()
+        .find_map(|(id, many)| (id == column).then_some(many))
+        .unwrap_or(0)
+}
+
+/// The cards of these repos that wait for the user: those in the "Your call"
+/// columns. The same number as those columns show.
+pub fn your_call(project: &Project, repos: &[usize]) -> usize {
+    counts(project, repos)
+        .into_iter()
+        .filter(|(id, _)| {
+            project
+                .column(*id)
+                .is_some_and(|c| c.kind == Kind::NeedsYou)
+        })
+        .map(|(_, many)| many)
+        .sum()
 }
 
 #[cfg(test)]

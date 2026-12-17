@@ -1,5 +1,5 @@
-//! What the board draws around its columns: collapsed strips, the row of
-//! column chips, the edge arrows and the "Needs you" marker.
+//! What the board draws around its columns: collapsed strips, the summary row
+//! of column chips, the edge arrows and the "Your call" marker.
 
 use std::time::Instant;
 
@@ -8,6 +8,10 @@ use iced::widget::{canvas, column, float, row, space};
 
 use super::*;
 use crate::board::{self, Span};
+
+/// The height of the summary row above the boards. It is always there, so the
+/// boards are laid out in what is left.
+pub(super) const SUMMARY_H: f32 = CONTROL_H + 2.0 * sp::S4;
 
 /// A column as it is drawn.
 pub(super) struct Lane<'a> {
@@ -260,17 +264,6 @@ pub(super) fn strip<'a>(lane: &Lane<'a>, cards: usize, flash: f32) -> El<'a> {
     hover(strip, format!("{}: {}", column.name, column.meaning))
 }
 
-/// The number of cards of these repos in a column.
-fn cards_in(project: &Project, repos: &[usize], column: u64) -> usize {
-    project
-        .cards
-        .iter()
-        .filter(|c| {
-            repos.contains(&c.repo) && project.column_for(c).is_some_and(|l| l.id == column)
-        })
-        .count()
-}
-
 /// Where each column lies on each board, in the pixels of the scrolled area.
 /// `origins` is where the first column of each board starts.
 pub(super) fn spans(lanes: &[Lane<'_>], origins: &[f32]) -> Vec<Span> {
@@ -286,41 +279,55 @@ pub(super) fn spans(lanes: &[Lane<'_>], origins: &[f32]) -> Vec<Span> {
         .collect()
 }
 
-/// The columns that wait for the user: those that hold cards, or all of them
-/// when none does.
-fn asking(project: &Project, repos: &[usize], lanes: &[Lane<'_>]) -> Vec<u64> {
-    let mut asking: Vec<u64> = lanes
-        .iter()
-        .filter(|l| !l.closing && l.column.kind == crate::model::Kind::NeedsYou)
-        .map(|l| l.column.id)
-        .collect();
-    if asking.iter().any(|&id| cards_in(project, repos, id) > 0) {
-        asking.retain(|&id| cards_in(project, repos, id) > 0);
+/// With the map, each repo has a copy of each column, in board order.
+/// A visible empty copy must not hide the marker or attract a jump to cards
+/// on another board. An empty column can still be visited on any board.
+fn targets(
+    project: &Project,
+    repos: &[usize],
+    spans: &[Span],
+    map: bool,
+    total: &[(u64, usize)],
+) -> Vec<Span> {
+    if !map || repos.len() <= 1 || spans.is_empty() {
+        return spans.to_vec();
     }
-    asking
+    let mut targets = Vec::new();
+    for (&repo, board) in repos.iter().zip(spans.chunks(spans.len() / repos.len())) {
+        let here = crate::stage::counts(project, &[repo]);
+        targets.extend(board.iter().copied().filter(|s| {
+            total.contains(&(s.id, 0)) || here.iter().any(|&(id, n)| id == s.id && n > 0)
+        }));
+    }
+    targets
 }
 
-/// A chip for each column: name and count. The ones in the window are lit; a
-/// click jumps to one.
+/// The board's one summary: a chip for each column with its name and its
+/// number of cards, from `stage::counts`, the same number its header shows.
+/// The ones in the window are lit; a click jumps to one. After them, what the
+/// last scheduled check saw.
 fn chips<'a>(
     app: &'a App,
-    project: &'a Project,
-    repos: &[usize],
+    counts: &[(u64, usize)],
     lanes: &[Lane<'a>],
     spans: &[Span],
+    targets: &[Span],
     width: f32,
 ) -> El<'a> {
     let view = app.board_x();
-    let mut row = Row::new().spacing(sp::S6);
+    let mut row = Row::new().spacing(sp::S6).align_y(Center);
     for lane in lanes.iter().filter(|l| !l.closing) {
         let column = lane.column;
-        let mine: Vec<Span> = spans
+        let mine: Vec<Span> = targets
             .iter()
             .filter(|s| s.id == column.id)
             .copied()
             .collect();
         let seen = mine.iter().any(|&s| board::in_view(s, view, width));
-        let count = cards_in(project, repos, column.id);
+        let count = counts
+            .iter()
+            .find_map(|&(id, many)| (id == column.id).then_some(many))
+            .unwrap_or(0);
         let tint = column_color(column.kind);
         let chip = button(
             row![
@@ -347,9 +354,32 @@ fn chips<'a>(
             chip.on_press_maybe(nearest.map(|&s| Message::JumpTo(board::jump(spans, s, width)))),
         );
     }
-    container(row.wrap())
+    if let Some(line) = app.state.current.and_then(|pi| app.watch.line(pi)) {
+        row = row.push(
+            container(
+                text(line)
+                    .size(text_size::CAPTION)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([0.0, sp::S10]),
+        );
+    }
+    // Keep every count reachable even if the names exceed the window width.
+    let summary = scrollable(row)
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new()
+                .width(sp::S4)
+                .scroller_width(sp::S4)
+                .spacing(sp::S4),
+        ))
+        .width(Fill);
+    container(summary)
         .width(Fill)
-        .padding([sp::S6, PAD])
+        .height(SUMMARY_H)
+        .padding([0.0, PAD])
+        .align_y(Center)
+        .clip(true)
         .into()
 }
 
@@ -381,9 +411,9 @@ fn arrow<'a>(left: bool, to: f32) -> El<'a> {
         .into()
 }
 
-/// Around the scrolling boards: the chips on top when not everything fits,
-/// arrows at the edges that hide columns, and a red marker while the column
-/// that waits for the user is out of sight.
+/// Around the scrolling boards: the summary chips on top, arrows at the edges
+/// that hide columns, and a red marker while the column that waits for the
+/// user is out of sight.
 pub(super) fn around<'a>(
     app: &'a App,
     project: &'a Project,
@@ -396,21 +426,21 @@ pub(super) fn around<'a>(
     let view = app.board_x();
     let (left, right) = board::hidden(&spans, view, width);
     app.edges.set((left, right));
-    let folded = lanes.iter().any(|l| l.folded);
-    let top: El<'a> = if left || right || folded {
-        chips(app, project, repos, lanes, &spans, width)
-    } else {
-        Space::new().height(0).into()
-    };
+    let counts = crate::stage::counts(project, repos);
+    let targets = targets(project, repos, &spans, app.state.show_map, &counts);
+    let top = chips(app, &counts, lanes, &spans, &targets, width);
     let covered = app.popup().is_some() || app.agent_popup().is_some();
-    let needs = call_counts(project, repos)[0];
-    let asking = asking(project, repos, lanes);
-    let wanted: Vec<Span> = spans
+    let wanted: Vec<Span> = targets
         .iter()
-        .filter(|s| asking.contains(&s.id))
+        .filter(|s| {
+            project
+                .column(s.id)
+                .is_some_and(|c| c.kind == crate::model::Kind::NeedsYou)
+                && !counts.contains(&(s.id, 0))
+        })
         .copied()
         .collect();
-    let away = board::out_of_view(&wanted, view, width).filter(|_| needs > 0);
+    let away = board::out_of_view(&wanted, view, width);
     let mut layers = stack![boards];
     if !covered && (left || right) {
         let side = |show: bool, is_left: bool| -> El<'a> {
@@ -431,10 +461,15 @@ pub(super) fn around<'a>(
         );
     }
     if let Some((to_left, span)) = away.filter(|_| !covered) {
+        let needs = crate::stage::in_column(project, repos, span.id);
+        // The name of the column it jumps to, as in its chip.
+        let name = project
+            .column(span.id)
+            .map_or("Your call", |column| column.name.as_str());
         let words = if to_left {
-            format!("\u{2190} Needs you ({needs})")
+            format!("\u{2190} {name} ({needs})")
         } else {
-            format!("Needs you ({needs}) \u{2192}")
+            format!("{name} ({needs}) \u{2192}")
         };
         let marker = button(text(words).size(text_size::LABEL).font(bold()))
             .padding(sp::BUTTON)
@@ -503,13 +538,39 @@ mod tests {
     fn the_marker_points_at_the_column_that_holds_the_cards() {
         let mut project = project();
         let repos = [project.cards[0].repo];
-        assert_eq!(cards_in(&project, &repos, 6), 1);
-        assert_eq!(cards_in(&project, &repos, 3), 0);
-        assert_eq!(cards_in(&project, &[], 6), 0);
-        assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [6]);
-        // Without cards, any column for questions will do.
+        assert_eq!(crate::stage::in_column(&project, &repos, 6), 1);
+        assert_eq!(crate::stage::in_column(&project, &repos, 3), 0);
+        assert_eq!(crate::stage::in_column(&project, &[], 6), 0);
+        let spans = spans(&lanes(&project.columns), &[0.0, 2000.0]);
+        let both = [(repos[0] + 1) % project.repos.len(), repos[0]];
+        let counts = crate::stage::counts(&project, &both);
+        let found = targets(&project, &both, &spans, true, &counts);
+        let copies: Vec<_> = found.iter().filter(|s| s.id == 6).collect();
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].left >= 2000.0);
+        // Without cards, either copy will do.
         project.cards.clear();
-        assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [3, 6]);
+        let counts = crate::stage::counts(&project, &both);
+        assert_eq!(targets(&project, &both, &spans, true, &counts), spans);
+    }
+
+    #[test]
+    fn a_move_counts_once_and_archiving_removes_the_card() {
+        let mut project = project();
+        let repo = project.cards[0].repo;
+        let occupied = |project: &Project| {
+            crate::stage::counts(project, &[repo])
+                .into_iter()
+                .filter(|&(_, n)| n > 0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(occupied(&project), [(6, 1)]);
+        project.cards[0].marks.placed = None;
+        assert_eq!(occupied(&project), [(3, 1)]);
+        project.cards[0].merged = true;
+        project.cards[0].kind = Kind::Shipped;
+        project.cards[0].marks.archived = true;
+        assert!(occupied(&project).is_empty());
     }
 
     #[test]

@@ -278,8 +278,8 @@ impl State {
     }
 
     /// Does the user have to answer?
-    /// This is the rule of the needs-you column too, so the header and the
-    /// column counts cannot disagree.
+    /// The board counts cards separately, since leads have no card and a
+    /// card can be placed in a custom column.
     pub fn needs_you(&self) -> bool {
         self.kind() == Kind::NeedsYou
     }
@@ -363,55 +363,6 @@ fn span(secs: u64) -> String {
         60..3600 => format!("{}m", secs / 60),
         _ => format!("{}h", secs / 3600),
     }
-}
-
-/// Each count keeps its meaning so the UI can highlight just the alerts.
-pub fn summary_parts(states: &[State]) -> Vec<(String, Option<Attention>)> {
-    let count = |wanted: fn(&State) -> bool| states.iter().filter(|s| wanted(s)).count();
-    let parts = [
-        (
-            count(|s| matches!(s, State::Working { .. })),
-            "working",
-            None,
-        ),
-        (
-            count(|s| matches!(s, State::WaitingForReview | State::ChecksRunning { .. })),
-            "waiting for review",
-            None,
-        ),
-        (
-            count(|s| s.attention() == Some(Attention::Waiting)),
-            "waiting for an agent",
-            Some(Attention::Waiting),
-        ),
-        (
-            count(State::is_problem),
-            "with a problem",
-            Some(Attention::Problem),
-        ),
-    ];
-    let mut line: Vec<_> = parts
-        .into_iter()
-        .filter(|(many, _, _)| *many > 0)
-        .map(|(many, what, alert)| (format!("{many} {what}"), alert))
-        .collect();
-    line.push(match count(State::needs_you) {
-        // Alone on the line, it starts it.
-        0 if line.is_empty() => ("Nothing needs you".to_owned(), None),
-        0 => ("nothing needs you".to_owned(), None),
-        1 => ("1 needs you".to_owned(), Some(Attention::NeedsYou)),
-        many => (format!("{many} need you"), Some(Attention::NeedsYou)),
-    });
-    line
-}
-
-#[cfg(test)]
-pub fn summary(states: &[State]) -> String {
-    summary_parts(states)
-        .into_iter()
-        .map(|(words, _)| words)
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 /// The last entry that says why the agent stopped: its question, or a failure.
@@ -548,14 +499,9 @@ pub fn of_agent(project: &Project, agent: &Agent) -> State {
     derive(&agent_facts(project, agent, now()))
 }
 
-/// The status line counts working cards. Questions, waits and problems
-/// from the orchestrator and leads still belong in the summary.
-pub fn of_project(project: &Project) -> Vec<State> {
-    of_part(project, None)
-}
-
-/// How many wait for the user's answer, in the project or in one repo. Every
-/// number that says "needs you" comes from here.
+/// How many wait for the user's answer, in the project or in one repo:
+/// cards, leads and the orchestrator. The board does not show this number;
+/// it counts the cards in "Your call" (`stage::your_call`).
 pub fn needs_you_count(project: &Project, repo: Option<usize>) -> usize {
     of_part(project, repo)
         .iter()
@@ -563,7 +509,9 @@ pub fn needs_you_count(project: &Project, repo: Option<usize>) -> usize {
         .count()
 }
 
-/// `of_project`, or one repo's part of it, without the orchestrator.
+/// The states of the open cards, leads and orchestrator of the project, or
+/// of one repo without the orchestrator. A busy worker counts once, where
+/// its card is shown.
 fn of_part(project: &Project, repo: Option<usize>) -> Vec<State> {
     let cards = project
         .cards
@@ -1198,29 +1146,10 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_counts_what_matters() {
-        assert_eq!(summary(&[State::Idle]), "Nothing needs you");
-        let states = [
-            working("x", None),
-            State::WaitingForReview,
-            State::ChecksRunning {
-                passed: 0,
-                total: 1,
-            },
-            State::Paused { until: 1 },
-            failed("x"),
-        ];
-        assert_eq!(
-            summary(&states),
-            "1 working · 2 waiting for review · 2 with a problem · nothing needs you"
-        );
-        assert_eq!(
-            summary_parts(&states)
-                .into_iter()
-                .map(|(_, alert)| alert)
-                .collect::<Vec<_>>(),
-            [None, None, Some(Attention::Problem), None]
-        );
+    fn a_usage_limit_is_a_problem_with_its_retry_time() {
+        for state in [State::Paused { until: 1 }, failed("x")] {
+            assert!(state.is_problem(), "{state:?}");
+        }
         assert_eq!(
             State::Paused { until: 3600 + 300 }.text(3600),
             "Problem: usage limit, retrying at 02:05"
@@ -1601,13 +1530,10 @@ mod tests {
         let card = &project.cards[index];
         assert_ne!(card.kind, Kind::NeedsYou);
         assert!(card.label.contains("merge conflict"));
-        let header = summary(&of_project(&project));
-        assert!(header.contains("with a problem"), "{header}");
-        assert!(
-            !project.cards.iter().any(|c| c.kind == Kind::NeedsYou),
-            "{header}"
-        );
-        assert!(header.ends_with("nothing needs you"), "{header}");
+        assert!(of_card(&project, card).is_problem());
+        assert!(!project.cards.iter().any(|c| c.kind == Kind::NeedsYou));
+        let all: Vec<usize> = (0..project.repos.len()).collect();
+        assert_eq!(crate::stage::your_call(&project, &all), 0);
         // A closed pull request is the same.
         project.cards[index].pr.as_mut().unwrap().state = "CLOSED".into();
         project.refresh_cards();
@@ -1632,7 +1558,8 @@ mod tests {
             .count();
         assert!(in_column >= 1);
         assert!(needs_you_count(&project, None) >= in_column);
-        assert!(!summary(&of_project(&project)).contains("nothing needs you"));
+        let all: Vec<usize> = (0..project.repos.len()).collect();
+        assert!(crate::stage::your_call(&project, &all) >= in_column);
     }
 
     // #369: a merged card ships at once, though its worker is kept.
@@ -1689,7 +1616,6 @@ mod tests {
             .map(|repo| needs_you_count(&project, Some(repo)))
             .sum();
         assert_eq!((all, repos), (3, 2));
-        assert!(summary(&of_project(&project)).ends_with("3 need you"));
     }
 
     // An old card flagged `needs_user` is one of the three, by what is known.

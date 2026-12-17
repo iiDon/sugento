@@ -1,29 +1,27 @@
-//! The status strip above the chat: five counters and one chip per active
-//! task. Everything in it comes from `status`, so nothing is written by an
-//! agent and it costs no tokens.
+//! The status strip above the chat: one chip per active task. Everything in
+//! it comes from `status`, so nothing is written by an agent and it costs no
+//! tokens. It has no counters: the board's summary row counts the cards
+//! (#455), and a second set of numbers here only disagreed with it.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::focus::button;
 use iced::widget::{Row, column, container, scrollable, text, tooltip};
-use iced::{Background, Border, Center, Color, Fill};
+use iced::{Background, Border, Color, Fill};
 
 use super::{El, cut_title, offset};
-use crate::model::{Card, Project, now};
+use crate::model::{Card, Project};
 use crate::status::{self, State};
-use crate::style::{BLUE, CARD, GREEN, LINE, MUTED, ORANGE, RED, TEXT, VIOLET, bold, panel};
+use crate::style::{BLUE, CARD, GREEN, LINE, ORANGE, RED, TEXT, VIOLET, bold, panel};
 use crate::{App, Message};
-
-/// The room one counter takes; in a narrow pane they wrap to a second line.
-const COUNTER_WIDE: f32 = 66.0;
 
 /// How long a chip lights up after its state changed.
 const PULSE: Duration = Duration::from_millis(900);
 /// The chips take at most this height; more of them scroll.
 const CHIPS_HIGH: f32 = 90.0;
 
-/// The counter a task belongs to, most urgent first.
+/// The group a task belongs to, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     NeedsYou,
@@ -79,12 +77,6 @@ fn card_group(project: &Project, card: &Card) -> Option<(Group, State)> {
     group(&state).map(|group| (group, state))
 }
 
-/// The local midnight that began the day of `at`, in Unix seconds.
-fn day_start(at: u64, offset: i64) -> u64 {
-    let local = at as i64 + offset;
-    (local - local.rem_euclid(86_400) - offset).max(0) as u64
-}
-
 struct Chip {
     card: u64,
     group: Group,
@@ -93,35 +85,15 @@ struct Chip {
 }
 
 struct Strip {
-    done_today: usize,
-    running: usize,
-    in_review: usize,
-    blocked: usize,
-    needs_you: usize,
     chips: Vec<Chip>,
 }
 
-fn read(project: &Project, today: u64, offset: i64) -> Strip {
-    let mut strip = Strip {
-        done_today: 0,
-        running: 0,
-        in_review: 0,
-        blocked: 0,
-        // The one number for this, which also counts the leads.
-        needs_you: status::needs_you_count(project, None),
-        chips: Vec::new(),
-    };
+fn read(project: &Project, offset: i64) -> Strip {
+    let mut strip = Strip { chips: Vec::new() };
     for card in &project.cards {
         let Some((group, state)) = card_group(project, card) else {
             continue;
         };
-        match group {
-            Group::Done => strip.done_today += usize::from(card.updated >= today),
-            Group::Running => strip.running += 1,
-            Group::InReview => strip.in_review += 1,
-            Group::Blocked => strip.blocked += 1,
-            Group::NeedsYou => {}
-        }
         // A chip is for a task that still goes on: one that is ready to
         // merge does, a merged or otherwise finished one does not.
         if card.merged || state == (State::Done { ready: false }) {
@@ -173,9 +145,7 @@ impl Watch {
     fn look(&mut self, projects: &[Project], current: Option<usize>) {
         self.stale = false;
         let offset = offset();
-        let today = day_start(now(), offset);
-        self.built =
-            current.and_then(|place| Some((place, read(projects.get(place)?, today, offset))));
+        self.built = current.and_then(|place| Some((place, read(projects.get(place)?, offset))));
         let mut next = HashMap::with_capacity(self.cards.len());
         for (place, project) in projects.iter().enumerate() {
             for card in &project.cards {
@@ -202,7 +172,6 @@ impl Watch {
         if *built != place {
             return None;
         }
-        // Merged cards still count towards Done today but have no chip.
         let now = Instant::now();
         strip
             .chips
@@ -232,21 +201,6 @@ fn glow(lit: Option<Instant>, live: bool) -> f32 {
     } else {
         (part * std::f32::consts::PI).sin()
     }
-}
-
-fn counter<'a>(many: usize, label: &'a str, color: Color) -> El<'a> {
-    let tint = if many > 0 { color } else { MUTED };
-    column![
-        text(many.to_string()).size(20).font(bold()).color(tint),
-        text(label)
-            .size(11)
-            .color(MUTED)
-            .wrapping(text::Wrapping::None),
-    ]
-    .spacing(1)
-    .width(COUNTER_WIDE)
-    .align_x(Center)
-    .into()
 }
 
 fn chip(chip: &Chip, lit: Option<Instant>, live: bool) -> El<'_> {
@@ -286,39 +240,32 @@ fn chip(chip: &Chip, lit: Option<Instant>, live: bool) -> El<'_> {
 
 pub fn view(app: &App) -> El<'_> {
     let place = app.state.current.unwrap_or_default();
-    let all = match &app.strip.built {
-        Some((built, strip)) if *built == place => draw(&app.strip, place, strip, app.live()),
-        // Another project was just opened: the next tick builds it.
+    match &app.strip.built {
+        Some((built, strip)) if *built == place && !strip.chips.is_empty() => {
+            container(draw(&app.strip, place, strip, app.live()))
+                .width(Fill)
+                .padding([8, 14])
+                .into()
+        }
+        // Nothing runs, or another project was just opened and the next
+        // tick builds it.
         _ => column![].into(),
-    };
-    container(all).width(Fill).padding([8, 14]).into()
+    }
 }
 
 /// Only animated chips need their own frames.
 fn draw<'a>(watch: &'a Watch, place: usize, strip: &'a Strip, live: bool) -> El<'a> {
-    let counters = Row::new()
-        .push(counter(strip.done_today, "Done today", GREEN))
-        .push(counter(strip.running, "Running", BLUE))
-        .push(counter(strip.in_review, "In review", VIOLET))
-        .push(counter(strip.blocked, "Blocked", ORANGE))
-        .push(counter(strip.needs_you, "Needs you", RED))
-        .wrap()
-        .vertical_spacing(6);
-    let mut all = column![counters].spacing(8);
-    if !strip.chips.is_empty() {
-        let chips = Row::with_children(
-            strip
-                .chips
-                .iter()
-                .map(|one| chip(one, watch.lit((place, one.card)), live)),
-        )
-        .spacing(5)
-        .wrap()
-        .vertical_spacing(5);
-        all = all.push(container(scrollable(chips).width(Fill)).max_height(CHIPS_HIGH));
-    }
-    let ends = watch.glow_ends(place).filter(|_| live);
-    crate::ambient::glide(all, ends)
+    let chips = Row::with_children(
+        strip
+            .chips
+            .iter()
+            .map(|one| chip(one, watch.lit((place, one.card)), live)),
+    )
+    .spacing(5)
+    .wrap()
+    .vertical_spacing(5);
+    let chips = container(scrollable(chips).width(Fill)).max_height(CHIPS_HIGH);
+    crate::ambient::glide(chips, watch.glow_ends(place).filter(|_| live))
 }
 
 #[cfg(test)]
@@ -362,18 +309,12 @@ mod tests {
         }
     }
 
-    fn numbers(strip: &Strip) -> [usize; 5] {
-        [
-            strip.done_today,
-            strip.running,
-            strip.in_review,
-            strip.blocked,
-            strip.needs_you,
-        ]
+    fn groups(strip: &Strip) -> Vec<Group> {
+        strip.chips.iter().map(|c| c.group).collect()
     }
 
     #[test]
-    fn the_counters_and_chips_come_from_the_board() {
+    fn the_chips_come_from_the_board() {
         let mut project = quiet();
         let [running, review, asking, merged] = [0, 1, 2, 3].map(|at| project.cards[at].id);
         let worker = |project: &Project, at: usize| project.cards[at].worker;
@@ -386,14 +327,15 @@ mod tests {
         crate::question::ask(agent, id, "Which one?", Vec::new());
         project.cards[3].merged = true;
 
-        let strip = read(&project, 1000, 0);
-        assert_eq!(numbers(&strip), [1, 1, 1, 0, 1]);
+        let strip = read(&project, 0);
         // Most urgent first; the merged task has no chip.
         let chips: Vec<u64> = strip.chips.iter().map(|c| c.card).collect();
         assert_eq!(chips, [asking, review, running]);
         assert!(!chips.contains(&merged));
-        // It was merged before today.
-        assert_eq!(read(&project, 1001, 0).done_today, 0);
+        assert_eq!(
+            groups(&strip),
+            [Group::NeedsYou, Group::InReview, Group::Running]
+        );
     }
 
     #[test]
@@ -402,12 +344,12 @@ mod tests {
         for card in &mut project.cards {
             card.closed = true;
         }
-        assert_eq!(numbers(&read(&project, 0, 0)), [0; 5]);
+        assert!(read(&project, 0).chips.is_empty());
         project.cards[0].closed = false;
         let id = project.cards[0].worker;
         project.agent_mut(id).unwrap().error = "No network.".into();
-        let strip = read(&project, 0, 0);
-        assert_eq!(numbers(&strip), [0, 0, 0, 1, 0]);
+        let strip = read(&project, 0);
+        assert_eq!(groups(&strip), [Group::Blocked]);
         assert!(strip.chips[0].about.ends_with("Problem: No network."));
     }
 
@@ -420,10 +362,7 @@ mod tests {
         let id = project.cards[0].worker;
         project.agent_mut(id).unwrap().stopped_by_user = true;
         let empty = |project: &Project| {
-            let strip = read(project, 0, 0);
-            // Only the counters of cards: "needs you" also counts leads.
-            assert_eq!(numbers(&strip)[..4], [0; 4]);
-            assert!(strip.chips.is_empty());
+            assert!(read(project, 0).chips.is_empty());
         };
         empty(&project);
         project.agent_mut(id).unwrap().stopped_by_user = false;
@@ -491,12 +430,5 @@ mod tests {
         assert_eq!(glow(Some(now), false), 1.0);
         assert_eq!(glow(Some(now - PULSE / 2), false), 1.0);
         assert_eq!(glow(Some(now - PULSE), false), 0.0);
-    }
-
-    #[test]
-    fn today_starts_at_local_midnight() {
-        assert_eq!(day_start(90_000, 0), 86_400);
-        // Three hours ahead: the day began at 21:00 UTC.
-        assert_eq!(day_start(80_000, 3 * 3600), 86_400 - 3 * 3600);
     }
 }

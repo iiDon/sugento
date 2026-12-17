@@ -329,8 +329,8 @@ pub fn clear_quiet(agent: &mut Agent) {
 
 fn line(time: &str, found: usize) -> String {
     match found {
-        0 => format!("Last check {time}: all moving"),
-        n => format!("Last check {time}: {n} to act on"),
+        0 => format!("Checked {time} \u{b7} nothing stuck"),
+        n => format!("Checked {time} \u{b7} {n} to act on"),
     }
 }
 
@@ -1115,10 +1115,10 @@ mod tests {
     fn the_board_line_says_what_the_last_check_saw() {
         let mut watch = Watch::default();
         watch.write_line(0, "12:31");
-        assert_eq!(watch.line(0), Some("Last check 12:31: all moving"));
+        assert_eq!(watch.line(0), Some("Checked 12:31 · nothing stuck"));
         watch.wake((0, 1), &one("ask:2"), true, true);
         watch.write_line(0, "12:34");
-        assert_eq!(watch.line(0), Some("Last check 12:34: 1 to act on"));
+        assert_eq!(watch.line(0), Some("Checked 12:34 · 1 to act on"));
         assert_eq!(watch.line(1), None);
     }
 
@@ -1336,7 +1336,7 @@ mod tests {
 
         let _ = app.check(0, lead, Instant::now());
         assert!(app.turns.is_empty());
-        assert!(app.watch.line(0).unwrap().ends_with("all moving"));
+        assert!(app.watch.line(0).unwrap().ends_with("nothing stuck"));
 
         let mut busy = small();
         busy.max_running = 0;
