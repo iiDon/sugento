@@ -105,6 +105,8 @@ For scripts: `sugento --new-project <repo folder>` creates a project, `sugento -
 
 Experimental: with `SUGENTO_MCP=1`, Sugento runs its own MCP server on this computer and Claude Code and Codex agents get it as their only MCP server (not Gemini). A worker with full access also gets the servers of the repo's `.mcp.json`, after you approve the file in the sidebar; a changed file is asked about again. Project settings can limit workers to Sugento's server only. So far its tools are `whoami`, `send`, `report_done`, `check_mail`, `ask`, the card tools (`move_card`, `finish_card`, `reopen_card`), the team tools for team leads (`spawn`, `queue`, `request_review`, which asks the app to look at a card's pull request now; the app's own rules then decide, including Autopilot merge), the column tools (`set_columns`, `add_column`, `rename_column`, `move_column`, `remove_column`, `suggest_column`) and the step tools (`set_steps`, `update_step`), `add_repo` (orchestrator only), each only for the roles that may use that action; calls are logged in `mcp/calls.log` in Sugento's data folder.
 
+Outside access (Settings → App, off by default) lets your own tools on this computer, such as your Claude Code, use Sugento as an MCP server: `list_projects`, `list_cards`, `status`, `send_message` (to the orchestrator) and `answer_question`, and nothing else. It listens on 127.0.0.1 only, refuses requests from web pages, and needs its own token (separate from the agents' tokens), which Settings lets you copy and regenerate. For Claude Code: `claude mcp add --transport http sugento-app <address> --header "Authorization: Bearer <token>"`. Turning it off closes the port.
+
 ## How it works
 
 ```

@@ -771,6 +771,7 @@ pub enum Row {
     BoardZoom,
     Profile,
     Motion,
+    Outside,
 }
 
 /// The field that was saved last.
@@ -809,6 +810,7 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
         Message::BoardZoom(_) => Row::BoardZoom,
         Message::SetProfile(_) => Row::Profile,
         Message::ToggleMotion => Row::Motion,
+        Message::ToggleOutside => Row::Outside,
         _ => return None,
     };
     Some(Saved::Row(row))
@@ -1223,6 +1225,12 @@ pub enum Message {
     CancelCard(u64),
     /// An agent called a tool of the MCP server.
     Mcp(mcp::Call),
+    /// Turn outside access (#130) on or off.
+    ToggleOutside,
+    /// Make a new token for outside access; the old one stops working.
+    NewOutsideToken,
+    /// One of the user's own tools called outside access.
+    Outside(mcp::outside::Call),
 }
 
 /// Words quoted for the next message, with the chat they were quoted in.
@@ -1506,6 +1514,8 @@ pub struct App {
     born_later: Vec<model::BoardColumn>,
     /// The MCP server, when it is switched on (`SUGENTO_MCP=1`).
     mcp: Option<mcp::Server>,
+    /// Outside access (#130), while it is on. Dropping it closes the port.
+    outside: Option<mcp::outside::Running>,
     /// The last save did not reach the disk.
     save_failed: std::cell::Cell<bool>,
     /// Hashes of long files whose whole text is shown.
@@ -1663,6 +1673,7 @@ impl App {
             demo,
             born_later: Vec::new(),
             mcp: None,
+            outside: None,
             save_failed: Default::default(),
             mcp_asks: Default::default(),
             claude_asks: Default::default(),
@@ -1684,7 +1695,7 @@ impl App {
             }
         }
         // Before any turn starts, so each one gets its tools.
-        let serving = app.start_mcp();
+        let serving = Task::batch([app.start_mcp(), app.start_outside()]);
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
         // The demo runs no checks; show what the line looks like.
         if demo {
@@ -5112,6 +5123,17 @@ impl App {
                 self.poll_project(pi)
             }
             Message::Mcp(call) => self.on_call(call),
+            Message::ToggleOutside => {
+                self.state.outside_access = !self.state.outside_access;
+                self.save();
+                // Off: the port closes as the server is dropped.
+                self.start_outside()
+            }
+            Message::NewOutsideToken => {
+                self.new_outside_token();
+                Task::none()
+            }
+            Message::Outside(call) => self.on_outside(call),
             Message::Quit => {
                 let _ = EXIT_REASON.set("event loop ended: window close request");
                 store::log_exit("clean quit");
@@ -6024,8 +6046,8 @@ impl App {
                 }
                 self.editor = iced::widget::text_editor::Content::new();
                 // Told before the turn starts, which takes the notes.
-                if in_chief {
-                    self.tell_card(id, thread);
+                if in_chief && let Some(pi) = self.state.current {
+                    self.tell_card(pi, id, thread);
                 }
                 let task = self.answer_in(id, &text, in_chief.then_some(thread));
                 if in_chief {
@@ -6232,12 +6254,8 @@ impl App {
 
     /// In a card thread the orchestrator is told which card the message is
     /// about. Call before `answer`: the turn it starts takes the notes.
-    fn tell_card(&mut self, id: AgentId, thread: model::Thread) {
-        let Some(project) = self
-            .state
-            .current
-            .and_then(|at| self.state.projects.get_mut(at))
-        else {
+    fn tell_card(&mut self, pi: usize, id: AgentId, thread: model::Thread) {
+        let Some(project) = self.state.projects.get_mut(pi) else {
             return;
         };
         let model::Thread::Card(card) = thread else {
@@ -6260,12 +6278,8 @@ impl App {
 
     /// The message the user just wrote to the orchestrator belongs to the
     /// thread it was written in, and the answer will go there too.
-    fn file_message(&mut self, id: AgentId, thread: model::Thread) {
-        let Some(project) = self
-            .state
-            .current
-            .and_then(|at| self.state.projects.get_mut(at))
-        else {
+    fn file_message(&mut self, pi: usize, id: AgentId, thread: model::Thread) {
+        let Some(project) = self.state.projects.get_mut(pi) else {
             return;
         };
         let Some(agent) = project.agent_mut(id) else {
@@ -6288,6 +6302,12 @@ impl App {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
+        self.choose_at(pi, id, question, button)
+    }
+
+    /// `choose`, in the project at `pi`, which need not be the open one: a
+    /// question answered from another app (#130).
+    fn choose_at(&mut self, pi: usize, id: AgentId, question: u64, button: usize) -> Task<Message> {
         let Some(agent) = self.state.projects[pi].agent_mut(id) else {
             return Task::none();
         };
@@ -6335,8 +6355,8 @@ impl App {
             let what = format!("asked \"{asked}\", answered \"{}\"", choice.label);
             thread_brief::decide(&mut self.state.projects[pi], card, &what);
         }
-        self.tell_card(id, thread);
-        self.answer_in(id, &choice.reply, Some(thread))
+        self.tell_card(pi, id, thread);
+        self.answer_at(pi, id, &choice.reply, Some(thread))
     }
 
     /// Gives an agent a message from the user and lets it carry on.
@@ -6355,11 +6375,24 @@ impl App {
         let Some(pi) = self.state.current else {
             return Task::none();
         };
+        self.answer_at(pi, id, text, thread)
+    }
+
+    /// `answer_in`, in the project at `pi`, which need not be the open one:
+    /// a message from another app (#130).
+    fn answer_at(
+        &mut self,
+        pi: usize,
+        id: AgentId,
+        text: &str,
+        thread: Option<model::Thread>,
+    ) -> Task<Message> {
         let steered = self.state.projects[pi].agent(id).is_some_and(|a| a.busy);
         // A running live turn is not cut by a message: it waits as a held
         // message and goes out as the next turn on the same process when the
         // turn ends. "Send now" on the card (or `now` on a tell) cuts it.
-        if steered && self.has_live_turn(id) {
+        let live = self.turns.contains_key(&(pi, id)) && self.lives.contains_key(&(pi, id));
+        if steered && live {
             let thread = thread.unwrap_or(self.thread);
             if let Some(agent) = self.state.projects[pi].agent_mut(id) {
                 agent.queue(text.to_owned(), thread);
@@ -6372,7 +6405,7 @@ impl App {
         let steered = steered && self.interrupt_for_message(pi, id);
         self.deliver_user(pi, id, text);
         if let Some(thread) = thread {
-            self.file_message(id, thread);
+            self.file_message(pi, id, thread);
         }
         self.after_change_steering(pi, steered.then_some(id))
     }

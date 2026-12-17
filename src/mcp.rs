@@ -34,6 +34,7 @@ use crate::actions::Action;
 use crate::model::{AgentId, Project, Role};
 use crate::roles::{self, Caller, Verb};
 
+pub mod outside;
 pub(crate) mod private;
 pub mod project;
 
@@ -1198,7 +1199,7 @@ struct Request {
 }
 
 /// Reads one request. The error is the HTTP status to answer with.
-async fn read(stream: &mut TcpStream) -> Result<Request, u16> {
+async fn read(stream: &mut TcpStream, max_body: usize) -> Result<Request, u16> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -1236,7 +1237,7 @@ async fn read(stream: &mut TcpStream) -> Result<Request, u16> {
         Some(text) => text.parse::<usize>().map_err(|_| 400u16)?,
         None => 0,
     };
-    if length > MAX_BODY {
+    if length > max_body {
         return Err(413);
     }
     let mut body = data.split_off(head_end + 4);
@@ -1256,7 +1257,7 @@ async fn read(stream: &mut TcpStream) -> Result<Request, u16> {
 }
 
 async fn handle(mut stream: TcpStream, door: &Door, calls: mpsc::Sender<Call>, seen: u64) {
-    let (status, body) = match timeout(READ_LIMIT, read(&mut stream)).await {
+    let (status, body) = match timeout(READ_LIMIT, read(&mut stream, MAX_BODY)).await {
         Ok(Ok(request)) => answer(&request, door, calls, seen).await,
         Ok(Err(status)) => (status, None),
         Err(_) => (408, None),

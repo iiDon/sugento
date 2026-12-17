@@ -1,0 +1,856 @@
+//! Outside access (#130): a second MCP endpoint, for the user's own tools
+//! (their own Claude Code, later the phone app). Off unless the user turns it
+//! on in Settings → App.
+//!
+//! It is not the agents' server: it has its own port, its own token and its
+//! own short list of tools. The tools read the board and speak as the user:
+//! list projects and cards, read the status, message the orchestrator and
+//! answer a question. Nothing else: no files, no git, no settings.
+//!
+//! Anything on this computer can knock, so the door is strict:
+//! - it listens on 127.0.0.1 only, and drops a peer that is not loopback;
+//! - a request with a browser's marks (an `Origin` or `Sec-Fetch-*` header)
+//!   or with a `Host` that is not our own address is refused, so a web page
+//!   cannot reach it, also not by DNS rebinding;
+//! - the token is compared in constant time;
+//! - requests are small and limited per minute, and many wrong tokens lock
+//!   the door for a minute.
+//!
+//! The token is kept in a file only the user can read; it is never in the
+//! saved state, the log or a command line. Turning the switch off closes the
+//! port.
+
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use iced::Task;
+use iced::futures::channel::{mpsc, oneshot};
+use iced::futures::future::{Either, select};
+use iced::futures::{SinkExt, Stream};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+use super::{
+    ANSWER_LIMIT, NAME, PROTOCOL, READ_LIMIT, Request, Secret, failure, log, outcome, private, read,
+};
+use crate::model::{Project, Role, Thread};
+use crate::{digest, question, stage};
+
+/// A request is a few words; anything bigger is not one of ours.
+const MAX_BODY: usize = 64 * 1024;
+/// The longest message or answer, in characters.
+const MAX_TEXT: usize = 8000;
+/// Requests per minute, for all callers together.
+const PER_MINUTE: u32 = 120;
+/// Wrong tokens per minute before the door locks.
+const WRONG_PER_MINUTE: u32 = 10;
+/// How long a locked door stays locked.
+const LOCKED: Duration = Duration::from_secs(60);
+const MINUTE: Duration = Duration::from_secs(60);
+/// Connections served at once; more are dropped.
+const MAX_OPEN: usize = 8;
+/// The most cards `list_cards` gives.
+const MAX_CARDS: usize = 500;
+/// The token's file in the folder of outside access.
+const TOKEN: &str = "token";
+
+/// The tools other apps may call. Only these: no files, no git, no settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    ListProjects,
+    ListCards,
+    Status,
+    SendMessage,
+    AnswerQuestion,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 5] = [
+        Tool::ListProjects,
+        Tool::ListCards,
+        Tool::Status,
+        Tool::SendMessage,
+        Tool::AnswerQuestion,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::ListProjects => "list_projects",
+            Tool::ListCards => "list_cards",
+            Tool::Status => "status",
+            Tool::SendMessage => "send_message",
+            Tool::AnswerQuestion => "answer_question",
+        }
+    }
+
+    fn named(name: &str) -> Option<Tool> {
+        Tool::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    fn listing(self) -> Value {
+        let project = json!({
+            "type": ["integer", "string"],
+            "description": "The project's number from list_projects, or its name. Can be left out when there is only one project.",
+        });
+        let (about, properties, required): (&str, Value, &[&str]) = match self {
+            Tool::ListProjects => (
+                "Lists the projects in Sugento: number, name, repos and whether the orchestrator is working or waits for you.",
+                json!({}),
+                &[],
+            ),
+            Tool::ListCards => (
+                "Lists the cards (tasks) of a project: number, title, repo, column and whether it needs you.",
+                json!({"project": project}),
+                &[],
+            ),
+            Tool::Status => (
+                "The status of a project: how many cards are in each column, what needs you, the open questions (with their numbers) and who is working.",
+                json!({"project": project}),
+                &[],
+            ),
+            Tool::SendMessage => (
+                "Sends a message to the project's orchestrator, as if you typed it in Sugento's chat.",
+                json!({"project": project, "text": {"type": "string", "description": "The message."}}),
+                &["text"],
+            ),
+            Tool::AnswerQuestion => (
+                "Answers an open question an agent asked you. Get its number from `status`. When it offers options, answer with one of them.",
+                json!({
+                    "project": project,
+                    "question": {"type": "integer", "description": "The question's number from `status`."},
+                    "answer": {"type": "string", "description": "Your answer."},
+                }),
+                &["question", "answer"],
+            ),
+        };
+        json!({
+            "name": self.name(),
+            "description": about,
+            "inputSchema": {"type": "object", "properties": properties, "required": required},
+        })
+    }
+}
+
+// ------------------------------------------------------------------ token
+
+/// The folder of outside access, made if it is not there; only the user may
+/// enter it.
+fn make_folder(folder: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(folder)
+}
+
+/// Is it a token we made: 64 hex digits?
+fn well_formed(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The saved token, or a new one if there is none. Without a folder (the
+/// demo) the token lives only as long as the app.
+pub fn token(folder: Option<&Path>) -> io::Result<Secret> {
+    if let Some(folder) = folder
+        && let Ok(text) = std::fs::read_to_string(folder.join(TOKEN))
+        && well_formed(text.trim())
+    {
+        return Ok(Secret(text.trim().to_owned()));
+    }
+    new_token(folder)
+}
+
+/// A new token, saved in place of the old one.
+pub fn new_token(folder: Option<&Path>) -> io::Result<Secret> {
+    let token = Secret::random()?;
+    if let Some(folder) = folder {
+        make_folder(folder)?;
+        // Written whole beside the old one, then moved over it: a crash
+        // leaves the old token or the new one, never half of one.
+        let fresh = folder.join(format!("{TOKEN}.new"));
+        let _ = std::fs::remove_file(&fresh);
+        let mut file = private::create(&fresh)?;
+        std::io::Write::write_all(&mut file, token.0.as_bytes())?;
+        drop(file);
+        std::fs::rename(&fresh, folder.join(TOKEN))?;
+    }
+    Ok(token)
+}
+
+/// Are the two the same? Takes as long whatever the answer, so the time of
+/// a refusal tells nothing about the token. Both sides are hashed first, so
+/// neither does the length.
+fn same(given: &str, token: &str) -> bool {
+    let (a, b) = (
+        Sha256::digest(given.as_bytes()),
+        Sha256::digest(token.as_bytes()),
+    );
+    let differ = a
+        .iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(differ) == 0
+}
+
+/// Only this computer.
+fn loopback(peer: &SocketAddr) -> bool {
+    match peer {
+        SocketAddr::V4(v4) => v4.ip().is_loopback(),
+        SocketAddr::V6(v6) => {
+            v6.ip().is_loopback() || v6.ip().to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+// ------------------------------------------------------------------- door
+
+/// Counts the starts of the server, so a call of a server that was turned
+/// off is not carried out by the next one.
+static STARTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many requests came this minute, and whether the door is locked.
+struct Limits {
+    since: Instant,
+    requests: u32,
+    wrong: u32,
+    locked: Option<Instant>,
+}
+
+impl Limits {
+    fn new() -> Self {
+        Limits {
+            since: Instant::now(),
+            requests: 0,
+            wrong: 0,
+            locked: None,
+        }
+    }
+
+    /// May one more request in now?
+    fn admit(&mut self, now: Instant) -> bool {
+        if self.locked.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.locked = None;
+        if now.duration_since(self.since) >= MINUTE {
+            self.since = now;
+            self.requests = 0;
+            self.wrong = 0;
+        }
+        self.requests += 1;
+        self.requests <= PER_MINUTE
+    }
+
+    fn wrong(&mut self, now: Instant) {
+        self.wrong += 1;
+        if self.wrong >= WRONG_PER_MINUTE {
+            self.locked = Some(now + LOCKED);
+        }
+    }
+}
+
+struct Door {
+    port: u16,
+    start: u64,
+    token: Mutex<Secret>,
+    /// Where the log goes; none in the demo.
+    folder: Option<PathBuf>,
+    stop: Notify,
+    stopped: AtomicBool,
+    limits: Mutex<Limits>,
+    open: AtomicUsize,
+}
+
+impl Door {
+    fn log(&self, line: &str) {
+        if let Some(folder) = &self.folder {
+            log(folder, line);
+        }
+    }
+
+    fn limits(&self) -> MutexGuard<'_, Limits> {
+        self.limits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn token(&self) -> MutexGuard<'_, Secret> {
+        self.token.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Outside access while it is on. Dropping it closes the port.
+pub struct Running {
+    pub port: u16,
+    door: Arc<Door>,
+}
+
+impl Running {
+    /// Opens the port: `port` if it is free (the one the user's tools know),
+    /// else any. Serve the listener with `serve`.
+    pub fn bind(
+        port: u16,
+        token: Secret,
+        folder: Option<PathBuf>,
+    ) -> io::Result<(Running, TcpListener)> {
+        let wanted = (port != 0)
+            .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+            .flatten();
+        let listener = match wanted {
+            Some(listener) => listener,
+            None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        };
+        listener.set_nonblocking(true)?;
+        if let Some(folder) = &folder {
+            make_folder(folder)?;
+        }
+        let port = listener.local_addr()?.port();
+        let door = Door {
+            port,
+            start: STARTS.fetch_add(1, Ordering::SeqCst) + 1,
+            token: Mutex::new(token),
+            folder,
+            stop: Notify::new(),
+            stopped: AtomicBool::new(false),
+            limits: Mutex::new(Limits::new()),
+            open: AtomicUsize::new(0),
+        };
+        let running = Running {
+            port,
+            door: Arc::new(door),
+        };
+        Ok((running, listener))
+    }
+
+    /// Answers requests until this is dropped. Each tool call comes out as a
+    /// `Call`, for the app to answer.
+    pub fn serve(&self, listener: TcpListener) -> impl Stream<Item = Call> + Send + 'static {
+        let door = self.door.clone();
+        iced::stream::channel(32, async move |calls| accept(listener, door, calls).await)
+    }
+
+    /// What the user pastes into their tool.
+    pub fn address(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    /// The token's text, for the Copy button only.
+    pub fn token_text(&self) -> String {
+        self.door.token().0.clone()
+    }
+
+    /// From now on only `token` gets in.
+    pub fn set_token(&self, token: Secret) {
+        *self.door.token() = token;
+    }
+
+    fn log(&self, line: &str) {
+        self.door.log(line);
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.door.stopped.store(true, Ordering::SeqCst);
+        // Kept as a permit if the loop is not waiting yet.
+        self.door.stop.notify_one();
+    }
+}
+
+async fn accept(listener: TcpListener, door: Arc<Door>, calls: mpsc::Sender<Call>) {
+    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+        door.log("outside access did not start");
+        return;
+    };
+    loop {
+        if door.stopped.load(Ordering::SeqCst) {
+            // The listener is dropped here: the port is closed.
+            return;
+        }
+        let next = match select(pin!(door.stop.notified()), pin!(listener.accept())).await {
+            Either::Left(_) => return,
+            Either::Right((next, _)) => next,
+        };
+        let Ok((stream, peer)) = next else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        if !loopback(&peer) {
+            door.log("outside refused: not from this computer");
+            continue;
+        }
+        // A runaway client must not pile up tasks without end.
+        if door.open.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN {
+            door.open.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (door, calls) = (door.clone(), calls.clone());
+        tokio::spawn(async move {
+            handle(stream, &door, calls).await;
+            door.open.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+async fn handle(mut stream: TcpStream, door: &Door, calls: mpsc::Sender<Call>) {
+    let request = timeout(READ_LIMIT, read(&mut stream, MAX_BODY)).await;
+    // Read first, so the refusal reaches the caller instead of a reset.
+    let admitted = door.limits().admit(Instant::now());
+    let (status, body) = match request {
+        Ok(Ok(_)) if !admitted => (429, None),
+        Ok(Ok(request)) => answer(&request, door, calls).await,
+        Ok(Err(status)) => (status, None),
+        Err(_) => (408, None),
+    };
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        429 => "Too Many Requests",
+        _ => "Refused",
+    };
+    let extra = match status {
+        405 => "Allow: POST\r\n",
+        429 => "Retry-After: 60\r\n",
+        _ => "",
+    };
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let reply = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(reply.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Does the request look like it came from a web page? Browsers send these
+/// on every request a page makes; the user's tools do not.
+fn from_browser(request: &Request, port: u16) -> bool {
+    let own = |value: &str| {
+        let host = value.strip_prefix("http://");
+        host.is_some_and(|h| own_host(h, port))
+    };
+    let origin = request.headers.get("origin");
+    origin.is_some_and(|o| !own(o)) || request.headers.keys().any(|k| k.starts_with("sec-fetch-"))
+}
+
+/// Our own address, as the `Host` header names it. Any other name is a
+/// page that made its own name point here (DNS rebinding).
+fn own_host(host: &str, port: u16) -> bool {
+    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+/// Checks who is asking and answers: the HTTP status and the JSON reply.
+async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u16, Option<Value>) {
+    let header = |name: &str| request.headers.get(name).map(String::as_str);
+    let host = header("host").is_some_and(|h| own_host(h, door.port));
+    if !host || from_browser(request, door.port) {
+        door.log("outside refused: foreign host or origin");
+        return (403, None);
+    }
+    if request.path != "/mcp" {
+        return (404, None);
+    }
+    let given = header("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let right = same(given, &door.token().0);
+    if !right {
+        door.limits().wrong(Instant::now());
+        door.log("outside refused: no valid token");
+        return (401, None);
+    }
+    if request.method != "POST" {
+        return (405, None);
+    }
+    let Ok(message) = serde_json::from_slice::<Value>(&request.body) else {
+        return (400, Some(failure(Value::Null, -32700, "Not valid JSON.")));
+    };
+    let Some(method) = message["method"].as_str() else {
+        return (
+            400,
+            Some(failure(Value::Null, -32600, "Not a single request.")),
+        );
+    };
+    // A notification wants no answer.
+    let Some(id) = message.get("id").cloned() else {
+        return (202, None);
+    };
+    let params = &message["params"];
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => {
+            let tools: Vec<Value> = Tool::ALL.into_iter().map(Tool::listing).collect();
+            Ok(json!({"tools": tools}))
+        }
+        "tools/call" => call(params, door.start, calls).await,
+        _ => Err((-32601, "Method not found.".to_owned())),
+    };
+    let reply = match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, why)) => failure(id, code, &why),
+    };
+    (200, Some(reply))
+}
+
+/// Hands a tool call to the app and waits for its answer.
+async fn call(
+    params: &Value,
+    start: u64,
+    mut calls: mpsc::Sender<Call>,
+) -> Result<Value, (i64, String)> {
+    let name = params["name"].as_str().unwrap_or_default();
+    let Some(tool) = Tool::named(name) else {
+        return Err((-32602, "There is no such tool.".to_owned()));
+    };
+    let arguments = match &params["arguments"] {
+        Value::Null => json!({}),
+        other => other.clone(),
+    };
+    if !arguments.is_object() {
+        return Ok(outcome(Err("`arguments` must be an object.".to_owned())));
+    }
+    let (call, answer) = Call::new(tool, arguments, start);
+    let busy = || Err("Sugento is busy. Nothing was done; call again.".to_owned());
+    let result = timeout(ANSWER_LIMIT, async {
+        calls.send(call).await.ok()?;
+        answer.await.ok()
+    });
+    Ok(outcome(result.await.ok().flatten().unwrap_or_else(busy)))
+}
+
+/// Where the answer to a call goes.
+type Reply = oneshot::Sender<Result<String, String>>;
+
+/// One tool call, on its way to the app.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub tool: Tool,
+    pub arguments: Value,
+    /// The start of the server that took it in.
+    start: u64,
+    reply: Arc<Mutex<Option<Reply>>>,
+}
+
+impl Call {
+    fn new(
+        tool: Tool,
+        arguments: Value,
+        start: u64,
+    ) -> (Self, oneshot::Receiver<Result<String, String>>) {
+        let (reply, answer) = oneshot::channel();
+        let call = Call {
+            tool,
+            arguments,
+            start,
+            reply: Arc::new(Mutex::new(Some(reply))),
+        };
+        (call, answer)
+    }
+
+    /// The way back, once. `None` when the caller stopped waiting.
+    fn take_reply(&self) -> Option<Reply> {
+        let mut reply = self.reply.lock().unwrap_or_else(PoisonError::into_inner);
+        reply.take().filter(|reply| !reply.is_canceled())
+    }
+}
+
+// ------------------------------------------------------------------ tools
+
+/// A text argument: there, not empty, not endless.
+fn words(arguments: &Value, key: &str) -> Result<String, String> {
+    let text = arguments[key].as_str().map(str::trim).unwrap_or_default();
+    if text.is_empty() {
+        return Err(format!("`{key}` is missing."));
+    }
+    if text.chars().count() > MAX_TEXT {
+        return Err(format!(
+            "`{key}` is too long: at most {MAX_TEXT} characters."
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+/// The project a call names: by its number, by its name, or the only one.
+fn project_of(projects: &[Project], arguments: &Value) -> Result<usize, String> {
+    let found = match &arguments["project"] {
+        Value::Null if projects.len() == 1 => Some(0),
+        Value::Null => {
+            return Err("Say which project: its number from `list_projects`.".to_owned());
+        }
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|key| projects.iter().position(|p| p.key == key)),
+        Value::String(name) => projects
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(name.trim())),
+        _ => None,
+    };
+    found.ok_or_else(|| "There is no such project; see `list_projects`.".to_owned())
+}
+
+fn role_name(role: &Role) -> &'static str {
+    match role {
+        Role::Chief => "orchestrator",
+        Role::Lead { .. } => "team lead",
+        Role::Worker { .. } => "worker",
+    }
+}
+
+fn list_projects(projects: &[Project]) -> Value {
+    let list: Vec<Value> = projects
+        .iter()
+        .map(|project| {
+            let chief = project.chief();
+            json!({
+                "project": project.key,
+                "name": project.name,
+                "repos": project.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
+                "orchestrator_working": chief.is_some_and(|a| a.busy),
+                "orchestrator_needs_you": chief.is_some_and(|a| a.needs_user),
+                "cards": project.cards.iter().filter(|c| !c.is_archived()).count(),
+            })
+        })
+        .collect();
+    json!({"projects": list})
+}
+
+fn list_cards(project: &Project) -> Value {
+    let cards: Vec<Value> = project
+        .cards
+        .iter()
+        .filter(|card| !card.is_archived())
+        .take(MAX_CARDS)
+        .map(|card| {
+            json!({
+                "card": card.id,
+                "title": card.title,
+                "repo": project.repos.get(card.repo).map(|r| &r.name),
+                "column": stage::shown(project, card).map(|c| &c.name),
+                "needs_you": card.needs_user,
+                "done": card.done,
+                "pull_request": card.pr.as_ref().map(|pr| pr.number),
+            })
+        })
+        .collect();
+    json!({"project": project.name, "cards": cards})
+}
+
+fn status(project: &Project) -> Value {
+    let repos: Vec<usize> = (0..project.repos.len()).collect();
+    let columns: Vec<Value> = stage::counts(project, &repos)
+        .into_iter()
+        .filter_map(|(id, count)| {
+            let column = project.columns.iter().find(|c| c.id == id)?;
+            Some(json!({"column": column.name, "cards": count}))
+        })
+        .collect();
+    let needs_you: Vec<String> = digest::attention(project, crate::model::now())
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    let questions: Vec<Value> = project
+        .agents
+        .iter()
+        .filter_map(|agent| {
+            let (entry, open) = question::pending(agent)?;
+            let text = question::text(entry);
+            let options: Vec<String> = question::choices(text, &open.options)
+                .into_iter()
+                .map(|choice| choice.label)
+                .collect();
+            Some(json!({
+                "question": open.id,
+                "from": agent.name,
+                "role": role_name(&agent.role),
+                "text": text,
+                "options": options,
+                // Making a repo is the user's own click in the app.
+                "answer_in_sugento": entry.repo_line.is_some(),
+            }))
+        })
+        .collect();
+    let working: Vec<&str> = project
+        .agents
+        .iter()
+        .filter(|agent| agent.busy)
+        .map(|agent| agent.name.as_str())
+        .collect();
+    json!({
+        "project": project.name,
+        "columns": columns,
+        "needs_you": needs_you,
+        "questions": questions,
+        "working": working,
+    })
+}
+
+type Done = (Result<String, String>, Task<crate::Message>);
+
+impl crate::App {
+    /// The folder of outside access: its token and its log. None in the demo,
+    /// which keeps nothing.
+    fn outside_folder(&self) -> Option<PathBuf> {
+        crate::store::folder()
+            .filter(|_| !self.demo)
+            .map(|folder| folder.join("outside"))
+    }
+
+    /// Starts outside access if it is on, and stops it if it is off.
+    pub(crate) fn start_outside(&mut self) -> Task<crate::Message> {
+        // The old one goes first: its port closes.
+        self.outside = None;
+        if !self.state.outside_access {
+            return Task::none();
+        }
+        let folder = self.outside_folder();
+        let started = token(folder.as_deref())
+            .and_then(|token| Running::bind(self.state.outside_port, token, folder));
+        match started {
+            Ok((running, listener)) => {
+                if self.state.outside_port != running.port {
+                    self.state.outside_port = running.port;
+                    self.save();
+                }
+                let serving = Task::run(running.serve(listener), crate::Message::Outside);
+                self.outside = Some(running);
+                serving
+            }
+            Err(error) => {
+                self.state.outside_access = false;
+                self.save();
+                self.notice = Some(format!("Outside access did not start: {error}"));
+                Task::none()
+            }
+        }
+    }
+
+    /// A new token; the old one stops working at once.
+    pub(crate) fn new_outside_token(&mut self) {
+        let folder = self.outside_folder();
+        let Some(running) = &self.outside else {
+            return;
+        };
+        self.notice = Some(match new_token(folder.as_deref()) {
+            Ok(token) => {
+                running.set_token(token);
+                "New token made. The old one no longer works: paste the new one into your tools."
+                    .to_owned()
+            }
+            Err(error) => format!("No new token was made: {error}"),
+        });
+    }
+
+    /// Carries out a call from another app and answers it.
+    pub(crate) fn on_outside(&mut self, call: Call) -> Task<crate::Message> {
+        let Some(reply) = call.take_reply() else {
+            return Task::none();
+        };
+        // Turned off (or off and on again) since the call came in.
+        let live = self
+            .outside
+            .as_ref()
+            .is_some_and(|running| running.door.start == call.start);
+        let (result, task) = if live {
+            self.carry_out_outside(&call)
+        } else {
+            let why = "Outside access is off, so nothing was done.";
+            (Err(why.to_owned()), Task::none())
+        };
+        if let Some(running) = &self.outside {
+            let how = if result.is_ok() { "ok" } else { "refused" };
+            running.log(&format!("outside {} {how}", call.tool.name()));
+        }
+        let _ = reply.send(result);
+        task
+    }
+
+    fn carry_out_outside(&mut self, call: &Call) -> Done {
+        let projects = &self.state.projects;
+        if call.tool == Tool::ListProjects {
+            return (Ok(list_projects(projects).to_string()), Task::none());
+        }
+        let pi = match project_of(projects, &call.arguments) {
+            Ok(pi) => pi,
+            Err(why) => return (Err(why), Task::none()),
+        };
+        let project = &projects[pi];
+        match call.tool {
+            Tool::ListProjects | Tool::ListCards => {
+                (Ok(list_cards(project).to_string()), Task::none())
+            }
+            Tool::Status => (Ok(status(project).to_string()), Task::none()),
+            Tool::SendMessage => self.outside_send(pi, &call.arguments),
+            Tool::AnswerQuestion => self.outside_answer(pi, &call.arguments),
+        }
+    }
+
+    /// A message to the orchestrator, as if the user typed it in its chat.
+    fn outside_send(&mut self, pi: usize, arguments: &Value) -> Done {
+        let text = match words(arguments, "text") {
+            Ok(text) => text,
+            Err(why) => return (Err(why), Task::none()),
+        };
+        let Some(chief) = self.state.projects[pi].chief().map(|a| a.id) else {
+            let why = "This project has no orchestrator yet.";
+            return (Err(why.to_owned()), Task::none());
+        };
+        let task = self.answer_at(pi, chief, &text, Some(Thread::General));
+        (Ok("Sent to the orchestrator.".to_owned()), task)
+    }
+
+    /// The user's answer to an open question, as if they pressed its button
+    /// or typed it.
+    fn outside_answer(&mut self, pi: usize, arguments: &Value) -> Done {
+        let refuse = |why: &str| (Err(why.to_owned()), Task::none());
+        let Some(number) = arguments["question"].as_u64() else {
+            return refuse("`question` must be the question's number from `status`.");
+        };
+        let answer = match words(arguments, "answer") {
+            Ok(answer) => answer,
+            Err(why) => return (Err(why), Task::none()),
+        };
+        let found = self.state.projects[pi].agents.iter().find_map(|agent| {
+            let (entry, open) = question::pending(agent)?;
+            let labels: Vec<String> = question::choices(question::text(entry), &open.options)
+                .into_iter()
+                .map(|choice| choice.label)
+                .collect();
+            (open.id == number).then(|| (agent.id, entry.repo_line.is_some(), labels, entry.thread))
+        });
+        let Some((agent, makes_repo, labels, thread)) = found else {
+            return refuse(
+                "No open question has that number. It may be answered already; see `status`.",
+            );
+        };
+        if makes_repo {
+            return refuse("This question asks to create a repo. Answer it in Sugento itself.");
+        }
+        if let Some(button) = labels
+            .iter()
+            .position(|label| label.eq_ignore_ascii_case(&answer))
+        {
+            let task = self.choose_at(pi, agent, number, button);
+            return (Ok(format!("Answered \"{}\".", labels[button])), task);
+        }
+        // A typed answer, as in the chat: it answers the open question too.
+        self.tell_card(pi, agent, thread);
+        let task = self.answer_at(pi, agent, &answer, Some(thread));
+        (Ok("Answered.".to_owned()), task)
+    }
+}
+
+#[cfg(test)]
+mod tests;
