@@ -10,7 +10,9 @@ The composer uses iced's stock text_editor. Its public API exposes logical
 positions but no way to override selection rectangles or the caret.
 Use shaped rows for caret placement and visible runs for highlights.
 Collapse horizontal selections using the direction of the selected run.
-Use visual neighbors for Left and Right in mixed rows. Keep cosmic-text's
+Use visual neighbors for Left and Right in mixed rows. Home and End
+follow the visual edges. With Shift they select to the logical bounds
+so a reversed run at the edge is included. Keep cosmic-text's
 grapheme stepping, shaping, hit testing and wrapping. Mark selected line
 breaks on the final wrapped row.
 

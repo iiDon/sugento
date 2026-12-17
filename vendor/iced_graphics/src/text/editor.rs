@@ -250,7 +250,7 @@ impl editor::Editor for Editor {
                     } else {
                         first.line_top
                     };
-                    for row in line.layout_opt().into_iter().flatten() {
+                    'rows: for row in line.layout_opt().into_iter().flatten() {
                         if row.glyphs.is_empty() {
                             point = Point::new(0.0, top);
                         }
@@ -265,8 +265,13 @@ impl editor::Editor for Editor {
                                     index == glyph.end
                                 }
                             };
-                            let score =
-                                (cursor.index.abs_diff(index), wrong_side);
+                            // A combining mark can share the base glyph's
+                            // byte range but have no advance of its own.
+                            let score = (
+                                cursor.index.abs_diff(index),
+                                wrong_side,
+                                glyph.w == 0.0,
+                            );
                             if best.is_none_or(|old| score < old) {
                                 best = Some(score);
                                 point = Point::new(
@@ -274,6 +279,9 @@ impl editor::Editor for Editor {
                                         .min(max_x),
                                     top,
                                 );
+                                if score == (0, false, false) {
+                                    break 'rows;
+                                }
                             }
                         }
                         top += row
@@ -339,11 +347,11 @@ impl editor::Editor for Editor {
                             | Motion::End
                             | Motion::DocumentStart
                             | Motion::DocumentEnd => {
-                                editor.action(
+                                move_cursor(
+                                    editor,
                                     font_system.raw(),
-                                    cosmic_text::Action::Motion(to_motion(
-                                        motion,
-                                    )),
+                                    motion,
+                                    false,
                                 );
                             }
                             // Other motions simply move the cursor to one end of the selection
@@ -379,29 +387,13 @@ impl editor::Editor for Editor {
                             }
                         }
                     } else {
-                        let motion = visual_motion(editor, motion);
-                        editor.action(
-                            font_system.raw(),
-                            cosmic_text::Action::Motion(motion),
-                        );
+                        move_cursor(editor, font_system.raw(), motion, false);
                     }
                 }
 
                 // Selection events
                 Action::Select(motion) => {
-                    let motion = visual_motion(editor, motion);
-                    let cursor = editor.cursor();
-
-                    if editor.selection_bounds().is_none() {
-                        editor.set_selection(cosmic_text::Selection::Normal(
-                            cursor,
-                        ));
-                    }
-
-                    editor.action(
-                        font_system.raw(),
-                        cosmic_text::Action::Motion(motion),
-                    );
+                    move_cursor(editor, font_system.raw(), motion, true);
 
                     // Deselect if selection matches cursor position
                     if let Some((start, end)) = editor.selection_bounds()
@@ -823,37 +815,124 @@ impl PartialEq for Weak {
     }
 }
 
+fn move_cursor(
+    editor: &mut cosmic_text::Editor<'_>,
+    fonts: &mut cosmic_text::FontSystem,
+    motion: Motion,
+    select: bool,
+) {
+    let original = editor.cursor();
+    let step = visual_motion(editor, motion, select);
+    if select && editor.selection_bounds().is_none() {
+        // Arrows may have switched sides at a bidi boundary. Home/End
+        // instead move directly to their destination, so keep the anchor.
+        let anchor = if step.is_some() {
+            editor.cursor()
+        } else {
+            original
+        };
+        editor.set_selection(cosmic_text::Selection::Normal(anchor));
+    }
+    if let Some(step) = step {
+        editor.action(fonts, cosmic_text::Action::Motion(step));
+    }
+}
+
 // cosmic-text 0.15 handles Left/Right by paragraph direction. In a
 // mixed row, step through the glyph on the requested side of the caret.
 // Next/Previous still handle grapheme boundaries within the cluster.
 fn visual_motion(
     editor: &mut cosmic_text::Editor<'_>,
     motion: Motion,
-) -> cosmic_text::Motion {
+    select: bool,
+) -> Option<cosmic_text::Motion> {
     use cosmic_text::{Affinity, Motion as Step};
-    if !matches!(motion, Motion::Left | Motion::Right) {
-        return to_motion(motion);
+    if !matches!(
+        motion,
+        Motion::Left | Motion::Right | Motion::Home | Motion::End
+    ) {
+        return Some(to_motion(motion));
     }
     let left = matches!(motion, Motion::Left);
     let mut cursor = editor.cursor();
-    let line = &buffer_from_editor(editor).lines[cursor.line];
+    let buffer = buffer_from_editor(editor);
+    let line = &buffer.lines[cursor.line];
+    let rtl = line.shape_opt().is_some_and(|s| s.rtl);
+    let affinity = if cursor.index == 0 {
+        Affinity::After
+    } else if cursor.index == line.text().len() {
+        Affinity::Before
+    } else {
+        cursor.affinity
+    };
     for row in line.layout_opt().into_iter().flatten() {
-        let Some(owner) = row.glyphs.iter().find(|g| match cursor.affinity {
-            Affinity::Before => g.start < cursor.index && cursor.index <= g.end,
-            Affinity::After => g.start <= cursor.index && cursor.index < g.end,
+        let Some(owner) = row.glyphs.iter().find(|g| {
+            g.w > 0.0
+                && match affinity {
+                    Affinity::Before => {
+                        g.start < cursor.index && cursor.index <= g.end
+                    }
+                    Affinity::After => {
+                        g.start <= cursor.index && cursor.index < g.end
+                    }
+                }
         }) else {
             continue;
         };
-        if row.glyphs.iter().all(|g| {
-            g.level.is_rtl() == line.shape_opt().is_some_and(|s| s.rtl)
-        }) {
+        if row.glyphs.iter().all(|g| g.level.is_rtl() == rtl) {
             break;
+        }
+        let logical_edge = |start| {
+            if start {
+                row.glyphs.iter().map(|g| g.start).min()
+            } else {
+                row.glyphs.iter().map(|g| g.end).max()
+            }
+        };
+        // Layout order follows the paragraph. When the outer run is
+        // reversed, the other end of its outer glyph is the visual edge.
+        if matches!(motion, Motion::Home | Motion::End) {
+            let home = matches!(motion, Motion::Home);
+            let mut glyphs = row.glyphs.iter().filter(|g| g.w > 0.0);
+            let edge = if home {
+                glyphs.next()
+            } else {
+                glyphs.next_back()
+            }?;
+            if select {
+                // Shift+End must include the whole trailing run, even
+                // when its first byte is at the visual end of the row.
+                cursor.index = logical_edge(home)?;
+                cursor.affinity = Affinity::from_after(home);
+            } else if home == (edge.level.is_rtl() == rtl) {
+                cursor.index = edge.start;
+                cursor.affinity = Affinity::After;
+            } else {
+                cursor.index = edge.end;
+                cursor.affinity = Affinity::Before;
+            }
+            editor.set_cursor(cursor);
+            return None;
         }
         let x = glyph_x(line.text(), owner, cursor.index);
         let Some(target) = row.glyphs.iter().find(|g| {
             let probe = x + if left { -0.01 } else { 0.01 };
             g.x <= probe && probe < g.x + g.w
         }) else {
+            // At the outer edge of a reversed run, a paragraph step
+            // would bounce back into the run. Only cross a real break.
+            if owner.level.is_rtl() != rtl {
+                let start = left != rtl;
+                cursor.index = logical_edge(start)?;
+                if (start && cursor.line == 0 && cursor.index == 0)
+                    || (!start
+                        && cursor.line + 1 == buffer.lines.len()
+                        && cursor.index == line.text().len())
+                {
+                    return None;
+                }
+                editor.set_cursor(cursor);
+            }
             break;
         };
         let forward = left == target.level.is_rtl();
@@ -868,9 +947,9 @@ fn visual_motion(
             };
             editor.set_cursor(cursor);
         }
-        return if forward { Step::Next } else { Step::Previous };
+        return Some(if forward { Step::Next } else { Step::Previous });
     }
-    to_motion(motion)
+    Some(to_motion(motion))
 }
 
 // A single directional run can be opposite to its paragraph. For

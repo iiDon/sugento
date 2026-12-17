@@ -2061,6 +2061,108 @@ fn layout_composer(editor: &mut impl iced::advanced::text::Editor<Font = iced::F
 }
 
 #[test]
+fn rtl_composer_empty_and_english_keep_ltr_positions() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+
+    for text in ["", "Rust 123"] {
+        let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text(text);
+        layout_composer(&mut editor);
+        let mut previous = 0.0;
+        for column in 0..=text.len() {
+            let Selection::Caret(point) = editor.selection() else {
+                panic!("expected caret");
+            };
+            assert_eq!(editor.cursor().position.column, column);
+            if column == 0 {
+                assert_eq!(point, iced::Point::ORIGIN);
+            } else {
+                assert!(point.x > previous);
+            }
+            previous = point.x;
+            editor.perform(Action::Move(Motion::Right));
+        }
+        editor.perform(Action::Select(Motion::Home));
+        if text.is_empty() {
+            assert_eq!(editor.copy(), None);
+            assert!(matches!(editor.selection(), Selection::Caret(_)));
+        } else {
+            assert_eq!(editor.copy().as_deref(), Some(text));
+            let Selection::Range(spans) = editor.selection() else {
+                panic!("expected English selection");
+            };
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].x, 0.0);
+            assert!((spans[0].width - previous).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn rtl_composer_steps_across_digits_and_stops_at_the_visual_edge() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+
+    let text = "مَر Rust 123";
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text(text);
+    layout_composer(&mut editor);
+    let x = |selection| match selection {
+        Selection::Caret(point) => point.x,
+        _ => panic!("expected caret"),
+    };
+    let mut previous = x(editor.selection());
+    for prefix in ["مَ", "مَر", "مَر "] {
+        editor.perform(Action::Move(Motion::Left));
+        assert_eq!(editor.cursor().position.column, prefix.len());
+        let next = x(editor.selection());
+        assert!(next < previous);
+        previous = next;
+    }
+    for _ in 0..3 {
+        editor.perform(Action::Select(Motion::Left));
+    }
+    assert_eq!(editor.copy().as_deref(), Some("123"));
+    let Selection::Range(spans) = editor.selection() else {
+        panic!("expected selected digits");
+    };
+    assert_eq!(spans.len(), 1);
+    assert!((spans[0].x + spans[0].width - previous).abs() < 0.1);
+    editor.perform(Action::Move(Motion::Left));
+    assert!((x(editor.selection()) - spans[0].x).abs() < 0.1);
+    for _ in "Rust ".chars() {
+        previous = x(editor.selection());
+        editor.perform(Action::Move(Motion::Left));
+        assert!(x(editor.selection()) < previous);
+    }
+    let edge = x(editor.selection());
+    assert_eq!(editor.cursor().position.column, "مَر ".len());
+    editor.perform(Action::Move(Motion::Left));
+    assert_eq!(x(editor.selection()), edge);
+    editor.perform(Action::Move(Motion::Home));
+    editor.perform(Action::Move(Motion::End));
+    assert_eq!(x(editor.selection()), edge);
+    editor.perform(Action::Move(Motion::Home));
+    editor.perform(Action::Select(Motion::End));
+    assert_eq!(editor.copy().as_deref(), Some(text));
+}
+
+#[test]
+fn rtl_composer_crosses_a_newline_after_a_reversed_run() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion};
+    for (line, arrow) in [("Rust مرحبا", Motion::Right), ("مرحبا 123", Motion::Left)] {
+        let mut editor =
+            <iced::Renderer as text::Renderer>::Editor::with_text(&format!("{line}\nnext"));
+        layout_composer(&mut editor);
+        editor.perform(Action::Move(Motion::End));
+        editor.perform(Action::Select(arrow));
+        assert_eq!(editor.copy().as_deref(), Some("\n"));
+        assert_eq!(editor.cursor().position.line, 1);
+        assert_eq!(editor.cursor().position.column, 0);
+    }
+}
+
+#[test]
 fn rtl_composer_scrolling_away_keeps_the_caret_outside_the_view() {
     check_scrolled_caret(&["مرحبا"; 40].join("\n"), 39);
     check_scrolled_caret(&"مرحبا بالعالم ".repeat(150), 0);
