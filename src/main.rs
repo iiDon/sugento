@@ -462,8 +462,15 @@ fn main() -> iced::Result {
         slow::watch();
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let line = info.location().map_or(0, |loc| loc.line());
-            store::log_exit(&format!("panic: source line {line}"));
+            let reason = info.location().map_or_else(
+                || "panic: unknown location".into(),
+                |loc| {
+                    // Absolute dependency paths can include a private home directory.
+                    let file = loc.file().rsplit(['/', '\\']).next().unwrap_or("unknown");
+                    format!("panic: {file}:{}", loc.line())
+                },
+            );
+            store::log_exit(&reason);
             before(info);
         }));
     }
