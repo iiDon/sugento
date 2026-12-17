@@ -27,6 +27,8 @@ pub(super) struct Codex {
     pub thread: Option<String>,
     /// The running turn, once Codex said it started. An Interrupt needs it.
     pub turn: Option<String>,
+    /// A delayed turn/started can arrive after the next prompt was queued.
+    previous: Option<String>,
     next_id: u64,
     /// Requests whose answer someone waits for (the opening of the chat).
     waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
@@ -127,6 +129,23 @@ impl Codex {
         self.waiting.clear();
     }
 
+    /// The start reply and notification can arrive in either order. Accept
+    /// the first one, acknowledge delivery once and ignore the other.
+    fn started(&mut self, turn: &Value, pending: &mut VecDeque<RunEvent>) -> Seen {
+        let Some(id) = turn["id"].as_str().filter(|s| !s.is_empty()) else {
+            return Seen::Nothing;
+        };
+        if self.starting.is_none() || self.previous.as_deref() == Some(id) {
+            return Seen::Nothing;
+        }
+        self.starting = None;
+        self.turn = Some(id.to_owned());
+        if let Some(thread) = &self.thread {
+            pending.push_back(RunEvent::Session(thread.clone()));
+        }
+        Seen::Working
+    }
+
     /// Reads one line from Codex: events for the turn go to `pending`, a
     /// failure to `error`.
     pub fn read(
@@ -140,7 +159,7 @@ impl Codex {
         // Codex asks the app something (an approval, a question for the
         // user). Nobody can answer: it is refused at once, so the turn goes
         // on instead of waiting for ever.
-        if let (Some(method), Some(_)) = (method, value.get("id")) {
+        if let (Some(method), Some(_)) = (method, value.get("id").filter(|id| !id.is_null())) {
             let answer = json!({
                 "id": value["id"],
                 "error": {"code": -32601, "message": format!("Sugento does not answer `{method}`.")},
@@ -152,7 +171,7 @@ impl Codex {
             let Some(id) = id else {
                 return Seen::Nothing;
             };
-            let failed = value.get("error").map(|e| {
+            let failed = value.get("error").filter(|e| !e.is_null()).map(|e| {
                 e["message"]
                     .as_str()
                     .unwrap_or("Codex refused the request.")
@@ -166,35 +185,50 @@ impl Codex {
                 return Seen::Nothing;
             }
             if self.starting == Some(id) {
-                self.starting = None;
                 if let Some(why) = failed {
+                    self.starting = None;
                     *error = Some(why);
                     return Seen::TurnEnd;
                 }
-                if let Some(turn) = value["result"]["turn"]["id"].as_str() {
-                    self.turn = Some(turn.to_owned());
-                }
+                return self.started(&value["result"]["turn"], pending);
             }
             return Seen::Nothing;
         };
         let params = &value["params"];
+        // An app-server can also publish events from child threads and late
+        // events from the previous turn. Neither may affect this delivery.
+        if let Some(thread) = params["threadId"].as_str()
+            && self.thread.as_deref() != Some(thread)
+        {
+            return Seen::Nothing;
+        }
+        if method == "turn/started" {
+            return self.started(&params["turn"], pending);
+        }
+        let Some(active) = self.turn.as_deref() else {
+            return Seen::Nothing;
+        };
+        let turn = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if turn.is_some_and(|id| id != active) {
+            return Seen::Nothing;
+        }
         let item = &params["item"];
         let item_kind = item["type"].as_str().unwrap_or_default();
         match method {
-            "turn/started" => {
-                if let Some(turn) = params["turn"]["id"].as_str() {
-                    self.turn = Some(turn.to_owned());
-                }
-                // The chat has the message: as `thread.started` on a turn of
-                // `codex exec`.
-                if let Some(thread) = params["threadId"].as_str().or(self.thread.as_deref()) {
-                    pending.push_back(RunEvent::Session(thread.to_owned()));
+            "item/agentMessage/delta" => {
+                if let Some(delta) = params["delta"].as_str() {
+                    pending.push_back(RunEvent::Delta(delta.to_owned()));
                 }
                 Seen::Working
             }
             "item/started" if item_kind == "commandExecution" => {
                 let command = item["command"].as_str().unwrap_or_default();
-                let line = format!("Running {}", runner::short(command, 40));
+                let line = format!(
+                    "Running {}",
+                    runner::short(runner::codex_command_text(command), 40)
+                );
                 pending.push_back(RunEvent::Tool(line));
                 Seen::Working
             }
@@ -228,19 +262,16 @@ impl Codex {
             }
             // Codex tries again by itself when it says so.
             "error" if params["willRetry"] != true => {
-                let text = params["error"]["message"]
-                    .as_str()
-                    .unwrap_or("The turn failed.");
-                *error = Some(text.to_owned());
+                *error = Some(failure(&params["error"]));
                 Seen::Nothing
             }
-            "turn/completed" => {
+            "turn/completed" if turn == Some(active) => {
                 let turn = &params["turn"];
+                if turn["status"] == "interrupted" && error.is_none() {
+                    *error = Some("Codex interrupted the turn.".to_owned());
+                }
                 if turn["status"] == "failed" && error.is_none() {
-                    let text = turn["error"]["message"]
-                        .as_str()
-                        .unwrap_or("The turn failed.");
-                    *error = Some(text.to_owned());
+                    *error = Some(failure(&turn["error"]));
                 }
                 // The chat's total, as `codex exec` gives it: only what is
                 // new is counted.
@@ -254,12 +285,23 @@ impl Codex {
                         running_total: true,
                     });
                 }
-                self.turn = None;
+                self.previous = self.turn.take();
                 self.starting = None;
                 Seen::TurnEnd
             }
             _ => Seen::Nothing,
         }
+    }
+}
+
+/// Keep the reset time in the original message and surface the structured
+/// limit even if the human-readable wording changes.
+fn failure(error: &Value) -> String {
+    let message = error["message"].as_str().unwrap_or("The turn failed.");
+    if error["codexErrorInfo"] == "usageLimitExceeded" {
+        format!("Usage limit: {message}")
+    } else {
+        message.to_owned()
     }
 }
 

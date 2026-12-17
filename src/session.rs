@@ -168,7 +168,15 @@ impl Live {
     /// notes, approved files and project servers are fixed when it starts.
     /// The Sugento token is the process's own and is bound to each turn.
     pub fn fits(&self, request: &TurnRequest) -> bool {
-        self.0.print == runner::live_print(request) && !self.is_over()
+        if self.is_over() || self.0.print != runner::live_print(request) {
+            return false;
+        }
+        // General and each card can use the same agent with different chats.
+        self.0.provider != Provider::Codex
+            || lock(&self.0.codex)
+                .thread
+                .as_ref()
+                .is_none_or(|open| request.session.as_ref() == Some(open))
     }
 
     /// A Stop (or halt) came.
@@ -365,12 +373,11 @@ impl Live {
             if gate.halted {
                 return Err("stopped".to_owned());
             }
+            if self.0.dead.load(Ordering::SeqCst) {
+                return Err("ended".to_owned());
+            }
             if gate.writer.is_some() {
-                return if self.0.dead.load(Ordering::SeqCst) {
-                    Err("ended".to_owned())
-                } else {
-                    Ok(())
-                };
+                return Ok(());
             }
         }
         // Codex's settings go with the opening of the chat, on standard input.
@@ -531,17 +538,36 @@ impl Live {
 
     /// The events of the turn that `send` queued, ending with `Finished`.
     pub fn events(&self) -> impl Stream<Item = RunEvent> + Send + 'static {
-        stream::unfold(Some(self.clone()), |live| async move {
-            let live = live?;
+        self.events_with_wait(OPEN_WAIT, crate::heartbeat::NO_EVENT_CEILING)
+    }
+
+    fn events_with_wait(
+        &self,
+        start: Duration,
+        quiet: Duration,
+    ) -> impl Stream<Item = RunEvent> + Send + 'static {
+        stream::unfold(Some((self.clone(), start)), move |state| async move {
+            let (live, wait) = state?;
             let next = {
                 let mut out = live.0.out.lock().await;
                 match out.as_mut() {
+                    Some(out) if live.0.provider == Provider::Codex => {
+                        // A missing start reply or completion must not strand
+                        // the agent. Never replay a possibly delivered prompt.
+                        match tokio::time::timeout(wait, out.recv()).await {
+                            Ok(event) => event,
+                            Err(_) => {
+                                live.close();
+                                Some(Out::Exited(Some("Codex stopped responding.".to_owned())))
+                            }
+                        }
+                    }
                     Some(out) => out.recv().await,
                     None => None,
                 }
             };
             match next {
-                Some(Out::Event(event)) => Some((event, Some(live))),
+                Some(Out::Event(event)) => Some((event, Some((live, quiet)))),
                 Some(Out::TurnEnd(error)) => Some((RunEvent::Finished { error }, None)),
                 Some(Out::Exited(error)) => {
                     let error = error.or(Some("The agent's tool stopped.".to_owned()));
@@ -720,6 +746,8 @@ async fn write(
             && stdin.write_all(b"\n").await.is_ok()
             && stdin.flush().await.is_ok();
         if !ok {
+            // Nothing else can reach the process, including approval replies.
+            shared.tree.kill();
             break;
         }
     }
@@ -829,6 +857,9 @@ async fn read(
         }
     }
     shared.dead.store(true, Ordering::SeqCst);
+    // Release the sender so the writer task does not keep Shared alive
+    // indefinitely after a crash or an idle process exit.
+    lock(&shared.gate).writer.take();
     lock(&shared.codex).ended();
     // The session is dead (nothing new starts on it), so this ends only
     // this process's own tree. The tool ended by itself: its children go

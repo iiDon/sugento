@@ -906,7 +906,7 @@ fn read_codex(value: &Value, running: &mut Running) {
 
 /// Codex reports the shell invocation. On Windows the path to the shell
 /// alone can consume the entire 40-character activity preview.
-fn codex_command_text(command: &str) -> &str {
+pub(crate) fn codex_command_text(command: &str) -> &str {
     for flag in [" -lc ", " -c ", " -Command ", " -command "] {
         let Some((path, script)) = command.split_once(flag) else {
             continue;

@@ -1513,6 +1513,9 @@ fn fake_codex() {
             Some("turn/start") => {
                 assert_eq!(params["threadId"], thread.as_str());
                 let prompt = params["input"][0]["text"].as_str().unwrap().to_owned();
+                if prompt == "unanswered" {
+                    continue;
+                }
                 if prompt == "refuse" {
                     say(
                         &mut out,
@@ -1676,6 +1679,9 @@ fn codex_three_messages_are_one_process_on_one_chat() {
 fn codex_resumes_the_saved_chat_and_counts_only_new_tokens() {
     runtime().block_on(async {
         let live = codex_started(Some("th-old")).await;
+        assert!(live.fits(&codex_request(Some("th-old"))));
+        assert!(!live.fits(&codex_request(Some("th-other"))));
+        assert!(!live.fits(&codex_request(None)));
         let events = one(&live, "hello").await;
         assert!(
             events
@@ -1751,6 +1757,111 @@ fn codex_interrupt_ends_the_turn_and_the_process_answers_the_next_message() {
         assert!(!live.is_over());
         live.halt();
     });
+}
+
+#[test]
+fn codex_times_out_a_missing_start_or_completion_without_replaying() {
+    runtime().block_on(async {
+        for prompt in ["unanswered", "slow"] {
+            let live = codex_started(None).await;
+            live.send(prompt, true, None).unwrap();
+            let short = Duration::from_millis(200);
+            let start = if prompt == "slow" { OPEN_WAIT } else { short };
+            let events = tokio::time::timeout(
+                Duration::from_secs(10),
+                live.events_with_wait(start, short).collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(events.len(), if prompt == "slow" { 3 } else { 1 });
+            assert!(matches!(events.last(), Some(RunEvent::Finished { error: Some(e) }) if e.contains("stopped responding")));
+            assert!(live.is_over());
+        }
+    });
+}
+
+#[test]
+fn codex_keeps_large_lines_intact() {
+    runtime().block_on(async {
+        let live = codex_started(None).await;
+        let prompt = "界\n".repeat(80_000);
+        let events = one(&live, &prompt).await;
+        assert!(texts(&events)[0].ends_with(&prompt));
+        live.halt();
+    });
+}
+
+#[test]
+fn codex_ignores_late_replies_and_unrelated_notifications() {
+    use super::codex::{Codex, Seen};
+    use serde_json::json;
+    let mut codex = Codex::default();
+    codex.thread = Some("chat".into());
+    let mut pending = VecDeque::new();
+    let mut error = None;
+    let run = |codex: &mut Codex| {
+        let request: Value = serde_json::from_str(&codex.turn_start("go").unwrap()).unwrap();
+        request["id"].clone()
+    };
+    let first = run(&mut codex);
+    let mut read = |codex: &mut Codex, line: Value| codex.read(&line, &mut pending, &mut error);
+    assert_eq!(
+        read(
+            &mut codex,
+            json!({"method":"turn/started","params":{"turn":{"id":"a"}}})
+        ),
+        Seen::Working
+    );
+    assert_eq!(
+        read(
+            &mut codex,
+            json!({"method":"turn/completed","params":{"turn":{"id":"a"}}})
+        ),
+        Seen::TurnEnd
+    );
+    let second = run(&mut codex);
+    for line in [
+        json!({"id":first,"result":{"turn":{"id":"a"}}}),
+        json!({"method":"turn/started","params":{"turn":{"id":"a"}}}),
+        json!({"method":"turn/started","params":{"threadId":"child","turn":{"id":"x"}}}),
+        json!({"method":"turn/completed","params":{"turn":{"id":"a"}}}),
+    ] {
+        assert_eq!(read(&mut codex, line), Seen::Nothing);
+    }
+    assert_eq!(
+        read(
+            &mut codex,
+            json!({"id":second,"result":{"turn":{"id":"b"}}})
+        ),
+        Seen::Working
+    );
+    for line in [
+        json!({"method":"turn/started","params":{"turn":{"id":"b"}}}),
+        json!({"method":"error","params":{"turnId":"a","error":{"message":"old"}}}),
+        json!({"method":"turn/completed","params":{"turn":{"id":"a"}}}),
+        json!({"method":"item/completed","params":{"threadId":"child","item":{"type":"agentMessage","text":"wrong"}}}),
+        json!({"method":"future/notification"}),
+    ] {
+        assert_eq!(read(&mut codex, line), Seen::Nothing);
+    }
+    let answer = read(&mut codex, json!({"id":"q","method":"future/approval"}));
+    assert!(
+        matches!(answer, Seen::Answer(s) if serde_json::from_str::<Value>(&s).unwrap()["id"] == "q")
+    );
+    assert_eq!(
+        read(
+            &mut codex,
+            json!({"method":"turn/completed","params":{"turn":{"id":"b","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded","message":"Try again in 2 hours."}}}})
+        ),
+        Seen::TurnEnd
+    );
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending
+            .iter()
+            .all(|event| matches!(event, RunEvent::Session(id) if id == "chat"))
+    );
+    assert!(crate::resume::limit(&error.unwrap(), true, 1_800_000_000, 0).is_some());
 }
 
 #[test]
@@ -1868,6 +1979,7 @@ fn the_codex_live_chat_gets_the_exec_settings_on_standard_input() {
 fn codex_lines_are_read_like_the_exec_turn() {
     use super::codex::{Codex, Seen};
     let mut codex = Codex::default();
+    codex.turn = Some("t".into());
     let mut pending = VecDeque::new();
     let mut error = None;
     let read = |line: &str,
