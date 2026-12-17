@@ -263,24 +263,12 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
         Role::Lead { repo } => {
             team.push(agent.spec.label());
             let index = *repo;
-            let limit = match project.repos.get(index).map_or(0, |r| r.max_workers) {
-                0 => "Team lead decides".to_owned(),
-                1 => "1 worker".to_owned(),
-                n => format!("{n} workers"),
-            };
+            let limit = project.repos.get(index).map_or(0, |r| r.max_workers);
             controls = vec![
-                setting(
+                field(
                     "Workers at the same time",
-                    "How many workers this team lead may run at once. Press − at 1 to let the team lead decide.",
-                    row![
-                        icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
-                        container(text(limit).size(text_size::BODY).font(semibold()))
-                            .center_x(LIMIT_W),
-                        icon_button(Icon::Plus, Message::RepoWorkers(index, 1)),
-                    ]
-                    .spacing(sp::S6)
-                    .align_y(Center)
-                    .into(),
+                    "How many workers this team lead may run at once. Auto lets it pick the number for each task.",
+                    worker_limit(index, limit),
                 ),
                 field(
                     "Model for this team lead",
@@ -6357,246 +6345,339 @@ fn section<'a>(title: &'a str) -> El<'a> {
     text(title).size(SMALL).font(semibold()).color(MUTED).into()
 }
 
-/// The pages of the settings: icon, name and what is on it. The command
-/// palette lists them too.
-pub(crate) const SETTINGS_PAGES: [(Icon, &str, &str); 6] = [
-    (
-        Icon::Folder,
-        "Project",
-        "Name, repos and how many workers each repo may run.",
-    ),
-    (
-        Icon::Cpu,
-        "Team",
-        "Which models plan and which do the tasks.",
-    ),
-    (Icon::Grid, "Board", "The columns of your boards."),
-    (
-        Icon::CheckCircle,
-        "Permissions",
-        "What agents may do on your computer.",
-    ),
-    (Icon::Settings, "App", "How Sugento itself looks."),
-    (
-        Icon::Clock,
-        "Speed",
-        "Time and tokens of each task, from start to merged.",
-    ),
+/// One page of the settings. The command palette lists them too.
+pub(crate) struct SettingsPage {
+    pub icon: Icon,
+    pub name: &'static str,
+    /// One plain line under the title: what is on the page.
+    pub about: &'static str,
+    /// The page applies to every project, not only the open one.
+    pub everywhere: bool,
+}
+
+pub(crate) const PAGE_PROJECT: usize = 0;
+pub(crate) const PAGE_TEAM: usize = 1;
+pub(crate) const PAGE_BOARD: usize = 2;
+pub(crate) const PAGE_PERMISSIONS: usize = 3;
+pub(crate) const PAGE_SPEED: usize = 4;
+pub(crate) const PAGE_APP: usize = 5;
+
+/// The pages, in the order of the list on the left: the pages of the open
+/// project first, then the one for all projects.
+pub(crate) const SETTINGS_PAGES: [SettingsPage; 6] = [
+    SettingsPage {
+        icon: Icon::Folder,
+        name: "Project",
+        about: "Its name, its repos, how much runs at once and the disk space it uses.",
+        everywhere: false,
+    },
+    SettingsPage {
+        icon: Icon::Cpu,
+        name: "Team",
+        about: "Which models plan, which do the tasks and which review them.",
+        everywhere: false,
+    },
+    SettingsPage {
+        icon: Icon::Grid,
+        name: "Board",
+        about: "The columns of this project's boards.",
+        everywhere: false,
+    },
+    SettingsPage {
+        icon: Icon::CheckCircle,
+        name: "Permissions",
+        about: "What agents may do on your computer.",
+        everywhere: false,
+    },
+    SettingsPage {
+        icon: Icon::Clock,
+        name: "Speed",
+        about: "Faster replies, quicker new workers, and how long each task took.",
+        everywhere: false,
+    },
+    SettingsPage {
+        icon: Icon::Settings,
+        name: "App",
+        about: "How Sugento looks, its updates and your plan usage.",
+        everywhere: true,
+    },
 ];
 
-fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project) -> El<'a> {
-    let header = bar(row![
-        icon_button(Icon::Back, Message::CloseSettings),
-        text("Settings").size(text_size::SUBHEAD).font(bold()),
-        text(&project.name).size(text_size::LABEL).color(MUTED),
+/// Every setting that is always shown, by the page it is on. A setting
+/// has one home: the tests check each one is drawn on its page and on no
+/// other, and the command palette finds it by its name.
+pub(crate) const SETTINGS_ROWS: [(usize, &str); 26] = [
+    (PAGE_PROJECT, "Name"),
+    (PAGE_PROJECT, "Decisions"),
+    (PAGE_PROJECT, "Add a repo"),
+    (PAGE_PROJECT, "Workers at the same time, whole project"),
+    (PAGE_PROJECT, "Orchestrator checks the team leads"),
+    (PAGE_PROJECT, "Team leads check their workers"),
+    (PAGE_PROJECT, "Quiet minutes before a worker is nudged"),
+    (PAGE_PROJECT, "Old work folders"),
+    (PAGE_PROJECT, "Remove this project"),
+    (PAGE_TEAM, "Orchestrator and team leads"),
+    (PAGE_TEAM, "Worker models"),
+    (PAGE_TEAM, "Reviewer"),
+    (PAGE_TEAM, "Progress report to you"),
+    (PAGE_TEAM, "Self-fix tries"),
+    (PAGE_BOARD, "Columns"),
+    (PAGE_PERMISSIONS, "Full access"),
+    (PAGE_SPEED, "Faster replies"),
+    (PAGE_SPEED, "Copy built files"),
+    (PAGE_SPEED, "Also copy from other workers"),
+    (PAGE_SPEED, "Time per task"),
+    (PAGE_APP, "Zoom"),
+    (PAGE_APP, "Board zoom"),
+    (PAGE_APP, "Reduce motion"),
+    (PAGE_APP, "You are"),
+    (PAGE_APP, "Updates"),
+    (PAGE_APP, "Subscription usage"),
+];
+
+/// Shows switches that are only for testing the app, such as the old
+/// chat view. Set `SUGENTO_DEBUG` to see them.
+fn debug_settings() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("SUGENTO_DEBUG").is_some());
+    *ON
+}
+
+/// A heading over a group of rows.
+fn group<'a>(title: &'a str, items: Vec<El<'a>>) -> El<'a> {
+    column![section(title), rows(items)].spacing(sp::S8).into()
+}
+
+/// How many workers one repo's team lead may run at once: an explicit
+/// Auto choice, or a number from 1 up.
+fn worker_limit<'a>(index: usize, max_workers: usize) -> El<'a> {
+    let auto = max_workers == 0;
+    let number = if auto {
+        "–".to_owned()
+    } else {
+        words::workers(max_workers)
+    };
+    row![
+        button(
+            text(words::AUTO_WORKERS)
+                .size(text_size::LABEL)
+                .font(semibold())
+        )
+        .padding(sp::BUTTON)
+        .style(nav(auto))
+        .on_press(Message::RepoWorkersAuto(index)),
+        icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
+        container(
+            text(number)
+                .size(text_size::LABEL)
+                .font(semibold())
+                .color(if auto { MUTED } else { TEXT })
+        )
+        .center_x(LIMIT_W),
+        icon_button(Icon::Plus, Message::RepoWorkers(index, 1)),
+    ]
+    .spacing(sp::S6)
+    .align_y(Center)
+    .into()
+}
+
+/// A line of a repo block: the words on the left, the control on the right.
+fn repo_line<'a>(label: &'a str, help: &'a str, control: El<'a>) -> El<'a> {
+    let mut words = column![text(label).size(text_size::LABEL).color(TEXT)].spacing(sp::S2);
+    if !help.is_empty() {
+        words = words.push(text(help).size(text_size::CAPTION).color(MUTED));
+    }
+    row![words.width(Fill), control]
+        .spacing(sp::S16)
+        .align_y(Center)
+        .into()
+}
+
+/// A repo's block on the Project page: its name and folder on top, then
+/// how many workers its team lead may run, set in from the left so the
+/// block reads as one.
+fn repo_block<'a>(settings: &'a Settings, index: usize, repo: &'a crate::model::Repo) -> El<'a> {
+    let changed = settings
+        .repo_names
+        .get(&repo.path)
+        .is_some_and(|typed| *typed != repo.name);
+    // "Saved" takes the place of the button, but never while a typed name is unsaved.
+    let beside: El<'a> = if !changed && settings.saved == Some(Saved::Repo(repo.path.clone())) {
+        saved_note(settings, Saved::Repo(repo.path.clone()))
+    } else {
+        button(text("Save").size(text_size::LABEL).font(semibold()))
+            .padding(sp::BUTTON)
+            .style(ghost(changed))
+            .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
+            .into()
+    };
+    let top = row![
+        icon(Icon::Folder, icon_size::MD, MUTED),
+        container(text_field(
+            "Repo name",
+            settings.repo_names.get(&repo.path).unwrap_or(&repo.name),
+            move |name| Message::SetRepoName(index, name),
+        ))
+        .width(REPO_NAME_W),
+        container(beside).width(SAVED_W).center_y(CONTROL_H),
+        container(
+            text(repo.path.display().to_string())
+                .size(text_size::CAPTION)
+                .color(MUTED)
+                .wrapping(text::Wrapping::None)
+        )
+        .width(Fill)
+        .clip(true),
+        button(labeled(Icon::Folder, "Change folder", MUTED))
+            .padding(sp::BUTTON)
+            .style(ghost(true))
+            .on_press(Message::ChangeFolder(index)),
+    ]
+    .spacing(sp::S10)
+    .align_y(Center);
+    let limit = repo_line(
+        "Workers at the same time",
+        "Auto lets the team lead pick the number for each task.",
+        worker_limit(index, repo.max_workers),
+    );
+    column![
+        top,
+        container(limit).padding(Padding {
+            left: icon_size::MD + sp::S10,
+            ..Padding::ZERO
+        })
     ]
     .spacing(sp::S12)
-    .align_y(Center));
+    .into()
+}
 
-    // One block per repo: its name and folder on top, then what its team
-    // lead may do, set in from the left so the block reads as one.
-    let mut repos = Column::new().spacing(sp::S16);
-    for (index, repo) in project.repos.iter().enumerate() {
-        let limit = match repo.max_workers {
-            0 => "Team lead decides".to_owned(),
-            1 => "1 worker".to_owned(),
-            n => format!("{n} workers"),
-        };
-        if index > 0 {
-            repos = repos.push(rule::horizontal(sp::HAIR).style(soft_line));
-        }
-        let changed = settings
-            .repo_names
-            .get(&repo.path)
-            .is_some_and(|typed| *typed != repo.name);
-        // "Saved" takes the place of the button, but never while a typed name is unsaved.
-        let beside: El<'a> = if !changed && settings.saved == Some(Saved::Repo(repo.path.clone())) {
-            saved_note(settings, Saved::Repo(repo.path.clone()))
+/// A repo's block on the Speed page: what new worker folders of that repo
+/// start with, so their first build is quick.
+fn repo_speed<'a>(settings: &'a Settings, index: usize, repo: &'a crate::model::Repo) -> El<'a> {
+    let top = row![
+        icon(Icon::Folder, icon_size::MD, MUTED),
+        text(&repo.name)
+            .size(text_size::BODY)
+            .font(semibold())
+            .width(Fill),
+        saved_note(settings, Saved::Repo(repo.path.clone())),
+    ]
+    .spacing(sp::S10)
+    .align_y(Center);
+    let mut inner = Column::new().spacing(sp::S12);
+    inner = inner.push(repo_line(
+        "Copy built files",
+        "A new worker starts with a copy of the build folders of your main folder.",
+        switch(!repo.seed_off, Message::RepoSeed(index)),
+    ));
+    inner = inner.push(repo_line(
+        "Also copy from other workers",
+        "Copies built files from other workers' folders too.",
+        switch(repo.seed_from_workers, Message::RepoSeedWorkers(index)),
+    ));
+    let seed_info = settings.seed_info.get(index).cloned().unwrap_or_default();
+    if seed_info.offered {
+        let status = if repo.managed_seed {
+            seed_info.status.clone()
         } else {
-            button(text("Save").size(text_size::LABEL).font(semibold()))
-                .padding(sp::BUTTON)
-                .style(ghost(changed))
-                .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
-                .into()
+            String::new()
         };
-        let top = row![
-            icon(Icon::Folder, icon_size::MD, MUTED),
-            container(text_field(
-                "Repo name",
-                settings.repo_names.get(&repo.path).unwrap_or(&repo.name),
-                move |name| Message::SetRepoName(index, name),
-            ))
-            .width(REPO_NAME_W),
-            container(beside).width(SAVED_W).center_y(CONTROL_H),
-            container(
-                text(repo.path.display().to_string())
-                    .size(text_size::CAPTION)
-                    .color(MUTED)
-                    .wrapping(text::Wrapping::None)
-            )
-            .width(Fill)
-            .clip(true),
-            button(labeled(Icon::Folder, "Change folder", MUTED))
-                .padding(sp::BUTTON)
-                .style(ghost(true))
-                .on_press(Message::ChangeFolder(index)),
-        ]
-        .spacing(sp::S10)
-        .align_y(Center);
-
-        // A line of the block: the words on the left, the control on the right.
-        let line = |label: &'a str, help: &'a str, control: El<'a>| -> El<'a> {
-            let mut words = column![text(label).size(text_size::LABEL).color(TEXT)].spacing(sp::S2);
-            if !help.is_empty() {
-                words = words.push(text(help).size(text_size::CAPTION).color(MUTED));
-            }
-            row![words.width(Fill), control]
-                .spacing(sp::S16)
-                .align_y(Center)
-                .into()
-        };
-        let mut inner = Column::new().spacing(sp::S12);
-        inner = inner.push(line(
-            "Workers at the same time",
-            "",
+        inner = inner.push(
             row![
-                icon_button(Icon::Minus, Message::RepoWorkers(index, -1)),
-                container(
-                    text(limit)
+                column![
+                    text("App-built main for new workers")
                         .size(text_size::LABEL)
-                        .font(semibold())
-                        .color(if repo.max_workers == 0 { MUTED } else { TEXT })
-                )
-                .center_x(LIMIT_W),
-                icon_button(Icon::Plus, Message::RepoWorkers(index, 1)),
-            ]
-            .spacing(sp::S6)
-            .align_y(Center)
-            .into(),
-        ));
-        inner = inner.push(line(
-            "Copy build folders",
-            "",
-            switch(!repo.seed_off, Message::RepoSeed(index)),
-        ));
-        inner = inner.push(line(
-            "Also copy from other workers' folders",
-            "Copies compiled build helpers from other workers' branches.",
-            switch(repo.seed_from_workers, Message::RepoSeedWorkers(index)),
-        ));
-        let seed_info = settings.seed_info.get(index).cloned().unwrap_or_default();
-        if seed_info.offered {
-            let status = if repo.managed_seed {
-                seed_info.status.clone()
-            } else {
-                String::new()
-            };
-            inner = inner.push(
-                row![
-                    column![
-                        text("App-built main for new workers")
-                            .size(text_size::LABEL)
-                            .color(TEXT),
-                        text(status).size(text_size::CAPTION).color(MUTED),
-                    ]
-                    .spacing(sp::S2)
-                    .width(Fill),
-                    switch(repo.managed_seed, Message::RepoManagedSeed(index)),
+                        .color(TEXT),
+                    text(status).size(text_size::CAPTION).color(MUTED),
                 ]
-                .spacing(sp::S16)
-                .align_y(Center),
-            );
-            if let Some((_, consent_text)) =
-                settings.seed_consent.as_ref().filter(|(i, _)| *i == index)
-            {
-                inner = inner.push(
-                    container(
-                        column![
-                            text(
-                                "Let Sugento build main in the background to speed up new workers?"
-                            )
+                .spacing(sp::S2)
+                .width(Fill),
+                switch(repo.managed_seed, Message::RepoManagedSeed(index)),
+            ]
+            .spacing(sp::S16)
+            .align_y(Center),
+        );
+        if let Some((_, consent_text)) = settings.seed_consent.as_ref().filter(|(i, _)| *i == index)
+        {
+            inner = inner.push(
+                container(
+                    column![
+                        text("Let Sugento build main in the background to speed up new workers?")
                             .size(text_size::LABEL)
                             .font(semibold()),
-                            text(consent_text.as_str())
-                                .size(text_size::CAPTION)
-                                .color(TEXT_2),
-                            row![
-                                button(text("Allow").size(text_size::LABEL).font(semibold()))
-                                    .padding(sp::BUTTON)
-                                    .style(solid(VIOLET))
-                                    .on_press(Message::ManagedSeedAllow(index)),
-                                button(text("Cancel").size(text_size::LABEL))
-                                    .padding(sp::BUTTON)
-                                    .style(ghost(false))
-                                    .on_press(Message::ManagedSeedCancel),
-                            ]
-                            .spacing(sp::S8),
+                        text(consent_text.as_str())
+                            .size(text_size::CAPTION)
+                            .color(TEXT_2),
+                        row![
+                            button(text("Allow").size(text_size::LABEL).font(semibold()))
+                                .padding(sp::BUTTON)
+                                .style(solid(VIOLET))
+                                .on_press(Message::ManagedSeedAllow(index)),
+                            button(text("Cancel").size(text_size::LABEL))
+                                .padding(sp::BUTTON)
+                                .style(ghost(false))
+                                .on_press(Message::ManagedSeedCancel),
                         ]
                         .spacing(sp::S8),
-                    )
-                    .width(Fill)
-                    .padding(sp::S12)
-                    .style(wash(VIOLET, 0.10, radius::MD)),
-                );
-            }
-        }
-        inner = inner.push(
-            text("Folders to copy into new worker folders (git-ignored, inside the repo):")
-                .size(text_size::CAPTION)
-                .color(MUTED),
-        );
-        for (at, folder) in repo.seed_folders.iter().enumerate() {
-            inner = inner.push(
-                row![
-                    text(folder.clone()).size(text_size::LABEL).width(Fill),
-                    icon_button(Icon::Minus, Message::SeedFolderRemove(index, at)),
-                ]
-                .spacing(sp::S10)
-                .align_y(Center),
+                    ]
+                    .spacing(sp::S8),
+                )
+                .width(Fill)
+                .padding(sp::S12)
+                .style(wash(VIOLET, 0.10, radius::MD)),
             );
         }
-        let typed = settings.seed_typed.get(&index).cloned().unwrap_or_default();
-        let can_add = !typed.trim().is_empty();
-        let add = button(center(icon(Icon::Plus, icon_size::MD, MUTED)))
-            .width(CONTROL_H)
-            .height(CONTROL_H)
-            .padding(0)
-            .style(ghost(can_add))
-            .on_press_maybe(can_add.then_some(Message::SeedFolderAdd(index)));
+    }
+    inner = inner.push(
+        text("Folders to copy: folders that Git does not keep, such as node_modules or target.")
+            .size(text_size::CAPTION)
+            .color(MUTED),
+    );
+    for (at, folder) in repo.seed_folders.iter().enumerate() {
         inner = inner.push(
             row![
-                text_input("Folder, for example node_modules", &typed)
-                    .on_input(move |t| Message::SeedFolderTyped(index, t))
-                    .on_submit(Message::SeedFolderAdd(index))
-                    .size(text_size::LABEL)
-                    .padding(sp::S8)
-                    .style(input),
-                add,
+                text(folder.clone()).size(text_size::LABEL).width(Fill),
+                icon_button(Icon::Minus, Message::SeedFolderRemove(index, at)),
             ]
             .spacing(sp::S10)
             .align_y(Center),
         );
-        repos = repos.push(
-            column![
-                top,
-                container(inner).padding(Padding {
-                    left: icon_size::MD + sp::S10,
-                    ..Padding::ZERO
-                })
-            ]
-            .spacing(sp::S12),
-        );
     }
-    repos = repos.push(
-        button(labeled(Icon::Plus, "Add a repo", MUTED))
-            .padding(sp::BUTTON)
-            .style(ghost(true))
-            .on_press(Message::AddRepo),
+    let typed = settings.seed_typed.get(&index).cloned().unwrap_or_default();
+    let can_add = !typed.trim().is_empty();
+    let add = button(center(icon(Icon::Plus, icon_size::MD, MUTED)))
+        .width(CONTROL_H)
+        .height(CONTROL_H)
+        .padding(0)
+        .style(ghost(can_add))
+        .on_press_maybe(can_add.then_some(Message::SeedFolderAdd(index)));
+    inner = inner.push(
+        row![
+            text_input("Folder, for example node_modules", &typed)
+                .on_input(move |t| Message::SeedFolderTyped(index, t))
+                .on_submit(Message::SeedFolderAdd(index))
+                .size(text_size::LABEL)
+                .padding(sp::S8)
+                .style(input),
+            add,
+        ]
+        .spacing(sp::S10)
+        .align_y(Center),
     );
-    if let Some(error) = &settings.error {
-        repos = repos.push(text(error).size(text_size::CAPTION).color(RED));
-    }
+    column![
+        top,
+        container(inner).padding(Padding {
+            left: icon_size::MD + sp::S10,
+            ..Padding::ZERO
+        })
+    ]
+    .spacing(sp::S12)
+    .into()
+}
 
+/// The columns of the board, each with its name, order, shown and remove,
+/// then the buttons that add one and go back to the standard ones.
+fn columns_editor<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
     let mut lanes = Column::new().spacing(sp::S8);
     for (index, lane) in project.columns.iter().enumerate() {
         let id = lane.id;
@@ -6631,25 +6712,17 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         }
         lanes = lanes.push(line);
     }
-    let mut add = row![
-        text("Add a column for:")
-            .size(text_size::LABEL)
-            .color(MUTED)
-    ]
-    .spacing(sp::S8)
-    .align_y(Center);
-    for (kind, label) in [
-        (Lane::Working, "Work"),
-        (Lane::InReview, "Review"),
-        (Lane::NeedsYou, "Your answer"),
-        (Lane::Ready, "Done"),
-    ] {
-        add = add.push(
-            button(labeled(Icon::Plus, label, MUTED))
+    let mut add = row![text("Add a column:").size(text_size::LABEL).color(MUTED)]
+        .spacing(sp::S8)
+        .align_y(Center);
+    for kind in Lane::ALL {
+        add = add.push(tip(
+            button(labeled(Icon::Plus, words::column_kind(kind), MUTED))
                 .padding(sp::BUTTON)
                 .style(ghost(true))
                 .on_press(Message::LaneAdd(kind)),
-        );
+            kind.hint(),
+        ));
     }
     lanes = lanes.push(add.push(saved_note(settings, Saved::Row(Setting::Columns))));
     let reset_label = if settings.confirm_reset {
@@ -6657,34 +6730,53 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     } else {
         "Back to the standard columns"
     };
-    lanes = lanes.push(
-        button(labeled(Icon::Refresh, reset_label, MUTED))
-            .padding(sp::BUTTON)
-            .style(ghost(true))
-            .on_press(Message::LanesReset),
-    );
+    lanes
+        .push(
+            button(labeled(Icon::Refresh, reset_label, MUTED))
+                .padding(sp::BUTTON)
+                .style(ghost(true))
+                .on_press(Message::LanesReset),
+        )
+        .into()
+}
+
+/// The old work folders row: what they take on disk and a button that
+/// frees them, which asks once more first.
+fn storage_row<'a>(settings: &'a Settings) -> El<'a> {
     let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
     let used = match settings.build_bytes {
-        Some(Some(b)) => format!("Build folders of ended tasks use {}", gb(b)),
-        Some(None) => "Build folder size unknown (the count failed)".to_owned(),
-        None => "Counting build folders of ended tasks…".to_owned(),
+        Some(Some(b)) => format!("{} of old work folders", gb(b)),
+        Some(None) => "Their size is unknown: the count failed.".to_owned(),
+        None => "Counting…".to_owned(),
     };
     let free_label = if settings.confirm_free {
         match settings.build_bytes {
-            Some(Some(b)) => format!(
-                "Click again: delete build folders of ended tasks ({})",
-                gb(b)
-            ),
-            _ => "Click again: delete build folders of ended tasks (size unknown)".to_owned(),
+            Some(Some(b)) => format!("Click again to delete {}", gb(b)),
+            _ => "Click again to delete them".to_owned(),
         }
     } else {
-        "Free now".to_owned()
+        "Free up".to_owned()
     };
-    lanes = lanes.push(text(used).size(text_size::LABEL).color(MUTED));
-    lanes = lanes.push(
+    let mut words = column![
+        text("Old work folders").size(text_size::BODY).font(semibold()),
+        text("Build folders that ended tasks left on your disk. Freeing them does not touch your code, branches or pull requests.")
+            .size(text_size::CAPTION)
+            .color(MUTED),
+        text(used).size(text_size::LABEL).color(TEXT_2),
+    ]
+    .spacing(sp::S4);
+    if !settings.free_note.is_empty() {
+        words = words.push(
+            text(settings.free_note.clone())
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        );
+    }
+    row![
+        words.width(Fill),
         button(
             row![
-                icon(Icon::Refresh, icon_size::MD, MUTED),
+                icon(Icon::Trash, icon_size::MD, MUTED),
                 text(free_label).size(text_size::LABEL)
             ]
             .spacing(sp::S8)
@@ -6693,290 +6785,425 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         .padding(sp::BUTTON)
         .style(ghost(true))
         .on_press(Message::FreeBuild),
-    );
-    if !settings.free_note.is_empty() {
-        lanes = lanes.push(
-            text(settings.free_note.clone())
-                .size(text_size::LABEL)
-                .color(MUTED),
-        );
-    }
+    ]
+    .spacing(sp::S24)
+    .align_y(Center)
+    .into()
+}
 
-    let delete_label = if settings.confirm_delete {
-        "Click again to remove"
+/// The update row of the App page: the version, what the last look found,
+/// and the button that looks again or installs.
+fn update_control<'a>(app: &'a App) -> El<'a> {
+    let (note, tint) = if let Some(error) = &app.update_error {
+        (error.clone(), ORANGE)
+    } else if let Some(release) = &app.update {
+        (format!("Version {} is out", release.version), GREEN)
+    } else if app.checking {
+        ("Checking…".to_owned(), MUTED)
+    } else if app.checked {
+        ("You have the latest version".to_owned(), GREEN)
     } else {
-        "Remove project"
+        (String::new(), MUTED)
     };
-    let team: Vec<String> = std::iter::once(&*settings.chief)
-        .chain(settings.workers.split(','))
-        .map(|m| m.trim().to_owned())
-        .collect();
-    let chief_chips = model_picker(
-        app,
-        false,
-        vec![settings.chief.trim().to_owned()],
-        &team,
-        Message::PickChief,
-    );
-    let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
-    let worker_chips = model_picker(
-        app,
-        true,
-        picked.iter().map(|s| s.to_string()).collect(),
-        &team,
-        Message::ToggleWorker,
-    );
+    let action: El<'a> = match &app.update {
+        Some(release) if !release.zip.is_empty() => button(
+            text(if app.updating {
+                "Updating…"
+            } else {
+                "Update and restart"
+            })
+            .size(text_size::LABEL)
+            .font(bold()),
+        )
+        .padding(sp::BUTTON)
+        .style(solid(VIOLET))
+        .on_press_maybe((!app.updating).then_some(Message::UpdateNow))
+        .into(),
+        _ => button(text("Check now").size(text_size::LABEL))
+            .padding(sp::BUTTON)
+            .style(ghost(true))
+            .on_press_maybe((!app.checking).then_some(Message::CheckUpdate))
+            .into(),
+    };
+    row![text(note).size(text_size::CAPTION).color(tint), action]
+        .spacing(sp::S12)
+        .align_y(Center)
+        .into()
+}
 
+fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project) -> El<'a> {
     // One page at a time; the list on the left moves between them.
     let page = settings.page.min(SETTINGS_PAGES.len() - 1);
+    let everywhere = SETTINGS_PAGES[page].everywhere;
+    // The header says whom the page is for: the open project, or all.
+    let header = bar(row![
+        icon_button(Icon::Back, Message::CloseSettings),
+        text("Settings").size(text_size::SUBHEAD).font(bold()),
+        text(if everywhere {
+            words::ALL_PROJECTS
+        } else {
+            project.name.as_str()
+        })
+        .size(text_size::LABEL)
+        .color(MUTED),
+    ]
+    .spacing(sp::S12)
+    .align_y(Center));
+
+    // The pages of the open project under its name, then the one for all.
     let mut nav = Column::new().spacing(sp::S4).width(SETTINGS_NAV_W);
-    for (index, (mark, name, _)) in SETTINGS_PAGES.iter().enumerate() {
+    for (index, entry) in SETTINGS_PAGES.iter().enumerate() {
+        let first = index == 0 || entry.everywhere != SETTINGS_PAGES[index - 1].everywhere;
+        if first {
+            let title = if entry.everywhere {
+                words::ALL_PROJECTS
+            } else {
+                project.name.as_str()
+            };
+            nav = nav.push(
+                container(
+                    text(title)
+                        .size(SMALL)
+                        .font(semibold())
+                        .color(MUTED)
+                        .wrapping(text::Wrapping::None),
+                )
+                .clip(true)
+                .padding(Padding {
+                    top: if index == 0 { 0.0 } else { sp::S16 },
+                    bottom: sp::S4,
+                    left: sp::S12,
+                    right: 0.0,
+                }),
+            );
+        }
         let on = index == page;
         nav = nav.push(
-            button(labeled(*mark, name, if on { VIOLET } else { MUTED }))
-                .width(Fill)
-                .padding([sp::S8, sp::S12])
-                .style(crate::style::nav(on))
-                .on_press(Message::SettingsPage(index)),
+            button(labeled(
+                entry.icon,
+                entry.name,
+                if on { VIOLET } else { MUTED },
+            ))
+            .width(Fill)
+            .padding([sp::S8, sp::S12])
+            .style(crate::style::nav(on))
+            .on_press(Message::SettingsPage(index)),
         );
     }
 
-    // Each page is a few groups of rows.
+    // Each page is a few groups of rows under plain headings.
     let body: Vec<El<'a>> = match page {
-        0 => vec![
-            rows(vec![
-                field(
-                "Name",
-                "",
+        PAGE_PROJECT => {
+            let delete_label = if settings.confirm_delete {
+                "Click again to remove"
+            } else {
+                "Remove project"
+            };
+            let mut repos: Vec<El<'a>> = project
+                .repos
+                .iter()
+                .enumerate()
+                .map(|(index, repo)| repo_block(settings, index, repo))
+                .collect();
+            repos.push(
                 row![
-                    text_field("My product", &settings.name, Message::SetName),
-                    button(text("Save").size(text_size::LABEL).font(bold()))
-                        .padding([sp::S8, sp::S20])
-                        .style(solid(VIOLET))
-                        .on_press(Message::SaveSettings),
-                    saved_note(settings, Saved::Name),
+                    button(labeled(Icon::Plus, "Add a repo", MUTED))
+                        .padding(sp::BUTTON)
+                        .style(ghost(true))
+                        .on_press(Message::AddRepo),
+                    text("Each repo has its own team lead and board.")
+                        .size(text_size::CAPTION)
+                        .color(MUTED),
                 ]
-                .spacing(sp::S8)
+                .spacing(sp::S12)
                 .align_y(Center)
-                .into()
-            ),
-                field(
-                "Repos",
-                "Each repo has its own team lead and board. On the right: how many workers that team lead may run at the same time. Press − at 1 to let the team lead decide.",
-                repos.into()
-            ),
-            ]),
-            rows(vec![
-                setting(
-                "Workers at the same time, whole project",
-                "The top limit for all repos together. The orchestrator and team leads are not counted and never wait. A lower number is gentler on your usage limits.",
-                saved_row(settings, Setting::Parallel, stepper(project.max_running.to_string(), Message::Parallel)),
-            ),
-                setting(
-                "Orchestrator checks the team leads",
-                "Every this many minutes. Sugento looks first, which costs nothing, and asks the orchestrator only when something needs doing. 0 turns it off.",
-                saved_row(settings, Setting::ChiefCheck, stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck)),
-            ),
-                setting(
-                "Team leads check their workers",
-                "Every this many minutes, in the same way. 0 turns it off.",
-                saved_row(settings, Setting::LeadCheck, stepper(project.lead_check_minutes.to_string(), Message::LeadCheck)),
-            ),
-                setting(
-                "Quiet minutes before a worker is nudged",
-                "A worker with an unfinished task that sits idle this long is reminded. A worker that stays lost is passed up, one step per this many minutes: team lead, orchestrator, you. A worker you stopped is never nudged.",
-                saved_row(settings, Setting::QuietMinutes, stepper(project.quiet_minutes.to_string(), Message::QuietMinutes)),
-            ),
-                setting(
-                "Decisions",
-                "Ask me: agents bring decisions to you. Autopilot: they decide, review and merge by themselves, and ask only before something that cannot be undone.",
-                saved_row(settings, Setting::Mode, mode_picker(project.mode)),
-            ),
-            ]),
-            rows(vec![
-                setting(
-                "Remove this project",
-                "Removes it from Sugento only. Your repos, branches and pull requests are not touched.",
-                button(labeled(Icon::Trash, delete_label, INK))
-                    .padding(sp::BUTTON)
-                    .style(solid(RED))
-                    .on_press(Message::DeleteProject)
-                    .into(),
-            ),
-            ]),
-        ],
-        1 => vec![
-            rows(vec![
-                field(
-                "Orchestrator and team leads",
-                "Team leads follow the orchestrator unless you choose another model in their popup.",
-                row![chief_chips, saved_note(settings, Saved::Chief)]
-                    .spacing(sp::S8)
-                    .align_y(Center)
-                    .into(),
-            ),
-                field(
-                "Workers",
-                "Pick one or more, from any company. Team leads choose one per task.",
-                row![worker_chips, saved_note(settings, Saved::Workers)]
-                    .spacing(sp::S8)
-                    .align_y(Center)
-                    .into(),
-            ),
-                field(
-                "Reviewer",
-                "The model that reviews pull requests. Automatic takes the cheapest worker model that did not write the code.",
-                row![reviewer_chips(project), saved_note(settings, Saved::Reviewer)]
-                    .spacing(sp::S8)
-                    .align_y(Center)
-                    .into(),
-            ),
-            ]),
-            rows(vec![
-                setting(
-                "Progress report to you",
-                "In Autopilot, a short report on General every this many minutes while work runs, and after merges. Sugento builds it from the board, so it costs nothing. 0 turns it off.",
-                saved_row(settings, Setting::Report, stepper(project.report_minutes.to_string(), Message::ReportEvery)),
-            ),
-                setting(
-                "Self-fix tries",
-                "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
-                saved_row(settings, Setting::FixTries, stepper(project.max_fix.to_string(), Message::FixTries)),
-            ),
-            ]),
-        ],
-        2 => vec![rows(vec![field(
+                .into(),
+            );
+            vec![
+                group(
+                    "GENERAL",
+                    vec![
+                        setting(
+                            "Name",
+                            "How this project is called in the list on the left.",
+                            row![
+                                container(text_field(
+                                    "My product",
+                                    &settings.name,
+                                    Message::SetName
+                                ))
+                                .width(260),
+                                button(text("Save").size(text_size::LABEL).font(bold()))
+                                    .padding([sp::S8, sp::S20])
+                                    .style(solid(VIOLET))
+                                    .on_press(Message::SaveSettings),
+                                saved_note(settings, Saved::Name),
+                            ]
+                            .spacing(sp::S8)
+                            .align_y(Center)
+                            .into(),
+                        ),
+                        setting(
+                            "Decisions",
+                            "Ask me: agents bring decisions to you. Autopilot: they decide, review and merge by themselves, and ask only before something that cannot be undone.",
+                            saved_row(settings, Setting::Mode, mode_picker(project.mode)),
+                        ),
+                    ],
+                ),
+                group("REPOS", repos),
+                group(
+                    "WORKERS AND CHECKS",
+                    vec![
+                        setting(
+                            "Workers at the same time, whole project",
+                            "The top limit for all repos together. The orchestrator and team leads are not counted and never wait. A lower number is gentler on your usage limits.",
+                            saved_row(settings, Setting::Parallel, stepper(project.max_running.to_string(), Message::Parallel)),
+                        ),
+                        setting(
+                            "Orchestrator checks the team leads",
+                            "Every this many minutes. Sugento looks first, which costs nothing, and asks the orchestrator only when something needs doing. 0 turns it off.",
+                            saved_row(settings, Setting::ChiefCheck, stepper(project.chief_check_minutes.to_string(), Message::ChiefCheck)),
+                        ),
+                        setting(
+                            "Team leads check their workers",
+                            "Every this many minutes, in the same way. 0 turns it off.",
+                            saved_row(settings, Setting::LeadCheck, stepper(project.lead_check_minutes.to_string(), Message::LeadCheck)),
+                        ),
+                        setting(
+                            "Quiet minutes before a worker is nudged",
+                            "A worker with an unfinished task that sits idle this long is reminded. A worker that stays lost is passed up, one step per this many minutes: team lead, orchestrator, you. A worker you stopped is never nudged.",
+                            saved_row(settings, Setting::QuietMinutes, stepper(project.quiet_minutes.to_string(), Message::QuietMinutes)),
+                        ),
+                    ],
+                ),
+                group("STORAGE", vec![storage_row(settings)]),
+                group(
+                    "REMOVE",
+                    vec![setting(
+                        "Remove this project",
+                        "Removes it from Sugento only. Your repos, branches and pull requests are not touched.",
+                        button(labeled(Icon::Trash, delete_label, INK))
+                            .padding(sp::BUTTON)
+                            .style(solid(RED))
+                            .on_press(Message::DeleteProject)
+                            .into(),
+                    )],
+                ),
+            ]
+        }
+        PAGE_TEAM => {
+            let team: Vec<String> = std::iter::once(&*settings.chief)
+                .chain(settings.workers.split(','))
+                .map(|m| m.trim().to_owned())
+                .collect();
+            let chief_chips = model_picker(
+                app,
+                false,
+                vec![settings.chief.trim().to_owned()],
+                &team,
+                Message::PickChief,
+            );
+            let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
+            let worker_chips = model_picker(
+                app,
+                true,
+                picked.iter().map(|s| s.to_string()).collect(),
+                &team,
+                Message::ToggleWorker,
+            );
+            vec![
+                group(
+                    "MODELS",
+                    vec![
+                        field(
+                            "Orchestrator and team leads",
+                            "Team leads follow the orchestrator unless you choose another model in their popup.",
+                            row![chief_chips, saved_note(settings, Saved::Chief)]
+                                .spacing(sp::S8)
+                                .align_y(Center)
+                                .into(),
+                        ),
+                        field(
+                            "Worker models",
+                            "Pick one or more, from any company. Team leads choose one per task.",
+                            row![worker_chips, saved_note(settings, Saved::Workers)]
+                                .spacing(sp::S8)
+                                .align_y(Center)
+                                .into(),
+                        ),
+                        field(
+                            "Reviewer",
+                            "The model that reviews pull requests. Automatic takes the cheapest worker model that did not write the code.",
+                            row![reviewer_chips(project), saved_note(settings, Saved::Reviewer)]
+                                .spacing(sp::S8)
+                                .align_y(Center)
+                                .into(),
+                        ),
+                    ],
+                ),
+                group(
+                    "WHILE WORK RUNS",
+                    vec![
+                        setting(
+                            "Progress report to you",
+                            "In Autopilot, a short report on General every this many minutes while work runs, and after merges. Sugento builds it from the board, so it costs nothing. 0 turns it off.",
+                            saved_row(settings, Setting::Report, stepper(project.report_minutes.to_string(), Message::ReportEvery)),
+                        ),
+                        setting(
+                            "Self-fix tries",
+                            "How often a worker fixes failing checks or review comments by itself before the card becomes your call.",
+                            saved_row(settings, Setting::FixTries, stepper(project.max_fix.to_string(), Message::FixTries)),
+                        ),
+                    ],
+                ),
+            ]
+        }
+        PAGE_BOARD => vec![rows(vec![field(
             "Columns",
             "Rename them, change their order with the arrows, and hide the ones you do not need. Shipped keeps the last merged cards of each repo.",
-            lanes.into()
+            columns_editor(settings, project),
         )])],
-        3 => vec![rows(
-            [setting(
-            "Full access",
-            "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
-            saved_row(settings, Setting::Access, switch(project.full_access, Message::ToggleAccess)),
-        ),
-        setting(
-            "Live session",
-            "On: Claude and Codex agents keep one process open and answer faster. Off: a new process for each message. Any problem falls back to the usual way.",
-            saved_row(settings, Setting::Live, switch(project.live_session, Message::ToggleLiveSession)),
-        )]
-        .into_iter()
-        .chain(app.has_tools().then(|| {
-            setting(
-                "Project tools for workers",
-                "On: a worker with full access also gets the MCP servers of its repo's `.mcp.json`, after you approve the file. The orchestrator and team leads never do, and nobody gets your own servers.",
-                saved_row(settings, Setting::Tools, switch(!project.sugento_tools_only, Message::ToggleProjectTools)),
-            )
-        }))
-        .collect(),
+        PAGE_PERMISSIONS => vec![rows(
+            std::iter::once(setting(
+                "Full access",
+                "Off: agents may read and change files, and use Git and GitHub. On: they may run any command, which they need to run your tests.",
+                saved_row(settings, Setting::Access, switch(project.full_access, Message::ToggleAccess)),
+            ))
+            .chain(app.has_tools().then(|| {
+                setting(
+                    "Project tools for workers",
+                    "On: a worker with full access also gets the MCP servers of its repo's `.mcp.json`, after you approve the file. The orchestrator and team leads never do, and nobody gets your own servers.",
+                    saved_row(settings, Setting::Tools, switch(!project.sugento_tools_only, Message::ToggleProjectTools)),
+                )
+            }))
+            .collect(),
         )],
-        5 => vec![
-            metrics_table(project),
-            text("Message: waiting to start, for a message or for you. Review: waiting for review or merge. A + after tokens means some replies gave no count, so the real number is higher. Team leads and the orchestrator are not counted.")
-                .size(text_size::CAPTION)
-                .color(MUTED).into(),
-        ],
-        _ => vec![
-            rows(vec![
-                setting(
-                "Updates",
-                concat!(
-                    "You have Sugento ",
-                    env!("CARGO_PKG_VERSION"),
-                    ". The app looks for a new version when it starts and every six hours, and installs it on one click."
+        PAGE_SPEED => {
+            let mut body = vec![
+                group(
+                    "REPLIES",
+                    vec![setting(
+                        "Faster replies",
+                        "On: Claude and Codex agents keep one process open and answer sooner. Off: a new process for each message. Any problem falls back to the usual way.",
+                        saved_row(settings, Setting::Live, switch(project.live_session, Message::ToggleLiveSession)),
+                    )],
                 ),
-                {
-                    let (note, tint) = if let Some(error) = &app.update_error {
-                        (error.clone(), ORANGE)
-                    } else if let Some(release) = &app.update {
-                        (format!("Version {} is out", release.version), GREEN)
-                    } else if app.checking {
-                        ("Checking…".to_owned(), MUTED)
-                    } else if app.checked {
-                        ("You have the latest version".to_owned(), GREEN)
-                    } else {
-                        (String::new(), MUTED)
-                    };
-                    let action: El<'a> = match &app.update {
-                        Some(release) if !release.zip.is_empty() => button(
-                            text(if app.updating {
-                                "Updating…"
-                            } else {
-                                "Update and restart"
-                            })
-                            .size(text_size::LABEL)
-                            .font(bold()),
-                        )
-                        .padding(sp::BUTTON)
-                        .style(solid(VIOLET))
-                        .on_press_maybe((!app.updating).then_some(Message::UpdateNow))
-                        .into(),
-                        _ => button(text("Check now").size(text_size::LABEL))
-                            .padding(sp::BUTTON)
-                            .style(ghost(true))
-                            .on_press_maybe((!app.checking).then_some(Message::CheckUpdate))
-                            .into(),
-                    };
-                    row![text(note).size(text_size::CAPTION).color(tint), action]
-                        .spacing(sp::S12)
-                        .align_y(Center)
-                        .into()
-                },
-            ),
-                setting(
-                "Subscription usage",
-                "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
-                saved_row(settings, Setting::Usage, switch(app.state.show_usage, Message::ToggleUsage)),
-            ),
-                setting(
-                "Use the old chat view",
-                "The chat as it looked before the rebuild. It will be removed in a later release.",
-                saved_row(settings, Setting::OldChat, switch(app.state.old_chat, Message::ToggleOldChat)),
-            ),
-                setting(
-                "Zoom",
-                "Makes the whole app smaller or bigger. Also: Ctrl with plus or minus.",
-                saved_row(
-                    settings,
-                    Setting::Zoom,
-                    stepper(
-                        format!("{}%", (app.state.scale * 100.0).round()),
-                        Message::Zoom
-                    )
+                group(
+                    "NEW WORKERS",
+                    project
+                        .repos
+                        .iter()
+                        .enumerate()
+                        .map(|(index, repo)| repo_speed(settings, index, repo))
+                        .collect(),
                 ),
-            ),
+            ];
+            // The legend explains the table, so it shows only with one.
+            let measured = project.cards.iter().any(|c| c.metrics.measured());
+            let mut times = column![metrics_table(project)].spacing(sp::S12);
+            if measured {
+                times = times.push(
+                    text("Message: waiting to start, for a message or for you. Review: waiting for review or merge. A + after tokens means some replies gave no count, so the real number is higher. Team leads and the orchestrator are not counted.")
+                        .size(text_size::CAPTION)
+                        .color(MUTED),
+                );
+            }
+            body.push(group(
+                "TASKS",
+                vec![field(
+                    "Time per task",
+                    "How long each task took and how many tokens it used, from start to merged.",
+                    times.into(),
+                )],
+            ));
+            body
+        }
+        _ => {
+            let look = vec![
                 setting(
-                "Board zoom",
-                "Hold Ctrl and turn the mouse wheel over the board to zoom. The map fits the window automatically.",
-                text(format!("{}%", (app.state.board_zoom * 100.0).round()))
-                    .size(text_size::BODY)
-                    .font(bold())
-                    .into(),
-            ),
-                setting(
-                "You are",
-                "Sets the words on the boards. The orchestrator can judge it from how you write.",
-                saved_row(settings, Setting::Profile, profile_picker(app.state.profile.unwrap_or_default())),
-            ),
-                setting(
-                "Reduce motion",
-                "On: cards and columns appear, move and go at once, without animation.",
-                saved_row(
-                    settings,
-                    Setting::Motion,
-                    switch(app.state.reduce_motion, Message::ToggleMotion),
+                    "Zoom",
+                    "Makes the whole app smaller or bigger. Also: Ctrl with plus or minus.",
+                    saved_row(
+                        settings,
+                        Setting::Zoom,
+                        stepper(
+                            format!("{}%", (app.state.scale * 100.0).round()),
+                            Message::Zoom,
+                        ),
+                    ),
                 ),
-            ),
-            ]),
-        ],
+                setting(
+                    "Board zoom",
+                    "Makes the boards smaller or bigger. Also: Ctrl and the mouse wheel over the board.",
+                    saved_row(
+                        settings,
+                        Setting::BoardZoom,
+                        stepper(
+                            format!("{}%", (app.state.board_zoom * 100.0).round()),
+                            Message::BoardZoom,
+                        ),
+                    ),
+                ),
+                setting(
+                    "Reduce motion",
+                    "On: cards and columns appear, move and go at once, without animation.",
+                    saved_row(
+                        settings,
+                        Setting::Motion,
+                        switch(app.state.reduce_motion, Message::ToggleMotion),
+                    ),
+                ),
+                setting(
+                    "You are",
+                    "Sets the words on the boards. The orchestrator can judge it from how you write.",
+                    saved_row(
+                        settings,
+                        Setting::Profile,
+                        profile_picker(app.state.profile.unwrap_or_default()),
+                    ),
+                ),
+            ];
+            let mut body = vec![group("LOOK", look)];
+            body.push(group(
+                "UPDATES AND PLANS",
+                vec![
+                    setting(
+                        "Updates",
+                        concat!(
+                            "You have Sugento ",
+                            env!("CARGO_PKG_VERSION"),
+                            ". The app looks for a new version when it starts and every six hours, and installs it on one click."
+                        ),
+                        update_control(app),
+                    ),
+                    setting(
+                        "Subscription usage",
+                        "Shows in the sidebar how full your Claude and Codex plans are. For this, Sugento reads each tool's sign-in file on this computer and asks only that tool's own service.",
+                        saved_row(settings, Setting::Usage, switch(app.state.show_usage, Message::ToggleUsage)),
+                    ),
+                ],
+            ));
+            // An internal switch: shown only for testing, or to turn it
+            // back off when it is on.
+            if debug_settings() || app.state.old_chat {
+                body.push(group(
+                    "TESTING",
+                    vec![setting(
+                        "Use the old chat view",
+                        "The chat as it looked before the rebuild. It will be removed in a later release.",
+                        saved_row(settings, Setting::OldChat, switch(app.state.old_chat, Message::ToggleOldChat)),
+                    )],
+                ));
+            }
+            body
+        }
     };
     let mut content = column![
         column![
-            text(SETTINGS_PAGES[page].1)
+            text(SETTINGS_PAGES[page].name)
                 .size(text_size::PAGE)
                 .font(bold()),
-            text(SETTINGS_PAGES[page].2)
+            text(SETTINGS_PAGES[page].about)
                 .size(text_size::BODY)
                 .color(MUTED)
         ]
@@ -6987,7 +7214,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     if let Some(error) = &settings.error {
         content = content.push(text(error).size(text_size::CAPTION).color(RED));
     }
-    let content = content.push(Column::with_children(body).spacing(sp::S20));
+    let content = content.push(Column::with_children(body).spacing(sp::S24));
 
     column![
         header,

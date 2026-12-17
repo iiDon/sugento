@@ -2,8 +2,9 @@
 //! thing that needs the user (Ctrl+J).
 //!
 //! The palette is one search box over projects, tasks, agents, the
-//! settings pages and the common actions. Each result only sends messages
-//! the app already has, so nothing here does the work a second time.
+//! settings pages and each setting on them, and the common actions. Each
+//! result only sends messages the app already has, so nothing here does
+//! the work a second time.
 //!
 //! The list is built once, when the palette opens. Typing scores the same
 //! list again without making new text, so it stays quick with hundreds of
@@ -587,13 +588,13 @@ pub fn items(app: &App) -> Vec<Item> {
         }
     }
     if current.is_some() {
-        for (at, (mark, name, about)) in crate::ui::SETTINGS_PAGES.iter().enumerate() {
+        for (at, page) in crate::ui::SETTINGS_PAGES.iter().enumerate() {
             out.push(Item {
                 go: Go::Page(at),
-                icon: *mark,
+                icon: page.icon,
                 tint: MUTED,
-                title: format!("Settings: {name}"),
-                detail: (*about).to_owned(),
+                title: format!("Settings: {}", page.name),
+                detail: page.about.to_owned(),
                 hint: "Open in settings",
                 number: None,
                 key: None,
@@ -610,6 +611,24 @@ pub fn items(app: &App) -> Vec<Item> {
         }
         for card in &project.cards {
             out.push(card_item(project, card, Some(&project.name)));
+        }
+    }
+    // Each setting by its own name, last: an empty search shows the tasks
+    // first, and a search finds the setting and opens its page.
+    if current.is_some() {
+        for (at, name) in crate::ui::SETTINGS_ROWS {
+            let page = &crate::ui::SETTINGS_PAGES[at];
+            out.push(Item {
+                go: Go::Page(at),
+                icon: page.icon,
+                tint: MUTED,
+                title: name.to_owned(),
+                detail: format!("Settings: {}", page.name),
+                hint: "Open in settings",
+                number: None,
+                key: None,
+                boost: 0,
+            });
         }
     }
     out
