@@ -1412,6 +1412,7 @@ fn without_a_profile_a_codex_turn_uses_the_block_and_says_so_in_the_log() {
         agent.instructions = format!("{}+tools", crate::prompts::version(project, &agent));
         let (text, _) = crate::opening(project, &agent, true, false);
         assert!(!text.contains(crate::prompts::TOOLS), "{text}");
+        assert!(text.contains("\"do\":\"tell\""));
         assert!(text.ends_with(crate::NO_TOOLS), "{text}");
     }
     let (with, _) = crate::opening(project, &agent, true, true);
@@ -1962,6 +1963,11 @@ fn a_failure_to_connect_moves_the_agent_to_the_usual_runner_with_one_log_line() 
         } else {
             // One process per message for this agent from now on.
             assert!(!app.lives.contains_key(&(0, worker)));
+            let turn = &app.turns[&(0, worker)];
+            assert!(!turn.tools);
+            assert!(turn.prompt.contains("\"do\":\"tell\""));
+            assert!(turn.prompt.contains("\"failed:\""));
+            assert!(!turn.prompt.contains(crate::prompts::TOOLS));
         }
         let _ = app.on_run(0, worker, number, RunEvent::Finished { error: None });
     }

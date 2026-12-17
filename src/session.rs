@@ -116,7 +116,7 @@ struct Shared {
     /// Makes a new token for a turn that has to run on the per-turn runner
     /// (the process was closed and took its token with it). Set by the app
     /// for each turn; used once.
-    fresh: Mutex<Option<Fresh>>,
+    fresh: Mutex<Option<(Fresh, String)>>,
     /// The role of the last bound turn. The tool list is fixed at start, so a
     /// turn with another role cannot use this process.
     role: Mutex<Option<crate::model::Role>>,
@@ -201,9 +201,9 @@ impl Live {
     }
 
     /// What to call for a new token if this turn falls back to the per-turn
-    /// runner.
-    pub fn set_fresh(&self, fresh: Fresh) {
-        *lock(&self.0.fresh) = Some(fresh);
+    /// runner, and the prompt to use if a token cannot be made.
+    pub fn set_fresh(&self, fresh: Fresh, block: String) {
+        *lock(&self.0.fresh) = Some((fresh, block));
     }
 
     /// Took the pass back, for a turn that runs on the per-turn runner.
@@ -694,15 +694,18 @@ fn turn_with(
                 // is stopped (the stream is dropped).
                 // A process closed for want of a `result` took its token with
                 // it: the turn gets a new one.
+                let mut request = request;
                 let fresh = lock(&live.0.fresh).take();
                 let pass = live.take_pass().or_else(|| {
-                    request
-                        .mcp
-                        .as_ref()
-                        .and_then(|_| fresh.and_then(|make| make()))
+                    let (make, block) = fresh?;
+                    let pass = make();
+                    if pass.is_none() {
+                        request.prompt = block;
+                    }
+                    pass
                 });
                 live.close();
-                let mut request = request;
+                let lost_tools = request.mcp.is_some() && pass.is_none();
                 match (&pass, bind) {
                     (Some(pass), Some((owner, role))) => {
                         pass.bind(owner, role);
@@ -718,6 +721,8 @@ fn turn_with(
                 let inner: Events = Box::pin(runner::tree::after(vec![killed], move || {
                     run(request, fallback_tree)
                 }));
+                let notice = lost_tools.then_some(RunEvent::Tools(false));
+                let inner = stream::iter(notice).chain(inner);
                 Box::pin(stream::unfold(
                     (inner, pass),
                     |(mut inner, pass)| async move {
