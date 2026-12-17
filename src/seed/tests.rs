@@ -461,6 +461,30 @@ fn cargo(dir: &Path, args: &[&str]) -> String {
     text
 }
 
+/// Every compiled library (`.rlib`, `.rmeta`) under `dir`, with its bytes.
+/// Cargo's incremental cache is left out.
+fn libraries(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(folder) = todo.pop() {
+        for entry in fs::read_dir(&folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if entry.file_name() != "incremental" {
+                    todo.push(path);
+                }
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("rlib" | "rmeta")
+            ) {
+                let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+                found.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
 /// What `seedprobe` prints when run from `dir`.
 fn run_out(dir: &Path) -> String {
     let out = std::process::Command::new("cargo")
@@ -498,6 +522,8 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
         100,
     );
     cargo(&main.0, &["build"]);
+    let main_libraries = libraries(&main.0.join("target"));
+    assert!(!main_libraries.is_empty());
 
     // A new folder: the same sources, new file times, as a git checkout has.
     fs::copy(main.0.join("Cargo.toml"), tree.0.join("Cargo.toml")).unwrap();
@@ -566,6 +592,20 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
     // The source folder was not touched by the copy or the build: the new
     // folder's rebuild replaced its linked library instead of writing into
     // it, so the source still runs its own code and is still Fresh (#344).
+    // Fresh and the old exe alone would not show a write into a shared file:
+    // the source's libraries must be byte for byte what they were, and the
+    // new folder's must be new files, not the same ones.
+    assert!(
+        libraries(&main.0.join("target")) == main_libraries,
+        "a build in the new folder wrote into the source's libraries"
+    );
+    let tree_libraries = libraries(&tree.0.join("target"));
+    assert!(
+        main_libraries
+            .iter()
+            .any(|(name, bytes)| tree_libraries.get(name).is_some_and(|b| b != bytes)),
+        "the rebuild must have replaced a linked library"
+    );
     let source = cargo(&main.0, &["build", "-v"]);
     assert!(
         source.lines().any(|l| l.contains("Fresh seedprobe"))
@@ -645,6 +685,69 @@ fn libraries_are_copied_outside_a_cargo_target_or_with_links_off() {
         let seeded = fs::read_to_string(tree.0.join("target/debug/deps/liba-1.rlib")).unwrap();
         assert_eq!(seeded, "old");
     }
+}
+
+/// A library that cannot be linked is copied, and the copy is its own file.
+/// Here the link fails because the name is taken; the copy then replaces it.
+#[test]
+fn a_library_that_cannot_be_linked_is_copied() {
+    let from = Temp::new("linkfail-from");
+    let to = Temp::new("linkfail-to");
+    put(&from.0, "deps/liba-1.rlib", "old", 100);
+    put(&to.0, "deps/liba-1.rlib", "stale", 100);
+    let linked = copy_tree(
+        &from.0,
+        &from.0,
+        &to.0,
+        &env(),
+        SystemTime::now(),
+        None,
+        true,
+    );
+    assert!(matches!(linked, Ok(0)));
+    assert_eq!(
+        fs::read_to_string(to.0.join("deps/liba-1.rlib")).unwrap(),
+        "old"
+    );
+    fs::write(from.0.join("deps/liba-1.rlib"), "new").unwrap();
+    assert_eq!(
+        fs::read_to_string(to.0.join("deps/liba-1.rlib")).unwrap(),
+        "old"
+    );
+}
+
+/// NTFS allows 1023 names for one file. A library at that limit is copied
+/// instead of failing the seed.
+#[cfg(windows)]
+#[test]
+fn a_library_at_the_ntfs_link_limit_is_copied() {
+    let main = Temp::new("linklimit-main");
+    let tree = Temp::new("linklimit-tree");
+    let extra = Temp::new("linklimit-extra");
+    put(&main.0, "target/CACHEDIR.TAG", CARGO_TAG, 100);
+    put(&main.0, "target/debug/deps/liba-1.rlib", "old", 100);
+    let lib = main.0.join("target/debug/deps/liba-1.rlib");
+    // Use up every name. A file system without such a limit never fails here.
+    let full = (0..1100).any(|i| fs::hard_link(&lib, extra.0.join(format!("{i}"))).is_err());
+    if !full {
+        eprintln!("no link limit on this file system: nothing to test");
+        return;
+    }
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(matches!(out, Outcome::Copied(_, _, 0)), "{out:?}");
+    let seeded = tree.0.join("target/debug/deps/liba-1.rlib");
+    assert_eq!(fs::read_to_string(&seeded).unwrap(), "old");
+    fs::write(&lib, "new").unwrap();
+    assert_eq!(
+        fs::read_to_string(&seeded).unwrap(),
+        "old",
+        "must be a copy"
+    );
 }
 
 /// A file that changes while it is copied is never kept: the copy is dropped.
