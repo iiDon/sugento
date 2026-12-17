@@ -6417,15 +6417,14 @@ fn columns_editor<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
 /// The old work folders row: what they take on disk and a button that
 /// frees them, which asks once more first.
 fn storage_row<'a>(settings: &'a Settings) -> El<'a> {
-    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
     let used = match settings.build_bytes {
-        Some(Some(b)) => format!("{} of old work folders", gb(b)),
+        Some(Some(b)) => format!("{} of old work folders", words::disk_space(b)),
         Some(None) => "Their size is unknown: the count failed.".to_owned(),
         None => "Counting…".to_owned(),
     };
     let free_label = if settings.confirm_free {
         match settings.build_bytes {
-            Some(Some(b)) => format!("Click again to delete {}", gb(b)),
+            Some(Some(b)) => format!("Click again to delete {}", words::disk_space(b)),
             _ => "Click again to delete them".to_owned(),
         }
     } else {

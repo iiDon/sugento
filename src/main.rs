@@ -4984,9 +4984,10 @@ impl App {
                 }
                 self.freeing = false;
                 if let Some(settings) = &mut self.settings {
+                    let freed = words::disk_space(bytes);
                     settings.free_note = match why {
-                        Some(why) => format!("Freed {} MB. Not all: {why}", bytes >> 20),
-                        None => format!("Freed {} MB.", bytes >> 20),
+                        Some(why) => format!("Freed {freed}. Not all: {why}"),
+                        None => format!("Freed {freed}."),
                     };
                 }
                 self.count_build_folders()
@@ -5084,7 +5085,7 @@ impl App {
         })
     }
 
-    /// 'Free now': the same checked removal, for ended cards only. The
+    /// 'Free up': the same checked removal, for ended cards only. The
     /// folders are marked in `tidying` until `BuildFreed`, like the normal
     /// cleanup, so no retry, reopen or new turn starts in them meanwhile.
     fn free_build_now(&mut self) -> Task<Message> {

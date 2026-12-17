@@ -7211,6 +7211,19 @@ fn each_setting_is_drawn_on_exactly_one_settings_page() {
 }
 
 #[test]
+fn storage_uses_the_same_decimal_units_before_and_after_cleanup() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::BuildUsage(Some(2_100_000_000)));
+    let _ = app.update(Message::FreeBuild);
+    let texts = settings_texts(&mut app, crate::ui::PAGE_PROJECT);
+    assert!(texts.iter().any(|(t, _)| t == "2.1 GB of old work folders"));
+    assert!(texts.iter().any(|(t, _)| t == "Click again to delete 2.1 GB"));
+    let _ = app.update(Message::BuildFreed(45_000_000, None, vec![]));
+    assert_eq!(app.settings.unwrap().free_note, "Freed 45.0 MB.");
+}
+
+#[test]
 fn the_settings_header_says_all_projects_on_the_app_page_only() {
     use crate::ui::SETTINGS_PAGES;
     let mut app = demo_app();

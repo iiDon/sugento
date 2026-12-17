@@ -376,7 +376,7 @@ pub fn columns(project: &mut Project, count: usize) {
 }
 
 /// What the old work folders of the demo take on disk, for Settings.
-pub const BUILD_BYTES: u64 = 2_254_857_830;
+pub const BUILD_BYTES: u64 = 2_100_000_000;
 
 pub fn state() -> State {
     let repos = ["web", "api", "mobile"];
