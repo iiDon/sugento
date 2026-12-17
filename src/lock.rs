@@ -85,6 +85,11 @@ fn ask_to_keep_waiting() -> bool {
     if std::env::var_os("SUGENTO_NO_DIALOG").is_some() {
         return false;
     }
+    // No screen (a CI box over SSH): a dialog could not be answered.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
+    }
     let keep = crate::words::UPDATE_KEEP_WAITING;
     let answer = rfd::MessageDialog::new()
         .set_title("Sugento")
@@ -467,6 +472,30 @@ mod tests {
     #[test]
     fn the_new_app_waits_longer_than_the_old_app_does_for_its_save() {
         assert!(HANDOVER_WAIT >= crate::store::QUIT_WAIT + Duration::from_secs(10));
+    }
+
+    #[test]
+    fn opening_the_app_twice_refuses_at_once_without_the_update_wait() {
+        let dir = temp("twice");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), "1\na\n").unwrap();
+        let asked = Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        // No handover, or a handover from some other process: no update.
+        for handover in [None, Some(7)] {
+            let began = Instant::now();
+            let error = acquire_asking(&dir, 9, handover, &fake, HANDOVER_WAIT, &ask)
+                .err()
+                .unwrap();
+            assert!(began.elapsed() < Duration::from_secs(5));
+            assert!(error.contains("already running"));
+        }
+        assert_eq!(asked.get(), 0);
+        assert_eq!(read(&dir), "1\na\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
