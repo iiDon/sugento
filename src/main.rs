@@ -5123,7 +5123,11 @@ impl App {
                 let Some(project) = self.project() else {
                     return Task::none();
                 };
-                if !project.cards.iter().any(|c| c.id == card && c.can_talk_about()) {
+                if !project
+                    .cards
+                    .iter()
+                    .any(|c| c.id == card && c.can_talk_about())
+                {
                     return Task::none();
                 }
                 let Some(chief) = project.chief().map(|a| a.id) else {
@@ -7987,7 +7991,10 @@ impl App {
                 }
                 let unsent = agent.unsent.take();
                 let turn = self.turns.remove(&(pi, id));
-                if turn.as_ref().is_some_and(|t| t.retire_live || t.discard_chat) {
+                if turn
+                    .as_ref()
+                    .is_some_and(|t| t.retire_live || t.discard_chat)
+                {
                     end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                 }
                 let connected = turn.as_ref().is_some_and(|t| t.connected);

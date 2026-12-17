@@ -1187,7 +1187,11 @@ fn the_popup_cannot_open_a_finished_or_archived_thread() {
         project.cards[0].finished = Some(!merged);
         project.archive_threads();
         let texts = texts_at(&app, iced::Size::new(1868.0, 1147.0));
-        assert!(!texts.iter().any(|(t, _)| t == crate::words::TALK_ABOUT_CARD));
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t == crate::words::TALK_ABOUT_CARD)
+        );
         // A queued click from the previously active card must also be ignored.
         let _ = app.update(Message::TalkAboutCard(id));
         assert!(app.popup.is_some());
@@ -1671,7 +1675,8 @@ fn trimming_shipped_cards_keeps_the_archived_talk_out_of_general() {
     assert_eq!(project.home(thread), thread);
     assert!(project.cards.iter().any(|c| c.id == id && c.is_archived()));
     assert_eq!(project.cards.len(), 9, "the other old card had no talk");
-    let archived = crate::ui::threads::archived(project, project.chief().unwrap(), model::Thread::General);
+    let archived =
+        crate::ui::threads::archived(project, project.chief().unwrap(), model::Thread::General);
     assert!(archived.iter().any(|line| line.thread == thread));
 }
 

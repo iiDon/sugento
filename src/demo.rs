@@ -832,6 +832,12 @@ pub fn archive_one(project: &mut Project) {
         .find(|c| c.title == "Gift card purchase page")
     {
         card.merged = true;
+        card.kind = Kind::Shipped;
+        card.merged_at = now();
+        card.label = "Merged".to_owned();
+        if let Some(pr) = &mut card.pr {
+            pr.state = "MERGED".to_owned();
+        }
     }
     project.archive_threads();
 }
