@@ -334,6 +334,9 @@ pub struct Agent {
     pub busy: bool,
     #[serde(skip)]
     pub activity: String,
+    /// When `activity` last came in from the stream, in seconds; 0 if never.
+    #[serde(skip)]
+    pub activity_at: u64,
     #[serde(skip)]
     pub turn_text: String,
     /// The message being written right now, shown while it streams in.
@@ -451,6 +454,7 @@ impl Agent {
             turn_mark: 0,
             busy: false,
             activity: String::new(),
+            activity_at: 0,
             turn_text: String::new(),
             live: String::new(),
             rows: Vec::new(),
@@ -1380,7 +1384,16 @@ impl Project {
                     status::State::Working { step, .. } => step.clone(),
                     other => other.text(crate::resume::local_offset()),
                 };
-                (state.kind(), label)
+                // A running worker's card follows the stage of its work:
+                // opening the pull request, waiting for CI, ready to merge.
+                let running = self.agent(card.worker).is_some_and(|w| w.busy);
+                let kind = match &state {
+                    status::State::Working { step, .. } if running => {
+                        crate::stage::column(crate::stage::of(step), card).unwrap_or(state.kind())
+                    }
+                    _ => state.kind(),
+                };
+                (kind, label)
             };
             // A plain line from the app wins over the state's words.
             let worker = self

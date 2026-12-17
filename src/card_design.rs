@@ -506,18 +506,57 @@ pub fn activity(agent: &Agent) -> Option<String> {
     if !agent.busy || agent.stopped_by_user || agent.activity.is_empty() {
         return None;
     }
-    let step = match agent.activity.strip_prefix("Running ") {
-        Some(command) => format!("Running {}", command_name(command)),
-        None => agent.activity.clone(),
+    let command = agent.activity.strip_prefix("Running ");
+    // A push, a new pull request or a wait for CI in plain words.
+    let plain = command.and_then(crate::stage::line);
+    let step = match (plain, command) {
+        (Some(line), _) => line.to_owned(),
+        (None, Some(command)) => format!("Running {}", command_name(command)),
+        (None, None) => agent.activity.clone(),
     };
-    let over = agent
-        .rows
-        .last()
-        .filter(|row| row.state != stream::State::Running && agent.activity != "Thinking");
+    let over = agent.rows.last().filter(|row| {
+        row.state != stream::State::Running && agent.activity != "Thinking" && plain.is_none()
+    });
     Some(match over {
         Some(row) => chatlog::plain(&step, row.state == stream::State::Failed),
         None => step,
     })
+}
+
+/// The live line of a card's running worker: `activity`, with the checks
+/// counted while it waits for CI ("Waiting for CI 2/3").
+pub fn live_line(card: &Card, agent: &Agent) -> Option<String> {
+    let line = activity(agent)?;
+    Some(match crate::stage::checks(card) {
+        Some(count) if line == "Waiting for CI" => format!("{line} {count}"),
+        _ => line,
+    })
+}
+
+/// "12s ago": when the live line came in from the stream.
+pub fn since(agent: &Agent, now: u64) -> Option<String> {
+    let live = agent.busy && !agent.stopped_by_user && !agent.activity.is_empty();
+    (live && agent.activity_at > 0).then(|| {
+        format!(
+            "{} ago",
+            metrics::span(now.saturating_sub(agent.activity_at))
+        )
+    })
+}
+
+/// Percent done: what the agent set, else the share of its steps that are
+/// done or skipped, so the bar follows the steps.
+pub fn percent(design: &Design) -> Option<u8> {
+    if design.progress.is_some() {
+        return design.progress;
+    }
+    let total = design.steps.len();
+    let done = design
+        .steps
+        .iter()
+        .filter(|step| matches!(step.state, StepState::Done | StepState::Skipped))
+        .count();
+    (total > 0).then(|| (done * 100 / total) as u8)
 }
 
 /// The program a command runs, with its subcommand for a few well known

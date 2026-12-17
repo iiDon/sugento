@@ -54,6 +54,7 @@ mod shortcuts;
 mod slow;
 #[cfg(debug_assertions)]
 mod smoke;
+mod stage;
 mod status;
 mod status_card;
 mod store;
@@ -6567,7 +6568,10 @@ impl App {
                         entry.reply_to = reply_to;
                     }
                 }
-                agent.activity = "Thinking".to_owned();
+                if agent.activity != "Thinking" {
+                    agent.activity = "Thinking".to_owned();
+                    agent.activity_at = model::now();
+                }
                 // Steps show while the agent works. The end of the turn does
                 // them again, in order, and reports what was refused.
                 for action in actions::parse(&text).0 {
@@ -6594,6 +6598,7 @@ impl App {
                 agent.live.clear();
                 agent.push(Who::Tool, line.clone());
                 agent.activity = line;
+                agent.activity_at = model::now();
                 project.refresh_cards();
                 Task::none()
             }
@@ -6616,6 +6621,7 @@ impl App {
                 agent.rows.clear();
                 agent.live.clear();
                 agent.activity.clear();
+                agent.activity_at = 0;
                 let mut text = std::mem::take(&mut agent.turn_text);
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message

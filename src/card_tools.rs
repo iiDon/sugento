@@ -638,7 +638,10 @@ mod tests {
     fn a_move_wins_until_the_state_changes_kind() {
         let (mut p, id, worker, lead) = team();
         let testing = add_testing(&mut p);
-        p.agent_mut(worker).unwrap().busy = true;
+        // Working on the code: a running worker's card follows its stage.
+        let agent = p.agent_mut(worker).unwrap();
+        agent.busy = true;
+        agent.activity = "Editing a.rs".to_owned();
         p.refresh_cards();
         assert_eq!(card(&p, id).kind, Kind::Working);
         move_card(&mut p, lead, id, "testing", Some("tests started")).unwrap();

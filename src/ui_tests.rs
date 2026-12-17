@@ -5792,3 +5792,200 @@ fn a_pan_past_the_bottom_saves_no_place_below_it() {
         app.board_at.y
     );
 }
+
+// ---- Live cards: the stream moves the card (issue #436) ----
+
+/// Starts a turn for the worker of the card titled `title` and returns the
+/// worker and the turn's number. Nothing runs: events are fed by hand.
+fn live_worker(app: &mut App, title: &str) -> (model::AgentId, u64) {
+    let card = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.title == title)
+        .expect("the card");
+    let worker = card.worker;
+    let agent = app.state.projects[0].agent_mut(worker).unwrap();
+    agent.busy = false;
+    agent.ready = true;
+    agent.inbox.clear();
+    agent.activity.clear();
+    // The demo starts no process; outside it, it takes stream events.
+    app.demo = true;
+    let _ = app.answer(worker, "go");
+    app.demo = false;
+    let number = app.turns[&(0, worker)].number;
+    (worker, number)
+}
+
+/// One tool line from the worker's stream, as the runner sends it.
+fn stream_line(app: &mut App, (worker, number): (model::AgentId, u64), line: &str) {
+    let event = crate::runner::RunEvent::Tool(line.to_owned());
+    let _ = app.update(Message::Run(0, worker, number, event));
+}
+
+fn card_named<'a>(app: &'a App, title: &str) -> &'a model::Card {
+    app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.title == title)
+        .expect("the card")
+}
+
+/// The demo board, its working cards fed real stream lines.
+fn live_board() -> App {
+    let mut app = demo_app();
+    let steps = |titles: &[&str], done: usize| -> Vec<crate::card_design::Step> {
+        titles
+            .iter()
+            .enumerate()
+            .map(|(at, title)| crate::card_design::Step {
+                title: (*title).to_owned(),
+                state: match at.cmp(&done) {
+                    std::cmp::Ordering::Less => crate::card_design::StepState::Done,
+                    std::cmp::Ordering::Equal => crate::card_design::StepState::Doing,
+                    std::cmp::Ordering::Greater => crate::card_design::StepState::Todo,
+                },
+            })
+            .collect()
+    };
+    let plan = [
+        "Read the code",
+        "Make the change",
+        "Run the tests",
+        "Open the PR",
+        "CI passes",
+    ];
+    let feed = [
+        ("Show balance in the header", "Running npm test -- --run", 2),
+        (
+            "Checkout accepts gift cards",
+            "Running gh pr checks 415 --watch",
+            4,
+        ),
+        (
+            "Redeem screen",
+            "Running git push -u origin redeem-screen",
+            3,
+        ),
+        ("Scan gift card QR code", "Running gh pr create --fill", 3),
+        ("Rate-limit the redeem endpoint", "Editing limits.py", 1),
+    ];
+    for (title, line, done) in feed {
+        let turn = live_worker(&mut app, title);
+        let _ = crate::card_design::set_steps(
+            &mut app.state.projects[0],
+            turn.0,
+            None,
+            &steps(&plan, done),
+        );
+        stream_line(&mut app, turn, line);
+    }
+    app
+}
+
+/// Pictures for the pull request, only when SUGENTO_EVIDENCE names a folder:
+/// the board after real stream lines arrived.
+#[test]
+fn live_card_pictures() {
+    let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") else {
+        return;
+    };
+    let mut app = live_board();
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.panes = [1.0, 0.0];
+    // Only the sample tasks; the extra problem states would push the live
+    // cards out of the picture.
+    let extra = [
+        "Choose the gift card amounts",
+        "Send the gift card by email",
+        "Search orders by name",
+        "Check the store docs",
+        "Cache the product images",
+    ];
+    app.state.projects[0]
+        .cards
+        .retain(|card| !extra.contains(&card.title.as_str()));
+    let size = iced::Size::new(1700.0, 1100.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
+    snap.matches_image(std::path::Path::new(&dir).join("live-board-after.png"))
+        .expect("save the image");
+}
+
+/// Stream events move a running worker's card through the real stages, and
+/// its live line says what it does, with how long ago that came in.
+#[test]
+fn stream_events_show_the_live_line_and_move_the_card() {
+    use model::Kind;
+    let mut app = demo_app();
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.panes = [1.0, 0.0];
+    let title = "Show balance in the header";
+    let turn = live_worker(&mut app, title);
+    let shows = |app: &App, words: &str| {
+        let size = iced::Size::new(1700.0, 1100.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        screen.find(words).is_ok()
+    };
+    let worker = |app: &App| app.state.projects[0].agent(turn.0).unwrap().clone();
+    let set_pr = |app: &mut App, passed, failed, review: &str| {
+        let project = &mut app.state.projects[0];
+        let card = project.cards.iter_mut().find(|c| c.title == title).unwrap();
+        card.pr = Some(model::PrInfo {
+            number: 900,
+            branch: card.branch.clone(),
+            state: "OPEN".to_owned(),
+            review: review.to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            checks_total: 3,
+            checks_passed: passed,
+            checks_failed: failed,
+        });
+    };
+
+    // Tests run: the card stays in its working column, the line says so.
+    stream_line(&mut app, turn, "Running cargo test --workspace");
+    assert_eq!(card_named(&app, title).kind, Kind::Working);
+    let now = model::now();
+    let line = crate::card_design::live_line(card_named(&app, title), &worker(&app));
+    assert_eq!(line.as_deref(), Some("Running cargo test"));
+    let since = crate::card_design::since(&worker(&app), now).expect("a time");
+    assert!(since.ends_with("s ago"), "{since}");
+    assert!(shows(&app, "Running cargo test"));
+    assert!(shows(&app, "Testing"));
+
+    // The push is work too; opening the pull request moves it to checking.
+    stream_line(&mut app, turn, "Running git push -u origin header-balance");
+    assert_eq!(card_named(&app, title).kind, Kind::Working);
+    assert!(shows(&app, "Pushing the branch"));
+    stream_line(&mut app, turn, "Running gh pr create --fill");
+    assert_eq!(card_named(&app, title).kind, Kind::InReview);
+    assert!(shows(&app, "Opening the pull request"));
+
+    // CI runs: it waits in checking and counts the checks.
+    set_pr(&mut app, 2, 0, "");
+    stream_line(&mut app, turn, "Running gh pr checks 900 --watch");
+    assert_eq!(card_named(&app, title).kind, Kind::InReview);
+    assert!(shows(&app, "Waiting for CI 2/3"));
+    assert!(shows(&app, "CI 2/3 passed"));
+
+    // CI failed: the worker fixes it in the working column.
+    set_pr(&mut app, 2, 1, "");
+    stream_line(&mut app, turn, "Editing Header.tsx");
+    assert_eq!(card_named(&app, title).kind, Kind::Working);
+    assert!(shows(&app, "Editing Header.tsx"));
+    assert!(shows(&app, "Fixing the failed check"));
+
+    // All green and approved: ready to merge.
+    set_pr(&mut app, 3, 0, "APPROVED");
+    stream_line(&mut app, turn, "Running gh pr checks 900");
+    assert_eq!(card_named(&app, title).kind, Kind::Ready);
+
+    // The turn ends: no live line is left behind.
+    let end = crate::runner::RunEvent::Finished { error: None };
+    let _ = app.update(Message::Run(0, turn.0, turn.1, end));
+    assert!(worker(&app).activity.is_empty());
+    assert_eq!(crate::card_design::since(&worker(&app), now), None);
+}

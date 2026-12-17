@@ -1,0 +1,288 @@
+//! The stage of a running task, read from the live line of its worker's
+//! stream ("Running cargo test", "Running gh pr checks 12 --watch"), and the
+//! column that stage belongs in. Only real events move a card: nothing here
+//! is timed or made up.
+
+use crate::model::{Card, Kind, PrInfo};
+use crate::review::Verdict;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// Thinking, reporting, or talking to another agent.
+    Other,
+    /// Reading or changing the code.
+    Code,
+    /// Running the tests, a build, a linter or a format check.
+    Test,
+    /// Watching the checks of the pull request.
+    WaitCi,
+    /// Committing or pushing the branch.
+    Push,
+    /// Opening the pull request.
+    OpenPr,
+}
+
+/// The stage of a live line as the runner writes it (`runner::describe_tool`).
+pub fn of(step: &str) -> Stage {
+    if let Some(command) = step.strip_prefix("Running ") {
+        return of_command(command);
+    }
+    let code = step.starts_with("Editing ")
+        || step.starts_with("Writing ")
+        || (step.starts_with("Reading ") && step != "Reading messages")
+        || step.starts_with("Searching ");
+    if code { Stage::Code } else { Stage::Other }
+}
+
+/// The stage of a shell command. A chain counts by its furthest part:
+/// `cargo fmt --check && git push` is a push.
+fn of_command(command: &str) -> Stage {
+    let command = command.trim_end_matches('\u{2026}');
+    command
+        .split(['&', ';', '|'])
+        .map(of_part)
+        .max()
+        .unwrap_or(Stage::Code)
+}
+
+fn of_part(part: &str) -> Stage {
+    let mut words = part
+        .split_whitespace()
+        .skip_while(|word| word.contains('='))
+        .map(|word| word.trim_matches(['"', '\'']));
+    let Some(first) = words.next() else {
+        return Stage::Other;
+    };
+    let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let program = program.strip_suffix(".exe").unwrap_or(program);
+    let sub = words.next().unwrap_or_default();
+    let third = words.next().unwrap_or_default();
+    const TESTERS: [&str; 12] = [
+        "pytest", "jest", "vitest", "tsc", "eslint", "ruff", "mypy", "rspec", "phpunit", "mocha",
+        "flake8", "prettier",
+    ];
+    const SCRIPTS: [&str; 6] = ["test", "lint", "build", "check", "typecheck", "format"];
+    match (program, sub, third) {
+        ("cd", ..) => Stage::Other,
+        ("git", "push", _) | ("git", "commit", _) => Stage::Push,
+        ("gh", "pr", "create") => Stage::OpenPr,
+        ("gh", "pr", "checks") | ("gh", "run", "watch" | "view") => Stage::WaitCi,
+        ("cargo", "test" | "nextest" | "clippy" | "check" | "build" | "fmt", _)
+        | ("go", "test" | "vet" | "build", _)
+        | ("dotnet", "test" | "build", _)
+        | ("make", "test" | "check" | "lint", _) => Stage::Test,
+        ("npm" | "pnpm" | "yarn" | "bun", "test" | "t", _) => Stage::Test,
+        ("npm" | "pnpm" | "yarn" | "bun", "run", script) if SCRIPTS.contains(&script) => {
+            Stage::Test
+        }
+        ("pnpm" | "yarn" | "bun", script, _) if SCRIPTS.contains(&script) => Stage::Test,
+        ("npx" | "pnpx" | "bunx", tool, _) if TESTERS.contains(&tool) => Stage::Test,
+        ("python" | "python3" | "py", "-m", tool) if TESTERS.contains(&tool) => Stage::Test,
+        (tool, ..) if TESTERS.contains(&tool) => Stage::Test,
+        _ => Stage::Code,
+    }
+}
+
+/// The plain words for a command whose stage says more than its name:
+/// "Pushing the branch" for `git push`. None for any other command.
+pub fn line(command: &str) -> Option<&'static str> {
+    let command = command.trim_end_matches('\u{2026}');
+    // The furthest part names the line, as in `of_command`.
+    let part = command
+        .split(['&', ';', '|'])
+        .max_by_key(|part| of_part(part))?;
+    Some(match of_part(part) {
+        Stage::Push if part.split_whitespace().any(|word| word == "commit") => "Committing",
+        Stage::Push => "Pushing the branch",
+        Stage::OpenPr => "Opening the pull request",
+        Stage::WaitCi => "Waiting for CI",
+        _ => return None,
+    })
+}
+
+/// The pull request still open, if the card has one.
+fn open(card: &Card) -> Option<&PrInfo> {
+    card.pr.as_ref().filter(|pr| pr.state == "OPEN")
+}
+
+/// What the worker of this card has to fix, if anything: a failed check,
+/// requested changes, a conflict, or the app's own review findings.
+fn fixing(card: &Card) -> Option<&'static str> {
+    let pr = open(card)?;
+    let (_, _, fixable) = pr.placement();
+    if fixable {
+        return Some(if pr.checks_failed > 0 {
+            "Fixing the failed check"
+        } else if pr.review == "CHANGES_REQUESTED" {
+            "Fixing requested changes"
+        } else {
+            "Fixing the merge conflict"
+        });
+    }
+    let review = &card.review;
+    (review.verdict == Verdict::Findings && !review.spent && review.pr == pr.number)
+        .then_some("Fixing review findings")
+}
+
+/// The column of a card whose worker is running, by the stage of its work.
+/// None keeps it in its working column.
+///
+/// Changing the branch (code, tests, a push) is work. With no pull request
+/// yet, opening one moves the card to checking. Once one is open and nothing
+/// is left to fix, the card goes where the pull request is: checking while
+/// CI or a review runs, ready once it can be merged.
+pub fn column(stage: Stage, card: &Card) -> Option<Kind> {
+    let Some(pr) = open(card) else {
+        return (stage == Stage::OpenPr).then_some(Kind::InReview);
+    };
+    if matches!(stage, Stage::Code | Stage::Test | Stage::Push) || fixing(card).is_some() {
+        return None;
+    }
+    match pr.placement().0 {
+        // CI has not even started while the worker is still at it: nothing
+        // is green yet.
+        Kind::Ready if pr.checks_total == 0 => Some(Kind::InReview),
+        kind @ (Kind::InReview | Kind::Ready) => Some(kind),
+        _ => None,
+    }
+}
+
+/// The few words a card's foot shows for the stage of a running worker:
+/// "Testing", "CI 3/5 passed", "Fixing the failed check". None when the
+/// stage says nothing more than the live line.
+pub fn word(stage: Stage, card: &Card) -> Option<String> {
+    if let Some(fix) = fixing(card) {
+        return Some(fix.to_owned());
+    }
+    let ci = || {
+        open(card)
+            .filter(|pr| pr.checks_total > 0)
+            .map(|pr| format!("CI {}/{} passed", pr.checks_passed, pr.checks_total))
+    };
+    match stage {
+        Stage::Code => Some("Writing code".to_owned()),
+        Stage::Test => Some("Testing".to_owned()),
+        Stage::Push => Some("Pushing".to_owned()),
+        Stage::OpenPr => Some("Opening the pull request".to_owned()),
+        Stage::WaitCi => Some(ci().unwrap_or_else(|| "Waiting for CI".to_owned())),
+        Stage::Other => open(card).map(|pr| pr.placement().1),
+    }
+}
+
+/// "2/3" when the card's pull request has checks; for "Waiting for CI".
+pub fn checks(card: &Card) -> Option<String> {
+    open(card)
+        .filter(|pr| pr.checks_total > 0)
+        .map(|pr| format!("{}/{}", pr.checks_passed, pr.checks_total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_line_names_its_stage() {
+        let cases = [
+            ("Editing ui.rs", Stage::Code),
+            ("Reading main.rs", Stage::Code),
+            ("Searching the code", Stage::Code),
+            ("Reading messages", Stage::Other),
+            ("Thinking", Stage::Other),
+            ("Telling lead:web", Stage::Other),
+            ("Running ls -la", Stage::Code),
+            ("Running cargo test --workspace", Stage::Test),
+            ("Running cd C:/x && cargo test", Stage::Test),
+            ("Running RUST_LOG=1 cargo clippy", Stage::Test),
+            ("Running npm run lint", Stage::Test),
+            ("Running npm test -- --run", Stage::Test),
+            ("Running python -m pytest -q", Stage::Test),
+            ("Running npx vitest run", Stage::Test),
+            ("Running cargo fmt --check && git push", Stage::Push),
+            ("Running git commit -am \"Fix\"", Stage::Push),
+            ("Running git push -u origin fix-x", Stage::Push),
+            ("Running gh pr create --fill", Stage::OpenPr),
+            ("Running git push && gh pr create --fill", Stage::OpenPr),
+            ("Running gh pr checks 12 --watch", Stage::WaitCi),
+            ("Running gh run watch 99", Stage::WaitCi),
+        ];
+        for (step, stage) in cases {
+            assert_eq!(of(step), stage, "{step}");
+        }
+        assert_eq!(line("git push -u origin x"), Some("Pushing the branch"));
+        assert_eq!(line("git commit -m x"), Some("Committing"));
+        assert_eq!(
+            line("cargo fmt && gh pr create --fill"),
+            Some("Opening the pull request")
+        );
+        assert_eq!(line("gh pr checks 3 --watch"), Some("Waiting for CI"));
+        assert_eq!(line("cargo test"), None);
+    }
+
+    fn card(pr: Option<PrInfo>) -> Card {
+        let mut card = crate::demo::state().projects.remove(0).cards.remove(0);
+        card.pr = pr;
+        card.review = Default::default();
+        card
+    }
+
+    fn pr(passed: u32, total: u32, failed: u32, review: &str) -> Option<PrInfo> {
+        Some(PrInfo {
+            number: 7,
+            state: "OPEN".to_owned(),
+            review: review.to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            checks_total: total,
+            checks_passed: passed,
+            checks_failed: failed,
+            ..PrInfo::default()
+        })
+    }
+
+    #[test]
+    fn real_stages_pick_the_column() {
+        let none = card(None);
+        assert_eq!(column(Stage::Code, &none), None);
+        assert_eq!(column(Stage::Test, &none), None);
+        assert_eq!(column(Stage::Push, &none), None);
+        assert_eq!(column(Stage::OpenPr, &none), Some(Kind::InReview));
+        // CI running: the card waits in checking, and comes back for work.
+        let running = card(pr(1, 3, 0, ""));
+        assert_eq!(column(Stage::WaitCi, &running), Some(Kind::InReview));
+        assert_eq!(column(Stage::Other, &running), Some(Kind::InReview));
+        assert_eq!(column(Stage::Code, &running), None);
+        assert_eq!(word(Stage::WaitCi, &running).unwrap(), "CI 1/3 passed");
+        assert_eq!(checks(&running).unwrap(), "1/3");
+        // CI not started yet is not ready.
+        let fresh = card(pr(0, 0, 0, ""));
+        assert_eq!(column(Stage::WaitCi, &fresh), Some(Kind::InReview));
+        assert_eq!(column(Stage::Other, &fresh), Some(Kind::InReview));
+        assert_eq!(word(Stage::WaitCi, &fresh).unwrap(), "Waiting for CI");
+        // Review asked.
+        let review = card(pr(3, 3, 0, "REVIEW_REQUIRED"));
+        assert_eq!(column(Stage::Other, &review), Some(Kind::InReview));
+        // All green.
+        let green = card(pr(3, 3, 0, "APPROVED"));
+        assert_eq!(column(Stage::WaitCi, &green), Some(Kind::Ready));
+        // CI failed or the review found problems: the worker is fixing it.
+        let failed = card(pr(2, 3, 1, ""));
+        assert_eq!(column(Stage::WaitCi, &failed), None);
+        assert_eq!(
+            word(Stage::Test, &failed).unwrap(),
+            "Fixing the failed check"
+        );
+        let changes = card(pr(3, 3, 0, "CHANGES_REQUESTED"));
+        assert_eq!(column(Stage::Other, &changes), None);
+        let mut findings = card(pr(3, 3, 0, ""));
+        findings.review.pr = 7;
+        findings.review.verdict = Verdict::Findings;
+        assert_eq!(column(Stage::Other, &findings), None);
+        assert_eq!(
+            word(Stage::Other, &findings).unwrap(),
+            "Fixing review findings"
+        );
+        // A closed pull request is not followed.
+        let mut closed = card(pr(3, 3, 0, ""));
+        closed.pr.as_mut().unwrap().state = "CLOSED".to_owned();
+        assert_eq!(column(Stage::Other, &closed), None);
+    }
+}
