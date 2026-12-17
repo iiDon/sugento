@@ -82,7 +82,15 @@ pub fn clipboard_image() -> Result<Option<PastedImage>, String> {
 /// the message later has no picture to encode. Slow for a big screenshot, so
 /// call it off the UI thread (see `read_in_background`).
 pub fn read_and_save(folder: Option<&Path>) -> Result<Option<PastedImage>, String> {
-    let Some(mut image) = clipboard_image()? else {
+    // Two quick pastes run on two threads: one clipboard read at a time, or
+    // the second finds the clipboard open (Windows) and says it is busy.
+    static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let reading = READING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let image = clipboard_image();
+    drop(reading);
+    let Some(mut image) = image? else {
         return Ok(None);
     };
     if let Some(folder) = folder {
