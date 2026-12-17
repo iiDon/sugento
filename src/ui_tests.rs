@@ -3960,7 +3960,7 @@ fn tab_stays_in_a_popup() {
             button("B").on_press(Message::ToggleMotion),
         ];
         iced::widget::stack![
-            inert(under.into(), blocked),
+            inert(under.into(), blocked, false),
             button("Close").on_press(Message::ClosePopup)
         ]
         .into()
@@ -4192,7 +4192,7 @@ fn a_popup_that_opens_takes_the_ring_and_the_keys_of_the_board() {
     use crate::focus::{button, inert};
     let screen = |popup: bool| -> iced::Element<'static, Message> {
         let board = iced::widget::column![button("A").on_press(Message::FitBoard)];
-        let mut layers = iced::widget::Stack::new().push(inert(board.into(), popup));
+        let mut layers = iced::widget::Stack::new().push(inert(board.into(), popup, false));
         if popup {
             layers = layers.push(button("Close").on_press(Message::ClosePopup));
         }
@@ -5088,6 +5088,8 @@ fn shortcuts_work_on_an_arabic_layout_and_not_with_altgr() {
         ("١", Code::Digit1, S::Boards),
         ("٢", Code::Digit2, S::Plan),
         ("ظ", Code::Slash, S::Help),
+        ("ن", Code::KeyK, S::Palette),
+        ("ت", Code::KeyJ, S::Next),
     ] {
         let mut keys = Keys::new(app.view());
         keys.send(&[key_event(
@@ -6584,6 +6586,75 @@ fn ctrl_k_and_ctrl_j_work_while_typing_and_over_a_popup() {
     let _ = app.update(Message::Shortcut(S::Palette));
     let _ = app.update(Message::Escape);
     assert!(!app.palette.open);
+}
+
+#[test]
+fn only_the_platform_command_chord_interrupts_chat_typing() {
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Physical};
+    let mut app = demo_app();
+    app.selected = Some(app.state.projects[0].agents[1].id);
+    let mut keys = Keys::new(app.view());
+    keys.tab(true);
+    for (letter, code) in [("k", Code::KeyK), ("j", Code::KeyJ)] {
+        for modifiers in [
+            Modifiers::empty(),
+            Modifiers::COMMAND | Modifiers::ALT,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Modifiers::CTRL | Modifiers::LOGO,
+            if cfg!(target_os = "macos") {
+                Modifiers::CTRL
+            } else {
+                Modifiers::LOGO
+            },
+            Modifiers::COMMAND,
+        ] {
+            let mut event = key_event(Key::Character(letter.into()), Physical::Code(code), modifiers);
+            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { text, .. }) = &mut event
+            {
+                *text = Some(letter.into());
+            }
+            keys.send(&[event]);
+            if modifiers == Modifiers::COMMAND {
+                assert!(matches!(keys.messages.as_slice(), [Message::Shortcut(_)]));
+            } else if modifiers.is_empty() {
+                assert!(matches!(keys.messages.as_slice(), [Message::Edit(_)]));
+            } else {
+                assert!(!keys.messages.iter().any(|m| matches!(m, Message::Shortcut(_))));
+            }
+            keys.messages.clear();
+        }
+    }
+}
+
+#[test]
+fn escape_returns_focus_to_the_same_control_after_a_palette_search() {
+    use crate::shortcuts::Shortcut;
+    use iced::futures::{FutureExt, StreamExt};
+    for back in [false, true] {
+        let mut app = demo_app();
+        app.selected = Some(app.state.projects[0].agents[1].id);
+        let mut keys = Keys::new(app.view());
+        keys.tab(back);
+        let before = keys.stops().1.unwrap();
+        let (cache, _) = keys.finish();
+        let task = app.update(Message::Shortcut(Shortcut::Palette));
+        let mut keys = Keys::with_cache(app.view(), cache);
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(Some(action)) = stream.next().now_or_never() {
+            if let iced_runtime::Action::Widget(mut op) = action {
+                keys.ui.operate(&keys.renderer, op.as_mut());
+            }
+        }
+        assert_eq!(keys.stops(), (1, Some(0)));
+        keys.send(&iced_test::simulator::typewrite("k").collect::<Vec<_>>());
+        keys.key(Named::Escape);
+        let (cache, messages) = keys.finish();
+        assert!(matches!(messages.as_slice(), [Message::Palette(_)]));
+        let _ = app.update(Message::Escape);
+        let mut keys = Keys::with_cache(app.view(), cache);
+        assert_eq!(keys.stops().1, Some(before));
+    }
 }
 
 /// The title of the task whose popup is open.

@@ -300,21 +300,27 @@ impl<'a> From<Button<'a>> for Element<'a, Message> {
 /// `button::Status` and `button::Style` keep working beside the function.
 /// Wraps a layer that sits under a popup. While `blocked`, Tab cannot reach
 /// anything inside it, so the keyboard stays in the popup.
-pub fn inert<'a>(content: Element<'a, Message>, blocked: bool) -> Element<'a, Message> {
+pub fn inert<'a>(
+    content: Element<'a, Message>,
+    blocked: bool,
+    preserve_focus: bool,
+) -> Element<'a, Message> {
     Element::new(Inert {
         child: content,
         blocked,
+        preserve_focus,
     })
 }
 
 struct Inert<'a> {
     child: Element<'a, Message>,
     blocked: bool,
+    preserve_focus: bool,
 }
 
 #[derive(Default)]
 struct InertState {
-    blocked: bool,
+    clearing_focus: bool,
     /// The cover just went up: every ring under it must go out.
     clear: bool,
 }
@@ -348,10 +354,11 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Inert<'_> {
     }
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<InertState>();
-        if self.blocked && !state.blocked {
-            state.clear = true;
-        }
-        state.blocked = self.blocked;
+        // The palette borrows the keyboard. Keep the underlying focus and
+        // cursor in the widget tree, including for inputs without an id.
+        let clear_focus = self.blocked && !self.preserve_focus;
+        state.clear = clear_focus && (!state.clearing_focus || state.clear);
+        state.clearing_focus = clear_focus;
         tree.diff_children(std::slice::from_ref(&self.child));
     }
     fn size(&self) -> Size<Length> {
@@ -415,8 +422,14 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Inert<'_> {
                     &mut Unfocus,
                 );
             }
-            // What is under a popup gets no key at all.
-            if matches!(event, Event::Keyboard(_)) {
+            // Keep the modifiers in sync when Ctrl is released under the
+            // palette. All typing, including IME commits, stays on top.
+            if matches!(
+                event,
+                Event::Keyboard(
+                    keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. }
+                ) | Event::InputMethod(_)
+            ) {
                 return;
             }
         }

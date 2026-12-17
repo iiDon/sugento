@@ -1688,10 +1688,6 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--jump") {
             let _ = app.update(Message::Shortcut(shortcuts::Shortcut::Next));
         }
-        if demo && let Some(words) = argument("--palette") {
-            let _ = app.update(Message::Shortcut(shortcuts::Shortcut::Palette));
-            let _ = app.update(Message::Palette(palette::Msg::Query(words)));
-        }
         // Start-up options for scripts:
         //   --new-project <repo folder>   make a project from one repo
         //   --say "<text>"                send a first message to the orchestrator
@@ -1700,6 +1696,10 @@ impl App {
             args.nth(1)
         };
         let mut start = Task::none();
+        if demo && let Some(words) = argument("--palette") {
+            start = app.update(Message::Shortcut(shortcuts::Shortcut::Palette));
+            let _ = app.update(Message::Palette(palette::Msg::Query(words)));
+        }
         // What was cut off when the app last closed comes first.
         let recovered = if demo {
             Task::none()

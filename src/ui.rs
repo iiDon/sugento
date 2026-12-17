@@ -164,7 +164,8 @@ pub fn view(app: &App) -> El<'_> {
     };
     let covered = top.is_some();
     // Under a popup the keyboard stays in the popup: Tab skips the board.
-    let mut layers = iced::widget::Stack::new().push(crate::focus::inert(base, covered));
+    let mut layers =
+        iced::widget::Stack::new().push(crate::focus::inert(base, covered, app.palette.open));
     if let Some(top) = top {
         layers = layers.push(top);
     }

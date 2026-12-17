@@ -784,7 +784,7 @@ impl App {
     pub(crate) fn toggle_palette(&mut self) -> Task<Message> {
         if self.palette.open {
             self.palette.close();
-            return crate::focus::composer();
+            return Task::none();
         }
         let mut tasks = Vec::new();
         if self.popup.is_some() || self.agent_popup.is_some() {
@@ -801,10 +801,7 @@ impl App {
             Msg::Query(query) => self.palette.search(query),
             Msg::Move(by) => self.palette.step(by),
             Msg::Pick(at) => self.palette.pick(at),
-            Msg::Close => {
-                self.palette.close();
-                return crate::focus::composer();
-            }
+            Msg::Close => self.palette.close(),
             Msg::Run(at) => {
                 let Some(go) = self.palette.chosen(at) else {
                     return Task::none();
@@ -946,7 +943,7 @@ fn hline<'a>() -> Element<'a, Message> {
 /// The palette over a dimmed screen. A click outside it closes it.
 pub fn view(app: &App) -> Element<'_, Message> {
     let palette = &app.palette;
-    let field = text_input("Find a project, task, team lead or action", &palette.query)
+    let field = text_input("Find a project, task, agent or action", &palette.query)
         .id(ID)
         .on_input(|query| Message::Palette(Msg::Query(query)))
         .on_submit(Message::Palette(Msg::Run(None)))

@@ -43,7 +43,7 @@ impl Shortcut {
             return Some(Self::Help);
         }
         // AltGr arrives as Ctrl+Alt: that is typing a character, not a shortcut.
-        if !modifiers.command() || modifiers.alt() || modifiers.shift() {
+        if modifiers != keyboard::Modifiers::COMMAND {
             return None;
         }
         let logical = match key {
@@ -93,10 +93,7 @@ pub(crate) fn modifier() -> &'static str {
 pub fn list() -> Vec<(String, &'static str)> {
     let m = modifier();
     vec![
-        (
-            format!("{m}+K"),
-            "Find a project, task, team lead or action",
-        ),
+        (format!("{m}+K"), "Find a project, task, agent or action"),
         (format!("{m}+J"), "Go to the next thing that needs you"),
         (format!("{m}+N"), "New project"),
         (format!("{m}+,"), "Open or close the settings"),
@@ -273,6 +270,28 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Listen<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // Some platforms also supply printable text for a command chord.
+        // Route just these two exact chords before an editor can insert it.
+        let pressed = match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                repeat,
+                ..
+            }) => Shortcut::of(key, *physical_key, *modifiers).map(|s| (s, *repeat)),
+            _ => None,
+        };
+        if let Some((shortcut, repeat)) = pressed
+            && shortcut.anywhere()
+            && !shell.is_event_captured()
+        {
+            if !repeat {
+                shell.publish(Message::Shortcut(shortcut));
+            }
+            shell.capture_event();
+            return;
+        }
         self.child.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -283,35 +302,19 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Listen<'_> {
             shell,
             viewport,
         );
-        let Event::Keyboard(keyboard::Event::KeyPressed {
-            key,
-            physical_key,
-            modifiers,
-            repeat: false,
-            ..
-        }) = event
-        else {
-            return;
-        };
-        let Some(shortcut) = Shortcut::of(key, *physical_key, *modifiers) else {
+        let Some((shortcut, false)) = pressed else {
             return;
         };
         // The list may always be closed again; the rest wait for the popup.
-        let anywhere = shortcut.anywhere();
-        if shell.is_event_captured() || (self.blocked && shortcut != Shortcut::Help && !anywhere) {
+        if shell.is_event_captured() || (self.blocked && shortcut != Shortcut::Help) {
             return;
         }
-        if !anywhere {
-            let mut typing = Typing::default();
-            self.child.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                &mut typing,
-            );
-            if typing.found {
-                return;
-            }
+        let mut typing = Typing::default();
+        self.child
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut typing);
+        if typing.found {
+            return;
         }
         shell.publish(Message::Shortcut(shortcut));
         shell.capture_event();
