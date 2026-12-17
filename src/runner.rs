@@ -797,7 +797,7 @@ fn read_codex(value: &Value, running: &mut Running) {
         }
         "item.started" if item_kind == "command_execution" => {
             let command = item["command"].as_str().unwrap_or_default();
-            let line = format!("Running {}", short(command, 40));
+            let line = format!("Running {}", short(codex_command_text(command), 40));
             running.pending.push_back(RunEvent::Tool(line));
         }
         "item.started" if item_kind == "mcp_tool_call" && item["server"] == mcp::NAME => {
@@ -839,6 +839,39 @@ fn read_codex(value: &Value, running: &mut Running) {
         }
         _ => {}
     }
+}
+
+/// Codex reports the shell invocation. On Windows the path to the shell
+/// alone can consume the entire 40-character activity preview.
+fn codex_command_text(command: &str) -> &str {
+    for flag in [" -lc ", " -c ", " -Command ", " -command "] {
+        let Some((path, script)) = command.split_once(flag) else {
+            continue;
+        };
+        let path = path.trim();
+        let path = match path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+            Some(path) if !path.contains('"') => path,
+            _ if path.contains(char::is_whitespace) => continue,
+            _ => path,
+        };
+        let shell = path.rsplit(['/', '\\']).next().unwrap_or("");
+        if matches!(
+            shell,
+            "bash" | "zsh" | "sh" | "pwsh" | "pwsh.exe" | "powershell.exe"
+        ) {
+            let script = script.trim();
+            for quote in ['\'', '"'] {
+                if let Some(inner) = script
+                    .strip_prefix(quote)
+                    .and_then(|s| s.strip_suffix(quote))
+                {
+                    return inner;
+                }
+            }
+            return script;
+        }
+    }
+    command
 }
 
 /// A short, human line for a tool call, shown on the board card.
@@ -883,6 +916,19 @@ mod tests {
     use super::*;
     use crate::model::Who;
     use iced::futures::StreamExt;
+
+    #[test]
+    fn codex_activity_sees_the_command_inside_the_shell() {
+        assert_eq!(
+            codex_command_text("/bin/bash -lc 'gh pr checks 42'"),
+            "gh pr checks 42"
+        );
+        assert_eq!(
+            codex_command_text(r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "cargo test""#),
+            "cargo test"
+        );
+        assert_eq!(codex_command_text("git -c x=y push"), "git -c x=y push");
+    }
 
     #[test]
     fn our_server_is_named_last_and_no_token_is_inherited() {

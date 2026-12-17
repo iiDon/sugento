@@ -55,6 +55,7 @@ mod shortcuts;
 mod slow;
 #[cfg(debug_assertions)]
 mod smoke;
+mod stage;
 mod status;
 mod status_card;
 mod store;
@@ -2045,8 +2046,12 @@ impl App {
 
     /// The length the bar of a card shows now, in percent.
     pub fn bar(&self, card: &Card) -> f32 {
-        let goal = f32::from(card.design.progress.unwrap_or(0));
-        self.bars.get(&card.id).copied().unwrap_or(goal)
+        // Only explicit percentages animate. Read steps for the open popup,
+        // without scanning every card's plan on each frame.
+        match card.design.progress {
+            Some(goal) => self.bars.get(&card.id).copied().unwrap_or(f32::from(goal)),
+            None => f32::from(card_design::percent(&card.design).unwrap_or(0)),
+        }
     }
 
     /// How far the pop of a step just ticked done has run: 0 at the start,
@@ -6215,10 +6220,12 @@ impl App {
             }
             agent.turn_mark = agent.last_entry;
             let tool_changed = std::mem::take(&mut agent.tool_changed);
-            agent.activity.clear();
+            agent.activity = "Thinking".to_owned();
             agent.turn_text.clear();
             agent.rows.clear();
             agent.turn_started = model::now();
+            agent.activity_at = agent.turn_started;
+            agent.stage = stage::Stage::Other;
             agent.heard = agent.turn_started;
             agent.error.clear();
             agent.reported = false;
@@ -6588,7 +6595,10 @@ impl App {
                         entry.reply_to = reply_to;
                     }
                 }
-                agent.activity = "Thinking".to_owned();
+                if agent.activity != "Thinking" {
+                    agent.activity = "Thinking".to_owned();
+                    agent.activity_at = agent.heard;
+                }
                 // Steps show while the agent works. The end of the turn does
                 // them again, in order, and reports what was refused.
                 for action in actions::parse(&text).0 {
@@ -6613,8 +6623,13 @@ impl App {
             }
             RunEvent::Tool(line) => {
                 agent.live.clear();
-                agent.push(Who::Tool, line.clone());
-                agent.activity = line;
+                let stage = stage::of(&line);
+                if stage != stage::Stage::Other {
+                    agent.stage = stage;
+                }
+                agent.activity = card_design::tool_line(line);
+                agent.activity_at = agent.heard;
+                agent.push(Who::Tool, agent.activity.clone());
                 project.refresh_cards();
                 Task::none()
             }
@@ -6637,6 +6652,8 @@ impl App {
                 agent.rows.clear();
                 agent.live.clear();
                 agent.activity.clear();
+                agent.activity_at = 0;
+                agent.stage = stage::Stage::Other;
                 let mut text = std::mem::take(&mut agent.turn_text);
                 let failed = error.is_some();
                 // A failed turn closes the live process; the next message

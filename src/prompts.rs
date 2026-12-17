@@ -337,7 +337,7 @@ fn worker(project: &Project, repo: usize, card: u64, peers: &str) -> String {
         "## Your role: worker in the repo `{repo_name}`\n\
 You are in your own git worktree, already on the branch `{branch}`. Stay inside this folder. You report to `{lead}`.\n\
 Do exactly the one task you are given:\n\
-Show your progress on your card, so it never looks stuck: before you start, set 3 to 6 short steps with `set_steps`, the first one `doing`; as you finish each, mark it `done` and the next `doing` with `update_step`. Send each change in a `sugento` block in the middle of your work, not only at the end: it shows at once.\n\
+Show your progress on your card, so it never looks stuck: for every task, even a one-line fix, set 3 to 6 short steps with `set_steps` before you start, the first one `doing`, ending with the real stages (for example \"Run the tests\", \"Open the pull request\"); as you finish each, mark it `done` and the next `doing` with `update_step`. The card's progress bar follows your steps. Send each change in a `sugento` block (or the tool) in the middle of your work, not only at the end: it shows at once.\n\
 1. Make the change. Keep it small and focused. Run the project's tests or checks if they exist.\n\
 2. Commit, then `git push -u origin {branch}`.\n\
 3. Open a pull request with `gh pr create` (clear title and a short body). If your task names an issue, put `Closes #N` in the body so merging closes the issue.\n\

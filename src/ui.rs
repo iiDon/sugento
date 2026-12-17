@@ -1679,11 +1679,14 @@ fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
     let now = crate::model::now();
     let agent = project.agent(item.worker);
     let quiet = agent.and_then(|agent| card_design::quiet_for(item, agent, now));
-    let (words, color) = match quiet {
-        Some(secs) => (format!("Quiet for {}", metrics::span(secs)), ORANGE),
+    let (words, color, since) = match quiet {
+        Some(secs) => (format!("Quiet for {}", metrics::span(secs)), ORANGE, None),
         None => (
-            agent.and_then(card_design::activity).unwrap_or_default(),
+            agent
+                .and_then(|agent| card_design::live_line(item, agent))
+                .unwrap_or_default(),
             TEXT,
+            agent.and_then(|agent| card_design::since(agent, now)),
         ),
     };
     let time = project
@@ -1695,6 +1698,10 @@ fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
             container(one_line(words, SMALL, color))
                 .width(Fill)
                 .height(z(15.0)),
+            text(since.unwrap_or_default())
+                .size(z(SMALL))
+                .color(color.scale_alpha(0.65))
+                .wrapping(text::Wrapping::None),
             text(time)
                 .size(z(SMALL))
                 .color(MUTED)
@@ -3444,13 +3451,23 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     // Who has the ball? A spinner means the agents are still on it, so the
     // user knows nobody is waiting for them.
     let ready = item.kind == Lane::Ready;
-    let reviewing = item.review.running;
-    let label: String = if reviewing || ready && item.pr.is_some() {
+    let current_review = item
+        .pr
+        .as_ref()
+        .is_some_and(|pr| item.review.pr == pr.number);
+    let reviewing = current_review && item.review.running;
+    let label: String = if reviewing || ready && current_review && !item.review.word().is_empty() {
         // The app's review of the pull request, in a word.
         item.review.word().to_owned()
     } else if matches!(state, Status::Working { .. }) {
-        // Short enough for a card, with the time that matters.
-        state.card_text(offset())
+        // A running worker's stage ("Testing", "CI 2/3 passed"); the live
+        // line above says what it does right now.
+        project
+            .agent(item.worker)
+            .filter(|a| a.busy)
+            .and_then(|a| crate::stage::word(a.stage, item))
+            // Short enough for a card, with the time that matters.
+            .unwrap_or_else(|| state.card_text(offset()))
     } else {
         item.label.clone()
     };
@@ -4025,7 +4042,7 @@ fn card_popup<'a>(
         .first()
         .filter(|entry| matches!(entry.who, Who::From(_)));
     let mut body = column![facts].spacing(16);
-    if let Some(percent) = item.design.progress {
+    if let Some(percent) = card_design::percent(&item.design) {
         let color = item.design.accent.map_or(accent, accent_color);
         body = body.push(progress_line(percent, bar, color));
     }

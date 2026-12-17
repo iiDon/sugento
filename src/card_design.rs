@@ -500,44 +500,86 @@ pub fn quiet_for(card: &Card, agent: &Agent, now: u64) -> Option<u64> {
     Some(now.saturating_sub(agent.heard)).filter(|&silent| silent >= QUIET_AFTER)
 }
 
-/// What the agent did last in the running turn, in the chat's words. Never
-/// what a tool was given or gave back: a command shows only its name.
+/// Strip arguments before the command can become a card label or popup text.
+pub fn tool_line(line: String) -> String {
+    let Some(command) = line.strip_prefix("Running ") else {
+        return line;
+    };
+    match crate::stage::line(command) {
+        Some(plain) => plain.to_owned(),
+        None => format!("Running {}", command_name(command)),
+    }
+}
+
+/// What the agent did last in the running turn, in the chat's words.
 pub fn activity(agent: &Agent) -> Option<String> {
     if !agent.busy || agent.stopped_by_user || agent.activity.is_empty() {
         return None;
     }
-    let step = match agent.activity.strip_prefix("Running ") {
-        Some(command) => format!("Running {}", command_name(command)),
-        None => agent.activity.clone(),
-    };
+    let step = &agent.activity;
     let over = agent
         .rows
         .last()
-        .filter(|row| row.state != stream::State::Running && agent.activity != "Thinking");
+        .filter(|row| row.state != stream::State::Running && step != "Thinking");
     Some(match over {
-        Some(row) => chatlog::plain(&step, row.state == stream::State::Failed),
-        None => step,
+        Some(row) => chatlog::plain(step, row.state == stream::State::Failed),
+        None => step.clone(),
     })
+}
+
+/// The live line of a card's running worker: `activity`, with the checks
+/// counted while it waits for CI ("Waiting for CI 2/3").
+pub fn live_line(card: &Card, agent: &Agent) -> Option<String> {
+    let line = activity(agent)?;
+    if line == "Waiting for CI"
+        && let Some(count) = crate::stage::checks(card)
+    {
+        return Some(format!("{line} {count}"));
+    }
+    Some(line)
+}
+
+/// "12s ago": when the live line came in from the stream.
+pub fn since(agent: &Agent, now: u64) -> Option<String> {
+    let live = agent.busy && !agent.stopped_by_user && !agent.activity.is_empty();
+    (live && agent.activity_at > 0).then(|| {
+        format!(
+            "{} ago",
+            metrics::span(now.saturating_sub(agent.activity_at))
+        )
+    })
+}
+
+/// Percent done: what the agent set, else the share of its steps that are
+/// done or skipped, so the bar follows the steps.
+pub fn percent(design: &Design) -> Option<u8> {
+    if design.progress.is_some() {
+        return design.progress;
+    }
+    let total = design.steps.len();
+    let done = design
+        .steps
+        .iter()
+        .filter(|step| matches!(step.state, StepState::Done | StepState::Skipped))
+        .count();
+    (total > 0).then(|| (done * 100 / total) as u8)
 }
 
 /// The program a command runs, with its subcommand for a few well known
 /// ones. Arguments can hold secrets, so they are left out.
 fn command_name(command: &str) -> String {
     const UNKNOWN: &str = "a command";
-    const WITH_SUBCOMMAND: [&str; 10] = [
-        "cargo", "dotnet", "docker", "gh", "git", "go", "make", "npm", "pnpm", "yarn",
-    ];
     let plain = |word: &str| {
         !word.is_empty()
             && word
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
     };
-    for part in command.trim_end_matches('\u{2026}').split(['&', ';', '|']) {
+    for part in crate::stage::parts(command) {
         let mut words = part.split_whitespace().peekable();
         while let Some(set) = words.next_if(|word| word.contains('=')) {
             // A quoted value may go on in the next words.
-            if set.contains(['"', '\'']) {
+            if set.contains(['"', '\'', '\\', '`']) || set.ends_with('=') {
                 return UNKNOWN.to_owned();
             }
         }
@@ -554,10 +596,27 @@ fn command_name(command: &str) -> String {
         if !plain(program) {
             break;
         }
+        // A lowercase argument can be a password, a private make target,
+        // or a script name. Only display known program/subcommand pairs.
         let sub = words.next().filter(|word| {
-            WITH_SUBCOMMAND.contains(&program)
-                && word.starts_with(|c: char| c.is_ascii_lowercase())
-                && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            matches!(
+                (program, *word),
+                (
+                    "cargo",
+                    "test" | "nextest" | "clippy" | "check" | "build" | "fmt" | "run"
+                ) | ("dotnet" | "go", "test" | "build" | "run")
+                    | ("docker", "build" | "run" | "compose")
+                    | ("gh", "pr" | "issue" | "run" | "repo")
+                    | (
+                        "git",
+                        "commit" | "push" | "diff" | "log" | "status" | "fetch"
+                    )
+                    | ("make", "test" | "check" | "lint")
+                    | (
+                        "npm" | "pnpm" | "yarn" | "bun",
+                        "test" | "run" | "build" | "lint"
+                    )
+            )
         });
         return match sub {
             Some(sub) => format!("{program} {sub}"),
@@ -1060,6 +1119,10 @@ mod tests {
             ("mytool login hunter2", "mytool"),
             ("PASSWORD=\"my secret\" deploy", "a command"),
             ("git -C /srv/secret status", "git"),
+            ("make private-token", "make"),
+            ("npm secret", "npm"),
+            ("cd 'dir; private' && cargo test", "cargo test"),
+            ("TOKEN=abc\\ secret deploy", "a command"),
             ("\"C:/Program Files/x.exe\" key", "a command"),
             ("", "a command"),
         ] {
