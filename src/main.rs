@@ -495,6 +495,8 @@ fn main() -> iced::Result {
         }
         return Ok(());
     }
+    // The grammars for coloured code, read while the window opens.
+    ui::chat::warm();
     // One app for each data folder.
     let folder = store::folder();
     eprintln!(
@@ -1858,6 +1860,15 @@ impl App {
             && let Some(agent) = project.agent_mut(chief)
         {
             demo::live_turn(agent);
+        }
+        // `--code` shows a reply with Rust, JSON and shell code blocks.
+        if demo
+            && std::env::args().any(|arg| arg == "--code")
+            && let Some(chief) = app.selected
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(agent) = project.agent_mut(chief)
+        {
+            demo::code_blocks(agent);
         }
         if demo && std::env::args().any(|arg| arg == "--image") {
             app.images.push(paste::sample());

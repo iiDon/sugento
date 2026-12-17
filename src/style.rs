@@ -70,6 +70,33 @@ pub const FOUND_HERE: Color = ORANGE;
 /// What a dot or a card lights up towards for a moment, when it flashes.
 pub const LIGHT: Color = Color::WHITE;
 
+/// The colours of code in a chat code block, by what a word is (#35). A
+/// calm set in the app's own hues. Each passes AA on the block (BG) and on
+/// the selection; the test at the end of this file checks it.
+///   PLAIN 13.8:1, COMMENT 6.4:1, KEYWORD 8.6:1, QUOTED 11.7:1, NUMBER 10.3:1,
+///   FUNCTION 8.9:1, TYPE 13.0:1, KEY 11.0:1, META 7.2:1 on BG
+pub mod code_ink {
+    use super::{Color, GREEN, MUTED, PINK, RED};
+
+    /// Names, operators and anything the grammar leaves alone.
+    pub const PLAIN: Color = Color::from_rgb(0.835, 0.855, 0.902);
+    pub const COMMENT: Color = MUTED;
+    pub const KEYWORD: Color = Color::from_rgb(0.776, 0.600, 1.0);
+    /// Strings.
+    pub const QUOTED: Color = Color::from_rgb(0.616, 0.851, 0.545);
+    /// Numbers, `true` and `null`.
+    pub const NUMBER: Color = Color::from_rgb(0.969, 0.678, 0.427);
+    pub const FUNCTION: Color = Color::from_rgb(0.431, 0.710, 1.0);
+    pub const TYPE: Color = Color::from_rgb(0.980, 0.808, 0.471);
+    /// Keys of JSON, YAML and TOML, and shell variables.
+    pub const KEY: Color = Color::from_rgb(0.420, 0.827, 0.863);
+    /// The lines a diff adds and removes.
+    pub const ADDED: Color = GREEN;
+    pub const REMOVED: Color = RED;
+    /// A diff's `@@` lines and file names, a Rust attribute.
+    pub const META: Color = PINK;
+}
+
 /// The see-through black behind a popup, `progress` (0 to 1) of the way in.
 pub fn shade(progress: f32) -> Color {
     Color::from_rgba(0.0, 0.0, 0.0, SHADE * progress)
@@ -733,6 +760,37 @@ mod tests {
                     let ratio = contrast(ink, under);
                     assert!(ratio >= 4.5, "{name} on {label} of {surface}: {ratio:.2}:1");
                 }
+            }
+        }
+    }
+
+    /// Every colour of code reads on the code block, also when selected.
+    #[test]
+    fn code_colours_pass_aa_on_the_block_and_the_selection() {
+        use code_ink::*;
+        let inks = [
+            ("PLAIN", PLAIN),
+            ("COMMENT", COMMENT),
+            ("KEYWORD", KEYWORD),
+            ("QUOTED", QUOTED),
+            ("NUMBER", NUMBER),
+            ("FUNCTION", FUNCTION),
+            ("TYPE", TYPE),
+            ("KEY", KEY),
+            ("ADDED", ADDED),
+            ("REMOVED", REMOVED),
+            ("META", META),
+        ];
+        for (surface, under) in [("BG", BG), ("CHAT_SELECTION", CHAT_SELECTION)] {
+            for (ink, over) in inks {
+                let ratio = contrast(over, under);
+                assert!(ratio >= 4.5, "{ink} on {surface}: {ratio:.2}:1");
+            }
+        }
+        // Different kinds of words look different.
+        for (i, (one, a)) in inks.iter().enumerate() {
+            for (other, b) in &inks[i + 1..] {
+                assert!(a != b, "{one} and {other} are the same colour");
             }
         }
     }

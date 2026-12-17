@@ -9,21 +9,25 @@ use std::sync::Arc;
 use iced::advanced::text::highlighter;
 use iced::widget::text_editor::{Action, Content};
 use iced::widget::{Column, column, container, row, rule, text};
-use iced::{Background, Border, Color, Fill, Font, Padding, font};
+use iced::{Background, Border, Center, Color, Fill, Font, Padding, font};
 
 use super::Event;
+use super::code::{self, Colours, Language, Syntax};
 use super::markdown::{self, Block, Line, Mark, Tone};
 use super::row::Id;
 use crate::Message;
+use crate::focus::button;
+use crate::icons::{Icon, icon};
 use crate::style::{
-    BG, BLUE, FOUND, FOUND_HERE, LINE, MUTED, TEXT, VIOLET, bold, line, mix, panel,
+    BG, BLUE, FOUND, FOUND_HERE, GREEN, LINE, MUTED, TEXT, VIOLET, bold, ghost, line, mix, panel,
 };
-use crate::style::{alpha, radius, sp, text_size};
+use crate::style::{alpha, code_ink, icon_size, radius, sp, text_size};
 use crate::table::Align;
-use crate::ui::{El, copy_button, grid, natural_widths, words_width};
+use crate::ui::{El, grid, natural_widths, words_width};
+use crate::words;
 
 /// The marked parts of every line of one editor.
-type Marks = Arc<Vec<Vec<(Range<usize>, Mark)>>>;
+pub(super) type Marks = Arc<Vec<Vec<(Range<usize>, Mark)>>>;
 
 /// What a chat search found in one editor: the line, the words in it, and
 /// whether it is the match the search is on.
@@ -48,25 +52,30 @@ impl Editor {
 }
 
 /// A block of a message and the editors that show it: one, or a table's
-/// cells row by row.
+/// cells row by row. A code block also has its language.
 struct Part {
     block: Block,
     editors: Vec<Editor>,
+    language: Option<Language>,
 }
 
-fn part(block: Block) -> Part {
+fn part(block: Block, colours: &mut Colours) -> Part {
+    let mut language = None;
     let editors = match &block {
         Block::Heading(_, title) => vec![Editor::new(std::slice::from_ref(title))],
         Block::Text(lines) | Block::Quote(lines) => vec![Editor::new(lines)],
-        Block::Code(_, code) => {
-            let lines: Vec<Line> = code
-                .split('\n')
-                .map(|words| Line {
-                    words: words.to_owned(),
-                    marks: Vec::new(),
-                })
-                .collect();
-            vec![Editor::new(&lines)]
+        Block::Code(info, code) => {
+            let named = code::language(info);
+            // Coloured once here, and kept: a frame only reads the colours.
+            let marks = colours
+                .of(&named, code)
+                .unwrap_or_else(|| Arc::new(code.split('\n').map(|_| Vec::new()).collect()));
+            language = Some(named);
+            vec![Editor {
+                content: Content::with_text(code),
+                marks,
+                found: None,
+            }]
         }
         Block::Table(_, rows) => rows
             .iter()
@@ -75,7 +84,11 @@ fn part(block: Block) -> Part {
             .collect(),
         Block::Rule => Vec::new(),
     };
-    Part { block, editors }
+    Part {
+        block,
+        editors,
+        language,
+    }
 }
 
 /// Identical messages have independent cursors. The words distinguish the
@@ -95,12 +108,18 @@ pub struct Texts {
     picked: Option<((u64, usize, usize), String)>,
     /// The editors a search marked words in.
     painted: Vec<(u64, usize, usize)>,
+    /// The colours of code blocks, kept for when they are shown again.
+    colours: Colours,
+    /// The code block (message, block) whose code was just copied, and
+    /// when, for its "Copied" mark.
+    pub copied: Option<((u64, usize), std::time::Instant)>,
 }
 
 impl Texts {
     /// Makes contents for new words and drops those no longer shown.
     pub fn sync<'a>(&mut self, shown: impl Iterator<Item = (Id, bool, &'a str)>) {
         let mut kept = HashMap::new();
+        let colours = &mut self.colours;
         for (id, plain, source) in shown {
             let key = key(id, plain, source);
             kept.entry(key).or_insert_with(|| {
@@ -111,9 +130,10 @@ impl Texts {
                             words: words.trim_end_matches('\r').to_owned(),
                             marks: Vec::new(),
                         });
-                        vec![part(Block::Text(lines.collect()))]
+                        vec![part(Block::Text(lines.collect()), colours)]
                     } else {
-                        markdown::blocks(source).into_iter().map(part).collect()
+                        let blocks = markdown::blocks(source).into_iter();
+                        blocks.map(|block| part(block, colours)).collect()
                     }
                 })
             });
@@ -236,10 +256,10 @@ impl Texts {
                 .shaping(text::Shaping::Advanced)
                 .into();
         };
-        let blocks = parts
-            .iter()
-            .enumerate()
-            .map(|(at, part)| block(key, at, part, ink));
+        let blocks = parts.iter().enumerate().map(|(at, part)| {
+            let copied = self.copied.is_some_and(|(block, _)| block == (key, at));
+            block(key, at, part, ink, copied)
+        });
         Column::with_children(blocks).spacing(sp::S8).into()
     }
 }
@@ -266,19 +286,20 @@ impl Default for Ink {
 
 /// How a run of words is painted: as its markdown marks it, or as a match of
 /// the chat search (`true` for the one the search is on) over the mark the
-/// words had, so a found word in code stays in code's font.
+/// words had, so a found word in code stays in code's font. The flag is for
+/// a whole code block, whose words are all in the monospace font.
 #[derive(Clone, Copy)]
 enum Paint {
     Mark(Mark),
-    Found(bool, Mark),
+    Found(bool, Mark, bool),
 }
 
 fn format(paint: &Paint, _: &iced::Theme) -> highlighter::Format<Font> {
-    let (mark, found) = match paint {
-        Paint::Mark(mark) => (mark, None),
-        Paint::Found(here, mark) => (mark, Some(*here)),
+    let (mark, found, mono) = match paint {
+        Paint::Mark(mark) => (mark, None, false),
+        Paint::Found(here, mark, mono) => (mark, Some(*here), *mono),
     };
-    let mut font = if mark.tone == Tone::Code {
+    let mut font = if mark.tone == Tone::Code || mono {
         Font::MONOSPACE
     } else {
         Font::DEFAULT
@@ -295,6 +316,7 @@ fn format(paint: &Paint, _: &iced::Theme) -> highlighter::Format<Font> {
         Tone::Link => Some(BLUE),
         Tone::Address => Some(MUTED),
         Tone::Bullet => Some(VIOLET),
+        Tone::Syntax(syntax) => Some(syntax_color(syntax)),
     };
     let styled = mark.bold || mark.italic || mark.tone == Tone::Code;
     let Some(here) = found else {
@@ -313,18 +335,35 @@ fn format(paint: &Paint, _: &iced::Theme) -> highlighter::Format<Font> {
     }
 }
 
+fn syntax_color(syntax: Syntax) -> Color {
+    match syntax {
+        Syntax::Comment => code_ink::COMMENT,
+        Syntax::Keyword => code_ink::KEYWORD,
+        Syntax::Quoted => code_ink::QUOTED,
+        Syntax::Number => code_ink::NUMBER,
+        Syntax::Function => code_ink::FUNCTION,
+        Syntax::Type => code_ink::TYPE,
+        Syntax::Key => code_ink::KEY,
+        Syntax::Added => code_ink::ADDED,
+        Syntax::Removed => code_ink::REMOVED,
+        Syntax::Meta => code_ink::META,
+    }
+}
+
 /// Hands an editor the marks of its words, line by line, and what a search
 /// found over them.
 struct Painter {
     marks: Marks,
     found: Option<Spots>,
+    /// The words are code in a block: a found word keeps the code font.
+    mono: bool,
     line: usize,
 }
 
 impl iced::advanced::text::Highlighter for Painter {
     /// The message and editor first: a widget that is reused for other words
     /// then paints them anew.
-    type Settings = (u64, usize, usize, Marks, Option<Spots>);
+    type Settings = (u64, usize, usize, Marks, Option<Spots>, bool);
     type Highlight = Paint;
     type Iterator<'a> = std::vec::IntoIter<(Range<usize>, Paint)>;
 
@@ -332,6 +371,7 @@ impl iced::advanced::text::Highlighter for Painter {
         Self {
             marks: settings.3.clone(),
             found: settings.4.clone(),
+            mono: settings.5,
             line: 0,
         }
     }
@@ -361,7 +401,7 @@ impl iced::advanced::text::Highlighter for Painter {
                         .iter()
                         .find(|(marked, _)| marked.contains(&range.start))
                         .map_or_else(Mark::default, |(_, mark)| *mark);
-                    (range.clone(), Paint::Found(*here, base))
+                    (range.clone(), Paint::Found(*here, base, self.mono))
                 }),
         );
         self.line += 1;
@@ -385,7 +425,14 @@ fn selectable<'a>(
     iced::widget::text_editor(&editor.content)
         .on_action(move |action| Message::Chat(Event::Select(key, part, at, action)))
         .highlight_with::<Painter>(
-            (key, part, at, editor.marks.clone(), editor.found.clone()),
+            (
+                key,
+                part,
+                at,
+                editor.marks.clone(),
+                editor.found.clone(),
+                ink.font == Font::MONOSPACE,
+            ),
             format,
         )
         .size(ink.size)
@@ -402,7 +449,7 @@ fn selectable<'a>(
         })
 }
 
-fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink) -> El<'a> {
+fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink, copied: bool) -> El<'a> {
     let first = || selectable(key, at, 0, &part.editors[0], ink);
     match &part.block {
         Block::Heading(level, _) => {
@@ -440,20 +487,19 @@ fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink) -> El<'a> {
             ))
             .into()
         }
-        Block::Code(language, code) => {
-            let name = if language.is_empty() {
-                "code"
-            } else {
-                language
-            };
+        Block::Code(_, code) => {
+            let label = part.language.as_ref().map_or("Code", |named| &named.label);
             let head = row![
-                text(name).size(text_size::CAPTION).color(MUTED).width(Fill),
-                copy_button(code)
+                text(label)
+                    .size(text_size::CAPTION)
+                    .color(MUTED)
+                    .width(Fill),
+                copy_code(key, at, code, copied)
             ]
-            .align_y(iced::Center);
+            .align_y(Center);
             let ink = Ink {
                 size: text_size::CAPTION,
-                color: mix(VIOLET, TEXT, 0.6),
+                color: code_ink::PLAIN,
                 font: Font::MONOSPACE,
                 line_height: 1.3,
             };
@@ -470,6 +516,30 @@ fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink) -> El<'a> {
         Block::Table(align, rows) => table(key, at, align, rows, &part.editors, ink),
         Block::Rule => rule::horizontal(1).style(line).into(),
     }
+}
+
+/// The Copy button of a code block: Tab reaches it, and it says "Copied" for
+/// a moment after a press.
+fn copy_code<'a>(key: u64, at: usize, code: &str, copied: bool) -> El<'a> {
+    let (glyph, said, ink) = if copied {
+        (Icon::CheckCircle, words::COPIED, GREEN)
+    } else {
+        (Icon::Copy, words::COPY_CODE, MUTED)
+    };
+    button(
+        row![
+            icon(glyph, icon_size::XS, ink),
+            text(said).size(text_size::CAPTION).color(ink),
+        ]
+        .spacing(sp::S4)
+        .align_y(Center),
+    )
+    .padding(sp::CHIP)
+    .style(ghost(false))
+    // The ring stays on the button when it turns to "Copied".
+    .id(format!("copy-code-{key}-{at}"))
+    .on_press(Message::Chat(Event::CopyCode(key, at, code.to_owned())))
+    .into()
 }
 
 /// A table whose cells can each be selected.
@@ -594,6 +664,113 @@ mod tests {
         }
         assert_eq!(app.quote_here(), Some("Yes"));
         assert_eq!(app.chat_rows.texts.selected(key), None);
+    }
+
+    /// A code block is coloured when its message is first shown, and the
+    /// colours are kept when it leaves the screen and comes back.
+    #[test]
+    fn code_is_coloured_once() {
+        let mut texts = Texts::default();
+        let source = "Look:\n```rust\nfn main() {}\n```";
+        let marks = |texts: &Texts| {
+            let part = &texts.parts[&key(Id::Entry(1), false, source)][1];
+            assert_eq!(
+                part.language.as_ref().map(|l| l.label.as_str()),
+                Some("Rust")
+            );
+            part.editors[0].marks.clone()
+        };
+        texts.sync([(Id::Entry(1), false, source)].into_iter());
+        let first = marks(&texts);
+        assert!(
+            first[0]
+                .iter()
+                .any(|(_, mark)| matches!(mark.tone, Tone::Syntax(_)))
+        );
+        texts.sync(std::iter::empty());
+        texts.sync([(Id::Entry(1), false, source)].into_iter());
+        assert!(Arc::ptr_eq(&first, &marks(&texts)));
+        // The same code in another message is not read again either.
+        texts.sync([(Id::Entry(2), false, source)].into_iter());
+        assert_eq!(texts.colours.reads, 1);
+        // An unknown language is plain.
+        let plain = "```brainfuck\n+[-]\n```";
+        texts.sync([(Id::Entry(3), false, plain)].into_iter());
+        let part = &texts.parts[&key(Id::Entry(3), false, plain)][0];
+        assert!(part.editors[0].marks.iter().all(Vec::is_empty));
+        assert_eq!(part.editors[0].content.text(), "+[-]");
+    }
+
+    /// A word a search found in code keeps the code font, whatever colour
+    /// the grammar gave it: the match, and the match the search is on.
+    #[test]
+    fn found_words_in_code_stay_in_the_code_font() {
+        let theme = iced::Theme::Dark;
+        let mark = Mark {
+            tone: Tone::Syntax(Syntax::Keyword),
+            ..Mark::default()
+        };
+        for base in [mark, Mark::default()] {
+            let near = format(&Paint::Found(false, base, true), &theme);
+            assert_eq!(near.color, Some(FOUND));
+            assert_eq!(near.font, None, "the editor's own font stays");
+            let here = format(&Paint::Found(true, base, true), &theme);
+            assert_eq!(here.color, Some(FOUND_HERE));
+            let font = here.font.expect("bold");
+            assert_eq!(font.family, Font::MONOSPACE.family);
+            assert_eq!(font.weight, font::Weight::Bold);
+        }
+        // Words that are not code are in the chat's font.
+        let words = format(&Paint::Found(true, Mark::default(), false), &theme);
+        assert_eq!(words.font.expect("bold").family, Font::DEFAULT.family);
+        // And a coloured word keeps its colour when nothing was found.
+        let plain = format(&Paint::Mark(mark), &theme);
+        assert_eq!(plain.color, Some(code_ink::KEYWORD));
+    }
+
+    /// Copy code puts the code on the clipboard exactly as written: no
+    /// fence, no language, the same spaces. It then says "Copied".
+    #[test]
+    fn copy_code_takes_the_exact_code() {
+        use iced_test::Simulator;
+        let code = "  fn main() {\n\tlet a = \"x\";  \n}\n";
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let agent = &mut app.state.projects[0].agents[1];
+        agent.busy = false;
+        agent.transcript.clear();
+        agent.push(
+            crate::model::Who::Agent,
+            format!("Here:\n```rust title=x\n{code}```"),
+        );
+        let lead = agent.id;
+        let _ = app.update(Message::SelectAgent(lead));
+        let size = iced::Size::new(1024.0, 768.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        screen.find("Rust").expect("language label");
+        screen.click(words::COPY_CODE).expect("copy button");
+        let messages: Vec<_> = screen.into_messages().collect();
+        let copy = messages
+            .iter()
+            .find(|message| matches!(message, Message::Chat(Event::CopyCode(..))))
+            .cloned();
+        let Some(Message::Chat(Event::CopyCode(key, part, copied))) = copy.clone() else {
+            panic!("{messages:?}");
+        };
+        assert_eq!(copied, code.trim_end_matches('\n'));
+        let _ = app.update(copy.expect("copy"));
+        Simulator::with_size(iced::Settings::default(), size, app.view())
+            .find(words::COPIED)
+            .expect("copied mark");
+        // The moment is not over yet.
+        let _ = app.update(Message::Chat(Event::CopyShown));
+        assert!(
+            app.chat_rows
+                .texts
+                .copied
+                .is_some_and(|(at, _)| at == (key, part))
+        );
     }
 
     /// What Quote takes: the words selected in a message, and only the newest

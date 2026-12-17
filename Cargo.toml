@@ -45,6 +45,9 @@ unicode-properties = { version = "0.1", default-features = false, features = ["g
 unicode-segmentation = "1"
 lru = { version = "0.16", default-features = false }
 emojis = "0.9.1"
+# Colours the code in chat code blocks (#35): Sublime Text's grammars, read
+# with a pure-Rust regex engine. No themes: the colours are in style.rs.
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 
 # The user id, to check who owns the hooks folder.
 [target.'cfg(unix)'.dependencies]

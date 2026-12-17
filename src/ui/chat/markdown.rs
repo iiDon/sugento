@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 
+use super::code::Syntax;
 use crate::table::{self, Align};
 
 /// What a marked part of a line is.
@@ -18,6 +19,8 @@ pub enum Tone {
     Address,
     /// The dot or number of a list item.
     Bullet,
+    /// A word of a code block, coloured by what it is.
+    Syntax(Syntax),
 }
 
 /// How a part of a line looks.
