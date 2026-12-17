@@ -214,28 +214,46 @@ impl editor::Editor for Editor {
                     },
                 );
                 let max_x = (internal.bounds.width - 1.0).max(0.0);
-                for run in
-                    buffer.layout_runs().filter(|run| run.line_i == cursor.line)
+                // Resolve affinity across *all* wraps of this paragraph,
+                // including those above and below the visible runs.
+                if let Some(first) =
+                    buffer.layout_runs().find(|run| run.line_i == cursor.line)
                 {
-                    if run.glyphs.is_empty() {
-                        point = Point::new(0.0, run.line_top);
-                    }
-                    for glyph in run.glyphs {
-                        let index = cursor.index.clamp(glyph.start, glyph.end);
-                        let wrong_side = match cursor.affinity {
-                            cosmic_text::Affinity::Before => {
-                                index == glyph.start
-                            }
-                            cosmic_text::Affinity::After => index == glyph.end,
-                        };
-                        let score = (cursor.index.abs_diff(index), wrong_side);
-                        if best.is_none_or(|old| score < old) {
-                            best = Some(score);
-                            point = Point::new(
-                                glyph_x(run.text, glyph, index).min(max_x),
-                                run.line_top,
-                            );
+                    let line = &buffer.lines[cursor.line];
+                    let mut top = if cursor.line == buffer.scroll().line {
+                        -buffer.scroll().vertical
+                    } else {
+                        first.line_top
+                    };
+                    for row in line.layout_opt().into_iter().flatten() {
+                        if row.glyphs.is_empty() {
+                            point = Point::new(0.0, top);
                         }
+                        for glyph in &row.glyphs {
+                            let index =
+                                cursor.index.clamp(glyph.start, glyph.end);
+                            let wrong_side = match cursor.affinity {
+                                cosmic_text::Affinity::Before => {
+                                    index == glyph.start
+                                }
+                                cosmic_text::Affinity::After => {
+                                    index == glyph.end
+                                }
+                            };
+                            let score =
+                                (cursor.index.abs_diff(index), wrong_side);
+                            if best.is_none_or(|old| score < old) {
+                                best = Some(score);
+                                point = Point::new(
+                                    glyph_x(line.text(), glyph, index)
+                                        .min(max_x),
+                                    top,
+                                );
+                            }
+                        }
+                        top += row
+                            .line_height_opt
+                            .unwrap_or(buffer.metrics().line_height);
                     }
                 }
                 Selection::Caret(point)
@@ -305,25 +323,34 @@ impl editor::Editor for Editor {
                             }
                             // Other motions simply move the cursor to one end of the selection
                             _ => {
-                                let rtl = matches!(
+                                let horizontal = matches!(
                                     motion,
                                     Motion::Left
                                         | Motion::Right
                                         | Motion::WordLeft
                                         | Motion::WordRight
-                                ) && buffer_from_editor(editor).lines
-                                    [start.line]
-                                    .shape_opt()
-                                    .is_some_and(|shape| shape.rtl);
+                                );
+                                let rtl = horizontal
+                                    && selection_rtl(
+                                        buffer_from_editor(editor),
+                                        start,
+                                        end,
+                                    );
                                 let left = matches!(
                                     motion.direction(),
                                     Direction::Left
                                 );
-                                editor.set_cursor(if left != rtl {
-                                    start
-                                } else {
-                                    end
-                                });
+                                let mut edge =
+                                    if left != rtl { start } else { end };
+                                if horizontal {
+                                    // At a bidi boundary stay on the selected side.
+                                    edge.affinity = if left != rtl {
+                                        cosmic_text::Affinity::After
+                                    } else {
+                                        cosmic_text::Affinity::Before
+                                    };
+                                }
+                                editor.set_cursor(edge);
                             }
                         }
                     } else {
@@ -766,6 +793,31 @@ impl PartialEq for Weak {
             (Some(p1), Some(p2)) => p1 == p2,
             _ => false,
         }
+    }
+}
+
+// A single directional run can be opposite to its paragraph. For
+// selections spanning directions retain the paragraph's navigation order.
+fn selection_rtl(
+    buffer: &cosmic_text::Buffer,
+    start: cosmic_text::Cursor,
+    end: cosmic_text::Cursor,
+) -> bool {
+    let line = &buffer.lines[start.line];
+    let paragraph = line.shape_opt().is_some_and(|shape| shape.rtl);
+    if start.line != end.line {
+        return paragraph;
+    }
+    let mut directions = line
+        .layout_opt()
+        .into_iter()
+        .flatten()
+        .flat_map(|row| &row.glyphs)
+        .filter(|glyph| glyph.start < end.index && glyph.end > start.index)
+        .map(|glyph| glyph.level.is_rtl());
+    match directions.next() {
+        Some(rtl) if directions.all(|other| other == rtl) => rtl,
+        _ => paragraph,
     }
 }
 

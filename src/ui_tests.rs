@@ -2062,10 +2062,14 @@ fn layout_composer(editor: &mut impl iced::advanced::text::Editor<Font = iced::F
 
 #[test]
 fn rtl_composer_scrolling_away_keeps_the_caret_outside_the_view() {
+    check_scrolled_caret(&["مرحبا"; 40].join("\n"), 39);
+    check_scrolled_caret(&"مرحبا بالعالم ".repeat(150), 0);
+}
+
+fn check_scrolled_caret(lines: &str, last_line: usize) {
     use iced::advanced::text::{self, Editor};
     use iced::widget::text_editor::{Action, Motion, Selection};
-    let lines = ["مرحبا"; 40].join("\n");
-    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text(&lines);
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text(lines);
     let caret_y = |selection| match selection {
         Selection::Caret(point) => point.y,
         _ => panic!("expected caret"),
@@ -2082,8 +2086,39 @@ fn rtl_composer_scrolling_away_keeps_the_caret_outside_the_view() {
     assert!((0.0..80.0).contains(&caret_y(editor.selection())));
     editor.perform(Action::Scroll { lines: -40 });
     layout_composer(&mut editor);
-    assert_eq!(editor.cursor().position.line, 39);
+    assert_eq!(editor.cursor().position.line, last_line);
     assert!(caret_y(editor.selection()) >= 80.0);
+}
+
+#[test]
+fn rtl_composer_collapses_english_selection_to_visual_edges() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    for (motion, prefix) in [(Motion::Left, "مرحبا R"), (Motion::Right, "مرحبا Rus")] {
+        let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا Rust اليوم");
+        layout_composer(&mut editor);
+        for _ in "مرحبا R".chars() {
+            editor.perform(Action::Move(Motion::Left));
+        }
+        for _ in 0..2 {
+            editor.perform(Action::Select(Motion::Left));
+        }
+        assert_eq!(editor.copy().as_deref(), Some("us"));
+        let Selection::Range(spans) = editor.selection() else {
+            panic!("expected selected run");
+        };
+        let expected = if matches!(motion, Motion::Left) {
+            spans[0].x
+        } else {
+            spans[0].x + spans[0].width
+        };
+        editor.perform(Action::Move(motion));
+        assert_eq!(editor.cursor().position.column, prefix.len());
+        let Selection::Caret(point) = editor.selection() else {
+            panic!("expected collapsed selection");
+        };
+        assert!((point.x - expected).abs() < 1.0);
+    }
 }
 
 #[test]
