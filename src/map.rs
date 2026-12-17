@@ -18,7 +18,7 @@ use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
 use crate::Message;
 use crate::ambient;
-use crate::model::AgentId;
+use crate::model::{AgentId, Provider};
 use crate::style::{
     BG, BLUE, GREEN, LINE, MUTED, ORANGE, SHADOW_CARD, TASK, TASK_LINE, TEXT, VIOLET, bold, mix,
     radius, semibold, sp, text_size,
@@ -62,7 +62,7 @@ pub struct Node {
     /// A second, grey chip: the model, or how many tasks.
     pub info: String,
     /// The tool the agent runs on: a badge on its circle.
-    pub mark: Option<(&'static str, Color)>,
+    pub mark: Option<Provider>,
     pub mood: Mood,
     pub selected: bool,
     /// Drawn fainter: the repo's board is not on screen right now.
@@ -665,21 +665,10 @@ fn draw_node(
         );
     }
 
-    if let Some((initial, tint)) = node.mark {
+    if let Some(provider) = node.mark {
         let size = if is_chief { 9.0 } else { 7.5 };
         let at = center + Vector::new(radius * 0.72, radius * 0.72);
-        frame.fill(&Path::circle(at, size + 1.5), BG.scale_alpha(fade));
-        frame.fill(&Path::circle(at, size), tint.scale_alpha(fade));
-        frame.fill_text(canvas::Text {
-            content: initial.to_owned(),
-            position: at,
-            color: Color::BLACK.scale_alpha(fade),
-            size: (size * 1.15).max(MIN_TEXT / MIN_SCALE).into(),
-            font: bold(),
-            align_x: iced::alignment::Horizontal::Center.into(),
-            align_y: iced::alignment::Vertical::Center,
-            ..canvas::Text::default()
-        });
+        crate::icons::draw_provider_mark(frame, provider, at, size, fade);
     }
 
     // The name, and under it one line: a status dot, what the agent is
