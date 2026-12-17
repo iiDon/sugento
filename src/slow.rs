@@ -75,6 +75,16 @@ impl Beat {
         self.reported = false;
     }
 
+    fn sample(&mut self, previous: Instant, now: Instant) -> Option<String> {
+        // Windows Instant includes suspend time. Require five more seconds
+        // of missing UI progress if the watchdog itself stopped running.
+        if now.duration_since(previous) > Duration::from_secs(2) {
+            self.at = now;
+            return None;
+        }
+        self.check(now)
+    }
+
     fn check(&mut self, now: Instant) -> Option<String> {
         if self.reported || now.duration_since(self.at) <= HANG {
             return None;
@@ -94,9 +104,12 @@ pub fn watch() {
     let _ = std::thread::Builder::new()
         .name("window-watchdog".into())
         .spawn(move || {
+            let mut previous = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_millis(250));
-                let reason = beat.lock().unwrap().check(Instant::now());
+                let now = Instant::now();
+                let reason = beat.lock().unwrap().sample(previous, now);
+                previous = now;
                 if let Some(reason) = reason {
                     crate::store::log_exit(&reason);
                 }
@@ -131,6 +144,22 @@ mod tests {
     fn message_payload_never_enters_trace() {
         assert_eq!(label(&Some("secret\nline")), "Some");
         assert_eq!(label(&crate::Message::Quit), "Quit");
+    }
+
+    #[test]
+    fn a_resume_starts_a_fresh_timeout() {
+        let mut beat = Beat::new("view", String::new());
+        let wake = beat.at + Duration::from_secs(3600);
+        assert!(beat.sample(beat.at, wake).is_none());
+        assert!(
+            beat.sample(wake + HANG - Duration::from_millis(250), wake + HANG)
+                .is_none()
+        );
+        assert_eq!(
+            beat.sample(wake + HANG, wake + HANG + Duration::from_millis(250))
+                .unwrap(),
+            "window hang: view"
+        );
     }
 
     #[test]
