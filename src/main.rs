@@ -526,6 +526,8 @@ fn main() -> iced::Result {
     // Debug builds only: see src/smoke.rs.
     #[cfg(debug_assertions)]
     if let Some(code) = smoke::run(&std::env::args().collect::<Vec<_>>()) {
+        // Saves are written on their own thread: none is cut off.
+        store::finish();
         std::process::exit(code);
     }
     update::tidy();
@@ -590,6 +592,8 @@ fn main() -> iced::Result {
                 },
             );
             store::log_exit(&reason);
+            // The newest save is whole data: write it before the app goes.
+            store::finish_within(std::time::Duration::from_secs(2));
             before(info);
         }));
     }
@@ -621,6 +625,9 @@ fn main() -> iced::Result {
         .antialiasing(true)
         .scale_factor(App::scale)
         .run();
+    // The window is gone; the last save is written before the folder lock
+    // is let go, so the next start reads it.
+    store::finish();
     #[cfg(windows)]
     window_size::windows::stop_watching();
     // iced can also return without either of our explicit exit tasks.
@@ -1655,6 +1662,8 @@ pub struct App {
     outside: Option<mcp::outside::Running>,
     /// The last save did not reach the disk.
     save_failed: std::cell::Cell<bool>,
+    /// The notice about failing saves was shown for this spell of failures.
+    save_trouble_said: bool,
     /// Hashes of long files whose whole text is shown.
     mcp_shown: std::collections::HashSet<String>,
     /// Repo folders whose `.mcp.json` waits for the user's yes.
@@ -1822,6 +1831,7 @@ impl App {
             mcp: None,
             outside: None,
             save_failed: Default::default(),
+            save_trouble_said: false,
             mcp_asks: Default::default(),
             claude_asks: Default::default(),
             mcp_shown: Default::default(),
@@ -2303,10 +2313,23 @@ impl App {
         perf::root(slow::timed("view", String::new(), || ui::view(self)))
     }
 
+    /// Hands the data to the writer thread; the disk is never waited for here.
     fn save(&self) {
         if !self.demo {
             self.save_failed.set(!store::save(&self.state));
         }
+    }
+
+    /// Says so once when saving fails, and takes the notice back when a
+    /// later write works (the writer keeps trying).
+    fn note_save_trouble(&mut self, failing: bool) {
+        if failing && !self.save_trouble_said {
+            self.notice = Some(words::SAVE_FAILED.to_owned());
+        } else if !failing && self.notice.as_deref() == Some(words::SAVE_FAILED) {
+            self.notice = None;
+        }
+        self.save_trouble_said = failing;
+        self.save_failed.set(failing);
     }
 
     /// Is Sugento's MCP server running?
@@ -3740,6 +3763,9 @@ impl App {
         }
         match message {
             Message::Tick => {
+                if !self.demo {
+                    self.note_save_trouble(store::save_failing());
+                }
                 let step = self.beat_steps();
                 let before = self.ticks;
                 if !self.lives.is_empty() && (before..before + step).any(|n| n.is_multiple_of(30)) {
@@ -12875,6 +12901,58 @@ pub(crate) mod tests {
         end_turn(&mut app, worker, None);
         assert!(!said_in_chat(&app, worker, "late"));
         assert!(app.state.projects[0].agent(worker).unwrap().held.is_empty());
+    }
+
+    /// #525: a failing save is said once, kept quiet while it goes on, and
+    /// taken back when a write works again.
+    #[test]
+    fn a_failing_save_is_said_once_and_cleared_when_it_works() {
+        let mut app = test_app();
+        app.note_save_trouble(true);
+        assert_eq!(app.notice.as_deref(), Some(words::SAVE_FAILED));
+        assert!(app.save_failed.get());
+        // Closed by the user while it still fails: not said again each tick.
+        app.notice = None;
+        app.note_save_trouble(true);
+        assert_eq!(app.notice, None);
+        app.notice = Some(words::SAVE_FAILED.to_owned());
+        app.note_save_trouble(false);
+        assert_eq!(app.notice, None);
+        assert!(!app.save_failed.get());
+        // Another notice is left alone.
+        app.notice = Some("other".to_owned());
+        app.note_save_trouble(false);
+        assert_eq!(app.notice.as_deref(), Some("other"));
+    }
+
+    /// #525: Quit leaves the newest data on the disk.
+    #[test]
+    fn the_last_save_is_on_the_disk_after_quit() {
+        let mut app = test_app();
+        app.demo = false;
+        app.state.scale = 1.75;
+        let _ = app.update(Message::Quit);
+        assert!(store::finish());
+        let path = store::folder().unwrap().join("state.json");
+        let raw: model::State = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(raw.scale, 1.75);
+    }
+
+    /// Review of #525: demo mode never hands anything to the writer, also on
+    /// Quit.
+    #[test]
+    fn demo_mode_never_writes_the_state() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state.scale = 2.5;
+        app.save();
+        let _ = app.update(Message::Quit);
+        assert!(store::finish());
+        let path = store::folder().unwrap().join("state.json");
+        if let Ok(raw) = std::fs::read(path) {
+            let saved: model::State = serde_json::from_slice(&raw).unwrap();
+            assert_ne!(saved.scale, 2.5);
+        }
     }
 
     #[test]

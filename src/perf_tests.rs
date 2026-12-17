@@ -131,3 +131,46 @@ fn one_update_or_view_on_a_big_state_stays_fast() {
     );
     assert!(slow.is_empty(), "over {LIMIT:?}: {slow:?}");
 }
+
+/// #525: what a save costs the UI thread, before (serialize and write there)
+/// and after (the text handed to the writer thread). Run with
+/// `cargo test --release save_cost -- --nocapture` for real numbers.
+#[test]
+fn save_cost_on_the_ui_thread_before_and_after() {
+    let app = big_app();
+    let state = &app.state;
+    let size = serde_json::to_vec(state).unwrap().len();
+    let median = |what: &str, work: &mut dyn FnMut()| {
+        let mut runs: Vec<Duration> = (0..15)
+            .map(|_| {
+                let start = Instant::now();
+                work();
+                start.elapsed()
+            })
+            .collect();
+        runs.sort();
+        let (low, mid, high) = (runs[0], runs[runs.len() / 2], runs[runs.len() - 1]);
+        println!(
+            "PERF {what}: median {:.2} ms (min {:.2}, max {:.2})",
+            mid.as_secs_f64() * 1000.0,
+            low.as_secs_f64() * 1000.0,
+            high.as_secs_f64() * 1000.0
+        );
+        mid
+    };
+    println!("PERF state.json size: {:.2} MB", size as f64 / 1e6);
+    median("serialize only", &mut || {
+        let _ = serde_json::to_vec(state).unwrap();
+    });
+    median("clone only", &mut || {
+        let _ = state.clone();
+    });
+    median("before: serialize + write on the UI thread", &mut || {
+        assert!(store::save_here(state));
+    });
+    let after = median("after: store::save on the UI thread", &mut || {
+        assert!(store::save(state));
+    });
+    assert!(store::finish());
+    assert!(after < LIMIT, "store::save took {after:?}");
+}

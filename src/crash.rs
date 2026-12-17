@@ -301,6 +301,9 @@ pub fn observe_session_end(hwnd: std::num::NonZeroIsize) {
     ) -> LRESULT {
         if msg == WM_ENDSESSION && w != 0 {
             crate::store::log_exit("Windows session ended");
+            // Windows may end the app as soon as this returns: the newest
+            // save waits on the writer thread (#525), so let it finish.
+            crate::store::finish_within(std::time::Duration::from_secs(3));
             stop_watcher();
         } else if msg == WM_NCDESTROY {
             // Remove only this callback, then pass destruction down the chain.

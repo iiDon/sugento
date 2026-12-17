@@ -222,6 +222,10 @@ pub const ADDING_IMAGE: &str = "Adding image…";
 /// Send was pressed while a pasted image is still being added.
 pub const WAIT_FOR_IMAGE: &str = "Wait a moment: the image is still being added.";
 
+/// The data could not be written to the disk; the app keeps trying (#525).
+pub const SAVE_FAILED: &str =
+    "Could not save your changes to disk. Sugento keeps trying; nothing is lost while it runs.";
+
 /// A paste found the clipboard in use by another program.
 pub const CLIPBOARD_BUSY: &str = "Could not read the image: the clipboard is busy. Try again.";
 

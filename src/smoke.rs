@@ -287,6 +287,8 @@ fn mail_once(args: &[String]) -> Option<i32> {
                 RunEvent::Finished { error: None },
             ));
         }
+        // Saves are written on their own thread (#525): wait for them.
+        crate::store::finish();
         // What the file holds now: actions still waiting, and chats that have
         // the message. The two kill points must show different states.
         let saved = std::fs::read_to_string(home.join("state.json"))
