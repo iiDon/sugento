@@ -2740,6 +2740,35 @@ fn queue_box<'a>(project: &'a Project) -> El<'a> {
         .into()
 }
 
+/// What an agent on the map is doing, in a word or two. A team lead that
+/// waits while its workers work says how many work: "3 working".
+pub(crate) fn map_state(project: &Project, agent: &Agent) -> String {
+    let attention = status::of_agent(project, agent).attention();
+    let needs_you = attention == Some(Attention::NeedsYou);
+    let word = if needs_you {
+        "needs you"
+    } else if agent.busy {
+        "working"
+    } else if attention == Some(Attention::Problem) {
+        "problem"
+    } else if attention == Some(Attention::Waiting) {
+        "waiting"
+    } else if let Role::Lead { repo } = agent.role {
+        let working = project
+            .agents
+            .iter()
+            .filter(|a| a.busy && matches!(a.role, Role::Worker { repo: r, .. } if r == repo))
+            .count();
+        if working > 0 {
+            return words::workers_working(working);
+        }
+        words::READY
+    } else {
+        words::READY
+    };
+    word.to_owned()
+}
+
 fn map_canvas<'a>(
     app: &'a App,
     project: &'a Project,
@@ -2756,14 +2785,7 @@ fn map_canvas<'a>(
             Mood::Idle
         }
     };
-    let state_word =
-        |agent: &Agent| match (status::of_agent(project, agent).attention(), mood(agent)) {
-            (Some(Attention::NeedsYou), _) => "needs you",
-            (_, Mood::Busy) => "working",
-            (Some(Attention::Problem), _) => "problem",
-            (Some(Attention::Waiting), _) => "waiting",
-            _ => "idle",
-        };
+    let state_word = |agent: &Agent| map_state(project, agent);
     let mut leads = Vec::new();
     let mut flows = Vec::new();
     for (index, repo) in project.repos.iter().enumerate() {
@@ -2786,8 +2808,8 @@ fn map_canvas<'a>(
             id: agent.id,
             x,
             title: repo.name.clone(),
-            state: state_word(agent).to_owned(),
-            info: format!("{workers} {}", if workers == 1 { "task" } else { "tasks" }),
+            state: state_word(agent),
+            info: words::tasks(workers),
             mood: mood(agent),
             selected: app.selected == Some(agent.id),
             dim: !shown.contains(&index),
@@ -2804,7 +2826,7 @@ fn map_canvas<'a>(
         id: agent.id,
         x: width / 2.0,
         title: "Orchestrator".to_owned(),
-        state: state_word(agent).to_owned(),
+        state: state_word(agent),
         info: words::model(&agent.spec),
         mark: Some(map_mark(agent)),
         mood: mood(agent),
@@ -3917,7 +3939,7 @@ enum Next {
 fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (String, Next) {
     let say = |words: &str, next| (words.to_owned(), next);
     if item.closed {
-        return say("Closed: its folder was removed.", Next::Retry);
+        return say(words::CLOSED_RETRY, Next::Retry);
     }
     if item.merged {
         return say("Merged. Nothing for you to do.", Next::Chat);
@@ -4835,7 +4857,7 @@ fn selectable_words<'a>(
 }
 
 /// How wide plain words are when wrapped at `most`.
-fn words_width(words: &str, size: f32, font: iced::Font, most: f32) -> f32 {
+pub(crate) fn words_width(words: &str, size: f32, font: iced::Font, most: f32) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer, Text};
     let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
         content: words,
@@ -5001,8 +5023,8 @@ fn long<'a>(texts: &'a Texts, words: &'a str, open: bool, toggle: Message) -> El
 }
 
 /// What a reply asked the app to do.
-fn action_chips<'a>(chips: &[String]) -> El<'a> {
-    Row::with_children(chips.iter().map(|chip| pill(chip.clone(), BLUE)))
+pub(crate) fn action_chips<'a>(chips: &[String]) -> El<'a> {
+    Row::with_children(chips.iter().map(|chip| pill(words::chip(chip), BLUE)))
         .spacing(sp::S6)
         .wrap()
         .into()
@@ -5221,7 +5243,7 @@ fn message_view<'a>(
         Who::From(from) => container(
             column![
                 row![
-                    byline(Icon::Chat, format!("{from} reports"), BLUE),
+                    byline(Icon::Chat, format!("{} reports", words::agent(from)), BLUE),
                     space::horizontal(),
                     copy_button(&entry.text),
                 ]
@@ -5522,12 +5544,13 @@ fn entry_view(entry: &Entry, limit: usize) -> El<'_> {
     let (name, color, fill) = match &entry.who {
         Who::User => ("You".to_owned(), VIOLET, mix(CARD, VIOLET, 0.16)),
         Who::Agent => ("Agent".to_owned(), GREEN, CARD),
-        Who::From(from) => (format!("from {from}"), BLUE, LANE),
+        Who::From(from) => (format!("From {}", words::agent(from)), BLUE, LANE),
         Who::System => ("App".to_owned(), ORANGE, LANE),
         Who::Tool => return fact(step_icon(&entry.text), entry.text.clone(), MUTED),
     };
     let shown: String = if entry.text.is_empty() {
-        entry.chips.join(" · ")
+        let chips: Vec<String> = entry.chips.iter().map(|c| words::chip(c)).collect();
+        chips.join(" · ")
     } else if entry.text.chars().count() > limit {
         let cut: String = entry.text.chars().take(limit).collect();
         format!("{cut}…")

@@ -93,6 +93,8 @@ pub fn full_model(spec: &ModelSpec) -> String {
 pub fn agent(name: &str) -> String {
     if name == "chief" {
         "Orchestrator".to_owned()
+    } else if name == "lead" {
+        "Team lead".to_owned()
     } else if let Some(repo) = name.strip_prefix("lead:") {
         format!("{repo} team lead")
     } else if let Some(number) = name.strip_prefix("worker:") {
@@ -101,6 +103,74 @@ pub fn agent(name: &str) -> String {
         name.to_owned()
     }
 }
+
+/// An agent's internal name for a chat header, where the role comes first:
+/// "Team lead · web".
+pub fn speaker(name: &str) -> String {
+    match name.strip_prefix("lead:") {
+        Some(repo) => format!("Team lead · {repo}"),
+        None => agent(name),
+    }
+}
+
+/// The chip under a reply that sent mail to `to`: "sent to the api team lead".
+pub fn sent_to(to: &str) -> String {
+    let to = to.trim();
+    if to == "chief" {
+        "sent to the orchestrator".to_owned()
+    } else if to == "lead" || to.starts_with("lead:") {
+        format!("sent to the {}", agent(to).to_lowercase())
+    } else {
+        format!("sent to {}", agent(to))
+    }
+}
+
+/// An action chip as the screen shows it. Chips are saved with the chat, and
+/// older versions saved the address itself (`told lead:web`).
+pub fn chip(saved: &str) -> String {
+    match saved.strip_prefix("told ") {
+        Some(to) => capital(&sent_to(to)),
+        None => capital(saved),
+    }
+}
+
+/// The keys under the message box while the agent works. Short, so the
+/// Stop and Send buttons keep their room; the first Esc says how to stop.
+pub const BUSY_KEYS: &str = "Enter: add now  ·  Queue: send later";
+
+/// A task whose work folder is gone, in short (cards, the chat header).
+pub const CLOSED: &str = "Ended: its work folder was deleted";
+
+/// The same, with the way back.
+pub const CLOSED_RETRY: &str = "Ended: its work folder was deleted. Retry starts it again.";
+
+/// What an agent that waits for nothing is, on the map.
+pub const READY: &str = "ready";
+
+/// A team lead on the map while its workers work: "3 working".
+pub fn workers_working(count: usize) -> String {
+    format!("{count} working")
+}
+
+/// How many open tasks a team lead has: "11 tasks".
+pub fn tasks(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "task" } else { "tasks" })
+}
+
+/// Words that are only for the app and its agents. None may reach the
+/// screen: the tests look for them.
+#[cfg(test)]
+pub const INTERNAL: [&str; 9] = [
+    "lead:",
+    "worker:",
+    "chief",
+    "needs_user",
+    "steer",
+    "told lead",
+    "idle",
+    "Queue holds",
+    "folder was removed",
+];
 
 fn capital(word: &str) -> String {
     let mut letters = word.chars();
@@ -131,6 +201,22 @@ mod tests {
         assert_eq!(agent("chief"), "Orchestrator");
         assert_eq!(agent("lead:web"), "web team lead");
         assert_eq!(agent("worker:15"), "Worker 15");
+        assert_eq!(speaker("lead:web"), "Team lead · web");
+        assert_eq!(speaker("lead"), "Team lead");
+        assert_eq!(speaker("worker:5"), "Worker 5");
+    }
+
+    #[test]
+    fn a_sent_message_chip_names_who_got_it() {
+        assert_eq!(sent_to("lead:api"), "sent to the api team lead");
+        assert_eq!(sent_to(" lead "), "sent to the team lead");
+        assert_eq!(sent_to("worker:5"), "sent to Worker 5");
+        assert_eq!(sent_to("chief"), "sent to the orchestrator");
+        // Saved by an older version, or by this one.
+        assert_eq!(chip("told lead:api"), "Sent to the api team lead");
+        assert_eq!(chip("sent to Worker 5"), "Sent to Worker 5");
+        assert_eq!(chip("done"), "Done");
+        assert_eq!(chip(""), "");
     }
 
     #[test]

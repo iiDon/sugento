@@ -33,16 +33,7 @@ pub fn name(party: Party) -> String {
     match party {
         Party::User => "You".to_owned(),
         Party::App => "Sugento".to_owned(),
-        Party::Agent("chief") => "Orchestrator".to_owned(),
-        Party::Agent(address) => {
-            if let Some(repo) = address.strip_prefix("lead:") {
-                format!("Team lead · {repo}")
-            } else if let Some(number) = address.strip_prefix("worker:") {
-                format!("Worker {number}")
-            } else {
-                address.to_owned()
-            }
-        }
+        Party::Agent(address) => crate::words::speaker(address),
     }
 }
 
