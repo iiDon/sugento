@@ -1177,6 +1177,25 @@ fn talking_about_a_card_keeps_each_chats_draft_and_leaves_no_empty_thread() {
 }
 
 #[test]
+fn the_popup_cannot_open_a_finished_or_archived_thread() {
+    for merged in [false, true] {
+        let mut app = chief_app();
+        let id = app.state.projects[0].cards[0].id;
+        let _ = app.update(Message::OpenCard(id));
+        let project = &mut app.state.projects[0];
+        project.cards[0].merged = merged;
+        project.cards[0].finished = Some(!merged);
+        project.archive_threads();
+        let texts = texts_at(&app, iced::Size::new(1868.0, 1147.0));
+        assert!(!texts.iter().any(|(t, _)| t == crate::words::TALK_ABOUT_CARD));
+        // A queued click from the previously active card must also be ignored.
+        let _ = app.update(Message::TalkAboutCard(id));
+        assert!(app.popup.is_some());
+        assert_eq!(app.open_thread(), model::Thread::General);
+    }
+}
+
+#[test]
 fn the_popup_action_shows_that_the_card_thread_needs_you() {
     let mut app = demo_app();
     let id = app.state.projects[0]

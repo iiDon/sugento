@@ -5119,7 +5119,14 @@ impl App {
                 Task::none()
             }
             Message::TalkAboutCard(card) => {
-                let Some(chief) = self.project().and_then(Project::chief).map(|a| a.id) else {
+                // The card may have finished since the popup was drawn.
+                let Some(project) = self.project() else {
+                    return Task::none();
+                };
+                if !project.cards.iter().any(|c| c.id == card && c.can_talk_about()) {
+                    return Task::none();
+                }
+                let Some(chief) = project.chief().map(|a| a.id) else {
                     return Task::none();
                 };
                 let _ = self.apply(Message::ChatWith(chief));

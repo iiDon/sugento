@@ -752,6 +752,11 @@ impl Card {
         self.done || self.finished == Some(true) || self.marks.ended.is_some()
     }
 
+    /// The popup starts a conversation only while the task is active.
+    pub fn can_talk_about(&self) -> bool {
+        !self.is_finished() && !self.is_over()
+    }
+
     /// Off the board because the user put it away.
     pub fn is_archived(&self) -> bool {
         self.marks.archived && self.is_over()
