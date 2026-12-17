@@ -43,6 +43,8 @@ subtle = "2.6"
 serde_yaml = "0.9"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 unicode-segmentation = "1"
+# Hosts of links in chat shown in punycode, so a look-alike name is plain.
+idna = "1.1"
 lru = { version = "0.16", default-features = false }
 emojis = "0.9.1"
 # Colours the code in chat code blocks (#35): Sublime Text's grammars, read

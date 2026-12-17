@@ -196,6 +196,17 @@ pub const COPY: &str = "Copy";
 /// The Copy button of a code block, and what it says after a press.
 pub const COPY_CODE: &str = "Copy code";
 pub const COPIED: &str = "Copied";
+/// Shown when a link of a message could not be opened.
+pub const OPEN_FAILED: &str = "Could not open the browser.";
+
+/// After the link buttons of a block, how many more links it holds.
+pub fn more_links(count: usize) -> String {
+    if count == 1 {
+        "+1 more link".to_owned()
+    } else {
+        format!("+{count} more links")
+    }
+}
 
 /// The button over a chat that is scrolled up, with nothing new below.
 pub const JUMP_TO_LATEST: &str = "Jump to latest";

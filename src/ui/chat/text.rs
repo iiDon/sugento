@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use iced::advanced::text::highlighter;
 use iced::widget::text_editor::{Action, Content};
-use iced::widget::{Column, column, container, row, rule, text};
+use iced::widget::{Column, Row, column, container, row, rule, text};
 use iced::{Background, Border, Center, Color, Fill, Font, Padding, font};
 
 use super::Event;
 use super::code::{self, Colours, Language, Syntax};
-use super::markdown::{self, Block, Line, Mark, Tone};
+use super::markdown::{self, Block, Line, Link, Mark, Tone};
 use super::row::Id;
 use crate::Message;
 use crate::focus::button;
@@ -21,7 +21,7 @@ use crate::icons::{Icon, icon};
 use crate::style::{
     BG, BLUE, FOUND, FOUND_HERE, GREEN, LINE, MUTED, TEXT, VIOLET, bold, ghost, line, mix, panel,
 };
-use crate::style::{alpha, code_ink, icon_size, radius, sp, text_size};
+use crate::style::{alpha, chat_size, code_ink, icon_size, radius, sp, text_size};
 use crate::table::Align;
 use crate::ui::{El, grid, natural_widths, words_width};
 use crate::words;
@@ -56,6 +56,8 @@ struct Part {
     block: Block,
     editors: Vec<Editor>,
     language: Option<Language>,
+    /// The links of the block that a click may open.
+    links: Vec<Link>,
 }
 
 fn part(block: Block, colours: &mut Colours) -> Part {
@@ -86,6 +88,7 @@ fn part(block: Block, colours: &mut Colours) -> Part {
         Block::Rule => Vec::new(),
     };
     Part {
+        links: markdown::links(&block),
         block,
         editors,
         language,
@@ -97,7 +100,7 @@ fn blocks_of(plain: bool, source: &str) -> Vec<Block> {
     if plain {
         let lines = source.split('\n').map(|words| Line {
             words: words.trim_end_matches('\r').to_owned(),
-            marks: Vec::new(),
+            ..Line::default()
         });
         vec![Block::Text(lines.collect())]
     } else {
@@ -529,7 +532,72 @@ fn selectable<'a>(
         })
 }
 
+/// A block with its links under it, one button each: Tab reaches them, and
+/// Enter or a click opens the address in the browser. A button shows where it
+/// goes (the host in punycode), with the whole address on hover; past
+/// `MOST_LINKS` the rest are counted, so a long list of links stays short
+/// (Copy still gives every one).
 fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink, copied: bool) -> El<'a> {
+    let body = body(key, at, part, ink, copied);
+    if part.links.is_empty() {
+        return body;
+    }
+    let buttons = part
+        .links
+        .iter()
+        .take(MOST_LINKS)
+        .enumerate()
+        .map(|(index, link)| {
+            let whole = markdown::shown(&link.address);
+            let label: String = if whole.chars().count() > LINK_CHARS {
+                let cut: String = whole.chars().take(LINK_CHARS).collect();
+                format!("{}…", cut.trim_end())
+            } else {
+                whole.clone()
+            };
+            let tip: String = whole.chars().take(TIP_CHARS).collect();
+            let control = button(
+                row![
+                    icon(Icon::Open, icon_size::XS, BLUE),
+                    text(label)
+                        .size(text_size::CAPTION)
+                        .color(BLUE)
+                        .shaping(text::Shaping::Advanced)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(sp::S4)
+                .align_y(Center),
+            )
+            .padding(sp::CHIP)
+            .style(ghost(false))
+            .id(format!("chat-link-{key}-{at}-{index}"))
+            .on_press(Message::Chat(Event::OpenLink(link.address.clone())));
+            crate::ui::tip(control, tip)
+        });
+    let more = part.links.len().saturating_sub(MOST_LINKS);
+    let more = (more > 0).then(|| {
+        container(
+            text(words::more_links(more))
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        )
+        .padding(sp::CHIP)
+        .into()
+    });
+    let buttons = buttons.chain(more);
+    column![body, Row::with_children(buttons).spacing(sp::S4).wrap()]
+        .spacing(sp::S4)
+        .into()
+}
+
+/// The longest address a link button shows.
+const LINK_CHARS: usize = 40;
+/// The longest address its tooltip shows.
+const TIP_CHARS: usize = 300;
+/// The most link buttons under one block.
+const MOST_LINKS: usize = 6;
+
+fn body<'a>(key: u64, at: usize, part: &'a Part, ink: Ink, copied: bool) -> El<'a> {
     let first = || selectable(key, at, 0, &part.editors[0], ink);
     match &part.block {
         Block::Heading(level, _) => {
@@ -559,9 +627,9 @@ fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink, copied: bool) -> El<
                     .padding([sp::S2, sp::S10])
                     .style(panel(BG, BG, 0.0)),
             )
-            .padding(Padding::ZERO.left(sp::S4))
+            .padding(Padding::ZERO.left(chat_size::QUOTE_BAR))
             .style(panel(
-                VIOLET.scale_alpha(alpha::BAR),
+                MUTED.scale_alpha(alpha::BAR),
                 Color::TRANSPARENT,
                 radius::XS,
             ))
@@ -851,6 +919,46 @@ mod tests {
                 .copied
                 .is_some_and(|(at, _)| at == (key, part))
         );
+    }
+
+    /// A link of a message is a button under its words: a click (or Enter on
+    /// the focused button) sends its address, and an address that may not be
+    /// opened has no button.
+    #[test]
+    fn a_link_in_a_message_is_a_button_that_sends_its_address() {
+        use iced_test::Simulator;
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let agent = &mut app.state.projects[0].agents[1];
+        agent.busy = false;
+        agent.transcript.clear();
+        agent.push(
+            crate::model::Who::Agent,
+            "- read [the PR](https://x.dev/pr/1)\n- never [run this](javascript:alert(1))\n\
+             - [open this](file:///C:/Windows/win.ini)",
+        );
+        let lead = agent.id;
+        let _ = app.update(Message::SelectAgent(lead));
+        let size = iced::Size::new(1024.0, 768.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        assert!(screen.find("run this").is_err(), "no button for a bad link");
+        assert!(screen.find("open this").is_err(), "no button for a file");
+        // The button names where it goes; the words name the link once.
+        assert!(
+            screen.find("x.dev/pr/1").is_ok(),
+            "the button shows the address"
+        );
+        screen.click("x.dev/pr/1").expect("link button");
+        let messages: Vec<_> = screen.into_messages().collect();
+        let sent: Vec<&str> = messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Chat(Event::OpenLink(address)) => Some(address.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, ["https://x.dev/pr/1"]);
     }
 
     /// What Quote takes: the words selected in a message, and only the newest

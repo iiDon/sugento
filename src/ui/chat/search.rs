@@ -524,6 +524,40 @@ mod tests {
         assert_eq!(search.count(), (None, 0));
     }
 
+    /// Words in list items, in a link's label and in right-to-left items are
+    /// found where they show, past the bullet.
+    #[test]
+    fn words_in_list_items_and_links_are_found() {
+        let english =
+            "- buy a **gift** card\n  - or [the gift page](https://x.dev/g)\n3. give a gift";
+        let arabic = "- بطاقة الهدية\n  - [الهدية](https://x.dev/ar) الثانية";
+        let (mut search, mut texts) = search(&[english, arabic]);
+        let spots = |search: &mut Search, texts: &mut Texts, query: &str, source: &str, id| {
+            search.look_for(query.to_owned());
+            texts.paint(search.marks());
+            let key = crate::ui::chat::text::key(Id::Entry(id), false, source);
+            let lines = crate::ui::chat::text::lines(false, source);
+            let found = texts.found(key);
+            let words: Vec<String> = found
+                .iter()
+                .map(|(line, range, _)| lines[*line].3[range.clone()].to_owned())
+                .collect();
+            (search.count().1, found, words)
+        };
+        let (total, found, words) = spots(&mut search, &mut texts, "gift", english, 1);
+        assert_eq!(total, 3);
+        assert_eq!(words, ["gift", "gift", "gift"]);
+        // The second one is in the label of the link, on the second line.
+        assert_eq!(found[1].0, 1);
+        let (total, _, words) = spots(&mut search, &mut texts, "الهدية", arabic, 2);
+        assert_eq!(total, 2);
+        assert_eq!(words, ["الهدية", "الهدية"]);
+        // The address of a link shows on its button, not in the words, so
+        // it is not a hit a person could not see highlighted.
+        let (total, _, _) = spots(&mut search, &mut texts, "x.dev/g", english, 1);
+        assert_eq!(total, 0);
+    }
+
     /// Words in a coloured code block are found, by the bytes of the code.
     #[test]
     fn words_in_a_code_block_are_found() {

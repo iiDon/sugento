@@ -31,12 +31,22 @@ pub struct Mark {
     pub tone: Tone,
 }
 
+/// A link a person can open: the words it shows and the address it goes to,
+/// which `safe_link` has passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub label: String,
+    pub address: String,
+}
+
 /// A line without its markdown signs, and where they made a difference. The
 /// ranges are in order and do not overlap.
 #[derive(Debug, Default, PartialEq)]
 pub struct Line {
     pub words: String,
     pub marks: Vec<(Range<usize>, Mark)>,
+    /// The links in the line that may be opened, in order.
+    pub links: Vec<Link>,
 }
 
 impl Line {
@@ -119,7 +129,8 @@ pub fn blocks(source: &str) -> Vec<Block> {
             close(&mut lines, &mut blocks);
             let quoted = |line: &str| {
                 let rest = line.trim().strip_prefix('>')?;
-                Some(inline(rest.strip_prefix(' ').unwrap_or(rest)))
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                Some(item(rest).unwrap_or_else(|| inline(rest)))
             };
             let mut said: Vec<Line> = vec![quoted(trimmed).unwrap_or_default()];
             while let Some(more) = source.get(next).and_then(|line| quoted(line)) {
@@ -133,6 +144,23 @@ pub fn blocks(source: &str) -> Vec<Block> {
     }
     close(&mut lines, &mut blocks);
     blocks
+}
+
+/// The links a block holds that may be opened, once each, in order.
+pub fn links(block: &Block) -> Vec<Link> {
+    let lines: Vec<&Line> = match block {
+        Block::Heading(_, line) => vec![line],
+        Block::Text(lines) | Block::Quote(lines) => lines.iter().collect(),
+        Block::Table(_, rows) => rows.iter().flatten().collect(),
+        Block::Code(..) | Block::Rule => Vec::new(),
+    };
+    let mut all: Vec<Link> = Vec::new();
+    for link in lines.into_iter().flat_map(|line| &line.links) {
+        if !all.iter().any(|seen| seen.address == link.address) {
+            all.push(link.clone());
+        }
+    }
+    all
 }
 
 fn heading(line: &str) -> Option<(usize, &str)> {
@@ -151,7 +179,13 @@ fn rule(line: &str) -> bool {
 /// A list item, indented as deep as it was typed.
 fn item(line: &str) -> Option<Line> {
     let body = line.trim_start();
-    let depth = (line.len() - body.len()) / 2;
+    // A tab is four spaces. Two to four spaces make the item one level
+    // deeper, and each further three one more.
+    let indent: usize = line[..line.len() - body.len()]
+        .chars()
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum();
+    let depth = (indent + 1) / 3;
     let (bullet, rest) = if let Some(rest) = ["- ", "* ", "+ "]
         .iter()
         .find_map(|sign| body.strip_prefix(sign))
@@ -189,6 +223,7 @@ fn item(line: &str) -> Option<Line> {
             .into_iter()
             .map(|(at, mark)| (at.start + from..at.end + from, mark)),
     );
+    all.links = said.links;
     Some(all)
 }
 
@@ -227,6 +262,8 @@ fn walk(source: &str, mark: Mark, line: &mut Line) {
             found = Some((address.len(), Piece::Address(address)));
         } else {
             for (sign, bold, italic) in [
+                ("***", true, true),
+                ("___", true, true),
                 ("**", true, false),
                 ("__", true, false),
                 ("*", false, true),
@@ -257,11 +294,37 @@ fn walk(source: &str, mark: Mark, line: &mut Line) {
         line.add(&source[plain..at], mark);
         match piece {
             Piece::Code(code) => line.add(code, toned(Tone::Code)),
-            Piece::Address(address) => line.add(address, toned(Tone::Link)),
+            Piece::Address(address) => {
+                let safe = safe_link(address);
+                let tone = if safe.is_some() {
+                    Tone::Link
+                } else {
+                    Tone::Words
+                };
+                line.add(address, toned(tone));
+                line.links.extend(safe.map(|address| Link {
+                    label: address.clone(),
+                    address,
+                }));
+            }
             Piece::Link(label, address) => {
-                walk(label, toned(Tone::Link), line);
-                // Where it goes is always shown: an agent wrote it.
-                if label != address {
+                let safe = safe_link(address);
+                // A link that cannot be opened is not dressed as one.
+                let tone = if safe.is_some() {
+                    Tone::Link
+                } else {
+                    Tone::Words
+                };
+                let from = line.words.len();
+                walk(label, toned(tone), line);
+                line.links.extend(safe.clone().map(|address| Link {
+                    label: line.words[from..].to_owned(),
+                    address,
+                }));
+                // An address that cannot be opened is shown in plain words. One
+                // that can is shown on its button under the block, so the
+                // words do not say it twice.
+                if safe.is_none() && label != address {
                     line.add(" (", toned(Tone::Address));
                     line.add(address, toned(Tone::Address));
                     line.add(")", toned(Tone::Address));
@@ -273,6 +336,76 @@ fn walk(source: &str, mark: Mark, line: &mut Line) {
         plain = at;
     }
     line.add(&source[plain..], mark);
+}
+
+/// The address when a click may open it: `http`, `https` or `mailto` and
+/// nothing else, so no `file:`, `javascript:`, `data:` or the like. It has no
+/// spaces, control characters, quotes or angle brackets, so it stays one
+/// argument of the program that opens it.
+pub fn safe_link(address: &str) -> Option<String> {
+    const LONGEST: usize = 2000;
+    if address.is_empty()
+        || address.len() > LONGEST
+        || address
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '\\'))
+    {
+        return None;
+    }
+    let (scheme, rest) = address.split_once(':')?;
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => {
+            let host = rest.strip_prefix("//")?;
+            let end = host.find(['/', '?', '#']).unwrap_or(host.len());
+            let host = &host[..end];
+            // No user name, so `https://bank.com@evil.dev` is not opened.
+            let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+            (!host.is_empty()
+                && !host.contains('@')
+                && !host.starts_with(':')
+                && (name.starts_with('[') || idna::domain_to_ascii(name).is_ok()))
+            .then(|| address.to_owned())
+        }
+        "mailto" => {
+            let (who, asks) = rest.split_once('?').unwrap_or((rest, ""));
+            let (name, host) = who.split_once('@')?;
+            if name.is_empty() || !host.contains('.') {
+                return None;
+            }
+            // Only the subject is kept: `cc`, `bcc`, `body` and the like could
+            // add people or words (or, in some mail programs, attach a file)
+            // that the person never saw.
+            let subject = asks
+                .split('&')
+                .find(|ask| ask.to_ascii_lowercase().starts_with("subject="));
+            Some(match subject {
+                Some(subject) => format!("mailto:{who}?{subject}"),
+                None => format!("mailto:{who}"),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// How a link's button shows an address that `safe_link` passed: no
+/// `https://` or `mailto:`, and the host in plain ASCII (punycode), so a name
+/// that only looks like a known one (`аpple.com` with a Cyrillic `а`) shows
+/// as the `xn--` name it really is.
+pub fn shown(address: &str) -> String {
+    let (scheme, rest) = address.split_once(':').unwrap_or(("", address));
+    let (rest, at_sign) = if scheme.eq_ignore_ascii_case("mailto") {
+        let who = rest.split('?').next().unwrap_or_default();
+        let at = who.rfind('@').map_or(0, |at| at + 1);
+        (who, at)
+    } else {
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        (rest.trim_end_matches('/'), 0)
+    };
+    let tail = &rest[at_sign..];
+    let end = tail.find([':', '/', '?', '#', ',']).unwrap_or(tail.len());
+    let host = &tail[..end];
+    let ascii = idna::domain_to_ascii(host).unwrap_or_else(|_| host.to_owned());
+    format!("{}{ascii}{}", &rest[..at_sign], &tail[end..])
 }
 
 enum Piece<'a> {
@@ -411,19 +544,207 @@ mod tests {
     #[test]
     fn a_link_shows_where_it_goes() {
         let (words, marks) = marked("see [the PR](https://x.dev/1) or https://y.dev/a_b.");
-        assert_eq!(words, "see the PR (https://x.dev/1) or https://y.dev/a_b.");
+        // The address of a link shows on its button, not in the words.
+        assert_eq!(words, "see the PR or https://y.dev/a_b.");
         let tones: Vec<(&str, Tone)> = marks
             .iter()
             .map(|(words, mark)| (words.as_str(), mark.tone))
             .collect();
         assert_eq!(
             tones,
+            [("the PR", Tone::Link), ("https://y.dev/a_b", Tone::Link),]
+        );
+    }
+
+    #[test]
+    fn only_web_and_mail_addresses_may_be_opened() {
+        for good in [
+            "https://example.com/a?b=1&c=2#d",
+            "http://localhost:8080/x",
+            "HTTPS://Example.com",
+            "mailto:me@example.com",
+            "mailto:me@example.com?subject=Hi",
+            "https://bücher.de/a",
+            "http://[::1]:8080/",
+        ] {
+            assert_eq!(safe_link(good).as_deref(), Some(good), "{good}");
+        }
+        // A mail link keeps its subject and nothing else.
+        assert_eq!(
+            safe_link("mailto:a@b.dev?cc=x@evil.dev&body=hi&Subject=Yo&attach=C:/x").as_deref(),
+            Some("mailto:a@b.dev?Subject=Yo")
+        );
+        assert_eq!(
+            safe_link("mailto:a@b.dev?bcc=x@evil.dev").as_deref(),
+            Some("mailto:a@b.dev")
+        );
+        for bad in [
+            "",
+            "file:///C:/Windows/System32/calc.exe",
+            "FILE://server/share",
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "data:text/html,<b>x</b>",
+            "vbscript:x",
+            "ftp://example.com",
+            "ms-msdt:/id",
+            r"C:\Windows\calc.exe",
+            "//example.com",
+            "/etc/passwd",
+            "example.com",
+            "https:example.com",
+            "https://",
+            "https://bank.com@evil.dev/",
+            "https://exa mple.com",
+            "https://example.com/\"x",
+            "https://example.com/\n",
+            r"http:\\example.com",
+            "mailto:",
+            "mailto:nobody",
+        ] {
+            assert_eq!(safe_link(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A button names the real host: punycode for a look-alike name, and
+    /// the rest of the address as typed.
+    #[test]
+    fn a_button_shows_the_ascii_host() {
+        assert_eq!(shown("https://x.dev/pr/1"), "x.dev/pr/1");
+        assert_eq!(shown("https://x.dev/"), "x.dev");
+        // A Cyrillic `а` in place of the Latin one.
+        assert_eq!(
+            shown("https://\u{430}pple.com/login"),
+            "xn--pple-43d.com/login"
+        );
+        assert_eq!(
+            shown("http://bücher.de:8080/a?b"),
+            "xn--bcher-kva.de:8080/a?b"
+        );
+        assert_eq!(
+            shown("mailto:team@bücher.de?subject=Hi"),
+            "team@xn--bcher-kva.de"
+        );
+    }
+
+    #[test]
+    fn only_addresses_that_may_be_opened_become_links() {
+        let line = inline(
+            "[docs](https://x.dev/d) [mail me](mailto:a@b.dev) [bad](javascript:alert(1)) \
+             [local](file:///etc/passwd) https://y.dev/a_b. [docs again](https://x.dev/d)",
+        );
+        let shown: Vec<(&str, &str)> = line
+            .links
+            .iter()
+            .map(|link| (link.label.as_str(), link.address.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
             [
-                ("the PR", Tone::Link),
-                (" (https://x.dev/1)", Tone::Address),
-                ("https://y.dev/a_b", Tone::Link),
+                ("docs", "https://x.dev/d"),
+                ("mail me", "mailto:a@b.dev"),
+                ("https://y.dev/a_b", "https://y.dev/a_b"),
+                ("docs again", "https://x.dev/d"),
             ]
         );
+        // The refused ones show where they go, in plain words.
+        assert!(line.words.contains("bad (javascript:alert(1))"));
+        let tones = |words: &str| {
+            line.marks
+                .iter()
+                .filter(|(at, _)| line.words[at.clone()].contains(words))
+                .map(|(_, mark)| mark.tone)
+                .collect::<Vec<_>>()
+        };
+        assert!(!tones("bad").contains(&Tone::Link));
+        assert!(tones("docs").contains(&Tone::Link));
+        // A block lists each address once.
+        let all = blocks("a [one](https://x.dev/d)\n\n- [two](https://x.dev/d) and https://z.dev");
+        let addresses: Vec<String> = all
+            .iter()
+            .flat_map(links)
+            .map(|link| link.address)
+            .collect();
+        assert_eq!(addresses, ["https://x.dev/d", "https://z.dev"]);
+        // Links in a table cell and in a quote count.
+        let all = blocks("> see [q](https://q.dev)\n\n| a |\n|---|\n| [c](http://c.dev) |");
+        assert_eq!(all.iter().flat_map(links).count(), 2);
+    }
+
+    #[test]
+    fn lists_nest_one_level_and_keep_their_numbers() {
+        let source = "1. first\n   - inner a\n   - inner b\n2. second\n    1. deep\n\t- tab\n\
+                      - *plain* **bold** ***both***";
+        let Block::Text(lines) = &blocks(source)[0] else {
+            panic!()
+        };
+        let words: Vec<&str> = lines.iter().map(|line| line.words.as_str()).collect();
+        assert_eq!(
+            words,
+            [
+                "1.  first",
+                "    •  inner a",
+                "    •  inner b",
+                "2.  second",
+                "    1.  deep",
+                "    •  tab",
+                "•  plain bold both",
+            ]
+        );
+        // The number or dot is a bullet, the words after it keep their marks.
+        let last = lines.last().unwrap();
+        assert_eq!(last.marks[0].1.tone, Tone::Bullet);
+        let is = |word: &str, bold: bool, italic: bool| {
+            last.marks.iter().any(|(at, mark)| {
+                &last.words[at.clone()] == word && mark.bold == bold && mark.italic == italic
+            })
+        };
+        assert!(is("plain", false, true));
+        assert!(is("bold", true, false));
+        assert!(is("both", true, true));
+        // A line that only starts with a number is not a list.
+        let Block::Text(lines) = &blocks("2024. a year\n1.5 times\n12345. long")[0] else {
+            panic!()
+        };
+        assert_eq!(lines[1].words, "1.5 times");
+        assert_eq!(lines[2].words, "12345. long");
+    }
+
+    #[test]
+    fn a_quote_holds_lists_and_inline_marks() {
+        let all = blocks("> *said* so\n> - one\n> - two\n\nafter");
+        let Block::Quote(said) = &all[0] else {
+            panic!("{:?}", all[0]);
+        };
+        let words: Vec<&str> = said.iter().map(|line| line.words.as_str()).collect();
+        assert_eq!(words, ["said so", "•  one", "•  two"]);
+        assert!(said[0].marks[0].1.italic);
+        assert_eq!(all.len(), 2);
+    }
+
+    /// Arabic items keep their marker and their letters whole: the ranges of
+    /// the marks fall on characters, and the words stay in the order typed
+    /// (the screen puts them in reading order).
+    #[test]
+    fn right_to_left_list_items_keep_their_words_and_marks() {
+        let source = "- **مهم**: افتح [الرابط](https://x.dev/ar) الآن\n\
+                      2. *عنصر* ثانٍ\n   - فرعي `code`";
+        let Block::Text(lines) = &blocks(source)[0] else {
+            panic!()
+        };
+        assert_eq!(lines[0].words, "•  مهم: افتح الرابط الآن");
+        assert_eq!(lines[1].words, "2.  عنصر ثانٍ");
+        assert_eq!(lines[2].words, "    •  فرعي code");
+        for line in lines {
+            for (at, _) in &line.marks {
+                assert!(line.words.is_char_boundary(at.start));
+                assert!(line.words.is_char_boundary(at.end));
+            }
+        }
+        let bold = &lines[0].marks[1];
+        assert_eq!(&lines[0].words[bold.0.clone()], "مهم");
+        assert!(bold.1.bold);
+        assert_eq!(lines[0].links[0].label, "الرابط");
     }
 
     #[test]
