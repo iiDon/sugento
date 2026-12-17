@@ -1266,9 +1266,31 @@ impl Project {
 
     /// Like `deliver`, for mail that answers an earlier one.
     pub fn deliver_reply(&mut self, to: AgentId, from: &str, text: &str, reply_to: Option<MailId>) {
+        self.deliver_as(to, from, text, reply_to, true);
+    }
+
+    /// Like `deliver_reply`, for news that needs no turn: it shows in the
+    /// agent's chat and is read with its next turn, but starts none.
+    pub fn deliver_quiet(&mut self, to: AgentId, from: &str, text: &str, reply_to: Option<MailId>) {
+        self.deliver_as(to, from, text, reply_to, false);
+    }
+
+    fn deliver_as(
+        &mut self,
+        to: AgentId,
+        from: &str,
+        text: &str,
+        reply_to: Option<MailId>,
+        wake: bool,
+    ) {
         let id = self.new_mail();
         if let Some(agent) = self.agent_mut(to) {
-            agent.inbox.push_back(format!("[from {from}] {text}"));
+            let line = format!("[from {from}] {text}");
+            if wake {
+                agent.inbox.push_back(line);
+            } else {
+                agent.notes.push(line);
+            }
             agent.push(sender(from), text);
             if let Some(entry) = agent.transcript.last_mut() {
                 entry.mail = Some(id);

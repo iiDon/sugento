@@ -1,0 +1,217 @@
+//! How a worker's message to a team lead is handled, so it never waits
+//! behind a busy lead.
+//!
+//! - A question cuts the lead's running step, the way a message from the user
+//!   does, and the lead reads it next.
+//! - Routine news (finished, pull request open, checks green) starts no turn
+//!   for the lead at all: the app reviews and merges the pull request itself
+//!   and tells the lead when it merges, fails or has no pull request. The lead
+//!   reads the news with its next turn.
+//! - Everything else waits in the lead's inbox and starts a turn when the
+//!   lead is free, as before. A `report` does too: it is important by
+//!   definition ("failed:", blocked) and may be the only end of a task
+//!   without a pull request.
+//!
+//! Only worker-to-lead mail is routed here; every other message keeps its
+//! old way.
+
+use crate::model::Role;
+
+/// What the app does with a message to a lead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Shown in the lead's chat and read with its next turn; starts none.
+    Quiet,
+    /// Waits in the inbox and starts a turn when the lead is free.
+    Wake,
+    /// Cuts the lead's running step: it reads this as its next turn. When the
+    /// step cannot be cut it waits like `Wake`.
+    Cut,
+}
+
+/// A message a worker sends.
+#[derive(Clone, Copy, Debug)]
+pub enum Mail<'a> {
+    /// The `done` action: the task is finished and its pull request is open.
+    Done,
+    /// A `tell`. `answers` when it answers mail from the lead; `tracked`
+    /// when the app already follows the sender's pull request, so news about
+    /// it is the app's to act on.
+    Tell {
+        text: &'a str,
+        answers: bool,
+        tracked: bool,
+    },
+}
+
+/// Where `mail` from an agent with role `from` to one with role `to` goes.
+/// `own_lead`: `to` is the lead the sender reports to.
+pub fn route(from: &Role, to: &Role, own_lead: bool, mail: Mail) -> Route {
+    if !matches!(from, Role::Worker { .. }) || !matches!(to, Role::Lead { .. }) {
+        return Route::Wake;
+    }
+    match mail {
+        // A finished task with its pull request is the app's to take on: it
+        // reviews it, merges it in Autopilot and tells the lead when it is
+        // merged, fails, or turns out to have no pull request.
+        Mail::Done if own_lead => Route::Quiet,
+        Mail::Done => Route::Wake,
+        Mail::Tell { text, .. } if is_question(text) => Route::Cut,
+        Mail::Tell {
+            text,
+            answers: false,
+            tracked: true,
+        } if own_lead && is_routine(text) => Route::Quiet,
+        Mail::Tell { .. } => Route::Wake,
+    }
+}
+
+/// The text asks something: it has a question mark that is not part of a
+/// link or of code.
+pub fn is_question(text: &str) -> bool {
+    text.split_whitespace()
+        .filter(|word| !word.contains("://") && !word.contains('`'))
+        .any(|word| word.contains(['?', '？', '؟']))
+}
+
+/// Plain good news that needs nobody to act: it says the work is finished,
+/// open, pushed, green or merged, and names no trouble. Unsure is not
+/// routine.
+pub fn is_routine(text: &str) -> bool {
+    const GOOD: [&str; 12] = [
+        "done",
+        "finished",
+        "complete",
+        "completed",
+        "open",
+        "opened",
+        "pushed",
+        "green",
+        "passed",
+        "passing",
+        "merged",
+        "ready",
+    ];
+    // Word starts: "fail" also covers "failed" and "failing".
+    const TROUBLE: [&str; 24] = [
+        "fail", "block", "error", "stuck", "cannot", "can't", "cant", "couldn", "unable", "help",
+        "need", "wrong", "broke", "conflict", "deni", "refus", "limit", "problem", "not",
+        "missing", "red", "warn", "won't", "skip",
+    ];
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let good = words.iter().any(|w| GOOD.contains(w));
+    let trouble = words
+        .iter()
+        .any(|w| TROUBLE.iter().any(|t| w.starts_with(t)));
+    good && !trouble && !is_question(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORKER: Role = Role::Worker { repo: 0, card: 7 };
+    const LEAD: Role = Role::Lead { repo: 0 };
+    const OTHER_LEAD: Role = Role::Lead { repo: 1 };
+
+    fn tell(text: &str) -> Mail<'_> {
+        Mail::Tell {
+            text,
+            answers: false,
+            tracked: true,
+        }
+    }
+
+    #[test]
+    fn a_finished_task_starts_no_turn_for_its_lead() {
+        assert_eq!(route(&WORKER, &LEAD, true, Mail::Done), Route::Quiet);
+    }
+
+    #[test]
+    fn a_question_cuts_the_busy_lead_also_of_another_repo() {
+        let ask = tell("Does /api/users return the email field?");
+        assert_eq!(route(&WORKER, &LEAD, true, ask), Route::Cut);
+        assert_eq!(route(&WORKER, &OTHER_LEAD, false, ask), Route::Cut);
+        // A question in an answer is still a question.
+        let both = Mail::Tell {
+            text: "Pushed it. Should I also rename the field?",
+            answers: true,
+            tracked: false,
+        };
+        assert_eq!(route(&WORKER, &LEAD, true, both), Route::Cut);
+    }
+
+    #[test]
+    fn routine_news_to_its_own_lead_is_quiet() {
+        let news = tell("PR #12 is open and the checks are green.");
+        assert_eq!(route(&WORKER, &LEAD, true, news), Route::Quiet);
+        // Another repo's lead does not wait for this worker's news.
+        assert_eq!(route(&WORKER, &OTHER_LEAD, false, news), Route::Wake);
+        // Without a pull request the app follows, the lead must hear it:
+        // nothing else would tell it the task is over.
+        let untracked = Mail::Tell {
+            text: "Finished.",
+            answers: false,
+            tracked: false,
+        };
+        assert_eq!(route(&WORKER, &LEAD, true, untracked), Route::Wake);
+    }
+
+    #[test]
+    fn an_answer_to_the_lead_wakes_it() {
+        let answer = Mail::Tell {
+            text: "Done, pushed.",
+            answers: true,
+            tracked: true,
+        };
+        assert_eq!(route(&WORKER, &LEAD, true, answer), Route::Wake);
+    }
+
+    #[test]
+    fn trouble_and_unclear_news_wake_the_lead() {
+        for text in [
+            "PR #12 is open but the checks failed.",
+            "Blocked: the build is red.",
+            "Done, but tests were not run.",
+            "I need the API key.",
+            "Working on it.",
+        ] {
+            assert_eq!(
+                route(&WORKER, &LEAD, true, tell(text)),
+                Route::Wake,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_worker_to_lead_mail_is_routed() {
+        let chief = Role::Chief;
+        let ask = tell("Which branch?");
+        assert_eq!(route(&LEAD, &chief, true, ask), Route::Wake);
+        assert_eq!(route(&LEAD, &WORKER, false, ask), Route::Wake);
+        assert_eq!(route(&WORKER, &WORKER, false, ask), Route::Wake);
+        assert_eq!(route(&chief, &LEAD, false, Mail::Done), Route::Wake);
+    }
+
+    #[test]
+    fn a_question_mark_in_a_link_or_code_is_no_question() {
+        assert!(!is_question("Opened https://x.dev/pr?id=3 for review."));
+        assert!(!is_question("Fixed `a?.b` in main.rs."));
+        assert!(is_question("Which one?"));
+        assert!(is_question("أي فرع؟"));
+    }
+
+    #[test]
+    fn routine_needs_good_news_and_no_trouble() {
+        assert!(is_routine("Finished: PR #4 merged."));
+        assert!(is_routine("All checks passed, ready for review."));
+        assert!(!is_routine("Checks failing on Windows."));
+        assert!(!is_routine("Still working."));
+        assert!(!is_routine("Done? Not sure."));
+    }
+}

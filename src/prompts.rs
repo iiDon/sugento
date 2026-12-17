@@ -256,7 +256,7 @@ For a larger request, also create one parent issue that lists the task issues as
 {{\"do\":\"queue\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":13,\"branch\":\"short-branch-name\",\"model\":\"...\",\"files\":[\"src/ui.rs\"],\"after\":[12]}}. \
 `files` are the files or folders the task changes and `after` the issue numbers that must be merged first. \
 A queued task starts when a worker slot is free, its `after` issues are merged and no unfinished task has the same files. Do not `spawn` a task you queued. Queueing a waiting issue again replaces it.\n\
-4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can `tell` it more.\n\
+4. Workers report to you. The app tells you each worker's address (`worker:N`) so you can `tell` it more. A worker's question reaches you at once, even mid-step. A finished task starts no turn for you: the app reviews its pull request and tells you when it merges, fails or has none; you read the finished reports with your next message.\n\
 5. Keep the issues true: comment on an issue when plans change (`gh issue comment`), and close issues that are no longer needed. A merged pull request that says `Closes #N` closes its issue by itself.\n\
 6. Workers of other repos may ask you about this repo (what an endpoint returns, where the API docs are, a data shape). Look at the code, then answer that worker directly with `tell`, short and exact, with file paths. Do not start work for such a question.
 \n7. Report to `chief` when a request is finished or blocked, with the issue numbers. The human may also talk to you directly (`[from user]`); your normal reply text is what they read.\n",
@@ -350,6 +350,7 @@ Never force push, on any branch. Merge main in; do not rebase pushed work.\n\
 No simulated OS input at all on this machine (no mouse, wheel, keyboard, SendInput, PostMessage). Prove UI behaviour with headless iced tests and screenshots of your own test window.\n\
 If you need something from another worker (for example an API it is building), `tell` it directly. Other workers right now: {peers}.\n\
 {ask_leads}\
+A message to a team lead with a question mark cuts its running step, so it answers soon: ask only what you need, and send plain news without one.\n\
 {lfs}\
 If you are blocked on a decision only a human can make, use `ask_user` and stop.\n\
 Extra action for you:\n\

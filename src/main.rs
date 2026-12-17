@@ -44,6 +44,7 @@ mod rename;
 mod resume;
 mod review;
 mod roles;
+mod route;
 mod runner;
 mod safe_git;
 mod seed;
@@ -83,6 +84,7 @@ use model::{
     Who,
 };
 use roles::{Caller, Verb};
+use route::Route;
 use runner::{RunEvent, Tree, TurnRequest};
 
 /// How long the dot on a map line travels.
@@ -6844,6 +6846,7 @@ impl App {
                     return Err(note.into());
                 };
                 let target = agent.id;
+                let target_role = agent.role.clone();
                 roles::may_send(role, &agent.role)?;
                 if project.ended(agent) {
                     return Err(format!("`{to}` has ended; use `reopen_card` first.").into());
@@ -6863,11 +6866,26 @@ impl App {
                     column_actions::answered(project, target);
                 }
                 let reply_to = answers(project, from, target);
-                project.deliver_reply(target, &from_name, &text, reply_to);
+                let own_lead = project.parent_of(from) == Some(target);
+                let tracked = match *role {
+                    Role::Worker { card, .. } => {
+                        project.cards.iter().any(|c| c.id == card && c.pr.is_some())
+                    }
+                    _ => false,
+                };
+                let mail = route::Mail::Tell {
+                    text: &text,
+                    answers: reply_to.is_some(),
+                    tracked,
+                };
+                let routed = route::route(role, &target_role, own_lead, mail);
+                if routed == Route::Quiet {
+                    project.deliver_quiet(target, &from_name, &text, reply_to);
+                } else {
+                    project.deliver_reply(target, &from_name, &text, reply_to);
+                }
                 // It now waits for the one it reports to.
-                if project.parent_of(from) == Some(target)
-                    && let Some(agent) = project.agent_mut(from)
-                {
+                if own_lead && let Some(agent) = project.agent_mut(from) {
                     agent.reported = true;
                 }
                 self.note_pulse(pi, from, target);
@@ -6876,21 +6894,36 @@ impl App {
                 // orchestrator to anyone, a lead to its own workers), and only
                 // when the target has a live turn to cut; otherwise it is a
                 // normal tell and waits for the end of its running turn.
-                if now {
+                // A worker's question to a lead is urgent by itself: it cuts
+                // the busy lead like a message from the user does.
+                let asks = routed == Route::Cut;
+                if now || asks {
                     let cut = self.state.projects[pi]
                         .agent(target)
-                        .is_some_and(|a| a.busy && sends_down(&caller.role, &a.role))
+                        .is_some_and(|a| a.busy && (asks || sends_down(&caller.role, &a.role)))
                         && self.turns.contains_key(&(pi, target))
                         && self.lives.contains_key(&(pi, target));
                     // Only a successful cut counts: if the interrupt itself
                     // fails (the turn runs on the per-turn runner, or an
                     // earlier cut is still open) nothing is done.
                     let cut = cut && self.interrupt_for_message(pi, target);
-                    said = Some(if cut {
-                        "interrupted: its running step was cut; it reads your message next."
-                    } else {
-                        "queued: `now` only cuts a running live step, from the orchestrator or from a lead to its own workers; it reads your message when its step ends."
-                    });
+                    said = match (cut, asks) {
+                        (true, true) => Some(
+                            "interrupted: your question cut its running step; it reads it next.",
+                        ),
+                        (true, false) => Some(
+                            "interrupted: its running step was cut; it reads your message next.",
+                        ),
+                        // Not busy, or its step could not be cut: it reads the
+                        // question as its next turn, as any message.
+                        (false, true) if !now => None,
+                        (false, true) => Some(
+                            "queued: its running step could not be cut; it reads your question when the step ends.",
+                        ),
+                        (false, false) => Some(
+                            "queued: `now` only cuts a running live step, from the orchestrator or from a lead to its own workers; it reads your message when its step ends.",
+                        ),
+                    };
                 }
             }
             Action::Report { text } => {
@@ -6977,7 +7010,16 @@ impl App {
                 if let Some(parent) = project.parent_of(from) {
                     let text = format!("Task finished. {summary}");
                     let reply_to = answers(project, from, parent);
-                    project.deliver_reply(parent, &from_name, &text, reply_to);
+                    // Routine news: the app takes the pull request from here
+                    // and wakes the lead when it merges, fails or is missing.
+                    let lead = project.agent(parent).map(|a| a.role.clone());
+                    let routed =
+                        lead.map(|lead| route::route(role, &lead, true, route::Mail::Done));
+                    if routed == Some(Route::Quiet) {
+                        project.deliver_quiet(parent, &from_name, &text, reply_to);
+                    } else {
+                        project.deliver_reply(parent, &from_name, &text, reply_to);
+                    }
                 }
             }
             Action::Spawn {
@@ -12124,6 +12166,70 @@ pub(crate) mod tests {
                 .any(|m| m.contains("urgent from below"))
         );
         app.halt_all();
+    }
+
+    #[test]
+    fn a_workers_question_cuts_its_busy_live_lead_like_a_user_message() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker) = resumed_worker();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let agent = app.state.projects[0].agent_mut(lead).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(lead, "go");
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert((0, lead), live.clone());
+        app.state.projects[0].agent_mut(lead).unwrap().busy = true;
+        let to = app.state.projects[0].agent(lead).unwrap().name.clone();
+        // No `now`: a question is urgent by itself.
+        let tell = Action::Tell {
+            to,
+            text: "Which endpoint returns the users?".to_owned(),
+            now: false,
+        };
+        let _ = app.apply_actions(0, worker, vec![tell]);
+        assert!(live.was_cut() && !live.is_over());
+        assert!(!app.turns.contains_key(&(0, lead)));
+        let notes = &app.state.projects[0].agent(worker).unwrap().notes;
+        assert!(
+            notes.iter().any(|n| n.contains("interrupted:")),
+            "{notes:?}"
+        );
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(!agent.busy && !agent.stopped_by_user);
+        assert!(agent.inbox.iter().any(|m| m.contains("Which endpoint")));
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_finished_task_is_kept_for_the_lead_and_starts_no_turn() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        app.state.projects[0].agent_mut(lead).unwrap().inbox.clear();
+        let done = Action::Done {
+            summary: "Added the page; PR #4.".into(),
+        };
+        let _ = app.apply_actions(0, worker, vec![done]);
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(agent.inbox.is_empty(), "{:?}", agent.inbox);
+        assert!(agent.notes.iter().any(|n| n.contains("Task finished")));
+        // It still shows in the lead's chat.
+        assert!(agent.transcript.iter().any(|e| e.text.contains("PR #4")));
+        // A question from the same worker still wakes it.
+        let to = agent.name.clone();
+        let ask = Action::Tell {
+            to,
+            text: "Shall I also add the test?".into(),
+            now: false,
+        };
+        let _ = app.apply_actions(0, worker, vec![ask]);
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(agent.inbox.iter().any(|m| m.contains("Shall I")));
     }
 
     #[test]
