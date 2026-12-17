@@ -4699,7 +4699,8 @@ impl App {
                 {
                     for agent in project.agents.iter_mut().filter(|a| a.cwd == folder) {
                         agent.ready = false;
-                        agent.error = "Its folder was removed. Retry makes it again.".to_owned();
+                        agent.error =
+                            "Its work folder was deleted. Retry starts it again.".to_owned();
                     }
                 }
                 let Some(project) = self.state.projects.get_mut(pi) else {

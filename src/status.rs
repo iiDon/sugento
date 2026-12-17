@@ -319,7 +319,7 @@ impl State {
     /// zone in seconds.
     pub fn text(&self, offset: i64) -> String {
         match self {
-            State::Closed => "Closed: its folder was removed".to_owned(),
+            State::Closed => crate::words::CLOSED.to_owned(),
             State::Ended(outcome) => format!("Ended: {}", outcome.word().to_lowercase()),
             State::Working { step, quiet: None } => step.clone(),
             State::Working {
@@ -396,6 +396,8 @@ pub fn summary_parts(states: &[State]) -> Vec<(String, Option<Attention>)> {
         .map(|(many, what, alert)| (format!("{many} {what}"), alert))
         .collect();
     line.push(match count(State::needs_you) {
+        // Alone on the line, it starts it.
+        0 if line.is_empty() => ("Nothing needs you".to_owned(), None),
         0 => ("nothing needs you".to_owned(), None),
         1 => ("1 needs you".to_owned(), Some(Attention::NeedsYou)),
         many => (format!("{many} need you"), Some(Attention::NeedsYou)),
@@ -785,6 +787,9 @@ fn close(project: &mut Project, id: u64) {
         project,
         repo,
         format!("The task \"{title}\" was closed: its folder was removed."),
+        Some(format!(
+            "The task \"{title}\" ended: its work folder was deleted."
+        )),
     );
 }
 
@@ -828,16 +833,17 @@ pub fn reopen(project: &mut Project, id: u64) -> bool {
         project,
         repo,
         format!("The task \"{title}\" is open again."),
+        None,
     );
     true
 }
 
-fn tell_lead(project: &mut Project, repo: usize, text: String) {
+fn tell_lead(project: &mut Project, repo: usize, text: String, display: Option<String>) {
     if let Some(lead) = project.lead_of(repo).map(|a| a.id)
         && let Some(lead) = project.agent_mut(lead)
     {
         lead.notes.push(format!("[from system] {text}"));
-        lead.push(Who::System, text);
+        lead.push(Who::System, display.unwrap_or(text));
     }
 }
 
@@ -1193,7 +1199,7 @@ mod tests {
 
     #[test]
     fn the_status_line_counts_what_matters() {
-        assert_eq!(summary(&[State::Idle]), "nothing needs you");
+        assert_eq!(summary(&[State::Idle]), "Nothing needs you");
         let states = [
             working("x", None),
             State::WaitingForReview,
@@ -1276,7 +1282,14 @@ mod tests {
         let closed = card(&project, id);
         assert!(!closed.needs_user);
         assert_eq!(closed.kind, Kind::Shipped);
-        assert_eq!(closed.label, "Closed: its folder was removed");
+        assert_eq!(closed.label, crate::words::CLOSED);
+        let lead = project.lead_of(0).unwrap();
+        let title = &closed.title;
+        let note =
+            format!("[from system] The task \"{title}\" was closed: its folder was removed.");
+        assert!(lead.notes.contains(&note));
+        let shown = format!("The task \"{title}\" ended: its work folder was deleted.");
+        assert!(lead.transcript.iter().any(|entry| entry.text == shown));
         // The worker and its chat stay.
         let agent = project.agent(closed.worker).unwrap();
         assert!(
@@ -1304,7 +1317,7 @@ mod tests {
         project.refresh_cards();
         let closed = card(&project, id);
         assert!(closed.closed);
-        assert_eq!(closed.label, "Closed: its folder was removed");
+        assert_eq!(closed.label, crate::words::CLOSED);
         assert!(project.agent(worker).is_some());
         assert_eq!(cancelled(&project), before);
     }

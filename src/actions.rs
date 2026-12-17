@@ -244,12 +244,12 @@ where
 fn label(action: &Action) -> String {
     match action {
         Action::Tell { to, .. } if to.trim().eq_ignore_ascii_case("user") => "asked you".into(),
-        Action::Tell { to, .. } => format!("told {}", to.trim()),
+        Action::Tell { to, .. } => crate::words::sent_to(to),
         Action::Spawn { title, .. } => format!("started worker: {title}"),
         Action::Queue { title, .. } => format!("queued: {title}"),
-        Action::Report { .. } => "report".into(),
+        Action::Report { .. } => "sent a report".into(),
         Action::StatusReport(_) => "status report".into(),
-        Action::AddRepo { name, .. } => format!("add repo: {name}"),
+        Action::AddRepo { name, .. } => format!("added repo: {name}"),
         Action::AskUser { .. } => "asked you".into(),
         Action::Done { .. } => "done".into(),
         Action::SetColumns { .. } => "set the columns".into(),
@@ -411,9 +411,9 @@ mod tests {
         assert_eq!(
             chips(reply, |_| true),
             [
-                "told lead:web",
+                "sent to the web team lead",
                 "started worker: Login page",
-                "report",
+                "sent a report",
                 "asked you",
                 "done"
             ]

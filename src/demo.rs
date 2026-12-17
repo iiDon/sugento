@@ -183,12 +183,15 @@ pub fn close_one(project: &mut Project) -> Option<u64> {
     card.merged = true;
     card.needs_user = false;
     card.pr = None;
-    let (worker, title) = (card.worker, card.title.clone());
+    let (worker, title, repo) = (card.worker, card.title.clone(), card.repo);
+    let lead = project
+        .lead_of(repo)
+        .map_or_else(|| "lead".to_owned(), |lead| lead.name.clone());
     let agent = project.agent_mut(worker)?;
     agent.busy = false;
     agent.needs_user = false;
     agent.activity.clear();
-    agent.push(Who::From("lead".to_owned()), format!("Your task: {title}."));
+    agent.push(Who::From(lead), format!("Your task: {title}."));
     agent.push(Who::Tool, "Reading the code");
     agent.push(
         Who::Agent,
@@ -438,6 +441,7 @@ pub fn state() -> State {
 I have briefed all three leads. They are opening the GitHub issues now.",
     );
     if let Some(entry) = chief.transcript.last_mut() {
+        // As older versions saved them: the screen reads them in words.
         entry.chips = ["told lead:api", "told lead:web", "told lead:mobile"]
             .map(str::to_owned)
             .to_vec();

@@ -33,7 +33,7 @@ pub struct Node {
     pub x: f32,
     pub title: String,
     /// What the agent is doing, in a word: shown as a coloured chip.
-    pub state: String,
+    pub state: (String, Mood),
     /// A second, grey chip: the model, or how many tasks.
     pub info: String,
     /// The tool the agent runs on: a badge on its circle.
@@ -543,8 +543,8 @@ fn draw_node(
         });
     }
 
-    // The name, and under it one line in a fixed-width font: a status
-    // dot, what the agent is doing, and its model or number of tasks.
+    // The name, and under it one line: a status dot, what the agent is
+    // doing, and its model or number of tasks.
     let left = center.x + orbit + if is_chief { 20.0 } else { 16.0 };
     let title_size = if is_chief { 17.0 } else { 14.0 };
     let top = center.y - (title_size + 22.0) / 2.0;
@@ -556,7 +556,8 @@ fn draw_node(
         font: bold(),
         ..canvas::Text::default()
     });
-    let status_color: Color = match node.mood {
+    let (state, mood) = &node.state;
+    let status_color: Color = match mood {
         Mood::NeedsUser => ORANGE,
         Mood::Busy => BLUE,
         Mood::Idle => GREEN,
@@ -575,21 +576,22 @@ fn draw_node(
     );
     frame.fill(&Path::circle(dot, 3.2), status_color.scale_alpha(fade));
     frame.fill_text(canvas::Text {
-        content: node.state.clone(),
+        content: state.clone(),
         position: Point::new(left + 14.0, row),
         color: mix(status_color, TEXT, 0.25).scale_alpha(fade),
         size: 12.0.into(),
-        font: iced::Font::MONOSPACE,
+        shaping: iced::widget::text::Shaping::Advanced,
         ..canvas::Text::default()
     });
     if !node.info.is_empty() {
-        let after = left + 14.0 + node.state.chars().count() as f32 * 7.25;
+        let after =
+            left + 14.0 + crate::ui::words_width(state, 12.0, iced::Font::DEFAULT, f32::INFINITY);
         frame.fill_text(canvas::Text {
-            content: format!(" / {}", node.info),
+            content: format!(" · {}", node.info),
             position: Point::new(after, row),
             color: MUTED.scale_alpha(fade),
             size: 12.0.into(),
-            font: iced::Font::MONOSPACE,
+            shaping: iced::widget::text::Shaping::Advanced,
             ..canvas::Text::default()
         });
     }
