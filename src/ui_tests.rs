@@ -4,7 +4,7 @@
 //! there is no network.
 
 use crate::tests::test_app;
-use crate::{AMBIENT_STEPS, App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
+use crate::{App, Message, SLOW_STEPS, SLOW_TICK, TICK, beat_steps, crossed, demo, model};
 use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
@@ -3414,7 +3414,22 @@ fn the_progress_bar_grows_to_a_new_percent() {
     assert_eq!(shown(&app), 80.0);
     app.state.projects[0].cards[0].design.progress = None;
     let _ = app.update(Message::Tick);
-    assert!(!app.bars.contains_key(&id));
+    assert!(!app.bars.contains_key(&(0, id)));
+}
+
+#[test]
+fn the_same_card_number_in_two_projects_does_not_keep_the_fast_tick_alive() {
+    let mut app = demo_app();
+    app.ticks = 100;
+    let id = app.state.projects[0].cards[0].id;
+    app.state.projects[1].cards[0].id = id;
+    app.state.projects[0].cards[0].design.progress = Some(20);
+    app.state.projects[1].cards[0].design.progress = Some(80);
+    app.grow_bars();
+    assert_eq!(app.bar(&app.state.projects[0].cards[0]), 20.0);
+    app.state.current = Some(1);
+    assert_eq!(app.bar(&app.state.projects[1].cards[0]), 80.0);
+    assert_eq!(app.tick_interval(), SLOW_TICK);
 }
 
 /// The bar at its two ends: 0% and 100% both draw with their number.
@@ -4206,29 +4221,145 @@ fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
     assert_eq!(app.ticks - before, SLOW_STEPS);
     assert_eq!(SLOW_TICK, TICK * SLOW_STEPS as u32);
 
-    // Working cards move on the screen: one fast tick at a time.
+    // Working cards move on the screen, but they ask for their own frames
+    // (#358): the tick stays slow.
     let mut busy = demo_app();
     busy.demo = false;
     busy.ticks = 100;
     assert!(busy.animating());
     let _ = busy.update(Message::Tick);
-    assert_eq!(busy.ticks, 100 + AMBIENT_STEPS);
+    assert_eq!(busy.ticks, 100 + SLOW_STEPS);
 }
 
-/// Guard for #358: the cost of an animation is the number of redraws a
-/// second (each tick rebuilds and lays out the whole board). A working card
-/// alone must stay at 10 a second; flying cards keep 30.
+/// Send real window events through iced. In particular, a zero-size ticker
+/// would silently disappear from the stack when the dots were the only motion.
 #[test]
-fn working_card_redraws_at_most_ten_times_a_second() {
+fn typing_alone_requests_frames_only_while_visible_and_live() {
+    use iced::window::{Event, RedrawRequest};
+    use iced_runtime::user_interface::State;
+
+    let now = std::time::Instant::now();
+    let request = |view, event| {
+        let mut keys = Keys::new(view);
+        let (state, _) = keys.ui.update(
+            &[event],
+            keys.cursor,
+            &mut keys.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut keys.messages,
+        );
+        assert!(keys.messages.is_empty());
+        let State::Updated { redraw_request, .. } = state else {
+            panic!("a frame must not rebuild the view");
+        };
+        redraw_request
+    };
+    let mut app = test_app();
+    let dots = |app: &App| crate::ui::typing(app, iced::Color::WHITE);
+    let redraw = || iced::Event::Window(Event::RedrawRequested(now));
+    let next = RedrawRequest::At(now + std::time::Duration::from_millis(100));
+    assert_eq!(request(dots(&app), redraw()), next);
+    let moved = iced::Event::Mouse(iced::mouse::Event::CursorLeft);
+    assert_eq!(request(dots(&app), moved), RedrawRequest::Wait);
+    let below = iced::widget::column![iced::widget::Space::new().height(900), dots(&app)];
+    let scroll = iced::widget::scrollable(below).height(100);
+    assert_eq!(request(scroll.into(), redraw()), RedrawRequest::Wait);
+    app.hidden = true;
+    assert_eq!(request(dots(&app), redraw()), RedrawRequest::Wait);
+    app.hidden = false;
+    app.state.reduce_motion = true;
+    assert_eq!(request(dots(&app), redraw()), RedrawRequest::Wait);
+}
+
+/// The activity age on a working card (#446) reads wall time on each
+/// rebuild. A slow tick still has to rebuild it at least once a second.
+#[test]
+fn a_working_card_rebuilds_once_a_second_and_slides_keep_the_fast_tick() {
     let mut app = demo_app();
     app.demo = false;
     app.ticks = 100;
     assert!(app.animating() && !app.fast_motion());
     let per_second = |app: &App| 1000 / app.tick_interval().as_millis();
-    assert!(per_second(&app) <= 10, "{}", per_second(&app));
+    assert_eq!(app.tick_interval(), SLOW_TICK);
+    assert!(app.tick_interval() <= std::time::Duration::from_secs(1));
     // Real motion still runs at the full rate.
     app.tree_open = !app.tree_open;
     assert!(app.sliding() && per_second(&app) >= 30);
+}
+
+/// #358: a minimised window does not animate. Windows says size 0; a Mac or
+/// Linux says so when asked (`Minimized`), which the tick does about once a
+/// second while the window has no focus.
+#[test]
+fn a_minimised_window_ticks_slowly_and_its_motion_asks_for_no_frames() {
+    assert_eq!(beat_steps(true, false), 1);
+    assert_eq!(beat_steps(false, false), SLOW_STEPS);
+    assert_eq!(beat_steps(true, true), SLOW_STEPS);
+
+    let mut app = demo_app();
+    app.demo = false;
+    app.ticks = 100;
+    let _ = app.update(Message::Resized(iced::Size::new(1200.0, 800.0)));
+    // A sliding pane is real motion: full rate while the window is shown.
+    app.tree_open = !app.tree_open;
+    assert!(app.fast_motion() && app.live());
+    assert_eq!(app.tick_interval(), TICK);
+    let scrolled = iced::widget::scrollable::AbsoluteOffset { x: 123.0, y: 0.0 };
+    app.board_at = scrolled;
+
+    // Minimised on Windows: size 0. Slow tick, no frames asked; back at the
+    // same size, the board is still where the user scrolled it.
+    let _ = app.update(Message::Resized(iced::Size::new(0.0, 0.0)));
+    assert!(app.hidden && !app.live());
+    assert_eq!(app.tick_interval(), SLOW_TICK);
+    let _ = app.update(Message::Resized(iced::Size::new(1200.0, 800.0)));
+    assert!(!app.hidden);
+    assert_eq!(app.tick_interval(), TICK);
+    assert_eq!(app.board_at, scrolled);
+
+    // Elsewhere: the focus goes, the tick asks, the answer hides it; the
+    // focus coming back shows it again. No answer changes nothing.
+    let window = iced::window::Id::unique();
+    let _ = app.update(Message::WindowFocus(window, false));
+    let _ = app.update(Message::Minimized(Some(true)));
+    assert!(app.hidden);
+    let _ = app.update(Message::WindowFocus(window, true));
+    let _ = app.update(Message::Minimized(Some(true)));
+    assert!(!app.hidden, "a late poll cannot undo a restore");
+    let _ = app.update(Message::WindowFocus(window, false));
+    let _ = app.update(Message::Minimized(Some(true)));
+    let _ = app.update(Message::Minimized(Some(false)));
+    assert!(!app.hidden && app.live());
+    let _ = app.update(Message::Minimized(None));
+    assert!(app.poll_window.is_none(), "stop polling an unsupported API");
+}
+
+#[test]
+fn a_hidden_demo_cannot_skip_the_tick_that_creates_its_columns() {
+    let mut app = demo_app();
+    app.demo = true;
+    app.ticks = crate::BORN_TICK - 1;
+    app.born_later = std::mem::take(&mut app.state.projects[0].columns);
+    app.set_hidden(true);
+    let _ = app.update(Message::Tick);
+    assert!(app.ticks > crate::BORN_TICK);
+    app.set_hidden(false);
+    assert!(!app.state.projects[0].columns.is_empty());
+    assert!(!app.motion.moving());
+}
+
+#[test]
+fn restore_shows_current_progress_without_replaying_hidden_changes() {
+    let mut app = demo_app();
+    app.state.projects[0].cards[0].design.progress = Some(10);
+    app.grow_bars();
+    app.set_hidden(true);
+    app.state.projects[0].cards[0].design.progress = Some(70);
+    app.grow_bars();
+    app.state.projects[0].cards[0].design.progress = Some(90);
+    app.set_hidden(false);
+    assert_eq!(app.bar(&app.state.projects[0].cards[0]), 90.0);
+    assert!(!app.card_motion());
 }
 
 #[test]
@@ -4800,7 +4931,6 @@ fn toolbar_snapshots() {
     shot(&app, "toolbar-1-rest", None);
     shot(&app, "toolbar-2-hover-refresh", Some(1020.0));
     app.checking = true;
-    app.phase = 0.1;
     shot(&app, "toolbar-3-checking", None);
     app.checking = false;
     app.checked = true;
@@ -5892,7 +6022,7 @@ fn live_board() -> App {
 fn the_popup_bar_fills_to_the_share_of_finished_steps() {
     let mut app = live_board();
     let mut card = card_named(&app, "Show balance in the header").clone();
-    app.bars.insert(card.id, 90.0);
+    app.bars.insert((0, card.id), 90.0);
     card.design.progress = None;
     assert_eq!(app.bar(&card), 40.0);
 }

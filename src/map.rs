@@ -7,6 +7,7 @@ use iced::widget::canvas::{self, Frame, Path, Stroke};
 use iced::{Color, Point, Rectangle, Renderer, Theme, Vector, mouse};
 
 use crate::Message;
+use crate::ambient;
 use crate::model::AgentId;
 use crate::style::{BG, BLUE, GREEN, LINE, MUTED, ORANGE, TEXT, VIOLET, bold, mix};
 
@@ -15,6 +16,8 @@ const CHIEF_Y: f32 = 48.0;
 pub const LEAD_Y: f32 = 150.0;
 const CHIEF_R: f32 = 28.0;
 pub const LEAD_R: f32 = 18.0;
+/// How far a spinner's phase goes in a second (the old 0.01 per 33 ms tick).
+const SPIN: f32 = 0.01 / 0.033;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mood {
@@ -57,8 +60,10 @@ pub struct MapView {
     pub chief: Option<Node>,
     pub leads: Vec<Node>,
     pub flows: Vec<Flow>,
-    /// Seconds since the app started, for motion that never repeats.
-    pub time: f32,
+    /// Idle maps keep geometry only for the lifetime of this view. A new
+    /// agent state, selection, zoom or theme builds a new view even when
+    /// two rebuilds read exactly the same clock. Cache::draw checks size.
+    pub idle: Option<(f32, canvas::Cache)>,
     /// Everything is drawn this many times bigger.
     pub zoom: f32,
 }
@@ -115,7 +120,35 @@ impl canvas::Program<Message> for MapView {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
+        if let Some((time, cache)) = &self.idle {
+            return vec![cache.draw(renderer, bounds.size(), |frame| self.paint(frame, *time))];
+        }
         let mut frame = Frame::new(renderer, bounds.size());
+        self.paint(&mut frame, ambient::clock());
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &(),
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        let over = cursor
+            .position_in(bounds)
+            .and_then(|at| self.hit(at))
+            .is_some();
+        if over {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
+impl MapView {
+    /// Draws the whole map as it is at `time`.
+    fn paint(&self, frame: &mut Frame, time: f32) {
         frame.scale(self.zoom);
         if let Some(chief) = &self.chief {
             let center = Point::new(chief.x, CHIEF_Y);
@@ -217,7 +250,7 @@ impl canvas::Program<Message> for MapView {
                 }
                 for &birth in &flow.births {
                     let lead_center = Point::new(lead.x, LEAD_Y);
-                    draw_birth(&mut frame, birth, center, lead_center, [from, c1, c2, to]);
+                    draw_birth(frame, birth, center, lead_center, [from, c1, c2, to]);
                 }
             }
         }
@@ -238,27 +271,7 @@ impl canvas::Program<Message> for MapView {
                     .get(lead_at - 1)
                     .map_or(&[], |flow| flow.births.as_slice())
             };
-            draw_node(
-                &mut frame, node, center, radius, is_chief, self.time, births,
-            );
-        }
-        vec![frame.into_geometry()]
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &(),
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> mouse::Interaction {
-        let over = cursor
-            .position_in(bounds)
-            .and_then(|at| self.hit(at))
-            .is_some();
-        if over {
-            mouse::Interaction::Pointer
-        } else {
-            mouse::Interaction::default()
+            draw_node(frame, node, center, radius, is_chief, time, births);
         }
     }
 }
@@ -661,8 +674,8 @@ fn draw_birth(frame: &mut Frame, p: f32, chief: Point, lead: Point, down: [Point
 
 /// A small ring of dots that goes round: "an agent is busy here".
 pub struct Spinner {
-    pub phase: f32,
     pub color: Color,
+    pub live: bool,
 }
 
 impl canvas::Program<Message> for Spinner {
@@ -679,6 +692,11 @@ impl canvas::Program<Message> for Spinner {
         let mut frame = Frame::new(renderer, bounds.size());
         let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
         let reach = bounds.width.min(bounds.height) / 2.0 - 1.6;
+        let phase = if self.live {
+            (ambient::clock() * SPIN).fract()
+        } else {
+            0.0
+        };
         for step in 0..8 {
             let turn = step as f32 / 8.0;
             let angle = turn * std::f32::consts::TAU;
@@ -686,7 +704,7 @@ impl canvas::Program<Message> for Spinner {
                 center.x + angle.cos() * reach,
                 center.y + angle.sin() * reach,
             );
-            let age = (self.phase * 3.0 - turn).rem_euclid(1.0);
+            let age = (phase * 3.0 - turn).rem_euclid(1.0);
             frame.fill(
                 &Path::circle(at, 1.3),
                 self.color.scale_alpha(0.2 + 0.8 * (1.0 - age)),

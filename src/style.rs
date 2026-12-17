@@ -257,14 +257,20 @@ pub fn group(_: &Theme) -> container::Style {
 
 /// A board card. Cards that need the user get a red tint, as in the reference.
 /// `glow` (1 down to 0) lights up a card that just appeared or changed
-/// column; `pulse` (0 to 1 and back) makes a card breathe while its agent works.
+/// column; `breath` (the card's own offset, while its agent works) makes it
+/// breathe. The breath is read from the clock at draw time, so a redraw moves
+/// it without rebuilding the board (#358).
 pub fn card(
     column: Kind,
     selected: bool,
     glow: f32,
-    pulse: f32,
+    breath: Option<f32>,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
+        // 0 to 1 and back, about once every three seconds.
+        let pulse = breath.map_or(0.0, |offset| {
+            (crate::ambient::clock() * 2.2 + offset).sin() * 0.5 + 0.5
+        });
         let accent = column_color(column);
         let alert = column == Kind::NeedsYou;
         let mut fill = if hovered(status) { TASK_HOVER } else { TASK };

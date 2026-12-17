@@ -2813,16 +2813,26 @@ fn map_canvas<'a>(
         drop_x: width / 2.0,
         moons: Vec::new(),
     });
-    canvas(MapView {
+    // A busy agent's orbit spins fast: the map then asks for its own frames.
+    // Otherwise it stays as drawn at this rebuild, cached between redraws.
+    let live = app.live() && chief.iter().chain(&leads).any(|n| n.mood == Mood::Busy);
+    let map = canvas(MapView {
         chief,
         leads,
         flows,
-        time: app.clock(),
+        idle: (!live).then(|| {
+            let time = if app.live() {
+                crate::ambient::clock()
+            } else {
+                0.0
+            };
+            (time, canvas::Cache::new())
+        }),
         zoom: z(1.0),
     })
     .width(Length::Fixed(z(width)))
-    .height(Length::Fixed(z(map::HEIGHT)))
-    .into()
+    .height(Length::Fixed(z(map::HEIGHT)));
+    crate::ambient::animate(map, live)
 }
 
 /// "All repos" or one repo: which boards are on screen.
@@ -3351,13 +3361,11 @@ fn fact<'a>(which: Icon, label: String, color: Color) -> El<'a> {
 }
 
 fn spinner<'a>(app: &App, color: Color) -> El<'a> {
-    canvas(Spinner {
-        phase: app.phase,
-        color,
-    })
-    .width(icon_size::SM)
-    .height(icon_size::SM)
-    .into()
+    let live = app.live();
+    let ring = canvas(Spinner { color, live })
+        .width(icon_size::SM)
+        .height(icon_size::SM);
+    crate::ambient::animate(ring, live)
 }
 
 /// The coloured initial of a tool, in place of its logo.
@@ -3632,11 +3640,12 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if let Some(ended) = ended {
         foot = foot.push(outcome_badge(ended.outcome));
     }
-    if working || reviewing || item.kind == Lane::InReview {
+    let spinning = working || reviewing || item.kind == Lane::InReview;
+    if spinning {
         foot = foot.push(
             canvas(Spinner {
-                phase: app.phase,
                 color: accent,
+                live: app.live(),
             })
             .width(z(icon_size::SM))
             .height(z(icon_size::SM)),
@@ -3798,14 +3807,11 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             .align_y(Center),
     );
 
-    // A working card breathes; a card that just arrived or moved is lit.
-    let pulse = if working {
-        (app.clock() * 2.2 + item.id as f32).sin() * 0.5 + 0.5
-    } else {
-        0.0
-    };
+    // Drive the whole card, even when its spinner is below the fold.
+    let pulse = (working && app.live()).then_some(item.id as f32);
     let reveal = app.reveal(item.id);
     let glow = app.glow(item.id) * reveal;
+    let body = crate::ambient::animate(body, spinning && app.live());
     let face = button(body)
         .width(Fill)
         .height(z(card_h(item)))
@@ -4399,17 +4405,25 @@ fn card_popup<'a>(
 // ------------------------------------------------------------------ chat
 
 /// Three dots that light up one after the other.
-fn typing<'a>(app: &App, color: Color) -> El<'a> {
-    Row::with_children((0..3).map(|step| {
-        let wave = ((app.clock() * 5.0 - step as f32 * 0.9).sin() * 0.5 + 0.5).powi(2);
-        let tint = color.scale_alpha(0.25 + 0.75 * wave);
+pub(crate) fn typing<'a>(app: &App, color: Color) -> El<'a> {
+    let live = app.live();
+    let dots = Row::with_children((0..3).map(|step| {
+        // Read at draw time; the ticker below asks for the frames.
         container(Space::new().width(sp::S6).height(sp::S6))
-            .style(panel(tint, tint, radius::ROUND))
+            .style(move |theme| {
+                let wave = if live {
+                    ((crate::ambient::clock() * 5.0 - step as f32 * 0.9).sin() * 0.5 + 0.5).powi(2)
+                } else {
+                    1.0
+                };
+                let tint = color.scale_alpha(0.25 + 0.75 * wave);
+                panel(tint, tint, radius::ROUND)(theme)
+            })
             .into()
     }))
     .spacing(sp::S4)
-    .align_y(Center)
-    .into()
+    .align_y(Center);
+    crate::ambient::animate(dots, live)
 }
 
 /// One line of text where `**bold**` and `` `code` `` are shown as such.
