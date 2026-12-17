@@ -666,6 +666,8 @@ pub struct Form {
     pub step: usize,
     /// What each repo folder turned out to be.
     pub checks: Vec<setup::RepoCheck>,
+    /// Only results for the latest folder edit or retry may enable Next.
+    pending_check: Option<u64>,
     /// The first request for the orchestrator.
     pub first: String,
     /// The user picked models by hand, so do not change them for them.
@@ -675,6 +677,26 @@ pub struct Form {
 }
 
 impl Form {
+    /// Both the selection in the form and the message sent come from here.
+    fn first_task(&self) -> &str {
+        match self.first.trim() {
+            "" => words::STARTERS[0],
+            typed => typed,
+        }
+    }
+
+    fn repo_problem(&self) -> Option<String> {
+        if self.pending_check.is_some() {
+            return Some(words::CHECKING.to_owned());
+        }
+        setup::repos_ok(&self.checks).err().or_else(|| {
+            self.name
+                .trim()
+                .is_empty()
+                .then(|| words::NAME_REQUIRED.to_owned())
+        })
+    }
+
     /// Did the user type or pick anything yet?
     pub fn has_input(&self) -> bool {
         let fresh = Form::default();
@@ -699,6 +721,7 @@ impl Default for Form {
             error: None,
             step: 0,
             checks: vec![setup::RepoCheck::Empty],
+            pending_check: None,
             first: String::new(),
             touched: false,
             show_models: false,
@@ -941,6 +964,9 @@ pub enum Message {
     FormRemoveRepo(usize),
     FormBrowse(usize),
     FormBrowsed(usize, Option<PathBuf>),
+    /// Look at the picked repo folders again, after the user fixed one.
+    FormRecheck,
+    FormChecked(u64, Vec<setup::RepoCheck>),
     FormChief(String),
     FormShowModels,
     FormToggleAccess,
@@ -1072,6 +1098,11 @@ pub enum Message {
     Grab(Side),
     /// Put a text on the clipboard.
     Copy(String),
+    /// Put words in the orchestrator's chat box, with its General chat in
+    /// view: the next step offered by an empty project, board or column.
+    AskChief(String),
+    /// Put words in the open chat's box: the next step of an empty chat.
+    Suggest(String),
     /// The mouse or keys moved in a message's text (message, block).
     Select(u64, usize, iced::widget::text_editor::Action),
     /// A column's name as the user types it, by column id.
@@ -1739,6 +1770,12 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--jump") {
             let _ = app.update(Message::Shortcut(shortcuts::Shortcut::Next));
         }
+        // `--empty` shows the first project with no tasks and no talk;
+        // `--new` shows it as just made, without columns too.
+        if demo && demo::still() {
+            let new = std::env::args().any(|arg| arg == "--new");
+            demo::empty(&mut app.state.projects[0], new);
+        }
         // Start-up options for scripts:
         //   --new-project <repo folder>   make a project from one repo
         //   --say "<text>"                send a first message to the orchestrator
@@ -1765,22 +1802,22 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--paste") {
             start = app.update(Message::PasteKey);
         }
-        if !demo {
-            // `--setup <step>` opens the guided setup at a step, with an
-            // optional `--repo <folder>` already filled in.
-            if let Some(step) = option("--setup").and_then(|raw| raw.parse::<usize>().ok()) {
-                let mut form = Form::default();
-                if let Some(repo) = option("--repo") {
-                    form.name = PathBuf::from(&repo)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    form.checks = vec![setup::inspect(&repo)];
-                    form.repos = vec![repo];
-                }
-                form.step = step.min(3);
-                app.form = Some(form);
+        // `--setup <step>` opens the guided setup at a step, with an
+        // optional `--repo <folder>` already filled in.
+        if let Some(step) = option("--setup").and_then(|raw| raw.parse::<usize>().ok()) {
+            let mut form = Form::default();
+            if let Some(repo) = option("--repo") {
+                form.name = PathBuf::from(&repo)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                form.checks = vec![setup::inspect(&repo)];
+                form.repos = vec![repo];
             }
+            form.step = step.min(3);
+            app.form = Some(form);
+        }
+        if !demo {
             if let Some(repo) = option("--new-project") {
                 let mut form = Form::default();
                 form.name = PathBuf::from(&repo)
@@ -1808,6 +1845,18 @@ impl App {
         let check = if demo {
             for tool in &mut app.tools {
                 tool.state = setup::ToolState::Ready("ready".to_owned());
+            }
+            // `--missing` shows the setup's fixes: one tool not installed,
+            // one signed out.
+            if std::env::args().any(|arg| arg == "--missing") {
+                for tool in &mut app.tools {
+                    match tool.key {
+                        "git" => tool.state = setup::ToolState::Missing,
+                        "gh" => tool.state = setup::ToolState::SignedOut,
+                        "codex" | "gemini" => tool.state = setup::ToolState::Missing,
+                        _ => {}
+                    }
+                }
             }
             let meter = |label: &str, percent: f32, hours: u64| usage::Meter {
                 label: label.to_owned(),
@@ -3328,6 +3377,8 @@ impl App {
                     | Message::Grab(_)
                     | Message::Peek(_)
                     | Message::Copy(_)
+                    | Message::AskChief(_)
+                    | Message::Suggest(_)
                     | Message::SelectProject(_)
                     | Message::OpenQuestion(..)
                     | Message::StripMore
@@ -3381,7 +3432,9 @@ impl App {
                     }
                     // `--ended` holds the demo still, then ends its cards after a
                     // moment, so only their way to the done column moves.
-                    if !std::env::args().any(|arg| arg == "--ended") {
+                    if demo::still() {
+                        // An empty project stays empty.
+                    } else if !std::env::args().any(|arg| arg == "--ended") {
                         self.demo_tick();
                     } else if before < END_AT && ticks >= END_AT {
                         demo::end_cards(&mut self.state.projects[0]);
@@ -3938,6 +3991,31 @@ impl App {
             Message::Copy(text) => {
                 self.notice = Some("Copied.".to_owned());
                 iced::clipboard::write(text)
+            }
+            Message::AskChief(_) | Message::Suggest(_)
+                if !self.input.is_empty()
+                    || !self.images.is_empty()
+                    || self.quote_here().is_some() =>
+            {
+                // Keep the recipient and thread of the existing draft as well.
+                self.state.chat_open = true;
+                self.notice = Some(words::KEEP_DRAFT.to_owned());
+                focus::composer()
+            }
+            Message::AskChief(words) => {
+                if let Some(chief) = self.project().and_then(Project::chief).map(|a| a.id) {
+                    self.selected = Some(chief);
+                }
+                self.state.chat_open = true;
+                if self.thread != model::Thread::General {
+                    let _ = self.update(Message::OpenThread(model::Thread::General));
+                }
+                let _ = self.update(Message::Input(words));
+                focus::composer()
+            }
+            Message::Suggest(words) => {
+                let _ = self.update(Message::Input(words));
+                focus::composer()
             }
             Message::Select(key, part, action) => {
                 self.texts.perform(key, part, action);
@@ -4599,19 +4677,28 @@ impl App {
             }),
             Message::FormFirst(value) => self.edit_form(|form| form.first = value),
             Message::FormCreateStart => {
-                let first = self
-                    .form
-                    .as_ref()
-                    .map(|form| form.first.trim().to_owned())
-                    .unwrap_or_default();
+                let Some(form) = &self.form else {
+                    return Task::none();
+                };
+                let first = form.first_task().to_owned();
                 let looking = self.create_project();
-                if self.form.is_none() && !first.is_empty() {
-                    self.input = first;
-                    return Task::batch([looking, self.send()]);
+                if self.form.is_none()
+                    && let Some(id) = self.selected
+                {
+                    // Setup sends only its own task, never another chat's draft or attachments.
+                    let start = self.answer_in(id, &first, Some(model::Thread::General));
+                    return Task::batch([looking, start]);
                 }
                 looking
             }
             Message::CheckTools => {
+                if self
+                    .tools
+                    .iter()
+                    .any(|tool| tool.state == setup::ToolState::Checking)
+                {
+                    return Task::none();
+                }
                 for tool in &mut self.tools {
                     tool.state = setup::ToolState::Checking;
                 }
@@ -4655,13 +4742,13 @@ impl App {
                 Task::perform(setup::check_all(), Message::ToolsChecked)
             }
             Message::FormName(value) => self.edit_form(|form| form.name = value),
-            Message::FormRepo(index, value) => self.edit_form(|form| {
+            Message::FormRepo(index, value) => self.edit_repos(|form| {
                 if let Some(slot) = form.repos.get_mut(index) {
                     *slot = value;
                 }
             }),
-            Message::FormAddRepo => self.edit_form(|form| form.repos.push(String::new())),
-            Message::FormRemoveRepo(index) => self.edit_form(|form| {
+            Message::FormAddRepo => self.edit_repos(|form| form.repos.push(String::new())),
+            Message::FormRemoveRepo(index) => self.edit_repos(|form| {
                 if form.repos.len() > 1 && index < form.repos.len() {
                     form.repos.remove(index);
                 }
@@ -4676,7 +4763,7 @@ impl App {
                 },
                 move |path| Message::FormBrowsed(index, path),
             ),
-            Message::FormBrowsed(index, path) => self.edit_form(|form| {
+            Message::FormBrowsed(index, path) => self.edit_repos(|form| {
                 if let (Some(path), Some(slot)) = (path, form.repos.get_mut(index)) {
                     *slot = path.display().to_string();
                     // Save the user a step: name the project after its first folder.
@@ -4687,6 +4774,16 @@ impl App {
                     }
                 }
             }),
+            Message::FormRecheck => self.edit_repos(|_| {}),
+            Message::FormChecked(id, checks) => {
+                if let Some(form) = &mut self.form
+                    && form.pending_check == Some(id)
+                {
+                    form.checks = checks;
+                    form.pending_check = None;
+                }
+                Task::none()
+            }
             Message::FormShowModels => self.edit_form(|form| form.show_models = true),
             Message::FormChief(value) => self.edit_form(|form| {
                 form.chief = value;
@@ -5559,9 +5656,26 @@ impl App {
     fn edit_form(&mut self, change: impl FnOnce(&mut Form)) -> Task<Message> {
         if let Some(form) = &mut self.form {
             change(form);
-            form.checks = form.repos.iter().map(|raw| setup::inspect(raw)).collect();
+            form.error = None;
         }
         Task::none()
+    }
+
+    /// A folder may be on a slow network drive. Never probe it on the UI thread.
+    fn edit_repos(&mut self, change: impl FnOnce(&mut Form)) -> Task<Message> {
+        let Some(form) = &mut self.form else {
+            return Task::none();
+        };
+        change(form);
+        form.error = None;
+        form.checks.clear();
+        let id = model::fresh_key();
+        form.pending_check = Some(id);
+        let repos = form.repos.clone();
+        Task::perform(
+            safe_git::built(move || repos.iter().map(|raw| setup::inspect(raw)).collect()),
+            move |checks| Message::FormChecked(id, checks),
+        )
     }
 
     /// Picks default models from the tools that are really installed, so a
@@ -5592,12 +5706,8 @@ impl App {
         };
         form.error = None;
         if step > form.step && form.step == 1 {
-            if let Err(problem) = setup::repos_ok(&form.checks) {
+            if let Some(problem) = form.repo_problem() {
                 form.error = Some(problem);
-                return;
-            }
-            if form.name.trim().is_empty() {
-                form.error = Some("Give the project a name.".to_owned());
                 return;
             }
         }
@@ -5660,7 +5770,11 @@ impl App {
         };
         let mut project = match build_project(form) {
             Ok(project) => project,
-            Err(error) => {
+            // A folder may have moved since the Repos step. Show the same
+            // repair controls and keep the chosen task for when it is fixed.
+            Err((1, _)) if form.step == 3 => return self.edit_repos(|form| form.step = 1),
+            Err((step, error)) => {
+                form.step = step;
                 form.error = Some(error);
                 return Task::none();
             }
@@ -9020,11 +9134,11 @@ fn gone_note(project: &Project, to: &str) -> Option<String> {
     })
 }
 
-/// Checks the form and builds the project, or says what is wrong.
-fn build_project(form: &Form) -> Result<Project, String> {
+/// Build the project or return the setup step and problem to show.
+fn build_project(form: &Form) -> Result<Project, (usize, String)> {
     let name = form.name.trim().to_owned();
     if name.is_empty() {
-        return Err("Give the project a name.".to_owned());
+        return Err((1, words::NAME_REQUIRED.to_owned()));
     }
     let mut repos: Vec<Repo> = Vec::new();
     for raw in form
@@ -9035,7 +9149,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
     {
         let path = PathBuf::from(raw);
         if !path.join(".git").exists() {
-            return Err(format!("{raw} is not a git repo (no .git inside)."));
+            return Err((1, words::NOT_GIT.to_owned()));
         }
         let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
         let mut repo = Repo {
@@ -9054,16 +9168,17 @@ fn build_project(form: &Form) -> Result<Project, String> {
         repos.push(repo);
     }
     if repos.is_empty() {
-        return Err("Add at least one repo folder.".to_owned());
+        return Err((1, words::NEED_FOLDER.to_owned()));
     }
-    let chief_spec = ModelSpec::parse(&form.chief).ok_or("Pick a model for the orchestrator.")?;
+    let chief_spec = ModelSpec::parse(&form.chief)
+        .ok_or_else(|| (2, "Pick a model for the orchestrator.".to_owned()))?;
     let worker_specs: Vec<ModelSpec> = form
         .workers
         .split(',')
         .filter_map(ModelSpec::parse)
         .collect();
     if worker_specs.is_empty() {
-        return Err("Pick at least one worker model.".to_owned());
+        return Err((2, "Pick at least one worker model.".to_owned()));
     }
 
     let mut project = Project {

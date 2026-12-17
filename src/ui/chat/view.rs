@@ -291,23 +291,17 @@ pub fn sync(app: &mut App) {
     view.texts.sync(words);
 }
 
-/// The lines above the messages (the help of an empty chat) and under them:
+/// The lines above the messages (the help of an empty chat, see
+/// `empty::chat`) and under them:
 /// the words being written, what the agent is doing and how to retry.
 pub fn extras<'a>(
     app: &'a App,
     agent: &'a Agent,
     status: &Status,
     speaker: &str,
-    help: Option<&'a str>,
+    help: Option<El<'a>>,
 ) -> (Option<El<'a>>, Vec<El<'a>>) {
-    let above = help.map(|help| {
-        column![
-            icon(Icon::Chat, 22.0, VIOLET),
-            text(help).size(13).color(MUTED)
-        ]
-        .spacing(12)
-        .into()
-    });
+    let above = help;
     let mut below: Vec<El<'a>> = Vec::new();
     let live = live_text(agent);
     if agent.busy {

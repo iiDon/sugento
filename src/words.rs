@@ -7,6 +7,7 @@
 //!   "Claude Sonnet 5.5" in full.
 
 use crate::model::{ModelSpec, Provider};
+use crate::setup::{Fix, PUBLISH, RepoCheck, Tool, ToolState};
 
 /// What each short Claude name runs today. The CLI moves them to newer
 /// models by itself, so update this list when it does.
@@ -238,6 +239,161 @@ pub fn more(count: usize) -> String {
 /// The same link once the whole list shows.
 pub const FEWER: &str = "Show less";
 
+// ------------------------------------------------------------ empty states
+//
+// Each empty place says what is missing in one sentence and offers the one
+// next step as a button, so a new user never reaches a dead end.
+
+/// Compact warning in the model picker.
+pub fn tool_warning(tool: &Tool) -> String {
+    match &tool.state {
+        ToolState::Missing => format!("{MISSING}. Run {}", tool.install),
+        ToolState::SignedOut => format!("{SIGNED_OUT}. Run {}", tool.sign_in),
+        ToolState::Checking => CHECKING.to_owned(),
+        ToolState::Ready(_) => String::new(),
+    }
+}
+
+/// How to fix a tool that cannot be used yet; `None` when it is fine or
+/// still being checked.
+pub fn tool_fix(tool: &Tool) -> Option<Fix> {
+    let npm = tool.install.starts_with("npm ");
+    match &tool.state {
+        ToolState::Ready(_) | ToolState::Checking => None,
+        ToolState::Missing => Some(Fix {
+            problem: if tool.required {
+                format!("{} is not installed. Sugento needs it.", tool.name)
+            } else {
+                format!(
+                    "{} is not installed. You need only one agent tool.",
+                    tool.name
+                )
+            },
+            step: if npm {
+                "Install Node.js from nodejs.org if needed, run this in a terminal, then press Check again."
+            } else {
+                "Run this in a terminal, then press Check again."
+            }
+            .to_owned(),
+            command: Some(tool.install.to_owned()),
+        }),
+        ToolState::SignedOut => Some(Fix {
+            problem: format!("{} is installed, but you are not signed in.", tool.name),
+            step: "Run this in a terminal and follow its steps, then press Check again.".to_owned(),
+            command: (!tool.sign_in.is_empty()).then(|| tool.sign_in.to_owned()),
+        }),
+    }
+}
+
+/// How to fix a repo folder that cannot be used; `None` when it is fine
+/// or nothing is typed yet.
+pub fn repo_fix(check: &RepoCheck) -> Option<Fix> {
+    let pick = "Pick the folder you cloned from GitHub.".to_owned();
+    match check {
+        RepoCheck::Empty | RepoCheck::Good(_) => None,
+        RepoCheck::Missing => Some(Fix {
+            problem: "There is no folder at this path.".to_owned(),
+            step: pick,
+            command: None,
+        }),
+        RepoCheck::NotGit => Some(Fix {
+            problem: "This folder isn't a Git repo.".to_owned(),
+            step: pick,
+            command: None,
+        }),
+        RepoCheck::NoGithub => Some(Fix {
+            problem:
+                "No GitHub remote was found. Issues and pull requests need GitHub."
+                    .to_owned(),
+            step: "To create a new private GitHub repo and push your commits, run this inside the folder, then press Check again."
+                .to_owned(),
+            command: Some(PUBLISH.to_owned()),
+        }),
+    }
+}
+
+pub const COPY_COMMAND: &str = "Copy";
+pub const RECHECK: &str = "Check again";
+pub const PICK_AGAIN: &str = "Pick another folder";
+pub const INSTALLED: &str = "Installed";
+pub const SIGNED_IN: &str = "Signed in";
+pub const SIGNED_OUT: &str = "Not signed in";
+pub const MISSING: &str = "Not installed";
+pub const FIX_TOOLS: &str = "Fix the marked items, then press Check again.";
+pub const CONTINUE_ANYWAY: &str = "Continue anyway";
+pub const CREATE_START: &str = "Create and start";
+pub const CREATE_ONLY: &str = "Create without a task";
+pub const MISSING_FOLDER: &str = "One of the folders does not exist. Fix it above to go on.";
+pub const NOT_GIT: &str = "One of the folders isn't a Git repo. Fix it above to go on.";
+pub const NEED_FOLDER: &str = "Pick the folder you cloned from GitHub to go on.";
+pub const CHECKING: &str = "Checking…";
+pub const NAME_REQUIRED: &str = "Give the project a name to go on.";
+
+/// First tasks for a new project. The first is the default: it is safe on
+/// any repo and shows what the team can do.
+pub const STARTERS: [&str; 3] = [
+    "Read the repos and tell me what this project is and what state it is in.",
+    "List the open GitHub issues and propose a plan to close the top three.",
+    "Find the three riskiest bugs and open an issue for each.",
+];
+
+/// A project without repos.
+pub const NO_REPOS: &str =
+    "Add a folder you cloned from GitHub to give this project its first repo.";
+pub const ADD_REPO: &str = "Add a repo";
+
+/// A new project: no columns and no tasks yet.
+pub const START_HERE: &str = "Start here";
+pub const START_SAYS: &str =
+    "Pick a task to put it in the chat box, then press Enter to send it to the orchestrator.";
+pub const KEEP_DRAFT: &str = "Send or clear your draft before choosing a suggestion.";
+pub const DEFAULT_TASK: &str = "Create and start will send the first task below.";
+pub const OTHER_TASKS: &str = "Or choose a task below";
+
+/// A board with columns but no tasks.
+pub const NO_TASKS: &str = "No tasks yet.";
+pub const ASK_FIRST: &str = "Ask for a first task";
+
+/// What the board's button asks for a repo without tasks.
+pub fn first_task_for(repo: Option<&str>) -> String {
+    match repo {
+        Some(name) => format!("Find the most useful first task in the {name} repo and start it."),
+        None => "Find the most useful first task for this project and start it.".to_owned(),
+    }
+}
+
+/// Only an empty work column offers to start work. Other columns ask for status.
+pub fn lane_step(kind: crate::model::Kind, repo: Option<&str>) -> (&'static str, String) {
+    use crate::model::Kind;
+    let scope = repo.map_or_else(
+        || "this project".to_owned(),
+        |name| format!("the {name} repo"),
+    );
+    match kind {
+        Kind::Working => (
+            "Start the next task",
+            format!("Start the next most useful task in {scope}."),
+        ),
+        Kind::NeedsYou | Kind::InReview | Kind::Ready | Kind::Shipped => (
+            "Ask for an update",
+            format!(
+                "Give me a short update on {scope}. What is running, what is waiting, and what is next?"
+            ),
+        ),
+    }
+}
+
+/// The orchestrator's chat before the first message.
+pub const CHAT_START: &str = "Tell the orchestrator what you want the team to do.";
+/// The chat of a team lead or a worker before the first message.
+pub const CHAT_AGENT: &str = "Write below to talk to this agent directly.";
+pub const ASK_STATUS: &str = "Ask what it is doing";
+pub const STATUS_PROMPT: &str = "What are you working on, and what is next?";
+/// Under an empty chat's button: the words it puts in the box.
+pub fn puts(words: &str) -> String {
+    format!("Puts this in the box: \u{201c}{words}\u{201d}")
+}
+
 /// Words that are only for the app and its agents. None may reach the
 /// screen: the tests look for them.
 #[cfg(test)]
@@ -264,6 +420,23 @@ fn capital(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_work_column_starts_work_and_the_prompt_names_the_repo() {
+        use crate::model::Kind;
+        for kind in [
+            Kind::Working,
+            Kind::InReview,
+            Kind::Ready,
+            Kind::NeedsYou,
+            Kind::Shipped,
+        ] {
+            let (label, prompt) = super::lane_step(kind, Some("api"));
+            assert!(prompt.contains("api repo"));
+            assert_eq!(label.starts_with("Start"), kind == Kind::Working);
+            assert_eq!(prompt.starts_with("Start"), kind == Kind::Working);
+        }
+    }
 
     #[test]
     fn internal_names_read_as_words() {
