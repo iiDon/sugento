@@ -94,6 +94,8 @@ struct Running {
     _settings: Option<crate::claude_files::SettingsFile>,
     /// The private copies of the approved hook scripts; removed with it.
     _hooks: Option<crate::claude_files::PluginDir>,
+    /// A Gemini turn's folder, looked at again while it runs (#523).
+    watch: Option<gemini_trust::Watch>,
 }
 
 enum Step {
@@ -122,7 +124,26 @@ async fn next(mut step: Step) -> Option<(RunEvent, Step)> {
                 if let Some(event) = running.pending.pop_front() {
                     return Some((event, Step::Running(running)));
                 }
-                match running.lines.next_line().await {
+                // A Gemini turn's folder is looked at again every few seconds,
+                // whether or not the tool says anything. Once it fails, the
+                // turn is ended and not looked at again.
+                let read = match running.watch.as_ref().map(|w| w.wait()) {
+                    Some(wait) => tokio::time::timeout(wait, running.lines.next_line())
+                        .await
+                        .ok(),
+                    None => Some(running.lines.next_line().await),
+                };
+                let violation = running.watch.as_mut().and_then(|w| w.violation());
+                if let Some(error) = violation {
+                    running.watch = None;
+                    running.tree.kill();
+                    running.error.get_or_insert(error);
+                }
+                let Some(read) = read else {
+                    step = Step::Running(running);
+                    continue;
+                };
+                match read {
                     Ok(Some(mut line)) => {
                         if let Some(secret) = &running.secret {
                             line = secret.hide(&line);
@@ -258,6 +279,8 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         _plugins: written.plugins,
         _settings: written.settings,
         _hooks: written.hooks,
+        watch: (request.provider == Provider::Gemini)
+            .then(|| gemini_trust::Watch::new(&request.cwd, dirs::home_dir().as_deref())),
     })
 }
 
