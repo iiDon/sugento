@@ -10366,6 +10366,16 @@ fn answers(project: &Project, from: AgentId, to: AgentId) -> Option<MailId> {
     project.agent(from)?.heard_from(to)
 }
 
+/// Quote data in prompts. Escape sender markers, tool tags and fences even
+/// when an agent repeats the quoted text verbatim.
+fn quoted_data(text: &str) -> String {
+    serde_json::json!(text)
+        .to_string()
+        .replace('[', "\\u005b")
+        .replace('<', "\\u003c")
+        .replace('`', "\\u0060")
+}
+
 /// Without control characters or ones that reorder or hide text.
 fn plain(text: &str) -> String {
     let lines: Vec<String> = text.lines().map(card_design::clean).collect();
