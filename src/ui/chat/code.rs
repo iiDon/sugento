@@ -15,6 +15,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
@@ -144,12 +145,17 @@ static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_ne
 /// block does not wait for them. A grammar builds its patterns the first time
 /// it reads (about 30 ms for Rust), so each reads a line here.
 pub fn warm() {
-    std::thread::spawn(|| {
-        let mut colours = Colours::default();
-        for (_, names, _) in KNOWN {
-            colours.of(&language(names[0]), "a = \"b\" # c\nd(1)");
-        }
-    });
+    // Not joined: quitting while it runs just ends it with the process.
+    let spawned = std::thread::Builder::new()
+        .name("code-warm".to_owned())
+        .spawn(|| {
+            let mut colours = Colours::default();
+            for (_, names, _) in KNOWN {
+                colours.of(&language(names[0]), "a = \"b\" # c\nd(1)");
+            }
+        });
+    // No thread: the grammars load when the first code block is shown.
+    drop(spawned);
 }
 
 /// Longer code is shown in one colour: reading it would hold up the window.
@@ -160,6 +166,11 @@ const LONGEST_LINE: usize = 4000;
 const KEPT: usize = 256;
 /// How many replies coming in at once can grow without being read again.
 const GROWING: usize = 4;
+/// The most time one block may hold up the window. Past it the block is
+/// plain, and reading goes on from there if the block grows.
+const BUDGET: Duration = Duration::from_millis(100);
+/// How many lines are read between looks at the clock.
+const CHECK_EVERY: usize = 64;
 
 /// The colours of code, kept between frames and between messages.
 pub struct Colours {
@@ -167,6 +178,7 @@ pub struct Colours {
     done: LruCache<u64, Option<Marks>>,
     /// Where reading stopped in blocks that may still grow.
     growing: VecDeque<Growing>,
+    budget: Duration,
     /// How many blocks were read, for tests.
     #[cfg(test)]
     pub reads: usize,
@@ -177,6 +189,7 @@ impl Default for Colours {
         Self {
             done: LruCache::new(NonZeroUsize::new(KEPT).expect("not zero")),
             growing: VecDeque::new(),
+            budget: BUDGET,
             #[cfg(test)]
             reads: 0,
         }
@@ -256,24 +269,33 @@ impl Colours {
             None => (Reader::new(grammar)?, Vec::new()),
         };
         let last = lines.len() - 1;
+        let started = Instant::now();
+        // Where the line being read starts.
+        let mut at_byte: usize = lines[..done.len()].iter().map(|line| line.len() + 1).sum();
         for (at, line) in lines.iter().enumerate().skip(done.len()) {
-            if at == last && at > 0 {
-                // The last line may not be whole yet: remember where it starts.
-                let read = code.len() - line.len();
-                let hash = hash(&code[..read]);
-                self.growing
-                    .retain(|growing| growing.read != read || growing.hash != hash);
-                self.growing.push_front(Growing {
+            // The last line may not be whole yet: remember where it starts.
+            // A block that takes too long is left plain, and remembered the
+            // same way, so that the next read of it goes on from here.
+            let late = at % CHECK_EVERY == 0 && started.elapsed() > self.budget;
+            if at > 0 && (at == last || late) {
+                let kept = Growing {
                     of: key,
                     grammar: grammar.clone(),
-                    read,
-                    hash,
+                    read: at_byte,
+                    hash: hash(&code[..at_byte]),
                     reader: reader.clone(),
                     lines: done.clone(),
-                });
+                };
+                self.growing
+                    .retain(|growing| growing.read != kept.read || growing.hash != kept.hash);
+                self.growing.push_front(kept);
                 self.growing.truncate(GROWING);
+                if late && at != last {
+                    return None;
+                }
             }
             done.push(reader.line(line)?);
+            at_byte += line.len() + 1;
         }
         Some(done)
     }
@@ -678,6 +700,66 @@ mod tests {
         let fresh = Colours::default().of(&rust, longer).expect("coloured");
         assert_eq!(*grown, *fresh);
         assert!(colours.growing.iter().any(|growing| growing.read > 0));
+    }
+
+    /// Editing an earlier line of a block that was read is read from the
+    /// start, not from the saved place.
+    #[test]
+    fn an_edited_line_is_read_again() {
+        let mut colours = Colours::default();
+        let rust = language("rust");
+        colours
+            .of(&rust, "/* a\nb */ fn c() {}\nlet d = 1;\nlet e")
+            .expect("coloured");
+        // The comment no longer opens, so line 2 changes too.
+        let edited = "// a\nb */ fn c() {}\nlet d = 1;\nlet e = 2;";
+        let kept = colours.of(&rust, edited).expect("coloured");
+        let fresh = Colours::default().of(&rust, edited).expect("coloured");
+        assert_eq!(*kept, *fresh);
+    }
+
+    /// A block that takes too long is plain, and a block that grows from it
+    /// goes on from where it stopped to the same colours.
+    #[test]
+    fn a_slow_block_is_plain_and_resumes() {
+        let rust = language("rust");
+        let line = "let a = \"x\"; // note\n";
+        let short = line.repeat(CHECK_EVERY * 2);
+        let long = format!("{short}{}", line.repeat(CHECK_EVERY));
+        let mut colours = Colours::default();
+        colours.budget = Duration::ZERO;
+        assert!(colours.of(&rust, &short).is_none());
+        // Plain is kept for the same code.
+        assert!(colours.of(&rust, &short).is_none());
+        assert_eq!(colours.reads, 1);
+        colours.budget = Duration::from_secs(60);
+        let grown = colours.of(&rust, &long).expect("coloured");
+        let fresh = Colours::default().of(&rust, &long).expect("coloured");
+        assert_eq!(*grown, *fresh);
+    }
+
+    /// Big and odd code comes back quickly, coloured or not, and never
+    /// panics: 10 000 lines, a line of quotes and escapes, deep nesting.
+    #[test]
+    fn pathological_code_does_not_hold_up_the_window() {
+        let long_line = "\"\\'`/*".repeat(LONGEST_LINE / 6);
+        let nested = format!("{}{}", "(".repeat(3000), "[".repeat(900));
+        let many = "x = (a + b) * \"s\"\n".repeat(10_000);
+        let start = Instant::now();
+        for info in [
+            "rust", "js", "py", "sh", "json", "yaml", "toml", "sql", "diff",
+        ] {
+            for code in [&long_line, &nested, &many] {
+                let mut colours = Colours::default();
+                colours.of(&language(info), code);
+            }
+        }
+        // Debug builds are slow, so this only catches a stall without end.
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     /// Not a check: how long the first block takes. Run with

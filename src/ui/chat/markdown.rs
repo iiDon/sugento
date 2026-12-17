@@ -450,5 +450,11 @@ mod tests {
             blocks("```\nlet"),
             [Block::Code(String::new(), "let".into())]
         );
+        // Windows line ends do not reach the code, so Copy code gives the
+        // same text as Copy does.
+        assert_eq!(
+            blocks("```rust\r\nlet a = 1;\r\n  b\r\n```\r\n"),
+            [Block::Code("rust".into(), "let a = 1;\n  b".into())]
+        );
     }
 }
