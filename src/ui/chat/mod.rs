@@ -4,8 +4,8 @@
 //! lists them. `message` draws one message, with `text` for its words as
 //! `markdown` reads them, `tools` the steps and folded turns, `hover` its
 //! action bar, and `composer` the box the user writes in. `filter` picks one
-//! conversation, and `search` finds words in it (Ctrl+F). This is a child of `ui`, so it can use its widgets without
-//! making them public.
+//! conversation, and `search` finds words in it (Ctrl+F). This is a child of
+//! `ui`, so it can use its widgets without making them public.
 
 mod composer;
 mod filter;

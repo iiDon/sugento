@@ -713,6 +713,30 @@ mod tests {
         }
     }
 
+    /// #36: words a chat search found, and the one it is on, stay readable
+    /// on every surface of the chat, also under the wash of the current one.
+    #[test]
+    fn found_words_pass_aa_on_the_chat_surfaces() {
+        let bubble = mix(CARD, VIOLET, alpha::FILL);
+        let surfaces = [
+            ("BG", BG),
+            ("PANEL", PANEL),
+            ("CARD", CARD),
+            ("TASK", TASK),
+            ("user bubble", bubble),
+            ("CHAT_SELECTION", CHAT_SELECTION),
+        ];
+        for (surface, under) in surfaces {
+            let washed = over(under, FOUND_HERE.scale_alpha(alpha::WASH));
+            for (name, ink) in [("FOUND", FOUND), ("FOUND_HERE", FOUND_HERE)] {
+                for (under, label) in [(under, surface), (washed, "its wash")] {
+                    let ratio = contrast(ink, under);
+                    assert!(ratio >= 4.5, "{name} on {label} of {surface}: {ratio:.2}:1");
+                }
+            }
+        }
+    }
+
     #[test]
     fn action_labels_pass_aa_in_each_button_state() {
         use button::Status::{Active, Disabled, Hovered, Pressed};

@@ -265,22 +265,18 @@ impl Default for Ink {
 }
 
 /// How a run of words is painted: as its markdown marks it, or as a match of
-/// the chat search (`true` for the one the search is on).
+/// the chat search (`true` for the one the search is on) over the mark the
+/// words had, so a found word in code stays in code's font.
 #[derive(Clone, Copy)]
 enum Paint {
     Mark(Mark),
-    Found(bool),
+    Found(bool, Mark),
 }
 
 fn format(paint: &Paint, _: &iced::Theme) -> highlighter::Format<Font> {
-    let mark = match paint {
-        Paint::Mark(mark) => mark,
-        Paint::Found(here) => {
-            return highlighter::Format {
-                color: Some(if *here { FOUND_HERE } else { FOUND }),
-                font: here.then(bold),
-            };
-        }
+    let (mark, found) = match paint {
+        Paint::Mark(mark) => (mark, None),
+        Paint::Found(here, mark) => (mark, Some(*here)),
     };
     let mut font = if mark.tone == Tone::Code {
         Font::MONOSPACE
@@ -301,9 +297,19 @@ fn format(paint: &Paint, _: &iced::Theme) -> highlighter::Format<Font> {
         Tone::Bullet => Some(VIOLET),
     };
     let styled = mark.bold || mark.italic || mark.tone == Tone::Code;
+    let Some(here) = found else {
+        return highlighter::Format {
+            color,
+            font: styled.then_some(font),
+        };
+    };
+    // The match the search is on is bold; the font stays otherwise.
+    if here {
+        font.weight = font::Weight::Bold;
+    }
     highlighter::Format {
-        color,
-        font: styled.then_some(font),
+        color: Some(if here { FOUND_HERE } else { FOUND }),
+        font: (styled || here).then_some(font),
     }
 }
 
@@ -339,16 +345,24 @@ impl iced::advanced::text::Highlighter for Painter {
     }
 
     fn highlight_line(&mut self, _line: &str) -> Self::Iterator<'_> {
-        let marks = self.marks.get(self.line).into_iter().flatten();
+        let marks = self.marks.get(self.line).map(Vec::as_slice).unwrap_or(&[]);
         let mut paints: Vec<_> = marks
+            .iter()
             .map(|(range, mark)| (range.clone(), Paint::Mark(*mark)))
             .collect();
-        // Later runs win where they overlap: the found words come last.
+        // Later runs win where they overlap: the found words come last, in
+        // the font of the words they start in.
         let found = self.found.as_deref().into_iter().flatten();
         paints.extend(
             found
                 .filter(|(line, _, _)| *line == self.line)
-                .map(|(_, range, here)| (range.clone(), Paint::Found(*here))),
+                .map(|(_, range, here)| {
+                    let base = marks
+                        .iter()
+                        .find(|(marked, _)| marked.contains(&range.start))
+                        .map_or_else(Mark::default, |(_, mark)| *mark);
+                    (range.clone(), Paint::Found(*here, base))
+                }),
         );
         self.line += 1;
         paints.into_iter()

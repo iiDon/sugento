@@ -222,9 +222,10 @@ fn searched(app: &App, project: &Project, agent: &Agent, thread: Option<Thread>)
 /// Brings the match the search is on into view: its thread, the turn that
 /// folds it and the rest of a long message open, and the list scrolls to it.
 fn show(app: &mut App) -> Task<Message> {
-    let Some((_, chat)) = shown(app) else {
+    let Some((project, chat)) = shown(app) else {
         return Task::none();
     };
+    let project_key = project.key;
     let Some((place, hidden)) = app.chat_rows.search.target() else {
         return Task::none();
     };
@@ -236,7 +237,11 @@ fn show(app: &mut App) -> Task<Message> {
         .chain(hidden.then_some(place.more))
         .collect();
     if threads && thread != app.open_thread() {
-        let _ = app.apply(Message::OpenThread(thread));
+        // Only the screen moves. `OpenThread` would mark the threads read
+        // that the search passes through (each word typed can land in
+        // another one); the thread is marked when the user leaves it.
+        app.thread = thread;
+        app.thread_project = project_key;
     }
     app.steps_open
         .extend(opens.into_iter().map(|key| (agent, key)));
@@ -1615,6 +1620,28 @@ mod tests {
             Some(1),
             "round to the oldest"
         );
+    }
+
+    #[test]
+    fn a_search_leaves_the_threads_it_passes_unread() {
+        let mut app = searching(&[(Who::Agent, "hello"), (Who::Agent, "hello card")], "");
+        let card = app.state.projects[0].cards[0].id;
+        app.state.projects[0].agents[0].transcript[1].thread = Thread::Card(card);
+        let unread = |app: &App| {
+            let project = &app.state.projects[0];
+            project.chief().unwrap().unread(project, Thread::Card(card))
+        };
+        assert_eq!(unread(&app), 1);
+        let find = |find| Message::Chat(Event::Find(find));
+        let _ = app.update(find(Find::Everywhere(true)));
+        let _ = app.update(find(Find::Query("card".into())));
+        assert_eq!(app.open_thread(), Thread::Card(card), "shown there");
+        // Another word lands in General: the card was only passed.
+        let _ = app.update(find(Find::Query("hell".into())));
+        let _ = app.update(find(Find::Query("hello".into())));
+        let _ = app.update(find(Find::Next));
+        assert_eq!(app.open_thread(), Thread::General);
+        assert_eq!(unread(&app), 1, "not read, only passed");
     }
 
     #[test]

@@ -292,7 +292,17 @@ fn spans(folded: &str, map: Option<&[usize]>, needle: &str) -> Vec<Range<usize>>
         .map(|(start, found)| {
             let end = start + found.len();
             match map {
-                Some(map) => map[start]..map[end],
+                Some(map) => {
+                    let from = map[start];
+                    // A needle that ends inside a letter that grew in lower
+                    // case still marks that whole letter.
+                    let to = map[end..]
+                        .iter()
+                        .copied()
+                        .find(|&to| to > from)
+                        .unwrap_or(from);
+                    from..to
+                }
                 None => start..end,
             }
         })
@@ -471,6 +481,8 @@ mod tests {
         assert_eq!(folded, "i\u{307}x");
         let ranges = spans(&folded, map.as_deref(), "x");
         assert_eq!(ranges, [2..3]);
+        // A needle that stops inside the grown letter marks all of it.
+        assert_eq!(spans(&folded, map.as_deref(), "i"), [0..2]);
     }
 
     #[test]
