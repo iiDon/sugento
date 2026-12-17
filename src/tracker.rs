@@ -418,6 +418,18 @@ async fn make_labels<G: Gh>(gh: &mut G, names: &[String]) -> Result<(), String> 
         match api_owned(gh, "POST", "labels", fields).await {
             Ok(_) => {}
             Err(why) if why.contains("already_exists") || why.contains("already exists") => {}
+            // gh prints the detailed error code in the JSON body, but
+            // stderr can say only "Validation Failed (HTTP 422)".
+            Err(why) if why.contains("HTTP 422") => {
+                let path = format!("labels/{}", encode(name));
+                match api(gh, "GET", &path, &["--jq", ".name"]).await {
+                    Ok(found) if same(found.trim(), name) => {}
+                    Err(check) if !check.contains("HTTP 404") => {
+                        return Err(format!("could not check the label `{name}`: {check}"));
+                    }
+                    _ => return Err(format!("could not make the label `{name}`: {why}")),
+                }
+            }
             Err(why) => return Err(format!("could not make the label `{name}`: {why}")),
         }
     }
@@ -458,7 +470,37 @@ async fn api_owned<G: Gh>(
         "github.com".to_owned(),
     ];
     args.extend(rest);
-    gh.call(args).await
+    gh.call(args).await.map_err(|why| {
+        let message = match Trouble::of(&why) {
+            Trouble::RateLimited => {
+                "GitHub's rate limit was reached. Wait for it to reset before trying again."
+            }
+            Trouble::SignedOut => "Sign in to GitHub with `gh auth login` before trying again.",
+            Trouble::Offline => {
+                "GitHub did not respond. Check your connection before trying again."
+            }
+            Trouble::Other if why.contains("HTTP 429") => {
+                "GitHub received too many requests. Wait before trying again."
+            }
+            Trouble::Other if why.contains("HTTP 403") => {
+                "GitHub refused access. Check your permissions."
+            }
+            Trouble::Other if why.contains("HTTP 404") => {
+                "GitHub could not find this item or you lack access."
+            }
+            Trouble::Other if why.contains("--sugento-refused") => {
+                "Sugento could not verify this repo's GitHub settings."
+            }
+            Trouble::Other if why.trim().is_empty() => "GitHub returned no explanation.",
+            Trouble::Other => return format!("{method} {path}: {why}"),
+        };
+        // Keep the 404 detail so removing an absent label remains harmless.
+        if why.contains("HTTP 404") {
+            format!("{method} {path}: {message} {why}")
+        } else {
+            format!("{method} {path}: {message}")
+        }
+    })
 }
 
 /// A label name as one part of a URL path: "P1 now" is `P1%20now`.
@@ -530,6 +572,7 @@ mod tests {
                 .strip_prefix("repos/octo/web/")
                 .expect("every call names the folder's repo");
             if let Some((end, why)) = &self.fail
+                && method == "POST"
                 && path.ends_with(end.as_str())
             {
                 return Err(why.clone());
@@ -545,7 +588,7 @@ mod tests {
                 ("POST", "labels") => {
                     let name = field("name").remove(0);
                     if self.labels.iter().any(|l| same(l, &name)) {
-                        return Err("Validation Failed: already_exists".into());
+                        return Err("gh: Validation Failed (HTTP 422)".into());
                     }
                     self.labels.push(name);
                     Ok(String::new())
@@ -556,6 +599,10 @@ mod tests {
                     }
                     Ok(r#"{"number":14,"id":9014}"#.into())
                 }
+                ("GET", "labels/bug") if self.labels.iter().any(|l| same(l, "bug")) => {
+                    Ok("Bug\n".to_owned())
+                }
+                ("GET", "labels/bug") => Err("Not Found (HTTP 404)".into()),
                 ("GET", p) if p.starts_with("issues/") => {
                     let repo = if self.moved == Some(p) {
                         "elsewhere/web"
@@ -749,6 +796,18 @@ mod tests {
     }
 
     #[test]
+    fn a_validation_failure_without_the_label_is_still_an_error() {
+        let mut gh = Fake {
+            fail: Some(("labels".into(), "gh: Validation Failed (HTTP 422)".into())),
+            ..Fake::default()
+        };
+        let job = set_labels(3, &strings(&["bug"]), &[]).unwrap();
+        let why = block_on(carry_out(&mut gh, &job)).unwrap_err();
+        assert!(why.contains("could not make the label"), "{why}");
+        assert!(gh.calls.last().unwrap()[3].ends_with("/labels/bug"));
+    }
+
+    #[test]
     fn labels_are_added_and_removed_by_name() {
         let mut gh = Fake {
             labels: strings(&["P2 next"]),
@@ -789,6 +848,21 @@ mod tests {
         let why = block_on(carry_out(&mut gh, &new_sub(&[]))).unwrap_err();
         assert!(why.contains("#14 was made"), "{why}");
         assert!(why.contains("\"issue\":14"), "{why}");
+    }
+
+    #[test]
+    fn rate_limits_preserve_the_new_number_and_explain_when_to_retry() {
+        for error in ["gh: secondary rate limit (HTTP 403)", "gh: HTTP 429"] {
+            let mut gh = Fake {
+                fail: Some(("/sub_issues".into(), error.into())),
+                ..Fake::default()
+            };
+            let why = block_on(carry_out(&mut gh, &new_sub(&[]))).unwrap_err();
+            assert!(
+                why.contains("Wait") && why.contains("\"issue\":14"),
+                "{why}"
+            );
+        }
     }
 
     #[test]
@@ -887,6 +961,11 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(issue_line(Some(issues.as_slice()), 12), "#12 of #5");
+        let plain = crate::github::Issue {
+            number: 12,
+            ..Default::default()
+        };
+        assert_eq!(issue_line(Some(&[plain]), 12), "#12");
         assert_eq!(issue_line(Some(issues.as_slice()), 13), "#13");
         assert_eq!(issue_line(None, 12), "#12");
     }
