@@ -2813,11 +2813,14 @@ fn map_canvas<'a>(
         drop_x: width / 2.0,
         moons: Vec::new(),
     });
+    // A busy agent's orbit spins fast: the map then asks for its own frames.
+    // Otherwise it stays as drawn at this rebuild, cached between redraws.
+    let live = app.live() && chief.iter().chain(&leads).any(|n| n.mood == Mood::Busy);
     canvas(MapView {
         chief,
         leads,
         flows,
-        time: app.clock(),
+        time: (!live).then(crate::ambient::clock),
         zoom: z(1.0),
     })
     .width(Length::Fixed(z(width)))
@@ -3352,8 +3355,8 @@ fn fact<'a>(which: Icon, label: String, color: Color) -> El<'a> {
 
 fn spinner<'a>(app: &App, color: Color) -> El<'a> {
     canvas(Spinner {
-        phase: app.phase,
         color,
+        live: app.live(),
     })
     .width(icon_size::SM)
     .height(icon_size::SM)
@@ -3635,8 +3638,8 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if working || reviewing || item.kind == Lane::InReview {
         foot = foot.push(
             canvas(Spinner {
-                phase: app.phase,
                 color: accent,
+                live: app.live(),
             })
             .width(z(icon_size::SM))
             .height(z(icon_size::SM)),
@@ -3798,12 +3801,9 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
             .align_y(Center),
     );
 
-    // A working card breathes; a card that just arrived or moved is lit.
-    let pulse = if working {
-        (app.clock() * 2.2 + item.id as f32).sin() * 0.5 + 0.5
-    } else {
-        0.0
-    };
+    // A working card breathes (its spinner asks for the frames); a card that
+    // just arrived or moved is lit.
+    let pulse = working.then_some(item.id as f32);
     let reveal = app.reveal(item.id);
     let glow = app.glow(item.id) * reveal;
     let face = button(body)
@@ -4400,16 +4400,23 @@ fn card_popup<'a>(
 
 /// Three dots that light up one after the other.
 fn typing<'a>(app: &App, color: Color) -> El<'a> {
-    Row::with_children((0..3).map(|step| {
-        let wave = ((app.clock() * 5.0 - step as f32 * 0.9).sin() * 0.5 + 0.5).powi(2);
-        let tint = color.scale_alpha(0.25 + 0.75 * wave);
+    let dots = Row::with_children((0..3).map(|step| {
+        // Read at draw time; the ticker below asks for the frames.
         container(Space::new().width(sp::S6).height(sp::S6))
-            .style(panel(tint, tint, radius::ROUND))
+            .style(move |theme| {
+                let wave =
+                    ((crate::ambient::clock() * 5.0 - step as f32 * 0.9).sin() * 0.5 + 0.5).powi(2);
+                let tint = color.scale_alpha(0.25 + 0.75 * wave);
+                panel(tint, tint, radius::ROUND)(theme)
+            })
             .into()
     }))
     .spacing(sp::S4)
-    .align_y(Center)
-    .into()
+    .align_y(Center);
+    let ticker = canvas(crate::ambient::Ticker { live: app.live() })
+        .width(0)
+        .height(0);
+    iced::widget::stack![dots, ticker].into()
 }
 
 /// One line of text where `**bold**` and `` `code` `` are shown as such.

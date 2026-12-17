@@ -7,6 +7,7 @@
 
 mod actions;
 mod add_repo;
+mod ambient;
 mod board;
 mod build_clean;
 mod card_design;
@@ -118,10 +119,19 @@ struct KeptLook {
 /// steps, so every timer that counts ticks keeps its length in seconds.
 const SLOW_STEPS: u64 = 30;
 const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
-/// While only ambient motion runs (a working card's pulse, a spinner), about
-/// 10 redraws a second look the same and cost a third of the work.
-const AMBIENT_STEPS: u64 = 3;
-const AMBIENT_TICK: Duration = Duration::from_millis(33 * AMBIENT_STEPS);
+/// The time between two frames of a slide or a glow: about 60 a second.
+const GLIDE: Duration = Duration::from_millis(16);
+
+/// How many fast steps one tick stands for. Only real motion (flying cards,
+/// sliding panes) needs the fast tick; slow motion asks for its own frames
+/// (see `ambient`). A minimised window ticks slowly whatever moves on it.
+fn beat_steps(fast_motion: bool, hidden: bool) -> u64 {
+    if fast_motion && !hidden {
+        1
+    } else {
+        SLOW_STEPS
+    }
+}
 
 /// Did the count pass a number that is `offset` more than a multiple of
 /// `period` when it went from `before` to `after`? A slow tick jumps over
@@ -997,6 +1007,10 @@ pub enum Message {
     ToggleMap,
     /// The window got a new size.
     Resized(iced::Size),
+    /// The window got (true) or lost (false) the keyboard focus.
+    WindowFocus(bool),
+    /// The answer to "is the window minimised?", asked while it has no focus.
+    Minimized(Option<bool>),
     /// Show or tuck away a side pane.
     TogglePane(Side),
     /// The board area was scrolled to here.
@@ -1163,7 +1177,6 @@ pub struct App {
     /// Groups of steps in the chat that the user unfolded: the agent and
     /// the place of the group's first step.
     pub steps_open: std::collections::HashSet<(AgentId, usize)>,
-    pub phase: f32,
     pub notice: Option<String>,
     /// The last column add or remove was refused (for the "Saved" mark).
     refused: bool,
@@ -1213,6 +1226,12 @@ pub struct App {
     pub edges: std::cell::Cell<(bool, bool)>,
     /// The window size the board last got its resting place for.
     window: Option<iced::Size>,
+    /// The window is minimised (or has no size): nothing on it moves, and
+    /// the tick is slow (#358).
+    pub hidden: bool,
+    /// The window has the keyboard focus. Without it, the tick asks now
+    /// and then whether the window was minimised.
+    focused: bool,
     /// The furthest the board view can scroll sideways, as worked out the
     /// last time it was drawn. iced pulls the real offset back when the
     /// content shrinks; this keeps our copy true.
@@ -1311,7 +1330,6 @@ pub struct App {
     strip: ui::strip::Watch,
     /// When a card last appeared or changed column.
     moved: HashMap<(usize, u64), Instant>,
-    started: Instant,
     demo_step: u64,
     /// The turn each busy agent is running.
     turns: HashMap<(usize, AgentId), Turn>,
@@ -1406,7 +1424,6 @@ impl App {
             quote: None,
             sent_thumbs: Default::default(),
             steps_open: std::collections::HashSet::new(),
-            phase: 0.0,
             notice: None,
             refused: false,
             lock_notice,
@@ -1435,6 +1452,8 @@ impl App {
             fit: std::cell::Cell::new(1.0),
             edges: std::cell::Cell::new((false, false)),
             window: None,
+            hidden: false,
+            focused: true,
             board_max_x: std::cell::Cell::new(f32::MAX),
             board_rows: std::cell::Cell::new((0.0, 0.0, 0.0)),
             usage: Vec::new(),
@@ -1476,7 +1495,6 @@ impl App {
             watched: false,
             strip: Default::default(),
             moved: HashMap::new(),
-            started: Instant::now(),
             demo_step: 0,
             watch: heartbeat::Watch::default(),
             turns: HashMap::new(),
@@ -1779,6 +1797,10 @@ impl App {
                 modifiers,
                 ..
             }) if status == iced::event::Status::Ignored => Some(Message::Tab(modifiers.shift())),
+            iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocus(true)),
+            iced::Event::Window(iced::window::Event::Unfocused) => {
+                Some(Message::WindowFocus(false))
+            }
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 // A held key must not count as two presses.
@@ -1815,14 +1837,17 @@ impl App {
             }
             _ => None,
         });
-        // While a popup slides in, redraw on every screen frame so it
-        // moves smoothly instead of in steps.
+        // While a popup slides in, redraw about 60 times a second so it
+        // moves smoothly instead of in steps. Not on every screen frame: a
+        // fast monitor gives 240 a second, and each one rebuilds and lays
+        // out the whole board (#358).
         let sliding = [self.popup.map(|p| p.1), self.agent_popup.map(|p| p.1)]
             .into_iter()
             .flatten()
             .any(|opened| opened.elapsed() < POPUP + Duration::from_millis(60));
-        let frames = if sliding || self.sliding() || self.strip.glowing() {
-            iced::window::frames().map(|_| Message::Frame)
+        // A minimised window draws nothing, so it needs no frames either.
+        let frames = if !self.hidden && (sliding || self.sliding() || self.strip.glowing()) {
+            iced::time::every(GLIDE).map(|_| Message::Frame)
         } else {
             Subscription::none()
         };
@@ -1973,22 +1998,23 @@ impl App {
         self.board_at.x.min(self.board_max_x.get()).max(0.0)
     }
 
-    /// True while something on the screen moves by the tick: a spinner, a
-    /// working card, a flying card or spark, a sliding pane, or the demo.
-    /// Only then the tick is fast; otherwise it is slow.
+    /// True while something on the screen moves: a spinner, a working card,
+    /// a flying card or spark, a sliding pane, or the demo. Only real motion
+    /// (`fast_motion`) makes the tick fast; the tests check both kinds.
+    #[cfg(test)]
     fn animating(&self) -> bool {
         self.fast_motion() || self.ambient_motion()
     }
 
     /// How many ticks one timer beat counts, and so how fast the timer runs.
     fn beat_steps(&self) -> u64 {
-        if self.fast_motion() {
-            1
-        } else if self.ambient_motion() {
-            AMBIENT_STEPS
-        } else {
-            SLOW_STEPS
-        }
+        beat_steps(self.fast_motion(), self.hidden)
+    }
+
+    /// Is slow motion on screen asking for its own frames? Not while the
+    /// window is minimised.
+    pub fn live(&self) -> bool {
+        !self.hidden
     }
 
     /// The time between two ticks now.
@@ -2011,7 +2037,9 @@ impl App {
     }
 
     /// True while only slow, never-ending motion runs: a spinner or a
-    /// working card's pulse. Ten frames a second are enough for it.
+    /// working card's pulse. It asks for its own ten frames a second (see
+    /// `ambient`), so it needs no fast tick.
+    #[cfg(test)]
     fn ambient_motion(&self) -> bool {
         self.checking
             || self.check_result_at.is_some()
@@ -2137,11 +2165,6 @@ impl App {
                 *now = goal;
             }
         }
-    }
-
-    /// Seconds since the app started; drives smooth, never-ending motion.
-    pub fn clock(&self) -> f32 {
-        self.started.elapsed().as_secs_f32()
     }
 
     /// How lit a card is: 1 right after it appeared or changed column, then
@@ -2843,6 +2866,8 @@ impl App {
                 | Message::Mouse(_)
                 | Message::Ctrl(_)
                 | Message::Wheel(_)
+                | Message::WindowFocus(_)
+                | Message::Minimized(_)
                 | Message::Run(.., RunEvent::Delta(_))
         ) {
             self.strip.changed();
@@ -2964,6 +2989,8 @@ impl App {
                     | Message::UpdateNow
                     | Message::Updated(_)
                     | Message::Resized(_)
+                    | Message::WindowFocus(_)
+                    | Message::Minimized(_)
                     | Message::ModelSearch(_)
                     | Message::Plan(_)
                     | Message::ToggleOlder(_)
@@ -3014,7 +3041,6 @@ impl App {
                         usize::MAX,
                     );
                 }
-                self.phase = (self.phase + 0.01 * step as f32) % 1.0;
                 self.ticks += step;
                 let ticks = self.ticks;
                 if crossed(before, ticks, HOUR_TICKS, 0) && !self.demo {
@@ -3082,6 +3108,15 @@ impl App {
                 }
                 if crossed(before, ticks, 900, 45) && !self.demo && !self.looking {
                     tasks.push(self.look_at_folders());
+                }
+                // About once a second without the focus: was the window
+                // minimised? A Mac or Linux says so only when asked.
+                if !self.focused && crossed(before, ticks, 30, 13) {
+                    tasks.push(
+                        iced::window::latest()
+                            .and_then(iced::window::is_minimized)
+                            .map(Message::Minimized),
+                    );
                 }
                 if before < 2 && ticks >= 2 {
                     // Colour the window's title bar like the app.
@@ -3457,6 +3492,12 @@ impl App {
                 }
             }
             Message::Resized(size) => {
+                // Windows says size 0 when the window is minimised. That
+                // only hides the screen: the board stays where it was.
+                self.hidden = size.width < 1.0 || size.height < 1.0;
+                if self.hidden {
+                    return Task::none();
+                }
                 // The same size again (some systems say it on a focus or a
                 // state change) is no reason to move the board.
                 if self.window.replace(size) == Some(size) {
@@ -3470,6 +3511,20 @@ impl App {
                 self.save();
                 self.board_at = self.home();
                 iced::widget::operation::scroll_to(BOARD, self.home())
+            }
+            Message::WindowFocus(focused) => {
+                self.focused = focused;
+                // A window that gets the focus is on the screen.
+                if focused {
+                    self.hidden = false;
+                }
+                Task::none()
+            }
+            Message::Minimized(minimized) => {
+                if let Some(minimized) = minimized {
+                    self.hidden = minimized;
+                }
+                Task::none()
             }
             Message::Frame => {
                 // Between ticks, move sliding things by the real time that

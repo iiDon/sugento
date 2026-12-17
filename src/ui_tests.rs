@@ -4,7 +4,7 @@
 //! there is no network.
 
 use crate::tests::test_app;
-use crate::{AMBIENT_STEPS, App, Message, SLOW_STEPS, SLOW_TICK, TICK, crossed, demo, model};
+use crate::{App, Message, SLOW_STEPS, SLOW_TICK, TICK, beat_steps, crossed, demo, model};
 use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
@@ -4206,13 +4206,14 @@ fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
     assert_eq!(app.ticks - before, SLOW_STEPS);
     assert_eq!(SLOW_TICK, TICK * SLOW_STEPS as u32);
 
-    // Working cards move on the screen: one fast tick at a time.
+    // Working cards move on the screen, but they ask for their own frames
+    // (#358): the tick stays slow.
     let mut busy = demo_app();
     busy.demo = false;
     busy.ticks = 100;
     assert!(busy.animating());
     let _ = busy.update(Message::Tick);
-    assert_eq!(busy.ticks, 100 + AMBIENT_STEPS);
+    assert_eq!(busy.ticks, 100 + SLOW_STEPS);
 }
 
 /// Guard for #358: the cost of an animation is the number of redraws a
@@ -4220,6 +4221,8 @@ fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
 /// alone must stay at 10 a second; flying cards keep 30.
 #[test]
 fn working_card_redraws_at_most_ten_times_a_second() {
+    // The rebuilds a second; the spinner and the breath draw their own ten
+    // frames a second without a rebuild (see `ambient`).
     let mut app = demo_app();
     app.demo = false;
     app.ticks = 100;
@@ -4229,6 +4232,50 @@ fn working_card_redraws_at_most_ten_times_a_second() {
     // Real motion still runs at the full rate.
     app.tree_open = !app.tree_open;
     assert!(app.sliding() && per_second(&app) >= 30);
+}
+
+/// #358: a minimised window does not animate. Windows says size 0; a Mac or
+/// Linux says so when asked (`Minimized`), which the tick does about once a
+/// second while the window has no focus.
+#[test]
+fn a_minimised_window_ticks_slowly_and_its_motion_asks_for_no_frames() {
+    assert_eq!(beat_steps(true, false), 1);
+    assert_eq!(beat_steps(false, false), SLOW_STEPS);
+    assert_eq!(beat_steps(true, true), SLOW_STEPS);
+
+    let mut app = demo_app();
+    app.demo = false;
+    app.ticks = 100;
+    let _ = app.update(Message::Resized(iced::Size::new(1200.0, 800.0)));
+    // A sliding pane is real motion: full rate while the window is shown.
+    app.tree_open = !app.tree_open;
+    assert!(app.fast_motion() && app.live());
+    assert_eq!(app.tick_interval(), TICK);
+    let scrolled = iced::widget::scrollable::AbsoluteOffset { x: 123.0, y: 0.0 };
+    app.board_at = scrolled;
+
+    // Minimised on Windows: size 0. Slow tick, no frames asked; back at the
+    // same size, the board is still where the user scrolled it.
+    let _ = app.update(Message::Resized(iced::Size::new(0.0, 0.0)));
+    assert!(app.hidden && !app.live());
+    assert_eq!(app.tick_interval(), SLOW_TICK);
+    let _ = app.update(Message::Resized(iced::Size::new(1200.0, 800.0)));
+    assert!(!app.hidden);
+    assert_eq!(app.tick_interval(), TICK);
+    assert_eq!(app.board_at, scrolled);
+
+    // Elsewhere: the focus goes, the tick asks, the answer hides it; the
+    // focus coming back shows it again. No answer changes nothing.
+    let _ = app.update(Message::WindowFocus(false));
+    let _ = app.update(Message::Minimized(Some(true)));
+    assert!(app.hidden);
+    let _ = app.update(Message::Minimized(None));
+    assert!(app.hidden);
+    let _ = app.update(Message::WindowFocus(true));
+    assert!(!app.hidden);
+    let _ = app.update(Message::WindowFocus(false));
+    let _ = app.update(Message::Minimized(Some(false)));
+    assert!(!app.hidden && app.live());
 }
 
 #[test]
@@ -4800,7 +4847,6 @@ fn toolbar_snapshots() {
     shot(&app, "toolbar-1-rest", None);
     shot(&app, "toolbar-2-hover-refresh", Some(1020.0));
     app.checking = true;
-    app.phase = 0.1;
     shot(&app, "toolbar-3-checking", None);
     app.checking = false;
     app.checked = true;
