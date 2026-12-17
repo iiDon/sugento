@@ -6333,6 +6333,11 @@ impl App {
     /// The user wrote to the picked agent.
     /// Sends what is typed in the chat box to the agent that is open there.
     fn send(&mut self) -> Task<Message> {
+        // A pasted image still on its way belongs to this message.
+        if self.adding_images > 0 {
+            self.notice = Some(words::WAIT_FOR_IMAGE.to_owned());
+            return Task::none();
+        }
         let text = self.input.trim().to_owned();
         match self.selected {
             Some(id) if !text.is_empty() || !self.images.is_empty() => {
@@ -6410,6 +6415,10 @@ impl App {
     /// agent that is not working and not paused gets it at once, so a card
     /// is never left without a turn end to send it.
     fn hold(&mut self) -> Task<Message> {
+        if self.adding_images > 0 {
+            self.notice = Some(words::WAIT_FOR_IMAGE.to_owned());
+            return Task::none();
+        }
         let text = self.input.trim().to_owned();
         let (Some(pi), Some(id)) = (self.state.current, self.selected) else {
             return Task::none();
@@ -12698,6 +12707,21 @@ pub(crate) mod tests {
         assert!(app.images.is_empty());
         assert_eq!(app.adding_images, 1, "the box says it is adding an image");
         // When the work is done the image is in the box and the note is gone.
+        let _ = app.update(Message::ImagePasted(Ok(Some(paste::sample()))));
+        assert_eq!((app.images.len(), app.adding_images), (1, 0));
+    }
+
+    #[test]
+    fn sending_waits_for_an_image_still_being_added() {
+        let mut app = test_app();
+        app.input = "look at this".to_owned();
+        let _ = app.update(Message::PasteKey);
+        let _ = app.send();
+        assert_eq!(app.notice.as_deref(), Some(words::WAIT_FOR_IMAGE));
+        assert_eq!(
+            app.input, "look at this",
+            "nothing went out without the image"
+        );
         let _ = app.update(Message::ImagePasted(Ok(Some(paste::sample()))));
         assert_eq!((app.images.len(), app.adding_images), (1, 0));
     }
