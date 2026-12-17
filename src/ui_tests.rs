@@ -6216,11 +6216,141 @@ fn the_header_counts_working_cards_in_their_visible_columns() {
             "Show balance in the header" | "Scan gift card QR code" | "Checkout accepts gift cards"
         )
     });
-    let summary = crate::status::summary(&crate::status::of_project(project));
-    assert!(
-        summary.starts_with("1 working · 2 waiting for review"),
-        "{summary}"
+    let all: Vec<usize> = (0..project.repos.len()).collect();
+    let of_kind = |kind: model::Kind| -> usize {
+        crate::stage::counts(project, &all)
+            .into_iter()
+            .filter(|&(id, _)| project.column(id).is_some_and(|c| c.kind == kind))
+            .map(|(_, many)| many)
+            .sum()
+    };
+    // Testing is building; opening a pull request and watching its checks
+    // are checking, whatever the worker is doing.
+    assert_eq!(
+        (
+            of_kind(model::Kind::Working),
+            of_kind(model::Kind::InReview)
+        ),
+        (1, 2)
     );
+}
+
+/// Every text on screen, with where it is.
+fn texts_at(app: &App, size: iced::Size) -> Vec<(String, iced::Rectangle)> {
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    let mut all = Vec::new();
+    let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+        if let Candidate::Text {
+            content, bounds, ..
+        } = c
+        {
+            all.push((content.to_owned(), bounds));
+        }
+        None
+    });
+    all
+}
+
+/// The whole numbers on the same line right of `of`, nearest first.
+fn numbers_right_of(texts: &[(String, iced::Rectangle)], of: iced::Rectangle) -> Vec<usize> {
+    let mut found: Vec<(f32, usize)> = texts
+        .iter()
+        .filter(|(_, at)| at.x >= of.x + of.width && (at.center_y() - of.center_y()).abs() < 12.0)
+        .filter_map(|(words, at)| Some((at.x, words.parse().ok()?)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, n)| n).collect()
+}
+
+/// The number next to each text that reads `name`, top to bottom.
+fn counts_by(texts: &[(String, iced::Rectangle)], name: &str) -> Vec<usize> {
+    let mut found: Vec<(f32, f32, usize)> = texts
+        .iter()
+        .filter(|(words, _)| words == name)
+        .filter_map(|(_, at)| Some((at.y, at.x, *numbers_right_of(texts, *at).first()?)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    found.into_iter().map(|(.., n)| n).collect()
+}
+
+// #455: the board is summed up once. Each number on screen for a column, in
+// the summary row, in its headers and in the sidebar, is the number of cards
+// in that column, from `stage::counts`.
+#[test]
+fn every_count_on_the_board_is_the_cards_in_its_column() {
+    let mut app = demo_app();
+    let project = app.state.projects[0].clone();
+    let all: Vec<usize> = (0..project.repos.len()).collect();
+    let shown: Vec<&model::BoardColumn> = project
+        .columns
+        .iter()
+        .filter(|c| project.shows(c))
+        .collect();
+    let cards = |column: &model::BoardColumn| crate::stage::in_column(&project, &all, column.id);
+    // Every repo on one board: a header counts what its chip counts.
+    app.state.show_map = false;
+    let texts = texts_at(&app, iced::Size::new(2400.0, 1200.0));
+    for &column in &shown {
+        let cards = cards(column);
+        assert_eq!(
+            counts_by(&texts, &column.name),
+            [cards, cards],
+            "{}",
+            column.name
+        );
+    }
+    // The old summaries are gone: no sentence, no second set of numbers.
+    for gone in [
+        "ready to ship",
+        "need you",
+        "with a problem",
+        "Done today",
+        "Last check",
+    ] {
+        let found: Vec<&String> = texts
+            .iter()
+            .map(|(w, _)| w)
+            .filter(|w| w.contains(gone))
+            .collect();
+        assert!(found.is_empty(), "{gone}: {found:?}");
+    }
+    // The sidebar's red badges count the same cards as "Your call".
+    let sidebar = |name: &str| -> Vec<usize> {
+        texts
+            .iter()
+            .filter(|(words, at)| words == name && at.x < app.state.sidebar)
+            .flat_map(|(_, at)| numbers_right_of(&texts, *at))
+            .collect()
+    };
+    let asks = crate::stage::your_call(&project, &all);
+    assert!(asks > 0);
+    assert_eq!(sidebar(&project.name), [asks]);
+    for (place, repo) in project.repos.iter().enumerate() {
+        let (asks, open) = crate::ui::sidebar_counts(&project, Some(place));
+        assert_eq!(asks, crate::stage::your_call(&project, &[place]));
+        let badges = if asks > 0 {
+            vec![asks, open]
+        } else {
+            vec![open]
+        };
+        assert_eq!(sidebar(&repo.name), badges, "{}", repo.name);
+    }
+
+    // With the map, each repo has its own board: the chip on top counts
+    // them all, and the headers of the boards add up to it.
+    app.state.show_map = true;
+    let texts = texts_at(&app, iced::Size::new(4200.0, 1400.0));
+    for &column in &shown {
+        let numbers = counts_by(&texts, &column.name);
+        assert_eq!(numbers.len(), 1 + all.len(), "{}: {numbers:?}", column.name);
+        assert_eq!(numbers[0], cards(column), "{}", column.name);
+        assert_eq!(
+            numbers[1..].iter().sum::<usize>(),
+            cards(column),
+            "{}",
+            column.name
+        );
+    }
 }
 
 /// Every plain text on screen, in a window the size of the UX review's.

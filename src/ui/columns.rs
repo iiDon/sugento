@@ -1,5 +1,5 @@
-//! What the board draws around its columns: collapsed strips, the row of
-//! column chips, the edge arrows and the "Needs you" marker.
+//! What the board draws around its columns: collapsed strips, the summary row
+//! of column chips, the edge arrows and the "Your call" marker.
 
 use std::time::Instant;
 
@@ -8,6 +8,10 @@ use iced::widget::{canvas, column, float, row, space};
 
 use super::*;
 use crate::board::{self, Span};
+
+/// The height of the summary row above the boards. It is always there, so the
+/// boards are laid out in what is left.
+pub(super) const SUMMARY_H: f32 = CONTROL_H + 2.0 * sp::S4;
 
 /// A column as it is drawn.
 pub(super) struct Lane<'a> {
@@ -260,17 +264,6 @@ pub(super) fn strip<'a>(lane: &Lane<'a>, cards: usize, flash: f32) -> El<'a> {
     hover(strip, format!("{}: {}", column.name, column.meaning))
 }
 
-/// The number of cards of these repos in a column.
-fn cards_in(project: &Project, repos: &[usize], column: u64) -> usize {
-    project
-        .cards
-        .iter()
-        .filter(|c| {
-            repos.contains(&c.repo) && project.column_for(c).is_some_and(|l| l.id == column)
-        })
-        .count()
-}
-
 /// Where each column lies on each board, in the pixels of the scrolled area.
 /// `origins` is where the first column of each board starts.
 pub(super) fn spans(lanes: &[Lane<'_>], origins: &[f32]) -> Vec<Span> {
@@ -294,14 +287,17 @@ fn asking(project: &Project, repos: &[usize], lanes: &[Lane<'_>]) -> Vec<u64> {
         .filter(|l| !l.closing && l.column.kind == crate::model::Kind::NeedsYou)
         .map(|l| l.column.id)
         .collect();
-    if asking.iter().any(|&id| cards_in(project, repos, id) > 0) {
-        asking.retain(|&id| cards_in(project, repos, id) > 0);
+    let cards = |id: u64| crate::stage::in_column(project, repos, id);
+    if asking.iter().any(|&id| cards(id) > 0) {
+        asking.retain(|&id| cards(id) > 0);
     }
     asking
 }
 
-/// A chip for each column: name and count. The ones in the window are lit; a
-/// click jumps to one.
+/// The board's one summary: a chip for each column with its name and its
+/// number of cards, from `stage::counts`, the same number its header shows.
+/// The ones in the window are lit; a click jumps to one. After them, what the
+/// last scheduled check saw.
 fn chips<'a>(
     app: &'a App,
     project: &'a Project,
@@ -311,7 +307,8 @@ fn chips<'a>(
     width: f32,
 ) -> El<'a> {
     let view = app.board_x();
-    let mut row = Row::new().spacing(sp::S6);
+    let counts = crate::stage::counts(project, repos);
+    let mut row = Row::new().spacing(sp::S6).align_y(Center);
     for lane in lanes.iter().filter(|l| !l.closing) {
         let column = lane.column;
         let mine: Vec<Span> = spans
@@ -320,7 +317,10 @@ fn chips<'a>(
             .copied()
             .collect();
         let seen = mine.iter().any(|&s| board::in_view(s, view, width));
-        let count = cards_in(project, repos, column.id);
+        let count = counts
+            .iter()
+            .find_map(|&(id, many)| (id == column.id).then_some(many))
+            .unwrap_or(0);
         let tint = column_color(column.kind);
         let chip = button(
             row![
@@ -347,9 +347,25 @@ fn chips<'a>(
             chip.on_press_maybe(nearest.map(|&s| Message::JumpTo(board::jump(spans, s, width)))),
         );
     }
-    container(row.wrap())
+    if let Some(line) = app.state.current.and_then(|pi| app.watch.line(pi)) {
+        row = row.push(
+            container(
+                text(line)
+                    .size(text_size::CAPTION)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([0.0, sp::S10]),
+        );
+    }
+    // One line: at a narrow width the end is cut off, not wrapped, so the
+    // boards below keep their room.
+    container(row)
         .width(Fill)
-        .padding([sp::S6, PAD])
+        .height(SUMMARY_H)
+        .padding([0.0, PAD])
+        .align_y(Center)
+        .clip(true)
         .into()
 }
 
@@ -381,9 +397,9 @@ fn arrow<'a>(left: bool, to: f32) -> El<'a> {
         .into()
 }
 
-/// Around the scrolling boards: the chips on top when not everything fits,
-/// arrows at the edges that hide columns, and a red marker while the column
-/// that waits for the user is out of sight.
+/// Around the scrolling boards: the summary chips on top, arrows at the edges
+/// that hide columns, and a red marker while the column that waits for the
+/// user is out of sight.
 pub(super) fn around<'a>(
     app: &'a App,
     project: &'a Project,
@@ -396,14 +412,9 @@ pub(super) fn around<'a>(
     let view = app.board_x();
     let (left, right) = board::hidden(&spans, view, width);
     app.edges.set((left, right));
-    let folded = lanes.iter().any(|l| l.folded);
-    let top: El<'a> = if left || right || folded {
-        chips(app, project, repos, lanes, &spans, width)
-    } else {
-        Space::new().height(0).into()
-    };
+    let top = chips(app, project, repos, lanes, &spans, width);
     let covered = app.popup().is_some() || app.agent_popup().is_some();
-    let needs = call_counts(project, repos)[0];
+    let needs = crate::stage::your_call(project, repos);
     let asking = asking(project, repos, lanes);
     let wanted: Vec<Span> = spans
         .iter()
@@ -431,10 +442,14 @@ pub(super) fn around<'a>(
         );
     }
     if let Some((to_left, span)) = away.filter(|_| !covered) {
+        // The name of the column it jumps to, as in its chip.
+        let name = project
+            .column(span.id)
+            .map_or("Your call", |column| column.name.as_str());
         let words = if to_left {
-            format!("\u{2190} Needs you ({needs})")
+            format!("\u{2190} {name} ({needs})")
         } else {
-            format!("Needs you ({needs}) \u{2192}")
+            format!("{name} ({needs}) \u{2192}")
         };
         let marker = button(text(words).size(text_size::LABEL).font(bold()))
             .padding(sp::BUTTON)
