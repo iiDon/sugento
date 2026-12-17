@@ -258,6 +258,12 @@ pub const QUOTE_SELECTION: &str = "Quote selection";
 pub const RETRY_ANSWER: &str = "Retry";
 /// Why Retry is off while the agent works.
 pub const RETRY_BUSY: &str = "Wait until the agent is done to ask again";
+/// The button on the user's last message that puts it back in the box (#18).
+pub const EDIT_MESSAGE: &str = "Edit";
+/// Why Edit did nothing: the box holds something the user wrote.
+pub const EDIT_BOX_BUSY: &str = "Send or clear what you typed first.";
+/// Edit could not read an image file again.
+pub const EDIT_IMAGES_GONE: &str = "Some images could not be found again.";
 /// An answer the user asked for again, folded above the new one.
 pub const EARLIER_ANSWER: &str = "Earlier answer";
 

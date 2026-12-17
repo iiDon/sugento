@@ -927,8 +927,9 @@ pub fn end_cards(project: &mut Project) {
     }
 }
 
-/// `--retry`: the orchestrator's last answer has Retry in its action bar,
-/// shown as if hovered, and an answer set aside by an earlier Retry is folded
+/// `--retry` and `--edit` (#18): the orchestrator's last answer has Retry in
+/// its action bar and the user's last message has Edit, each shown as if
+/// hovered with its own flag, and an answer set aside by an earlier Retry is folded
 /// above it as "Earlier answer". The demo holds still for the picture.
 pub fn retried(project: &mut Project) {
     let Some(chief) = project.agents.iter_mut().find(|a| a.role == Role::Chief) else {

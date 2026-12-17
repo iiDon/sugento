@@ -383,6 +383,8 @@ pub struct Look<'a, 'p> {
     pub movable: bool,
     /// Retry on the agent's last answer.
     pub retry: Retry,
+    /// What Edit sends, on the user's last message only (#18).
+    pub edit: Option<Message>,
     /// Set on an answer a retry set aside: whether it is open, and what
     /// opens or folds it.
     pub earlier: Option<(bool, Message)>,
@@ -460,13 +462,31 @@ fn earlier<'a>(words: &str, open: bool, toggle: Message) -> El<'a> {
 }
 
 /// Shows a message's action bar at all times, for screenshots: the demo's
-/// `--retry` (hover cannot be faked there).
-fn pinned() -> bool {
-    static PINNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PINNED.get_or_init(|| {
+/// `--retry` and `--edit` (hover cannot be faked there).
+fn pinned(flag: &str) -> bool {
+    static PINNED: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    let pinned = PINNED.get_or_init(|| {
         let has = |flag: &str| std::env::args().any(|arg| arg == flag);
-        has("--demo") && has("--retry")
-    })
+        [
+            has("--demo") && has("--retry"),
+            has("--demo") && has("--edit"),
+        ]
+    });
+    pinned[usize::from(flag == "--edit")]
+}
+
+/// The Edit button of the user's last message: it puts the message back in
+/// the box.
+fn edit_button<'a>(press: Message) -> El<'a> {
+    button(
+        text(words::EDIT_MESSAGE)
+            .size(text_size::CAPTION)
+            .color(MUTED),
+    )
+    .padding(sp::CHIP)
+    .style(ghost(false))
+    .on_press(press)
+    .into()
 }
 
 /// The small button that starts moving a message to a card's thread.
@@ -594,7 +614,7 @@ pub fn view<'a>(mut look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
         // The agent's own replies lie on the chat itself.
         let answer = all.max_width(WIDEST).width(Fill);
         let retry = retry_button(&look.retry);
-        let pin = retry.is_some() && pinned();
+        let pin = retry.is_some() && pinned("--retry");
         // Retry first (a button), then the time of a stacked message.
         let more = after_copy(retry.into_iter().chain(bar_time(look.stacked, said.at)));
         if pin {
@@ -675,16 +695,24 @@ fn bubble<'a>(
         );
     }
     let movable = look.movable && entry.thread == crate::model::Thread::General;
+    // Edit first, then Move to card, then the time of a stacked message.
     let extra = after_copy(
-        movable
-            .then(|| move_button(entry))
+        look.edit
+            .clone()
+            .map(edit_button)
             .into_iter()
+            .chain(movable.then(|| move_button(entry)))
             .chain(bar_time(look.stacked, said.at)),
     );
     let side = Side::Before {
         stacked: look.stacked,
     };
-    let message = with_actions(all, words, picked, extra, side);
+    // `--edit` pins the bar of the last message open, for screenshots.
+    let message = if look.edit.is_some() && pinned("--edit") {
+        hover::pinned(all, actions_bar(words, picked, extra), side)
+    } else {
+        with_actions(all, words, picked, extra, side)
+    };
     container(message).width(Fill).align_right(Fill).into()
 }
 
