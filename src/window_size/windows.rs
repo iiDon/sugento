@@ -167,3 +167,104 @@ unsafe extern "system" fn capped(
     // Continue through the other comctl32 subclasses and winit's WNDPROC.
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
+
+#[test]
+fn guard_is_active_during_creation_and_with_the_session_watcher() {
+    use std::num::NonZeroIsize;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOMOVE,
+        SWP_NOSENDCHANGING, UnregisterClassW, WNDCLASSW, WS_POPUP,
+    };
+    use windows_sys::core::w;
+
+    const FLAGS: u32 = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    thread_local! {
+        static OVERSIZED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    // Mirror winit's initial SetWindowPos and its handling of size messages.
+    unsafe extern "system" fn original(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            WM_CREATE => {
+                unsafe { SetWindowPos(hwnd, null_mut(), 0, 0, 2317, 40912, FLAGS) };
+            }
+            WM_WINDOWPOSCHANGING => {
+                let pos = unsafe { &*(l as *const WINDOWPOS) };
+                if pos.flags & SWP_NOSIZE == 0 && (pos.cx > 8192 || pos.cy > 8192) {
+                    OVERSIZED.set(true);
+                }
+                return 0;
+            }
+            WM_SIZE if l as u16 > 8192 || (l >> 16) as u16 > 8192 => OVERSIZED.set(true),
+            _ => {}
+        }
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+
+    fn size(hwnd: HWND) -> (i32, i32) {
+        let mut rect = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(hwnd, &mut rect) }, 0);
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    // SAFETY: this thread owns the hidden, borderless test window and its
+    // class. No real user window or desktop setting is modified.
+    unsafe {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(original),
+            hInstance: GetModuleHandleW(null_mut()),
+            lpszClassName: w!("Window Class"),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        watch_creation();
+        let hwnd = CreateWindowExW(
+            0,
+            class.lpszClassName,
+            w!("test"),
+            WS_POPUP,
+            0,
+            0,
+            300,
+            300,
+            null_mut(),
+            null_mut(),
+            class.hInstance,
+            null_mut(),
+        );
+        stop_watching();
+        assert!(!hwnd.is_null());
+        assert_eq!(size(hwnd), (2317, 8192));
+        crate::crash::observe_session_end(NonZeroIsize::new(hwnd as isize).unwrap());
+        SetWindowPos(hwnd, null_mut(), 0, 0, 40000, 900, FLAGS);
+        assert_eq!(size(hwnd), (8192, 900));
+        SetWindowPos(hwnd, null_mut(), 0, 0, 100, 100, FLAGS | SWP_NOSIZE);
+        assert_eq!(size(hwnd), (8192, 900));
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            2317,
+            40912,
+            FLAGS | SWP_NOSENDCHANGING,
+        );
+        assert_eq!(size(hwnd), (2317, 8192));
+        assert!(!OVERSIZED.get());
+        // A smaller monitor positioned to the left of the primary.
+        let area = RECT {
+            left: -1366,
+            top: 40,
+            right: 0,
+            bottom: 768,
+        };
+        fit_frame(hwnd, Some(area));
+        assert_eq!(size(hwnd), (1366, 728));
+        let mut rect = RECT::default();
+        assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+        assert_eq!((rect.left, rect.top), (-1366, 40));
+        assert_ne!(DestroyWindow(hwnd), 0);
+        assert_ne!(UnregisterClassW(class.lpszClassName, class.hInstance), 0);
+    }
+}
