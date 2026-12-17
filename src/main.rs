@@ -28,6 +28,7 @@ mod focus;
 mod github;
 mod gpu;
 mod heartbeat;
+mod history;
 mod icons;
 mod keep;
 mod last_run;
@@ -1038,6 +1039,9 @@ pub enum Message {
     /// Retry on the agent's last answer: its user message goes out again and
     /// the answer, by entry id, is set aside (#34).
     RetryAnswer(AgentId, u64),
+    /// Edit on the user's last message, by entry id: its words, quote and
+    /// images go back in the box (#18).
+    EditSent(AgentId, u64),
     /// A look at the cards' folders is done.
     Folders(Vec<(PathBuf, status::Seen)>),
     OpenSettings,
@@ -1489,6 +1493,8 @@ pub struct App {
     pub adding_images: usize,
     /// Words quoted for the next message, sent as `> ` lines before it.
     pub quote: Option<Quoted>,
+    /// Where Up and Down are in the history of the chat, and which chat (#18).
+    walk: Option<(DraftKey, history::Walk)>,
     /// Small pictures of the images sent in this run, by saved path.
     pub sent_thumbs: paste::Thumbs,
     /// Groups of steps in the chat that the user unfolded: the agent and
@@ -1777,6 +1783,7 @@ impl App {
             palette: Default::default(),
             images: Vec::new(),
             quote: None,
+            walk: None,
             adding_images: 0,
             sent_thumbs: Default::default(),
             steps_open: std::collections::HashSet::new(),
@@ -1907,7 +1914,8 @@ impl App {
         // its Remove card question), `--solo` one board,
         // `--plan` the Plan page.
         // `--retry` shows Retry on the orchestrator's last answer (#34).
-        if demo && std::env::args().any(|arg| arg == "--retry") {
+        // `--edit` shows Edit on the user's last message (#18), in the same chat.
+        if demo && std::env::args().any(|arg| arg == "--retry" || arg == "--edit") {
             demo::retried(&mut app.state.projects[0]);
         }
         // `--ask` opens the chat of a worker with an open question.
@@ -3826,6 +3834,12 @@ impl App {
         Some((self.project()?.key, self.selected?, self.open_thread()))
     }
 
+    /// Where Up and Down are in the history of the chat on screen.
+    pub fn walk_here(&self) -> Option<&history::Walk> {
+        let (key, walk) = self.walk.as_ref()?;
+        (Some(key) == self.draft_key().as_ref()).then_some(walk)
+    }
+
     /// The quoted words, only while the chat they were made in is open.
     pub fn quote_here(&self) -> Option<&str> {
         let quoted = self.quote.as_ref()?;
@@ -3939,6 +3953,7 @@ impl App {
                     | Message::RemoveImage(_)
                     | Message::QuoteWords(_)
                     | Message::RemoveQuote
+                    | Message::EditSent(..)
                     | Message::QuoteReply
                     | Message::OpenImage(_)
                     | Message::ToggleSteps(..)
@@ -4022,7 +4037,8 @@ impl App {
                     // `--ended` holds the demo still, then ends its cards after a
                     // moment, so only their way to the done column moves.
                     if demo::still()
-                        || std::env::args().any(|arg| arg == "--archived" || arg == "--retry")
+                        || std::env::args()
+                            .any(|arg| arg == "--archived" || arg == "--retry" || arg == "--edit")
                     {
                         // Keep empty projects empty and the sample archive intact.
                         // The animated demo removes merged cards after three seconds.
@@ -5584,17 +5600,21 @@ impl App {
                 Task::none()
             }
             Message::Recall(older) => {
-                let words = self
+                let step = self
                     .state
                     .current
                     .and_then(|index| self.state.projects.get(index))
                     .zip(self.selected)
                     .and_then(|(project, id)| project.agent(id))
-                    .and_then(|agent| ui::chat::recall(agent, &self.input, older));
-                match words {
-                    Some(words) => self.update(Message::Input(words)),
-                    None => Task::none(),
-                }
+                    .and_then(|agent| ui::chat::recall(self, agent, older));
+                let Some((words, walk)) = step else {
+                    return Task::none();
+                };
+                let key = self.draft_key();
+                let task = self.update(Message::Input(words));
+                // Input is not typing: the walk goes on from what it gave.
+                self.walk = key.zip(walk);
+                task
             }
             Message::PasteKey => {
                 // Reading a big screenshot and saving its PNG takes a while:
@@ -5730,6 +5750,7 @@ impl App {
             Message::Choose(id, question, button) => self.choose(id, question, button),
             Message::Retry(id) => self.retry(id),
             Message::RetryAnswer(id, answer) => self.retry_answer(id, answer),
+            Message::EditSent(id, entry) => self.edit_sent(id, entry),
             Message::Folders(seen) => self.on_folders(seen),
             Message::Stop(id) => {
                 let Some(pi) = self.state.current else {
@@ -6903,7 +6924,7 @@ impl App {
             }
             HeldAct::Edit => {
                 if !self.input.trim().is_empty() || !self.images.is_empty() {
-                    self.notice = Some("Send or clear what you typed first.".to_owned());
+                    self.notice = Some(words::EDIT_BOX_BUSY.to_owned());
                     return Task::none();
                 }
                 match agent.unhold(held) {
@@ -6916,7 +6937,7 @@ impl App {
                             .filter_map(|path| paste::load_saved(path, folder.as_deref()?))
                             .collect();
                         if self.images.len() < card.images.len() {
-                            self.notice = Some("Some images could not be found again.".to_owned());
+                            self.notice = Some(words::EDIT_IMAGES_GONE.to_owned());
                         }
                         let task = self.update(Message::Input(card.text));
                         self.save();
@@ -7343,6 +7364,66 @@ impl App {
             self.tell_card(id, open);
         }
         self.answer_in(id, &text, in_chief.then_some(open))
+    }
+
+    /// Edit on the user's last message: its words, quote and images go back
+    /// in the box to change and send again. The message stays in the chat and
+    /// no answer is touched (Retry on the answer still works). Only for the
+    /// message the chat shows as the user's last (a stale click does
+    /// nothing), and only with a free box, so nothing typed is lost.
+    fn edit_sent(&mut self, id: AgentId, entry: u64) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let open = self.open_thread();
+        let project = &self.state.projects[pi];
+        let Some(agent) = project.agent(id).filter(|_| self.selected == Some(id)) else {
+            return Task::none();
+        };
+        let thread = (agent.role == model::Role::Chief).then_some(open);
+        if history::last(project, agent, thread) != Some(entry) {
+            return Task::none();
+        }
+        let Some(sent) = agent.transcript.iter().find(|e| e.id == entry) else {
+            return Task::none();
+        };
+        let parts = history::parts(&sent.text);
+        let words = parts.words.to_owned();
+        let quote = parts.quote;
+        let paths: Vec<PathBuf> = parts.images.iter().map(PathBuf::from).collect();
+        if !self.input.trim().is_empty() || !self.images.is_empty() || self.quote_here().is_some() {
+            self.notice = Some(words::EDIT_BOX_BUSY.to_owned());
+            return Task::none();
+        }
+        // The images come back from their saved files, as for a held message,
+        // but as copies: the files still belong to the message in the chat, so
+        // taking an image out of the box must not delete them. Sending saves
+        // them again.
+        let folder = store::folder().map(|folder| folder.join("images"));
+        self.images = paths
+            .iter()
+            .filter_map(|path| paste::load_saved(path, folder.as_deref()?))
+            .map(|mut image| {
+                image.saved = None;
+                image
+            })
+            .collect();
+        if self.images.len() < paths.len() {
+            self.notice = Some(words::EDIT_IMAGES_GONE.to_owned());
+        }
+        // A message without a quote leaves a quote waiting in another chat.
+        if let Some((words, here)) = quote.zip(self.here()) {
+            self.quote = Some(Quoted {
+                project: here.0,
+                agent: here.1,
+                thread: here.2,
+                words,
+                reply: None,
+            });
+        }
+        let input = self.update(Message::Input(words));
+        self.walk = None;
+        Task::batch([focus::composer(), input])
     }
 
     /// Tries again: makes the worker's folder if that failed, otherwise asks

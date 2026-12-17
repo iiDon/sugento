@@ -5437,6 +5437,195 @@ fn a_removed_quote_is_not_sent() {
     assert!(!prompt.contains("> Done."), "no quote: {prompt}");
 }
 
+/// Up and Down put the chat's own earlier messages in the box, words only:
+/// each thread of the orchestrator has its own history (#18).
+#[test]
+fn up_and_down_walk_the_history_of_each_chat() {
+    let (mut app, chief, _) = retry_app();
+    let card = app.state.projects[0].cards[0].id;
+    let thread = model::Thread::Card(card);
+    {
+        let agent = app.state.projects[0].agent_mut(chief).unwrap();
+        agent.push(model::Who::User, "about the card");
+        agent.transcript.last_mut().unwrap().thread = thread;
+    }
+    let recall = |app: &mut App, older| {
+        let _ = app.update(Message::Recall(older));
+        app.input.clone()
+    };
+    // General: the quote of the second message is not brought back.
+    assert_eq!(recall(&mut app, true), "And then?");
+    assert_eq!(recall(&mut app, true), "Plan the login page");
+    assert_eq!(recall(&mut app, true), "Plan the login page");
+    assert_eq!(recall(&mut app, false), "And then?");
+    assert_eq!(recall(&mut app, false), "");
+    assert_eq!(recall(&mut app, false), "");
+    // The card's thread has a history of its own.
+    let _ = app.update(Message::OpenThread(thread));
+    assert_eq!(recall(&mut app, true), "about the card");
+    assert_eq!(recall(&mut app, true), "about the card");
+    assert_eq!(recall(&mut app, false), "");
+}
+
+/// A blank box is the draft: Down past the newest message brings it back.
+#[test]
+fn down_past_the_newest_message_brings_the_draft_back() {
+    let (mut app, _, _) = retry_app();
+    let _ = app.update(Message::Input("   ".into()));
+    for _ in 0..2 {
+        let _ = app.update(Message::Recall(true));
+    }
+    assert_eq!(app.input, "Plan the login page");
+    for _ in 0..2 {
+        let _ = app.update(Message::Recall(false));
+    }
+    assert_eq!(app.input, "   ");
+}
+
+/// With words in the box Up and Down are the editor's: the caret moves.
+#[test]
+fn up_with_words_in_the_box_does_nothing_special() {
+    let (mut app, chief, _) = retry_app();
+    for words in ["half typed\nsecond line", "مرحبا\nسطر ثان"] {
+        let _ = app.update(Message::Input(words.into()));
+        for older in [true, false] {
+            let agent = app.state.projects[0].agent(chief).unwrap();
+            assert!(crate::ui::chat::recall(&app, agent, older).is_none());
+            let _ = app.update(Message::Recall(older));
+            assert_eq!(app.input, words);
+        }
+    }
+}
+
+/// A box of blank lines (Shift+Enter in an empty box) keeps Up and Down for
+/// its caret: the history is not brought back over them.
+#[test]
+fn up_in_a_box_of_blank_lines_moves_the_caret() {
+    use iced::widget::text_editor::{Action, Edit};
+    let (mut app, chief, _) = retry_app();
+    for _ in 0..2 {
+        let _ = app.update(Message::Edit(Action::Edit(Edit::Enter)));
+    }
+    assert!(app.input.is_empty() && app.editor.line_count() == 3);
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert!(crate::ui::chat::recall(&app, agent, true).is_none());
+    let _ = app.update(Message::Recall(true));
+    assert_eq!(app.editor.line_count(), 3);
+}
+
+/// Edit is in the bar of the user's last message only, and a press asks to
+/// put that message back in the box.
+#[test]
+fn edit_shows_only_on_the_users_last_message() {
+    let (mut app, chief, _) = retry_app();
+    let id = chief_of(&app, chief).transcript[2].id;
+    let edit = where_is(&app, crate::words::EDIT_MESSAGE);
+    assert_eq!(edit.len(), 1, "one Edit: {edit:?}");
+    // Over the answer's Retry: the message comes first.
+    let retry = where_is(&app, crate::words::RETRY_ANSWER);
+    assert!(
+        retry.len() == 1 && edit[0].y < retry[0].y,
+        "{edit:?} {retry:?}"
+    );
+    let mut screen = chat_screen(&app);
+    click_nth(&mut screen, crate::words::EDIT_MESSAGE, 0);
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [Message::EditSent(a, e)] if (*a, *e) == (chief, id)),
+        "{messages:?}"
+    );
+    // A newer message takes it from the older one.
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.push(model::Who::User, "Thanks");
+    let newest = agent.transcript.last().unwrap().id;
+    app.sync_texts();
+    let edit = where_is(&app, crate::words::EDIT_MESSAGE);
+    assert_eq!(edit.len(), 1);
+    let mut screen = chat_screen(&app);
+    click_nth(&mut screen, crate::words::EDIT_MESSAGE, 0);
+    let messages: Vec<Message> = screen.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [Message::EditSent(_, e)] if *e == newest),
+        "{messages:?}"
+    );
+}
+
+/// Edit puts the words and the quote back in the box; the message stays in
+/// the chat, and so does everything else.
+#[test]
+fn edit_restores_the_words_and_the_quote_and_keeps_the_original() {
+    let (mut app, chief, last) = retry_app();
+    let before = chief_of(&app, chief).transcript.len();
+    let (first, second) = {
+        let transcript = &chief_of(&app, chief).transcript;
+        (transcript[0].id, transcript[2].id)
+    };
+    // An older message is not the last one: nothing happens.
+    let _ = app.update(Message::EditSent(chief, first));
+    assert!(app.input.is_empty() && app.quote_here().is_none());
+    let _ = app.update(Message::EditSent(chief, second));
+    assert_eq!(app.input, "And then?");
+    assert_eq!(app.quote_here(), Some("First the form."));
+    assert_eq!(chief_of(&app, chief).transcript.len(), before);
+    assert_eq!(
+        chief_of(&app, chief).transcript[2].text,
+        crate::quote::with_quote("And then?", "First the form.")
+    );
+    // Words being written are never replaced.
+    let _ = app.update(Message::Input("my own words".into()));
+    let _ = app.update(Message::EditSent(chief, second));
+    assert_eq!(app.input, "my own words");
+    assert_eq!(app.notice.as_deref(), Some(crate::words::EDIT_BOX_BUSY));
+    // Retry works beside it and leaves the box alone.
+    let _ = app.update(Message::Input("And then?".into()));
+    assert_eq!(where_is(&app, crate::words::RETRY_ANSWER).len(), 1);
+    let _ = app.update(Message::RetryAnswer(chief, last));
+    assert_eq!(app.input, "And then?");
+    assert_eq!(app.quote_here(), Some("First the form."));
+}
+
+/// The edited message is sent as a new one, after the original; Retry
+/// moves on with the newest message.
+#[test]
+fn an_edited_message_is_sent_as_a_new_one() {
+    let (mut app, chief, _) = retry_app();
+    let second = chief_of(&app, chief).transcript[2].id;
+    let _ = app.update(Message::EditSent(chief, second));
+    let _ = app.update(Message::Input("And then, in detail?".into()));
+    let _ = app.update(Message::Send);
+    let agent = chief_of(&app, chief);
+    let sent: Vec<&str> = agent
+        .transcript
+        .iter()
+        .filter(|e| e.who == model::Who::User)
+        .map(|e| e.text.as_str())
+        .collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[2], "> First the form.\n\nAnd then, in detail?");
+    assert!(agent.transcript.iter().all(|e| !e.replaced));
+    // Edit is on the new message now; the old answer has no Retry.
+    app.sync_texts();
+    assert_eq!(where_is(&app, crate::words::EDIT_MESSAGE).len(), 1);
+    assert!(where_is(&app, crate::words::RETRY_ANSWER).is_empty());
+}
+
+/// Arabic words and an Arabic quote come back as they were sent.
+#[test]
+fn edit_restores_arabic_words_and_quote() {
+    let (mut app, chief, _) = retry_app();
+    let sent = crate::quote::with_quote("نعم، أكمل من فضلك", "مرحبا بالعالم\nسطر ثان");
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.push(model::Who::User, sent);
+    let id = agent.transcript.last().unwrap().id;
+    let _ = app.update(Message::EditSent(chief, id));
+    assert_eq!(app.input, "نعم، أكمل من فضلك");
+    assert_eq!(app.quote_here(), Some("مرحبا بالعالم\nسطر ثان"));
+    // And Up brings back the words alone.
+    let _ = app.update(Message::Input(String::new()));
+    let _ = app.update(Message::Recall(true));
+    assert_eq!(app.input, "نعم، أكمل من فضلك");
+}
+
 /// The orchestrator's chat with two answered messages; the second asked
 /// with a quote. Gives the app, the chief and its last answer's id.
 fn retry_app() -> (App, u64, u64) {

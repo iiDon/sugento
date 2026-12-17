@@ -1066,6 +1066,8 @@ pub fn log<'a>(
     // agent works.
     let thread = (agent.role == Role::Chief).then(|| app.open_thread());
     let retry_on = crate::retry::target(project, agent, thread).map(|target| target.answer);
+    // Edit goes on the user's last message in the chat on screen.
+    let edit_on = crate::history::last(project, agent, thread);
     let retry = |entry: &Entry| match retry_on {
         Some(answer) if answer == entry.id && crate::retry::busy(agent) => Retry::Busy,
         Some(answer) if answer == entry.id => Retry::Ready(Message::RetryAnswer(agent.id, answer)),
@@ -1178,6 +1180,10 @@ pub fn log<'a>(
                         .entry
                         .filter(|_| !sent)
                         .map_or(Retry::None, |entry| retry(entry)),
+                    edit: said
+                        .entry
+                        .filter(|entry| !sent && Some(entry.id) == edit_on)
+                        .map(|entry| Message::EditSent(agent.id, entry.id)),
                     earlier,
                 };
                 let mine = sent || said.sender == Party::Agent(&agent.name);

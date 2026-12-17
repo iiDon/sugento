@@ -2,7 +2,8 @@
 //! words being written, and Stop and Send.
 //!
 //! Enter sends (while the agent works, that steers it), Shift+Enter starts a
-//! new line, Up and Down bring back what was said before, Escape twice stops.
+//! new line, Up and Down bring back what was said before in this chat (see
+//! `history`), Escape twice stops.
 //! Ctrl+R quotes the agent's last reply (again: the one before), and
 //! Backspace in an empty box takes the quote out.
 
@@ -12,8 +13,9 @@ use iced::widget::text_editor::{Binding, Content, KeyPress};
 use iced::widget::{Row, center, column, container, image, row, space, text};
 use iced::{Center, Color, Fill};
 
+use crate::history::{self, Walk};
 use crate::icons::{Icon, icon};
-use crate::model::{Agent, Role, Who};
+use crate::model::{Agent, Role};
 use crate::paste::{self, PastedImage};
 use crate::question;
 use crate::style::{BG, CARD, LINE, MUTED, ORANGE, RED, SMALL, TEXT, VIOLET, ghost, panel, solid};
@@ -22,32 +24,20 @@ use crate::ui::{El, labeled};
 use crate::words;
 use crate::{App, HeldAct, Message};
 
-/// What the user said to this agent, the newest first, each only once.
-fn said(agent: &Agent) -> Vec<&str> {
-    let mut said: Vec<&str> = Vec::new();
-    for entry in agent.transcript.iter().rev() {
-        if entry.who == Who::User && !said.contains(&entry.text.as_str()) {
-            said.push(&entry.text);
-        }
+/// What Up (`older`) or Down puts in the box of the chat on screen, and the
+/// walk after it. `None` leaves the box alone (see `history::step`).
+pub fn recall(app: &App, agent: &Agent, older: bool) -> Option<(String, Option<Walk>)> {
+    // A box of blank lines is not empty: Up and Down move between its lines.
+    // (`input` drops trailing newlines, so ask the editor.)
+    if app.input.trim().is_empty() && app.editor.line_count() > 1 {
+        return None;
     }
-    said
-}
-
-/// The words for the box after Up (`older`) or Down, when `now` is in it.
-/// `None` leaves the box alone: only an empty box, or one that holds an older
-/// message as it was, is replaced.
-pub fn recall(agent: &Agent, now: &str, older: bool) -> Option<String> {
-    let said = said(agent);
-    let at = said.iter().position(|&words| words == now);
-    let next = match (at, older) {
-        (None, true) if now.is_empty() => Some(0),
-        (Some(at), true) => Some(at + 1),
-        (Some(0), false) => return Some(String::new()),
-        (Some(at), false) => Some(at - 1),
-        (None, _) => None,
-    };
-    next.and_then(|at| said.get(at))
-        .map(|&words| words.to_owned())
+    let project = app.project()?;
+    // The orchestrator has a history for each thread.
+    let thread = (agent.role == Role::Chief).then(|| app.open_thread());
+    let said = history::said(project, agent, thread);
+    let walk = app.walk_here();
+    history::step(&said, walk, &app.input, older)
 }
 
 /// Whether the cursor is where Up or Down has no line left to go to, or at the
@@ -338,7 +328,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         .on_action(Message::Edit)
         .key_binding(move |press| {
             keys(press, agent.busy, hint_ghost, unquote, |older| {
-                at_edge(&app.editor, older) && recall(agent, &app.input, older).is_some()
+                at_edge(&app.editor, older) && recall(app, agent, older).is_some()
             })
         })
         .padding(sp::S4)
@@ -445,7 +435,6 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ModelSpec;
     use iced::keyboard::Modifiers;
     use iced::keyboard::key::{Code, Physical};
     use iced::widget::text_editor::Status;
@@ -600,30 +589,6 @@ mod tests {
             Some(Binding::Custom(Message::Recall(true)))
         ));
         assert!(matches!(pressed(up()), Some(Binding::Move(_))));
-    }
-
-    #[test]
-    fn up_and_down_walk_what_the_user_said() {
-        let spec = ModelSpec::parse("claude:haiku").unwrap();
-        let mut agent = Agent::new(1, "chief".into(), Role::Chief, spec, Default::default());
-        assert_eq!(recall(&agent, "", true), None);
-        for (who, words) in [
-            (Who::User, "first"),
-            (Who::Agent, "reply"),
-            (Who::User, "second"),
-            (Who::User, "first"),
-        ] {
-            agent.push(who, words);
-        }
-        let step = |now: &str, older| recall(&agent, now, older);
-        assert_eq!(step("", true).as_deref(), Some("first"));
-        assert_eq!(step("first", true).as_deref(), Some("second"));
-        // The oldest stays, and what was typed is never thrown away.
-        assert_eq!(step("second", true), None);
-        assert_eq!(step("half typed", true), None);
-        assert_eq!(step("second", false).as_deref(), Some("first"));
-        assert_eq!(step("first", false).as_deref(), Some(""));
-        assert_eq!(step("", false), None);
     }
 
     #[test]
