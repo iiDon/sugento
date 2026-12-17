@@ -296,12 +296,17 @@ mod tests {
 
     #[test]
     fn the_openai_file_is_the_published_white_blossom_whole() {
-        let file = include_str!("../assets/brands/openai-blossom-white.svg");
-        // The full 716 square: the clear space OpenAI builds in is kept.
-        assert!(file.starts_with(r#"<svg width="716" height="716" viewBox="0 0 716 716""#));
-        // One path, in the white it was published in: not recoloured.
-        assert_eq!(file.matches("<path").count(), 1);
-        assert!(file.contains(r#"fill="white""#));
+        use sha2::{Digest, Sha256};
+
+        let file = include_bytes!("../assets/brands/openai-blossom-white.svg");
+        let hash: String = Sha256::digest(file)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hash,
+            "01d158767c4eec0e47bd617e67759c33da0accd1438be1a8d29dfdb99ce87285"
+        );
     }
 
     #[test]
