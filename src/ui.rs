@@ -157,6 +157,8 @@ pub fn view(app: &App) -> El<'_> {
     // board keeps its place when a popup opens or closes.
     let top = if app.help {
         Some(crate::shortcuts::view())
+    } else if app.palette.open {
+        Some(crate::palette::view(app))
     } else {
         popup.or(manage)
     };
@@ -5735,6 +5737,33 @@ fn section<'a>(title: &'a str) -> El<'a> {
     text(title).size(SMALL).font(semibold()).color(MUTED).into()
 }
 
+/// The pages of the settings: icon, name and what is on it. The command
+/// palette lists them too.
+pub(crate) const SETTINGS_PAGES: [(Icon, &str, &str); 6] = [
+    (
+        Icon::Folder,
+        "Project",
+        "Name, repos and how many workers each repo may run.",
+    ),
+    (
+        Icon::Cpu,
+        "Team",
+        "Which models plan and which do the tasks.",
+    ),
+    (Icon::Grid, "Board", "The columns of your boards."),
+    (
+        Icon::CheckCircle,
+        "Permissions",
+        "What agents may do on your computer.",
+    ),
+    (Icon::Settings, "App", "How Sugento itself looks."),
+    (
+        Icon::Clock,
+        "Speed",
+        "Time and tokens of each task, from start to merged.",
+    ),
+];
+
 fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project) -> El<'a> {
     let header = bar(row![
         icon_button(Icon::Back, Message::CloseSettings),
@@ -6079,33 +6108,9 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     );
 
     // One page at a time; the list on the left moves between them.
-    const PAGES: [(Icon, &str, &str); 6] = [
-        (
-            Icon::Folder,
-            "Project",
-            "Name, repos and how many workers each repo may run.",
-        ),
-        (
-            Icon::Cpu,
-            "Team",
-            "Which models plan and which do the tasks.",
-        ),
-        (Icon::Grid, "Board", "The columns of your boards."),
-        (
-            Icon::CheckCircle,
-            "Permissions",
-            "What agents may do on your computer.",
-        ),
-        (Icon::Settings, "App", "How Sugento itself looks."),
-        (
-            Icon::Clock,
-            "Speed",
-            "Time and tokens of each task, from start to merged.",
-        ),
-    ];
-    let page = settings.page.min(PAGES.len() - 1);
+    let page = settings.page.min(SETTINGS_PAGES.len() - 1);
     let mut nav = Column::new().spacing(sp::S4).width(SETTINGS_NAV_W);
-    for (index, (mark, name, _)) in PAGES.iter().enumerate() {
+    for (index, (mark, name, _)) in SETTINGS_PAGES.iter().enumerate() {
         let on = index == page;
         nav = nav.push(
             button(labeled(*mark, name, if on { VIOLET } else { MUTED }))
@@ -6348,8 +6353,12 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
     };
     let mut content = column![
         column![
-            text(PAGES[page].1).size(text_size::PAGE).font(bold()),
-            text(PAGES[page].2).size(text_size::BODY).color(MUTED)
+            text(SETTINGS_PAGES[page].1)
+                .size(text_size::PAGE)
+                .font(bold()),
+            text(SETTINGS_PAGES[page].2)
+                .size(text_size::BODY)
+                .color(MUTED)
         ]
         .spacing(sp::S6),
     ]

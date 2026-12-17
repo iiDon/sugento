@@ -1,7 +1,8 @@
 //! Keyboard shortcuts and the list that shows them. A shortcut is Ctrl on
 //! Windows and Linux, Cmd on a Mac, plus one key. None of them is a key a
 //! text box uses, and none fires while a text box has the keyboard or while a
-//! popup is open.
+//! popup is open, except the command palette (Ctrl+K) and the jump to the
+//! next thing that needs you (Ctrl+J): those work from anywhere.
 
 use iced::advanced::layout::{Layout, Limits, Node};
 use iced::advanced::widget::{Operation, Tree, operation, tree};
@@ -21,6 +22,10 @@ pub enum Shortcut {
     Boards,
     Plan,
     Help,
+    /// Open or close the command palette.
+    Palette,
+    /// Go to the next thing that needs the user.
+    Next,
 }
 
 impl Shortcut {
@@ -52,6 +57,8 @@ impl Shortcut {
             (None, Physical::Code(Code::Digit1)) => "1".to_owned(),
             (None, Physical::Code(Code::Digit2)) => "2".to_owned(),
             (None, Physical::Code(Code::Slash)) => "/".to_owned(),
+            (None, Physical::Code(Code::KeyK)) => "k".to_owned(),
+            (None, Physical::Code(Code::KeyJ)) => "j".to_owned(),
             _ => return None,
         };
         match place.as_str() {
@@ -60,12 +67,21 @@ impl Shortcut {
             "1" => Some(Self::Boards),
             "2" => Some(Self::Plan),
             "/" => Some(Self::Help),
+            "k" => Some(Self::Palette),
+            "j" => Some(Self::Next),
             _ => None,
         }
     }
+
+    /// Works while a text box has the keyboard and over a popup: the chat
+    /// box usually has the keyboard, and neither key is one it uses.
+    pub fn anywhere(self) -> bool {
+        matches!(self, Self::Palette | Self::Next)
+    }
 }
 
-fn modifier() -> &'static str {
+/// Ctrl, or Cmd on a Mac.
+pub(crate) fn modifier() -> &'static str {
     if cfg!(target_os = "macos") {
         "Cmd"
     } else {
@@ -77,6 +93,11 @@ fn modifier() -> &'static str {
 pub fn list() -> Vec<(String, &'static str)> {
     let m = modifier();
     vec![
+        (
+            format!("{m}+K"),
+            "Find a project, task, team lead or action",
+        ),
+        (format!("{m}+J"), "Go to the next thing that needs you"),
         (format!("{m}+N"), "New project"),
         (format!("{m}+,"), "Open or close the settings"),
         (format!("{m}+1"), "Show the boards"),
@@ -276,15 +297,21 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Listen<'_> {
             return;
         };
         // The list may always be closed again; the rest wait for the popup.
-        if shell.is_event_captured() || (self.blocked && shortcut != Shortcut::Help) {
+        let anywhere = shortcut.anywhere();
+        if shell.is_event_captured() || (self.blocked && shortcut != Shortcut::Help && !anywhere) {
             return;
         }
-        let mut typing = Typing::default();
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut typing);
-        if typing.found {
-            return;
+        if !anywhere {
+            let mut typing = Typing::default();
+            self.child.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut typing,
+            );
+            if typing.found {
+                return;
+            }
         }
         shell.publish(Message::Shortcut(shortcut));
         shell.capture_event();

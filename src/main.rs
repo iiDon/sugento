@@ -36,6 +36,7 @@ mod mcp;
 mod metrics;
 mod model;
 mod outbox;
+mod palette;
 mod paste;
 #[cfg(test)]
 mod perf_tests;
@@ -936,6 +937,8 @@ pub enum Message {
     Escape,
     /// A keyboard shortcut (Ctrl, or Cmd on a Mac, and a key).
     Shortcut(shortcuts::Shortcut),
+    /// Something in the command palette (Ctrl+K).
+    Palette(palette::Msg),
     /// Show or hide the list of shortcuts.
     Help,
     /// Tab (or Shift+Tab, `true`) moves the keyboard focus on.
@@ -1193,6 +1196,8 @@ pub struct App {
     escaped: Option<(AgentId, Instant)>,
     /// The list of keyboard shortcuts is open.
     help: bool,
+    /// The command palette (Ctrl+K), and where Ctrl+J went last.
+    pub palette: palette::Palette,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
     /// Words quoted for the next message, sent as `> ` lines before it.
@@ -1450,6 +1455,7 @@ impl App {
             active_saved: model::now(),
             escaped: None,
             help: false,
+            palette: Default::default(),
             images: Vec::new(),
             quote: None,
             sent_thumbs: Default::default(),
@@ -1677,6 +1683,15 @@ impl App {
         if demo && std::env::args().any(|arg| arg == "--settings") {
             let _ = app.update(Message::OpenSettings);
         }
+        // `--jump` presses Ctrl+J once; `--palette <words>` opens the command
+        // palette with the words typed in it.
+        if demo && std::env::args().any(|arg| arg == "--jump") {
+            let _ = app.update(Message::Shortcut(shortcuts::Shortcut::Next));
+        }
+        if demo && let Some(words) = argument("--palette") {
+            let _ = app.update(Message::Shortcut(shortcuts::Shortcut::Palette));
+            let _ = app.update(Message::Palette(palette::Msg::Query(words)));
+        }
         // Start-up options for scripts:
         //   --new-project <repo folder>   make a project from one repo
         //   --say "<text>"                send a first message to the orchestrator
@@ -1899,11 +1914,17 @@ impl App {
         } else {
             Subscription::none()
         };
+        let palette = if self.palette.open {
+            palette::keys()
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             iced::time::every(self.tick_interval()).map(|_| Message::Tick),
             iced::window::close_requests().map(|_| Message::Quit),
             escape,
             frames,
+            palette,
         ])
     }
 
@@ -3117,6 +3138,7 @@ impl App {
                     | Message::SelectRepo(_, _)
                     | Message::Escape
                     | Message::Shortcut(_)
+                    | Message::Palette(_)
                     | Message::Help
                     | Message::Tab(_)
             )
@@ -3762,14 +3784,28 @@ impl App {
                 self.help = !self.help;
                 Task::none()
             }
+            Message::Palette(msg) => self.palette_update(msg),
             Message::Shortcut(shortcut) => {
                 use shortcuts::Shortcut;
                 if shortcut == Shortcut::Help {
                     return self.update(Message::Help);
                 }
+                // The palette and Ctrl+J work over a card or team popup (they
+                // replace it), but never throw typed work away.
+                if shortcut.anywhere() && !self.help && !self.unsaved() {
+                    return match shortcut {
+                        Shortcut::Palette => self.toggle_palette(),
+                        _ => self.next_needing(),
+                    };
+                }
                 // Under a popup nothing else answers, and typed work is never
                 // thrown away by a key.
-                if self.help || self.popup.is_some() || self.agent_popup.is_some() || self.unsaved()
+                if self.help
+                    || self.palette.open
+                    || self.popup.is_some()
+                    || self.agent_popup.is_some()
+                    || self.unsaved()
+                    || shortcut.anywhere()
                 {
                     return Task::none();
                 }
@@ -3790,12 +3826,14 @@ impl App {
                         };
                         self.update(Message::ShowPage(page))
                     }
-                    Shortcut::Help => Task::none(),
+                    Shortcut::Help | Shortcut::Palette | Shortcut::Next => Task::none(),
                 }
             }
             Message::Escape => {
                 if self.help {
                     self.help = false;
+                } else if self.palette.open {
+                    return self.palette_update(palette::Msg::Close);
                 } else if self.agent_popup.is_some() {
                     self.agent_popup = None;
                 } else if self.popup.is_some() {

@@ -6548,3 +6548,174 @@ fn the_demo_screens_use_plain_words() {
     assert_eq!(label, format!("{working} working"));
     assert!(mood == crate::map::Mood::Busy);
 }
+
+// ---- The command palette and Ctrl+J (#464) ----
+
+#[test]
+fn ctrl_k_and_ctrl_j_work_while_typing_and_over_a_popup() {
+    use crate::shortcuts::Shortcut as S;
+    let mut app = demo_app();
+    let lead = app.state.projects[0].agents[1].id;
+    app.selected = Some(lead);
+    // In the chat box, where the keyboard usually is.
+    let mut keys = Keys::new(app.view());
+    keys.tab(true);
+    keys.command_char("k");
+    keys.command_char("j");
+    assert!(
+        matches!(
+            keys.messages.as_slice(),
+            [Message::Shortcut(S::Palette), Message::Shortcut(S::Next)]
+        ),
+        "{:?}",
+        keys.messages
+    );
+    drop(keys);
+    let card = app.state.projects[0].cards[0].id;
+    let _ = app.update(Message::OpenCard(card));
+    let sent = shortcut_of(&app, |k| k.command_char("k"));
+    assert!(matches!(sent.as_slice(), [Message::Shortcut(S::Palette)]));
+    // Ctrl+K over the popup closes it and opens the palette.
+    let _ = app.update(Message::Shortcut(S::Palette));
+    assert!(app.palette.open && app.popup.is_none());
+    // Ctrl+K again, or Esc, closes it.
+    let _ = app.update(Message::Shortcut(S::Palette));
+    assert!(!app.palette.open);
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Escape);
+    assert!(!app.palette.open);
+}
+
+/// The title of the task whose popup is open.
+fn open_title(app: &App) -> &str {
+    let id = app.popup.map(|(id, _)| id).expect("a task popup");
+    let card = app.state.projects[app.state.current.unwrap()]
+        .cards
+        .iter()
+        .find(|c| c.id == id);
+    card.map_or("", |c| c.title.as_str())
+}
+
+#[test]
+fn the_palette_finds_gift_and_enter_opens_it() {
+    use crate::palette::Msg;
+    use crate::shortcuts::Shortcut as S;
+    let mut app = demo_app();
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Palette(Msg::Query("gift".into())));
+    let _ = app.update(Message::Palette(Msg::Run(None)));
+    assert!(!app.palette.open);
+    let gift = app.popup.map(|(id, _)| id).expect("a task opened");
+    assert_eq!(open_title(&app), "Choose the gift card amounts");
+    // By number too, and an action runs its own message.
+    let _ = app.update(Message::ClosePopup);
+    let number = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.id == gift)
+        .and_then(|c| c.issue)
+        .unwrap();
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Palette(Msg::Query(format!("#{number}"))));
+    let _ = app.update(Message::Palette(Msg::Run(None)));
+    assert_eq!(app.popup.map(|(id, _)| id), Some(gift));
+    let _ = app.update(Message::ClosePopup);
+    let map = app.state.show_map;
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Palette(Msg::Query("map".into())));
+    let _ = app.update(Message::Palette(Msg::Run(None)));
+    assert_eq!(app.state.show_map, !map);
+    // A settings page opens the settings at that page.
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Palette(Msg::Query("permissions".into())));
+    let _ = app.update(Message::Palette(Msg::Run(None)));
+    assert_eq!(app.settings.as_ref().map(|s| s.page), Some(3));
+}
+
+#[test]
+fn the_open_palette_draws_and_a_click_opens_a_result() {
+    use crate::palette::Msg;
+    use crate::shortcuts::Shortcut as S;
+    let mut app = demo_app();
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Palette(Msg::Query("gift".into())));
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1024.0, 768.0),
+        app.view(),
+    );
+    assert!(screen.find("to move").is_ok());
+    assert!(screen.find("Open task").is_ok());
+    drop(screen);
+    // The task that needs the user is first; its line says what to do.
+    let _ = interact_units(&mut app, |screen| {
+        screen
+            .click("Your call \u{b7} Choose an option in chat")
+            .expect("the gift card row");
+    });
+    assert!(!app.palette.open);
+    assert_eq!(open_title(&app), "Choose the gift card amounts");
+    // Nothing found says so.
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Palette(Msg::Query("qqqqzzz".into())));
+    let mut screen = Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1024.0, 768.0),
+        app.view(),
+    );
+    assert!(screen.find("0 results").is_ok());
+}
+
+#[test]
+fn ctrl_j_cycles_everything_that_needs_you_in_order() {
+    use crate::palette::Go;
+    use crate::shortcuts::Shortcut as S;
+    let mut app = demo_app();
+    let all = crate::palette::waiting(&app.state.projects);
+    // The same things the "needs you" numbers count.
+    let counted: usize = app
+        .state
+        .projects
+        .iter()
+        .map(|p| crate::status::needs_you_count(p, None))
+        .sum();
+    assert_eq!(all.len(), counted);
+    assert!(all.len() >= 2, "{all:?}");
+    let mut seen = Vec::new();
+    for _ in 0..=all.len() {
+        let _ = app.update(Message::Shortcut(S::Next));
+        let go = app.palette.jumped.expect("a jump");
+        match go {
+            Go::Card(key, card) => {
+                // A task in another project opens that project first.
+                assert_eq!(app.project().map(|p| p.key), Some(key));
+                assert_eq!(app.popup.map(|(id, _)| id), Some(card));
+            }
+            Go::Chat(_, agent, _) => {
+                assert_eq!(app.selected, Some(agent));
+                assert!(app.popup.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        seen.push(go);
+    }
+    // In order, then round again.
+    assert_eq!(seen[..all.len()], all[..]);
+    assert_eq!(seen[all.len()], all[0]);
+}
+
+#[test]
+fn ctrl_j_with_nothing_waiting_says_so_and_typed_work_stays() {
+    use crate::shortcuts::Shortcut as S;
+    let mut app = test_app();
+    let _ = app.update(Message::Shortcut(S::Next));
+    assert_eq!(app.notice.as_deref(), Some("Nothing needs you right now."));
+    // A half-typed project is never thrown away by either key.
+    let mut app = demo_app();
+    let _ = app.update(Message::NewProject);
+    let _ = app.update(Message::FormName("My shop".into()));
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Shortcut(S::Next));
+    assert!(!app.palette.open && app.popup.is_none());
+    assert_eq!(app.form.as_ref().map(|f| f.name.as_str()), Some("My shop"));
+}
