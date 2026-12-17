@@ -9969,3 +9969,16 @@ fn a_pasted_image_lands_in_the_chat_it_was_pasted_in() {
     let _ = app.update(Message::SelectAgent(worker));
     assert_eq!(app.images.len(), 1, "the worker's own image");
 }
+
+#[test]
+fn the_new_message_count_starts_again_in_another_thread() {
+    let mut app = scrolled_up_chat();
+    app.state.projects[0].agents[0].push(model::Who::Agent, "In General.");
+    let _ = crate::ui::chat::keep(&mut app);
+    assert_eq!(on_screen(&mut app, &crate::words::new_messages(1)), 1);
+    // A card's thread: what came in General is not new there.
+    let card = app.state.projects[0].cards[0].id;
+    let _ = app.update(Message::OpenThread(model::Thread::Card(card)));
+    let newest = app.state.projects[0].agents[0].last_entry;
+    assert!(app.chat_rows.away.is_none_or(|(_, since)| since == newest));
+}

@@ -3423,6 +3423,8 @@ impl App {
             // Entry ids belong to one chat. Never reuse a pending move in another.
             self.moving = None;
             self.chat_rows.texts.deselect();
+            // What "Jump to latest" counts starts again in the new list.
+            self.chat_rows.away = None;
         }
         // A deletion can put a different project at the very same index.
         // Drop both the cached rows and their expansion before the next draw.
