@@ -174,6 +174,23 @@ pub const QUOTE_HELP: &str =
 pub const YOU: &str = "You";
 pub const APP_NAME: &str = "Sugento";
 pub const MOVE_TO_CARD: &str = "Move to card…";
+
+/// The "Move to card…" picker: its title, search box, empty list and keys.
+pub const MOVE_TITLE: &str = "Move this message to a card";
+pub const MOVE_SEARCH: &str = "Find an open card by name or number";
+pub const MOVE_NONE: &str = "No open card matches. Try fewer letters.";
+pub const MOVE_KEYS_PICK: &str = "to pick";
+pub const MOVE_KEYS_MOVE: &str = "to move";
+pub const MOVE_KEYS_CANCEL: &str = "to cancel";
+pub const CANCEL: &str = "Cancel";
+
+/// How many open cards the "Move to card…" picker found.
+pub fn open_cards(count: usize) -> String {
+    match count {
+        1 => "1 open card".to_owned(),
+        n => format!("{n} open cards"),
+    }
+}
 pub const SHOW_MORE: &str = "Show more";
 pub const COPY: &str = "Copy";
 
@@ -242,8 +259,10 @@ pub const TALK_ABOUT_CARD: &str = "Talk about this card";
 /// A thread or card waits for the user's answer.
 pub const NEEDS_YOU: &str = "Needs you";
 pub const THREAD_GENERAL: &str = "General";
-pub const THREAD_MOVE: &str = "Move to:";
-pub const THREAD_CANCEL: &str = "Cancel";
+pub const KEY_UP: &str = "Up";
+pub const KEY_DOWN: &str = "Down";
+pub const KEY_ENTER: &str = "Enter";
+pub const KEY_ESC: &str = "Esc";
 
 /// A hover text with the keys that do the same: "Project settings (Ctrl+,)".
 pub fn with_keys(what: &str, keys: &str) -> String {

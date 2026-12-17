@@ -356,7 +356,7 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
 
 /// An issue number typed, with or without `#`, against an item's number:
 /// the same number first, then numbers that start with it.
-fn number_score(query: &str, number: Option<u64>) -> Option<i32> {
+pub(crate) fn number_score(query: &str, number: Option<u64>) -> Option<i32> {
     let digits = query.trim().trim_start_matches('#');
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -973,7 +973,7 @@ pub fn keys() -> iced::Subscription<Message> {
 // ---------------------------------------------------------------- drawing
 
 /// A key as it is printed on the keyboard.
-fn keycap<'a>(label: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+pub(crate) fn keycap<'a>(label: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     container(text(label).size(text_size::CAPTION).color(TEXT_2))
         .padding([sp::S2, sp::S6])
         .style(panel(CARD, LINE, radius::SM))
@@ -990,7 +990,7 @@ fn bare(theme: &Theme, status: text_input::Status) -> text_input::Style {
 }
 
 /// The title with the matched letters lit up.
-fn title<'a>(query: &str, words: &'a str) -> Element<'a, Message> {
+pub(crate) fn title<'a>(query: &str, words: &'a str) -> Element<'a, Message> {
     let mut spans: Vec<Span<'a, (), Font>> = Vec::new();
     let mut at = 0;
     for found in marks(query, words) {
