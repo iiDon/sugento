@@ -237,25 +237,21 @@ fn the_chat_chips_filter_the_rows() {
     app.selected = Some(lead);
     let filter = |app: &App| format!("{:?}", app.chat_rows.filter_of(lead));
     // The message bodies are not plain text to the simulator, but each
-    // message has a header line with one arrow ("You -> Team lead"): count
-    // those to know how many messages are drawn.
+    // message here has a header: "You" over the user's, and "-> receiver"
+    // in mail between agents. Count those to know how many are drawn.
     let drawn = |app: &mut App| {
-        let mut arrows = 0;
+        let mut heads = 0;
         interact_units(app, |screen| {
             let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
-                if matches!(
-                    c,
-                    Candidate::Text {
-                        content: "\u{2192}",
-                        ..
-                    }
-                ) {
-                    arrows += 1;
+                if let Candidate::Text { content, .. } = c
+                    && (content == "You" || content.starts_with("\u{2192} "))
+                {
+                    heads += 1;
                 }
                 None
             });
         });
-        arrows
+        heads
     };
     assert_eq!(filter(&app), "All");
     assert_eq!(drawn(&mut app), 3);
@@ -2626,6 +2622,39 @@ fn focus_ring_pictures() {
     // Shift+Tab from nothing goes to the last stop: the chat box.
     keys.tab(true);
     keys.save(&dir, "focus-3-chat");
+}
+
+/// The hover bar of a chat message is hidden at rest, but Tab still reaches
+/// its Quote and Copy, and Enter quotes. Walked back from the message box.
+#[test]
+fn the_chat_actions_are_reached_by_tab_and_pressed_with_enter() {
+    let mut app = demo_app();
+    let chief = &mut app.state.projects[0].agents[0];
+    chief.transcript.clear();
+    chief.push(model::Who::User, "Where are we?");
+    chief.push(model::Who::Agent, "**Release checklist** is ready.");
+    app.selected = Some(chief.id);
+    let mut keys = Keys::new(app.view());
+    let (total, _) = keys.stops();
+    let (mut quoted, mut copied) = (None, None);
+    for _ in 0..total {
+        keys.tab(true);
+        keys.messages.clear();
+        keys.key(Named::Enter);
+        for message in keys.messages.drain(..) {
+            match message {
+                Message::QuoteWords(words) => quoted = quoted.or(Some(words)),
+                Message::Copy(words) => copied = copied.or(Some(words)),
+                _ => {}
+            }
+        }
+        if quoted.is_some() && copied.is_some() {
+            break;
+        }
+    }
+    let quoted = quoted.expect("Tab reaches a Quote button");
+    assert!(quoted.starts_with("**Release checklist**"), "{quoted}");
+    assert_eq!(copied.as_deref(), Some(quoted.as_str()));
 }
 
 #[test]

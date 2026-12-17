@@ -5903,6 +5903,7 @@ fn chat_log<'a>(
                     speaker,
                     opened(key),
                     Message::ToggleSteps(agent.id, key),
+                    true,
                 ),
                 (None, None) => message_view(
                     &app.texts,

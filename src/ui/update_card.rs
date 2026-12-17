@@ -29,6 +29,8 @@ pub fn view<'a>(
     speaker: &str,
     open: bool,
     toggle: Message,
+    // The old chat shows Copy on the card; the new one on hover.
+    copy: bool,
 ) -> El<'a> {
     let asks = report.items.iter().any(|line| line.state == Mark::NeedsYou);
     let tint = if asks { RED } else { GREEN };
@@ -44,8 +46,8 @@ pub fn view<'a>(
         row![
             byline(Icon::Cpu, speaker.to_owned(), GREEN),
             space::horizontal(),
-            copy_button(&entry.text),
         ]
+        .extend(copy.then(|| copy_button(&entry.text)))
         .align_y(Center),
         words(short(&report.headline, HEADLINE).0, text_size::BODY, TEXT)
             .width(Fill)

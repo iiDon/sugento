@@ -3,27 +3,32 @@
 
 use crate::focus::button;
 use chrono::{DateTime, Local, TimeZone};
-use iced::widget::{Column, Space, column, container, image, row, space, text, tooltip};
-use iced::{Center, Color, Fill, Font, Padding};
+use iced::widget::{Column, Space, column, container, image, row, text, tooltip};
+use iced::{Center, Color, Fill, Font, Padding, Shrink};
 
 use super::Event;
+use super::hover::{self, Side};
 use super::markdown;
 use super::row::{Kind, Party, Quote, Row};
 use super::text::{Ink, Texts};
 use super::window::Key;
 use crate::Message;
 use crate::chatlog;
-use crate::icons::{Icon, icon};
+use crate::icons::{Icon, icon, provider_mark};
 use crate::model::{Project, Who};
 use crate::paste;
-use crate::style::{BLUE, CARD, GREEN, LINE, MUTED, ORANGE, TEXT, VIOLET, bold, ghost, mix, panel};
-use crate::style::{alpha, icon_size, note_box, radius, sp, text_size};
-use crate::ui::{El, action_chips, copy_button, tool_color, undo_button, words_width};
+use crate::style::{
+    BLUE, CARD, GREEN, LANE, LINE, LINE_SOFT, MUTED, ORANGE, TEXT, VIOLET, bold, ghost, icon_size,
+    mix, panel, radius, semibold, sp, text_size,
+};
+use crate::ui::{
+    El, action_chips, chip_label, copy_button, tip, tool_color, undo_button, words_width,
+};
 
 /// The widest a message gets, so that lines stay easy to read.
 const WIDEST: f32 = 720.0;
 /// The room beside mail, on the side it did not come from.
-const ASIDE: f32 = sp::S28;
+const ASIDE: f32 = 28.0;
 /// How much of a message its quote shows, in characters.
 const QUOTED: usize = 120;
 
@@ -62,7 +67,7 @@ fn times(at: u64) -> Option<(String, String)> {
 fn time<'a>(at: u64) -> Option<El<'a>> {
     let (short, exact) = times(at)?;
     let label = container(text(exact).size(text_size::CAPTION).color(TEXT))
-        .padding(sp::BUTTON_SM)
+        .padding([sp::S4, sp::S8])
         .style(panel(CARD, LINE, radius::SM));
     Some(
         tooltip(
@@ -72,6 +77,25 @@ fn time<'a>(at: u64) -> Option<El<'a>> {
         )
         .into(),
     )
+}
+
+/// The model an agent runs on, small and quiet: its tool's initial and the
+/// short name. The full name is on hover.
+fn model<'a>(project: &Project, party: Party) -> Option<El<'a>> {
+    let Party::Agent(address) = party else {
+        return None;
+    };
+    let spec = &project.agents.iter().find(|a| a.name == address)?.spec;
+    let chip = row![
+        provider_mark(spec.provider, text_size::CAPTION * 1.25),
+        text(chip_label(spec))
+            .size(text_size::CAPTION)
+            .color(MUTED)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(sp::S4)
+    .align_y(Center);
+    Some(tip(chip, crate::words::full_model(spec)))
 }
 
 fn color(project: &Project, party: Party) -> Color {
@@ -91,40 +115,68 @@ fn avatar<'a>(project: &Project, party: Party) -> El<'a> {
         Party::Agent(_) => Icon::Cpu,
     };
     container(icon(which, icon_size::XS, tint))
-        .center_x(20)
-        .center_y(20)
+        .center_x(sp::S20)
+        .center_y(sp::S20)
         .style(panel(
-            tint.scale_alpha(alpha::TINT),
-            tint.scale_alpha(alpha::EDGE),
+            tint.scale_alpha(0.14),
+            tint.scale_alpha(0.35),
             radius::SM,
         ))
         .into()
 }
 
-/// "Sender → receiver · 14:32".
+/// The quiet line over a group of messages: "Orchestrator  [model]  14:32".
+/// Between agents it also says who it went to; the user's own messages say
+/// only "You" and the time.
 fn header<'a>(project: &Project, said: &Row) -> iced::widget::Row<'a, Message> {
-    let mut head = row![
-        avatar(project, said.sender),
+    let user = said.sender == Party::User;
+    let mut head = iced::widget::Row::new().spacing(sp::S6).align_y(Center);
+    if !user {
+        head = head.push(avatar(project, said.sender));
+    }
+    head = head.push(
         text(name(said.sender))
             .size(text_size::CAPTION)
-            .font(bold())
-            .color(color(project, said.sender)),
-        text("→")
-            .size(text_size::CAPTION)
-            .color(MUTED)
-            .shaping(text::Shaping::Advanced),
-        text(name(said.receiver))
-            .size(text_size::CAPTION)
-            .color(MUTED),
-    ]
-    .spacing(sp::S6)
-    .align_y(Center);
+            .font(semibold())
+            .color(TEXT),
+    );
+    if let Some(model) = model(project, said.sender) {
+        head = head.push(model);
+    }
+    if said.kind == Kind::Mail {
+        head = head.push(
+            text(format!("→ {}", name(said.receiver)))
+                .size(text_size::CAPTION)
+                .color(MUTED)
+                .shaping(text::Shaping::Advanced),
+        );
+    }
     if let Some(time) = time(said.at) {
-        head = head
-            .push(text("·").size(text_size::CAPTION).color(MUTED))
-            .push(time);
+        head = head.push(time);
     }
     head
+}
+
+/// How a message is set in the chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frame {
+    /// The user's words, in a bubble on the right.
+    Bubble,
+    /// The chat agent's own answer: plain words on the chat, no box.
+    Answer,
+    /// Mail between agents (a report, a task): a compact tinted card, set
+    /// to the side it came from. `mine` is mail the chat's agent sent.
+    Card { mine: bool },
+}
+
+/// How a row is set: answers lie on the chat, reports from other agents
+/// are cards, so the two never look alike.
+pub fn frame(kind: Kind, sender: Party, mine: bool) -> Frame {
+    match (kind, sender) {
+        (Kind::Mail, _) => Frame::Card { mine },
+        (_, Party::User) => Frame::Bubble,
+        _ => Frame::Answer,
+    }
 }
 
 /// The first words of a message, on one line and without markdown signs.
@@ -150,31 +202,32 @@ pub fn excerpt(words: &str) -> String {
 
 /// The strip over a reply with what it answers. A click goes to the original,
 /// when this chat shows it.
-fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>) -> El<'a> {
-    let mut said = Column::new().spacing(sp::S2).width(Fill);
+fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>, fill: bool) -> El<'a> {
+    let width = if fill { Fill } else { Shrink };
+    let mut said = Column::new().spacing(sp::S2).width(width);
     if let Quote::Message { from, at, .. } = quote {
         let mut head = row![
             text(name(*from))
-                .size(text_size::CAPTION)
+                .size(11)
                 .font(bold())
                 .color(color(project, *from))
         ]
-        .spacing(sp::S6);
+        .spacing(6);
         if let Some((short, _)) = times(*at) {
-            head = head.push(text(short).size(text_size::CAPTION).color(MUTED));
+            head = head.push(text(short).size(11).color(MUTED));
         }
         said = said.push(head);
     }
     said = said.push(
         text(excerpt(quote.words()))
-            .size(text_size::CAPTION)
+            .size(12)
             .color(MUTED)
             .shaping(text::Shaping::Advanced),
     );
     let bar = bar();
-    button(row![bar, said].spacing(sp::S8).height(iced::Shrink))
-        .width(Fill)
-        .padding([sp::S6, sp::S8])
+    button(row![bar, said].spacing(sp::S8).height(Shrink))
+        .width(width)
+        .padding([sp::S4, sp::S8])
         .style(ghost(true))
         .on_press_maybe(target.map(|key| Message::Chat(Event::Jump(key))))
         .into()
@@ -183,30 +236,47 @@ fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>) -> El<'a> {
 /// The blue bar at the side of a quote.
 pub fn bar<'a>() -> El<'a> {
     container(Space::new().width(3).height(Fill))
-        .style(panel(
-            BLUE.scale_alpha(alpha::BAR),
-            Color::TRANSPARENT,
-            radius::XS,
-        ))
+        .style(panel(BLUE.scale_alpha(0.7), Color::TRANSPARENT, 2.0))
         .into()
 }
 
-/// The Quote button and the Copy button of a message. With part of the words
-/// `picked` (selected), Quote takes only that part.
-pub(super) fn copy_and_quote<'a>(words: &str, picked: Option<&str>) -> El<'a> {
-    let (label, quote) = match picked {
-        Some(picked) => (crate::words::QUOTE_SELECTION, picked),
-        None => (crate::words::QUOTE, words),
-    };
-    row![
-        button(text(label).size(crate::style::SMALL).color(MUTED))
-            .padding(crate::style::sp::CHIP)
-            .style(ghost(false))
-            .on_press(Message::QuoteWords(quote.to_owned())),
-        copy_button(words),
-    ]
-    .align_y(Center)
-    .into()
+/// The action bar of a message: Quote and Copy, and `extra` after them.
+/// With part of the words `picked` (selected), Quote takes only that part.
+/// Without words there is only `extra`. It shows on hover or Tab (`hover`).
+pub(super) fn actions_bar<'a>(words: &str, picked: Option<&str>, extra: Option<El<'a>>) -> El<'a> {
+    let mut line = iced::widget::Row::new().spacing(sp::S2).align_y(Center);
+    if !words.is_empty() {
+        let (label, quote) = match picked {
+            Some(picked) => (crate::words::QUOTE_SELECTION, picked),
+            None => (crate::words::QUOTE, words),
+        };
+        line = line
+            .push(
+                button(text(label).size(text_size::CAPTION).color(MUTED))
+                    .padding(sp::CHIP)
+                    .style(ghost(false))
+                    .on_press(Message::QuoteWords(quote.to_owned())),
+            )
+            .push(copy_button(words));
+    }
+    container(line.extend(extra))
+        .padding(sp::S2)
+        .style(panel(CARD, LINE, radius::MD))
+        .into()
+}
+
+/// A message with its action bar on hover; with nothing to act on, alone.
+fn with_actions<'a>(
+    content: impl Into<El<'a>>,
+    words: &str,
+    picked: Option<&str>,
+    extra: Option<El<'a>>,
+    side: Side,
+) -> El<'a> {
+    if words.is_empty() && extra.is_none() {
+        return content.into();
+    }
+    hover::actions(content, actions_bar(words, picked, extra), side)
 }
 
 /// The quote inside a message the user sent: a bar and the start of the words.
@@ -215,11 +285,11 @@ fn sent_strip<'a>(words: &str) -> El<'a> {
     row![
         bar,
         text(excerpt(words))
-            .size(text_size::CAPTION)
+            .size(12)
             .color(MUTED)
             .shaping(text::Shaping::Advanced)
     ]
-    .spacing(sp::S8)
+    .spacing(8)
     .height(iced::Shrink)
     .into()
 }
@@ -240,18 +310,18 @@ fn thumbnails<'a>(paths: &[&str], thumbs: &paste::Thumbs) -> El<'a> {
         let face: El<'a> = match thumb {
             Some(thumb) => image(thumb).width(72).height(72).into(),
             None => text(format!("Image {}", index + 1))
-                .size(text_size::CAPTION)
+                .size(12)
                 .color(TEXT)
                 .into(),
         };
         button(face)
-            .padding(sp::S4)
+            .padding(3)
             .style(ghost(false))
             .on_press(Message::OpenImage((*path).to_owned()))
             .into()
     });
     iced::widget::Row::with_children(items)
-        .spacing(sp::S6)
+        .spacing(6)
         .wrap()
         .into()
 }
@@ -276,7 +346,7 @@ pub struct Look<'a, 'p> {
 /// The small button that starts moving a message to a card's thread.
 fn move_button<'a>(entry: &crate::model::Entry) -> El<'a> {
     button(text("Move to card…").size(text_size::CAPTION).color(MUTED))
-        .padding([sp::S4, sp::S6])
+        .padding(sp::CHIP)
         .style(ghost(false))
         .on_press(Message::MovePick(Some(entry.id)))
         .into()
@@ -288,15 +358,11 @@ pub fn continued<'a>(entry: &crate::model::Entry) -> El<'a> {
     let thread = entry
         .moved_to
         .map_or(crate::model::Thread::General, crate::model::Thread::Card);
-    button(
-        text(entry.text.clone())
-            .size(text_size::CAPTION)
-            .color(BLUE),
-    )
-    .padding([sp::S4, sp::S6])
-    .style(ghost(false))
-    .on_press(Message::OpenThread(thread))
-    .into()
+    button(text(entry.text.clone()).size(12).color(BLUE))
+        .padding([3, 6])
+        .style(ghost(false))
+        .on_press(Message::OpenThread(thread))
+        .into()
 }
 
 /// A message between the user and an agent, or between agents. `mine` is set
@@ -328,80 +394,43 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     };
     let key = super::text::key(said.id, from_user, shown);
     let picked = look.texts.selected(key);
+    if from_user {
+        return bubble(
+            &look,
+            said,
+            entry,
+            words,
+            picked,
+            sent_quote.as_deref(),
+            &pictures,
+        );
+    }
     let mut all = Column::new().spacing(sp::S6);
     if !look.stacked {
-        let mut head = header(look.project, said);
-        if !words.is_empty() {
-            head = if from_user {
-                row![space::horizontal(), copy_and_quote(words, picked), head]
-                    .spacing(sp::S6)
-                    .align_y(Center)
-            } else {
-                head.push(space::horizontal())
-                    .push(copy_and_quote(words, picked))
-            };
-        } else if from_user {
-            head = row![space::horizontal(), head];
-        }
-        all = all.push(head);
+        all = all.push(header(look.project, said));
     }
     if let Some((quote, target)) = &look.quote {
-        all = all.push(quoted(look.project, quote, *target));
+        all = all.push(quoted(look.project, quote, *target, true));
     }
-    if from_user {
-        if let Some(sent) = &sent_quote {
-            all = all.push(row![space::horizontal(), sent_strip(sent)]);
-        }
-        // An editor alone is as wide as it may be, so the bubble is told the
-        // width of its words.
-        if !pictures.is_empty() {
-            all = all.push(row![
-                space::horizontal(),
-                thumbnails(&pictures, look.thumbs)
-            ]);
-        }
-        if words.is_empty() {
-            return container(all.max_width(WIDEST)).align_right(Fill).into();
-        }
-        let width = words_width(words, text_size::LABEL, Font::DEFAULT, 394.0);
-        let ink = Ink {
-            line_height: 1.3,
-            ..Ink::default()
-        };
-        let bubble = container(container(look.texts.show(key, words, ink)).width(width))
-            .padding([sp::S10, sp::S14])
-            .style(panel(
-                mix(CARD, VIOLET, 0.30),
-                VIOLET.scale_alpha(alpha::STRONG),
-                radius::LG,
-            ));
-        let mut line = row![space::horizontal()].spacing(sp::S4);
-        if look.movable && entry.thread == crate::model::Thread::General {
-            line = line.push(move_button(entry));
-        }
-        // Without a header the copy button sits beside the bubble.
-        if look.stacked {
-            line = line.push(copy_and_quote(words, picked));
-        }
-        all = all.push(line.push(bubble));
-        return container(all.max_width(WIDEST)).align_right(Fill).into();
-    }
+    let card = frame(said.kind, said.sender, mine);
     if !words.is_empty() {
-        let body = look.texts.show(key, shown, Ink::default());
-        let body = if cut.is_some() {
+        // Mail is set a little smaller, so a report reads as a note beside
+        // the answer and not as one.
+        let ink = match card {
+            Frame::Card { .. } => Ink {
+                line_height: 1.35,
+                ..Ink::default()
+            },
+            _ => Ink::default(),
+        };
+        let body = look.texts.show(key, shown, ink);
+        all = all.push(if cut.is_some() {
             let label = if look.open { "Show less" } else { "Show more" };
             let more = button(text(label).size(text_size::CAPTION).color(BLUE))
-                .padding([sp::S4, sp::S6])
+                .padding(sp::CHIP)
                 .style(ghost(false))
                 .on_press(look.toggle);
             column![body, more].spacing(sp::S6).into()
-        } else {
-            body
-        };
-        all = all.push(if look.stacked {
-            row![container(body).width(Fill), copy_and_quote(words, picked)]
-                .spacing(sp::S6)
-                .into()
         } else {
             body
         });
@@ -409,17 +438,23 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     if !entry.chips.is_empty() {
         all = all.push(action_chips(&entry.chips));
     }
-    // The agent's own replies lie on the chat itself; mail is a card, tinted
-    // and set to the side it came from.
-    if said.kind != Kind::Mail {
-        return all.max_width(WIDEST).width(Fill).into();
-    }
+    let Frame::Card { mine } = card else {
+        // The agent's own replies lie on the chat itself.
+        let answer = all.max_width(WIDEST).width(Fill);
+        return with_actions(answer, words, picked, None, Side::Over);
+    };
+    // Mail is a compact card, tinted and set to the side it came from.
     let tint = if mine { GREEN } else { BLUE };
     let card = container(all)
         .width(Fill)
         .max_width(WIDEST)
-        .padding(sp::S12)
-        .style(note_box(tint));
+        .padding([sp::S8, sp::S12])
+        .style(panel(
+            mix(LANE, tint, 0.07),
+            tint.scale_alpha(0.3),
+            radius::MD,
+        ));
+    let card = with_actions(card, words, picked, None, Side::Over);
     let aside = if mine {
         Padding::ZERO.left(ASIDE)
     } else {
@@ -433,7 +468,59 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     }
 }
 
-/// A note of the app: a small line in the middle.
+/// The user's message: a bubble on the right with its header, quote and
+/// pictures over it. Its action bar shows on its left.
+fn bubble<'a>(
+    look: &Look<'a, '_>,
+    said: &Row<'a>,
+    entry: &crate::model::Entry,
+    words: &'a str,
+    picked: Option<&str>,
+    sent_quote: Option<&str>,
+    pictures: &[&str],
+) -> El<'a> {
+    // Nothing in here may fill the width: the bar sits just left of the
+    // widest part, not at the far side of the chat.
+    let mut all = Column::new().spacing(sp::S6).align_x(iced::Alignment::End);
+    if !look.stacked {
+        all = all.push(header(look.project, said));
+    }
+    if let Some((quote, target)) = &look.quote {
+        all = all.push(quoted(look.project, quote, *target, false));
+    }
+    if let Some(sent) = sent_quote {
+        all = all.push(sent_strip(sent));
+    }
+    if !pictures.is_empty() {
+        all = all.push(thumbnails(pictures, look.thumbs));
+    }
+    if !words.is_empty() {
+        let key = super::text::key(said.id, true, words);
+        // An editor alone is as wide as it may be, so the bubble is told the
+        // width of its words.
+        let width = words_width(words, 13.0, Font::DEFAULT, 394.0);
+        let ink = Ink {
+            line_height: 1.3,
+            ..Ink::default()
+        };
+        all = all.push(
+            container(container(look.texts.show(key, words, ink)).width(width))
+                .padding([sp::S8, sp::S12])
+                .style(panel(
+                    mix(CARD, VIOLET, 0.30),
+                    VIOLET.scale_alpha(0.5),
+                    radius::XL,
+                )),
+        );
+    }
+    let movable = look.movable && entry.thread == crate::model::Thread::General;
+    let extra = movable.then(|| move_button(entry));
+    let message = with_actions(all, words, picked, extra, Side::Before);
+    container(message).width(Fill).align_right(Fill).into()
+}
+
+/// A note of the app: a compact card in the middle, so it never reads as
+/// anyone's answer. Copy shows on hover; Undo stays, as it is the point.
 pub fn note<'a>(texts: &'a Texts, said: &Row<'a>) -> El<'a> {
     let Some(entry) = said.entry else {
         return Space::new().into();
@@ -447,17 +534,22 @@ pub fn note<'a>(texts: &'a Texts, said: &Row<'a>) -> El<'a> {
     let width = words_width(&entry.text, text_size::CAPTION, Font::DEFAULT, 300.0);
     let key = super::text::key(said.id, false, &entry.text);
     let mut line = row![
-        icon(Icon::Alert, icon_size::XS, ORANGE),
+        icon(Icon::Alert, icon_size::XS, ORANGE.scale_alpha(0.8)),
         container(texts.show(key, &entry.text, ink)).width(width),
     ]
     .spacing(sp::S8)
     .align_y(Center)
-    .push(undo_button(entry))
-    .push(copy_button(&entry.text));
+    .extend(undo_button(entry));
     if let Some(time) = time(said.at) {
         line = line.push(time);
     }
-    container(line).center_x(Fill).into()
+    let card = container(line)
+        .padding([sp::S4, sp::S10])
+        .style(panel(LANE, LINE_SOFT, radius::MD));
+    let picked = texts.selected(key);
+    container(with_actions(card, &entry.text, picked, None, Side::After))
+        .center_x(Fill)
+        .into()
 }
 
 #[cfg(test)]
@@ -479,6 +571,22 @@ mod tests {
         let year = at(1_797_000_000 - 400 * 86_400);
         assert!(stamp(&year, &now).contains("2025"));
         assert_eq!(times(0), None);
+    }
+
+    #[test]
+    fn answers_lie_on_the_chat_and_mail_is_a_card() {
+        let chief = Party::Agent("chief");
+        let lead = Party::Agent("lead:api");
+        assert_eq!(frame(Kind::Message, chief, true), Frame::Answer);
+        assert_eq!(frame(Kind::Message, Party::User, false), Frame::Bubble);
+        assert_eq!(frame(Kind::Mail, lead, false), Frame::Card { mine: false });
+        assert_eq!(frame(Kind::Mail, chief, true), Frame::Card { mine: true });
+        // A report is never set like an answer, whoever sent it.
+        for sender in [chief, lead, Party::App] {
+            for mine in [false, true] {
+                assert_ne!(frame(Kind::Mail, sender, mine), Frame::Answer);
+            }
+        }
     }
 
     #[test]

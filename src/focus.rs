@@ -109,6 +109,13 @@ impl operation::Focusable for State {
     }
 }
 
+/// Whether a button in this part of the screen has the keyboard. Used by
+/// controls that show only on hover, so Tab shows them too.
+pub fn has_focus(tree: &Tree) -> bool {
+    (tree.tag == tree::Tag::of::<State>() && tree.state.downcast_ref::<State>().focused)
+        || tree.children.iter().any(has_focus)
+}
+
 struct Focus<'a> {
     child: Element<'a, Message>,
     press: Option<Message>,
