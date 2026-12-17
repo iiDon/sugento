@@ -253,6 +253,9 @@ pub struct Agent {
     /// This lead keeps its own model and effort when the orchestrator changes.
     #[serde(default)]
     pub lead_override: bool,
+    /// Ignore the old turn's session and retire its live process before the next turn.
+    #[serde(skip)]
+    pub tool_changed: bool,
     pub cwd: PathBuf,
     /// Session id of the command-line tool, so the next turn continues the same chat.
     pub session: Option<String>,
@@ -406,6 +409,7 @@ impl Agent {
     pub fn set_spec(&mut self, spec: ModelSpec) {
         // A chat cannot move between tools, so a new tool starts fresh.
         if self.spec.provider != spec.provider {
+            self.tool_changed = true;
             self.session = None;
             self.primed = false;
             self.chats.clear();
@@ -420,6 +424,7 @@ impl Agent {
             role,
             spec,
             lead_override: false,
+            tool_changed: false,
             cwd,
             session: None,
             primed: false,

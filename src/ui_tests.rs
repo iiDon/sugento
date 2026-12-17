@@ -463,6 +463,7 @@ fn lead_popup_picks_the_next_turns_model_and_effort() {
     let _ = app.update(Message::QuickChief("codex".to_owned()));
     let project = &mut app.state.projects[0];
     assert_eq!(project.lead_of(1).unwrap().spec.label(), "codex");
+    project.live_session = true;
     let lead = project.agent_mut(id).unwrap();
     lead.busy = false;
     lead.ready = true;
@@ -481,6 +482,29 @@ fn lead_popup_picks_the_next_turns_model_and_effort() {
     assert!(lead.session.is_none());
     assert!(!lead.lead_override);
     assert_eq!(lead.spec.label(), "codex");
+
+    // Even switching back before the original turn ends must start fresh.
+    let _ = app.update(Message::QuickLead(id, Some("claude:opus@high".to_owned())));
+    give_session(&mut app, id, "original-claude-session");
+    let lead = app.state.projects[0].agent(id).unwrap();
+    assert!(lead.session.is_none());
+    assert!(!lead.primed);
+    assert!(lead.busy);
+
+    let old = app.lives[&(0, id)].clone();
+    assert!(!old.is_over());
+    let number = app.turns[&(0, id)].number;
+    let _ = app.on_run(
+        0,
+        id,
+        number,
+        crate::runner::RunEvent::Finished { error: None },
+    );
+    let _ = app.answer(id, "Continue");
+    assert!(old.is_over());
+    give_session(&mut app, id, "fresh-session");
+    let lead = app.state.projects[0].agent(id).unwrap();
+    assert_eq!(lead.session.as_deref(), Some("fresh-session"));
 }
 
 #[test]

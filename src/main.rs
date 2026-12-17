@@ -6187,6 +6187,7 @@ impl App {
                     .map(|e| e.id);
             }
             agent.turn_mark = agent.last_entry;
+            let tool_changed = std::mem::take(&mut agent.tool_changed);
             agent.activity.clear();
             agent.turn_text.clear();
             agent.rows.clear();
@@ -6297,6 +6298,7 @@ impl App {
                 && allowed
                 && !self.live_off.contains(&(pi, id));
             if !wants_live
+                || tool_changed
                 || !self
                     .lives
                     .get(&(pi, id))
@@ -6414,14 +6416,12 @@ impl App {
     /// Codex does not say which servers connected: it has our tools once it
     /// asked for them. Claude Code says so itself.
     fn sync_connected(&mut self, key: (usize, AgentId)) {
-        let agent = self.state.projects.get(key.0).and_then(|p| p.agent(key.1));
-        if agent.is_none_or(|a| a.spec.provider != Provider::Codex) {
-            return;
-        }
         let Some(turn) = self.turns.get_mut(&key) else {
             return;
         };
-        if let (Some(server), Some(pass)) = (&self.mcp, &turn.pass) {
+        if turn.requested_spec.provider == Provider::Codex
+            && let (Some(server), Some(pass)) = (&self.mcp, &turn.pass)
+        {
             turn.connected |= server.listed(&pass.attach().token);
         }
     }
@@ -6495,8 +6495,8 @@ impl App {
                 // The tool answered, so it has the prompt.
                 let given = turn.instructions.take();
                 let new = given.is_some();
-                if agent.spec.provider != turn.requested_spec.provider {
-                    // The previous tool's session cannot be resumed by the new one.
+                if agent.tool_changed {
+                    // Even switching back to the original tool starts a fresh chat.
                 } else if let Some((card, brief)) = &turn.chat {
                     // A card thread has its own chat; General keeps its own.
                     let chat = agent.chats.entry(*card).or_default();
