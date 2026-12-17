@@ -3679,6 +3679,7 @@ dependencies = [
  "iced_runtime",
  "iced_test",
  "libc",
+ "lru",
  "png 0.18.1",
  "raw-window-handle",
  "rfd",
@@ -3689,6 +3690,7 @@ dependencies = [
  "socket2",
  "tokio",
  "unicode-properties",
+ "unicode-segmentation",
  "windows-sys 0.61.2",
  "winresource",
 ]

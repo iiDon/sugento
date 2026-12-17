@@ -654,9 +654,15 @@ fn dot<'a>(color: Color) -> El<'a> {
         .into()
 }
 
-/// A square button that shows only an icon.
 /// Shows a small label under a control while the pointer rests on it.
 fn tip<'a>(control: impl Into<El<'a>>, label: impl text::IntoFragment<'a>) -> El<'a> {
+    tooltip(control, label).into()
+}
+
+fn tooltip<'a>(
+    control: impl Into<El<'a>>,
+    label: impl text::IntoFragment<'a>,
+) -> iced::widget::Tooltip<'a, Message> {
     iced::widget::tooltip(
         control,
         container(text(label).size(text_size::CAPTION).color(TEXT))
@@ -665,9 +671,9 @@ fn tip<'a>(control: impl Into<El<'a>>, label: impl text::IntoFragment<'a>) -> El
         iced::widget::tooltip::Position::Bottom,
     )
     .gap(sp::S6)
-    .into()
 }
 
+/// A square button that shows only an icon.
 fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
     button(center(icon(which, icon_size::MD, MUTED)))
         .width(CONTROL_H)

@@ -3,13 +3,55 @@
 //! they are drawn in, so a word is never cut without the "…". The full text
 //! shows on hover.
 
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
+
 use iced::advanced::text::{Paragraph, Renderer};
 use iced::widget::{container, responsive, text};
 use iced::{Color, Fill, Font, Length};
+use lru::LruCache;
+use unicode_segmentation::UnicodeSegmentation;
 
-use super::{El, cells, tip, words_width};
+use super::{El, tooltip};
 
 const MORE: char = '\u{2026}';
+
+// Responsive rebuilds its child on every layout. Keep the result across
+// layouts, including the binary search, without retaining old boards forever.
+#[derive(Hash, PartialEq, Eq)]
+struct Fit {
+    words: String,
+    font: Font,
+    size: u32,
+    width: u32,
+    rows: Option<usize>,
+}
+
+thread_local! {
+    static FITS: RefCell<LruCache<Fit, String>> =
+        RefCell::new(LruCache::new(NonZeroUsize::new(4096).unwrap()));
+}
+
+fn cached(
+    words: &str,
+    size: f32,
+    font: Font,
+    width: f32,
+    rows: Option<usize>,
+    fits: impl Fn(&str) -> bool,
+) -> String {
+    if words.is_empty() {
+        return String::new();
+    }
+    let key = Fit {
+        words: words.to_owned(),
+        font,
+        size: size.to_bits(),
+        width: width.to_bits(),
+        rows,
+    };
+    FITS.with_borrow_mut(|cache| cache.get_or_insert(key, || ellipsize(words, fits)).clone())
+}
 
 /// `words` as they are when `fits` says so; else the longest start of them
 /// that fits with a "…" after it. It is cut between whole letters (a letter
@@ -17,10 +59,14 @@ const MORE: char = '\u{2026}';
 /// ends near the cut. `fits` must say yes for every shorter start once it
 /// says yes for a longer one, as a width or a height does.
 pub(crate) fn ellipsize(words: &str, fits: impl Fn(&str) -> bool) -> String {
-    if fits(words) {
+    if words.is_empty() || fits(words) {
         return words.to_owned();
     }
-    let ends = letter_ends(words);
+    if !fits("…") {
+        return String::new();
+    }
+    // Every possible cut, including the empty prefix, is a grapheme boundary.
+    let ends: Vec<_> = words.grapheme_indices(true).map(|(at, _)| at).collect();
     let with_more = |end: usize| {
         let kept = trim(&words[..end]);
         format!("{kept}{MORE}")
@@ -29,30 +75,13 @@ pub(crate) fn ellipsize(words: &str, fits: impl Fn(&str) -> bool) -> String {
     let (mut low, mut high) = (0, ends.len());
     while low + 1 < high {
         let mid = (low + high) / 2;
-        if fits(&with_more(ends[mid - 1])) {
+        if fits(&with_more(ends[mid])) {
             low = mid;
         } else {
             high = mid;
         }
     }
-    let end = if low == 0 { 0 } else { ends[low - 1] };
-    with_more(word_end(words, end))
-}
-
-/// The end of each letter: a letter with its marks, or emoji joined by
-/// joiners, is never split.
-fn letter_ends(words: &str) -> Vec<usize> {
-    let mut ends = Vec::new();
-    let mut joined = false;
-    for (at, c) in words.char_indices() {
-        let part_of_last = cells(c) == 0 || joined;
-        if at > 0 && !part_of_last {
-            ends.push(at);
-        }
-        joined = c == '\u{200D}';
-    }
-    ends.push(words.len());
-    ends
+    with_more(word_end(words, ends[low]))
 }
 
 /// Words, and the parts of a branch name, end at these.
@@ -80,8 +109,9 @@ fn trim(kept: &str) -> &str {
     kept.trim_end_matches(|c: char| gap(c) || matches!(c, ',' | ';' | ':' | '·' | '.'))
 }
 
-/// How tall `words` are when wrapped at `width`.
-fn words_height(words: &str, size: f32, font: Font, width: f32) -> f32 {
+/// Measure with the same wrapping as the label. Even one line can be too
+/// wide when there is less room than a single glyph.
+fn measured(words: &str, size: f32, font: Font, width: f32, wrap: text::Wrapping) -> iced::Size {
     use iced::advanced::text::Text;
     let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
         content: words,
@@ -92,9 +122,9 @@ fn words_height(words: &str, size: f32, font: Font, width: f32) -> f32 {
         align_x: text::Alignment::Default,
         align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,
-        wrapping: text::Wrapping::WordOrGlyph,
+        wrapping: wrap,
     });
-    paragraph.min_bounds().height
+    paragraph.min_bounds()
 }
 
 /// The height of one line of text in `size`.
@@ -107,7 +137,9 @@ fn hover<'a>(shown: String, words: &str, label: impl Into<El<'a>>) -> El<'a> {
     if shown == words {
         label.into()
     } else {
-        tip(label, words.to_owned())
+        tooltip(label, words.to_owned())
+            .delay(std::time::Duration::from_millis(400))
+            .into()
     }
 }
 
@@ -116,10 +148,15 @@ fn hover<'a>(shown: String, words: &str, label: impl Into<El<'a>>) -> El<'a> {
 pub(super) fn line<'a>(words: String, size: f32, font: Font, color: Color) -> El<'a> {
     let words = words.replace(['\r', '\n'], " ");
     responsive(move |space| {
-        let shown = ellipsize(&words, |s| {
-            words_width(s, size, font, f32::INFINITY) <= space.width
+        let shown = cached(&words, size, font, space.width, None, |s| {
+            measured(s, size, font, space.width, text::Wrapping::None).width <= space.width
         });
         let label = text(shown.clone())
+            .width(if shown.is_empty() {
+                Fill
+            } else {
+                Length::Shrink
+            })
             .size(size)
             .font(font)
             .color(color)
@@ -149,10 +186,11 @@ pub(super) fn lines<'a>(
     responsive(move |space| {
         let line = line_height(size);
         // A pixel to spare, so a room made for two lines holds two.
-        let room = ((space.height + 1.0) / line).floor().max(1.0);
-        let rows = room.min(most.max(1) as f32);
-        let shown = ellipsize(&words, |s| {
-            words_height(s, size, font, space.width) <= rows * line + 0.5
+        let room = ((space.height + 1.0) / line).floor() as usize;
+        let rows = room.min(most);
+        let shown = cached(&words, size, font, space.width, Some(rows), |s| {
+            let bounds = measured(s, size, font, space.width, text::Wrapping::WordOrGlyph);
+            bounds.width <= space.width && bounds.height <= rows as f32 * line + 0.5
         });
         let label = text(shown.clone())
             .size(size)
@@ -163,7 +201,7 @@ pub(super) fn lines<'a>(
             .width(Fill);
         container(hover(shown, &words, label))
             .width(Fill)
-            .max_height(rows * line + 1.0)
+            .max_height(rows as f32 * line + 1.0)
             .clip(true)
             .into()
     })
@@ -175,6 +213,7 @@ pub(super) fn lines<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::cells;
 
     /// A stand-in for the font: every letter is one wide.
     fn at_most(room: usize) -> impl Fn(&str) -> bool {
@@ -254,6 +293,66 @@ mod tests {
     #[test]
     fn nothing_fits_but_the_ellipsis() {
         assert_eq!(ellipsize("Waiting", at_most(1)), "\u{2026}");
-        assert_eq!(ellipsize("Waiting", at_most(0)), "\u{2026}");
+        assert_eq!(ellipsize("Waiting", at_most(0)), "");
+        assert_eq!(ellipsize("", |_| false), "");
+    }
+
+    #[test]
+    fn mixed_directions_and_cjk_keep_the_logical_prefix() {
+        assert_eq!(ellipsize("تحديث API الآن", at_most(11)), "تحديث API…");
+        assert_eq!(ellipsize("Fix عطل today", at_most(9)), "Fix عطل…");
+        assert_eq!(ellipsize("修复登录页面", at_most(4)), "修复登…");
+    }
+
+    #[test]
+    fn a_cut_keeps_flags_and_combining_marks_together() {
+        for letter in ["🇸🇦", "か\u{3099}", "कि", "e\u{301}"] {
+            let words = format!("a{letter}bc");
+            assert_eq!(ellipsize(&words, at_most(3)), "a…");
+            assert_eq!(ellipsize(&words, at_most(4)), format!("a{letter}…"));
+        }
+    }
+
+    #[test]
+    fn identical_layouts_do_not_measure_again() {
+        let calls = std::cell::Cell::new(0);
+        let fit = |words, width, rows| {
+            cached(words, 14.0, Font::DEFAULT, width, rows, |s| {
+                calls.set(calls.get() + 1);
+                s.len() <= 8
+            })
+        };
+        let first = fit("an unchanged card", 120.0, None);
+        let count = calls.get();
+        assert!(count > 1);
+        assert_eq!(fit("an unchanged card", 120.0, None), first);
+        assert_eq!(calls.get(), count);
+        for (words, width, rows) in [
+            ("a new card", 120.0, None),
+            ("an unchanged card", 121.0, None),
+            ("an unchanged card", 120.0, Some(2)),
+        ] {
+            let before = calls.get();
+            fit(words, width, rows);
+            assert!(calls.get() > before);
+        }
+    }
+
+    #[test]
+    fn measured_labels_respect_width_and_whole_lines() {
+        let font = Font::DEFAULT;
+        let size = 14.0;
+        for wrap in [text::Wrapping::None, text::Wrapping::WordOrGlyph] {
+            let measure = |s: &str, width| measured(s, size, font, width, wrap);
+            let narrow = measure("…", 100.0).width / 2.0;
+            let fits = |s: &str, width| {
+                let bounds = measure(s, width);
+                bounds.width <= width && bounds.height <= 2.0 * line_height(size) + 0.5
+            };
+            let words = "تحديث API for checkout and testing the new balance on gift cards";
+            assert_eq!(ellipsize(words, |s| fits(s, narrow)), "");
+            let cut = ellipsize(words, |s| fits(s, 100.0));
+            assert!(cut.ends_with(MORE) && fits(&cut, 100.0), "{cut}");
+        }
     }
 }
