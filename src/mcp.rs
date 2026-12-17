@@ -464,6 +464,9 @@ pub enum Tool {
     Spawn,
     Queue,
     RequestReview,
+    /// Team lead only: GitHub sub-issues and labels.
+    SubIssue,
+    SetLabels,
     /// The column tools.
     SetColumns,
     AddColumn,
@@ -489,7 +492,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 30] = [
+    pub const ALL: [Tool; 32] = [
         Tool::Whoami,
         Tool::Send,
         Tool::ReportDone,
@@ -502,6 +505,8 @@ impl Tool {
         Tool::Spawn,
         Tool::Queue,
         Tool::RequestReview,
+        Tool::SubIssue,
+        Tool::SetLabels,
         Tool::SetColumns,
         Tool::AddColumn,
         Tool::RenameColumn,
@@ -536,6 +541,8 @@ impl Tool {
             Tool::Spawn => "spawn",
             Tool::Queue => "queue",
             Tool::RequestReview => "request_review",
+            Tool::SubIssue => "sub_issue",
+            Tool::SetLabels => "set_labels",
             Tool::SetColumns => "set_columns",
             Tool::AddColumn => "add_column",
             Tool::RenameColumn => "rename_column",
@@ -575,6 +582,7 @@ impl Tool {
             Tool::Spawn => Some(Verb::Spawn),
             Tool::Queue => Some(Verb::Queue),
             Tool::RequestReview => Some(Verb::RequestReview),
+            Tool::SubIssue | Tool::SetLabels => Some(Verb::Issues),
             Tool::SetColumns
             | Tool::AddColumn
             | Tool::RenameColumn
@@ -698,6 +706,26 @@ impl Tool {
                 "Asks the app to look at the card's pull request now; the app's own rules then decide, including Autopilot merge. At most one look per 30 seconds for a card.",
                 json!({"card": {"type": "integer"}}),
                 json!(["card"]),
+            ),
+            Tool::SubIssue => (
+                "Put an issue under a parent issue as a GitHub sub-issue: an existing one (`issue`) or a new one made from `title` and `body`. `labels` go on it too; a missing label is made first. The result comes as a message when a new issue was made or it failed.",
+                json!({
+                    "parent": {"type": "integer", "description": "The parent issue's number."},
+                    "issue": {"type": "integer", "description": "An existing issue to put under it."},
+                    "title": {"type": "string", "description": "For a new issue."},
+                    "body": {"type": "string", "description": "For a new issue: what done looks like."},
+                    "labels": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "For example bug, P2 next, area:web."},
+                }),
+                json!(["parent"]),
+            ),
+            Tool::SetLabels => (
+                "Add labels to an issue and take others off; its other labels stay. A missing label is made first. A failure comes as a message.",
+                json!({
+                    "issue": {"type": "integer"},
+                    "labels": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "Labels to add."},
+                    "remove": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "Labels to take off."},
+                }),
+                json!(["issue"]),
             ),
             Tool::SetColumns => (
                 "Set all the board's columns at once, in order.",

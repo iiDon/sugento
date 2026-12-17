@@ -112,6 +112,8 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
             "spawn",
             "queue",
             "request_review",
+            "sub_issue",
+            "set_labels",
             "suggest_column",
             "set_steps",
             "update_step",
@@ -243,6 +245,8 @@ fn the_who_may_call_table() {
         (Tool::Spawn, false, true, false),
         (Tool::Queue, false, true, false),
         (Tool::RequestReview, false, true, false),
+        (Tool::SubIssue, false, true, false),
+        (Tool::SetLabels, false, true, false),
         (Tool::SetColumns, true, false, false),
         (Tool::AddColumn, true, false, false),
         (Tool::RenameColumn, true, false, false),
@@ -1412,7 +1416,7 @@ fn spawn_and_queue_are_refused_when_the_issue_has_a_worker() {
 }
 
 #[test]
-fn a_worker_may_not_spawn_queue_or_request_a_review() {
+fn a_worker_may_not_use_lead_tools() {
     let (mut app, folder) = app("team-refused");
     let (_, worker, card) = team(&mut app);
     let token = start(&mut app, worker);
@@ -1432,11 +1436,47 @@ fn a_worker_may_not_spawn_queue_or_request_a_review() {
             json!({"card": card}),
             "ask for a review",
         ),
+        (
+            Tool::SubIssue,
+            json!({"parent": 5, "issue": 7}),
+            "organise issues",
+        ),
+        (
+            Tool::SetLabels,
+            json!({"issue": 7, "labels": ["bug"]}),
+            "organise issues",
+        ),
     ];
     for (at, (name, arguments, why)) in calls.into_iter().enumerate() {
         let refused = tool(&mut app, &token, &at.to_string(), name, arguments).unwrap_err();
         assert!(refused.contains(why), "{name:?}: {refused}");
     }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn issue_tools_use_only_the_calling_leads_recorded_repo() {
+    let (mut app, folder) = app("issue-tools");
+    let (lead, _, _) = team(&mut app);
+    let token = start(&mut app, lead);
+    app.state.projects[0].repos[0].github = None;
+    app.state.projects[0].repos[1].github = Some("other/web".into());
+    let labels = json!({"issue": 7, "labels": ["bug"]});
+    let why = tool(&mut app, &token, "1", Tool::SetLabels, labels.clone()).unwrap_err();
+    assert!(why.contains("no recorded GitHub"), "{why}");
+    app.state.projects[0].repos[0].github = Some("octo/web".into());
+    let why = tool(
+        &mut app,
+        &token,
+        "2",
+        Tool::SubIssue,
+        json!({"parent": 5, "issue": 7, "repo": "other/web"}),
+    )
+    .unwrap_err();
+    assert!(why.contains("no argument `repo`"), "{why}");
+    // The test harness drops the task before it contacts GitHub.
+    let ok = tool(&mut app, &token, "3", Tool::SetLabels, labels).unwrap();
+    assert!(ok.contains("sent to GitHub"), "{ok}");
     let _ = std::fs::remove_dir_all(folder);
 }
 

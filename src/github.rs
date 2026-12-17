@@ -12,7 +12,7 @@ use tokio::process::Command;
 use crate::model::PrInfo;
 use crate::plan_cache::Trouble;
 
-async fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
     let dir = dir.to_path_buf();
     let command = crate::safe_git::built(move || crate::safe_git::gh(&dir)).await;
     finish("gh", Command::from(command), args).await

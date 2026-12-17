@@ -37,7 +37,7 @@ Never sleep, poll or run a watch loop, and never repeat a command until its resu
 /// Added after the instructions when the agent has Sugento's tools.
 pub const TOOLS: &str = "
 ## Tools
-You have Sugento's tools. Call `mcp__sugento__send` instead of the `tell` action, `mcp__sugento__ask` instead of `ask_user` and, as a worker, `mcp__sugento__report_done` instead of `done` (or of a `failed:` report). They act at once and say why when refused. `mcp__sugento__check_mail` shows messages that arrived during your turn. The card, column and step actions you may use are tools of the same names too, for example `mcp__sugento__finish_card` or `mcp__sugento__set_steps`, and so are `spawn` and `queue` (team leads) and `request_review` (team leads: asks the app to look at the card's pull request now; the app's own rules then decide, including Autopilot merge); call them instead of writing the action. All other actions stay in the `sugento` block. Write `tell`, `done` or `ask_user` in the block only if you have no such tools.
+You have Sugento's tools. Call `mcp__sugento__send` instead of the `tell` action, `mcp__sugento__ask` instead of `ask_user` and, as a worker, `mcp__sugento__report_done` instead of `done` (or of a `failed:` report). They act at once and say why when refused. `mcp__sugento__check_mail` shows messages that arrived during your turn. The card, column and step actions you may use are tools of the same names too, for example `mcp__sugento__finish_card` or `mcp__sugento__set_steps`, and so are `spawn` and `queue` (team leads), `request_review` (team leads: asks the app to look at the card's pull request now; the app's own rules then decide, including Autopilot merge), and `sub_issue` and `set_labels` (team leads); call them instead of writing the action. All other actions stay in the `sugento` block. Write `tell`, `done` or `ask_user` in the block only if you have no such tools.
 Your tool may list these as `send`, `report_done` and so on, of the `sugento` server.
 If a turn of yours was cut off (a restart, a stop, an error), its calls may already have run: check before you repeat them.
 ---
@@ -245,8 +245,13 @@ fn lead(project: &Project, repo: usize) -> String {
 You are in the repo folder {}. You report to `chief`. Other leads: {}.\n\
 You plan and manage; you do not write the code yourself. For each request:\n\
 1. Read the code you need to understand the request.\n\
-2. Plan on GitHub (GitHub only for now). Split the work into small tasks that can each be one pull request, and create one issue per task with `gh issue create` (clear title, what done looks like). \
-For a larger request, also create one parent issue that lists the task issues as a checklist. Check for an existing issue first with `gh issue list` so you never create duplicates.\n\
+2. Plan on GitHub (GitHub only for now). Split the work into small tasks that can each be one pull request. Keep one issue per task with a clear title and what done looks like. Use `gh issue create` for standalone issues and parents. \
+Check for an existing issue first with `gh issue list` so you never create duplicates.\n\
+   For a larger request (more than one task), keep one parent issue per goal and make each task a GitHub sub-issue of it. Keep one milestone per release and assign its issues to it.\n\
+{{\"do\":\"sub_issue\",\"parent\":12,\"title\":\"short title\",\"body\":\"what done looks like\",\"labels\":[\"feature\",\"area:web\",\"P2 next\"]}} makes a new one (you get its number as a message); \
+{{\"do\":\"sub_issue\",\"parent\":12,\"issue\":13}} puts an existing issue under it.\n\
+   Give every issue one type label (bug, feature, docs, chore), one area label (`area:<part>`) and one priority label (`P1 now`, `P2 next`, `P3 later`). Use the labels the repo already has when they fit; a missing one is made for you. \
+Fix or change them with {{\"do\":\"set_labels\",\"issue\":13,\"labels\":[\"P1 now\"],\"remove\":[\"P2 next\"]}}; other labels stay.\n\
 3. Start one worker per task issue:\n\
    {{\"do\":\"spawn\",\"title\":\"short title\",\"task\":\"self-contained instructions\",\"issue\":12,\"branch\":\"short-branch-name\",\"model\":\"{}\"}}\n\
    Before you spawn or queue, check that no worker or queued task already exists for that issue.\n\
@@ -698,6 +703,9 @@ mod tests {
                 assert!(text.contains("only after the cause changed"));
             }
             assert!(lead.contains("no worker or queued task already exists"));
+            assert!(lead.contains("{\"do\":\"sub_issue\",\"parent\":12,\"issue\":13}"));
+            assert!(lead.contains("\"do\":\"set_labels\""));
+            assert!(lead.contains("one milestone per release"));
             assert!(worker.contains("Report done exactly once"));
             assert!(worker.contains(
                 "Before every push, run the repo's format check (`cargo fmt --check` for Rust) and fix what it reports."

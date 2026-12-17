@@ -71,6 +71,7 @@ mod stream;
 mod style;
 mod table;
 mod thread_brief;
+mod tracker;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
@@ -1163,6 +1164,8 @@ pub enum Message {
     Prs(usize, usize, Result<Vec<PrInfo>, String>),
     Merge(u64),
     Review(review::Msg),
+    /// A lead's `sub_issue` or `set_labels` is done: project key, lead.
+    Tracker(u64, AgentId, Result<tracker::Done, String>),
     Merged(usize, Result<(), String>),
     DismissCard(u64),
     /// The card popup's Remove card asks first (`Some`), or the user keeps
@@ -4968,6 +4971,20 @@ impl App {
             }
             Message::Merge(card_id) => self.merge(card_id),
             Message::Review(message) => self.on_review(message),
+            Message::Tracker(key, lead, result) => {
+                let Some(pi) = self.state.projects.iter().position(|p| p.key == key) else {
+                    return Task::none();
+                };
+                let project = &mut self.state.projects[pi];
+                match result {
+                    // Nothing new to act on: it waits for the next turn.
+                    Ok(done) if !done.wake => agent_note(project, lead, &done.text),
+                    Ok(done) => project.deliver(lead, "system", &done.text),
+                    Err(why) => project.deliver(lead, "system", &why),
+                }
+                self.save();
+                self.after_change(pi)
+            }
             Message::Merged(pi, result) => {
                 match result {
                     Ok(()) => self.notice = None,
@@ -7984,6 +8001,31 @@ impl App {
             }
             Action::RequestReview { card } => {
                 return Ok(Applied(Some(self.request_review(pi, from, card)?), None));
+            }
+            action @ (Action::SubIssue { .. } | Action::SetLabels { .. }) => {
+                let Role::Lead { repo } = *role else {
+                    return Err("Only team leads organise issues and labels.".into());
+                };
+                if self.demo {
+                    return Err("There is no GitHub in the demo.".into());
+                }
+                let job = match tracker::Job::of(&action) {
+                    Some(job) => job?,
+                    None => return Err("Unknown issue action.".into()),
+                };
+                let target = project
+                    .repos
+                    .get(repo)
+                    .ok_or("Your repo is not in this project.")?;
+                let gh = tracker::RealGh::new(target)?;
+                let key = project.key;
+                let task = Task::perform(tracker::run(gh, job), move |result| {
+                    Message::Tracker(key, from, result)
+                });
+                return Ok(Applied(
+                    Some(task),
+                    Some("sent to GitHub; you hear back when a new issue is made or it fails."),
+                ));
             }
             action @ (Action::SetSteps { .. }
             | Action::UpdateStep { .. }
