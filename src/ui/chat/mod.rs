@@ -4,13 +4,14 @@
 //! words to make: only those near the screen get editors), and `view`
 //! lists them. `message` draws one message, with `text` for its words as
 //! `markdown` reads them and `code` for the colours of its code, `tools` the
-//! steps and folded turns, `hover` its action bar, and `composer` the box the
+//! steps and folded turns, `diff` the files a worker's turn changed, `hover` its action bar, and `composer` the box the
 //! user writes in. `filter` picks one conversation, and `search` finds words
 //! in it (Ctrl+F). This is a child of `ui`, so it can use its widgets without
 //! making them public.
 
 mod code;
 mod composer;
+mod diff;
 mod filter;
 mod hover;
 mod markdown;
@@ -26,6 +27,7 @@ pub use code::warm;
 #[cfg(test)]
 pub use composer::suggestion_for;
 pub use composer::{recall, view as composer};
+pub use diff::Open as OpenDiff;
 pub use filter::Filter;
 pub use row::live_text;
 pub use search::{Find, keys as search_keys};

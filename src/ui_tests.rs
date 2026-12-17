@@ -10639,3 +10639,54 @@ fn the_new_message_count_starts_again_in_another_thread() {
     let newest = app.state.projects[0].agents[0].last_entry;
     assert!(app.chat_rows.away.is_none_or(|(_, since)| since == newest));
 }
+
+/// #97: a worker's turn shows the files it changed. A click on one opens it
+/// and asks for its diff (nothing is read while drawing); a removed folder
+/// says so under the file.
+#[test]
+fn a_turns_changed_files_open_their_diff_on_a_click() {
+    use crate::changes::Loaded;
+    use crate::ui::chat::Event;
+    let mut app = demo_app();
+    let worker = app.state.projects[0]
+        .agents
+        .iter_mut()
+        .find(|a| {
+            matches!(a.role, model::Role::Worker { .. })
+                && !a.busy
+                && !a.needs_user
+                && a.error.is_empty()
+        })
+        .expect("an idle worker");
+    worker.cwd = std::env::temp_dir().join("sugento-no-such-folder-97-ui");
+    let entry = demo::changed_files(worker);
+    let id = worker.id;
+    app.selected = Some(id);
+    let texts = texts_on_screen(&app);
+    for shown in [
+        crate::words::CHANGED_FILES,
+        "tests/gift_cards.rs",
+        crate::words::BINARY,
+        "+34",
+    ] {
+        assert!(texts.iter().any(|t| t == shown), "{shown} in {texts:?}");
+    }
+    let size = iced::Size::new(1868.0, 1147.0);
+    let messages: Vec<Message> = {
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        screen.click("src/api/mod.rs").expect("click the file");
+        screen.into_messages().collect()
+    };
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::Chat(Event::Diff(a, e, 1)) if *a == id && *e == entry)),
+        "{messages:?}"
+    );
+    for message in messages {
+        let _ = app.update(message);
+    }
+    assert!(texts_on_screen(&app).contains(&crate::words::DIFF_LOADING.to_owned()));
+    let _ = app.update(Message::Chat(Event::DiffRead(id, entry, 1, Loaded::Gone)));
+    assert!(texts_on_screen(&app).contains(&crate::words::FOLDER_GONE.to_owned()));
+}

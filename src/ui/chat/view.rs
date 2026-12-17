@@ -9,6 +9,7 @@ use iced::widget::text_editor::Action;
 use iced::widget::{Column, Space, column, container, row, scrollable, sensor, stack, text};
 use iced::{Center, Color, Fill, Padding, Size, Task};
 
+use super::diff;
 use super::filter::{self, Filter};
 use super::hover::{self, Side};
 use super::message::{self, Look, Retry};
@@ -70,6 +71,13 @@ pub enum Event {
     CopyShown,
     /// A link of a message: its address, opened in the browser.
     OpenLink(String),
+    /// A click on a file of a turn's changed files (agent, entry, file):
+    /// its diff opens, or closes.
+    Diff(AgentId, u64, usize),
+    /// A file's diff came in from git.
+    DiffRead(AgentId, u64, usize, crate::changes::Loaded),
+    /// "Show all" under a long diff.
+    DiffAll(AgentId, u64, usize),
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -147,6 +155,15 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             follow(app)
         }
         Event::Find(find) => self::find(app, find),
+        Event::Diff(agent, entry, file) => diff::toggle(app, agent, entry, file),
+        Event::DiffRead(agent, entry, file, loaded) => {
+            diff::read(app, (agent, entry, file), loaded);
+            Task::none()
+        }
+        Event::DiffAll(agent, entry, file) => {
+            diff::show_all(app, (agent, entry, file));
+            Task::none()
+        }
     }
 }
 
@@ -617,7 +634,8 @@ fn sync_words(app: &mut App) {
     let words: Vec<(Id, bool, &str)> = range
         .filter_map(|at| list.row(&list.items[at]))
         .filter_map(|row| Some((row.id, row.entry?)))
-        .filter(|(_, entry)| entry.who != Who::Tool)
+        // The block of changed files draws its own lines, with no editor.
+        .filter(|(_, entry)| entry.who != Who::Tool && entry.changes.is_none())
         .flat_map(|(id, entry)| {
             let (plain, words) = words_of(entry);
             // A long reply is also shown cut, until it is opened.
@@ -803,6 +821,11 @@ fn places(entries: &[Entry], sent: &mut Vec<Row>, cut: bool) -> Vec<usize> {
 
 /// A guess at the height of a message that was never built.
 fn guess(row: &Row) -> f32 {
+    // The changed files of a turn: a title and a line for each.
+    if let Some(changes) = row.entry.and_then(|entry| entry.changes.as_ref()) {
+        let lines = changes.files.len() + usize::from(changes.more > 0);
+        return 40.0 + 24.0 * lines as f32;
+    }
     // An answer set aside by Retry is one folded row.
     if row.entry.is_some_and(|entry| entry.replaced) {
         return 34.0;
@@ -1142,6 +1165,14 @@ pub fn log<'a>(
                     && entry.moved_to.is_some()
                 {
                     return message::continued(entry);
+                }
+                if let Some(entry) = said.entry
+                    && let Some(changes) = &entry.changes
+                {
+                    let block = diff::view(&view.diffs, agent.id, entry, changes);
+                    let copy = diff::copy_text(changes);
+                    let actions = message::actions_bar(&copy, None, None);
+                    return hover::actions(block, actions, Side::Over);
                 }
                 if said.kind == Kind::System {
                     return message::note(&view.texts, said);

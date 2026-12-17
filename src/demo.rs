@@ -176,6 +176,71 @@ pub fn rich_text(agent: &mut Agent) {
     );
 }
 
+/// A worker's turn that changed files, for screenshots of the "Changed
+/// files" block (#97). Gives the id of its entry.
+pub fn changed_files(agent: &mut Agent) -> u64 {
+    use crate::changes::{Changes, File};
+    let file = |path: &str, added, removed, binary| File {
+        path: path.to_owned(),
+        added,
+        removed,
+        binary,
+    };
+    let files = vec![
+        file("src/api/gift_cards.rs", 9, 2, false),
+        file("src/api/mod.rs", 1, 0, false),
+        file("tests/gift_cards.rs", 24, 0, false),
+        file("web/public/gift-card.png", 0, 0, true),
+    ];
+    agent.push(
+        Who::Agent,
+        "Redeeming now stops at zero, and expired cards are refused. The tests cover both.",
+    );
+    let changes = Changes {
+        from: "4b1d2e7".to_owned(),
+        to: Some("9c3a5f0".to_owned()),
+        added: files.iter().map(|f| u64::from(f.added)).sum(),
+        removed: files.iter().map(|f| u64::from(f.removed)).sum(),
+        files,
+        more: 0,
+    };
+    let line = crate::words::changed_files(4, changes.added, changes.removed);
+    agent.push(Who::System, line);
+    let entry = agent.transcript.last_mut().expect("just added");
+    entry.changes = Some(changes);
+    entry.id
+}
+
+/// The diff the demo shows for any file: there are no folders to read.
+pub fn diff() -> crate::changes::Loaded {
+    crate::changes::parse_diff(
+        "diff --git a/src/api/gift_cards.rs b/src/api/gift_cards.rs
+--- a/src/api/gift_cards.rs
++++ b/src/api/gift_cards.rs
+@@ -12,9 +12,17 @@ use crate::money::Cents;
+ /// A gift card can pay while it has money left.
+ pub fn redeem(card: &mut GiftCard, amount: u32) -> Result<u32, Error> {
+-    let paid = amount;
+-    card.balance -= paid;
++    if card.expired() {
++        return Err(Error::Expired);
++    }
++    let paid = amount.min(card.balance);
++    card.balance -= paid; // never below zero
+     Ok(paid)
+ }
+
++/// Cards end a year after they were bought.
++pub fn expires(card: &GiftCard) -> Date {
++    card.bought.add_years(1)
++}
++
+ #[cfg(test)]
+ mod tests {
+",
+    )
+}
+
 /// A turn in the middle of its work, for screenshots of the live rows.
 pub fn live_turn(agent: &mut Agent) {
     agent.busy = true;

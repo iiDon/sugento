@@ -229,6 +229,10 @@ pub struct Entry {
     /// chat, folded as "Earlier answer", and counts nowhere else.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replaced: bool,
+    /// Set on the line after a worker's turn that changed files: their names
+    /// and counts, never the diff text (#97).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<crate::changes::Changes>,
 }
 
 fn yes() -> bool {
@@ -530,6 +534,7 @@ impl Agent {
             thread: Thread::General,
             moved_to: None,
             replaced: false,
+            changes: None,
         });
         // Keep the saved file small.
         if self.transcript.len() > 400 {
@@ -1977,6 +1982,7 @@ mod mail_tests {
                 assert!(agent.mail_ids(agent.inbox.iter()).is_empty());
                 assert!(agent.transcript.iter().all(|e| e.mail.is_none()
                     && e.reply_to.is_none()
+                    && e.changes.is_none()
                     && e.thread == Thread::General));
             }
         }
