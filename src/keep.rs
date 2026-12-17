@@ -436,7 +436,7 @@ pub fn blocker(worktree: &Path, branch: &str, merged_pr: Option<u64>) -> Option<
     if same(Path::new(top.trim())) != same(worktree) || same(worktree).is_none() {
         return unknown();
     }
-    if let Some(why) = unfinished(worktree) {
+    if let Some(why) = unfinished(worktree, branch) {
         return Some(why);
     }
     // Tracked files that changed. Untracked ones are looked for below.
@@ -553,13 +553,71 @@ fn in_pull_request(worktree: &Path, head: &str, number: u64) -> bool {
     git(worktree, &["merge-base", "--is-ancestor", head, id]).is_ok()
 }
 
-/// A stash entry, or a merge, rebase, cherry-pick or revert that is not
-/// finished: work that `status` does not show.
-fn unfinished(worktree: &Path) -> Option<String> {
+/// The branch a stash message names: "WIP on <branch>: ..." or
+/// "On <branch>: ...". A branch name cannot hold a colon or a space, so the
+/// first colon ends it. `None` when the message names no branch we can match:
+/// a custom one (made by `git stash store`) or a detached HEAD ("(no branch)").
+/// The caller keeps the folder for those: it cannot tell whose they are.
+fn stash_branch(message: &str) -> Option<&str> {
+    let rest = message
+        .strip_prefix("WIP on ")
+        .or_else(|| message.strip_prefix("On "))?;
+    let (name, _) = rest.split_once(':')?;
+    (!name.is_empty() && name != "(no branch)").then_some(name)
+}
+
+/// How many stash entries may be this worktree's: made on `own` or on a
+/// branch this worktree has been on (its HEAD reflog is its own), or ones
+/// whose message names no branch. Entries of other branches, made in other
+/// worktrees or the main checkout, are not this folder's business. An empty
+/// HEAD reflog (turned off or expired) is an error: we cannot tell, so keep.
+fn own_stashes(worktree: &Path, own: &str) -> Result<u64, String> {
+    let mut names: Vec<String> = vec![own.to_owned()];
+    let head = git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    names.push(head.trim().to_owned());
+    // Without its own reflog, `log -g HEAD` quietly reads the branch's one,
+    // which has no checkouts: ask git first if HEAD's own is there.
+    git(worktree, &["reflog", "exists", "HEAD"]).map_err(|_| "no HEAD reflog".to_owned())?;
+    let log = git(worktree, &["log", "-g", "--format=%gs", "HEAD"])?;
+    for line in log.lines() {
+        let moved = line
+            .strip_prefix("checkout: moving from ")
+            .and_then(|line| line.split_once(" to "));
+        // `git branch -m` while on it: "Branch: renamed refs/heads/a to refs/heads/b".
+        let renamed = line
+            .strip_prefix("Branch: renamed refs/heads/")
+            .or_else(|| line.strip_prefix("branch: renamed refs/heads/"))
+            .and_then(|line| line.split_once(" to refs/heads/"));
+        if let Some((from, to)) = moved.or(renamed) {
+            names.extend([from.to_owned(), to.to_owned()]);
+        }
+    }
+    let stashes = git(worktree, &["log", "-g", "--format=%gs", "refs/stash"])?;
+    Ok(stashes
+        .lines()
+        .filter(|line| stash_branch(line).is_none_or(|name| names.iter().any(|seen| seen == name)))
+        .count() as u64)
+}
+
+/// A stash entry made on this worktree's branches, or a merge, rebase,
+/// cherry-pick or revert that is not finished: work that `status` does not
+/// show.
+fn unfinished(worktree: &Path, branch: &str) -> Option<String> {
     let unknown = || Some("could not be checked".to_owned());
-    // Stash entries are shared by all worktrees of the repo.
+    // Stash entries are shared by all worktrees of the repo (and live in the
+    // repo, so they survive the folder). Only those made on a branch this
+    // worktree has been on keep it: one old stash must not keep every folder.
     match git(worktree, &["rev-parse", "--verify", "-q", "refs/stash"]) {
-        Ok(_) => return Some("there are stash entries".to_owned()),
+        Ok(_) => match own_stashes(worktree, branch) {
+            Ok(0) => {}
+            Ok(n) => {
+                return Some(format!(
+                    "{} saved on its branch",
+                    count(n, "stash entry", "stash entries")
+                ));
+            }
+            Err(_) => return unknown(),
+        },
         // `-q` makes a missing ref a plain failure with no message.
         Err(error) if !error.trim().is_empty() => return unknown(),
         Err(_) => {}
@@ -908,7 +966,176 @@ mod tests {
         let (root, work, tree) = worktree("rm-stash");
         std::fs::write(tree.join(".gitignore"), "ignored\nmore\n").unwrap();
         git(&tree, &["stash"]).unwrap();
-        assert_eq!(kept(&work, &tree), "kept: there are stash entries");
+        assert_eq!(
+            kept(&work, &tree),
+            "kept: 1 stash entry saved on its branch"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Another worktree of the repo, pushed, named `name`.
+    fn second_worktree(root: &Path, work: &Path, name: &str) -> PathBuf {
+        let tree = root.join(".sugento-worktrees").join(name);
+        git(
+            work,
+            &["worktree", "add", "-q", "-b", name, &tree.to_string_lossy()],
+        )
+        .unwrap();
+        git(&tree, &["push", "-q", "origin", name]).unwrap();
+        tree
+    }
+
+    #[test]
+    fn a_stash_of_another_branch_does_not_keep_the_folder() {
+        let (root, work, tree) = worktree("rm-other-stash");
+        // An old stash made in the main checkout, and one in a sibling worktree.
+        std::fs::write(work.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&work, &["stash"]).unwrap();
+        let sibling = second_worktree(&root, &work, "sibling");
+        std::fs::write(sibling.join(".gitignore"), "ignored\nother\n").unwrap();
+        git(&sibling, &["stash"]).unwrap();
+        // Neither blocks this folder, and the stashes are still there.
+        assert_eq!(remove_if_clean(&work, &tree, "wt", None), Ok(()));
+        assert!(!tree.exists());
+        assert!(git(&work, &["rev-parse", "--verify", "-q", "refs/stash"]).is_ok());
+        // The sibling's own stash still keeps the sibling, and only it.
+        assert_eq!(
+            remove_if_clean(&work, &sibling, "sibling", None),
+            Err("kept: 1 stash entry saved on its branch".to_owned())
+        );
+        assert!(sibling.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stash_from_a_branch_the_folder_was_on_keeps_it() {
+        let (root, work, tree) = worktree("rm-moved-stash");
+        git(&tree, &["checkout", "-q", "-b", "side"]).unwrap();
+        std::fs::write(tree.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&tree, &["stash"]).unwrap();
+        git(&tree, &["checkout", "-q", "wt"]).unwrap();
+        assert_eq!(
+            kept(&work, &tree),
+            "kept: 1 stash entry saved on its branch"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unpushed_work_is_kept_next_to_an_unrelated_stash() {
+        let (root, work, tree) = worktree("rm-stash-unpushed");
+        std::fs::write(work.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&work, &["stash"]).unwrap();
+        commit(&tree, "more");
+        assert_eq!(kept(&work, &tree), "kept: 1 unpushed commit".to_owned());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Finished workers next to an old stash: the clean one is removed; the
+    /// one with unpushed work stays with its work but loses its `target`.
+    #[test]
+    fn a_kept_folder_loses_its_target_and_a_stash_elsewhere_blocks_nobody() {
+        let (root, work, clean) = worktree("rm-tidy-target");
+        let ignore = "ignored\ntarget/\n";
+        std::fs::write(work.join(".gitignore"), ignore).unwrap();
+        commit(&work, "ignore target");
+        let stuck = second_worktree(&root, &work, "stuck");
+        std::fs::write(clean.join(".gitignore"), ignore).unwrap();
+        commit(&clean, "ignore target");
+        git(&clean, &["push", "-q", "origin", "wt"]).unwrap();
+        for tree in [&clean, &stuck] {
+            std::fs::create_dir_all(tree.join("target")).unwrap();
+            std::fs::write(tree.join("target").join("big"), vec![0u8; 100]).unwrap();
+        }
+        std::fs::write(stuck.join("work.txt"), "mine").unwrap();
+        commit(&stuck, "mine");
+        // An old stash in the main checkout.
+        std::fs::write(work.join(".gitignore"), "ignored\ntarget/\nmore\n").unwrap();
+        git(&work, &["stash"]).unwrap();
+        let tidy = |tree: &Path, branch: &str| crate::Tidy {
+            repo: work.clone(),
+            worktree: tree.to_owned(),
+            branch: branch.to_owned(),
+            title: "t".into(),
+            why: crate::TidyWhy::Merged,
+            pr: None,
+            seed_running: false,
+            seed_off: false,
+            seed_list: vec!["target".into()],
+        };
+        assert_eq!(
+            crate::tidy_now(&tidy(&stuck, "stuck"))
+                .map(|why| why.contains("kept: 1 unpushed commit")),
+            Some(true)
+        );
+        assert!(stuck.join("work.txt").exists());
+        assert!(
+            !stuck.join("target").exists(),
+            "build output of a kept folder goes"
+        );
+        assert_eq!(crate::tidy_now(&tidy(&clean, "wt")), None);
+        assert!(!clean.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stash_messages_name_their_branch() {
+        assert_eq!(stash_branch("WIP on wt: abc1234 start"), Some("wt"));
+        assert_eq!(stash_branch("On wt: my note"), Some("wt"));
+        assert_eq!(
+            stash_branch("On feature/x: my note: more"),
+            Some("feature/x")
+        );
+        assert_eq!(
+            stash_branch("WIP on sugento/card-12/فرع: abc start"),
+            Some("sugento/card-12/فرع")
+        );
+        // Names none we can match: the caller keeps the folder.
+        assert_eq!(stash_branch("WIP on (no branch): abc start"), None);
+        assert_eq!(stash_branch("made by store"), None);
+        assert_eq!(stash_branch("On nowhere"), None);
+        assert_eq!(stash_branch("On : empty"), None);
+        assert_eq!(stash_branch(""), None);
+    }
+
+    #[test]
+    fn a_stash_it_cannot_place_keeps_the_folder() {
+        // A stash made on a detached HEAD, anywhere in the repo.
+        let (root, work, tree) = worktree("rm-detached-stash");
+        git(&work, &["checkout", "-q", "--detach"]).unwrap();
+        std::fs::write(work.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&work, &["stash"]).unwrap();
+        assert_eq!(
+            kept(&work, &tree),
+            "kept: 1 stash entry saved on its branch"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stash_of_its_branch_before_a_rename_keeps_the_folder() {
+        let (root, work, tree) = worktree("rm-renamed-stash");
+        git(&tree, &["checkout", "-q", "-b", "old"]).unwrap();
+        std::fs::write(tree.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&tree, &["stash"]).unwrap();
+        git(&tree, &["branch", "-m", "old", "new"]).unwrap();
+        git(&tree, &["checkout", "-q", "wt"]).unwrap();
+        assert_eq!(
+            kept(&work, &tree),
+            "kept: 1 stash entry saved on its branch"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn without_a_head_reflog_a_stash_keeps_the_folder() {
+        let (root, work, tree) = worktree("rm-no-reflog");
+        std::fs::write(work.join(".gitignore"), "ignored\nmore\n").unwrap();
+        git(&work, &["stash"]).unwrap();
+        let dir = git(&tree, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        std::fs::remove_file(PathBuf::from(dir.trim()).join("logs").join("HEAD")).unwrap();
+        assert_eq!(kept(&work, &tree), "kept: could not be checked");
+        assert!(tree.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
