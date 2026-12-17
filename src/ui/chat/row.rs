@@ -11,7 +11,7 @@ use crate::model::{Agent, AgentId, Entry, MailId, Project, Thread, Who};
 use crate::question::Question;
 use crate::stream;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Id {
     /// The id of the transcript entry.
     Entry(u64),

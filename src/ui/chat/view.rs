@@ -102,6 +102,44 @@ fn shown(app: &App) -> Option<(&Project, &Agent)> {
     Some((project, project.agent(app.selected?)?))
 }
 
+/// What the agent and other agents said in the open chat, as it lists them
+/// (its thread and chip), oldest first: what Ctrl+R quotes.
+pub fn replies(app: &App) -> Vec<(u64, &str)> {
+    let Some((project, agent)) = shown(app) else {
+        return Vec::new();
+    };
+    fn reply(entry: &Entry) -> Option<(u64, &str)> {
+        let words = chatlog::copy_text(entry).trim();
+        (matches!(entry.who, Who::Agent | Who::From(_)) && !words.is_empty())
+            .then_some((entry.id, words))
+    }
+    if app.state.old_chat {
+        // The classic log has its own window and fold keys, and no chips.
+        let skip = agent.transcript.len().saturating_sub(crate::ui::CHAT_SHOWN);
+        let entries = &agent.transcript[skip..];
+        let folds = chatlog::folds(entries, agent.busy.then_some(agent.turn_started));
+        return entries
+            .iter()
+            .zip(folds)
+            .filter(|(_, first)| {
+                first.is_none_or(|at| {
+                    app.steps_open
+                        .contains(&(agent.id, (skip + at) | chatlog::TURN))
+                })
+            })
+            .filter_map(|(entry, _)| reply(entry))
+            .collect();
+    }
+    let list = List::new(app, project, agent);
+    list.items
+        .iter()
+        .filter_map(|item| match *item {
+            Item::Entry(at) => reply(list.rows[at].entry?),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Scrolls the message a jump goes to into the middle of the chat. Asked again
 /// as the rows on the way get their real heights.
 pub fn follow(app: &App) -> Task<Message> {
@@ -261,6 +299,7 @@ pub fn sync(app: &mut App) {
     };
     // The words only change when an entry or a piece of mail is added.
     let stamp = (
+        project.key,
         agent.id,
         agent.last_entry,
         agent.transcript.len(),
@@ -275,18 +314,24 @@ pub fn sync(app: &mut App) {
     let words = rows
         .iter()
         .chain(&sent)
-        .filter_map(|row| row.entry)
-        .filter(|entry| entry.who != Who::Tool)
-        .flat_map(|entry| {
+        .filter_map(|row| Some((row.id, row.entry?)))
+        .filter(|(_, entry)| entry.who != Who::Tool)
+        .flat_map(|(id, entry)| {
             // A question card shows the question without its buttons' line.
             let asked = entry.question.as_ref().map(|_| question::text(entry));
             let plain = entry.who == Who::User;
             // A long reply is also shown cut, until it is opened.
             let words = asked.unwrap_or(&entry.text);
+            // The user's words are shown without their images and quote.
+            let words = if plain {
+                crate::quote::split_quote(crate::paste::split_attached(words).0).1
+            } else {
+                words
+            };
             [Some(words), chatlog::cut(words)]
                 .into_iter()
                 .flatten()
-                .map(move |words| (plain, words))
+                .map(move |words| (id, plain, words))
         });
     view.texts.sync(words);
 }
@@ -701,8 +746,10 @@ pub fn log<'a>(
                     && let Some(asked) = &entry.question
                 {
                     let words = question::text(entry);
-                    let words = view.texts.show(false, words, Default::default());
-                    return question_card(words, agent.id, entry, asked, speaker);
+                    let key = super::text::key(said.id, false, words);
+                    let actions = message::copy_and_quote(words, view.texts.selected(key));
+                    let words = view.texts.show(key, words, Default::default());
+                    return question_card(words, actions, agent.id, entry, asked, speaker);
                 }
                 if let Some(entry) = said.entry
                     && let Some(report) = &entry.report

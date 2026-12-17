@@ -44,7 +44,7 @@ pub struct View {
     /// Where the user is reading while scrolled up.
     pub reading: Option<Reading>,
     /// What the words were last made for.
-    pub synced: Option<(AgentId, u64, usize, u64)>,
+    pub synced: Option<(u64, AgentId, u64, usize, u64)>,
     /// The conversation picked with a chip, for each chat that is narrowed.
     pub filters: HashMap<AgentId, Filter>,
     /// The room under the newest item, as the last drawing had it.
@@ -106,6 +106,9 @@ impl View {
     }
 
     pub fn narrow(&mut self, agent: AgentId, filter: Filter) {
+        if self.filter_of(agent) != &filter {
+            self.texts.deselect();
+        }
         if filter == Filter::All {
             self.filters.remove(&agent);
         } else {

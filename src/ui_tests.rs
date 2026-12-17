@@ -3870,7 +3870,8 @@ fn a_quote_goes_from_message_to_chip_to_prompt_to_bar() {
     // In the chat the user's message has the quote above it and no `> `.
     let size = iced::Size::new(1024.0, 768.0);
     let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
-    screen.find("Please merge it").expect("the user's words");
+    // The user's words, without the quote, are selectable.
+    assert!(app.chat_rows.texts.holds("Please merge it"));
     screen
         .find(|c: Candidate<'_>| match c {
             Candidate::Text { content, .. } => content.starts_with("> ").then_some(()),
@@ -3957,6 +3958,165 @@ fn a_queued_message_keeps_its_quote_and_shows_no_raw_signs() {
     let size = iced::Size::new(1024.0, 768.0);
     let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
     screen.find("later").expect("the preview shows the words");
+    screen
+        .find(|c: Candidate<'_>| match c {
+            Candidate::Text { content, .. } => content.starts_with("> ").then_some(()),
+            _ => None,
+        })
+        .expect_err("no raw quote signs");
+}
+
+/// Ctrl+R quotes the agent's last reply, again the one before, and round to
+/// the newest; Send gives the running turn the quote as `> ` lines.
+#[test]
+fn ctrl_r_quotes_the_last_reply_and_the_agent_gets_it() {
+    let (mut app, chief) = quiet_chief_app();
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.transcript.clear();
+    agent.push(model::Who::User, "Plan the login page");
+    agent.push(model::Who::Agent, "First the form.");
+    agent.push(model::Who::User, "And then?");
+    agent.push(model::Who::Agent, "Then the tests.");
+    agent.push(model::Who::System, "A note of the app");
+    app.selected = Some(chief);
+    let _ = app.update(Message::QuoteReply);
+    assert_eq!(app.quote_here(), Some("Then the tests."));
+    let _ = app.update(Message::QuoteReply);
+    assert_eq!(app.quote_here(), Some("First the form."));
+    let _ = app.update(Message::QuoteReply);
+    assert_eq!(app.quote_here(), Some("Then the tests."), "round again");
+    app.input = "Yes, do that".to_owned();
+    let _ = app.update(Message::Send);
+    assert_eq!(app.quote_here(), None, "the quote is used up");
+    let prompt = prompt_of(&app, chief);
+    assert!(
+        prompt.contains("> Then the tests.\n\nYes, do that"),
+        "the agent gets the quote before the words: {prompt}"
+    );
+}
+
+#[test]
+fn reply_keys_need_focus_and_keep_it_across_chip_changes() {
+    use iced::futures::{FutureExt, StreamExt};
+    let mut app = demo_app();
+    let agent = &mut app.state.projects[0].agents[1];
+    agent.busy = false;
+    agent.held.clear();
+    agent.transcript.clear();
+    agent.push(model::Who::Agent, "First");
+    agent.push(model::Who::User, "Then?");
+    agent.push(model::Who::Agent, "Last");
+    app.selected = Some(agent.id);
+    let mut keys = composer_keys(&app, Default::default());
+    keys.command_char("r");
+    assert!(keys.messages.is_empty(), "the editor has no focus");
+    keys.tab(false);
+    for expected in [Some("Last"), Some("First"), None] {
+        if expected.is_some() {
+            keys.command_char("r");
+        } else {
+            keys.key(Named::Backspace);
+        }
+        let (cache, mut messages) = keys.finish();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let task = app.update(messages.pop().unwrap());
+        assert_eq!(app.quote_here(), expected);
+        keys = composer_keys(&app, cache);
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while let Some(Some(action)) = stream.next().now_or_never() {
+                if let iced_runtime::Action::Widget(mut op) = action {
+                    keys.ui.operate(&keys.renderer, op.as_mut());
+                }
+            }
+        }
+    }
+    keys.send(&iced_test::simulator::typewrite("x").collect::<Vec<_>>());
+    assert!(matches!(keys.messages.as_slice(), [Message::Edit(_)]));
+}
+
+#[test]
+fn reply_cycle_tracks_entries_and_restarts_in_a_new_conversation() {
+    use crate::ui::chat::{Event, Filter};
+    use model::{Thread, Who};
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.transcript.clear();
+    agent.push(Who::From("lead:web".into()), "Mail");
+    for words in ["Oldest", "Done", "Done", "On the card"] {
+        agent.push(Who::User, "Ready?");
+        agent.push(Who::Agent, words);
+    }
+    agent.transcript.last_mut().unwrap().thread = Thread::Card(card);
+    app.selected = Some(chief);
+    let reply = |app: &mut App, expected: &str| {
+        let _ = app.update(Message::QuoteReply);
+        assert_eq!(app.quote_here(), Some(expected));
+    };
+    reply(&mut app, "Done");
+    reply(&mut app, "Done");
+    reply(&mut app, "Oldest");
+    let _ = app.update(Message::Chat(Event::Filter(Filter::Me)));
+    reply(&mut app, "Done");
+    let _ = app.update(Message::Chat(Event::Filter(Filter::With(
+        "lead:web".into(),
+    ))));
+    reply(&mut app, "Mail");
+    let _ = app.update(Message::Chat(Event::Filter(Filter::All)));
+    let _ = app.update(Message::OpenThread(Thread::Card(card)));
+    reply(&mut app, "On the card");
+    let _ = app.update(Message::OpenThread(Thread::General));
+    reply(&mut app, "Done");
+}
+
+/// A removed quote is not sent; Ctrl+R in a chat with no reply quotes nothing.
+#[test]
+fn a_removed_quote_is_not_sent() {
+    let (mut app, chief) = quiet_chief_app();
+    let agent = app.state.projects[0].agent_mut(chief).unwrap();
+    agent.transcript.clear();
+    app.selected = Some(chief);
+    let _ = app.update(Message::QuoteReply);
+    assert_eq!(app.quote_here(), None, "no reply to quote");
+    app.state.projects[0]
+        .agent_mut(chief)
+        .unwrap()
+        .push(model::Who::Agent, "Done.");
+    let _ = app.update(Message::QuoteReply);
+    assert_eq!(app.quote_here(), Some("Done."));
+    let _ = app.update(Message::RemoveQuote);
+    assert_eq!(app.quote_here(), None);
+    app.input = "Thanks".to_owned();
+    let _ = app.update(Message::Send);
+    let prompt = prompt_of(&app, chief);
+    assert!(prompt.contains("Thanks"));
+    assert!(!prompt.contains("> Done."), "no quote: {prompt}");
+}
+
+/// A chat saved before quotes, and one saved with a quote by an earlier
+/// version, both load: Ctrl+R finds the old reply, and the old quoted
+/// message shows its words with no raw `> ` signs.
+#[test]
+fn old_saved_chats_load_and_quote() {
+    let mut json: serde_json::Value =
+        serde_json::from_str(include_str!("testdata/state-0.10.13.json")).unwrap();
+    let mut app = crate::tests::test_app();
+    app.state = serde_json::from_value(json.clone()).expect("an old chat loads");
+    app.state.current = Some(0);
+    app.selected = Some(1);
+    let _ = app.update(Message::QuoteReply);
+    assert_eq!(app.quote_here(), Some("I asked the web lead."));
+    // The user's message as an earlier version saved a quote-reply.
+    json["projects"][0]["agents"][0]["transcript"][0]["text"] =
+        "> Make it simple\n\nAdd a login page.".into();
+    app.state = serde_json::from_value(json).expect("a saved quote loads");
+    app.state.current = Some(0);
+    let _ = app.update(Message::SelectAgent(1));
+    let size = iced::Size::new(1024.0, 768.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    // The user's words, without the quote, are selectable.
+    assert!(app.chat_rows.texts.holds("Add a login page."));
+    screen.find("Make it simple").expect("the quote above them");
     screen
         .find(|c: Candidate<'_>| match c {
             Candidate::Text { content, .. } => content.starts_with("> ").then_some(()),
@@ -4157,9 +4317,14 @@ fn check_composer_focus(action: &str) {
         "enter" => keys.key(Named::Enter),
         "queue" => keys.ctrl_key(Named::Enter),
         "send" => {
-            // Activate the actual button from its keyboard focus stop.
-            keys.tab(true);
+            // Send follows the editor. Shift+Tab from the first stop leaves
+            // both unfocused, which used to trigger the editor anyway.
+            keys.tab(false);
+            assert_eq!(keys.stops(), (2, Some(1)));
+            keys.command_char("r");
+            assert!(keys.messages.is_empty());
             keys.key(Named::Enter);
+            assert!(matches!(keys.messages.as_slice(), [Message::Send]));
         }
         _ => {}
     }

@@ -13,6 +13,7 @@ use iced::{Background, Border, Color, Fill, Font, Padding, font};
 
 use super::Event;
 use super::markdown::{self, Block, Line, Mark, Tone};
+use super::row::Id;
 use crate::Message;
 use crate::style::{BG, BLUE, LINE, MUTED, TEXT, VIOLET, bold, line, mix, panel};
 use crate::table::Align;
@@ -68,27 +69,32 @@ fn part(block: Block) -> Part {
     Part { block, editors }
 }
 
-/// Names a message by its words, so that its selection stays while the chat
-/// grows. `plain` words are shown as typed.
-pub fn key(plain: bool, source: &str) -> u64 {
+/// Identical messages have independent cursors. The words distinguish the
+/// expanded and collapsed versions of one reply.
+pub fn key(id: Id, plain: bool, source: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (plain, source).hash(&mut hasher);
+    (id, plain, source).hash(&mut hasher);
     hasher.finish()
 }
 
 /// The editor contents of the messages in the open chat.
 #[derive(Default)]
-pub struct Texts(HashMap<u64, Vec<Part>>);
+pub struct Texts {
+    parts: HashMap<u64, Vec<Part>>,
+    // Only one editor can own the selection. Read its words on input, so
+    // drawing the Quote button never walks the message's blocks or cells.
+    picked: Option<((u64, usize, usize), String)>,
+}
 
 impl Texts {
     /// Makes contents for new words and drops those no longer shown.
-    pub fn sync<'a>(&mut self, shown: impl Iterator<Item = (bool, &'a str)>) {
+    pub fn sync<'a>(&mut self, shown: impl Iterator<Item = (Id, bool, &'a str)>) {
         let mut kept = HashMap::new();
-        for (plain, source) in shown {
-            let key = key(plain, source);
+        for (id, plain, source) in shown {
+            let key = key(id, plain, source);
             kept.entry(key).or_insert_with(|| {
                 // Keep the old content, and with it the selection.
-                self.0.remove(&key).unwrap_or_else(|| {
+                self.parts.remove(&key).unwrap_or_else(|| {
                     if plain {
                         let lines = source.split('\n').map(|words| Line {
                             words: words.trim_end_matches('\r').to_owned(),
@@ -101,7 +107,16 @@ impl Texts {
                 })
             });
         }
-        self.0 = kept;
+        self.parts = kept;
+        self.picked = self
+            .picked
+            .take()
+            .filter(|((key, _, _), _)| self.parts.contains_key(key));
+    }
+
+    fn editor(&mut self, (key, part, index): (u64, usize, usize)) -> Option<&mut Content> {
+        let parts = self.parts.get_mut(&key)?;
+        Some(&mut parts.get_mut(part)?.editors.get_mut(index)?.content)
     }
 
     /// Moves the cursor or the selection. Edits are ignored: the text is
@@ -110,20 +125,49 @@ impl Texts {
         if action.is_edit() {
             return;
         }
-        if let Some(editor) = self
-            .0
-            .get_mut(&key)
-            .and_then(|parts| parts.get_mut(part))
-            .and_then(|part| part.editors.get_mut(editor))
+        let at = (key, part, editor);
+        if matches!(action, Action::Scroll { .. }) {
+            if let Some(content) = self.editor(at) {
+                content.perform(action);
+            }
+            return;
+        }
+        if self.picked.as_ref().is_some_and(|(old, _)| *old != at) {
+            self.deselect();
+        }
+        if let Some(content) = self.editor(at) {
+            content.perform(action);
+            self.picked = content.selection().map(|words| (at, words));
+        }
+    }
+
+    pub fn selected(&self, key: u64) -> Option<&str> {
+        let ((owner, _, _), words) = self.picked.as_ref()?;
+        (*owner == key && !words.trim().is_empty()).then_some(words)
+    }
+
+    #[cfg(test)]
+    pub fn holds(&self, source: &str) -> bool {
+        self.parts
+            .values()
+            .flatten()
+            .flat_map(|part| &part.editors)
+            .any(|editor| editor.content.text() == source)
+    }
+
+    pub fn deselect(&mut self) {
+        if let Some((at, _)) = self.picked.take()
+            && let Some(content) = self.editor(at)
         {
-            editor.content.perform(action);
+            content.perform(Action::Move(
+                iced::widget::text_editor::Motion::DocumentStart,
+            ));
         }
     }
 
     /// A message's blocks; plain text while they are not made yet.
-    pub fn show<'a>(&'a self, plain: bool, source: &'a str, ink: Ink) -> El<'a> {
-        let key = key(plain, source);
-        let Some(parts) = self.0.get(&key) else {
+    pub fn show<'a>(&'a self, key: u64, source: &'a str, ink: Ink) -> El<'a> {
+        let Some(parts) = self.parts.get(&key) else {
             return text(source)
                 .size(ink.size)
                 .color(ink.color)
@@ -380,21 +424,81 @@ mod tests {
     fn words_can_be_selected_but_not_changed() {
         let mut texts = Texts::default();
         let source = "**Plan**\n\n| a | b |\n|---|---|\n| 1 | 2 |";
-        texts.sync([(false, source)].into_iter());
-        let key = key(false, source);
+        texts.sync([(Id::Entry(1), false, source)].into_iter());
+        let key = key(Id::Entry(1), false, source);
         texts.perform(key, 0, 0, Action::SelectAll);
         texts.perform(key, 0, 0, Action::Edit(Edit::Delete));
-        let editor = &texts.0[&key][0].editors[0];
+        let editor = &texts.parts[&key][0].editors[0];
         assert_eq!(editor.content.selection().as_deref(), Some("Plan"));
         assert_eq!(editor.content.text(), "Plan");
         // The cells of the table are editors of their own.
         texts.perform(key, 1, 3, Action::Select(Motion::DocumentEnd));
-        let cell = &texts.0[&key][1].editors[3];
+        let cell = &texts.parts[&key][1].editors[3];
         assert_eq!(cell.content.selection().as_deref(), Some("2"));
         // A sync keeps the selection; plain words are not read as markdown.
-        texts.sync([(false, source), (true, "**x**")].into_iter());
-        assert!(texts.0[&key][0].editors[0].content.selection().is_some());
-        let plain = &texts.0[&super::key(true, "**x**")][0].editors[0];
+        texts.sync([(Id::Entry(1), false, source), (Id::Entry(2), true, "**x**")].into_iter());
+        assert!(
+            texts.parts[&key][0].editors[0]
+                .content
+                .selection()
+                .is_none()
+        );
+        assert_eq!(texts.selected(key), Some("2"));
+        let plain = &texts.parts[&super::key(Id::Entry(2), true, "**x**")][0].editors[0];
         assert_eq!(plain.content.text(), "**x**");
+    }
+
+    #[test]
+    fn quote_selection_takes_only_the_selected_words_of_a_sent_reply() {
+        use iced_test::Simulator;
+        let mut app = crate::tests::test_app();
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let agent = &mut app.state.projects[0].agents[1];
+        agent.busy = false;
+        agent.transcript.clear();
+        agent.push(crate::model::Who::User, "> Previous\n\nYes please");
+        let id = agent.transcript[0].id;
+        let lead = agent.id;
+        let _ = app.update(Message::SelectAgent(lead));
+        let key = key(Id::Entry(id), true, "Yes please");
+        for _ in 0..3 {
+            let _ = app.update(Message::Chat(Event::Select(
+                key,
+                0,
+                0,
+                Action::Select(Motion::Right),
+            )));
+        }
+        let size = iced::Size::new(1024.0, 768.0);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+        screen
+            .click(crate::words::QUOTE_SELECTION)
+            .expect("selection button");
+        let messages: Vec<_> = screen.into_messages().collect();
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.quote_here(), Some("Yes"));
+        assert_eq!(app.chat_rows.texts.selected(key), None);
+    }
+
+    /// What Quote takes: the words selected in a message, and only the newest
+    /// selection, since an older one is no longer drawn.
+    #[test]
+    fn only_the_newest_selection_is_taken() {
+        let mut texts = Texts::default();
+        let source = "Same reply";
+        let one = key(Id::Entry(1), false, source);
+        let two = key(Id::Entry(2), false, source);
+        texts.sync([1, 2].into_iter().map(|id| (Id::Entry(id), false, source)));
+        texts.perform(one, 0, 0, Action::SelectAll);
+        assert_eq!(texts.selected(one), Some(source));
+        assert_eq!(texts.selected(two), None);
+        texts.perform(two, 0, 0, Action::Select(Motion::Right));
+        assert_eq!(texts.selected(one), None, "the old one ended");
+        assert_eq!(texts.selected(two), Some("S"));
+        texts.deselect();
+        assert_eq!(texts.selected(two), None);
     }
 }

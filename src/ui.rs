@@ -5632,8 +5632,9 @@ fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
 
 /// A question in the chat: its buttons while open, then the receipt.
 fn question_card<'a>(
-    // The question, as the chat view it is part of shows words.
+    // The question and its actions, as the chat view shows them.
     words: El<'a>,
+    actions: El<'a>,
     agent: AgentId,
     entry: &'a Entry,
     asked: &'a Question,
@@ -5697,7 +5698,7 @@ fn question_card<'a>(
             row![
                 byline(Icon::Alert, format!("{speaker} {label}"), tint),
                 space::horizontal(),
-                copy_button(body),
+                actions,
             ]
             .align_y(Center),
             words,
@@ -5930,7 +5931,7 @@ fn chat_log<'a>(
                     let body = question::text(entry);
                     let words = chat_text(&app.texts, Kind::Markdown, body, text_size::LABEL, TEXT)
                         .unwrap_or_else(|| rich(body));
-                    question_card(words, agent.id, entry, asked, speaker)
+                    question_card(words, copy_button(body), agent.id, entry, asked, speaker)
                 }
                 (None, Some(report)) => update_card::view(
                     entry,

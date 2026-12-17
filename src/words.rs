@@ -160,6 +160,22 @@ pub fn chip(saved: &str) -> String {
 /// The keys under the message box while the agent works. Short, so the
 /// Stop and Send buttons keep their room; the first Esc says how to stop.
 pub const BUSY_KEYS: &str = "Enter: send now  ·  Queue: later";
+/// Under the message box while a quote is over it.
+pub fn quote_keys() -> String {
+    let m = crate::shortcuts::modifier();
+    format!("{m}+R: earlier reply  ·  Backspace: remove")
+}
+
+/// Composer shortcut in the F1 list.
+pub const QUOTE_HELP: &str =
+    "In the message box, quote the latest reply. Press again for an older one.";
+
+/// The Quote button of a message.
+pub const QUOTE: &str = "Quote";
+
+/// The Quote button of a message, when part of its words is selected.
+pub const QUOTE_SELECTION: &str = "Quote selection";
+
 /// Live sessions take Enter next even after a failure. Queue waits for success.
 pub const LIVE_KEYS: &str = "Enter: next  ·  Queue: after success";
 

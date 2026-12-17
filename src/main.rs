@@ -1170,6 +1170,9 @@ pub enum Message {
     QuoteWords(String),
     /// Take the quote out of the message box.
     RemoveQuote,
+    /// Ctrl+R in the message box: quote the agent's last reply in this chat;
+    /// pressed again, the reply before it.
+    QuoteReply,
     /// Open a sent image in the system's viewer.
     OpenImage(String),
     Stop(AgentId),
@@ -1217,6 +1220,8 @@ pub struct Quoted {
     agent: AgentId,
     thread: model::Thread,
     words: String,
+    // Only a keyboard quote continues a cycle, in the same conversation.
+    reply: Option<(u64, ui::chat::Filter)>,
 }
 
 /// Folders being cleaned, counted: two jobs (the normal cleanup and 'Free now')
@@ -3258,10 +3263,15 @@ impl App {
             Task::none()
         };
         let project = self.project().map(|p| p.key);
+        let chat = (self.selected, self.thread);
         let task = self.apply(message);
+        let changed_project = self.project().map(|p| p.key) != project;
+        if changed_project || chat != (self.selected, self.thread) {
+            self.chat_rows.texts.deselect();
+        }
         // A deletion can put a different project at the very same index.
         // Drop both the cached rows and their expansion before the next draw.
-        if self.project().map(|p| p.key) != project {
+        if changed_project {
             self.strip = Default::default();
         }
         if check_palette && self.palette.open {
@@ -3307,6 +3317,12 @@ impl App {
         let quoted = self.quote.as_ref()?;
         (self.here()? == (quoted.project, quoted.agent, quoted.thread))
             .then_some(quoted.words.as_str())
+    }
+
+    /// What the agent and other agents said in the open chat, as it shows
+    /// them, oldest first: what Ctrl+R quotes.
+    fn replies_here(&self) -> Vec<(u64, &str)> {
+        ui::chat::replies(self)
     }
 
     /// Takes the quote out; words from another chat are dropped, not sent.
@@ -3397,6 +3413,7 @@ impl App {
                     | Message::RemoveImage(_)
                     | Message::QuoteWords(_)
                     | Message::RemoveQuote
+                    | Message::QuoteReply
                     | Message::OpenImage(_)
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
@@ -3472,6 +3489,14 @@ impl App {
                         demo::end_cards(&mut self.state.projects[0]);
                     }
                     demo::sync(&mut self.state.projects[0]);
+                    // `--quote` shows a quote-reply in the open chat once the
+                    // demo has settled: one sent earlier, then Ctrl+R once.
+                    if before < END_AT
+                        && ticks >= END_AT
+                        && std::env::args().any(|arg| arg == "--quote")
+                    {
+                        demo::quote_reply(self);
+                    }
                 }
                 // Some card states depend on time passing, so look again now and then.
                 if crossed(before, ticks, 60, 0) && !self.demo {
@@ -4940,17 +4965,52 @@ impl App {
                 Task::none()
             }
             Message::QuoteWords(words) => {
+                // The selection it may have come from has done its job.
+                self.chat_rows.texts.deselect();
                 self.quote = self.here().map(|(project, agent, thread)| Quoted {
                     project,
                     agent,
                     thread,
                     words,
+                    reply: None,
                 });
-                Task::none()
+                // Adding or removing the chip moves the editor in the widget tree.
+                focus::composer()
             }
             Message::RemoveQuote => {
                 self.quote = None;
-                Task::none()
+                focus::composer()
+            }
+            Message::QuoteReply => {
+                let Some((project, agent, thread)) = self.here() else {
+                    return Task::none();
+                };
+                let filter = self.chat_rows.filter_of(agent);
+                let replies = self.replies_here();
+                // Identical replies are still different entries. If the entry
+                // disappeared or the conversation changed, start at the newest.
+                let earlier = self.quote.as_ref().and_then(|quote| {
+                    let (id, chip) = quote.reply.as_ref()?;
+                    if (quote.project, quote.agent, quote.thread) != (project, agent, thread)
+                        || chip != filter
+                    {
+                        return None;
+                    }
+                    let at = replies.iter().position(|(entry, _)| entry == id)?;
+                    replies[..at].last()
+                });
+                let Some(&(id, words)) = earlier.or(replies.last()) else {
+                    return Task::none();
+                };
+                self.quote = Some(Quoted {
+                    project,
+                    agent,
+                    thread,
+                    words: words.to_owned(),
+                    reply: Some((id, filter.clone())),
+                });
+                self.chat_rows.texts.deselect();
+                focus::composer()
             }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {
