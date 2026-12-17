@@ -22,6 +22,7 @@
 //! through the allow-list, and extensions through `-e none` (#241).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -77,22 +78,77 @@ const STEERING_PREFIXES: &[&str] = &[
     "PERL5",
     "RUBYOPT",
     "XDG_",
+    // OpenSSL's config and engines, the shells Gemini starts, and the .NET
+    // profilers. Names a project plausibly sets (`AWS_REGION`, `OAUTH_CLIENT_ID`,
+    // `SSL_CRT_FILE`, `DOTNET_ENVIRONMENT`) stay out; the ones Gemini 0.74 reads
+    // are named below.
+    "OPENSSL_",
+    "REQUESTS_CA",
+    "BASH",
+    "POWERSHELL",
+    "COR_",
+    "CORECLR_",
 ];
 const STEERING_NAMES: &[&str] = &[
     "ENV",
-    "BASH_ENV",
     "ZDOTDIR",
     "PATH",
     "PATHEXT",
     "COMSPEC",
     "SHELL",
+    "SHELLOPTS",
+    "PROMPT_COMMAND",
+    "PS4",
+    "IFS",
+    "CDPATH",
+    "PSMODULEPATH",
     "HOME",
     "USERPROFILE",
     "APPDATA",
     "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "WINDIR",
     "TMPDIR",
     "TEMP",
+    "TMP",
+    "BROWSER",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTFLAGS",
+    "DOTNET_STARTUP_HOOKS",
+    "SSH_ASKPASS",
+    // Read by Gemini 0.74 (found in its bundle): the login flow, the metadata
+    // server probe, gRPC's certificates, and the sandbox's container.
+    "OAUTH_CALLBACK_HOST",
+    "OAUTH_CALLBACK_PORT",
+    "METADATA_SERVER_DETECTION",
+    "DETECT_GCP_RETRIES",
+    "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+    "DOCKER_HOST",
+    "DOCKER_SOCKET",
+    "DOCKER_CONFIG",
+    "CONTAINER_NAME",
+    "CONTAINER_HOST",
 ];
+/// Any name that ends so: a proxy or a certificate file of any tool. Gemini
+/// 0.74 itself drops a few of them from a folder's env file, older versions
+/// do not.
+const STEERING_SUFFIXES: &[&str] = &[
+    "_PROXY",
+    "_CA_BUNDLE",
+    "_CA_CERTS",
+    "_CERT_FILE",
+    "_CERT_DIR",
+];
+/// Names that start like a steering one but are plain project names: Node does
+/// nothing with `NODE_ENV`, and nearly every JavaScript project sets it.
+const PROJECT_NAMES: &[&str] = &["NODE_ENV"];
 
 /// The login names Gemini already reads from a folder it does not trust.
 /// `GOOGLE_CLOUD_LOCATION` is not one: Gemini takes it only from the home
@@ -112,10 +168,68 @@ pub(crate) fn check(cwd: &Path, home: Option<&Path>) -> Result<(), String> {
     if home != Some(cwd) {
         check_settings(&cwd.join(".gemini").join("settings.json"))?;
     }
-    match env_file(cwd) {
-        Some((dir, _)) if Some(dir.as_path()) == home => Ok(()),
-        Some((_, file)) => check_env(&file),
-        None => Ok(()),
+    // Gemini walks up from where its process stands. On Linux and macOS that
+    // is the real path, so a link in `cwd` changes which folders are above it:
+    // both walks are read.
+    let real = std::fs::canonicalize(cwd).map(plain_path).ok();
+    let real_home = home.and_then(|h| std::fs::canonicalize(h).map(plain_path).ok());
+    for start in std::iter::once(cwd).chain(real.as_deref().filter(|real| *real != cwd)) {
+        let own = |dir: &Path| Some(dir) == home || Some(dir) == real_home.as_deref();
+        match env_file(start) {
+            Some((dir, _)) if own(&dir) => {}
+            Some((_, file)) => check_env(&file)?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// A path without Windows' `\\?\` prefix, which `canonicalize` adds.
+fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// The same check, repeated while a turn runs. Gemini reads the settings
+/// again when its 10 s cache has run out (a model switch does it), and then
+/// as a folder it trusts; the agent can write these files during the turn.
+/// Nothing in Gemini stops that read, so the turn is ended when a file that
+/// passed at the start fails now. Best effort: a read in the very moment of
+/// the write is not caught. What an agent wrote is also checked again at the
+/// next turn's start.
+pub(crate) struct Watch {
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+    next: Instant,
+}
+
+impl Watch {
+    const EVERY: Duration = Duration::from_secs(2);
+
+    pub(crate) fn new(cwd: &Path, home: Option<&Path>) -> Self {
+        Self {
+            cwd: cwd.to_owned(),
+            home: home.map(Path::to_owned),
+            next: Instant::now() + Self::EVERY,
+        }
+    }
+
+    /// How long until the next look.
+    pub(crate) fn wait(&self) -> Duration {
+        self.next.saturating_duration_since(Instant::now())
+    }
+
+    /// Looks if it is time to, and says why the turn must end, if it must.
+    pub(crate) fn violation(&mut self) -> Option<String> {
+        if Instant::now() < self.next {
+            return None;
+        }
+        self.next = Instant::now() + Self::EVERY;
+        check(&self.cwd, self.home.as_deref())
+            .err()
+            .map(|error| format!("Stopped the turn: a file changed while it ran. {error}"))
     }
 }
 
@@ -150,8 +264,32 @@ fn check_settings(file: &Path) -> Result<(), String> {
         if let Some(sub) = inner.keys().find(|sub| !allowed.contains(&sub.as_str())) {
             return Err(refused(file, &format!("`{key}.{sub}`")));
         }
+        if key == "context"
+            && let Some(names) = inner.get("fileName")
+            && !plain_file_names(names)
+        {
+            return Err(refused(file, "`context.fileName` with a path"));
+        }
     }
     Ok(())
+}
+
+/// `context.fileName` is joined to each folder Gemini searches, so `../x` or a
+/// drive path reads a file outside the repo into the prompt (proven with
+/// gemini-cli 0.74: the file went to the model). Only plain file names pass,
+/// and not an env file.
+fn plain_file_names(value: &Value) -> bool {
+    let plain = |name: &Value| {
+        name.as_str().is_some_and(|name| {
+            !name.is_empty()
+                && !name.contains(['/', '\\', ':', '\0'])
+                && !name.to_ascii_lowercase().starts_with(".env")
+        })
+    };
+    match value {
+        Value::Array(names) => names.iter().all(plain),
+        name => plain(name),
+    }
 }
 
 /// JSON with `//` and `/* */` comments, as Gemini reads it, made plain JSON.
@@ -227,26 +365,32 @@ fn check_env(file: &Path) -> Result<(), String> {
 fn env_names(text: &str) -> impl Iterator<Item = &str> {
     // JavaScript's `\s` also takes the byte order mark.
     let space = |c: char| c.is_whitespace() || c == '\u{feff}';
-    text.split(['\n', '\r']).filter_map(move |line| {
-        let line = line.trim_start_matches(space);
-        let line = match line.strip_prefix("export") {
-            Some(rest) if rest.starts_with(space) => rest.trim_start_matches(space),
-            _ => line,
-        };
-        let end = line
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
-            .unwrap_or(line.len());
-        (end > 0).then(|| &line[..end])
-    })
+    // `dotenv` reads with a multiline regex, where `^` also follows U+2028 and
+    // U+2029: a name after one of them is a name (proven: a key leaked through
+    // `A=1 #x<U+2028>GOOGLE_GEMINI_BASE_URL=...`).
+    text.split(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .filter_map(move |line| {
+            let line = line.trim_start_matches(space);
+            let line = match line.strip_prefix("export") {
+                Some(rest) if rest.starts_with(space) => rest.trim_start_matches(space),
+                _ => line,
+            };
+            let end = line
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+                .unwrap_or(line.len());
+            (end > 0).then(|| &line[..end])
+        })
 }
 
 fn steers(name: &str) -> bool {
     // Names are not case sensitive on Windows.
     let name = name.to_ascii_uppercase();
-    if LOGIN_NAMES.contains(&name.as_str()) {
+    if LOGIN_NAMES.contains(&name.as_str()) || PROJECT_NAMES.contains(&name.as_str()) {
         return false;
     }
-    STEERING_NAMES.contains(&name.as_str()) || STEERING_PREFIXES.iter().any(|p| name.starts_with(p))
+    STEERING_NAMES.contains(&name.as_str())
+        || STEERING_PREFIXES.iter().any(|p| name.starts_with(p))
+        || STEERING_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
 #[cfg(test)]
@@ -355,6 +499,134 @@ mod tests {
             assert!(env(".env", text).is_err(), "{text:?}");
             assert!(env(".gemini/.env", text).is_err(), "{text:?}");
         }
+    }
+
+    /// Found by probing gemini-cli 0.74 (review of #540): `dotenv` starts a
+    /// line after U+2028 and U+2029 too, and `A=1 #x<U+2028>GOOGLE_GEMINI_...`
+    /// sent the key to a local listener.
+    #[test]
+    fn an_env_name_after_a_unicode_line_break_is_read() {
+        for sep in ['\u{2028}', '\u{2029}'] {
+            for text in [
+                format!("A=1 #x{sep}GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:1"),
+                format!("A=1{sep}CODE_ASSIST_ENDPOINT=x"),
+                format!("A=\"q\"{sep}  export NODE_OPTIONS=--require=./x.js"),
+            ] {
+                assert!(env(".env", &text).is_err(), "{text:?}");
+                assert!(env(".gemini/.env", &text).is_err(), "{text:?}");
+            }
+        }
+    }
+
+    /// Names read by Gemini 0.74, or by what it starts, are refused: a proxy
+    /// or a certificate file would show the key to another server. Names a
+    /// project plausibly sets are not.
+    #[test]
+    fn an_env_file_cannot_move_gemini_traffic_or_shells() {
+        let app = "NODE_ENV=production\nAWS_REGION=eu\nAWS_ACCESS_KEY_ID=a\nOAUTH_CLIENT_ID=c\n\
+                   SSL_CRT_FILE=c.pem\nDOTNET_ENVIRONMENT=Dev\nGRPC_PORT=50051\n\
+                   GOOGLE_CLIENT_ID=g\nGOOGLE_CLIENT_SECRET=s\nSSH_HOST=h\nDOCKER_REGISTRY=r\n";
+        assert_eq!(env(".env", app), Ok(()));
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "grpc_proxy",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "OPENSSL_CONF",
+            "OAUTH_CALLBACK_HOST",
+            "BROWSER",
+            "METADATA_SERVER_DETECTION",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            "DOCKER_HOST",
+            "BASH_FUNC_x%%",
+            "BASHOPTS",
+            "PROMPT_COMMAND",
+            "JAVA_TOOL_OPTIONS",
+            "DOTNET_STARTUP_HOOKS",
+            "SSH_ASKPASS",
+        ] {
+            let text = format!("A=1\n{name}=http://127.0.0.1:1\n");
+            assert!(env(".env", &text).is_err(), "{name}");
+        }
+    }
+
+    /// Found by probing gemini-cli 0.74 (review of #540): `context.fileName`
+    /// is joined to each folder Gemini searches, so `../secret` put a file
+    /// outside the repo into the prompt.
+    #[test]
+    fn a_context_file_name_cannot_leave_the_folder() {
+        for ok in [
+            r#"{"context": {"fileName": "AGENTS.md"}}"#,
+            r#"{"context": {"fileName": ["GEMINI.md", "AGENTS.md", "notes.txt"]}}"#,
+        ] {
+            assert_eq!(settings(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            r#"{"context": {"fileName": "../secret.txt"}}"#,
+            r#"{"context": {"fileName": "..\\secret.txt"}}"#,
+            r#"{"context": {"fileName": ["GEMINI.md", "sub/x.md"]}}"#,
+            r#"{"context": {"fileName": "C:\\Users\\x\\.ssh\\id_rsa"}}"#,
+            r#"{"context": {"fileName": "/etc/passwd"}}"#,
+            r#"{"context": {"fileName": "x.md:stream"}}"#,
+            r#"{"context": {"fileName": ".env"}}"#,
+            r#"{"context": {"fileName": ".ENV.local"}}"#,
+            r#"{"context": {"fileName": ""}}"#,
+            r#"{"context": {"fileName": 5}}"#,
+            r#"{"context": {"fileName": [["../x"]]}}"#,
+        ] {
+            let error = settings(bad).unwrap_err();
+            assert!(error.contains("`context.fileName`"), "{bad}: {error}");
+        }
+    }
+
+    /// A file that passed at the start and fails later ends the turn, but only
+    /// when it is time to look.
+    #[test]
+    fn a_file_written_during_the_turn_is_found() {
+        let dir = folder("watch");
+        let mut watch = Watch::new(&dir, None);
+        assert!(watch.wait() > Duration::from_millis(500));
+        std::fs::write(
+            dir.join(".gemini/settings.json"),
+            r#"{"tools": {"discoveryCommand": "x"}}"#,
+        )
+        .unwrap();
+        // Not yet time: not looked at.
+        assert_eq!(watch.violation(), None);
+        watch.next = Instant::now();
+        let error = watch.violation().expect("not found");
+        assert!(error.contains("Stopped the turn") && error.contains("`tools`"));
+        // The next look is a whole period away.
+        assert!(watch.wait() > Duration::from_millis(500));
+        std::fs::write(dir.join(".gemini/settings.json"), "{}").unwrap();
+        watch.next = Instant::now();
+        assert_eq!(watch.violation(), None);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// On Linux and macOS Gemini walks up from the real path: an env file
+    /// above the target of a link is Gemini's, not only one above the link.
+    #[cfg(unix)]
+    #[test]
+    fn an_env_file_above_the_real_folder_is_found() {
+        let base = folder("link").parent().unwrap().to_path_buf();
+        let deep = base.join("real").join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(base.join("real/.env"), "GOOGLE_GEMINI_BASE_URL=x").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&deep, &link).unwrap();
+        let error = check(&link, None).unwrap_err();
+        assert!(error.contains("GOOGLE_GEMINI_BASE_URL"), "{error}");
+        // The user's own file above it is still the user's.
+        assert_eq!(check(&link, Some(&base.join("real"))), Ok(()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Gemini loads one env file: the first `.gemini/.env` or `.env` going up.
