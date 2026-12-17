@@ -2131,6 +2131,288 @@ impl Keys<'_> {
     }
 }
 
+fn layout_composer(editor: &mut impl iced::advanced::text::Editor<Font = iced::Font>) {
+    use iced::advanced::text;
+    editor.update(
+        iced::Size::new(500.0, 80.0),
+        iced::Font::DEFAULT,
+        iced::Pixels(14.0),
+        text::LineHeight::default(),
+        text::Wrapping::default(),
+        &mut text::highlighter::PlainText,
+    );
+}
+
+#[test]
+fn rtl_composer_empty_and_english_keep_ltr_positions() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+
+    for text in ["", "Rust 123"] {
+        let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text(text);
+        layout_composer(&mut editor);
+        let mut previous = 0.0;
+        for column in 0..=text.len() {
+            let Selection::Caret(point) = editor.selection() else {
+                panic!("expected caret");
+            };
+            assert_eq!(editor.cursor().position.column, column);
+            if column == 0 {
+                assert_eq!(point, iced::Point::ORIGIN);
+            } else {
+                assert!(point.x > previous);
+            }
+            previous = point.x;
+            editor.perform(Action::Move(Motion::Right));
+        }
+        editor.perform(Action::Select(Motion::Home));
+        if text.is_empty() {
+            assert_eq!(editor.copy(), None);
+            assert!(matches!(editor.selection(), Selection::Caret(_)));
+        } else {
+            assert_eq!(editor.copy().as_deref(), Some(text));
+            let Selection::Range(spans) = editor.selection() else {
+                panic!("expected English selection");
+            };
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].x, 0.0);
+            assert!((spans[0].width - previous).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn rtl_composer_steps_across_digits_and_stops_at_the_visual_edge() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+
+    let text = "مَر Rust 123";
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text(text);
+    layout_composer(&mut editor);
+    let x = |selection| match selection {
+        Selection::Caret(point) => point.x,
+        _ => panic!("expected caret"),
+    };
+    let mut previous = x(editor.selection());
+    for prefix in ["مَ", "مَر", "مَر "] {
+        editor.perform(Action::Move(Motion::Left));
+        assert_eq!(editor.cursor().position.column, prefix.len());
+        let next = x(editor.selection());
+        assert!(next < previous);
+        previous = next;
+    }
+    for _ in 0..3 {
+        editor.perform(Action::Select(Motion::Left));
+    }
+    assert_eq!(editor.copy().as_deref(), Some("123"));
+    let Selection::Range(spans) = editor.selection() else {
+        panic!("expected selected digits");
+    };
+    assert_eq!(spans.len(), 1);
+    assert!((spans[0].x + spans[0].width - previous).abs() < 0.1);
+    editor.perform(Action::Move(Motion::Left));
+    assert!((x(editor.selection()) - spans[0].x).abs() < 0.1);
+    for _ in "Rust ".chars() {
+        previous = x(editor.selection());
+        editor.perform(Action::Move(Motion::Left));
+        assert!(x(editor.selection()) < previous);
+    }
+    let edge = x(editor.selection());
+    assert_eq!(editor.cursor().position.column, "مَر ".len());
+    editor.perform(Action::Move(Motion::Left));
+    assert_eq!(x(editor.selection()), edge);
+    editor.perform(Action::Move(Motion::Home));
+    editor.perform(Action::Move(Motion::End));
+    assert_eq!(x(editor.selection()), edge);
+    editor.perform(Action::Move(Motion::Home));
+    editor.perform(Action::Select(Motion::End));
+    assert_eq!(editor.copy().as_deref(), Some(text));
+}
+
+#[test]
+fn rtl_composer_crosses_a_newline_after_a_reversed_run() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion};
+    for (line, arrow) in [("Rust مرحبا", Motion::Right), ("مرحبا 123", Motion::Left)] {
+        let mut editor =
+            <iced::Renderer as text::Renderer>::Editor::with_text(&format!("{line}\nnext"));
+        layout_composer(&mut editor);
+        editor.perform(Action::Move(Motion::End));
+        editor.perform(Action::Select(arrow));
+        assert_eq!(editor.copy().as_deref(), Some("\n"));
+        assert_eq!(editor.cursor().position.line, 1);
+        assert_eq!(editor.cursor().position.column, 0);
+    }
+}
+
+#[test]
+fn rtl_composer_scrolling_away_keeps_the_caret_outside_the_view() {
+    check_scrolled_caret(&["مرحبا"; 40].join("\n"), 39);
+    check_scrolled_caret(&"مرحبا بالعالم ".repeat(150), 0);
+}
+
+fn check_scrolled_caret(lines: &str, last_line: usize) {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text(lines);
+    let caret_y = |selection| match selection {
+        Selection::Caret(point) => point.y,
+        _ => panic!("expected caret"),
+    };
+    layout_composer(&mut editor);
+    assert_eq!(caret_y(editor.selection()), 0.0);
+    editor.perform(Action::Scroll { lines: 40 });
+    layout_composer(&mut editor);
+    assert_eq!(editor.cursor().position.line, 0);
+    assert!(caret_y(editor.selection()) <= -14.0);
+
+    editor.perform(Action::Move(Motion::DocumentEnd));
+    layout_composer(&mut editor);
+    assert!((0.0..80.0).contains(&caret_y(editor.selection())));
+    editor.perform(Action::Scroll { lines: -40 });
+    layout_composer(&mut editor);
+    assert_eq!(editor.cursor().position.line, last_line);
+    assert!(caret_y(editor.selection()) >= 80.0);
+}
+
+#[test]
+fn rtl_composer_marks_a_selected_newline() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا\nاليوم");
+    layout_composer(&mut editor);
+    editor.perform(Action::Move(Motion::End));
+    let Selection::Caret(end) = editor.selection() else {
+        panic!("expected end of first line");
+    };
+    editor.perform(Action::Select(Motion::Left));
+    assert_eq!(editor.copy().as_deref(), Some("\n"));
+    let Selection::Range(spans) = editor.selection() else {
+        panic!("expected newline marker");
+    };
+    assert_eq!(spans.len(), 1);
+    assert!(spans[0].width > 0.0 && spans[0].height > 0.0);
+    assert_eq!(spans[0].y, end.y);
+    assert!((spans[0].x + spans[0].width - end.x).abs() < 1.0);
+}
+
+#[test]
+fn rtl_composer_collapses_english_selection_to_visual_edges() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    for (motion, prefix) in [(Motion::Left, "مرحبا R"), (Motion::Right, "مرحبا Rus")] {
+        let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا Rust اليوم");
+        layout_composer(&mut editor);
+        for _ in "مرحبا ".chars() {
+            editor.perform(Action::Move(Motion::Left));
+        }
+        let x = |selection| match selection {
+            Selection::Caret(point) => point.x,
+            _ => panic!("expected caret"),
+        };
+        // Enter Rust from its visual right, then step left over s and back.
+        editor.perform(Action::Move(Motion::Left));
+        assert_eq!(editor.cursor().position.column, "مرحبا Rus".len());
+        let after_s = x(editor.selection());
+        editor.perform(Action::Move(Motion::Left));
+        assert!(x(editor.selection()) < after_s);
+        editor.perform(Action::Move(Motion::Right));
+        assert_eq!(x(editor.selection()), after_s);
+        for _ in 0..2 {
+            editor.perform(Action::Select(Motion::Left));
+        }
+        assert_eq!(editor.copy().as_deref(), Some("us"));
+        let Selection::Range(spans) = editor.selection() else {
+            panic!("expected selected run");
+        };
+        assert!(spans[0].x < after_s);
+        assert!((spans[0].x + spans[0].width - after_s).abs() < 1.0);
+        let expected = if matches!(motion, Motion::Left) {
+            spans[0].x
+        } else {
+            spans[0].x + spans[0].width
+        };
+        editor.perform(Action::Move(motion));
+        assert_eq!(editor.cursor().position.column, prefix.len());
+        let Selection::Caret(point) = editor.selection() else {
+            panic!("expected collapsed selection");
+        };
+        assert!((point.x - expected).abs() < 1.0);
+    }
+}
+
+#[test]
+fn rtl_composer_highlight_joins_the_two_caret_positions() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا بالعالم");
+    layout_composer(&mut editor);
+    let caret = |selection| match selection {
+        Selection::Caret(point) => point.x,
+        _ => panic!("expected caret"),
+    };
+    let home = caret(editor.selection());
+    assert!((498.0..500.0).contains(&home));
+    editor.perform(Action::Move(Motion::End));
+    let end = caret(editor.selection());
+    assert!(end < home && end > 250.0);
+    editor.perform(Action::Select(Motion::Home));
+    let Selection::Range(spans) = editor.selection() else {
+        panic!("expected selection");
+    };
+    assert_eq!(spans.len(), 1);
+    assert!((spans[0].x - end).abs() < 1.0);
+    assert!((spans[0].x + spans[0].width - home).abs() <= 1.1);
+}
+
+#[test]
+fn rtl_composer_navigation_and_selection() {
+    use iced::widget::text_editor::{Action, Motion};
+    let mut app = demo_app();
+    app.selected = Some(app.state.projects[0].agents[1].id);
+    let edit = |app: &mut App, action| {
+        let _ = app.update(Message::Edit(action));
+        app.editor.cursor().position.column
+    };
+    let draw = |app: &App, name| {
+        let mut keys = Keys::new(app.view());
+        keys.tab(true); // Nonempty input enables Send, the last focus stop.
+        keys.tab(true); // Composer
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            keys.save(&dir, name);
+        }
+    };
+    let text = "مرحبا بالعالم";
+    let _ = app.update(Message::Input(text.into()));
+    draw(&app, "rtl-end");
+    assert_eq!(edit(&mut app, Action::Move(Motion::Home)), 0);
+    assert_eq!(edit(&mut app, Action::Move(Motion::Left)), "م".len());
+    assert_eq!(edit(&mut app, Action::Move(Motion::Right)), 0);
+    assert_eq!(edit(&mut app, Action::Move(Motion::End)), text.len());
+    for _ in "بالعالم".chars() {
+        edit(&mut app, Action::Move(Motion::Right));
+    }
+    draw(&app, "rtl-caret");
+    edit(&mut app, Action::Select(Motion::End));
+    assert_eq!(app.editor.selection().as_deref(), Some("بالعالم"));
+    draw(&app, "rtl-selection");
+    assert_eq!(edit(&mut app, Action::Move(Motion::Left)), text.len());
+    edit(&mut app, Action::Select(Motion::Home));
+    assert_eq!(edit(&mut app, Action::Move(Motion::Right)), 0);
+
+    let _ = app.update(Message::Input("مرحبا Rust اليوم".into()));
+    drop(Keys::new(app.view()));
+    edit(&mut app, Action::Move(Motion::Home));
+    for _ in "مرحبا ".chars() {
+        edit(&mut app, Action::Move(Motion::Left));
+    }
+    for _ in 0..4 {
+        edit(&mut app, Action::Select(Motion::Left));
+    }
+    assert_eq!(app.editor.selection().as_deref(), Some("Rust"));
+    draw(&app, "rtl-mixed");
+}
+
 /// Pictures for the pull request, only when SUGENTO_EVIDENCE names a folder:
 /// the focus ring on a toolbar button, on a card, and on the chat box.
 #[test]
