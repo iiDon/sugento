@@ -256,6 +256,9 @@ pub struct Agent {
     /// Ignore the old turn's session and retire its live process before the next turn.
     #[serde(skip)]
     pub tool_changed: bool,
+    /// A failed MCP connection gives the next turn the block before we retry.
+    #[serde(skip)]
+    pub block_next: bool,
     pub cwd: PathBuf,
     /// Session id of the command-line tool, so the next turn continues the same chat.
     pub session: Option<String>,
@@ -431,6 +434,7 @@ impl Agent {
             spec,
             lead_override: false,
             tool_changed: false,
+            block_next: false,
             cwd,
             session: None,
             primed: false,

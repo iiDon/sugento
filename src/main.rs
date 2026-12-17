@@ -6998,6 +6998,7 @@ impl App {
             };
             let mut project_config: Option<String> = None;
             let mut pass = match server
+                .filter(|_| !agent.block_next || agent.tool_changed)
                 .map(|server| match agent.spec.provider {
                     Provider::Codex => server.pass_codex(owner, agent.role.clone()),
                     _ => server.pass(owner, agent.role.clone()),
@@ -7031,12 +7032,15 @@ impl App {
             });
             // The brief is part of the opening, not a note: a stopped turn
             // leaves no copy of it behind to be said twice.
+            let opening_len = preamble.len();
             let preamble = match said {
                 Some(said) => format!("{said}\n\n{preamble}"),
                 None => preamble,
             };
+            let opening = preamble.len() - opening_len..preamble.len();
             let full_access = project.full_access;
             let agent = &mut project.agents[index];
+            agent.block_next = false;
             // Notes too: a failed turn leaves its mail there.
             let told: Vec<String> = notes.iter().chain(&mail).cloned().collect();
             agent.turn_mail = agent.mail_ids(told.iter());
@@ -7225,15 +7229,21 @@ impl App {
             // If this turn has to run on the per-turn runner after all (the
             // process was closed), it gets a token of its own, with the
             // same repo servers.
-            if let (Some(live), Some(server)) = (&live, server.cloned()) {
-                let role = project.agents[index].role.clone();
-                live.set_fresh(fresh_pass(
+            if let (true, Some(live), Some(server)) = (tools, &live, server.cloned()) {
+                let agent = &project.agents[index];
+                let make = fresh_pass(
                     server,
                     owner,
-                    role,
+                    agent.role.clone(),
                     request.provider,
                     project_config,
-                ));
+                );
+                // If even a fresh token fails, replace just the instructions.
+                // Keep the card brief, interruption, notes and mail intact.
+                let mut block = request.prompt.clone();
+                let text = prompts::preamble(project, agent);
+                block.replace_range(opening, &format!("{UPDATED}\n{text}{NO_TOOLS}"));
+                live.set_fresh(make, block);
             }
             let live_connected = live.as_ref().is_some_and(|l| l.connected() == Some(true));
             #[cfg(test)]
@@ -7403,6 +7413,10 @@ impl App {
                 if turn.tools {
                     turn.connected = connected;
                     if !connected {
+                        // This may precede Session if the fallback lost its token.
+                        // Never cache a tools version for a block prompt.
+                        turn.instructions = Some(String::new());
+                        agent.block_next = true;
                         // A live process whose server is down would stay so
                         // for every turn: it closes after this one.
                         turn.retire_live = true;
@@ -9762,10 +9776,7 @@ fn instructions_in(
     if primed && held == version {
         return (String::new(), None);
     }
-    let mut text = prompts::preamble(project, agent);
-    if tools {
-        text.push_str(prompts::TOOLS);
-    }
+    let mut text = prompts::instructions(project, agent, tools);
     if primed {
         text = format!("{UPDATED}\n{text}");
     }

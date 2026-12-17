@@ -943,10 +943,13 @@ fn after_a_cut_with_no_answer_the_fallback_turn_gets_a_new_token() {
         // The closed process took its token; the app gives one for this turn.
         let made = Arc::new(AtomicBool::new(false));
         let (flag, server) = (made.clone(), f.server.clone());
-        f.live.set_fresh(Box::new(move || {
-            flag.store(true, Ordering::SeqCst);
-            server.pass(owner(2), role()).ok()
-        }));
+        f.live.set_fresh(
+            Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                server.pass(owner(2), role()).ok()
+            }),
+            "block".into(),
+        );
         let seen = Arc::new(Mutex::new(None));
         let slot = seen.clone();
         let events: Vec<RunEvent> = tokio::time::timeout(
@@ -979,6 +982,35 @@ fn after_a_cut_with_no_answer_the_fallback_turn_gets_a_new_token() {
         // A new token, not the revoked one.
         assert_ne!(attach.token, f.attach.token);
         assert!(f.server.owner(&f.attach.token).is_none());
+    });
+}
+
+#[test]
+fn a_fallback_without_a_fresh_token_uses_the_block_prompt() {
+    use token::{fixture, owner, role};
+    runtime().block_on(async {
+        let f = fixture("no-fresh", 0);
+        f.live.set_fresh(Box::new(|| None), "block and mail".into());
+        f.live.mark_timed_out_for_test();
+        let events: Vec<_> = turn_with(
+            f.live.clone(),
+            TurnRequest {
+                mcp: Some(f.attach.clone()),
+                ..request("tools and mail")
+            },
+            true,
+            Some((owner(2), role())),
+            Tree::default(),
+            Vec::new(),
+            |request, _| {
+                assert!(request.mcp.is_none());
+                assert_eq!(request.prompt, "block and mail");
+                Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+            },
+        )
+        .collect()
+        .await;
+        assert!(matches!(events.first(), Some(RunEvent::Tools(false))));
     });
 }
 
