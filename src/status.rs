@@ -339,10 +339,21 @@ impl State {
             State::StoppedByUser => "Stopped by you".to_owned(),
             State::Lost { boss } if boss.is_empty() => "Lost: no reply to reminders".to_owned(),
             State::LostToUser => "Lost: no reply to reminders. You act next".to_owned(),
-            State::Lost { boss } => format!("Lost: no reply to reminders. {boss} acts next"),
-            State::WaitingFor { name, since: 0 } => format!("Waiting for {name}"),
+            State::Lost { boss } => {
+                format!(
+                    "Lost: no reply to reminders. {}",
+                    crate::words::acts_next(boss)
+                )
+            }
+            State::WaitingFor { name, since: 0 } => {
+                format!("Waiting for {}", crate::words::agent(name))
+            }
             State::WaitingFor { name, since } => {
-                format!("Waiting for {name} since {}", clock(*since, offset))
+                format!(
+                    "Waiting for {} since {}",
+                    crate::words::agent(name),
+                    clock(*since, offset)
+                )
             }
             State::Done { ready: true } => "Done: ready to merge".to_owned(),
             State::Done { ready: false } => "Done".to_owned(),
@@ -1449,7 +1460,7 @@ mod tests {
                     since: 3600 + 300,
                 },
                 Attention::Waiting,
-                "Waiting for lead:web since 01:05",
+                "Waiting for web team lead since 01:05",
             ),
             (
                 failed("No network."),

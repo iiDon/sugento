@@ -111,6 +111,16 @@ pub fn agent(name: &str) -> String {
     }
 }
 
+/// Who takes over after reminders go unanswered.
+pub fn acts_next(name: &str) -> String {
+    let who = agent(name);
+    if name == "lead" || name.starts_with("lead:") {
+        format!("The {who} acts next")
+    } else {
+        format!("{} acts next", capital(&who))
+    }
+}
+
 /// An agent's internal name for a chat header, where the role comes first:
 /// "Team lead · web".
 pub fn speaker(name: &str) -> String {
@@ -215,6 +225,8 @@ mod tests {
         assert_eq!(agent("chief"), "Orchestrator");
         assert_eq!(agent("lead:web"), "web team lead");
         assert_eq!(agent("worker:15"), "Worker 15");
+        assert_eq!(acts_next("lead:web"), "The web team lead acts next");
+        assert_eq!(acts_next("the orchestrator"), "The orchestrator acts next");
         assert_eq!(speaker("lead:web"), "Team lead · web");
         assert_eq!(speaker("lead"), "Team lead");
         assert_eq!(speaker("worker:5"), "Worker 5");

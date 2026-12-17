@@ -3943,14 +3943,17 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
             Next::Chat,
         ),
         Status::WaitingFor { name, .. } => (
-            format!("Waiting for {name}. Nothing for you to do."),
+            format!("Waiting for {}. Nothing for you to do.", words::agent(name)),
             Next::Chat,
         ),
         Status::Lost { boss } => (
             if boss.is_empty() {
                 "It did not answer its reminders. Write to it to wake it.".to_owned()
             } else {
-                format!("It did not answer its reminders. {boss} acts next; nothing for you to do.")
+                format!(
+                    "It did not answer its reminders. {}. Nothing for you to do.",
+                    words::acts_next(boss)
+                )
             },
             Next::Chat,
         ),
