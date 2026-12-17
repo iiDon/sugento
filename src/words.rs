@@ -17,6 +17,13 @@ const CLAUDE_MODELS: [(&str, &str); 4] = [
     ("haiku", "Haiku 5.5"),
 ];
 
+/// A card's foot while its worker runs and the live line above already says
+/// what it does.
+pub const WORKING: &str = "Working";
+
+/// A time under a minute, where "0s" would read as a broken timer.
+pub const JUST_NOW: &str = "just now";
+
 /// The name of a tool.
 pub fn tool(provider: Provider) -> &'static str {
     match provider {

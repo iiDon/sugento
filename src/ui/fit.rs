@@ -1,0 +1,259 @@
+//! Words that fit their place: one line that ends in "…", or a few lines
+//! that stop after a whole line with "…". Both are measured with the font
+//! they are drawn in, so a word is never cut without the "…". The full text
+//! shows on hover.
+
+use iced::advanced::text::{Paragraph, Renderer};
+use iced::widget::{container, responsive, text};
+use iced::{Color, Fill, Font, Length};
+
+use super::{El, cells, tip, words_width};
+
+const MORE: char = '\u{2026}';
+
+/// `words` as they are when `fits` says so; else the longest start of them
+/// that fits with a "…" after it. It is cut between whole letters (a letter
+/// keeps its marks, joined emoji stay one), and after a whole word when one
+/// ends near the cut. `fits` must say yes for every shorter start once it
+/// says yes for a longer one, as a width or a height does.
+pub(crate) fn ellipsize(words: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(words) {
+        return words.to_owned();
+    }
+    let ends = letter_ends(words);
+    let with_more = |end: usize| {
+        let kept = trim(&words[..end]);
+        format!("{kept}{MORE}")
+    };
+    // Keep `low` letters: the most that fit with the "…".
+    let (mut low, mut high) = (0, ends.len());
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if fits(&with_more(ends[mid - 1])) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let end = if low == 0 { 0 } else { ends[low - 1] };
+    with_more(word_end(words, end))
+}
+
+/// The end of each letter: a letter with its marks, or emoji joined by
+/// joiners, is never split.
+fn letter_ends(words: &str) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut joined = false;
+    for (at, c) in words.char_indices() {
+        let part_of_last = cells(c) == 0 || joined;
+        if at > 0 && !part_of_last {
+            ends.push(at);
+        }
+        joined = c == '\u{200D}';
+    }
+    ends.push(words.len());
+    ends
+}
+
+/// Words, and the parts of a branch name, end at these.
+fn gap(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '-' | '/' | '_')
+}
+
+/// `end`, moved back to the end of the last whole word when the cut is in
+/// the middle of one and that keeps most of the line.
+fn word_end(words: &str, end: usize) -> usize {
+    let kept = &words[..end];
+    let mid_word = !kept.ends_with(gap) && words[end..].chars().next().is_some_and(|c| !gap(c));
+    if !mid_word {
+        return end;
+    }
+    match kept.rfind(gap) {
+        // Less than three fifths kept would waste the room: cut the word.
+        Some(at) if at > 0 && kept[..at].chars().count() * 5 >= kept.chars().count() * 3 => at,
+        _ => end,
+    }
+}
+
+/// No space or separator just before the "…".
+fn trim(kept: &str) -> &str {
+    kept.trim_end_matches(|c: char| gap(c) || matches!(c, ',' | ';' | ':' | '·' | '.'))
+}
+
+/// How tall `words` are when wrapped at `width`.
+fn words_height(words: &str, size: f32, font: Font, width: f32) -> f32 {
+    use iced::advanced::text::Text;
+    let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+        content: words,
+        bounds: iced::Size::new(width, f32::INFINITY),
+        size: size.into(),
+        line_height: text::LineHeight::default(),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::WordOrGlyph,
+    });
+    paragraph.min_bounds().height
+}
+
+/// The height of one line of text in `size`.
+fn line_height(size: f32) -> f32 {
+    text::LineHeight::default().to_absolute(size.into()).0
+}
+
+/// Shown words, with the whole text on hover when they were cut.
+fn hover<'a>(shown: String, words: &str, label: impl Into<El<'a>>) -> El<'a> {
+    if shown == words {
+        label.into()
+    } else {
+        tip(label, words.to_owned())
+    }
+}
+
+/// One line of `words` in the room it gets, ending in "…" when they do not
+/// fit. A line break in them becomes a space.
+pub(super) fn line<'a>(words: String, size: f32, font: Font, color: Color) -> El<'a> {
+    let words = words.replace(['\r', '\n'], " ");
+    responsive(move |space| {
+        let shown = ellipsize(&words, |s| {
+            words_width(s, size, font, f32::INFINITY) <= space.width
+        });
+        let label = text(shown.clone())
+            .size(size)
+            .font(font)
+            .color(color)
+            .shaping(text::Shaping::Advanced)
+            .wrapping(text::Wrapping::None);
+        container(hover(shown, &words, label))
+            .width(Fill)
+            .clip(true)
+            .into()
+    })
+    .width(Fill)
+    .height(line_height(size).ceil())
+    .into()
+}
+
+/// `words` wrapped in the room they get, at most `most` lines and only as
+/// many whole lines as the height holds; the last one ends in "…" when they
+/// go on. `height` is the room's: `Fill` takes what is left in a column.
+pub(super) fn lines<'a>(
+    words: String,
+    size: f32,
+    font: Font,
+    color: Color,
+    most: usize,
+    height: Length,
+) -> El<'a> {
+    responsive(move |space| {
+        let line = line_height(size);
+        // A pixel to spare, so a room made for two lines holds two.
+        let room = ((space.height + 1.0) / line).floor().max(1.0);
+        let rows = room.min(most.max(1) as f32);
+        let shown = ellipsize(&words, |s| {
+            words_height(s, size, font, space.width) <= rows * line + 0.5
+        });
+        let label = text(shown.clone())
+            .size(size)
+            .font(font)
+            .color(color)
+            .shaping(text::Shaping::Advanced)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Fill);
+        container(hover(shown, &words, label))
+            .width(Fill)
+            .max_height(rows * line + 1.0)
+            .clip(true)
+            .into()
+    })
+    .width(Fill)
+    .height(height)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for the font: every letter is one wide.
+    fn at_most(room: usize) -> impl Fn(&str) -> bool {
+        move |s: &str| s.chars().count() <= room
+    }
+
+    #[test]
+    fn words_that_fit_stay_whole() {
+        assert_eq!(
+            ellipsize("Login page shipped", at_most(30)),
+            "Login page shipped"
+        );
+        assert_eq!(ellipsize("", at_most(0)), "");
+    }
+
+    #[test]
+    fn a_long_line_ends_after_a_whole_word_with_an_ellipsis() {
+        let cut = ellipsize("Login page shipped and checked", at_most(14));
+        assert_eq!(cut, "Login page\u{2026}");
+        let cut = ellipsize("Problem: Could not reach the model", at_most(31));
+        assert_eq!(cut, "Problem: Could not reach the\u{2026}");
+        // No ":" or space is left before the "…".
+        let cut = ellipsize("Checks running: 17 of 20 passed", at_most(17));
+        assert_eq!(cut, "Checks running\u{2026}");
+    }
+
+    #[test]
+    fn a_word_too_long_for_the_line_is_cut_with_an_ellipsis() {
+        let cut = ellipsize("Internationalisation", at_most(8));
+        assert_eq!(cut, "Interna\u{2026}");
+        // A short first word would waste the line: the long one is cut.
+        let cut = ellipsize("A supercalifragilistic word", at_most(12));
+        assert_eq!(cut, "A supercali\u{2026}");
+    }
+
+    #[test]
+    fn a_long_branch_name_is_cut_after_a_part() {
+        let cut = ellipsize("send-the-gift-card-by-email", at_most(20));
+        assert_eq!(cut, "send-the-gift-card\u{2026}");
+        let cut = ellipsize("feature/checkout_totals_rounding", at_most(24));
+        assert_eq!(cut, "feature/checkout_totals\u{2026}");
+    }
+
+    #[test]
+    fn right_to_left_words_are_cut_at_a_word_with_their_marks() {
+        // "Problem: could not reach the model" in Arabic, with marks.
+        let words = "مُشكِلة: تعذَّر الوصول إلى النموذج";
+        let cut = ellipsize(words, at_most(23));
+        assert!(cut.ends_with(MORE), "{cut}");
+        assert!(cut.chars().count() <= 23, "{cut}");
+        let kept = cut.trim_end_matches(MORE);
+        assert!(words.starts_with(kept), "{cut}");
+        // It stops after a whole word.
+        assert_eq!(kept, "مُشكِلة: تعذَّر الوصول");
+        // A mark is never cut from its letter: "ذَّ" stays whole.
+        let one_word = "تعذَّر";
+        for room in 1..one_word.chars().count() {
+            let cut = ellipsize(one_word, at_most(room));
+            let kept = cut.trim_end_matches(MORE);
+            let last = kept.chars().last();
+            let next = one_word[kept.len()..].chars().next();
+            assert!(
+                next.is_none_or(|c| cells(c) != 0),
+                "a mark left behind at {room}: {cut} (after {last:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn joined_emoji_stay_whole() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let words = format!("ab{family}cd");
+        let cut = ellipsize(&words, at_most(6));
+        assert_eq!(cut, "ab\u{2026}");
+    }
+
+    #[test]
+    fn nothing_fits_but_the_ellipsis() {
+        assert_eq!(ellipsize("Waiting", at_most(1)), "\u{2026}");
+        assert_eq!(ellipsize("Waiting", at_most(0)), "\u{2026}");
+    }
+}

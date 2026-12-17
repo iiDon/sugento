@@ -1717,71 +1717,36 @@ fn life_h(item: &Card) -> f32 {
 /// Give the label exactly the space left by its siblings. Measure it with
 /// its displayed font so that a wide letter cannot hide the ellipsis.
 fn fitted_line<'a>(words: String, size: f32, font: iced::Font, tint: Color) -> El<'a> {
-    iced::widget::responsive(move |space| {
-        let fits = |s: &str| words_width(s, size, font, f32::INFINITY) <= space.width;
-        let label = if fits(&words) {
-            words.clone()
-        } else {
-            let mut low = 0;
-            let mut high = words.chars().map(cells).sum::<usize>();
-            while low + 1 < high {
-                let mid = (low + high) / 2;
-                if fits(&cut_cells(&words, mid)) {
-                    low = mid;
-                } else {
-                    high = mid;
-                }
-            }
-            cut_cells(&words, low).into_owned()
-        };
-        text(label)
-            .size(size)
-            .font(font)
-            .color(tint)
-            .shaping(text::Shaping::Advanced)
-            .wrapping(text::Wrapping::None)
-            .into()
-    })
-    .width(Fill)
-    .height(
-        text::LineHeight::default()
-            .to_absolute(size.into())
-            .0
-            .ceil(),
-    )
-    .into()
+    fit::line(words, size, font, tint)
 }
 
 /// One line cut with an ellipsis to what the width it gets can hold.
 fn one_line<'a>(words: String, size: f32, color: Color) -> El<'a> {
-    iced::widget::responsive(move |space| {
-        // Letters are about this wide; clipping catches the wide ones.
-        let room = (space.width / z(size * 0.55)).max(1.0) as usize;
-        container(
-            text(cut_title(&words, room).into_owned())
-                .size(z(size))
-                .color(color)
-                .wrapping(text::Wrapping::None),
-        )
-        .width(Fill)
-        .clip(true)
-        .into()
-    })
-    .into()
+    fit::line(words, z(size), iced::Font::DEFAULT, color)
+}
+
+/// What the life line of a card says its agent is doing, if anything. Not
+/// while it went quiet: the line says that instead.
+fn live_words(project: &Project, item: &Card, now: u64) -> Option<String> {
+    let agent = project.agent(item.worker)?;
+    if card_design::quiet_for(item, agent, now).is_some() {
+        return None;
+    }
+    card_design::live_line(item, agent).filter(|words| !words.is_empty())
 }
 
 /// What the agent is doing, or that it went quiet, and how long the card has
-/// been in its column.
-fn life_line<'a>(project: &'a Project, item: &'a Card) -> El<'a> {
+/// been in its column. While the card shows a problem, only the time: the
+/// problem is said once, on its own line.
+fn life_line<'a>(project: &'a Project, item: &'a Card, problem: bool) -> El<'a> {
     let now = crate::model::now();
     let agent = project.agent(item.worker);
     let quiet = agent.and_then(|agent| card_design::quiet_for(item, agent, now));
     let (words, color, since) = match quiet {
+        _ if problem => (String::new(), TEXT, None),
         Some(secs) => (format!("Quiet for {}", metrics::span(secs)), ORANGE, None),
         None => (
-            agent
-                .and_then(|agent| card_design::live_line(item, agent))
-                .unwrap_or_default(),
+            live_words(project, item, now).unwrap_or_default(),
             TEXT,
             agent.and_then(|agent| card_design::since(agent, now)),
         ),
@@ -3424,16 +3389,11 @@ fn metrics_line<'a>(card: &Card) -> El<'a> {
     } else {
         String::new()
     };
-    container(
-        text(line)
-            .size(z(SMALL))
-            .color(MUTED)
-            .wrapping(text::Wrapping::None),
-    )
-    .height(z(14.0))
-    .width(Fill)
-    .clip(true)
-    .into()
+    container(fit::line(line, z(SMALL), iced::Font::DEFAULT, MUTED))
+        .height(z(14.0))
+        .width(Fill)
+        .clip(true)
+        .into()
 }
 
 /// The numbers of every measured task, newest first, and their sum.
@@ -3529,12 +3489,15 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         format!("{} {}", item.design.emoji, item.title)
     };
-    head = head.push(
-        text(title)
-            .size(z(text_size::BODY))
-            .font(semibold())
-            .width(Fill),
-    );
+    // At most two whole lines, the second ending in "…" if it goes on.
+    head = head.push(fit::lines(
+        title,
+        z(text_size::BODY),
+        semibold(),
+        TEXT,
+        2,
+        Length::Shrink,
+    ));
     let top = column![
         // Room for two lines of title, so every card is the same height.
         container(head).height(z(CARD_TITLE_H)).clip(true),
@@ -3592,16 +3555,23 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         .as_ref()
         .is_some_and(|pr| item.review.pr == pr.number);
     let reviewing = current_review && item.review.running;
-    let label: String = if reviewing || ready && current_review && !item.review.word().is_empty() {
+    // A problem waits for someone: it is said once, in orange with a
+    // warning sign, and nothing spins.
+    let problem = state.is_problem();
+    let label: String = if problem {
+        state.text(offset())
+    } else if reviewing || ready && current_review && !item.review.word().is_empty() {
         // The app's review of the pull request, in a word.
         item.review.word().to_owned()
     } else if matches!(state, Status::Working { .. }) {
         // A running worker's stage ("Testing", "CI 2/3 passed"); the live
-        // line above says what it does right now.
+        // line above says what it does right now, so it is not said twice.
+        let live = live_words(project, item, crate::model::now());
         project
             .agent(item.worker)
             .filter(|a| a.busy)
             .and_then(|a| crate::stage::word(a.stage, item))
+            .or_else(|| live.map(|_| words::WORKING.to_owned()))
             // Short enough for a card, with the time that matters.
             .unwrap_or_else(|| state.card_text(offset()))
     } else {
@@ -3612,7 +3582,10 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if let Some(ended) = ended {
         foot = foot.push(outcome_badge(ended.outcome));
     }
-    let spinning = working || reviewing || item.kind == Lane::InReview;
+    let spinning = spins(&state, item.kind, reviewing);
+    if problem {
+        foot = foot.push(icon(Icon::Alert, z(icon_size::SM), status_color(&state)));
+    }
     if spinning {
         foot = foot.push(
             canvas(Spinner {
@@ -3628,16 +3601,12 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         Some(_) => status_color(&state),
         None => accent,
     };
-    foot = foot.push(
-        container(
-            text(label)
-                .size(z(text_size::CAPTION))
-                .color(label_color)
-                .wrapping(text::Wrapping::None),
-        )
-        .width(Fill)
-        .clip(true),
-    );
+    foot = foot.push(fit::line(
+        label,
+        z(text_size::CAPTION),
+        iced::Font::DEFAULT,
+        label_color,
+    ));
     foot = foot.push(numbers);
     if item.kind == Lane::Ready && item.pr.is_some() {
         foot = foot.push(
@@ -3712,19 +3681,29 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                 container(
                     row![
                         icon(Icon::Alert, z(icon_size::MD), tint),
-                        text(&item.title)
-                            .size(z(text_size::BODY))
-                            .font(semibold())
-                            .width(Fill)
+                        fit::lines(
+                            item.title.clone(),
+                            z(text_size::BODY),
+                            semibold(),
+                            TEXT,
+                            2,
+                            Length::Shrink,
+                        )
                     ]
                     .spacing(z(sp::S8))
                 )
                 .max_height(z(CARD_TITLE_H))
                 .clip(true),
-                // A one-line title leaves room for another line of the question.
-                container(text(sentence).size(z(text_size::CAPTION)).color(tint))
-                    .height(Fill)
-                    .clip(true),
+                // A one-line title leaves room for another line of the
+                // question. Only whole lines show; the last ends in "…".
+                fit::lines(
+                    sentence,
+                    z(text_size::CAPTION),
+                    iced::Font::DEFAULT,
+                    tint,
+                    usize::MAX,
+                    Fill,
+                ),
                 metrics_line(item),
             ]
             .spacing(z(sp::S4));
@@ -3768,7 +3747,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
         body = body.push(parts_view(item));
     }
     if !item.is_over() {
-        body = body.push(life_line(project, item));
+        body = body.push(life_line(project, item, problem));
     }
     // No line above the actions: the space sets them apart, so the card
     // stays one calm box. The hairline keeps the card's height.
@@ -3805,6 +3784,19 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     } else {
         face.into()
     }
+}
+
+/// Does a card's foot spin? Only while agents are on it: a problem or a
+/// question waits for someone, so it never looks like work going on.
+pub(crate) fn spins(state: &Status, lane: Lane, reviewing: bool) -> bool {
+    if matches!(
+        state.attention(),
+        Some(Attention::NeedsYou | Attention::Problem)
+    ) {
+        return false;
+    }
+    let working = lane == Lane::Working && matches!(state, Status::Working { .. });
+    working || reviewing || lane == Lane::InReview
 }
 
 /// "Success", "Cancelled" or "Failed" on an ended card.
@@ -5238,6 +5230,7 @@ fn message_view<'a>(
 pub mod chat;
 mod columns;
 mod digest_card;
+mod fit;
 mod plan;
 pub mod strip;
 pub mod threads;

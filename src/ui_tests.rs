@@ -3578,9 +3578,17 @@ fn a_cards_status_line_shows_on_the_board() {
 fn ended_board(n: u64) -> App {
     use crate::card_tools::{Ended, Outcome};
     let mut app = demo_app();
+    // Only the board, and no numbers on the cards: a summary gets the room
+    // it needs, so it is not cut to "summary…".
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.state.sidebar_open = false;
+    app.panes = [1.0, 0.0];
     let project = &mut app.state.projects[0];
     let done = project.column_of(model::Kind::Shipped).unwrap().id;
     let mut card = project.cards[0].clone();
+    card.pr = None;
+    card.issue = None;
     project.cards.clear();
     let outcomes = [Outcome::Success, Outcome::Cancelled, Outcome::Failed];
     for i in 0..n {
@@ -6883,4 +6891,54 @@ fn ctrl_j_with_nothing_waiting_says_so_and_typed_work_stays() {
     let _ = app.update(Message::Shortcut(S::Next));
     assert!(!app.palette.open && app.popup.is_none());
     assert_eq!(app.form.as_ref().map(|f| f.name.as_str()), Some("My shop"));
+}
+
+/// #456: a card with a problem says it once, in its own line, and does not
+/// spin as if work went on. The live demo used to start its worker again,
+/// which put the problem in the live line and the foot as well.
+#[test]
+fn a_problem_card_has_no_spinner_and_shows_the_problem_once() {
+    let mut app = demo_app();
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.panes = [1.0, 0.0];
+    let title = "Send the gift card by email";
+    let project = &mut app.state.projects[0];
+    // What the live demo does on every tick.
+    for _ in 0..3 {
+        demo::sync(project);
+        project.refresh_cards();
+    }
+    let card = project.cards.iter().find(|c| c.title == title).unwrap();
+    let state = crate::status::of_card(project, card);
+    assert!(state.is_problem(), "{state:?}");
+    for lane in [model::Kind::Working, model::Kind::InReview] {
+        assert!(!crate::ui::spins(&state, lane, false), "{lane:?}");
+    }
+    // Work going on still spins.
+    let busy = crate::status::State::Working {
+        step: "Testing".to_owned(),
+        quiet: None,
+    };
+    assert!(crate::ui::spins(&busy, model::Kind::Working, false));
+    let size = iced::Size::new(1700.0, 1100.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    let head = screen.find(title).expect("the card's title").bounds();
+    // Every text on the card: below its title, in its column.
+    let mut said = Vec::new();
+    let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+        let b = c.bounds();
+        let on_card = (b.x - head.x).abs() < 60.0 && b.y >= head.y && b.y < head.y + 170.0;
+        if let Candidate::Text { content, .. } = c
+            && on_card
+        {
+            said.push(content.to_owned());
+        }
+        None
+    });
+    let problem = said
+        .iter()
+        .filter(|words| words.contains("Could not") || words.contains("Problem"))
+        .count();
+    assert_eq!(problem, 1, "{said:?}");
 }

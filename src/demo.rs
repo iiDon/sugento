@@ -24,12 +24,23 @@ pub(crate) fn spec(model: &str) -> ModelSpec {
 /// Keeps the agents in step with the cards the demo moves around, so each
 /// card's state matches its column.
 pub fn sync(project: &mut Project) {
+    // A card that shows a problem stays a problem: its idle worker is not
+    // started again, or the problem would read as the work it is doing.
+    let held: Vec<u64> = project
+        .cards
+        .iter()
+        .filter(|card| crate::status::of_card(project, card).is_problem())
+        .map(|card| card.id)
+        .collect();
     for card in &mut project.cards {
         if let Some(agent) = project.agents.iter_mut().find(|a| a.id == card.worker) {
             if agent.resume.paused_until > crate::model::now() {
                 let until = agent.resume.paused_until;
                 card.label =
                     crate::status::State::Paused { until }.text(crate::resume::local_offset());
+                continue;
+            }
+            if held.contains(&card.id) {
                 continue;
             }
             agent.busy = card.kind == Kind::Working;
