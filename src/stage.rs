@@ -3,7 +3,7 @@
 //! column that stage belongs in. Only real events move a card: nothing here
 //! is timed or made up.
 
-use crate::model::{Card, Kind, PrInfo, Project};
+use crate::model::{BoardColumn, Card, Kind, PrInfo, Project};
 use crate::review::Verdict;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -201,9 +201,22 @@ pub fn checks(card: &Card) -> Option<String> {
         .map(|pr| format!("{}/{}", pr.checks_passed, pr.checks_total))
 }
 
+/// The column a card is drawn in (`Project::column_for`, which follows its
+/// stage). `counts` counts the card there, and the card popup's badge names
+/// it and colours both itself and the status box below with its kind, so the
+/// board, the summary and the popup cannot disagree.
+pub fn shown<'a>(project: &'a Project, card: &Card) -> Option<&'a BoardColumn> {
+    project.column_for(card)
+}
+
+/// The kind of the column a card is drawn in; its own kind if no column is.
+pub fn shown_kind(project: &Project, card: &Card) -> Kind {
+    shown(project, card).map_or(card.kind, |column| column.kind)
+}
+
 /// The number of cards of these repos in each column, in board order. A card
-/// counts in the column it is drawn in (`Project::column_for`, which follows
-/// its stage); archived cards are not drawn, so they do not count.
+/// counts in the column it is drawn in (`shown`); archived cards are not
+/// drawn, so they do not count.
 ///
 /// Every number on the board that counts cards comes from here: the summary
 /// row, the column headers, the collapsed strips and the red sidebar badge.
@@ -213,7 +226,7 @@ pub fn counts(project: &Project, repos: &[usize]) -> Vec<(u64, usize)> {
         if !repos.contains(&card.repo) || card.is_archived() {
             continue;
         }
-        let Some(column) = project.column_for(card) else {
+        let Some(column) = shown(project, card) else {
             continue;
         };
         if let Some((_, many)) = counts.iter_mut().find(|(id, _)| *id == column.id) {

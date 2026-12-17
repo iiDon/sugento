@@ -148,6 +148,7 @@ pub fn view(app: &App) -> El<'_> {
             app.popup_github.as_deref(),
             &app.popup_talk,
             app.cancel_ask,
+            app.remove_ask,
         ))
     });
     let manage = app.agent_popup().and_then(|(id, progress)| {
@@ -3892,14 +3893,18 @@ fn outcome_badge<'a>(outcome: Outcome) -> El<'a> {
 
 // ----------------------------------------------------------- card popup
 
-/// One row of the card popup: what it is, its value, and what a click on
-/// it does (shown by a small icon at the end).
+/// Keep the existing limits on long messages without splitting a word or emoji.
+fn popup_excerpt(source: &str, limit: usize) -> String {
+    fit::ellipsize(source, |s| s.chars().count() <= limit)
+}
+
+/// One row of the card popup: what it is, its value, and what a click does.
 fn link_row<'a>(
     which: Icon,
     label: &'a str,
     value: String,
     tint: Color,
-    action: Option<(Icon, Message)>,
+    action: Option<Message>,
     copy: bool,
 ) -> El<'a> {
     let mut line = row![
@@ -3909,30 +3914,33 @@ fn link_row<'a>(
     .spacing(sp::S10)
     .align_y(Center);
     if copy {
-        // A small copy button right after the value, so the arrows on the
-        // right stay in one line.
+        // Reserve room for Copy even when a long branch fills the row.
         line = line
-            .push(text(value.clone()).size(text_size::LABEL).color(tint))
+            .push(fit::line(
+                value.clone(),
+                text_size::LABEL,
+                iced::Font::DEFAULT,
+                tint,
+            ))
             .push(
                 button(icon(Icon::Copy, icon_size::XS, MUTED))
                     .padding(sp::CHIP)
                     .style(nav(false))
                     .on_press(Message::Copy(value)),
-            )
-            .push(space::horizontal());
+            );
     } else {
         line = line.push(text(value).size(text_size::LABEL).color(tint).width(Fill));
     }
     match action {
-        Some((mark, message)) => {
-            line = line.push(icon(mark, icon_size::SM, MUTED));
-            button(line)
-                .width(Fill)
-                .padding([sp::S8, sp::S10])
-                .style(ghost(false))
-                .on_press(message)
-                .into()
-        }
+        // The whole row is the link: it lights up under the pointer, Tab
+        // reaches it and Enter opens it.
+        Some(message) => button(line)
+            .id(format!("detail:{label}"))
+            .width(Fill)
+            .padding([sp::S8, sp::S10])
+            .style(nav(false))
+            .on_press(message)
+            .into(),
         None => container(line)
             .width(Fill)
             .padding([sp::S8, sp::S10])
@@ -3940,9 +3948,6 @@ fn link_row<'a>(
     }
 }
 
-/// The details of one card, on top of everything. `progress` goes from 0 to
-/// 1 while it slides in. `github` is the repo's `owner/name` there, which
-/// turns the rows into links.
 /// The next thing to do about a card.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Next {
@@ -3953,8 +3958,41 @@ enum Next {
     Chat,
 }
 
-/// One plain sentence about a card, trouble first, and the next step.
-fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (String, Next) {
+/// The top of a card's popup: the badge and the status box under it. Both
+/// come from `stage::shown`, the column the board draws the card in, so the
+/// badge names that column, and the badge and the box share its colour.
+struct Summary {
+    badge: String,
+    kind: Lane,
+    sentence: String,
+    next: Next,
+}
+
+fn summary(project: &Project, item: &Card) -> Summary {
+    let worker = project.agent(item.worker);
+    let kind = crate::stage::shown_kind(project, item);
+    let state = status::of_card(project, item);
+    let (sentence, next) = verdict(item, &state, kind, worker, offset());
+    Summary {
+        badge: crate::stage::shown(project, item).map_or_else(String::new, |at| at.name.clone()),
+        kind,
+        sentence,
+        next,
+    }
+}
+
+/// One plain sentence about a card, trouble first, and the next step. `kind`
+/// is the kind of the column the card is drawn in: what the sentence says
+/// never contradicts it ("You can merge it" only in a ready column, "nothing
+/// for you to do" never in one that needs you).
+fn verdict(
+    item: &Card,
+    state: &Status,
+    kind: Lane,
+    worker: Option<&Agent>,
+    offset: i64,
+) -> (String, Next) {
+    let has_worker = worker.is_some();
     let say = |words: &str, next| (words.to_owned(), next);
     if item.closed {
         return say(words::CLOSED_RETRY, Next::Retry);
@@ -3963,7 +4001,8 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
         return say("Merged. Nothing for you to do.", Next::Chat);
     }
     // What is wrong with the pull request counts even while someone works.
-    let trouble = item.pr.as_ref().and_then(|pr| {
+    let open = item.pr.as_ref().filter(|pr| pr.state == "OPEN");
+    let trouble = open.and_then(|pr| {
         if pr.checks_failed > 0 {
             Some("A check failed on the pull request.")
         } else if pr.review == "CHANGES_REQUESTED" {
@@ -3974,79 +4013,144 @@ fn verdict(item: &Card, state: &Status, has_worker: bool, offset: i64) -> (Strin
             None
         }
     });
+    // What only the state knows comes first: a question, a failure, a stop.
     match state {
         Status::NeedsAnswer { question, .. } => {
-            let mut cut: String = question.chars().take(200).collect();
-            if cut.len() < question.len() {
-                cut.push('…');
-            }
-            (format!("The worker asks: {cut}"), Next::Answer)
+            let cut = popup_excerpt(question, 200);
+            return (format!("The worker asks: {cut}"), Next::Answer);
         }
         Status::Failed(why) | Status::StoppedEarly(why) => {
             let why = why.trim_end_matches('.');
-            if has_worker {
+            return if has_worker {
                 (format!("{why}. Press Retry to try again."), Next::Retry)
             } else {
                 (format!("{why}."), Next::Chat)
+            };
+        }
+        Status::Paused { .. } => {
+            return (
+                format!("{}. Nothing for you to do.", state.text(offset)),
+                Next::Chat,
+            );
+        }
+        Status::Lost { boss } => {
+            return (
+                if boss.is_empty() {
+                    "It did not answer its reminders. Write to it to wake it.".to_owned()
+                } else {
+                    format!(
+                        "It did not answer its reminders. {}. Nothing for you to do.",
+                        words::acts_next(boss)
+                    )
+                },
+                Next::Chat,
+            );
+        }
+        Status::LostToUser => {
+            return say(
+                "It did not answer its reminders, and nobody else acted. Write to it to wake it, or take the task over.",
+                Next::Chat,
+            );
+        }
+        Status::StoppedByUser => {
+            return say(
+                "You stopped it before it finished. Press Retry to try again.",
+                if has_worker { Next::Retry } else { Next::Chat },
+            );
+        }
+        Status::Ended(_) => return (item.label.clone(), Next::Chat),
+        _ => {}
+    }
+    // The rest says what the card's column says.
+    let busy = |step: &str| match trouble {
+        Some(trouble) => format!("{trouble} The worker is busy ({step}), nothing for you to do."),
+        None => format!("The worker is busy: {step}. Nothing for you to do."),
+    };
+    // A lead can place a card in Ready while the worker is still changing
+    // the branch, or while checks or a review are pending. Placement alone
+    // is never permission to offer Merge.
+    let ready = match state {
+        Status::Done { ready } => *ready,
+        Status::Working { .. } => worker.is_some_and(|agent| {
+            agent.busy && crate::stage::column(agent.stage, item) == Some(Lane::Ready)
+        }),
+        _ => false,
+    };
+    let reviewing = open.is_some_and(|pr| item.review.pr == pr.number && item.review.running);
+    match (kind, state) {
+        (Lane::NeedsYou, _) => {
+            let why = trouble.unwrap_or("It waits for you.");
+            if has_worker {
+                (
+                    format!("{why} Chat with the worker to decide what happens next."),
+                    Next::Chat,
+                )
+            } else {
+                say(why, Next::Chat)
             }
         }
-        Status::Working { step, .. } => match trouble {
-            Some(trouble) => (
-                format!("{trouble} The worker is busy ({step}), nothing for you to do."),
-                Next::Chat,
-            ),
-            None => (
-                format!("The worker is busy: {step}. Nothing for you to do."),
-                Next::Chat,
-            ),
-        },
-        Status::Paused { .. } => (
-            format!("{}. Nothing for you to do.", state.text(offset)),
+        (Lane::Ready, _) if let Some(trouble) = trouble => (
+            format!("{trouble} Merge it only once that is fixed."),
             Next::Chat,
         ),
-        Status::ChecksRunning { passed, total } => (
+        (Lane::Ready, _) if ready && let Some(pr) = open => {
+            if pr.checks_total == 0 {
+                say("Review passed. You can merge it.", Next::Merge)
+            } else {
+                say("All checks passed. You can merge it.", Next::Merge)
+            }
+        }
+        (Lane::Shipped, _) => say("Finished. Nothing for you to do.", Next::Chat),
+        (_, Status::ChecksRunning { passed, total }) => (
             format!("Checks are running: {passed} of {total} passed. Nothing for you to do yet."),
             Next::Chat,
         ),
-        Status::WaitingForReview => say(
+        (_, Status::WaitingForReview) => say(
             "Waiting for a review. Nothing for you to do yet.",
             Next::Chat,
         ),
-        Status::WaitingFor { name, .. } => (
+        (_, Status::WaitingFor { name, .. }) => (
             format!("Waiting for {}. Nothing for you to do.", words::agent(name)),
             Next::Chat,
         ),
-        Status::Lost { boss } => (
-            if boss.is_empty() {
-                "It did not answer its reminders. Write to it to wake it.".to_owned()
-            } else {
-                format!(
-                    "It did not answer its reminders. {}. Nothing for you to do.",
-                    words::acts_next(boss)
+        (Lane::InReview | Lane::Ready, Status::Working { .. }) if reviewing => say(
+            "Waiting for a review. Nothing for you to do yet.",
+            Next::Chat,
+        ),
+        // Being checked: the same words as the card's foot.
+        (Lane::InReview, Status::Working { step, .. }) => {
+            match worker
+                .filter(|agent| agent.busy)
+                .and_then(|agent| crate::stage::word(agent.stage, item))
+            {
+                Some(word) => (format!("{word}. Nothing for you to do yet."), Next::Chat),
+                None => (busy(step), Next::Chat),
+            }
+        }
+        (_, Status::Working { step, .. }) => (busy(step), Next::Chat),
+        (Lane::InReview, _) => match trouble {
+            Some(trouble) => (
+                format!("{trouble} The worker is on it; nothing for you to do yet."),
+                Next::Chat,
+            ),
+            None if open
+                .is_some_and(|pr| pr.checks_total > 0 && pr.checks_passed == pr.checks_total) =>
+            {
+                say(
+                    "The checks passed, but it is not ready to merge yet. Nothing for you to do yet.",
+                    Next::Chat,
                 )
-            },
-            Next::Chat,
-        ),
-        Status::LostToUser => say(
-            "It did not answer its reminders, and nobody else acted. Write to it to wake it, or take the task over.",
-            Next::Chat,
-        ),
-        Status::StoppedByUser => say(
-            "You stopped it before it finished. Press Retry to try again.",
-            if has_worker { Next::Retry } else { Next::Chat },
-        ),
-        Status::Done { ready: true } if item.kind == Lane::Ready => {
-            say("All checks passed. You can merge it.", Next::Merge)
-        }
-        Status::Done { ready: true } => {
-            say("All checks passed. Nothing for you to do yet.", Next::Chat)
-        }
-        Status::Done { .. } => say("Finished. Nothing for you to do.", Next::Chat),
-        Status::Closed | Status::Idle => say("Nothing is running right now.", Next::Chat),
-        Status::Ended(_) => (item.label.clone(), Next::Chat),
+            }
+            None => say("Being checked. Nothing for you to do yet.", Next::Chat),
+        },
+        (_, Status::Done { .. }) => say("Finished. Nothing for you to do.", Next::Chat),
+        _ => say("Nothing is running right now.", Next::Chat),
     }
 }
 
+/// The details of one card, on top of everything. `progress` goes from 0 to
+/// 1 while it slides in. `github` is the repo's `owner/name` there, which
+/// turns the rows into links.
 fn card_popup<'a>(
     project: &'a Project,
     item: &'a Card,
@@ -4055,29 +4159,24 @@ fn card_popup<'a>(
     github: Option<&str>,
     talk: &'a [(String, String)],
     cancel_ask: Option<u64>,
+    remove_ask: Option<u64>,
 ) -> El<'a> {
-    let accent = column_color(item.kind);
+    // The badge and the status box: one answer, one colour.
+    let top = summary(project, item);
+    let accent = column_color(top.kind);
     let worker = project.agent(item.worker);
     let repo = project
         .repos
         .get(item.repo)
         .map(|r| r.name.clone())
         .unwrap_or_default();
-    let page = |path: String| {
-        github.map(|name| {
-            (
-                Icon::Open,
-                Message::Open(format!("https://github.com/{name}{path}")),
-            )
-        })
-    };
+    let page =
+        |path: String| github.map(|name| Message::Open(format!("https://github.com/{name}{path}")));
 
-    let mut pills = Row::new().spacing(sp::S8).align_y(Center).push(pill(
-        project
-            .column_for(item)
-            .map_or_else(String::new, |at| at.name.clone()),
-        accent,
-    ));
+    let mut pills = Row::new()
+        .spacing(sp::S8)
+        .align_y(Center)
+        .push(pill(top.badge.clone(), accent));
     if let Some(ended) = &item.marks.ended {
         pills = pills.push(pill(
             ended.outcome.word().to_owned(),
@@ -4179,8 +4278,8 @@ fn card_popup<'a>(
                 words::agent(&agent.name),
                 words::full_model(&agent.spec)
             ),
-            tool_color(Some(agent)),
-            Some((Icon::Chat, Message::ChatWith(agent.id))),
+            TEXT,
+            Some(Message::ChatWith(agent.id)),
             false,
         ));
     }
@@ -4191,7 +4290,7 @@ fn card_popup<'a>(
             "Folder",
             folder.clone(),
             MUTED,
-            Some((Icon::Copy, Message::Copy(folder))),
+            Some(Message::Copy(folder)),
             false,
         ));
     }
@@ -4228,7 +4327,7 @@ fn card_popup<'a>(
         );
     }
     if let Some(entry) = brief {
-        let cut: String = entry.text.chars().take(700).collect();
+        let cut = popup_excerpt(&entry.text, 700);
         body = body.push(
             column![section("THE TASK"), rich(&cut)]
                 .spacing(sp::S8)
@@ -4251,7 +4350,7 @@ fn card_popup<'a>(
             .spacing(sp::S8)
             .padding([0.0, sp::S10]);
         for (who, what) in talk.iter().rev().take(8).rev() {
-            let cut: String = what.chars().take(600).collect();
+            let cut = popup_excerpt(what, 600);
             thread = thread.push(
                 container(
                     column![
@@ -4287,16 +4386,7 @@ fn card_popup<'a>(
         body = body.push(past);
     }
 
-    let state = status::of_card(project, item);
-    let ready_pr = item.kind == Lane::Ready && item.pr.is_some();
-    let (sentence, next) = verdict(item, &state, worker.is_some(), offset());
-    let tone = match next {
-        _ if state.needs_you() => RED,
-        Next::Retry => ORANGE,
-        Next::Merge => GREEN,
-        Next::Answer => RED,
-        Next::Chat => accent,
-    };
+    let Summary { sentence, next, .. } = top;
     // One filled button for the next step; the others stay quiet.
     let mut steps = Row::new().spacing(sp::S10).align_y(Center);
     if let Some(agent) = worker {
@@ -4321,24 +4411,18 @@ fn card_popup<'a>(
             Next::Merge | Next::Chat => {}
         }
     }
-    if ready_pr {
-        let merge = button(labeled(
-            Icon::Merge,
-            "Merge",
-            if next == Next::Merge { INK } else { GREEN },
-        ))
-        .padding(sp::BUTTON)
-        .on_press(Message::Merge(item.id));
-        steps = steps.push(if next == Next::Merge {
-            merge.style(solid(GREEN))
-        } else {
-            merge.style(ghost(true))
-        });
+    if next == Next::Merge {
+        steps = steps.push(
+            button(labeled(Icon::Merge, "Merge", INK))
+                .padding(sp::BUTTON)
+                .style(solid(GREEN))
+                .on_press(Message::Merge(item.id)),
+        );
     }
     if let Some(agent) = worker
         && next != Next::Answer
     {
-        let main = next == Next::Chat && !ready_pr;
+        let main = next == Next::Chat;
         let chat = button(labeled(
             Icon::Chat,
             "Chat with this worker",
@@ -4364,22 +4448,22 @@ fn card_popup<'a>(
     )
     .width(Fill)
     .padding(sp::S16)
-    .style(wash(tone, 0.12, radius::LG));
+    .style(wash(accent, 0.12, radius::LG));
 
-    // Destructive actions sit apart at the bottom, with what they do.
+    // Destructive actions sit apart at the bottom, in red, and ask once.
+    let removing = remove_ask == Some(item.id);
     let mut actions = Row::new().spacing(sp::S10).align_y(Center);
-    let about = if item.is_over() {
-        "Remove card clears it from the board."
+    actions = actions.push(if removing {
+        let ask = if item.issue.is_some() {
+            words::REMOVE_ASK_ISSUE
+        } else {
+            words::REMOVE_ASK
+        };
+        El::from(text(ask).size(text_size::CAPTION).color(TEXT).width(Fill))
     } else {
-        "Cancel task stops the worker. Remove card clears it from the board."
-    };
-    actions = actions.push(
-        text(about)
-            .size(text_size::CAPTION)
-            .color(MUTED)
-            .width(Fill),
-    );
-    if item.is_over() {
+        space::horizontal().into()
+    });
+    if item.is_over() && !removing {
         let away = !item.is_archived();
         let word = if away { "Archive card" } else { "Unarchive" };
         actions = actions.push(
@@ -4389,7 +4473,7 @@ fn card_popup<'a>(
                 .on_press(Message::ArchiveCard(item.id, away)),
         );
     }
-    if !item.is_over() {
+    if !item.is_over() && !removing {
         // Stops the worker and tells the team lead. Asks once before.
         let sure = cancel_ask == Some(item.id);
         actions = actions.push(
@@ -4403,16 +4487,34 @@ fn card_popup<'a>(
                 RED,
             ))
             .padding(sp::BUTTON)
-            .style(ghost(sure))
+            .style(soft(RED))
             .on_press(Message::CancelCard(item.id)),
         );
     }
-    actions = actions.push(
-        button(labeled(Icon::Trash, "Remove card", MUTED))
-            .padding(sp::BUTTON)
-            .style(ghost(false))
-            .on_press(Message::DismissCard(item.id)),
-    );
+    if removing {
+        // Keep sits under the original pointer. A double-click on Remove
+        // card must not also confirm the removal.
+        actions = actions
+            .push(
+                button(labeled(Icon::Trash, "Remove", INK))
+                    .padding(sp::BUTTON)
+                    .style(solid(RED))
+                    .on_press(Message::DismissCard(item.id)),
+            )
+            .push(
+                button(labeled(Icon::Close, "Keep", MUTED))
+                    .padding([sp::S8, sp::S32])
+                    .style(ghost(false))
+                    .on_press(Message::AskRemove(None)),
+            );
+    } else {
+        actions = actions.push(
+            button(labeled(Icon::Trash, "Remove card", RED))
+                .padding(sp::BUTTON)
+                .style(soft(RED))
+                .on_press(Message::AskRemove(Some(item.id))),
+        );
+    }
 
     let sheet = container(
         column![
@@ -5573,11 +5675,8 @@ fn entry_view(entry: &Entry, limit: usize) -> El<'_> {
     let shown: String = if entry.text.is_empty() {
         let chips: Vec<String> = entry.chips.iter().map(|c| words::chip(c)).collect();
         chips.join(" · ")
-    } else if entry.text.chars().count() > limit {
-        let cut: String = entry.text.chars().take(limit).collect();
-        format!("{cut}…")
     } else {
-        entry.text.clone()
+        popup_excerpt(&entry.text, limit)
     };
     let body = column![
         text(name)
@@ -7619,12 +7718,13 @@ mod tests {
             step: "Pushing".to_owned(),
             quiet: None,
         };
-        let (sentence, next) = verdict(&card, &working, true, 0);
+        let worker = project.agent(card.worker);
+        let (sentence, next) = verdict(&card, &working, Lane::Working, worker, 0);
         assert!(sentence.starts_with("A check failed"), "{sentence}");
         assert_eq!(next, Next::Chat);
         let failed = crate::status::State::Failed("It broke.".to_owned());
         assert_eq!(
-            verdict(&card, &failed, true, 0),
+            verdict(&card, &failed, Lane::Working, worker, 0),
             (
                 "It broke. Press Retry to try again.".to_owned(),
                 Next::Retry
@@ -7704,5 +7804,236 @@ mod tests {
         // Board ends 200 pixels right of the view.
         assert_eq!(fade_shift(at(764.0, FADE), view, false).x, -200.0);
         assert_eq!(fade_shift(at(564.0, FADE), view, false), hidden);
+    }
+
+    /// Every card of the demo, with each worker at each stage (and idle),
+    /// and the card the demo leaves in checking with every check green.
+    fn popup_cases() -> Vec<Project> {
+        use crate::stage::Stage;
+        let base = crate::demo::state().projects.remove(0);
+        let mut cases = vec![base.clone()];
+        for stage in [
+            Stage::Other,
+            Stage::Code,
+            Stage::Test,
+            Stage::WaitCi,
+            Stage::Push,
+            Stage::OpenPr,
+        ] {
+            let mut project = base.clone();
+            for agent in &mut project.agents {
+                if matches!(agent.role, Role::Worker { .. }) {
+                    agent.busy = true;
+                    agent.stage = stage;
+                }
+            }
+            project.refresh_cards();
+            cases.push(project);
+        }
+        // What the UX review saw: the demo ticked the checks to green while
+        // the card stayed in checking.
+        let mut drift = base;
+        for card in &mut drift.cards {
+            if let Some(pr) = &mut card.pr {
+                pr.checks_passed = pr.checks_total;
+                pr.checks_failed = 0;
+                pr.review.clear();
+                card.kind = Lane::InReview;
+            }
+        }
+        cases.push(drift);
+        cases
+    }
+
+    #[test]
+    fn the_popup_badge_and_status_box_agree_for_every_stage_in_the_demo() {
+        let mut kinds = std::collections::BTreeSet::new();
+        for project in popup_cases() {
+            for card in &project.cards {
+                let top = summary(&project, card);
+                let column = crate::stage::shown(&project, card).expect("a drawn card");
+                let what = format!("{}: {} / {}", card.title, top.badge, top.sentence);
+                // The badge is the column the board draws the card in and
+                // counts it in; the box takes that column's colour.
+                assert_eq!(top.badge, column.name, "{what}");
+                assert_eq!(top.kind, column.kind, "{what}");
+                let counted = crate::stage::counts(&project, &[card.repo]);
+                assert!(
+                    counted
+                        .iter()
+                        .any(|(id, many)| *id == column.id && *many > 0),
+                    "{what}"
+                );
+                // The words never contradict the badge.
+                let good = top.sentence.contains("All checks passed")
+                    || top.sentence.contains("You can merge");
+                if good || top.next == Next::Merge {
+                    assert_eq!(top.kind, Lane::Ready, "{what}");
+                }
+                if top.kind == Lane::NeedsYou {
+                    assert!(
+                        !top.sentence.to_lowercase().contains("nothing for you"),
+                        "{what}"
+                    );
+                }
+                let green = card.pr.as_ref().is_some_and(|pr| {
+                    pr.state == "OPEN"
+                        && pr.checks_failed == 0
+                        && pr.review != "CHANGES_REQUESTED"
+                        && pr.mergeable != "CONFLICTING"
+                });
+                if top.kind == Lane::Ready && green && !card.needs_user {
+                    assert_eq!(top.next, Next::Merge, "{what}");
+                }
+                kinds.insert(format!("{:?}", top.kind));
+            }
+        }
+        for kind in ["Working", "InReview", "NeedsYou", "Ready"] {
+            assert!(kinds.contains(kind), "no case in {kind}: {kinds:?}");
+        }
+    }
+
+    #[test]
+    fn moving_a_card_to_ready_cannot_bypass_checks_or_review() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let mut card = project
+            .cards
+            .iter()
+            .find(|c| c.title == "Rate-limit the redeem endpoint")
+            .unwrap()
+            .clone();
+        card.marks.placed = Some(crate::card_tools::Placed {
+            column: project.column_of(Lane::Ready).unwrap().id,
+            over: Lane::InReview,
+        });
+        let pr = card.pr.as_mut().unwrap();
+        pr.checks_failed = 0;
+        pr.checks_passed = pr.checks_total - 1;
+        let top = summary(&project, &card);
+        assert_eq!(top.kind, Lane::Ready);
+        assert_ne!(top.next, Next::Merge);
+        assert!(!top.sentence.contains("All checks passed"));
+        let pr = card.pr.as_mut().unwrap();
+        pr.checks_passed = pr.checks_total;
+        card.review.pr = pr.number;
+        card.review.running = true;
+        assert_ne!(summary(&project, &card).next, Next::Merge);
+        card.marks.placed = None;
+        card.kind = Lane::InReview;
+        let worker = project.agent_mut(card.worker).unwrap();
+        worker.busy = true;
+        worker.stage = crate::stage::Stage::Other;
+        let top = summary(&project, &card);
+        assert!(
+            top.sentence.contains("Waiting for a review"),
+            "{}",
+            top.sentence
+        );
+        assert_ne!(top.next, Next::Merge);
+    }
+
+    #[test]
+    fn green_checks_in_checking_are_not_shown_as_ready() {
+        let project = popup_cases().pop().unwrap();
+        let card = project
+            .cards
+            .iter()
+            .find(|c| c.title == "Rate-limit the redeem endpoint")
+            .unwrap();
+        let top = summary(&project, card);
+        assert_eq!(top.badge, "Checking");
+        assert_eq!(top.kind, Lane::InReview);
+        assert_ne!(top.next, Next::Merge);
+        assert!(
+            !top.sentence.starts_with("All checks passed"),
+            "{}",
+            top.sentence
+        );
+    }
+
+    #[test]
+    fn detail_rows_open_from_the_label_or_the_other_end() {
+        use iced_test::Simulator;
+        let project = crate::demo::state().projects.remove(0);
+        let item = project
+            .cards
+            .iter()
+            .find(|c| c.title == "Rate-limit the redeem endpoint")
+            .unwrap();
+        let pr = item.pr.as_ref().unwrap().number;
+        let issue = item.issue.unwrap();
+        let site = "https://github.com/acme/api";
+        let size = iced::Size::new(1280.0, 1000.0);
+        // Stay clear of the separate copy button on the branch row.
+        let right = (size.width + CARD_POPUP_W) / 2.0 - sp::SHEET - 80.0;
+        let rows = [
+            ("Pull request", format!("{site}/pull/{pr}")),
+            ("Checks", format!("{site}/pull/{pr}/checks")),
+            ("Repo", site.to_owned()),
+            ("Branch", format!("{site}/tree/{}", item.branch)),
+            ("Issue", format!("{site}/issues/{issue}")),
+        ];
+        let press = |label: &str, at_right: bool| -> Vec<Message> {
+            let view = card_popup(&project, item, 1.0, 1.0, Some("acme/api"), &[], None, None);
+            let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
+            if at_right {
+                let y = screen.find(label).expect(label).bounds().center_y();
+                screen.point_at(iced::Point::new(right, y));
+                let _ = screen.simulate(iced_test::simulator::click());
+            } else {
+                screen.click(label).expect(label);
+            }
+            screen.into_messages().collect()
+        };
+        for (label, url) in rows {
+            for at_right in [false, true] {
+                let sent = press(label, at_right);
+                assert!(
+                    matches!(sent.as_slice(), [Message::Open(got)] if *got == url),
+                    "{label} (right: {at_right}): {sent:?}"
+                );
+            }
+        }
+        // The worker's row opens its chat, wherever it is clicked.
+        for at_right in [false, true] {
+            let sent = press("Worker", at_right);
+            assert!(
+                matches!(sent.as_slice(), [Message::ChatWith(id)] if *id == item.worker),
+                "{sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remove_card_asks_once_before_it_removes() {
+        use iced_test::Simulator;
+        let project = crate::demo::state().projects.remove(0);
+        let item = &project.cards[0];
+        let size = iced::Size::new(1280.0, 1000.0);
+        let click = |ask: Option<u64>, label: &str| -> Vec<Message> {
+            let view = card_popup(&project, item, 1.0, 1.0, None, &[], None, ask);
+            let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
+            screen.click(label).expect(label);
+            screen.into_messages().collect()
+        };
+        let first = click(None, "Remove card");
+        assert!(matches!(first.as_slice(), [Message::AskRemove(Some(id))] if *id == item.id));
+        let sure = click(Some(item.id), "Remove");
+        assert!(matches!(sure.as_slice(), [Message::DismissCard(id)] if *id == item.id));
+        let keep = click(Some(item.id), "Keep");
+        assert!(matches!(keep.as_slice(), [Message::AskRemove(None)]));
+
+        let view = card_popup(&project, item, 1.0, 1.0, None, &[], None, None);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
+        let original = screen.find("Remove card").unwrap().bounds().center();
+        let view = card_popup(&project, item, 1.0, 1.0, None, &[], None, Some(item.id));
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
+        screen.point_at(original);
+        let _ = screen.simulate(iced_test::simulator::click());
+        assert!(
+            !screen
+                .into_messages()
+                .any(|m| matches!(m, Message::DismissCard(_)))
+        );
     }
 }
