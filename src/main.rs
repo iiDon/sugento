@@ -38,6 +38,7 @@ mod mcp;
 mod metrics;
 mod model;
 mod outbox;
+mod pace;
 mod palette;
 mod paste;
 mod perf;
@@ -127,8 +128,9 @@ struct KeptLook {
     other_pr: Option<u64>,
 }
 /// How many fast ticks one slow tick stands for. While nothing moves on the
-/// screen the app ticks about once a second, and `ticks` still counts in fast
-/// steps, so every timer that counts ticks keeps its length in seconds.
+/// screen the app ticks at most once a second (only when something is due,
+/// see `pace`), and `ticks` still counts in fast steps, so every timer that
+/// counts ticks keeps its length in seconds.
 const SLOW_STEPS: u64 = 30;
 const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
 /// The time between two frames of a slide: about 60 a second.
@@ -151,6 +153,24 @@ fn beat_steps(fast_motion: bool, hidden: bool) -> u64 {
         1
     } else {
         SLOW_STEPS
+    }
+}
+
+/// The longest a slow tick waits while a time on the screen shows minutes
+/// that changed within the hour.
+const MINUTE_WAIT: Duration = Duration::from_secs(10);
+/// The longest a slow tick waits at all: older times show minutes or more.
+const CALM_WAIT: Duration = Duration::from_secs(60);
+/// The longest a slow tick waits while the app works in the background.
+const DUTY_WAIT: Duration = Duration::from_secs(5);
+
+/// How many steps from `ticks` until `crossed` next fires for `period`
+/// and `offset`: at least one, at most `period`.
+fn steps_to(ticks: u64, period: u64, offset: u64) -> u64 {
+    let period = period.max(1);
+    match (offset % period + period - ticks % period) % period {
+        0 => period,
+        steps => steps,
     }
 }
 
@@ -989,6 +1009,9 @@ pub enum HeldAct {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// A slow tick that `pace` let through: it counts every second since
+    /// the last tick, however many were skipped (#526).
+    Beat,
     /// The Dismiss button of the away digest.
     DismissDigest,
     /// The window's close button.
@@ -1490,9 +1513,13 @@ pub struct App {
     push: add_repo::Push,
     /// News from the threads that talk to GitHub for `add_repo`.
     repo_events: (
-        std::sync::mpsc::Sender<add_repo::Event>,
+        pace::Sender<add_repo::Event>,
         std::sync::mpsc::Receiver<add_repo::Event>,
     ),
+    /// When the next slow tick must reach the app (#526).
+    pace: std::sync::Arc<pace::Pace>,
+    /// When the last tick reached the app.
+    tick_at: Instant,
     /// GitHub repos Autopilot made without a click in this run.
     github_auto: u8,
     /// A private GitHub repo is being made right now.
@@ -1716,6 +1743,7 @@ impl App {
             project.keep_old_talk();
         }
         let lock_notice = lock::NOTICE.get().cloned();
+        let pace = std::sync::Arc::new(pace::Pace::default());
         let mut app = Self {
             pane_layout: layout::panes(None, layout::Wants::from(&state), None),
             state,
@@ -1757,7 +1785,9 @@ impl App {
             pulses: Vec::new(),
             gh: add_repo::real_gh(),
             push: add_repo::real_push(),
-            repo_events: std::sync::mpsc::channel(),
+            repo_events: pace::channel(&pace),
+            pace,
+            tick_at: Instant::now(),
             github_auto: 0,
             github_running: 0,
             births: Vec::new(),
@@ -2304,8 +2334,17 @@ impl App {
         } else {
             Subscription::none()
         };
+        // Real motion ticks at the full rate. Otherwise a beat once a second
+        // reaches the app only when something the tick does is due: each
+        // message rebuilds and draws the whole window (#526).
+        let ticks = if self.beat_steps() == 1 {
+            iced::time::every(TICK).map(|_| Message::Tick)
+        } else {
+            self.pace.set(self.tick_at + self.tick_wait());
+            pace::beats(&self.pace, self.tick_interval())
+        };
         Subscription::batch([
-            iced::time::every(self.tick_interval()).map(|_| Message::Tick),
+            ticks,
             iced::window::close_requests().map(|_| Message::Quit),
             escape,
             frames,
@@ -2518,6 +2557,143 @@ impl App {
     /// The time between two ticks now.
     pub fn tick_interval(&self) -> Duration {
         TICK * self.beat_steps() as u32
+    }
+
+    /// Whole beats since the last tick, at least one. The timer skips the
+    /// beats nothing needed; the tick still counts their time, so every
+    /// timer that counts ticks keeps its length in seconds.
+    fn beats_since_tick(&self) -> u64 {
+        let beats = self.tick_at.elapsed().as_secs_f64() / SLOW_TICK.as_secs_f64();
+        (beats.round() as u64).max(1)
+    }
+
+    /// How long after the last tick the next slow tick is needed (#526).
+    /// Each tick rebuilds and draws the whole window, so it comes only as
+    /// often as what it does needs.
+    pub fn tick_wait(&self) -> Duration {
+        let mut wait = if self.hidden {
+            CALM_WAIT
+        } else {
+            self.labels_wait(model::now())
+        };
+        if !self.hidden
+            && let Some(end) = self
+                .state
+                .current
+                .and_then(|place| self.strip.glow_ends(place))
+        {
+            // With Reduce motion a lit row stays lit until a tick after this.
+            wait = wait.min(end.saturating_duration_since(self.tick_at));
+        }
+        if self.needs_second() {
+            wait = SLOW_TICK;
+        }
+        if !self.demo {
+            // Work in the background: retries after a limit, the watchdog,
+            // the queue, news from GitHub. A few seconds late is fine, and
+            // a look at GitHub comes when it is due.
+            let poll = TICK * steps_to(self.ticks, self.poll_ticks(), 0) as u32;
+            wait = wait.min(DUTY_WAIT).min(poll);
+        }
+        wait.max(SLOW_TICK)
+    }
+
+    /// Something needs the tick every second: a change since the last tick
+    /// (a moved card flies, the strip and the board's place follow on the
+    /// tick), the first seconds (the demo's timeline), a note that goes
+    /// after a few seconds, a page that reads on the tick, or work that
+    /// cannot wait.
+    fn needs_second(&self) -> bool {
+        self.strip.pending()
+            || self.ticks <= BORN_TICK.max(END_AT)
+            || self.check_result_at.is_some()
+            || self.palette.open
+            || self.settings.is_some()
+            || (!cfg!(windows) && self.poll_window.is_some())
+            || (!self.demo && (self.poll_held() || self.lead_waits()))
+    }
+
+    /// A look at GitHub was asked for while its gate was shut.
+    fn poll_held(&self) -> bool {
+        let gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
+        // A repo that is gone never runs its look, so it must not hold the
+        // tick at a second for good.
+        gate.iter().any(|(&(pi, repo), entry)| {
+            entry.2
+                && self
+                    .state
+                    .projects
+                    .get(pi)
+                    .is_some_and(|project| repo < project.repos.len())
+        })
+    }
+
+    /// A busy lead has mail, so the watchdog may cut its turn
+    /// (`cut_waiting_leads`).
+    fn lead_waits(&self) -> bool {
+        self.lives.keys().any(|&(pi, id)| {
+            self.turns.contains_key(&(pi, id))
+                && self
+                    .state
+                    .projects
+                    .get(pi)
+                    .and_then(|project| project.agent(id))
+                    .is_some_and(|agent| agent.busy && !agent.inbox.is_empty())
+        })
+    }
+
+    /// How soon a time on the open project's screen changes by itself.
+    /// Under a minute it counts seconds ("12s ago" on a live line, #446),
+    /// so every second; after that it shows minutes, so every 10 seconds
+    /// within the hour and every minute after.
+    fn labels_wait(&self, now: u64) -> Duration {
+        let Some(project) = self.project() else {
+            return CALM_WAIT;
+        };
+        let age = |at: u64| (at > 0).then(|| now.saturating_sub(at));
+        // The youngest time shown in seconds under a minute ("12s ago").
+        let mut seconds = u64::MAX;
+        // The youngest time shown in minutes, or "just now" before that.
+        let mut minutes = u64::MAX;
+        // Seconds until a time changes by itself between two of those
+        // steps: "just now" becomes "1m", a live card turns "Quiet".
+        let mut soon = u64::MAX;
+        for agent in &project.agents {
+            if !agent.busy || agent.stopped_by_user {
+                continue;
+            }
+            let last = agent.transcript.last().map_or(0, |entry| entry.at);
+            for shown in [agent.activity_at, last].into_iter().filter_map(age) {
+                seconds = seconds.min(shown);
+            }
+            if let Some(silent) = age(agent.heard)
+                && silent < card_design::QUIET_AFTER
+            {
+                soon = soon.min(card_design::QUIET_AFTER - silent);
+            }
+        }
+        for card in &project.cards {
+            if card.metrics.measured() && card.metrics.phase != metrics::Phase::Stopped {
+                seconds = seconds.min(card.metrics.at(now).total_time());
+            }
+            if let Some(updated) = age(card.updated) {
+                minutes = minutes.min(updated);
+                if updated < 60 {
+                    soon = soon.min(60 - updated);
+                }
+            }
+        }
+        let wait = if seconds < 60 {
+            SLOW_TICK
+        } else if seconds.min(minutes) < 3600 || self.page == Page::Plan {
+            MINUTE_WAIT
+        } else {
+            CALM_WAIT
+        };
+        match soon {
+            u64::MAX => wait,
+            secs => wait.min(Duration::from_secs(secs)),
+        }
     }
 
     /// True while something moves that needs full frame rate: flying cards
@@ -3502,6 +3678,7 @@ impl App {
         let board_change = !matches!(
             message,
             Message::Tick
+                | Message::Beat
                 | Message::Palette(_)
                 | Message::Frame
                 | Message::LaneScrolled(..)
@@ -3517,10 +3694,11 @@ impl App {
             self.strip.changed();
         }
         let check_palette = self.palette.open
-            && (board_change || matches!(message, Message::Tick | Message::Palette(_)));
+            && (board_change
+                || matches!(message, Message::Tick | Message::Beat | Message::Palette(_)));
         // News from the GitHub threads may give the orchestrator a message to
         // act on, so it must start a turn like after any other change.
-        let news = if matches!(message, Message::Tick) {
+        let news = if matches!(message, Message::Tick | Message::Beat) {
             self.take_repo_events()
         } else {
             Task::none()
@@ -3675,6 +3853,7 @@ impl App {
             && !matches!(
                 message,
                 Message::Tick
+                    | Message::Beat
                     | Message::Quit
                     | Message::SelectAgent(_)
                     | Message::ShowLead(..)
@@ -3766,11 +3945,15 @@ impl App {
             return Task::none();
         }
         match message {
-            Message::Tick => {
+            tick @ (Message::Tick | Message::Beat) => {
                 if !self.demo {
                     self.note_save_trouble(store::save_failing());
                 }
-                let step = self.beat_steps();
+                let step = match tick {
+                    Message::Beat => self.beats_since_tick() * SLOW_STEPS,
+                    _ => self.beat_steps(),
+                };
+                self.tick_at = Instant::now();
                 let before = self.ticks;
                 if !self.lives.is_empty() && (before..before + step).any(|n| n.is_multiple_of(30)) {
                     close_idle_lives(

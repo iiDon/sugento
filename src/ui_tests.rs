@@ -6250,8 +6250,256 @@ fn typing_alone_requests_frames_only_while_visible_and_live() {
     assert_eq!(request(dots(&app), redraw()), RedrawRequest::Wait);
 }
 
+/// What one redraw event asks for, sent through iced like a real frame.
+fn frame_request(view: iced::Element<'_, Message>) -> iced::window::RedrawRequest {
+    use iced_runtime::user_interface::State;
+    let now = std::time::Instant::now();
+    let mut keys = Keys::new(view);
+    let (state, _) = keys.ui.update(
+        &[iced::Event::Window(iced::window::Event::RedrawRequested(
+            now,
+        ))],
+        keys.cursor,
+        &mut keys.renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut keys.messages,
+    );
+    let State::Updated { redraw_request, .. } = state else {
+        panic!("a frame must not rebuild the view");
+    };
+    redraw_request
+}
+
+/// #526: each frame draws the whole window, so motion nobody can see asks
+/// for none: a lane scrolled sideways out of the board, a board under a
+/// popup, Reduce motion.
+#[test]
+fn spinners_out_of_sight_ask_for_no_frames() {
+    use iced::widget::{Space, row, scrollable};
+    use iced::window::RedrawRequest;
+
+    let app = test_app();
+    let dots = || crate::ui::typing(&app, iced::Color::WHITE);
+    assert!(matches!(frame_request(dots()), RedrawRequest::At(_)));
+
+    // A lane (a scroll view) far to the right of a board 1024 px wide.
+    let board = |hushed: bool| {
+        let lane = scrollable(dots()).height(100);
+        let lane = if hushed {
+            crate::ambient::hush(lane, false)
+        } else {
+            lane.into()
+        };
+        scrollable(row![Space::new().width(3000), lane])
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new(),
+            ))
+            .into()
+    };
+    // The lane alone cannot tell: it hands its children its own window.
+    assert!(matches!(frame_request(board(false)), RedrawRequest::At(_)));
+    assert_eq!(frame_request(board(true)), RedrawRequest::Wait);
+    // In view, the same lane still animates.
+    let near = scrollable(row![
+        Space::new().width(100),
+        crate::ambient::hush(scrollable(dots()).height(100), false)
+    ])
+    .direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::new(),
+    ));
+    assert!(matches!(frame_request(near.into()), RedrawRequest::At(_)));
+    // Under a popup.
+    assert_eq!(
+        frame_request(crate::ambient::hush(dots(), true)),
+        RedrawRequest::Wait
+    );
+
+    // The whole window: working cards spin; under the shortcuts popup
+    // nothing on the board asks, and with Reduce motion nothing at all.
+    let mut app = demo_app();
+    app.demo = false;
+    assert!(matches!(
+        frame_request(crate::ui::view(&app)),
+        RedrawRequest::At(_)
+    ));
+    app.help = true;
+    assert_eq!(frame_request(crate::ui::view(&app)), RedrawRequest::Wait);
+    app.help = false;
+    app.state.reduce_motion = true;
+    assert_eq!(frame_request(crate::ui::view(&app)), RedrawRequest::Wait);
+}
+
+/// An app whose open project shows only old times, after its first tick,
+/// with its last look at GitHub just done.
+fn calm_app() -> App {
+    let mut app = demo_app();
+    app.demo = false;
+    app.ticks = 10_000;
+    let _ = app.update(Message::Tick);
+    let old = model::now() - 7200;
+    for project in &mut app.state.projects {
+        for agent in &mut project.agents {
+            agent.activity_at = old;
+            agent.heard = old;
+            for entry in &mut agent.transcript {
+                entry.at = entry.at.min(old);
+            }
+        }
+        for card in &mut project.cards {
+            card.updated = old;
+            card.metrics.since = 0;
+        }
+    }
+    app.ticks = app.poll_ticks() * 100;
+    app
+}
+
+/// #526: a tick rebuilds and draws the whole window, so it reaches the app
+/// only when something it does is due. Nothing changed: no beat goes
+/// through, so there is no message and no rebuild.
+#[test]
+fn a_tick_that_would_change_nothing_does_not_reach_the_app() {
+    use std::time::Duration;
+
+    let mut app = calm_app();
+    assert!(!app.fast_motion());
+    assert!(!app.strip.pending());
+    // Old times only: the work in the background sets the pace. The demo
+    // does none, so only the minute labels do.
+    assert_eq!(app.tick_wait(), Duration::from_secs(5));
+    app.demo = true;
+    assert_eq!(app.tick_wait(), Duration::from_secs(60));
+    app.demo = false;
+
+    // The timer wakes every second; only a due beat reaches the app.
+    let _ = app.subscription();
+    let at = app.tick_at;
+    assert!(!app.pace.take(at + Duration::from_secs(1)));
+    assert!(!app.pace.take(at + Duration::from_secs(4)));
+    assert!(app.pace.take(at + Duration::from_secs(5)));
+
+    // A live line under a minute old counts seconds (#446).
+    fn busy(app: &mut App) -> &mut crate::model::Agent {
+        let project = &mut app.state.projects[0];
+        project.agents.iter_mut().find(|a| a.busy).unwrap()
+    }
+    busy(&mut app).activity_at = model::now() - 5;
+    assert_eq!(app.labels_wait(model::now()), SLOW_TICK);
+    assert_eq!(app.tick_wait(), SLOW_TICK);
+    let _ = app.subscription();
+    assert!(app.pace.take(app.tick_at + SLOW_TICK));
+    // Minutes within the hour: every 10 seconds.
+    busy(&mut app).activity_at = model::now() - 300;
+    assert_eq!(app.labels_wait(model::now()), Duration::from_secs(10));
+    // "just now" turns into "1m" in 5 seconds.
+    busy(&mut app).activity_at = model::now() - 7200;
+    assert_eq!(app.labels_wait(model::now()), Duration::from_secs(60));
+    app.state.projects[0].cards[0].updated = model::now() - 55;
+    assert!(app.labels_wait(model::now()) <= Duration::from_secs(5));
+    app.state.projects[0].cards[0].updated = model::now() - 7200;
+
+    // Something changed: the next tick comes within a second, since moved
+    // cards fly and the strip looks again on the tick.
+    let _ = app.update(Message::Focus(None));
+    assert!(app.strip.pending());
+    assert_eq!(app.tick_wait(), SLOW_TICK);
+    let _ = app.update(Message::Beat);
+    assert!(!app.strip.pending());
+    app.ticks = app.poll_ticks() * 200;
+    assert_eq!(app.tick_wait(), Duration::from_secs(5));
+
+    // News from another thread wakes the next beat.
+    let _ = app.subscription();
+    assert!(!app.pace.take(app.tick_at + Duration::from_secs(1)));
+    app.repo_events
+        .0
+        .send(crate::add_repo::Event::Published {
+            project: u64::MAX,
+            chief: Default::default(),
+            lead: String::new(),
+            name: String::new(),
+            account: None,
+            result: Ok(()),
+        })
+        .unwrap();
+    assert!(app.pace.take(app.tick_at + Duration::from_secs(1)));
+}
+
+/// #526: where a label's wording changes, the pace changes with it: 59 s is
+/// still counted in seconds, 60 s in minutes; 59 m is still every 10 s,
+/// 60 m every minute.
+#[test]
+fn the_pace_changes_where_a_label_changes_its_unit() {
+    use std::time::Duration;
+
+    let mut app = calm_app();
+    let now = model::now();
+    let second = Duration::from_secs;
+    let busy_at = |app: &mut App, age: u64| {
+        let project = &mut app.state.projects[0];
+        project
+            .agents
+            .iter_mut()
+            .find(|a| a.busy)
+            .unwrap()
+            .activity_at = now - age;
+    };
+    busy_at(&mut app, 59);
+    assert_eq!(app.labels_wait(now), SLOW_TICK);
+    busy_at(&mut app, 60);
+    assert_eq!(app.labels_wait(now), second(10));
+    busy_at(&mut app, 3599);
+    assert_eq!(app.labels_wait(now), second(10));
+    busy_at(&mut app, 3600);
+    assert_eq!(app.labels_wait(now), second(60));
+
+    // A card's "just now" turns into minutes at 60 s: one second before,
+    // the next tick is due in one second.
+    busy_at(&mut app, 7200);
+    app.state.projects[0].cards[0].updated = now - 59;
+    assert_eq!(app.labels_wait(now), second(1));
+    app.state.projects[0].cards[0].updated = now - 60;
+    assert_eq!(app.labels_wait(now), second(10));
+    app.state.projects[0].cards[0].updated = now - 3599;
+    assert_eq!(app.labels_wait(now), second(10));
+    app.state.projects[0].cards[0].updated = now - 3600;
+    assert_eq!(app.labels_wait(now), second(60));
+}
+
+/// `steps_to` names the tick at which `crossed` fires next, so the slow tick
+/// is there when a timer falls due.
+#[test]
+fn steps_to_agrees_with_crossed() {
+    for (period, offset) in [(30, 7), (60, 0), (60, 30), (152, 0), (900, 45)] {
+        for ticks in (0..2 * period + 3).chain([10_000, 10_007]) {
+            let steps = crate::steps_to(ticks, period, offset);
+            assert!((1..=period).contains(&steps), "{ticks} {period} {offset}");
+            assert!(crate::crossed(ticks, ticks + steps, period, offset));
+            if steps > 1 {
+                assert!(!crate::crossed(ticks, ticks + steps - 1, period, offset));
+            }
+        }
+    }
+}
+
+/// A beat after skipped ones counts their seconds, so every timer keeps
+/// its length.
+#[test]
+fn a_beat_counts_the_seconds_it_skipped() {
+    let mut app = calm_app();
+    let before = app.ticks;
+    app.tick_at = std::time::Instant::now() - std::time::Duration::from_secs(7);
+    let _ = app.update(Message::Beat);
+    assert_eq!(app.ticks - before, 7 * SLOW_STEPS);
+    // A beat right after a tick still counts one.
+    let before = app.ticks;
+    let _ = app.update(Message::Beat);
+    assert_eq!(app.ticks - before, SLOW_STEPS);
+}
+
 /// The activity age on a working card (#446) reads wall time on each
-/// rebuild. A slow tick still has to rebuild it at least once a second.
+/// rebuild. While it counts seconds a slow tick still rebuilds it once a
+/// second (`labels_wait`).
 #[test]
 fn a_working_card_rebuilds_once_a_second_and_slides_keep_the_fast_tick() {
     let mut app = demo_app();
