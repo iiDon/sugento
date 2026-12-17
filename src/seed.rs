@@ -664,6 +664,19 @@ fn points_back(candidate: &Path, common: &Path) -> bool {
     target.parent() == Some(home.as_path())
 }
 
+/// A saved worker path can be reused by another repo in the same parent.
+/// Check both sides of the worktree registration before removing output.
+pub(crate) fn owns_worker(repo: &Path, worker: &Path) -> bool {
+    let Some(common) = common_dir(repo) else {
+        return false;
+    };
+    points_back(worker, &common)
+        && common_dir(worker).as_ref() == Some(&common)
+        && listed_worktrees(repo)
+            .iter()
+            .any(|listed| same_folder(listed, worker))
+}
+
 /// The worker folders git lists for `repo` (`git worktree list`, through
 /// `safe_git`), so only this repo's own folders are ever a source.
 pub(crate) fn listed_worktrees(repo: &Path) -> Vec<PathBuf> {
