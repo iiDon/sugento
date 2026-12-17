@@ -66,12 +66,36 @@ pub fn route(from: &Role, to: &Role, own_lead: bool, mail: Mail) -> Route {
     }
 }
 
-/// The text asks something: it has a question mark that is not part of a
-/// link or of code.
-pub fn is_question(text: &str) -> bool {
-    text.split_whitespace()
-        .filter(|word| !word.contains("://") && !word.contains('`'))
-        .any(|word| word.contains(['?', '？', '؟']))
+/// Skip whole code spans (including spaces and fenced examples), but keep
+/// punctuation outside them, as in "Use `main`?". An unmatched backtick
+/// must not hide the rest of a report.
+pub fn is_question(mut text: &str) -> bool {
+    while let Some((before, after)) = text.split_once('`') {
+        if asks_in_prose(before) {
+            return true;
+        }
+        let code = after.trim_start_matches('`');
+        let fence = &text[before.len()..text.len() - code.len()];
+        let Some((_, rest)) = code.split_once(fence) else {
+            return asks_in_prose(code);
+        };
+        text = rest;
+    }
+    asks_in_prose(text)
+}
+
+fn asks_in_prose(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        // A query string belongs to the link. Keep questions before the
+        // link, after a Markdown link, or following a bare URL.
+        let Some((before, url)) = word.split_once("://") else {
+            return word.contains(['?', '？', '؟']);
+        };
+        let end = url.find([')', ']', '>', '؟', '？']).unwrap_or(url.len());
+        before.contains(['?', '？', '؟'])
+            || url[..end].ends_with('?')
+            || url[end..].contains(['?', '？', '؟'])
+    })
 }
 
 /// Plain good news that needs nobody to act: it says the work is finished,
@@ -203,7 +227,16 @@ mod tests {
         assert!(!is_question("Opened https://x.dev/pr?id=3 for review."));
         assert!(!is_question("Fixed `a?.b` in main.rs."));
         assert!(is_question("Which one?"));
+        assert!(!is_question("Fixed `let a = read()?;` today."));
+        assert!(!is_question("Example:\n```rs\nlet x = read()?;\n```"));
+        assert!(is_question("Use `main`?"));
         assert!(is_question("أي فرع؟"));
+        assert!(is_question("هل أستخدم `main`؟"));
+        assert!(is_question("この[リンク](https://x.dev/pr?id=3)？"));
+        assert!(is_question("Use https://x.dev/main?"));
+        let report = "PR open, checks green. ".repeat(500);
+        assert!(is_question(&format!("{report}هل أدمج؟ {report}")));
+        assert!(is_question("Unclosed `example. Which branch?"));
     }
 
     #[test]
