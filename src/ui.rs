@@ -998,7 +998,7 @@ fn project_list(app: &App) -> El<'_> {
             .center_x(30)
             .center_y(30)
             .style(panel(
-                tint.scale_alpha(0.14),
+                crate::style::project_tile(active),
                 tint.scale_alpha(0.4),
                 radius::MD,
             ));
@@ -6206,7 +6206,7 @@ fn setting<'a>(label: &'a str, help: &'a str, control: El<'a>) -> El<'a> {
     .into()
 }
 
-fn mode_picker<'a>(mode: Mode) -> El<'a> {
+pub(super) fn mode_picker<'a>(mode: Mode) -> El<'a> {
     segmented(
         [
             (
@@ -6262,7 +6262,9 @@ fn segmented<'a>(
             button(text(label).size(size).font(semibold()))
                 .padding(pad)
                 .style(choice(on))
-                .on_press_maybe((!on).then_some(message)),
+                // Keep the ring on this option across the selection change.
+                .id(format!("segment:{message:?}"))
+                .on_press(if on { Message::AlreadyChosen } else { message }),
         );
     }
     line.wrap().into()

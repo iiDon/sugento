@@ -909,6 +909,8 @@ pub enum Message {
     ApproveClaude(PathBuf, std::collections::BTreeMap<String, String>),
     /// Show all of a long `.mcp.json` before it can be approved: its hash.
     ShowMcp(String),
+    /// The current segment stays focusable but must not repeat its action.
+    AlreadyChosen,
     SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once. It stays
@@ -4354,6 +4356,7 @@ impl App {
                 self.live_off.clear();
                 self.edit_project(|p| p.live_session = !p.live_session)
             }
+            Message::AlreadyChosen => Task::none(),
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;

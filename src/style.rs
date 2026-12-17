@@ -89,8 +89,8 @@ pub const EDGE: Color = Color::from_rgb(0.385, 0.420, 0.488);
 /// and its edge.
 pub mod tint {
     pub const REST: f32 = 0.16;
-    pub const HOVER: f32 = 0.24;
-    pub const PRESS: f32 = 0.30;
+    pub const HOVER: f32 = 0.21;
+    pub const PRESS: f32 = 0.25;
     pub const EDGE: f32 = 0.40;
 }
 
@@ -441,17 +441,24 @@ pub fn ghost(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
+/// A fixed base keeps the project initial legible over a pressed nav row.
+pub fn project_tile(active: bool) -> Color {
+    mix(PANEL, if active { CHOSEN_INK } else { MUTED }, 0.14)
+}
+
 /// A row of a list, a page in a side list, or a button of the top bar: bare
-/// at rest, lit under the mouse, darker while pressed, and tinted violet
+/// at rest, lit under the mouse, more strongly tinted while pressed, and violet
 /// while it is the one that is open or on. Put `CHOSEN_INK` on the icon or
 /// label of the active one.
 pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let fill = match (status, active) {
-            (button::Status::Pressed, _) => VIOLET.scale_alpha(tint::PRESS),
-            (button::Status::Hovered, true) => VIOLET.scale_alpha(tint::HOVER),
+            // Muted labels inside rows set their own colour. Keep even the
+            // strongest tint dark enough for them on every surface.
+            (button::Status::Pressed, _) => mix(BG, VIOLET, tint::PRESS),
+            (button::Status::Hovered, true) => mix(BG, VIOLET, tint::HOVER),
             (button::Status::Hovered, false) => CARD_HOVER,
-            (_, true) => VIOLET.scale_alpha(tint::REST),
+            (_, true) => mix(BG, VIOLET, tint::REST),
             _ => Color::TRANSPARENT,
         };
         let lit = active || hovered(status);
@@ -481,12 +488,13 @@ pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 /// outlined.
 pub fn choice(chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let hover = hovered(status);
         let (fill, edge, ink) = match (chosen, status) {
-            (true, _) if hover => (Some(CHOSEN_HOVER), CHOSEN_HOVER, ON_CHOSEN),
+            (true, button::Status::Pressed) => (Some(CHOSEN), ON_CHOSEN, ON_CHOSEN),
+            (true, button::Status::Hovered) => (Some(CHOSEN_HOVER), CHOSEN_HOVER, ON_CHOSEN),
             (true, _) => (Some(CHOSEN), CHOSEN, ON_CHOSEN),
             (false, button::Status::Disabled) => (None, LINE, MUTED),
-            (false, _) if hover => (Some(CARD_HOVER), EDGE, TEXT),
+            (false, button::Status::Pressed) => (Some(mix(BG, VIOLET, tint::PRESS)), CHOSEN_INK, TEXT),
+            (false, button::Status::Hovered) => (Some(CARD_HOVER), EDGE, TEXT),
             (false, _) => (None, EDGE, TEXT_2),
         };
         button::Style {
@@ -662,9 +670,11 @@ mod tests {
                             Some(_) => panic!("{name}: a gradient"),
                         };
                         let mut inks = vec![("label", look.text_color)];
-                        // The icon or label a chosen row colours itself.
-                        if name == "nav" && on {
-                            inks.push(("CHOSEN_INK", CHOSEN_INK));
+                        if name == "nav" {
+                            inks.push(("MUTED", MUTED));
+                            if on {
+                                inks.push(("CHOSEN_INK", CHOSEN_INK));
+                            }
                         }
                         for (ink, color) in inks {
                             let ratio = contrast(color, fill);
@@ -679,16 +689,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn segments_respond_to_hover_and_press_and_tiles_keep_their_contrast() {
+        use button::Status::{Active, Hovered, Pressed};
+        for on in [false, true] {
+            let look = |state| choice(on)(&Theme::Dark, state);
+            assert_ne!(look(Active).background, look(Hovered).background);
+            assert_ne!(look(Hovered).background, look(Pressed).background);
+            assert_ne!(look(Active).border, look(Pressed).border);
+            let ink = if on { CHOSEN_INK } else { MUTED };
+            assert!(contrast(ink, project_tile(on)) >= 4.5);
+        }
+    }
+
     /// The shapes that say "chosen" or "on" stand out from what is around
     /// them at 3:1, the AA level for parts of a control.
     #[test]
     fn chosen_shapes_stand_out_at_3_to_1() {
         for (surface, under) in UNDER {
             for (part, color) in [("CHOSEN", CHOSEN), ("EDGE", EDGE)] {
-                // BG holds text fields, not choices.
-                if part == "CHOSEN" && surface == "BG" {
-                    continue;
-                }
                 let ratio = contrast(color, under);
                 assert!(ratio >= 3.0, "{part} on {surface}: {ratio:.2}:1");
             }

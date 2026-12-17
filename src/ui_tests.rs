@@ -826,6 +826,10 @@ fn chosen_options_look_and_work_the_same_on_every_screen() {
         screen.click("Show on board").expect("the column switch");
     });
     assert_eq!(shown(&app), before - 1, "the switch hides the column");
+    interact(&mut app, |screen| {
+        screen.click("Show on board").expect("the same switch");
+    });
+    assert_eq!(shown(&app), before, "the switch restores the column");
 
     let mut app = team_step();
     app.state.profile = None;
@@ -2189,6 +2193,27 @@ impl<'a> Keys<'a> {
         self.ui.operate(&self.renderer, &mut probe);
         (probe.total, probe.at)
     }
+}
+
+#[test]
+fn a_segment_keeps_keyboard_focus_after_selection() {
+    use crate::model::Mode;
+    use crate::ui::mode_picker;
+    let mut keys = Keys::new(mode_picker(Mode::AskMe));
+    keys.tab(false);
+    keys.tab(false);
+    keys.key(Named::Space);
+    assert!(matches!(
+        keys.messages.as_slice(),
+        [Message::SetMode(Mode::Autopilot)]
+    ));
+    keys.messages.clear();
+    keys = keys.redraw(mode_picker(Mode::Autopilot));
+    assert_eq!(keys.stops().1, Some(1));
+    keys.key(Named::Enter);
+    assert!(matches!(keys.messages.as_slice(), [Message::AlreadyChosen]));
+    keys.tab(true);
+    assert_eq!(keys.stops().1, Some(0));
 }
 
 #[test]
