@@ -207,14 +207,14 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
 
     // What can be changed right here.
     let mut controls = Column::new().spacing(12);
+    let chief = project.chief_spec.label();
+    let picked: Vec<String> = project.worker_specs.iter().map(ModelSpec::label).collect();
+    let mut team: Vec<String> = [chief.clone()].into_iter().chain(picked.clone()).collect();
     match &agent.role {
         Role::Chief => {
-            let chief = project.chief_spec.label();
-            let picked: Vec<String> = project.worker_specs.iter().map(|s| s.label()).collect();
-            let team: Vec<String> = [chief.clone()].into_iter().chain(picked.clone()).collect();
             controls = controls
                 .push(field(
-                    "Model of the orchestrator and team leads",
+                    "Orchestrator model and default for team leads",
                     "",
                     model_picker(app, false, vec![chief.clone()], &team, Message::QuickChief).into(),
                 ))
@@ -230,6 +230,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 ));
         }
         Role::Lead { repo } => {
+            team.push(agent.spec.label());
             let index = *repo;
             let limit = match project.repos.get(index).map_or(0, |r| r.max_workers) {
                 0 => "Team lead decides".to_owned(),
@@ -249,10 +250,22 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                     .align_y(Center)
                     .into(),
                 ))
-                .push(setting(
-                    "Model",
-                    "Team leads use the orchestrator's model. Change it in the orchestrator's popup.",
-                    model_chip(&agent.spec, 13.0),
+                .push(field(
+                    "Model for this team lead",
+                    "Changes apply on the next turn. Switching to another tool starts a new conversation.",
+                    column![
+                        button(text("Same as the orchestrator").size(13))
+                            .padding([6, 10])
+                            .style(nav(!agent.lead_override))
+                            .on_press(Message::QuickLead(agent.id, None)),
+                        model_picker(
+                            app,
+                            false,
+                            vec![agent.spec.label()],
+                            &team,
+                            |label| Message::QuickLead(agent.id, Some(label)),
+                        ),
+                    ].spacing(8).into(),
                 ));
         }
         Role::Worker { .. } => {}
@@ -5921,7 +5934,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         1 => column![
             field(
                 "Orchestrator and team leads",
-                "One model. It plans and manages, so pick your best.",
+                "Team leads follow the orchestrator unless you choose another model in their popup.",
                 row![chief_chips, saved_note(settings, Saved::Chief)]
                     .spacing(8)
                     .align_y(Center)
@@ -6239,7 +6252,7 @@ fn model_picker<'a>(
     // Every model of the team: those not in the catalog were typed in an
     // older version, and are listed too.
     team: &[String],
-    pick: fn(String) -> Message,
+    pick: impl Fn(String) -> Message + Copy,
 ) -> El<'a> {
     let chosen: Vec<(String, ModelSpec)> = picked
         .iter()
@@ -6426,7 +6439,7 @@ fn listed(
 }
 
 /// How hard the picked model thinks. "Default" leaves it to the tool.
-fn effort_row<'a>(spec: &ModelSpec, pick: fn(String) -> Message) -> El<'a> {
+fn effort_row<'a>(spec: &ModelSpec, pick: impl Fn(String) -> Message + Copy) -> El<'a> {
     let mut line = row![text("Effort").size(12).color(MUTED)]
         .spacing(6)
         .align_y(Center);

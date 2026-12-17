@@ -425,6 +425,89 @@ fn the_lead_is_told_to_pick_the_model_by_task_size() {
 }
 
 #[test]
+fn lead_popup_can_pick_a_saved_worker_model_outside_the_catalog() {
+    let mut app = demo_app();
+    for tool in &mut app.tools {
+        tool.state = ToolState::Ready("test".to_owned());
+    }
+    let project = &mut app.state.projects[0];
+    let id = project.lead_of(0).unwrap().id;
+    let saved = model::ModelSpec::parse("claude:legacy").unwrap();
+    project.worker_specs.push(saved.clone());
+    let _ = app.update(Message::OpenAgent(id));
+    app.agent_popup = Some((id, std::time::Instant::now() - crate::POPUP));
+    let _ = app.update(Message::ModelSearch("leg".to_owned()));
+    interact(&mut app, |screen| {
+        screen.click("legacy").expect("saved worker model");
+    });
+    assert_eq!(app.state.projects[0].agent(id).unwrap().spec, saved);
+}
+
+#[test]
+fn lead_popup_picks_the_next_turns_model_and_effort() {
+    let mut app = demo_app();
+    for tool in &mut app.tools {
+        tool.state = ToolState::Ready("test".to_owned());
+    }
+    let id = app.state.projects[0].lead_of(0).unwrap().id;
+    let _ = app.update(Message::OpenAgent(id));
+    app.agent_popup = Some((id, std::time::Instant::now() - crate::POPUP));
+    interact(&mut app, |screen| click_nth(screen, "Opus 5.5", 0));
+    interact(&mut app, |screen| {
+        screen.click("High").expect("effort chip");
+    });
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        Keys::new(app.view()).save(&dir, "lead-model");
+    }
+    assert_eq!(app.state.projects[0].chief_spec.label(), "claude:fable");
+    let _ = app.update(Message::QuickChief("codex".to_owned()));
+    let project = &mut app.state.projects[0];
+    assert_eq!(project.lead_of(1).unwrap().spec.label(), "codex");
+    project.live_session = true;
+    let lead = project.agent_mut(id).unwrap();
+    lead.busy = false;
+    lead.ready = true;
+    lead.inbox.push_back("Plan the change".to_owned());
+    let _ = app.pump(0, None);
+    assert_eq!(
+        app.turns[&(0, id)].requested_spec.label(),
+        "claude:opus@high"
+    );
+
+    interact(&mut app, |screen| {
+        screen.click("Same as the orchestrator").expect("inherit");
+    });
+    give_session(&mut app, id, "late-claude-session");
+    let lead = app.state.projects[0].agent(id).unwrap();
+    assert!(lead.session.is_none());
+    assert!(!lead.lead_override);
+    assert_eq!(lead.spec.label(), "codex");
+
+    // Even switching back before the original turn ends must start fresh.
+    let _ = app.update(Message::QuickLead(id, Some("claude:opus@high".to_owned())));
+    give_session(&mut app, id, "original-claude-session");
+    let lead = app.state.projects[0].agent(id).unwrap();
+    assert!(lead.session.is_none());
+    assert!(!lead.primed);
+    assert!(lead.busy);
+
+    let old = app.lives[&(0, id)].clone();
+    assert!(!old.is_over());
+    let number = app.turns[&(0, id)].number;
+    let _ = app.on_run(
+        0,
+        id,
+        number,
+        crate::runner::RunEvent::Finished { error: None },
+    );
+    let _ = app.answer(id, "Continue");
+    assert!(old.is_over());
+    give_session(&mut app, id, "fresh-session");
+    let lead = app.state.projects[0].agent(id).unwrap();
+    assert_eq!(lead.session.as_deref(), Some("fresh-session"));
+}
+
+#[test]
 fn a_model_and_an_effort_are_picked_in_the_team_page() {
     let mut app = demo_app();
     // The tools are looked for on this computer's PATH: treat all as ready,

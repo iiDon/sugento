@@ -953,6 +953,7 @@ pub enum Message {
     OpenAgent(AgentId),
     /// Pick the orchestrator's model from its popup; saved at once.
     QuickChief(String),
+    QuickLead(AgentId, Option<String>),
     /// Add or drop a worker model from the orchestrator's popup.
     QuickWorker(String),
     /// Fold or unfold the open project's list of repos.
@@ -3295,6 +3296,19 @@ impl App {
                 self.quick_settings(|settings| settings.chief = spec);
                 Task::none()
             }
+            Message::QuickLead(id, choice) => self.edit_project(|project| {
+                let spec = match &choice {
+                    Some(label) => ModelSpec::parse(label),
+                    None => Some(project.chief_spec.clone()),
+                };
+                if let Some(spec) = spec
+                    && let Some(agent) = project.agent_mut(id)
+                    && matches!(agent.role, Role::Lead { .. })
+                {
+                    agent.set_spec(spec);
+                    agent.lead_override = choice.is_some();
+                }
+            }),
             Message::QuickWorker(spec) => {
                 self.quick_settings(|settings| {
                     let mut picked: Vec<String> = settings
@@ -4876,18 +4890,12 @@ impl App {
         };
         project.name = name.to_owned();
         project.worker_specs = workers;
-        for agent in project
-            .agents
-            .iter_mut()
-            .filter(|a| !matches!(a.role, Role::Worker { .. }))
-        {
-            // A chat cannot move between tools, so a new tool starts fresh.
-            if agent.spec.provider != chief.provider {
-                agent.session = None;
-                agent.primed = false;
-                agent.chats.clear();
+        for agent in &mut project.agents {
+            if agent.role == Role::Chief
+                || (matches!(agent.role, Role::Lead { .. }) && !agent.lead_override)
+            {
+                agent.set_spec(chief.clone());
             }
-            agent.spec = chief.clone();
         }
         project.chief_spec = chief;
         settings.error = None;
@@ -6185,6 +6193,7 @@ impl App {
                     .map(|e| e.id);
             }
             agent.turn_mark = agent.last_entry;
+            let tool_changed = std::mem::take(&mut agent.tool_changed);
             agent.activity.clear();
             agent.turn_text.clear();
             agent.rows.clear();
@@ -6264,6 +6273,11 @@ impl App {
                 mcp: pass.as_ref().map(mcp::Pass::attach),
                 plugins: files.bundles,
             };
+            let requested_spec = ModelSpec {
+                provider: request.provider,
+                model: request.model.clone(),
+                effort: request.effort.clone(),
+            };
             let resumed = request.provider == Provider::Claude && request.session.is_some();
             let tree = Tree::default();
             let run_tree = tree.clone();
@@ -6290,6 +6304,7 @@ impl App {
                 && allowed
                 && !self.live_off.contains(&(pi, id));
             if !wants_live
+                || tool_changed
                 || !self
                     .lives
                     .get(&(pi, id))
@@ -6389,6 +6404,7 @@ impl App {
                     chat: brief,
                     #[cfg(test)]
                     prompt: said_prompt,
+                    requested_spec,
                     #[cfg(test)]
                     waits_for,
                 },
@@ -6406,14 +6422,12 @@ impl App {
     /// Codex does not say which servers connected: it has our tools once it
     /// asked for them. Claude Code says so itself.
     fn sync_connected(&mut self, key: (usize, AgentId)) {
-        let agent = self.state.projects.get(key.0).and_then(|p| p.agent(key.1));
-        if agent.is_none_or(|a| a.spec.provider != Provider::Codex) {
-            return;
-        }
         let Some(turn) = self.turns.get_mut(&key) else {
             return;
         };
-        if let (Some(server), Some(pass)) = (&self.mcp, &turn.pass) {
+        if turn.requested_spec.provider == Provider::Codex
+            && let (Some(server), Some(pass)) = (&self.mcp, &turn.pass)
+        {
             turn.connected |= server.listed(&pass.attach().token);
         }
     }
@@ -6487,7 +6501,9 @@ impl App {
                 // The tool answered, so it has the prompt.
                 let given = turn.instructions.take();
                 let new = given.is_some();
-                if let Some((card, brief)) = &turn.chat {
+                if agent.tool_changed {
+                    // Even switching back to the original tool starts a fresh chat.
+                } else if let Some((card, brief)) = &turn.chat {
                     // A card thread has its own chat; General keeps its own.
                     let chat = agent.chats.entry(*card).or_default();
                     chat.session = Some(session);
@@ -8699,6 +8715,8 @@ struct Turn {
     /// All the turn was told, for tests that count the text sent.
     #[cfg(test)]
     prompt: String,
+    /// The agent may switch tools while this turn is still running.
+    requested_spec: ModelSpec,
     /// How many killed processes of this agent the turn waits for first.
     #[cfg(test)]
     waits_for: usize,

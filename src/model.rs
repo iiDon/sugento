@@ -250,6 +250,12 @@ pub struct Agent {
     pub name: String,
     pub role: Role,
     pub spec: ModelSpec,
+    /// This lead keeps its own model and effort when the orchestrator changes.
+    #[serde(default)]
+    pub lead_override: bool,
+    /// Ignore the old turn's session and retire its live process before the next turn.
+    #[serde(skip)]
+    pub tool_changed: bool,
     pub cwd: PathBuf,
     /// Session id of the command-line tool, so the next turn continues the same chat.
     pub session: Option<String>,
@@ -400,12 +406,25 @@ impl Agent {
         self.seen.insert(thread.key(), self.last_entry);
     }
 
+    pub fn set_spec(&mut self, spec: ModelSpec) {
+        // A chat cannot move between tools, so a new tool starts fresh.
+        if self.spec.provider != spec.provider {
+            self.tool_changed = true;
+            self.session = None;
+            self.primed = false;
+            self.chats.clear();
+        }
+        self.spec = spec;
+    }
+
     pub fn new(id: AgentId, name: String, role: Role, spec: ModelSpec, cwd: PathBuf) -> Self {
         Self {
             id,
             name,
             role,
             spec,
+            lead_override: false,
+            tool_changed: false,
             cwd,
             session: None,
             primed: false,
@@ -1627,6 +1646,25 @@ mod mail_tests {
         };
         let back: Entry = serde_json::from_str(&serde_json::to_string(&line).unwrap()).unwrap();
         assert_eq!(back.moved_to, Some(7));
+    }
+
+    #[test]
+    fn a_saved_lead_only_overrides_the_model_when_explicitly_selected() {
+        let (mut project, _, lead) = two_agents();
+        let agent = project.agent_mut(lead).unwrap();
+        agent.lead_override = true;
+        let mut saved = serde_json::to_value(agent).unwrap();
+        assert!(
+            serde_json::from_value::<Agent>(saved.clone())
+                .unwrap()
+                .lead_override
+        );
+        saved.as_object_mut().unwrap().remove("lead_override");
+        assert!(
+            !serde_json::from_value::<Agent>(saved)
+                .unwrap()
+                .lead_override
+        );
     }
 
     #[test]
