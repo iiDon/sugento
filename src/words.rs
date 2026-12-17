@@ -237,6 +237,13 @@ pub const PROJECT_SETTINGS: &str = "Project settings";
 pub const CHAT: &str = "Chat";
 pub const SHOW_CHAT: &str = "Show the chat";
 pub const HIDE_CHAT: &str = "Hide the chat";
+/// The card popup's way into the orchestrator's thread about that card.
+pub const TALK_ABOUT_CARD: &str = "Talk about this card";
+/// A thread or card waits for the user's answer.
+pub const NEEDS_YOU: &str = "Needs you";
+pub const THREAD_GENERAL: &str = "General";
+pub const THREAD_MOVE: &str = "Move to:";
+pub const THREAD_CANCEL: &str = "Cancel";
 
 /// A hover text with the keys that do the same: "Project settings (Ctrl+,)".
 pub fn with_keys(what: &str, keys: &str) -> String {

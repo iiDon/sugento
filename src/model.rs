@@ -1188,7 +1188,10 @@ impl Project {
             .filter(|t| *t != thread && homes.of(*t) == thread)
             .collect();
         let chief = &mut self.agents[at];
-        chief.mark_read(thread);
+        // Visiting a quiet card must leave no saved thread behind.
+        if thread == Thread::General || chief.transcript.iter().any(|e| e.thread == thread) {
+            chief.mark_read(thread);
+        }
         for thread in moved {
             chief.mark_read(thread);
         }

@@ -8,10 +8,10 @@ use iced::Center;
 use iced::widget::{Row, container, row, text};
 
 use super::{El, dot, status_color};
-use crate::model::{Agent, Project, Thread};
+use crate::model::{Agent, Card, Project, Thread};
 use crate::status;
 use crate::style::{MUTED, ORANGE, TEXT, alpha, bold, nav, panel, radius, sp, text_size};
-use crate::{App, Message};
+use crate::{App, Message, words};
 
 /// One line of the list.
 #[derive(Debug, PartialEq)]
@@ -39,8 +39,7 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
     for e in &chief.transcript {
         newest.insert(e.thread, e.id);
     }
-    // A question that waits for the user, in the thread it was asked in.
-    let asked = crate::question::pending(chief).map(|(e, _)| project.home(e.thread));
+    let asked = asked(project, chief);
     let mut cards: Vec<(bool, u64, Line)> = project
         .cards
         .iter()
@@ -48,7 +47,7 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
         .filter_map(|card| {
             let thread = Thread::Card(card.id);
             let talk = newest.get(&thread).copied();
-            let needs_you = status::of_card(project, card).needs_you() || asked == Some(thread);
+            let needs_you = needs_you(project, card, asked);
             if talk.is_none() && !needs_you && open != thread {
                 return None;
             }
@@ -65,13 +64,66 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
     cards.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let general = Line {
         thread: Thread::General,
-        title: "General".to_owned(),
+        title: words::THREAD_GENERAL.to_owned(),
         needs_you: asked == Some(Thread::General),
         unread: count(Thread::General),
     };
     std::iter::once(general)
         .chain(cards.into_iter().map(|(_, _, line)| line))
         .collect()
+}
+
+/// A question that waits for the user, in the thread it was asked in.
+fn asked(project: &Project, chief: &Agent) -> Option<Thread> {
+    crate::question::pending(chief).map(|(e, _)| project.home(e.thread))
+}
+
+fn needs_you(project: &Project, card: &Card, asked: Option<Thread>) -> bool {
+    status::of_card(project, card).needs_you() || asked == Some(Thread::Card(card.id))
+}
+
+/// The line of one card's thread, whether it has talk yet or not: what the
+/// card popup shows on its way into that thread.
+pub fn card_line(project: &Project, chief: &Agent, card: &Card, open: bool) -> Line {
+    let thread = Thread::Card(card.id);
+    Line {
+        thread,
+        title: card.title.clone(),
+        needs_you: needs_you(project, card, asked(project, chief)),
+        unread: if open {
+            0
+        } else {
+            chief.unread(project, thread)
+        },
+    }
+}
+
+/// "Needs you" and the unread count of a thread, as its chip shows them.
+pub fn marks<'a>(line: &Line) -> Row<'a, Message> {
+    let mut marks = Row::new().spacing(sp::S8).align_y(Center);
+    if line.needs_you {
+        marks = marks.push(
+            text(words::NEEDS_YOU)
+                .size(text_size::CAPTION)
+                .color(ORANGE),
+        );
+    }
+    if line.unread > 0 {
+        marks = marks.push(
+            container(
+                text(line.unread.to_string())
+                    .size(text_size::CAPTION)
+                    .font(bold()),
+            )
+            .padding(sp::CHIP)
+            .style(panel(
+                ORANGE.scale_alpha(alpha::FILL),
+                ORANGE.scale_alpha(alpha::STRONG),
+                radius::ROUND,
+            )),
+        );
+    }
+    marks
 }
 
 pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> {
@@ -96,23 +148,8 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
         } else {
             title.color(TEXT)
         });
-        if line.needs_you {
-            label = label.push(text("Needs you").size(text_size::CAPTION).color(ORANGE));
-        }
-        if line.unread > 0 {
-            label = label.push(
-                container(
-                    text(line.unread.to_string())
-                        .size(text_size::CAPTION)
-                        .font(bold()),
-                )
-                .padding(sp::CHIP)
-                .style(panel(
-                    ORANGE.scale_alpha(alpha::FILL),
-                    ORANGE.scale_alpha(alpha::STRONG),
-                    radius::ROUND,
-                )),
-            );
+        if line.needs_you || line.unread > 0 {
+            label = label.push(marks(&line));
         }
         list = list.push(
             button(row![label])
@@ -126,10 +163,11 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
         .push(list.wrap());
     // "Move to card...": pick where the message goes.
     if let Some(entry) = app.moving {
-        let mut pick = Row::new()
-            .spacing(sp::S6)
-            .align_y(Center)
-            .push(text("Move to:").size(text_size::CAPTION).color(MUTED));
+        let mut pick = Row::new().spacing(sp::S6).align_y(Center).push(
+            text(words::THREAD_MOVE)
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        );
         for card in project.cards.iter().filter(|c| !c.is_over()).take(8) {
             pick = pick.push(
                 button(
@@ -141,10 +179,14 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
             );
         }
         pick = pick.push(
-            button(text("Cancel").size(text_size::CAPTION).color(MUTED))
-                .padding(sp::BUTTON_SM)
-                .style(nav(false))
-                .on_press(Message::MovePick(None)),
+            button(
+                text(words::THREAD_CANCEL)
+                    .size(text_size::CAPTION)
+                    .color(MUTED),
+            )
+            .padding(sp::BUTTON_SM)
+            .style(nav(false))
+            .on_press(Message::MovePick(None)),
         );
         all = all.push(pick.wrap());
     }
@@ -213,6 +255,12 @@ mod tests {
         assert_eq!(line(Thread::General).unread, 2);
         // On screen: shown as read.
         assert_eq!(line(thread).unread, 0);
+        let card = project.cards.iter().find(|c| c.title == title).unwrap();
+        assert_eq!(
+            card_line(&project, chief, card, false),
+            line(Thread::General)
+        );
+        assert_eq!(card_line(&project, chief, card, true), line(thread));
         project.mark_read(thread);
         assert_eq!(project.chief().unwrap().unread(&project, thread), 0);
     }
