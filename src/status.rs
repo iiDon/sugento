@@ -365,35 +365,51 @@ fn span(secs: u64) -> String {
     }
 }
 
-/// The one status line at the top of a project.
-pub fn summary(states: &[State]) -> String {
+/// Each count keeps its meaning so the UI can highlight just the alerts.
+pub fn summary_parts(states: &[State]) -> Vec<(String, Option<Attention>)> {
     let count = |wanted: fn(&State) -> bool| states.iter().filter(|s| wanted(s)).count();
     let parts = [
-        (count(|s| matches!(s, State::Working { .. })), "working"),
+        (
+            count(|s| matches!(s, State::Working { .. })),
+            "working",
+            None,
+        ),
         (
             count(|s| matches!(s, State::WaitingForReview | State::ChecksRunning { .. })),
             "waiting for review",
+            None,
         ),
         (
             count(|s| s.attention() == Some(Attention::Waiting)),
             "waiting for an agent",
+            Some(Attention::Waiting),
         ),
         (
-            count(|s| s.attention() == Some(Attention::Problem)),
+            count(State::is_problem),
             "with a problem",
+            Some(Attention::Problem),
         ),
     ];
-    let mut line: Vec<String> = parts
-        .iter()
-        .filter(|(many, _)| *many > 0)
-        .map(|(many, what)| format!("{many} {what}"))
+    let mut line: Vec<_> = parts
+        .into_iter()
+        .filter(|(many, _, _)| *many > 0)
+        .map(|(many, what, alert)| (format!("{many} {what}"), alert))
         .collect();
     line.push(match count(State::needs_you) {
-        0 => "nothing needs you".to_owned(),
-        1 => "1 needs you".to_owned(),
-        many => format!("{many} need you"),
+        0 => ("nothing needs you".to_owned(), None),
+        1 => ("1 needs you".to_owned(), Some(Attention::NeedsYou)),
+        many => (format!("{many} need you"), Some(Attention::NeedsYou)),
     });
-    line.join(" · ")
+    line
+}
+
+#[cfg(test)]
+pub fn summary(states: &[State]) -> String {
+    summary_parts(states)
+        .into_iter()
+        .map(|(words, _)| words)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The last entry that says why the agent stopped: its question, or a failure.
@@ -1187,6 +1203,13 @@ mod tests {
         assert_eq!(
             summary(&states),
             "1 working · 2 waiting for review · 2 with a problem · nothing needs you"
+        );
+        assert_eq!(
+            summary_parts(&states)
+                .into_iter()
+                .map(|(_, alert)| alert)
+                .collect::<Vec<_>>(),
+            [None, None, Some(Attention::Problem), None]
         );
         assert_eq!(
             State::Paused { until: 3600 + 300 }.text(3600),
