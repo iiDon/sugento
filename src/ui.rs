@@ -3893,14 +3893,13 @@ fn outcome_badge<'a>(outcome: Outcome) -> El<'a> {
 
 // ----------------------------------------------------------- card popup
 
-/// One row of the card popup: what it is, its value, and what a click on
-/// it does (shown by a small icon at the end).
+/// One row of the card popup: what it is, its value, and what a click does.
 fn link_row<'a>(
     which: Icon,
     label: &'a str,
     value: String,
     tint: Color,
-    action: Option<(Icon, Message)>,
+    action: Option<Message>,
     copy: bool,
 ) -> El<'a> {
     let mut line = row![
@@ -3910,34 +3909,33 @@ fn link_row<'a>(
     .spacing(sp::S10)
     .align_y(Center);
     if copy {
-        // A small copy button right after the value, so the arrows on the
-        // right stay in one line.
+        // Reserve room for Copy even when a long branch fills the row.
         line = line
-            .push(text(value.clone()).size(text_size::LABEL).color(tint))
+            .push(
+                text(value.clone())
+                    .size(text_size::LABEL)
+                    .color(tint)
+                    .width(Fill),
+            )
             .push(
                 button(icon(Icon::Copy, icon_size::XS, MUTED))
                     .padding(sp::CHIP)
                     .style(nav(false))
                     .on_press(Message::Copy(value)),
-            )
-            .push(space::horizontal());
+            );
     } else {
         line = line.push(text(value).size(text_size::LABEL).color(tint).width(Fill));
     }
     match action {
         // The whole row is the link: it lights up under the pointer, Tab
-        // reaches it and Enter opens it. The icon on the right is only a
-        // hint of what a click does.
-        Some((mark, message)) => {
-            line = line.push(icon(mark, icon_size::SM, MUTED));
-            button(line)
-                .id(format!("detail:{label}"))
-                .width(Fill)
-                .padding([sp::S8, sp::S10])
-                .style(nav(false))
-                .on_press(message)
-                .into()
-        }
+        // reaches it and Enter opens it.
+        Some(message) => button(line)
+            .id(format!("detail:{label}"))
+            .width(Fill)
+            .padding([sp::S8, sp::S10])
+            .style(nav(false))
+            .on_press(message)
+            .into(),
         None => container(line)
             .width(Fill)
             .padding([sp::S8, sp::S10])
@@ -4039,7 +4037,8 @@ fn verdict(
                     "It did not answer its reminders. Write to it to wake it.".to_owned()
                 } else {
                     format!(
-                        "It did not answer its reminders. {boss} acts next; nothing for you to do."
+                        "It did not answer its reminders. {} acts next. Nothing for you to do.",
+                        words::agent(boss)
                     )
                 },
                 Next::Chat,
@@ -4065,6 +4064,17 @@ fn verdict(
         Some(trouble) => format!("{trouble} The worker is busy ({step}), nothing for you to do."),
         None => format!("The worker is busy: {step}. Nothing for you to do."),
     };
+    // A lead can place a card in Ready while the worker is still changing
+    // the branch, or while checks or a review are pending. Placement alone
+    // is never permission to offer Merge.
+    let ready = match state {
+        Status::Done { ready } => *ready,
+        Status::Working { .. } => worker.is_some_and(|agent| {
+            agent.busy && crate::stage::column(agent.stage, item) == Some(Lane::Ready)
+        }),
+        _ => false,
+    };
+    let reviewing = open.is_some_and(|pr| item.review.pr == pr.number && item.review.running);
     match (kind, state) {
         (Lane::NeedsYou, _) => {
             let why = trouble.unwrap_or("It waits for you.");
@@ -4081,10 +4091,14 @@ fn verdict(
             format!("{trouble} Merge it only once that is fixed."),
             Next::Chat,
         ),
-        (Lane::Ready, _) if open.is_some() => {
-            say("All checks passed. You can merge it.", Next::Merge)
+        (Lane::Ready, _) if ready && let Some(pr) = open => {
+            if pr.checks_total == 0 {
+                say("Review passed. You can merge it.", Next::Merge)
+            } else {
+                say("All checks passed. You can merge it.", Next::Merge)
+            }
         }
-        (Lane::Ready | Lane::Shipped, _) => say("Finished. Nothing for you to do.", Next::Chat),
+        (Lane::Shipped, _) => say("Finished. Nothing for you to do.", Next::Chat),
         (_, Status::ChecksRunning { passed, total }) => (
             format!("Checks are running: {passed} of {total} passed. Nothing for you to do yet."),
             Next::Chat,
@@ -4094,7 +4108,11 @@ fn verdict(
             Next::Chat,
         ),
         (_, Status::WaitingFor { name, .. }) => (
-            format!("Waiting for {name}. Nothing for you to do."),
+            format!("Waiting for {}. Nothing for you to do.", words::agent(name)),
+            Next::Chat,
+        ),
+        (Lane::InReview | Lane::Ready, Status::Working { .. }) if reviewing => say(
+            "Waiting for a review. Nothing for you to do yet.",
             Next::Chat,
         ),
         // Being checked: the same words as the card's foot.
@@ -4150,14 +4168,8 @@ fn card_popup<'a>(
         .get(item.repo)
         .map(|r| r.name.clone())
         .unwrap_or_default();
-    let page = |path: String| {
-        github.map(|name| {
-            (
-                Icon::Open,
-                Message::Open(format!("https://github.com/{name}{path}")),
-            )
-        })
-    };
+    let page =
+        |path: String| github.map(|name| Message::Open(format!("https://github.com/{name}{path}")));
 
     let mut pills = Row::new()
         .spacing(sp::S8)
@@ -4265,7 +4277,7 @@ fn card_popup<'a>(
                 words::full_model(&agent.spec)
             ),
             TEXT,
-            Some((Icon::Chat, Message::ChatWith(agent.id))),
+            Some(Message::ChatWith(agent.id)),
             false,
         ));
     }
@@ -4276,7 +4288,7 @@ fn card_popup<'a>(
             "Folder",
             folder.clone(),
             MUTED,
-            Some((Icon::Copy, Message::Copy(folder))),
+            Some(Message::Copy(folder)),
             false,
         ));
     }
@@ -4373,7 +4385,6 @@ fn card_popup<'a>(
     }
 
     let Summary { sentence, next, .. } = top;
-    let ready_pr = next == Next::Merge;
     // One filled button for the next step; the others stay quiet.
     let mut steps = Row::new().spacing(sp::S10).align_y(Center);
     if let Some(agent) = worker {
@@ -4398,24 +4409,18 @@ fn card_popup<'a>(
             Next::Merge | Next::Chat => {}
         }
     }
-    if ready_pr {
-        let merge = button(labeled(
-            Icon::Merge,
-            "Merge",
-            if next == Next::Merge { INK } else { GREEN },
-        ))
-        .padding(sp::BUTTON)
-        .on_press(Message::Merge(item.id));
-        steps = steps.push(if next == Next::Merge {
-            merge.style(solid(GREEN))
-        } else {
-            merge.style(ghost(true))
-        });
+    if next == Next::Merge {
+        steps = steps.push(
+            button(labeled(Icon::Merge, "Merge", INK))
+                .padding(sp::BUTTON)
+                .style(solid(GREEN))
+                .on_press(Message::Merge(item.id)),
+        );
     }
     if let Some(agent) = worker
         && next != Next::Answer
     {
-        let main = next == Next::Chat && !ready_pr;
+        let main = next == Next::Chat;
         let chat = button(labeled(
             Icon::Chat,
             "Chat with this worker",
@@ -4480,29 +4485,31 @@ fn card_popup<'a>(
                 RED,
             ))
             .padding(sp::BUTTON)
-            .style(ghost(sure))
+            .style(soft(RED))
             .on_press(Message::CancelCard(item.id)),
         );
     }
     if removing {
+        // Keep sits under the original pointer. A double-click on Remove
+        // card must not also confirm the removal.
         actions = actions
-            .push(
-                button(labeled(Icon::Close, "Keep", MUTED))
-                    .padding(sp::BUTTON)
-                    .style(ghost(false))
-                    .on_press(Message::AskRemove(None)),
-            )
             .push(
                 button(labeled(Icon::Trash, "Remove", INK))
                     .padding(sp::BUTTON)
                     .style(solid(RED))
                     .on_press(Message::DismissCard(item.id)),
+            )
+            .push(
+                button(labeled(Icon::Close, "Keep", MUTED))
+                    .padding([sp::S8, sp::S32])
+                    .style(ghost(false))
+                    .on_press(Message::AskRemove(None)),
             );
     } else {
         actions = actions.push(
             button(labeled(Icon::Trash, "Remove card", RED))
                 .padding(sp::BUTTON)
-                .style(ghost(false))
+                .style(soft(RED))
                 .on_press(Message::AskRemove(Some(item.id))),
         );
     }
@@ -7888,6 +7895,45 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_card_to_ready_cannot_bypass_checks_or_review() {
+        let mut project = crate::demo::state().projects.remove(0);
+        let mut card = project
+            .cards
+            .iter()
+            .find(|c| c.title == "Rate-limit the redeem endpoint")
+            .unwrap()
+            .clone();
+        card.marks.placed = Some(crate::card_tools::Placed {
+            column: project.column_of(Lane::Ready).unwrap().id,
+            over: Lane::InReview,
+        });
+        let pr = card.pr.as_mut().unwrap();
+        pr.checks_failed = 0;
+        pr.checks_passed = pr.checks_total - 1;
+        let top = summary(&project, &card);
+        assert_eq!(top.kind, Lane::Ready);
+        assert_ne!(top.next, Next::Merge);
+        assert!(!top.sentence.contains("All checks passed"));
+        let pr = card.pr.as_mut().unwrap();
+        pr.checks_passed = pr.checks_total;
+        card.review.pr = pr.number;
+        card.review.running = true;
+        assert_ne!(summary(&project, &card).next, Next::Merge);
+        card.marks.placed = None;
+        card.kind = Lane::InReview;
+        let worker = project.agent_mut(card.worker).unwrap();
+        worker.busy = true;
+        worker.stage = crate::stage::Stage::Other;
+        let top = summary(&project, &card);
+        assert!(
+            top.sentence.contains("Waiting for a review"),
+            "{}",
+            top.sentence
+        );
+        assert_ne!(top.next, Next::Merge);
+    }
+
+    #[test]
     fn green_checks_in_checking_are_not_shown_as_ready() {
         let project = popup_cases().pop().unwrap();
         let card = project
@@ -7907,7 +7953,7 @@ mod tests {
     }
 
     #[test]
-    fn a_detail_row_click_sends_what_its_icon_sends() {
+    fn detail_rows_open_from_the_label_or_the_other_end() {
         use iced_test::Simulator;
         let project = crate::demo::state().projects.remove(0);
         let item = project
@@ -7919,8 +7965,8 @@ mod tests {
         let issue = item.issue.unwrap();
         let site = "https://github.com/acme/api";
         let size = iced::Size::new(1280.0, 1000.0);
-        // The ↗ sits at the right end of each row, just inside the sheet.
-        let icon_x = (size.width + CARD_POPUP_W) / 2.0 - sp::SHEET - sp::S24;
+        // Stay clear of the separate copy button on the branch row.
+        let right = (size.width + CARD_POPUP_W) / 2.0 - sp::SHEET - 80.0;
         let rows = [
             ("Pull request", format!("{site}/pull/{pr}")),
             ("Checks", format!("{site}/pull/{pr}/checks")),
@@ -7928,12 +7974,12 @@ mod tests {
             ("Branch", format!("{site}/tree/{}", item.branch)),
             ("Issue", format!("{site}/issues/{issue}")),
         ];
-        let press = |label: &str, at_icon: bool| -> Vec<Message> {
+        let press = |label: &str, at_right: bool| -> Vec<Message> {
             let view = card_popup(&project, item, 1.0, 1.0, Some("acme/api"), &[], None, None);
             let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
-            if at_icon {
+            if at_right {
                 let y = screen.find(label).expect(label).bounds().center_y();
-                screen.point_at(iced::Point::new(icon_x, y));
+                screen.point_at(iced::Point::new(right, y));
                 let _ = screen.simulate(iced_test::simulator::click());
             } else {
                 screen.click(label).expect(label);
@@ -7941,17 +7987,17 @@ mod tests {
             screen.into_messages().collect()
         };
         for (label, url) in rows {
-            for at_icon in [false, true] {
-                let sent = press(label, at_icon);
+            for at_right in [false, true] {
+                let sent = press(label, at_right);
                 assert!(
                     matches!(sent.as_slice(), [Message::Open(got)] if *got == url),
-                    "{label} (icon: {at_icon}): {sent:?}"
+                    "{label} (right: {at_right}): {sent:?}"
                 );
             }
         }
         // The worker's row opens its chat, wherever it is clicked.
-        for at_icon in [false, true] {
-            let sent = press("Worker", at_icon);
+        for at_right in [false, true] {
+            let sent = press("Worker", at_right);
             assert!(
                 matches!(sent.as_slice(), [Message::ChatWith(id)] if *id == item.worker),
                 "{sent:?}"
@@ -7977,5 +8023,18 @@ mod tests {
         assert!(matches!(sure.as_slice(), [Message::DismissCard(id)] if *id == item.id));
         let keep = click(Some(item.id), "Keep");
         assert!(matches!(keep.as_slice(), [Message::AskRemove(None)]));
+
+        let view = card_popup(&project, item, 1.0, 1.0, None, &[], None, None);
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
+        let original = screen.find("Remove card").unwrap().bounds().center();
+        let view = card_popup(&project, item, 1.0, 1.0, None, &[], None, Some(item.id));
+        let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
+        screen.point_at(original);
+        let _ = screen.simulate(iced_test::simulator::click());
+        assert!(
+            !screen
+                .into_messages()
+                .any(|m| matches!(m, Message::DismissCard(_)))
+        );
     }
 }

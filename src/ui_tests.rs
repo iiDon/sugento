@@ -6985,26 +6985,56 @@ fn a_retry_shows_live_progress_in_place_of_the_problem() {
 }
 
 #[test]
-fn tab_reaches_a_card_popup_row_and_enter_opens_it() {
+fn popup_detail_rows_follow_tab_order_and_branch_copy_does_not_open_a_link() {
     let mut app = demo_app();
-    let card = app.state.projects[0]
-        .cards
-        .iter()
-        .find(|c| c.title == "Rate-limit the redeem endpoint")
-        .expect("the demo card");
-    let (id, pr) = (card.id, card.pr.as_ref().expect("its pull request").number);
-    let _ = app.update(Message::OpenCard(id));
+    let card = card_named(&app, "Rate-limit the redeem endpoint").clone();
+    let pr = card.pr.as_ref().unwrap().number;
+    let _ = app.update(Message::OpenCard(card.id));
     app.popup_github = Some("acme/api".to_owned());
-    let wanted = format!("https://github.com/acme/api/pull/{pr}");
-    // Under the popup only its own buttons are stops: the close button, the
-    // status box, then the rows. One of the first few is the pull request.
-    let opened = (1..=6).any(|tabs| {
-        let mut keys = Keys::new(app.view());
-        for _ in 0..tabs {
-            keys.tab(false);
-        }
+    let site = "https://github.com/acme/api";
+    let mut keys = Keys::new(app.view());
+    let bounds = keys.stop_bounds();
+    // Close, the status actions, then the detail rows in visual order.
+    for _ in 0..4 {
+        keys.tab(false);
         keys.key(Named::Enter);
-        matches!(keys.messages.as_slice(), [Message::Open(url)] if *url == wanted)
-    });
-    assert!(opened, "no Tab stop opened {wanted}");
+        if matches!(keys.messages.last(), Some(Message::Open(_))) {
+            break;
+        }
+    }
+    assert!(matches!(keys.messages.first(), Some(Message::ClosePopup)));
+    let first = keys.messages.len() - 1;
+    for _ in 0..6 {
+        keys.tab(false);
+        keys.key(Named::Enter);
+    }
+    let [
+        Message::Open(pull),
+        Message::Open(checks),
+        Message::Open(repo),
+        Message::Open(branch),
+        Message::Copy(copy),
+        Message::Open(issue),
+        Message::ChatWith(worker),
+    ] = &keys.messages[first..]
+    else {
+        panic!("unexpected detail stops: {:?}", keys.messages);
+    };
+    assert_eq!(pull, &format!("{site}/pull/{pr}"));
+    assert_eq!(checks, &format!("{site}/pull/{pr}/checks"));
+    assert_eq!(repo, site);
+    assert_eq!(branch, &format!("{site}/tree/{}", card.branch));
+    assert_eq!(copy, &card.branch);
+    assert_eq!(issue, &format!("{site}/issues/{}", card.issue.unwrap()));
+    assert_eq!(*worker, card.worker);
+    keys.messages.clear();
+    keys.tab(true);
+    keys.tab(true);
+    keys.key(Named::Enter);
+    let copy = bounds[first + 4].center();
+    keys.click_at(copy.x, copy.y);
+    assert_eq!(keys.messages.len(), 2, "{:?}", keys.messages);
+    for sent in keys.messages {
+        assert!(matches!(sent, Message::Copy(value) if value == card.branch));
+    }
 }
