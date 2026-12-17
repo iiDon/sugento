@@ -61,6 +61,11 @@ impl Watch {
         self.stale = true;
     }
 
+    /// Will the next tick look again because something happened?
+    pub fn pending(&self) -> bool {
+        self.stale || self.built.is_none()
+    }
+
     /// Looks if something happened, and twice a second for what time alone
     /// changes (`due` says that half a second has passed).
     pub fn tick(&mut self, due: bool, projects: &[Project], current: Option<usize>) {

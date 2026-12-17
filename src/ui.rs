@@ -190,9 +190,10 @@ pub fn view(app: &App) -> El<'_> {
         popup.or(manage)
     };
     let covered = top.is_some();
-    // Under a popup the keyboard stays in the popup: Tab skips the board.
-    let mut layers =
-        iced::widget::Stack::new().push(crate::focus::inert(base, covered, app.palette.open));
+    // Under a popup the keyboard stays in the popup: Tab skips the board,
+    // and the board's spinners ask for no frames (#526).
+    let base = crate::focus::inert(base, covered, app.palette.open);
+    let mut layers = iced::widget::Stack::new().push(crate::ambient::hush(base, covered));
     if let Some(top) = top {
         layers = layers.push(top);
     }
@@ -3388,10 +3389,13 @@ fn lane_scroll<'a>(app: &App, list: Column<'a, Message>, repo: Option<usize>, id
                 .scroller_width(sp::S4),
         ))
         .on_scroll(move |view| Message::LaneScrolled(repo, id, view.absolute_offset().y / z(1.0)));
-    crate::quiet::only(cards, app.lane_offset(repo, id), |message| match message {
+    let cards = crate::quiet::only(cards, app.lane_offset(repo, id), |message| match message {
         Message::LaneScrolled(.., at) => Some(*at),
         _ => None,
-    })
+    });
+    // A lane scrolled sideways out of the board shows none of its cards:
+    // their spinners ask for no frames (#526).
+    crate::ambient::hush(cards, false)
 }
 
 /// One repo's board: its columns in one frame with thin lines between them.
