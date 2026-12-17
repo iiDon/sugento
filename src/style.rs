@@ -57,6 +57,43 @@ pub const VIOLET: Color = Color::from_rgb(0.545, 0.486, 0.965);
 /// The colour used for agents that run on Claude Code.
 pub const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
 
+// ------------------------------------------------------------- chosen state
+//
+// One look for "this one is chosen" or "this is on", on every screen (#461):
+//   - A choice among a few (a segmented control, a switch): the chosen one is
+//     filled CHOSEN with white text; the others are outlined in EDGE.
+//     Style: `choice`, `switch_track`, `switch_knob`.
+//   - A row of a list, a page in a side list or a button of the top bar whose
+//     thing is open: a violet tint with a violet edge, its icon or label in
+//     CHOSEN_INK. Style: `nav`.
+//   - A Save button: filled violet when there is a change, flat and grey
+//     (disabled) when there is none. Style: `solid(VIOLET)`.
+// The tests at the end of this file check every state against AA.
+//   White on CHOSEN 5.5:1; CHOSEN against PANEL 3.4:1, against CARD 3.2:1
+//   EDGE against BG 3.6:1, PANEL 3.4:1, CARD 3.2:1
+//   CHOSEN_INK on the tinted row 4.9:1 or more, TEXT 9.3:1 or more
+
+/// A chosen segment, and a switch that is on. Dark enough for white text.
+pub const CHOSEN: Color = Color::from_rgb(0.409, 0.364, 0.724);
+/// A chosen segment under the mouse.
+pub const CHOSEN_HOVER: Color = Color::from_rgb(0.436, 0.389, 0.772);
+/// Text on CHOSEN.
+pub const ON_CHOSEN: Color = Color::WHITE;
+/// The icon or label of a chosen row, on its violet tint. VIOLET itself is
+/// too dark there.
+pub const CHOSEN_INK: Color = Color::from_rgb(0.681, 0.640, 0.976);
+/// The outline of a choice that is not chosen, and of a switch that is off.
+pub const EDGE: Color = Color::from_rgb(0.385, 0.420, 0.488);
+
+/// How much violet a chosen row takes: at rest, under the mouse, pressed,
+/// and its edge.
+pub mod tint {
+    pub const REST: f32 = 0.16;
+    pub const HOVER: f32 = 0.24;
+    pub const PRESS: f32 = 0.30;
+    pub const EDGE: f32 = 0.40;
+}
+
 // ------------------------------------------------------------------- sizes
 
 /// The spacing scale, in pixels, on a 2 px grid. Every gap and inner
@@ -367,9 +404,19 @@ pub fn soft(color: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
-/// A quiet button: no fill until the pointer is on it.
+/// A quiet button: no fill until the pointer is on it. `active` gives it a
+/// resting fill, so it reads as a button and not as words. It never means
+/// "chosen": for that, use `choice` or `nav`.
 pub fn ghost(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
+        if status == button::Status::Disabled {
+            return button::Style {
+                background: None,
+                text_color: MUTED,
+                border: border(Color::TRANSPARENT, sp::HAIR, radius::MD),
+                ..button::Style::default()
+            };
+        }
         let hover = hovered(status);
         let fill = match (active, hover) {
             (true, true) => Some(CARD_HOVER),
@@ -394,23 +441,30 @@ pub fn ghost(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
-/// A row in the project list: lights up under the mouse, and is tinted
-/// when it is the one that is open.
+/// A row of a list, a page in a side list, or a button of the top bar: bare
+/// at rest, lit under the mouse, darker while pressed, and tinted violet
+/// while it is the one that is open or on. Put `CHOSEN_INK` on the icon or
+/// label of the active one.
 pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let hover = hovered(status);
-        let fill = match (active, hover) {
-            (true, true) => VIOLET.scale_alpha(0.24),
-            (true, false) => VIOLET.scale_alpha(0.16),
-            (false, true) => Color::WHITE.scale_alpha(0.06),
-            (false, false) => Color::TRANSPARENT,
+        let fill = match (status, active) {
+            (button::Status::Pressed, _) => VIOLET.scale_alpha(tint::PRESS),
+            (button::Status::Hovered, true) => VIOLET.scale_alpha(tint::HOVER),
+            (button::Status::Hovered, false) => CARD_HOVER,
+            (_, true) => VIOLET.scale_alpha(tint::REST),
+            _ => Color::TRANSPARENT,
         };
+        let lit = active || hovered(status);
         button::Style {
             background: Some(Background::Color(fill)),
-            text_color: if active || hover { TEXT } else { MUTED },
+            text_color: if lit && status != button::Status::Disabled {
+                TEXT
+            } else {
+                MUTED
+            },
             border: border(
                 if active {
-                    VIOLET.scale_alpha(0.35)
+                    VIOLET.scale_alpha(tint::EDGE)
                 } else {
                     Color::TRANSPARENT
                 },
@@ -420,6 +474,42 @@ pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             ..button::Style::default()
         }
     }
+}
+
+/// One option of a segmented control, such as Ask me / Autopilot, Effort or
+/// "You are": the chosen one is filled with white text, the others are
+/// outlined.
+pub fn choice(chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hover = hovered(status);
+        let (fill, edge, ink) = match (chosen, status) {
+            (true, _) if hover => (Some(CHOSEN_HOVER), CHOSEN_HOVER, ON_CHOSEN),
+            (true, _) => (Some(CHOSEN), CHOSEN, ON_CHOSEN),
+            (false, button::Status::Disabled) => (None, LINE, MUTED),
+            (false, _) if hover => (Some(CARD_HOVER), EDGE, TEXT),
+            (false, _) => (None, EDGE, TEXT_2),
+        };
+        button::Style {
+            background: fill.map(Background::Color),
+            text_color: ink,
+            border: border(edge, sp::HAIR, radius::MD),
+            ..button::Style::default()
+        }
+    }
+}
+
+/// The track of an on / off switch: filled like a chosen option when on,
+/// outlined when off.
+pub fn switch_track(on: bool) -> impl Fn(&Theme) -> container::Style {
+    let (fill, edge) = if on { (CHOSEN, CHOSEN) } else { (CARD, EDGE) };
+    panel(fill, edge, radius::ROUND)
+}
+
+/// The knob of an on / off switch: white on the filled track, grey on the
+/// empty one.
+pub fn switch_knob(on: bool) -> impl Fn(&Theme) -> container::Style {
+    let fill = if on { ON_CHOSEN } else { MUTED };
+    panel(fill, Color::TRANSPARENT, radius::ROUND)
 }
 
 pub fn mix(a: Color, b: Color, amount: f32) -> Color {
@@ -543,5 +633,146 @@ mod tests {
                 assert!(ratio >= 4.5, "{state:?} {look:?}: {ratio:.2}:1");
             }
         }
+    }
+
+    /// `top` drawn over the opaque `under`, as the screen shows it.
+    fn over(under: Color, top: Color) -> Color {
+        mix(under, Color { a: 1.0, ..top }, top.a)
+    }
+
+    /// The surfaces a chosen control sits on: the window, a panel, a box.
+    const UNDER: [(&str, Color); 3] = [("BG", BG), ("PANEL", PANEL), ("CARD", CARD)];
+
+    /// #461: chosen and not chosen, in every state of the mouse, on every
+    /// surface, keep their label at AA (4.5:1).
+    #[test]
+    fn chosen_and_unchosen_labels_pass_aa_in_each_state() {
+        use button::Status::{Active, Disabled, Hovered, Pressed};
+        for state in [Active, Hovered, Pressed, Disabled] {
+            for on in [true, false] {
+                let looks = [
+                    ("choice", choice(on)(&Theme::Dark, state)),
+                    ("nav", nav(on)(&Theme::Dark, state)),
+                ];
+                for (name, look) in looks {
+                    for (surface, under) in UNDER {
+                        let fill = match look.background {
+                            Some(Background::Color(c)) => over(under, c),
+                            None => under,
+                            Some(_) => panic!("{name}: a gradient"),
+                        };
+                        let mut inks = vec![("label", look.text_color)];
+                        // The icon or label a chosen row colours itself.
+                        if name == "nav" && on {
+                            inks.push(("CHOSEN_INK", CHOSEN_INK));
+                        }
+                        for (ink, color) in inks {
+                            let ratio = contrast(color, fill);
+                            assert!(
+                                ratio >= 4.5,
+                                "{name}({on}) {state:?} {ink} on {surface}: {ratio:.2}:1"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shapes that say "chosen" or "on" stand out from what is around
+    /// them at 3:1, the AA level for parts of a control.
+    #[test]
+    fn chosen_shapes_stand_out_at_3_to_1() {
+        for (surface, under) in UNDER {
+            for (part, color) in [("CHOSEN", CHOSEN), ("EDGE", EDGE)] {
+                // BG holds text fields, not choices.
+                if part == "CHOSEN" && surface == "BG" {
+                    continue;
+                }
+                let ratio = contrast(color, under);
+                assert!(ratio >= 3.0, "{part} on {surface}: {ratio:.2}:1");
+            }
+        }
+        for on in [true, false] {
+            let fill = |look: container::Style| match look.background {
+                Some(Background::Color(c)) => c,
+                _ => panic!("a switch is filled"),
+            };
+            let track = fill(switch_track(on)(&Theme::Dark));
+            let knob = fill(switch_knob(on)(&Theme::Dark));
+            let ratio = contrast(knob, track);
+            assert!(ratio >= 3.0, "switch knob ({on}): {ratio:.2}:1");
+        }
+    }
+
+    /// Every `.rs` file under `src`, but this one, with its path.
+    fn sources() -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("style.rs")
+                {
+                    let code = std::fs::read_to_string(&path).unwrap();
+                    found.push((path.display().to_string(), code));
+                }
+            }
+        }
+        found
+    }
+
+    /// #461: screens take every chosen, on and Save look from this file.
+    /// `ghost` is never given a state, no button paints its own violet,
+    /// every segmented control and switch goes through its one helper, and
+    /// there is one Save button.
+    #[test]
+    fn screens_take_the_chosen_look_from_here() {
+        let mut saves = 0;
+        for (path, code) in sources() {
+            let mut in_style = 0usize;
+            for (at, line) in code.lines().enumerate() {
+                let line = line.trim();
+                if line.starts_with("//") {
+                    continue;
+                }
+                let place = format!("{path}:{}", at + 1);
+                if let Some(rest) = line.split("ghost(").nth(1) {
+                    assert!(
+                        rest.starts_with("true)") || rest.starts_with("false)"),
+                        "{place}: ghost() takes no state; use choice() or nav()"
+                    );
+                }
+                assert!(
+                    !line.contains("toolbar_style"),
+                    "{place}: the bar uses nav()"
+                );
+                // Inside a hand-made button look, no violet of its own.
+                if line.contains("button::Style {") {
+                    in_style = 14;
+                }
+                if in_style > 0 {
+                    in_style -= 1;
+                    assert!(
+                        !line.contains("VIOLET"),
+                        "{place}: a chosen look is painted by hand; use nav() or choice()"
+                    );
+                }
+                for helper in ["style(choice(", "style(switch_track(", "style(switch_knob("] {
+                    if line.contains(helper) {
+                        assert!(
+                            path.ends_with("ui.rs"),
+                            "{place}: use segmented() or switch() in ui.rs"
+                        );
+                    }
+                }
+                if line.contains("text(\"Save\")") {
+                    saves += 1;
+                }
+            }
+        }
+        assert_eq!(saves, 1, "one Save button: ui::save_button");
     }
 }
