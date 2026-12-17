@@ -456,10 +456,9 @@ fn main() -> iced::Result {
     // Drop before releasing the lock, including when main unwinds.
     #[cfg(windows)]
     let _recorder = _lock.as_ref().map(|_| crash::install());
-    // Record each real launch before boot. A refused second instance or
-    // a demo must not look like a session that died without an end line.
-    if !demo {
-        store::log_exit(concat!("start v", env!("CARGO_PKG_VERSION")));
+    // A copy running without the lock must leave the owner's log alone.
+    if let Some(owner) = &_lock {
+        store::start_exit_log(owner);
         slow::watch();
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -493,7 +492,7 @@ fn main() -> iced::Result {
         .scale_factor(App::scale)
         .run();
     // iced can also return without either of our explicit exit tasks.
-    if !demo {
+    if _lock.is_some() {
         match &result {
             Ok(()) => store::log_exit(
                 EXIT_REASON

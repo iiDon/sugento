@@ -163,10 +163,20 @@ pub(crate) fn folder_name() -> &'static str {
     }
 }
 
+static EXIT_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn start_exit_log(_owner: &crate::lock::Lock) {
+    EXIT_LOG_ENABLED.store(true, Ordering::Relaxed);
+    log_exit(concat!("start v", env!("CARGO_PKG_VERSION")));
+}
+
 /// Adds one line to `exit.log` in the data folder: time (seconds since 1970),
 /// pid and why the app ended. Only the last 50 lines are kept. Never fails
 /// loudly: a log must not stop an exit.
 pub fn log_exit(reason: &str) {
+    if !EXIT_LOG_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     // The watchdog and window thread can both update the rolling log.
     static WRITER: Mutex<()> = Mutex::new(());
     let _guard = WRITER.lock().unwrap_or_else(PoisonError::into_inner);
