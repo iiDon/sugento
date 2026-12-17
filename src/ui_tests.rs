@@ -425,6 +425,25 @@ fn the_lead_is_told_to_pick_the_model_by_task_size() {
 }
 
 #[test]
+fn lead_popup_can_pick_a_saved_worker_model_outside_the_catalog() {
+    let mut app = demo_app();
+    for tool in &mut app.tools {
+        tool.state = ToolState::Ready("test".to_owned());
+    }
+    let project = &mut app.state.projects[0];
+    let id = project.lead_of(0).unwrap().id;
+    let saved = model::ModelSpec::parse("claude:legacy").unwrap();
+    project.worker_specs.push(saved.clone());
+    let _ = app.update(Message::OpenAgent(id));
+    app.agent_popup = Some((id, std::time::Instant::now() - crate::POPUP));
+    let _ = app.update(Message::ModelSearch("leg".to_owned()));
+    interact(&mut app, |screen| {
+        screen.click("legacy").expect("saved worker model");
+    });
+    assert_eq!(app.state.projects[0].agent(id).unwrap().spec, saved);
+}
+
+#[test]
 fn lead_popup_picks_the_next_turns_model_and_effort() {
     let mut app = demo_app();
     for tool in &mut app.tools {

@@ -207,11 +207,11 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
 
     // What can be changed right here.
     let mut controls = Column::new().spacing(12);
+    let chief = project.chief_spec.label();
+    let picked: Vec<String> = project.worker_specs.iter().map(ModelSpec::label).collect();
+    let mut team: Vec<String> = [chief.clone()].into_iter().chain(picked.clone()).collect();
     match &agent.role {
         Role::Chief => {
-            let chief = project.chief_spec.label();
-            let picked: Vec<String> = project.worker_specs.iter().map(|s| s.label()).collect();
-            let team: Vec<String> = [chief.clone()].into_iter().chain(picked.clone()).collect();
             controls = controls
                 .push(field(
                     "Orchestrator model and default for team leads",
@@ -230,6 +230,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 ));
         }
         Role::Lead { repo } => {
+            team.push(agent.spec.label());
             let index = *repo;
             let limit = match project.repos.get(index).map_or(0, |r| r.max_workers) {
                 0 => "Team lead decides".to_owned(),
@@ -261,7 +262,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                             app,
                             false,
                             vec![agent.spec.label()],
-                            &[project.chief_spec.label(), agent.spec.label()],
+                            &team,
                             |label| Message::QuickLead(agent.id, Some(label)),
                         ),
                     ].spacing(8).into(),
