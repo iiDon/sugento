@@ -40,6 +40,7 @@ mod model;
 mod outbox;
 mod palette;
 mod paste;
+mod perf;
 #[cfg(test)]
 mod perf_tests;
 mod plan_cache;
@@ -358,29 +359,14 @@ fn fix_path() {
 /// folders Windows has on record now.
 #[cfg(windows)]
 fn fix_path() {
-    use std::os::windows::process::CommandExt;
-    let recorded = |key: &str| -> Vec<String> {
-        let found = std::process::Command::new("reg")
-            .args(["query", key, "/v", "Path"])
-            .creation_flags(0x0800_0000)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let Ok(output) = found else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.lines()
-            .find_map(|line| line.split_once("_SZ"))
-            .map(|(_, folders)| {
-                folders
-                    .trim()
-                    .split(';')
-                    .map(|folder| expand(folder.trim()))
-                    .filter(|folder| !folder.is_empty())
-                    .collect()
-            })
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let recorded = |root, key: &str| -> Vec<String> {
+        registry_path(root, key)
             .unwrap_or_default()
+            .split(';')
+            .map(|folder| expand(folder.trim()))
+            .filter(|folder| !folder.is_empty())
+            .collect()
     };
     let mut folders: Vec<String> = std::env::var("PATH")
         .unwrap_or_default()
@@ -394,11 +380,14 @@ fn fix_path() {
             .iter()
             .any(|have| have.trim_end_matches('\\').eq_ignore_ascii_case(plain))
     };
-    for key in [
-        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        r"HKCU\Environment",
+    for (root, key) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (HKEY_CURRENT_USER, "Environment"),
     ] {
-        for folder in recorded(key) {
+        for folder in recorded(root, key) {
             if !known(&folders, &folder) {
                 folders.push(folder);
             }
@@ -406,6 +395,60 @@ fn fix_path() {
     }
     // Safe: nothing else runs yet; this is the first thing `main` does.
     unsafe { std::env::set_var("PATH", folders.join(";")) };
+}
+
+/// The `Path` value of a registry key as it is stored, with names such as
+/// `%USERPROFILE%` not filled in. Read in place: starting `reg.exe` for it,
+/// twice, held the window back by 0.1 to 1 s at every start.
+#[cfg(windows)]
+fn registry_path(root: windows_sys::Win32::System::Registry::HKEY, key: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(key), wide("Path"));
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let read = |buffer: &mut [u16], bytes: &mut u32| {
+        // SAFETY: both names end in a 0; the buffer holds `bytes` bytes, or
+        // is null to ask for the size alone.
+        unsafe {
+            RegGetValueW(
+                root,
+                key.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                if buffer.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buffer.as_mut_ptr().cast()
+                },
+                bytes,
+            )
+        }
+    };
+    let mut bytes = 0;
+    if read(&mut [], &mut bytes) != ERROR_SUCCESS {
+        return None;
+    }
+    // The value may grow between the two reads: ask again with its new size.
+    for _ in 0..3 {
+        let mut buffer = vec![0u16; (bytes as usize).div_ceil(2).max(1)];
+        bytes = (buffer.len() * 2) as u32;
+        match read(&mut buffer, &mut bytes) {
+            ERROR_SUCCESS => {
+                buffer.truncate(bytes as usize / 2);
+                while buffer.last() == Some(&0) {
+                    buffer.pop();
+                }
+                return Some(String::from_utf16_lossy(&buffer));
+            }
+            ERROR_MORE_DATA => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Fills in names such as `%USERPROFILE%` in a folder from the registry.
@@ -462,12 +505,20 @@ fn lock_and_record(folder: Option<PathBuf>) -> Result<Option<lock::Lock>, String
 }
 
 fn main() -> iced::Result {
+    perf::start();
     // The crash watcher is this exe too: it must not open a window.
     #[cfg(windows)]
     if let Some(code) = crash::watcher() {
         std::process::exit(code);
     }
+    // The speed tools only make sense on the demo data: refuse to start
+    // before anything real (data folder, lock, agents) is touched.
+    if let Some(problem) = demo::speed_flags_problem(&std::env::args().collect::<Vec<_>>()) {
+        eprintln!("{problem}");
+        std::process::exit(2);
+    }
     fix_path();
+    perf::mark("PATH fixed");
     // Reads the user's git settings in the background, so no UI-thread call
     // finds the read still to do (a slow git would freeze the window).
     safe_git::prefetch();
@@ -545,6 +596,7 @@ fn main() -> iced::Result {
     safe_git::mark_ui_thread();
     #[cfg(windows)]
     window_size::windows::watch_creation();
+    perf::mark("window opens");
     let result = iced::application(App::boot, App::update, App::view)
         .title("Sugento")
         .theme(App::theme)
@@ -1128,6 +1180,8 @@ pub enum Message {
     ToggleTree,
     /// A screen frame passed while something slides; only redraws.
     Frame,
+    /// One step of the `--demo --big --bench` speed script.
+    Bench(u32),
     /// A filter, grouping or issue on the Plan tab was picked.
     Plan(plan_view::Msg),
     /// Show or fold the older cards of a done column.
@@ -1608,12 +1662,18 @@ pub struct App {
 
 impl App {
     fn boot() -> (Self, Task<Message>) {
-        slow::timed("boot", String::new(), Self::boot_timed)
+        perf::mark("boot starts");
+        let booted = slow::timed("boot", String::new(), Self::boot_timed);
+        perf::mark("boot ends");
+        booted
     }
 
     fn boot_timed() -> (Self, Task<Message>) {
         let demo = std::env::args().any(|arg| arg == "--demo");
         let mut state = if demo { demo::state() } else { store::load() };
+        if demo && demo::big() {
+            demo::make_big(&mut state);
+        }
         metrics::loaded(&mut state.projects);
         // Repos with no record yet are looked at off the UI thread, below.
         let mut unrecorded = if demo {
@@ -1958,6 +2018,10 @@ impl App {
                 let _ = app.update(Message::MoveSearch(words));
             }
         }
+        // `--big --bench` runs the speed script (see `bench`).
+        if demo && demo::big() && std::env::args().any(|arg| arg == "--bench") {
+            start = Task::done(Message::Bench(0));
+        }
         if demo && let Some(words) = argument("--palette") {
             start = app.update(Message::Shortcut(shortcuts::Shortcut::Palette));
             let _ = app.update(Message::Palette(palette::Msg::Query(words)));
@@ -2228,7 +2292,7 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        slow::timed("view", String::new(), || ui::view(self))
+        perf::root(slow::timed("view", String::new(), || ui::view(self)))
     }
 
     fn save(&self) {
@@ -2424,7 +2488,7 @@ impl App {
     /// True while something moves that needs full frame rate: flying cards
     /// and sparks, sliding panes, bars, step ticks, or the demo.
     fn fast_motion(&self) -> bool {
-        self.demo
+        (self.demo && !demo::big())
             || self.ticks < 3
             || self.sliding()
             || !self.pulses.is_empty()
@@ -3661,6 +3725,7 @@ impl App {
                     | Message::MoveHover(_)
                     | Message::Help
                     | Message::Tab(_)
+                    | Message::Bench(_)
             )
         {
             return Task::none();
@@ -3699,7 +3764,8 @@ impl App {
                 if !self.sliding() {
                     self.last_frame = Instant::now();
                 }
-                if self.demo {
+                // `--big` holds still, for speed checks.
+                if self.demo && !demo::big() {
                     if before < BORN_TICK && ticks >= BORN_TICK && !self.born_later.is_empty() {
                         self.state.projects[0].columns = std::mem::take(&mut self.born_later);
                     }
@@ -5490,6 +5556,7 @@ impl App {
                 iced::clipboard::write(running.token_text())
             }
             Message::Outside(call) => self.on_outside(call),
+            Message::Bench(step) => self.bench(step),
             Message::Quit => {
                 let _ = EXIT_REASON.set("event loop ended: window close request");
                 store::log_exit("clean quit");
@@ -7228,6 +7295,137 @@ impl App {
         // messages go into the next turn again.
         if let Some(agent) = self.state.projects[pi].agent_mut(id) {
             outbox::put_back(agent);
+        }
+    }
+
+    /// One step of the speed script of `--demo --big --bench` with
+    /// `SUGENTO_PERF=1`: it waits, does one thing and prints what it cost.
+    fn bench(&mut self, step: u32) -> Task<Message> {
+        use iced::widget::text_editor::{Action, Edit};
+        // Never run the script on real data (it opens chats and types keys).
+        if !self.demo {
+            return iced::exit();
+        }
+        let wait = |ms: u64, next: u32| {
+            Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |()| {
+                Message::Bench(next)
+            })
+        };
+        let chief = self.project().and_then(|p| p.chief()).map(|a| a.id);
+        let lead = self.project().and_then(|p| {
+            let mut all = p.agents.iter();
+            all.find(|a| matches!(a.role, Role::Lead { .. }))
+                .map(|a| a.id)
+        });
+        let act = |app: &mut Self, name: &str, message: Message| {
+            perf::action(name);
+            app.update(message)
+        };
+        match step {
+            0 => {
+                perf::report("start");
+                wait(8000, 1)
+            }
+            1 => {
+                perf::report("settling after start (8 s)");
+                wait(10_000, 2)
+            }
+            2 => {
+                perf::report("idle, nothing moving (10 s)");
+                // What one save of this state costs (the demo saves nothing).
+                let start = Instant::now();
+                let text = serde_json::to_string(&self.state).unwrap_or_default();
+                let serialized = start.elapsed();
+                let path = std::env::temp_dir().join("sugento-bench-state.json");
+                let _ = std::fs::write(&path, &text);
+                let _ = std::fs::remove_file(&path);
+                eprintln!(
+                    "PERF save: {} KB, serialize {:.1} ms, serialize and write {:.1} ms",
+                    text.len() / 1024,
+                    serialized.as_secs_f64() * 1000.0,
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+                perf::report("save");
+                let card = self.project().and_then(|p| p.cards.get(4)).map(|c| c.id);
+                let open = card.map_or(Task::none(), |id| {
+                    act(self, "open a card popup", Message::OpenCard(id))
+                });
+                Task::batch([open, wait(2000, 3)])
+            }
+            3 => {
+                perf::report("card popup open (2 s)");
+                let close = act(self, "close the popup", Message::ClosePopup);
+                Task::batch([close, wait(2000, 4)])
+            }
+            4 => {
+                perf::report("popup closed (2 s)");
+                let switch = act(self, "switch project", Message::SelectProject(1));
+                Task::batch([switch, wait(2000, 5)])
+            }
+            5 => {
+                perf::report("other project (2 s)");
+                let back = act(self, "switch project back", Message::SelectProject(0));
+                Task::batch([back, wait(2000, 6)])
+            }
+            6 => {
+                perf::report("first project again (2 s)");
+                let open = act(
+                    self,
+                    "open Ctrl+K",
+                    Message::Shortcut(shortcuts::Shortcut::Palette),
+                );
+                Task::batch([open, wait(2000, 7)])
+            }
+            7 => {
+                perf::report("Ctrl+K open (2 s)");
+                let close = self.update(Message::Shortcut(shortcuts::Shortcut::Palette));
+                // A short chat now, so the next step opens the long one.
+                let short = lead.map_or(Task::none(), |id| {
+                    act(
+                        self,
+                        "close Ctrl+K, open a short chat",
+                        Message::SelectAgent(id),
+                    )
+                });
+                Task::batch([close, short, wait(2000, 8)])
+            }
+            8 => {
+                perf::report("short chat open (2 s)");
+                let open = chief.map_or(Task::none(), |id| {
+                    act(self, "open a long chat", Message::SelectAgent(id))
+                });
+                Task::batch([open, wait(3000, 9)])
+            }
+            9 => {
+                perf::report("long chat open (3 s)");
+                wait(0, 100)
+            }
+            100..200 => {
+                let key = if step % 10 == 9 { ' ' } else { 'a' };
+                let typed = act(self, "type", Message::Edit(Action::Edit(Edit::Insert(key))));
+                let next = if step < 199 {
+                    wait(100, step + 1)
+                } else {
+                    wait(1000, 200)
+                };
+                Task::batch([typed, next])
+            }
+            200 => {
+                perf::typing();
+                perf::report("typing 100 keys, 10 a second, in a long chat (11 s)");
+                wait(5000, 201)
+            }
+            201 => {
+                perf::report("idle with the long chat and typed text (5 s)");
+                // Reduce motion stops the spinners and the working cards'
+                // pulse: nothing on screen moves any more.
+                self.state.reduce_motion = true;
+                wait(10_000, 202)
+            }
+            _ => {
+                perf::report("idle, nothing moves (Reduce motion on, 10 s)");
+                iced::exit()
+            }
         }
     }
 
@@ -10940,6 +11138,48 @@ fn worker_branch(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `--big` and `--bench` never start without `--demo`.
+    #[test]
+    fn the_speed_flags_refuse_to_run_on_real_data() {
+        let check = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            demo::speed_flags_problem(&args)
+        };
+        assert!(check(&["sugento"]).is_none());
+        assert!(check(&["sugento", "--demo"]).is_none());
+        assert!(check(&["sugento", "--demo", "--big", "--bench"]).is_none());
+        assert!(check(&["sugento", "--big"]).is_some());
+        assert!(check(&["sugento", "--bench"]).is_some());
+        assert!(check(&["sugento", "--big", "--bench"]).is_some());
+        assert!(check(&["sugento", "--demo", "--bench"]).is_some());
+    }
+
+    /// The registry is read in place, and finds the same `Path` that
+    /// `reg query` prints. A key that is not there gives nothing.
+    #[cfg(windows)]
+    #[test]
+    fn the_registry_path_is_read_without_starting_a_program() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        let system = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        let read = registry_path(HKEY_LOCAL_MACHINE, system).expect("the system Path");
+        assert!(read.contains(';'), "{read}");
+        let printed = std::process::Command::new("reg")
+            .args(["query", &format!(r"HKLM\{system}"), "/v", "Path"])
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
+        let printed = printed.lines().find_map(|l| l.split_once("_SZ")).unwrap().1;
+        // `reg query` garbles non-English folder names (the bug this fixes),
+        // so only compare when it printed plain text.
+        if printed.is_ascii() {
+            assert_eq!(read.trim(), printed.trim());
+        }
+        assert_eq!(
+            registry_path(HKEY_CURRENT_USER, r"Software\Sugento\NoSuchKey"),
+            None
+        );
+    }
 
     /// A click on a link runs one program with the address as one argument,
     /// never a shell, so `&calc.exe` stays part of the address.

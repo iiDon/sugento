@@ -23,6 +23,7 @@ pub fn timed<T>(what: &'static str, name: String, call: impl FnOnce() -> T) -> T
     let start = Instant::now();
     let out = call();
     let took = start.elapsed();
+    crate::perf::count(what, took);
     if let Some(beat) = WATCH.get() {
         beat.lock().unwrap().finished();
     }
