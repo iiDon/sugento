@@ -63,6 +63,18 @@ pub struct Wants {
     pub peek: [bool; 2],
 }
 
+impl From<&crate::model::State> for Wants {
+    fn from(state: &crate::model::State) -> Self {
+        Self {
+            sidebar: state.sidebar,
+            chat: state.chat,
+            sidebar_open: state.sidebar_open,
+            chat_open: state.chat_open,
+            peek: [false, false],
+        }
+    }
+}
+
 /// How the two side panes show, and how wide each may be dragged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Panes {
@@ -89,7 +101,17 @@ pub fn columns_in(room: f32) -> usize {
 
 /// The panes for a window `window` wide. Without a window size (tests that
 /// draw the screen with no window) each pane keeps its dragged width.
-pub fn panes(window: Option<f32>, wants: Wants) -> Panes {
+pub fn panes(window: Option<f32>, wants: Wants, previous: Option<Panes>) -> Panes {
+    // Fold as soon as the third column would be clipped. Require a little
+    // spare room to reopen, so resize events a pixel apart cannot flap.
+    const REOPEN: f32 = 12.0;
+    let folded = |pane| {
+        if pane == Some(Pane::Rail) {
+            REOPEN
+        } else {
+            0.0
+        }
+    };
     let sidebar_want = wants.sidebar.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
     let chat_want = wants.chat.clamp(CHAT_MIN, CHAT_MAX);
     let Some(window) = window else {
@@ -109,9 +131,14 @@ pub fn panes(window: Option<f32>, wants: Wants) -> Panes {
         (true, false) => CHAT_MIN + GRIP,
     };
     let sidebar_room = window - keep - chat_least - GRIP;
+    // Even a manually opened rail needs room for the toolbar to close it.
+    let peek_limit =
+        |other: f32, min: f32, max: f32| (window - other - GRIP - 400.0).clamp(min, max);
     let (sidebar, sidebar_most) = if wants.peek[0] {
-        (Pane::Open(sidebar_want), SIDEBAR_MAX)
-    } else if sidebar_room >= SIDEBAR_MIN {
+        let other = if wants.chat_open { RAIL } else { 0.0 };
+        let most = peek_limit(other, SIDEBAR_MIN, SIDEBAR_MAX);
+        (Pane::Open(sidebar_want.min(most)), most)
+    } else if sidebar_room >= SIDEBAR_MIN + folded(previous.map(|p| p.sidebar)) {
         let most = sidebar_room.min(SIDEBAR_MAX);
         (Pane::Open(sidebar_want.min(most)), most)
     } else {
@@ -123,9 +150,17 @@ pub fn panes(window: Option<f32>, wants: Wants) -> Panes {
         0.0
     };
     let chat_room = window - sidebar_takes - GRIP - keep;
+    // If the sidebar has already reopened, the chat has priority over it
+    // and must also be open, even when it fits at exactly its minimum.
+    let spare = if wants.sidebar_open && sidebar != Pane::Rail {
+        0.0
+    } else {
+        folded(previous.map(|p| p.chat))
+    };
     let (chat, chat_most) = if wants.peek[1] {
-        (Pane::Open(chat_want), CHAT_MAX)
-    } else if chat_room >= CHAT_MIN {
+        let most = peek_limit(sidebar_takes, CHAT_MIN, CHAT_MAX);
+        (Pane::Open(chat_want.min(most)), most)
+    } else if chat_room >= CHAT_MIN + spare {
         let most = chat_room.min(CHAT_MAX);
         (Pane::Open(chat_want.min(most)), most)
     } else {
@@ -140,7 +175,6 @@ pub fn panes(window: Option<f32>, wants: Wants) -> Panes {
 }
 
 /// The room left for the board between the shown panes.
-#[cfg(test)]
 pub fn board_room(window: f32, wants: Wants, panes: Panes) -> f32 {
     let left = if wants.sidebar_open {
         panes.sidebar.room()
@@ -160,20 +194,10 @@ mod tests {
     use super::*;
     use crate::model::State;
 
-    fn wants(state: &State) -> Wants {
-        Wants {
-            sidebar: state.sidebar,
-            chat: state.chat,
-            sidebar_open: state.sidebar_open,
-            chat_open: state.chat_open,
-            peek: [false, false],
-        }
-    }
-
     /// Whole columns in sight with the saved widths of `state`.
     fn shown(window: f32, state: &State) -> (Panes, usize) {
-        let wants = wants(state);
-        let panes = panes(Some(window), wants);
+        let wants = Wants::from(state);
+        let panes = panes(Some(window), wants, None);
         (panes, columns_in(board_room(window, wants, panes)))
     }
 
@@ -223,9 +247,9 @@ mod tests {
     #[test]
     fn a_clicked_rail_opens_at_its_dragged_width() {
         let state = State::default();
-        let mut wants = wants(&state);
+        let mut wants = Wants::from(&state);
         wants.peek = [false, true];
-        let panes = panes(Some(1100.0), wants);
+        let panes = panes(Some(1100.0), wants, None);
         assert_eq!(panes.chat, Pane::Open(state.chat));
     }
 
@@ -248,11 +272,20 @@ mod tests {
     #[test]
     fn saved_widths_out_of_range_are_brought_back() {
         let mut state = State::default();
-        state.chat = 5000.0;
-        state.sidebar = 10.0;
-        let none = panes(None, wants(&state));
-        assert_eq!(none.chat, Pane::Open(CHAT_MAX));
-        assert_eq!(none.sidebar, Pane::Open(SIDEBAR_MIN));
+        for (saved, chat, sidebar) in [
+            (0.0, CHAT_MIN, SIDEBAR_MIN),
+            (f32::MAX, CHAT_MAX, SIDEBAR_MAX),
+        ] {
+            state.chat = saved;
+            state.sidebar = saved;
+            for window in [None, Some(2560.0)] {
+                let fitted = panes(window, Wants::from(&state), None);
+                assert_eq!(fitted.chat, Pane::Open(chat));
+                assert_eq!(fitted.sidebar, Pane::Open(sidebar));
+            }
+            let (_, columns) = shown(1280.0, &state);
+            assert!(columns >= KEEP_COLUMNS);
+        }
     }
 
     #[test]

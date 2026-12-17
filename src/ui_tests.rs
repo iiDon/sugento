@@ -5132,6 +5132,48 @@ fn a_rail_opens_when_clicked_and_folds_back_from_the_bar() {
     assert_eq!(app.panes().sidebar, Pane::Rail);
 }
 
+#[test]
+fn folding_waits_for_spare_room_before_reopening() {
+    use crate::layout::{CHAT_MIN, GRIP, KEEP_COLUMNS, Pane, RAIL, SIDEBAR_MIN, room_for};
+    let chat = room_for(KEEP_COLUMNS) + CHAT_MIN + GRIP;
+    for (edge, side) in [
+        (chat + RAIL, crate::Side::Right),
+        (chat + SIDEBAR_MIN + GRIP, crate::Side::Left),
+    ] {
+        let (mut app, _) = sized_app(edge, 800.0);
+        let pane = |app: &App| match side {
+            crate::Side::Left => app.panes().sidebar,
+            crate::Side::Right => app.panes().chat,
+        };
+        assert!(matches!(pane(&app), Pane::Open(_)));
+        for dx in [-1.0, 1.0, -1.0, 1.0] {
+            let _ = app.update(Message::Resized(iced::Size::new(edge + dx, 800.0)));
+            assert_eq!(pane(&app), Pane::Rail);
+            assert!(app.board_width().unwrap() >= room_for(KEEP_COLUMNS));
+        }
+        let _ = app.update(Message::Resized(iced::Size::new(edge + 16.0, 800.0)));
+        assert!(matches!(pane(&app), Pane::Open(_)));
+    }
+}
+
+#[test]
+fn zoom_and_chat_actions_update_the_visible_panes() {
+    use crate::layout::Pane;
+    let (mut app, _) = sized_app(1280.0, 800.0);
+    let _ = app.update(Message::Zoom(1));
+    assert_eq!(app.panes().chat, Pane::Rail);
+    let agent = app.project().unwrap().chief().unwrap().id;
+    let _ = app.update(Message::ChatWith(agent));
+    assert_eq!(app.panes().chat, Pane::Open(app.state.chat));
+    let _ = app.update(Message::TogglePane(crate::Side::Right));
+    assert_eq!(app.panes().chat, Pane::Rail);
+    let _ = app.update(Message::SelectAgent(agent));
+    assert_eq!(app.panes().chat, Pane::Open(app.state.chat));
+    let _ = app.update(Message::Zoom(-1));
+    assert!(app.pane_width(crate::Side::Right) < app.state.chat);
+    assert_eq!(app.panes().sidebar, Pane::Rail);
+}
+
 /// Drags the chat's border `dx` pixels to the right and lets go.
 fn drag_chat(app: &mut App, dx: f32) {
     use iced::mouse::{Button, Event as Mouse};
@@ -5144,6 +5186,19 @@ fn drag_chat(app: &mut App, dx: f32) {
         }));
     }
     let _ = app.update(Message::Mouse(Mouse::ButtonReleased(Button::Left)));
+}
+
+#[test]
+fn a_splitter_click_keeps_the_saved_width_and_a_drag_uses_the_shown_width() {
+    let (mut app, _) = sized_app(1280.0, 800.0);
+    let saved = app.state.chat;
+    let shown = app.pane_width(crate::Side::Right);
+    assert!(shown < saved);
+    drag_chat(&mut app, 0.0);
+    assert_eq!(app.state.chat, saved);
+    drag_chat(&mut app, 15.0);
+    assert_eq!(app.state.chat, shown - 15.0);
+    assert_eq!(app.pane_width(crate::Side::Right), shown - 15.0);
 }
 
 #[test]
