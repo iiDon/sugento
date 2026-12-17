@@ -2165,8 +2165,11 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
     }
 }
 
-/// Where a card sits, measured from the top-left corner of the boards.
-/// `card` is its id; `None` means the top place of the column.
+/// Where a card sits, measured from the top-left corner of the map. `card`
+/// is its id; `None` means the top place of the column. `top_only` asks only
+/// for its top line to be in view, as for a flying card (#471); otherwise its
+/// middle must be.
+#[allow(clippy::too_many_arguments)]
 fn slot_of(
     app: &App,
     project: &Project,
@@ -2177,6 +2180,7 @@ fn slot_of(
     repo: usize,
     column: u64,
     card: Option<u64>,
+    top_only: bool,
 ) -> Option<iced::Rectangle> {
     let place = shown.iter().position(|&r| r == repo)? as f32;
     let lane = lanes.iter().find(|l| l.column.id == column && !l.folded)?;
@@ -2195,7 +2199,8 @@ fn slot_of(
         .and_then(|id| project.cards.iter().find(|c| c.id == id))
         .map_or(CARD_H, card_h);
     // Not when the place is scrolled out of the column's window.
-    if y + height / 2.0 < top + LANE_HEAD + sp::HAIR || y + height / 2.0 > top + lane_h {
+    let seen = if top_only { map::FLY_H } else { height };
+    if y + seen / 2.0 < top + LANE_HEAD + sp::HAIR || y + seen / 2.0 > top + lane_h {
         return None;
     }
     Some(iced::Rectangle {
@@ -2239,6 +2244,7 @@ fn sparks(
             repo,
             working,
             None,
+            false,
         ) else {
             continue;
         };
@@ -2264,6 +2270,7 @@ fn sparks(
             repo,
             from,
             Some(card),
+            true,
         );
         let slot = slot_of(
             app,
@@ -2275,6 +2282,7 @@ fn sparks(
             repo,
             to,
             Some(card),
+            true,
         );
         let (Some(start), Some(slot)) = (start, slot) else {
             continue;
@@ -2295,6 +2303,7 @@ fn sparks(
             repo,
             from,
             Some(card),
+            false,
         ) {
             // The finished work rises to the top of its board, towards
             // the lead in the strip above.
@@ -3221,7 +3230,7 @@ fn gone_view<'a>(
             text(title)
                 .size(z(text_size::BODY))
                 .font(semibold())
-                .color(TEXT.scale_alpha(1.0 - 0.4 * shown))
+                .color(TEXT.scale_alpha(fade * (1.0 - 0.4 * shown)))
                 .wrapping(text::Wrapping::None),
         )
         .width(Fill)
@@ -3378,7 +3387,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             lanes = lanes.push(columns::frame(app, content.into(), lane, slide));
         }
         // Where a card sits in this layout, measured before zoom.
-        let slot = |column: u64, card: u64| -> Option<iced::Rectangle> {
+        // `top_only`: only its top line must be in view, as for a flying card.
+        let slot = |column: u64, card: u64, top_only: bool| -> Option<iced::Rectangle> {
             let lane = shown.iter().find(|l| l.column.id == column && !l.folded)?;
             let items = plain_items(app, project, &repos, column);
             let index = items.iter().position(|(id, _)| *id == card)?;
@@ -3393,7 +3403,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .iter()
                 .find(|c| c.id == card)
                 .map_or(CARD_H, card_h);
-            if y + height / 2.0 > (size.height - columns::SUMMARY_H) / z(1.0) {
+            let seen = if top_only { map::FLY_H } else { height };
+            if y + seen / 2.0 > (size.height - columns::SUMMARY_H) / z(1.0) {
                 return None;
             }
             Some(iced::Rectangle {
@@ -3408,7 +3419,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             if !repos.contains(&repo) {
                 continue;
             }
-            let (Some(start), Some(end)) = (slot(from, card), slot(to, card)) else {
+            let (Some(start), Some(end)) = (slot(from, card, true), slot(to, card, true)) else {
                 continue;
             };
             flying.extend(hop(app, project, card, start, end, to, how, flight));
@@ -3420,7 +3431,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .cards
                 .iter()
                 .any(|c| c.id == card && c.marks.ended.is_some());
-            if let Some(slot) = slot(from, card).filter(|_| ended && repos.contains(&repo)) {
+            if let Some(slot) = slot(from, card, false).filter(|_| ended && repos.contains(&repo)) {
                 cheers.push(Cheer {
                     slot,
                     start,
