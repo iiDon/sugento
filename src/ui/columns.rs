@@ -345,7 +345,7 @@ fn chips<'a>(
             .align_y(Center),
         )
         .padding(sp::BUTTON_SM)
-        .style(ghost(seen));
+        .style(nav(seen));
         // The board whose copy of this column is nearest the window.
         let nearest = mine
             .iter()

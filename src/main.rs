@@ -909,6 +909,8 @@ pub enum Message {
     ApproveClaude(PathBuf, std::collections::BTreeMap<String, String>),
     /// Show all of a long `.mcp.json` before it can be approved: its hash.
     ShowMcp(String),
+    /// The current segment stays focusable but must not repeat its action.
+    AlreadyChosen,
     SetMode(model::Mode),
     Parallel(i32),
     /// Change how many workers one repo's lead may run at once. It stays
@@ -2117,19 +2119,19 @@ impl App {
         let (Some(settings), Some(project)) = (&self.settings, self.project()) else {
             return false;
         };
-        settings.name != project.name
+        settings.name.trim() != project.name
             || settings.chief != project.chief_spec.label()
             || settings.repo_names.iter().any(|(path, typed)| {
                 project
                     .repos
                     .iter()
-                    .any(|r| &r.path == path && &r.name != typed)
+                    .any(|r| &r.path == path && r.name != typed.trim())
             })
             || settings.column_names.iter().any(|(id, typed)| {
                 project
                     .columns
                     .iter()
-                    .any(|c| c.id == *id && &c.name != typed)
+                    .any(|c| c.id == *id && c.name != typed.trim())
             })
     }
 
@@ -4354,6 +4356,7 @@ impl App {
                 self.live_off.clear();
                 self.edit_project(|p| p.live_session = !p.live_session)
             }
+            Message::AlreadyChosen => Task::none(),
             Message::SetMode(mode) => self.edit_project(|p| prompts::set_mode(p, mode)),
             Message::Parallel(step) => self.edit_project(|p| {
                 p.max_running = (p.max_running as i32 + step).clamp(1, 30) as usize;
@@ -5548,7 +5551,12 @@ impl App {
         let Some(project) = self.state.projects.get_mut(pi) else {
             return;
         };
-        let name = settings.name.trim();
+        // Picking a team model must leave a pending project rename alone.
+        let name = if which == Saved::Name {
+            settings.name.trim()
+        } else {
+            &project.name
+        };
         let chief = ModelSpec::parse(&settings.chief);
         let workers: Vec<ModelSpec> = settings
             .workers
@@ -5561,7 +5569,10 @@ impl App {
             );
             return;
         };
-        project.name = name.to_owned();
+        if which == Saved::Name {
+            project.name = name.to_owned();
+            settings.name.clone_from(&project.name);
+        }
         project.worker_specs = workers;
         for agent in &mut project.agents {
             if agent.role == Role::Chief

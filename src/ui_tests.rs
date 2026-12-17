@@ -88,6 +88,8 @@ fn a_column_is_added_by_hand_and_renamed() {
     // Clear the name in its box, type a new one and press Enter.
     interact(&mut app, |screen| {
         screen.click("New column").expect("the name box");
+        // The click may land inside the text: start from its end.
+        screen.tap_key(Key::Named(Named::End));
         for _ in 0.."New column".len() {
             screen.tap_key(Key::Named(Named::Backspace));
         }
@@ -99,6 +101,16 @@ fn a_column_is_added_by_hand_and_renamed() {
     assert!(!renamed.contains(&"New column".to_owned()));
     assert_eq!(renamed.len(), added.len());
     // The typed text was used by the rename, so no half-typed name is kept.
+    assert!(app.settings.as_ref().unwrap().column_names.is_empty());
+
+    // Redraw after typing so the switch and Save compete for the same row.
+    interact(&mut app, |screen| {
+        screen.click("Triage").expect("the renamed box");
+        screen.tap_key(Key::Named(Named::End));
+        screen.typewrite(" next");
+    });
+    interact(&mut app, |screen| click_save_of(screen, "Triage next"));
+    assert!(names(&app).contains(&"Triage next".to_owned()));
     assert!(app.settings.as_ref().unwrap().column_names.is_empty());
 }
 
@@ -773,6 +785,64 @@ fn the_decision_mode_is_chosen_with_the_segmented_control() {
     assert_eq!(app.state.projects[0].mode, want);
 }
 
+/// #461: one look for "chosen". The model picker has no "Selected" chip and
+/// no speed/cost dots, the lead's own-model choice is a segmented control,
+/// a column's "Show on board" is a switch, and "You are" stays in the setup
+/// after a pick so the pick can be seen.
+#[test]
+fn chosen_options_look_and_work_the_same_on_every_screen() {
+    let mut app = demo_app();
+    for tool in &mut app.tools {
+        tool.state = ToolState::Ready("test".to_owned());
+    }
+    let id = app.state.projects[0].lead_of(0).unwrap().id;
+    let _ = app.update(Message::QuickLead(id, None));
+    let _ = app.update(Message::OpenAgent(id));
+    app.agent_popup = Some((id, std::time::Instant::now() - crate::POPUP));
+    interact(&mut app, |screen| {
+        assert!(screen.find("Selected").is_err(), "no Selected chip");
+        assert!(screen.find("Speed").is_err(), "no speed dots on any row");
+        screen
+            .click("Own model")
+            .expect("the lead's own-model option");
+    });
+    assert!(app.state.projects[0].agent(id).unwrap().lead_override);
+    let _ = app.update(Message::ClosePopup);
+
+    let _ = app.update(Message::OpenSettings);
+    interact(&mut app, |screen| {
+        screen.click("Board").expect("the Board page");
+    });
+    let shown = |app: &App| {
+        app.state.projects[0]
+            .columns
+            .iter()
+            .filter(|c| c.shown)
+            .count()
+    };
+    let before = shown(&app);
+    interact(&mut app, |screen| {
+        assert!(screen.find("Shown").is_err(), "no Shown button");
+        screen.click("Show on board").expect("the column switch");
+    });
+    assert_eq!(shown(&app), before - 1, "the switch hides the column");
+    interact(&mut app, |screen| {
+        screen.click("Show on board").expect("the same switch");
+    });
+    assert_eq!(shown(&app), before, "the switch restores the column");
+
+    let mut app = team_step();
+    app.state.profile = None;
+    app.form.as_mut().unwrap().step = 3;
+    interact(&mut app, |screen| {
+        screen.click("Not a coder").expect("the You are control");
+    });
+    assert_eq!(app.state.profile, Some(model::Profile::NotCoder));
+    interact(&mut app, |screen| {
+        screen.find("You are").expect("still shown, with the pick");
+    });
+}
+
 #[test]
 fn full_access_is_a_switch_that_shows_its_state() {
     let mut app = demo_app();
@@ -801,7 +871,7 @@ fn click_save_of(screen: &mut Simulator<'_, Message>, shown: &str) {
             }
             _ => None,
         })
-        .expect("the repo name box");
+        .expect("the name box");
     let found = screen
         .find(move |c: Candidate<'_>| match c {
             Candidate::Text {
@@ -811,9 +881,39 @@ fn click_save_of(screen: &mut Simulator<'_, Message>, shown: &str) {
             } if (bounds.center_y() - y).abs() < 15.0 => Some(bounds),
             _ => None,
         })
-        .expect("the Save button of that repo");
+        .expect("the Save button on the same row");
     screen.point_at(found.center());
     let _ = screen.simulate(iced_test::simulator::click());
+}
+
+#[test]
+fn name_edits_stay_pending_until_their_own_save() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let project = &app.state.projects[0];
+    let name = project.name.clone();
+    let repo = &project.repos[0];
+    let lane = &project.columns[0];
+    let padding = [
+        Message::SetName(format!("{name} ")),
+        Message::SetRepoName(0, format!(" {}", repo.name)),
+        Message::LaneTitle(lane.id, format!("{} ", lane.name)),
+    ];
+    for message in padding {
+        let _ = app.update(message);
+    }
+    assert!(!app.unsaved(), "whitespace alone must not block shortcuts");
+    interact(&mut app, |screen| click_nth(screen, "Save", 0));
+    assert!(app.settings.as_ref().unwrap().saved.is_none());
+
+    let _ = app.update(Message::SetName("  New project  ".into()));
+    let _ = app.update(Message::PickChief("claude:opus".into()));
+    assert_eq!(app.state.projects[0].name, name);
+    assert!(app.unsaved());
+    interact(&mut app, |screen| click_nth(screen, "Save", 0));
+    assert_eq!(app.state.projects[0].name, "New project");
+    assert_eq!(app.settings.as_ref().unwrap().name, "New project");
+    assert!(!app.unsaved());
 }
 
 #[test]
@@ -878,6 +978,8 @@ fn saved_shows_at_the_changed_field_only_and_does_not_move_the_page() {
     };
     let before = repos_y(&mut app);
     assert!(saved_y(&mut app).is_empty());
+    // Save is enabled only once there is a change to save (#461).
+    let _ = app.update(Message::SetName("Acme Store 2".into()));
     let mut name_y = 0.0;
     interact(&mut app, |screen| {
         let save = screen.find("Save").expect("the Name Save button").bounds();
@@ -2091,6 +2193,27 @@ impl<'a> Keys<'a> {
         self.ui.operate(&self.renderer, &mut probe);
         (probe.total, probe.at)
     }
+}
+
+#[test]
+fn a_segment_keeps_keyboard_focus_after_selection() {
+    use crate::model::Mode;
+    use crate::ui::mode_picker;
+    let mut keys = Keys::new(mode_picker(Mode::AskMe));
+    keys.tab(false);
+    keys.tab(false);
+    keys.key(Named::Space);
+    assert!(matches!(
+        keys.messages.as_slice(),
+        [Message::SetMode(Mode::Autopilot)]
+    ));
+    keys.messages.clear();
+    keys = keys.redraw(mode_picker(Mode::Autopilot));
+    assert_eq!(keys.stops().1, Some(1));
+    keys.key(Named::Enter);
+    assert!(matches!(keys.messages.as_slice(), [Message::AlreadyChosen]));
+    keys.tab(true);
+    assert_eq!(keys.stops().1, Some(0));
 }
 
 #[test]
@@ -5025,7 +5148,8 @@ fn the_result_shows_by_the_button_when_there_is_room_and_never_clips() {
 #[test]
 fn the_toolbar_look_changes_with_hover_press_and_on() {
     use iced::widget::button::Status::{Active, Hovered, Pressed};
-    let bg = |on, status| crate::ui::toolbar_style(on, status).background;
+    // The bar shares the one chosen look of rows and pages (#461).
+    let bg = |on, status| crate::style::nav(on)(&iced::Theme::Dark, status).background;
     assert_ne!(bg(false, Active), bg(false, Hovered), "hover lights it");
     assert_ne!(bg(false, Hovered), bg(false, Pressed), "pressed is darker");
     assert_ne!(bg(false, Active), bg(true, Active), "on is tinted");

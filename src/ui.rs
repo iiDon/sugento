@@ -33,6 +33,7 @@ use crate::style::{
     CARD_HOVER, CLAUDE, CONTROL_H, INK, SHADE, TASK_LINE, TEXT_2, icon_size, radius, semibold,
     sheet, soft, soft_line, sp, text_size, wash,
 };
+use crate::style::{CHOSEN_INK, choice, switch_knob, switch_track};
 use crate::table::{self, Align};
 use crate::words;
 use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Settings, Side};
@@ -245,13 +246,12 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 field(
                     "Orchestrator model and default for team leads",
                     "",
-                    model_picker(app, false, vec![chief.clone()], &team, Message::QuickChief)
-                        .into(),
+                    model_picker(app, vec![chief.clone()], &team, Message::QuickChief).into(),
                 ),
                 field(
                     "Worker models",
                     "",
-                    model_picker(app, true, picked.clone(), &team, Message::QuickWorker).into(),
+                    model_picker(app, picked.clone(), &team, Message::QuickWorker).into(),
                 ),
                 setting(
                     "Workers at the same time",
@@ -274,11 +274,22 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                     "Model for this team lead",
                     "Changes apply on the next turn. Switching to another tool starts a new conversation.",
                     column![
-                        button(text("Same as the orchestrator").size(text_size::LABEL))
-                            .padding(sp::BUTTON_SM)
-                            .style(nav(!agent.lead_override))
-                            .on_press(Message::QuickLead(agent.id, None)),
-                        model_picker(app, false, vec![agent.spec.label()], &team, |label| {
+                        segmented(
+                            [
+                                (
+                                    "Same as the orchestrator".to_owned(),
+                                    !agent.lead_override,
+                                    Message::QuickLead(agent.id, None),
+                                ),
+                                (
+                                    "Own model".to_owned(),
+                                    agent.lead_override,
+                                    Message::QuickLead(agent.id, Some(agent.spec.label())),
+                                ),
+                            ],
+                            false,
+                        ),
+                        model_picker(app, vec![agent.spec.label()], &team, |label| {
                             Message::QuickLead(agent.id, Some(label))
                         }),
                     ]
@@ -669,7 +680,7 @@ fn sidebar_rail(app: &App) -> El<'_> {
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
         let (waiting, _) = sidebar_counts(project, None);
-        let tint = if active { VIOLET } else { MUTED };
+        let tint = if active { CHOSEN_INK } else { MUTED };
         let letter: String = project
             .name
             .chars()
@@ -712,7 +723,7 @@ fn sidebar_rail(app: &App) -> El<'_> {
             .width(RAIL_BUTTON)
             .height(RAIL_BUTTON)
             .padding(0)
-            .style(ghost(app.settings.is_some()))
+            .style(nav(app.settings.is_some()))
             .on_press(Message::OpenSettings),
         words::with_keys(
             words::SETTINGS,
@@ -831,32 +842,6 @@ fn icon_button<'a>(which: Icon, message: Message) -> El<'a> {
         .into()
 }
 
-/// How a header button looks: bare at rest, lit under the mouse, darker while
-/// pressed, and tinted violet while its thing is on.
-pub(crate) fn toolbar_style(on: bool, status: button::Status) -> button::Style {
-    let fill = match (status, on) {
-        (button::Status::Pressed, _) => VIOLET.scale_alpha(0.3),
-        (button::Status::Hovered, true) => VIOLET.scale_alpha(0.24),
-        (button::Status::Hovered, false) => CARD_HOVER,
-        (_, true) => VIOLET.scale_alpha(0.15),
-        _ => Color::TRANSPARENT,
-    };
-    button::Style {
-        background: Some(iced::Background::Color(fill)),
-        text_color: TEXT,
-        border: iced::Border {
-            color: if on {
-                VIOLET.scale_alpha(0.4)
-            } else {
-                Color::TRANSPARENT
-            },
-            width: sp::HAIR,
-            radius: radius::MD.into(),
-        },
-        ..button::Style::default()
-    }
-}
-
 /// What the refresh button says: busy, or how the last look went.
 pub(crate) fn refresh_words(app: &App) -> String {
     if app.checking {
@@ -887,7 +872,7 @@ fn header_button<'a>(
 ) -> El<'a> {
     // Whether its thing is on, and whether it is busy (a spinner shows).
     let (on, busy) = state;
-    let tint = if on { VIOLET } else { MUTED };
+    let tint = if on { CHOSEN_INK } else { MUTED };
     let glyph = |size: f32| -> El<'a> {
         if busy {
             spinner(app, VIOLET)
@@ -911,7 +896,7 @@ fn header_button<'a>(
     tip(
         face.height(CONTROL_H)
             .padding(0)
-            .style(move |_, status| toolbar_style(on, status))
+            .style(nav(on))
             .on_press(message),
         hint,
     )
@@ -1002,7 +987,7 @@ fn project_list(app: &App) -> El<'_> {
         let many = project.repos.len() > 1;
         let whole = active && (app.focus.is_none() || !many);
         // A small tile with the first letter, like an app icon.
-        let tint = if active { VIOLET } else { MUTED };
+        let tint = if active { CHOSEN_INK } else { MUTED };
         let letter: String = project
             .name
             .chars()
@@ -1013,7 +998,7 @@ fn project_list(app: &App) -> El<'_> {
             .center_x(30)
             .center_y(30)
             .style(panel(
-                tint.scale_alpha(0.14),
+                crate::style::project_tile(active),
                 tint.scale_alpha(0.4),
                 radius::MD,
             ));
@@ -1537,7 +1522,7 @@ fn sidebar(app: &App) -> El<'_> {
             button(labeled(Icon::Settings, "Settings", MUTED))
                 .width(Fill)
                 .padding([sp::S10, sp::S10])
-                .style(ghost(app.settings.is_some()))
+                .style(nav(app.settings.is_some()))
                 .on_press(Message::OpenSettings),
         );
     }
@@ -2499,7 +2484,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     let page_names = width >= PAGE_NAMES_FROM;
     let page = |which: Icon, label: &'static str, hint: String, page: Page| -> El<'a> {
         let on = app.page == page;
-        let tint = if on { VIOLET } else { MUTED };
+        let tint = if on { CHOSEN_INK } else { MUTED };
         let face: El<'a> = if page_names {
             labeled(which, label, tint).into()
         } else {
@@ -2509,7 +2494,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             button(container(face).center_y(Fill))
                 .height(CONTROL_H)
                 .padding([0.0, sp::S12])
-                .style(move |_, status| toolbar_style(on, status))
+                .style(nav(on))
                 .on_press(Message::ShowPage(page)),
             hint,
         )
@@ -2627,7 +2612,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             button(container(labeled(Icon::Search, words::FIND, MUTED)).center_y(Fill))
                 .height(CONTROL_H)
                 .padding([0.0, sp::S12])
-                .style(move |_, status| toolbar_style(false, status))
+                .style(nav(false))
                 .on_press(Message::Shortcut(Shortcut::Palette)),
             format!(
                 "{}. {}",
@@ -3223,10 +3208,10 @@ fn switcher<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     }
     // The same chosen look as the other buttons of the bar.
     let chip = |which: Icon, label: &'a str, active: bool, message: Message| {
-        let tint = if active { VIOLET } else { MUTED };
+        let tint = if active { CHOSEN_INK } else { MUTED };
         button(labeled(which, label, tint))
             .padding([sp::S6, sp::S12])
-            .style(move |_, status| toolbar_style(active, status))
+            .style(nav(active))
             .on_press(message)
     };
     let all_label = all_repos(project);
@@ -6221,42 +6206,78 @@ fn setting<'a>(label: &'a str, help: &'a str, control: El<'a>) -> El<'a> {
     .into()
 }
 
-fn mode_picker<'a>(mode: Mode) -> El<'a> {
-    // A segmented control: the chosen side is filled, the other is plain.
-    let choice = |label: &'a str, value: Mode| {
-        let b = button(text(label).size(text_size::LABEL).font(bold())).padding([sp::S8, sp::S16]);
-        if mode == value {
-            b.style(solid(VIOLET)).on_press(Message::SetMode(value))
-        } else {
-            b.style(ghost(false)).on_press(Message::SetMode(value))
-        }
-    };
-    container(
-        row![
-            choice("Ask me", Mode::AskMe),
-            choice("Autopilot", Mode::Autopilot)
-        ]
-        .spacing(sp::S2),
+pub(super) fn mode_picker<'a>(mode: Mode) -> El<'a> {
+    segmented(
+        [
+            (
+                "Ask me".to_owned(),
+                mode == Mode::AskMe,
+                Message::SetMode(Mode::AskMe),
+            ),
+            (
+                "Autopilot".to_owned(),
+                mode == Mode::Autopilot,
+                Message::SetMode(Mode::Autopilot),
+            ),
+        ],
+        false,
     )
-    .padding(sp::S4)
-    .style(panel(CARD, LINE, radius::LG))
-    .into()
 }
 
+/// "You are": the three profiles as one segmented control.
 fn profile_picker<'a>(profile: Profile) -> El<'a> {
-    let choice = |label: &'a str, value: Profile| {
-        button(text(label).size(text_size::LABEL).font(bold()))
-            .padding([sp::S8, sp::S16])
-            .style(ghost(profile == value))
-            .on_press(Message::SetProfile(value))
+    let option = |label: &str, value: Profile| {
+        (
+            label.to_owned(),
+            profile == value,
+            Message::SetProfile(value),
+        )
     };
-    row![
-        choice("A developer", Profile::Developer),
-        choice("Not a coder", Profile::NotCoder),
-        choice("Let the AI decide", Profile::Auto)
-    ]
-    .spacing(sp::S4)
-    .into()
+    segmented(
+        [
+            option("A developer", Profile::Developer),
+            option("Not a coder", Profile::NotCoder),
+            option("Let the AI decide", Profile::Auto),
+        ],
+        false,
+    )
+}
+
+/// A segmented control: a few options side by side, the chosen one filled
+/// violet with white text and the others outlined. Every pick among a few
+/// in the app is drawn by this, so "which one is chosen" always looks the
+/// same (#461). Pressing the chosen one does nothing.
+fn segmented<'a>(
+    options: impl IntoIterator<Item = (String, bool, Message)>,
+    small: bool,
+) -> El<'a> {
+    let (size, pad) = if small {
+        (text_size::CAPTION, [sp::S4, sp::S10])
+    } else {
+        (text_size::LABEL, [sp::S8, sp::S16])
+    };
+    let mut line = Row::new().spacing(sp::S4).align_y(Center);
+    for (label, on, message) in options {
+        line = line.push(
+            button(text(label).size(size).font(semibold()))
+                .padding(pad)
+                .style(choice(on))
+                // Keep the ring on this option across the selection change.
+                .id(format!("segment:{message:?}"))
+                .on_press(if on { Message::AlreadyChosen } else { message }),
+        );
+    }
+    line.wrap().into()
+}
+
+/// The Save button of a field: filled when there is a change to save, flat
+/// and grey (and not clickable) when there is none.
+fn save_button<'a>(dirty: bool, message: Message) -> El<'a> {
+    button(text("Save").size(text_size::LABEL).font(bold()))
+        .padding(sp::BUTTON)
+        .style(solid(VIOLET))
+        .on_press_maybe(dirty.then_some(message))
+        .into()
 }
 
 /// Widths on the Project page: a repo's name box, the room for "Saved"
@@ -6272,14 +6293,14 @@ const LIMIT_W: f32 = 120.0;
 const KNOB: f32 = 14.0;
 
 /// An on / off switch: a track with a knob that sits at the end that is
-/// chosen, and the word next to it.
+/// chosen, and the word next to it. On is filled like a chosen option.
 fn switch<'a>(on: bool, message: Message) -> El<'a> {
-    let (label, tint) = if on { ("On", VIOLET) } else { ("Off", MUTED) };
-    let knob = container(Space::new().width(KNOB).height(KNOB)).style(panel(
-        if on { Color::WHITE } else { MUTED },
-        Color::TRANSPARENT,
-        radius::ROUND,
-    ));
+    labelled_switch(if on { "On" } else { "Off" }, on, message)
+}
+
+/// A switch with its own words, such as "Show on board".
+fn labelled_switch<'a>(label: &'a str, on: bool, message: Message) -> El<'a> {
+    let knob = container(Space::new().width(KNOB).height(KNOB)).style(switch_knob(on));
     let track = container(knob)
         .width(KNOB * 2.0 + sp::S10)
         .height(KNOB + sp::S8)
@@ -6289,18 +6310,14 @@ fn switch<'a>(on: bool, message: Message) -> El<'a> {
         } else {
             iced::alignment::Horizontal::Left
         })
-        .style(panel(
-            if on { tint } else { CARD },
-            if on { tint } else { LINE },
-            radius::ROUND,
-        ));
+        .style(switch_track(on));
     button(
         row![
             track,
             text(label)
                 .size(text_size::LABEL)
                 .font(semibold())
-                .color(tint)
+                .color(if on { TEXT } else { MUTED })
         ]
         .spacing(sp::S8)
         .align_y(Center),
@@ -6331,21 +6348,6 @@ fn saved_note<'a>(settings: &Settings, which: Saved) -> El<'a> {
     .height(sp::S24)
     .align_y(Center)
     .into()
-}
-
-/// A shown / hidden button for one board column.
-fn toggle<'a>(on: bool, message: Message) -> El<'a> {
-    let (label, which, tint) = if on {
-        ("Shown", Icon::Eye, GREEN)
-    } else {
-        ("Hidden", Icon::Close, MUTED)
-    };
-    button(labeled(which, label, tint))
-        .width(104)
-        .padding(sp::BUTTON)
-        .style(ghost(on))
-        .on_press(message)
-        .into()
 }
 
 fn section<'a>(title: &'a str) -> El<'a> {
@@ -6509,16 +6511,12 @@ fn repo_block<'a>(settings: &'a Settings, index: usize, repo: &'a crate::model::
     let changed = settings
         .repo_names
         .get(&repo.path)
-        .is_some_and(|typed| *typed != repo.name);
+        .is_some_and(|typed| typed.trim() != repo.name);
     // "Saved" takes the place of the button, but never while a typed name is unsaved.
     let beside: El<'a> = if !changed && settings.saved == Some(Saved::Repo(repo.path.clone())) {
         saved_note(settings, Saved::Repo(repo.path.clone()))
     } else {
-        button(text("Save").size(text_size::LABEL).font(semibold()))
-            .padding(sp::BUTTON)
-            .style(ghost(changed))
-            .on_press_maybe(changed.then_some(Message::SaveRepoName(index)))
-            .into()
+        save_button(changed, Message::SaveRepoName(index))
     };
     let top = row![
         icon(Icon::Folder, icon_size::MD, MUTED),
@@ -6658,7 +6656,7 @@ fn repo_speed<'a>(settings: &'a Settings, index: usize, repo: &'a crate::model::
         .width(CONTROL_H)
         .height(CONTROL_H)
         .padding(0)
-        .style(ghost(can_add))
+        .style(ghost(true))
         .on_press_maybe(can_add.then_some(Message::SeedFolderAdd(index)));
     inner = inner.push(
         row![
@@ -6700,20 +6698,19 @@ fn columns_editor<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
         let mut line = row![dot(column_color(lane.kind)), name]
             .spacing(sp::S8)
             .align_y(Center);
-        if typed.is_some_and(|typed| *typed != lane.name) {
-            line = line.push(
-                button(text("Save").size(text_size::LABEL).font(bold()))
-                    .padding(sp::BUTTON)
-                    .style(ghost(true))
-                    .on_press(Message::LaneRename(id)),
-            );
+        if typed.is_some_and(|typed| typed.trim() != lane.name) {
+            line = line.push(save_button(true, Message::LaneRename(id)));
         }
         // The column for merged work stays where it is and as it is.
         if lane.kind != Lane::Shipped {
             line = line
                 .push(icon_button(Icon::Up, Message::LaneMove(index, -1)))
                 .push(icon_button(Icon::Down, Message::LaneMove(index, 1)))
-                .push(toggle(lane.shown, Message::LaneToggle(index)))
+                .push(labelled_switch(
+                    "Show on board",
+                    lane.shown,
+                    Message::LaneToggle(index),
+                ))
                 .push(tip(
                     icon_button(Icon::Trash, Message::LaneRemove(index)),
                     "Remove; its cards move to another column of its kind",
@@ -6891,7 +6888,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             button(labeled(
                 entry.icon,
                 entry.name,
-                if on { VIOLET } else { MUTED },
+                if on { CHOSEN_INK } else { MUTED },
             ))
             .width(Fill)
             .padding([sp::S8, sp::S12])
@@ -6942,10 +6939,10 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                                     Message::SetName
                                 ))
                                 .width(crate::style::PROJECT_NAME_W),
-                                button(text("Save").size(text_size::LABEL).font(bold()))
-                                    .padding([sp::S8, sp::S20])
-                                    .style(solid(VIOLET))
-                                    .on_press(Message::SaveSettings),
+                                save_button(
+                                    settings.name.trim() != project.name,
+                                    Message::SaveSettings
+                                ),
                                 saved_note(settings, Saved::Name),
                             ]
                             .spacing(sp::S8)
@@ -7007,7 +7004,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 .collect();
             let chief_chips = model_picker(
                 app,
-                false,
                 vec![settings.chief.trim().to_owned()],
                 &team,
                 Message::PickChief,
@@ -7015,7 +7011,6 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             let picked: Vec<&str> = settings.workers.split(',').map(str::trim).collect();
             let worker_chips = model_picker(
                 app,
-                true,
                 picked.iter().map(|s| s.to_string()).collect(),
                 &team,
                 Message::ToggleWorker,
@@ -7246,19 +7241,13 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
 struct Offer {
     /// The text Sugento stores.
     spec: &'static str,
+    /// What it is good at, in a few words. No tool gets speed or cost dots,
+    /// so every row reads the same.
     about: &'static str,
-    /// Speed and cost from 1 to 3; 0 when it depends on the user's setting.
-    speed: usize,
-    cost: usize,
 }
 
-const fn offer(spec: &'static str, about: &'static str, speed: usize, cost: usize) -> Offer {
-    Offer {
-        spec,
-        about,
-        speed,
-        cost,
-    }
+const fn offer(spec: &'static str, about: &'static str) -> Offer {
+    Offer { spec, about }
 }
 
 /// Every model on offer, grouped by tool: (tool key, company, models).
@@ -7267,10 +7256,10 @@ const CATALOG: [(&str, Provider, &[Offer]); 3] = [
         "claude",
         Provider::Claude,
         &[
-            offer("claude:fable", "Most powerful; best for planning", 1, 3),
-            offer("claude:opus", "Deep reasoning for hard problems", 2, 3),
-            offer("claude:sonnet", "Best for everyday tasks", 2, 2),
-            offer("claude:haiku", "Fastest and cheapest", 3, 1),
+            offer("claude:fable", "Most powerful; best for planning"),
+            offer("claude:opus", "Deep reasoning for hard problems"),
+            offer("claude:sonnet", "Best for everyday tasks"),
+            offer("claude:haiku", "Fastest and cheapest"),
         ],
     ),
     (
@@ -7278,44 +7267,27 @@ const CATALOG: [(&str, Provider, &[Offer]); 3] = [
         Provider::Codex,
         // Visible GPT entries from `codex debug models` (codex-cli 0.172.0).
         &[
-            offer("codex", "The model your Codex is set to", 0, 0),
-            offer("codex:gpt-6.3-astra", "Most capable model", 0, 0),
+            offer("codex", "The model your Codex is set to"),
+            offer("codex:gpt-6.3-astra", "Most capable model"),
             offer(
                 "codex:gpt-6.2-astra",
                 "Complex coding and professional work",
-                0,
-                0,
             ),
-            offer("codex:gpt-6.2-sol", "Fast coding and everyday work", 0, 0),
-            offer("codex:gpt-6.1-terra", "Visual tasks and computer use", 0, 0),
-            offer("codex:gpt-6.1-sol", "Coding and everyday work", 0, 0),
-            offer(
-                "codex:gpt-6-astra",
-                "Complex coding and professional work",
-                0,
-                0,
-            ),
-            offer("codex:gpt-6-sol", "Legacy model for everyday work", 0, 0),
-            offer(
-                "codex:gpt-6-luna",
-                "Fast and affordable for simpler tasks",
-                0,
-                0,
-            ),
-            offer(
-                "codex:gpt-5.6-luna",
-                "Fast legacy model for simpler tasks",
-                0,
-                0,
-            ),
+            offer("codex:gpt-6.2-sol", "Fast coding and everyday work"),
+            offer("codex:gpt-6.1-terra", "Visual tasks and computer use"),
+            offer("codex:gpt-6.1-sol", "Coding and everyday work"),
+            offer("codex:gpt-6-astra", "Complex coding and professional work"),
+            offer("codex:gpt-6-sol", "Legacy model for everyday work"),
+            offer("codex:gpt-6-luna", "Fast and affordable for simpler tasks"),
+            offer("codex:gpt-5.6-luna", "Fast legacy model for simpler tasks"),
         ],
     ),
     (
         "gemini",
         Provider::Gemini,
         &[
-            offer("gemini:pro", "Most capable", 2, 2),
-            offer("gemini:flash", "Fast and cheap", 3, 1),
+            offer("gemini:pro", "Most capable"),
+            offer("gemini:flash", "Fast and cheap"),
         ],
     ),
 ];
@@ -7329,47 +7301,21 @@ pub(crate) fn codex_specs() -> Vec<&'static str> {
     offers.iter().map(|offer| offer.spec).collect()
 }
 
-/// Three small dots, `filled` of them lit.
-fn rating<'a>(label: &'a str, filled: usize) -> El<'a> {
-    let mut line = row![text(label).size(text_size::CAPTION).color(MUTED)]
-        .spacing(sp::S4)
-        .align_y(Center);
-    for place in 0..3 {
-        let ink = if place < filled { TEXT } else { LINE };
-        line = line.push(container(Space::new().width(5).height(5)).style(panel(
-            ink,
-            ink,
-            radius::ROUND,
-        )));
-    }
-    line.into()
-}
-
-/// A picked model on top of the picker, with a button to drop it.
-fn picked_chip<'a>(spec: &ModelSpec, drop: Option<Message>) -> El<'a> {
-    let mut chip = row![model_chip(spec, text_size::LABEL)]
-        .spacing(sp::S8)
-        .align_y(Center);
-    if let Some(drop) = drop {
-        chip = chip.push(
-            button(icon(Icon::Close, icon_size::XS, MUTED))
-                .padding(sp::S4)
-                .style(ghost(false))
-                .on_press(drop),
-        );
-    }
-    container(chip)
+/// One model of the recommended team, in a plain box: it is a summary, not
+/// a choice, so it does not take the chosen look.
+fn team_chip<'a>(spec: &ModelSpec) -> El<'a> {
+    container(model_chip(spec, text_size::LABEL))
         .padding(sp::BUTTON_SM)
-        .style(panel(CARD, VIOLET.scale_alpha(0.6), radius::MD))
+        .style(panel(CARD, LINE, radius::MD))
         .into()
 }
 
-/// A model picker: the picked models on top, then every model of every tool
-/// in one list, so a mix of companies shows at once. With `many` false there
-/// is always exactly one.
+/// A model picker: every model of every tool in one list, so a mix of
+/// companies shows at once. A picked model is a tinted row with a check
+/// mark. The caller decides whether a second click removes it (workers)
+/// or replaces the single selection (orchestrator and leads).
 fn model_picker<'a>(
     app: &'a App,
-    many: bool,
     picked: Vec<String>,
     // Every model of the team: those not in the catalog were typed in an
     // older version, and are listed too.
@@ -7380,18 +7326,6 @@ fn model_picker<'a>(
         .iter()
         .filter_map(|p| ModelSpec::parse(p).map(|spec| (p.clone(), spec)))
         .collect();
-    let mut selected = Row::new().spacing(sp::S8).align_y(Center);
-    selected = selected.push(text("Selected").size(text_size::CAPTION).color(MUTED));
-    if chosen.is_empty() {
-        selected = selected.push(
-            text("Nothing yet. Pick below.")
-                .size(text_size::CAPTION)
-                .color(ORANGE),
-        );
-    }
-    for (stored, spec) in &chosen {
-        selected = selected.push(picked_chip(spec, many.then(|| pick(stored.clone()))));
-    }
 
     let words = app.model_search.trim().to_lowercase();
     let search = row![
@@ -7415,7 +7349,7 @@ fn model_picker<'a>(
     for (key, provider, offers) in CATALOG.iter() {
         let tool = app.tools.iter().find(|t| t.key == *key);
         let usable = tool.is_some_and(|t| t.state.ready());
-        let found: Vec<(ModelSpec, &str, usize, usize)> = listed(*provider, offers, team)
+        let found: Vec<(ModelSpec, &str)> = listed(*provider, offers, team)
             .into_iter()
             .filter(|(spec, ..)| {
                 words.is_empty()
@@ -7445,7 +7379,7 @@ fn model_picker<'a>(
             )
             .padding([sp::S6, sp::S10]),
         );
-        for (spec, about, speed, cost) in found {
+        for (spec, about) in found {
             shown += 1;
             let current = chosen.iter().find(|(_, c)| c.same_model(&spec));
             let on = current.is_some();
@@ -7462,12 +7396,9 @@ fn model_picker<'a>(
             ]
             .spacing(sp::S10)
             .align_y(Center);
-            if speed > 0 {
-                face = face.push(rating("Speed", speed)).push(rating("Cost", cost));
-            }
             face = face.push(
                 container(if on {
-                    icon(Icon::CheckCircle, icon_size::MD, VIOLET)
+                    icon(Icon::CheckCircle, icon_size::MD, CHOSEN_INK)
                 } else {
                     Space::new().into()
                 })
@@ -7507,18 +7438,25 @@ fn model_picker<'a>(
             .padding([sp::S10, sp::S10]),
         );
     }
-    column![
-        selected.wrap(),
-        container(column![
-            container(search).padding([sp::S6, sp::S12]),
-            hline(),
-            container(models).padding(sp::S6),
-        ])
-        .width(Fill)
-        .style(panel(BG, LINE, radius::LG))
-    ]
-    .spacing(sp::S10)
-    .into()
+    let mut picker = Column::new().spacing(sp::S10);
+    if chosen.is_empty() {
+        picker = picker.push(
+            text("Nothing picked yet. Pick a model below.")
+                .size(text_size::CAPTION)
+                .color(ORANGE),
+        );
+    }
+    picker
+        .push(
+            container(column![
+                container(search).padding([sp::S6, sp::S12]),
+                hline(),
+                container(models).padding(sp::S6),
+            ])
+            .width(Fill)
+            .style(panel(BG, LINE, radius::LG)),
+        )
+        .into()
 }
 
 /// Use the same copyable fixes here as on the Tools step.
@@ -7540,15 +7478,15 @@ fn team_problems<'a>(app: &'a App, form: &Form) -> Vec<&'a Tool> {
 }
 
 /// What a tool's group lists: the catalog, then the team's other models of
-/// that tool, as (model, what it is good at, speed, cost).
+/// that tool, as (model, what it is good at).
 fn listed(
     provider: Provider,
     offers: &'static [Offer],
     team: &[String],
-) -> Vec<(ModelSpec, &'static str, usize, usize)> {
-    let mut list: Vec<(ModelSpec, &'static str, usize, usize)> = offers
+) -> Vec<(ModelSpec, &'static str)> {
+    let mut list: Vec<(ModelSpec, &'static str)> = offers
         .iter()
-        .filter_map(|o| Some((ModelSpec::parse(o.spec)?, o.about, o.speed, o.cost)))
+        .filter_map(|o| Some((ModelSpec::parse(o.spec)?, o.about)))
         .collect();
     for spec in team.iter().filter_map(|raw| ModelSpec::parse(raw)) {
         if spec.provider == provider && !list.iter().any(|(known, ..)| known.same_model(&spec)) {
@@ -7556,7 +7494,7 @@ fn listed(
                 effort: String::new(),
                 ..spec
             };
-            list.push((plain, "Added by hand earlier", 0, 0));
+            list.push((plain, "Added by hand earlier"));
         }
     }
     list
@@ -7564,11 +7502,7 @@ fn listed(
 
 /// How hard the picked model thinks. "Default" leaves it to the tool.
 fn effort_row<'a>(spec: &ModelSpec, pick: impl Fn(String) -> Message + Copy) -> El<'a> {
-    let mut line = row![text("Effort").size(text_size::CAPTION).color(MUTED)]
-        .spacing(sp::S6)
-        .align_y(Center);
-    for effort in std::iter::once("").chain(EFFORTS) {
-        let on = spec.effort == effort;
+    let options = std::iter::once("").chain(EFFORTS).map(|effort| {
         let name = match effort {
             "" => "Default",
             "low" => "Low",
@@ -7579,13 +7513,14 @@ fn effort_row<'a>(spec: &ModelSpec, pick: impl Fn(String) -> Message + Copy) -> 
             effort: effort.to_owned(),
             ..spec.clone()
         };
-        line = line.push(
-            button(text(name).size(text_size::CAPTION))
-                .padding([sp::S4, sp::S10])
-                .style(ghost(on))
-                .on_press_maybe((!on).then(|| pick(wanted.label()))),
-        );
-    }
+        (name.to_owned(), spec.effort == effort, pick(wanted.label()))
+    });
+    let line = row![
+        text("Effort").size(text_size::CAPTION).color(MUTED),
+        segmented(options, true),
+    ]
+    .spacing(sp::S8)
+    .align_y(Center);
     container(line)
         .padding(Padding {
             top: sp::S2,
@@ -7608,16 +7543,12 @@ fn reviewer_chips<'a>(project: &Project) -> El<'a> {
     if let Some(n) = now.filter(|n| !project.worker_specs.iter().any(|w| w.same_model(n))) {
         chips.push((chip_label(n), n.label(), true));
     }
-    let mut line = Row::new().spacing(sp::S6).align_y(Center);
-    for (name, value, on) in chips {
-        line = line.push(
-            button(text(name).size(text_size::CAPTION))
-                .padding(sp::BUTTON_SM)
-                .style(ghost(on))
-                .on_press_maybe((!on).then(|| Message::ReviewerModel(value))),
-        );
-    }
-    line.wrap().into()
+    segmented(
+        chips
+            .into_iter()
+            .map(|(name, value, on)| (name, on, Message::ReviewerModel(value))),
+        true,
+    )
 }
 
 /// The four numbered steps at the top of the setup.
@@ -7896,7 +7827,6 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     .collect();
                 let chiefs = model_picker(
                     app,
-                    false,
                     vec![form.chief.trim().to_owned()],
                     &team,
                     Message::FormChief,
@@ -7904,7 +7834,6 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 let picked: Vec<&str> = form.workers.split(',').map(str::trim).collect();
                 let workers = model_picker(
                     app,
-                    true,
                     picked.iter().map(|s| s.to_string()).collect(),
                     &team,
                     Message::FormToggleWorker,
@@ -7923,7 +7852,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             } else {
                 let mut chief = Row::new().spacing(sp::S8).align_y(Center);
                 if let Some(spec) = ModelSpec::parse(form.chief.trim()) {
-                    chief = chief.push(picked_chip(&spec, None));
+                    chief = chief.push(team_chip(&spec));
                 }
                 let mut workers = Row::new().spacing(sp::S8).align_y(Center);
                 for spec in form
@@ -7931,7 +7860,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     .split(',')
                     .filter_map(|w| ModelSpec::parse(w.trim()))
                 {
-                    workers = workers.push(picked_chip(&spec, None));
+                    workers = workers.push(team_chip(&spec));
                 }
                 content = content.push(
                     container(
@@ -8013,13 +7942,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     )
                     .width(Fill)
                     .padding([sp::S10, sp::S12])
-                    .style(move |theme, status| {
-                        if chosen {
-                            soft(VIOLET)(theme, status)
-                        } else {
-                            ghost(true)(theme, status)
-                        }
-                    })
+                    .style(nav(chosen))
                     .on_press(Message::FormFirst(idea.to_owned())),
                 );
             }

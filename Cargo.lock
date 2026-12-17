@@ -3681,6 +3681,7 @@ dependencies = [
  "libc",
  "lru",
  "png 0.18.1",
+ "proc-macro2",
  "raw-window-handle",
  "rfd",
  "serde",
