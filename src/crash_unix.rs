@@ -92,17 +92,25 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, _: *mut c_void) 
     };
     let previous = PREVIOUS[at].load(Ordering::Acquire);
     // Let the kernel dispatch the previous handler with its own mask,
-    // flags and ABI. A hardware fault repeats at the faulting instruction,
-    // preserving the address Rust needs to recognize stack overflow.
+    // flags and ABI.
     unsafe {
         if previous.is_null() || libc::sigaction(sig, previous, std::ptr::null_mut()) != 0 {
             libc::_exit(128 + sig);
         }
-        // kill/raise do not repeat. User-originated codes are nonpositive
-        // on Linux and start at 0x10001 on Darwin. Queue the signal for
-        // delivery when this handler returns and unblocks it.
-        if sig == libc::SIGABRT || info.is_null() || !(1..0x10000).contains(&(*info).si_code) {
-            libc::raise(sig);
+        // Only retry a memory fault for an installed handler such as
+        // Rust's stack overflow handler, which needs the fault address.
+        if matches!(sig, libc::SIGSEGV | libc::SIGBUS)
+            && (*previous).sa_sigaction != libc::SIG_DFL
+            && !info.is_null()
+            && (1..0x10000).contains(&(*info).si_code)
+        {
+            return;
+        }
+        // A positive si_code does not imply that an instruction will
+        // fault again. Darwin/arm64 reports ILL_ILLTRP even for raise(SIGILL).
+        // Queue the signal for delivery as soon as this handler returns.
+        if libc::raise(sig) != 0 {
+            libc::_exit(128 + sig);
         }
     }
 }

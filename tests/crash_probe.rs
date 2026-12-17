@@ -113,6 +113,10 @@ fn a_fast_fail_still_leaves_its_exit_code() {
 fn a_fatal_signal_leaves_a_line() {
     let home = crash("access");
     let line = wait_for(&home.join("crash.log"), "signal=");
-    assert!(line.contains(" pid=0x"), "{line}");
+    assert!(
+        line.starts_with(&format!("signal={:02} pid=0x", libc::SIGILL)),
+        "{line}"
+    );
+    assert_eq!(line.lines().count(), 1);
     let _ = std::fs::remove_dir_all(&home);
 }
