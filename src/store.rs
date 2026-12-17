@@ -644,6 +644,29 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    /// #473: the app keeps no window size, so a size in the file (from a
+    /// hand edit or another build) is ignored. The window opens at the
+    /// start size, and the zoom cannot push it past the GPU limit.
+    #[test]
+    fn a_saved_window_height_of_40000_cannot_reach_the_window() {
+        use crate::window_size;
+        let folder = temp_folder("huge-window");
+        let path = folder.join("state.json");
+        let saved = r#"{"projects":[],"current":null,"scale":1e40,
+            "window":{"width":2317,"height":40912},"height":40000}"#;
+        std::fs::write(&path, saved).unwrap();
+
+        let state = load(&path);
+        assert!(bad_copies(&folder).is_empty(), "the file still loads");
+        // The same limits as `App::scale`.
+        let zoom = state.scale.clamp(0.6, 1.6);
+        let opened = window_size::clamp(window_size::START, zoom * 2.0, None);
+        assert_eq!(opened, window_size::START);
+        let tall = window_size::clamp(iced::Size::new(2317.0, 40000.0), zoom * 2.0, None);
+        assert!(tall.height * zoom * 2.0 <= window_size::MAX_SIDE);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn nothing_is_saved_when_the_bad_copy_fails() {
         let folder = temp_folder("no-copy");

@@ -76,6 +76,7 @@ mod update;
 mod usage;
 #[cfg(test)]
 mod volume_tests;
+mod window_size;
 mod words;
 
 use std::collections::{BTreeMap, HashMap};
@@ -514,10 +515,12 @@ fn main() -> iced::Result {
         .theme(App::theme)
         .subscription(App::subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(1480.0, 880.0),
+            size: window_size::START,
             // Closing goes through `Message::Quit`, which stops the agents.
             exit_on_close_request: false,
-            min_size: Some(iced::Size::new(1100.0, 640.0)),
+            min_size: Some(window_size::MIN),
+            // Right at 100%; `window_size::fit` sets it from the real scale.
+            max_size: Some(window_size::largest(1.0)),
             icon: iced::window::icon::from_rgba(ICON.to_vec(), 64, 64).ok(),
             ..iced::window::Settings::default()
         })
@@ -3221,12 +3224,19 @@ impl App {
                     }));
                 }
                 if before < 2 && ticks >= 2 {
-                    // Colour the window's title bar like the app.
+                    // Colour the window's title bar like the app, and keep
+                    // the window small enough for the GPU to draw (#473).
                     tasks.push(
                         iced::window::latest()
-                            .and_then(|id| iced::window::run(id, tint_title_bar))
+                            .and_then(|id| {
+                                iced::window::run(id, |window| {
+                                    tint_title_bar(window);
+                                    window_size::guard(window);
+                                })
+                            })
                             .map(|()| Message::Frame),
                     );
+                    tasks.push(window_size::fit(self.scale()));
                 }
                 let key = Some((
                     self.state.current,
