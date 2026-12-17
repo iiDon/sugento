@@ -440,7 +440,7 @@ pub fn question(agent: &Agent) -> Option<&str> {
     }
 }
 
-fn agent_facts<'a>(project: &'a Project, agent: &'a Agent) -> Facts<'a> {
+fn agent_facts<'a>(project: &'a Project, agent: &'a Agent, now: u64) -> Facts<'a> {
     let boss = project
         .parent_of(agent.id)
         .and_then(|id| project.agent(id))
@@ -469,17 +469,17 @@ fn agent_facts<'a>(project: &'a Project, agent: &'a Agent) -> Facts<'a> {
         kept: !agent.kept.is_empty(),
         lost: agent.resume.lost,
         lost_to_user: agent.resume.lost && agent.resume.escalated >= 2,
-        now: now(),
+        now,
         ..Facts::default()
     }
 }
 
-fn card_facts<'a>(project: &'a Project, card: &'a Card) -> Facts<'a> {
+fn card_facts<'a>(project: &'a Project, card: &'a Card, now: u64) -> Facts<'a> {
     let worker = project.agent(card.worker);
     let mut facts = worker
-        .map(|worker| agent_facts(project, worker))
-        .unwrap_or_else(|| Facts {
-            now: now(),
+        .map(|worker| agent_facts(project, worker, now))
+        .unwrap_or(Facts {
+            now,
             ..Facts::default()
         });
     facts.folder_gone = card.closed;
@@ -503,7 +503,11 @@ pub fn stalled(project: &Project, card: &Card) -> bool {
 }
 
 pub fn of_card(project: &Project, card: &Card) -> State {
-    let state = derive(&card_facts(project, card));
+    of_card_at(project, card, now())
+}
+
+pub fn of_card_at(project: &Project, card: &Card, now: u64) -> State {
+    let state = derive(&card_facts(project, card, now));
     // The app reviews an idle author's PR. A green GitHub snapshot alone
     // must not put it back in Ready while that review is unresolved.
     if matches!(state, State::Done { ready: true })
@@ -539,7 +543,7 @@ pub fn of_agent(project: &Project, agent: &Agent) -> State {
     {
         return of_card(project, card);
     }
-    derive(&agent_facts(project, agent))
+    derive(&agent_facts(project, agent, now()))
 }
 
 /// The status line counts working cards. Questions, waits and problems
@@ -585,7 +589,7 @@ fn of_part(project: &Project, repo: Option<usize>) -> Vec<State> {
             Role::Lead { repo: theirs } => repo.is_none_or(|repo| theirs == repo),
             Role::Chief => repo.is_none(),
         })
-        .map(|a| derive(&agent_facts(project, a)))
+        .map(|a| derive(&agent_facts(project, a, now())))
         .filter(|state| !matches!(state, State::Working { .. }));
     cards.chain(bosses).collect()
 }

@@ -1577,6 +1577,14 @@ impl App {
         {
             demo::status_report(agent);
         }
+        // `--report` shows the progress report in General.
+        if demo
+            && std::env::args().any(|arg| arg == "--report")
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(report) = digest::demo(project)
+        {
+            app.reports.push((project.key, report));
+        }
         // `--ended` shows cards that a lead ended, one for each outcome, on the
         // board without the map and the side panes, so the done column fits.
         if demo && std::env::args().any(|arg| arg == "--ended") {

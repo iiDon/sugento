@@ -2476,6 +2476,7 @@ fn digest_app(since: u64) -> App {
     for card in &mut project.cards {
         card.updated = since - 1;
     }
+    date_questions(project, since - 1);
     let now = since + 100;
     project.cards[0].merged = true;
     project.cards[0].updated = now;
@@ -2483,6 +2484,7 @@ fn digest_app(since: u64) -> App {
     project.cards[1].updated = now;
     let agent = project.agent_mut(worker).unwrap();
     crate::question::ask(agent, 1, "Which amount?", vec![]);
+    agent.transcript.last_mut().unwrap().at = now;
     let pr = |checks_failed| model::PrInfo {
         number: 77,
         branch: "b".to_owned(),
@@ -2507,6 +2509,16 @@ fn digest_app(since: u64) -> App {
     app
 }
 
+fn date_questions(project: &mut model::Project, at: u64) {
+    for agent in &mut project.agents {
+        for entry in &mut agent.transcript {
+            if entry.question.is_some() {
+                entry.at = at;
+            }
+        }
+    }
+}
+
 fn digest_texts(app: &App) -> Vec<String> {
     let key = app.state.projects[0].key;
     app.digests
@@ -2525,6 +2537,7 @@ fn digest_nothing_changed_shows_no_card() {
     for card in &mut app.state.projects[0].cards {
         card.updated = LONG_AGO - 1;
     }
+    date_questions(&mut app.state.projects[0], LONG_AGO - 1);
     app.state.last_active = LONG_AGO;
     app.note_presence();
     assert!(app.digests.is_empty(), "{:?}", app.digests);
@@ -2562,13 +2575,20 @@ fn digest_names_merged_waiting_and_failed_cards() {
             .iter()
             .any(|l| l.starts_with("Merged: ") && l.contains("#77"))
     );
-    assert!(lines.iter().any(|l| l.starts_with("Waiting for you: ")));
     assert!(
-        lines.iter().any(|l| l.contains("check failed")),
+        lines
+            .iter()
+            .any(|l| l.starts_with("Needs you: ") && l.ends_with("Answer in chat")),
         "{lines:?}"
     );
-    // Waiting for the user comes first.
-    assert!(lines[0].starts_with("Waiting for you"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("Stuck: ") && l.contains("check failed")),
+        "{lines:?}"
+    );
+    // What needs the user comes first.
+    assert!(lines[0].starts_with("Needs you"));
     // No agent got anything: it is not a message.
     let project = &app.state.projects[0];
     assert!(project.agents.iter().all(|a| a.inbox.is_empty()));
@@ -2677,7 +2697,7 @@ fn digest_keeps_an_undismissed_one_and_adds_to_it() {
     assert!(
         before
             .iter()
-            .all(|l| after.contains(l) || l.starts_with("Waiting") || l.contains("check failed"))
+            .all(|l| after.contains(l) || l.starts_with("Needs you") || l.contains("check failed"))
     );
 }
 
@@ -4606,6 +4626,8 @@ fn shortcut_pictures() {
 fn progress_report_shows_in_general_and_dismiss_clears_it() {
     let mut app = digest_app(LONG_AGO);
     app.state.projects[0].mode = model::Mode::Autopilot;
+    // Keep just the merge, question and failed check, without unrelated demo problems.
+    app.state.projects[0].cards.truncate(3);
     app.state.projects[0].agents[0].busy = true;
     let key = app.state.projects[0].key;
     // The last report was long ago; the first call only starts counting.
@@ -4624,6 +4646,19 @@ fn progress_report_shows_in_general_and_dismiss_clears_it() {
         app.view(),
     );
     assert!(screen.find("Progress report").is_ok());
+    // Done, stuck and needs-you lines, each kind counted in the header.
+    let key = app.state.projects[0].key;
+    let report = &app.reports.iter().find(|(k, _)| *k == key).unwrap().1;
+    let texts: Vec<&str> = report.lines.iter().map(|l| l.text.as_str()).collect();
+    for start in ["Merged: ", "Stuck: ", "Needs you: "] {
+        assert!(
+            texts.iter().any(|t| t.starts_with(start)),
+            "{start} {texts:?}"
+        );
+    }
+    let summary = report.summary();
+    assert_eq!(summary, "1 needs you \u{b7} 1 stuck \u{b7} 1 done");
+    assert!(screen.find(summary.as_str()).is_ok());
     if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
         let snap = screen.snapshot(&crate::style::theme()).expect("snapshot");
         snap.matches_image(std::path::Path::new(&dir).join("report-general"))
