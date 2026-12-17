@@ -5497,6 +5497,22 @@ fn up_with_words_in_the_box_does_nothing_special() {
     }
 }
 
+/// A box of blank lines (Shift+Enter in an empty box) keeps Up and Down for
+/// its caret: the history is not brought back over them.
+#[test]
+fn up_in_a_box_of_blank_lines_moves_the_caret() {
+    use iced::widget::text_editor::{Action, Edit};
+    let (mut app, chief, _) = retry_app();
+    for _ in 0..2 {
+        let _ = app.update(Message::Edit(Action::Edit(Edit::Enter)));
+    }
+    assert!(app.input.is_empty() && app.editor.line_count() == 3);
+    let agent = app.state.projects[0].agent(chief).unwrap();
+    assert!(crate::ui::chat::recall(&app, agent, true).is_none());
+    let _ = app.update(Message::Recall(true));
+    assert_eq!(app.editor.line_count(), 3);
+}
+
 /// Edit is in the bar of the user's last message only, and a press asks to
 /// put that message back in the box.
 #[test]

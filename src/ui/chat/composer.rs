@@ -27,6 +27,11 @@ use crate::{App, HeldAct, Message};
 /// What Up (`older`) or Down puts in the box of the chat on screen, and the
 /// walk after it. `None` leaves the box alone (see `history::step`).
 pub fn recall(app: &App, agent: &Agent, older: bool) -> Option<(String, Option<Walk>)> {
+    // A box of blank lines is not empty: Up and Down move between its lines.
+    // (`input` drops trailing newlines, so ask the editor.)
+    if app.input.trim().is_empty() && app.editor.line_count() > 1 {
+        return None;
+    }
     let project = app.project()?;
     // The orchestrator has a history for each thread.
     let thread = (agent.role == Role::Chief).then(|| app.open_thread());
