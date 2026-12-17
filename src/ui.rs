@@ -1595,6 +1595,15 @@ fn fade_shift(strip: iced::Rectangle, view: iced::Rectangle, left: bool) -> iced
     }
 }
 
+/// The board's scroll view, which only reports a real scroll: a column
+/// that grows or closes changes its width on every frame (#366).
+fn quiet_board<'a>(app: &App, boards: impl Into<El<'a>>) -> El<'a> {
+    crate::quiet::only(boards, app.board_offset(), |message| match message {
+        Message::BoardScrolled(at) => Some(*at),
+        _ => None,
+    })
+}
+
 /// A soft fade at each side of the view where the board goes on out of sight.
 /// `content` is the whole board inside its scrollable.
 fn edge_fades<'a>(app: &App, content: El<'a>) -> El<'a> {
@@ -2240,7 +2249,7 @@ fn sparks(
     let mut all = Vec::new();
     // New workers land in the first column for work.
     let working = project.column_of(Lane::Working).map_or(0, |c| c.id);
-    for (repo, fly, open) in app.dives() {
+    for (repo, flight) in app.dives() {
         let Some(slot) = slot_of(
             app,
             project,
@@ -2259,12 +2268,11 @@ fn sparks(
             from: iced::Point::new(x, map::LEAD_Y + map::LEAD_R),
             plug: Some(iced::Point::new(x, map::HEIGHT)),
             slot,
-            fly,
-            open,
+            flight,
             color: VIOLET,
         });
     }
-    for (repo, from, to, card, fly, open, how) in app.hops() {
+    for (repo, from, to, card, flight, how) in app.hops() {
         let start = slot_of(
             app,
             project,
@@ -2294,13 +2302,12 @@ fn sparks(
             from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
             plug: None,
             slot,
-            fly,
-            open,
+            flight,
             color: hop_color(project, to, how),
         });
     }
     let mut cheers = Vec::new();
-    for (repo, from, card, t) in app.cheers() {
+    for (repo, from, card, start, end) in app.cheers() {
         if let Some(slot) = slot_of(
             app,
             project,
@@ -2315,7 +2322,8 @@ fn sparks(
             let x = lead_x(project, shown, repo, width, board_width);
             cheers.push(Cheer {
                 slot,
-                t,
+                start,
+                end,
                 lead: iced::Point::new(x, map::LEAD_Y),
             });
         }
@@ -2324,6 +2332,7 @@ fn sparks(
         sparks: all,
         cheers,
         zoom: z(1.0),
+        live: app.live(),
     }
 }
 
@@ -2642,6 +2651,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         })
         .width(Fill)
         .height(Fill);
+        let boards = quiet_board(app, boards);
         let origins: Vec<f32> = (0..shown.len())
             .map(|place| slack_x + PAD + spare + place as f32 * z(board_width + GAP) + z(1.0))
             .collect();
@@ -3033,6 +3043,13 @@ fn board<'a>(
             .on_scroll(move |view| {
                 Message::LaneScrolled(repo, column_id, view.absolute_offset().y / z(1.0))
             });
+        // A card that leaves or opens changes the lane's height on every
+        // frame; only a real scroll is news (#366).
+        let known = app.lane_offset(repo, column_id);
+        let cards = crate::quiet::only(cards, known, |message| match message {
+            Message::LaneScrolled(.., at) => Some(*at),
+            _ => None,
+        });
         let head = head(
             app,
             project,
@@ -3287,7 +3304,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             })
         };
         let mut flying = Vec::new();
-        for (repo, from, to, card, fly, open, how) in app.hops() {
+        for (repo, from, to, card, flight, how) in app.hops() {
             if !repos.contains(&repo) {
                 continue;
             }
@@ -3298,13 +3315,12 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
                 plug: None,
                 slot: end,
-                fly,
-                open,
+                flight,
                 color: hop_color(project, to, how),
             });
         }
         let mut cheers = Vec::new();
-        for (repo, from, card, t) in app.cheers() {
+        for (repo, from, card, start, end) in app.cheers() {
             // A merged card has no celebration here, an ended one has.
             let ended = project
                 .cards
@@ -3313,7 +3329,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             if let Some(slot) = slot(from, card).filter(|_| ended && repos.contains(&repo)) {
                 cheers.push(Cheer {
                     slot,
-                    t,
+                    start,
+                    end,
                     lead: slot.center(),
                 });
             }
@@ -3322,6 +3339,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             sparks: flying,
             cheers,
             zoom: z(1.0),
+            live: app.live(),
         })
         .width(Fill)
         .height(Fill);
@@ -3337,6 +3355,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             ))
             .width(Fill)
             .height(Fill);
+        let boards = quiet_board(app, boards);
         let spans = columns::spans(&shown, &[0.0]);
         columns::around(
             app,

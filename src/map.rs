@@ -3,6 +3,8 @@
 //! When a lead starts a worker, a spark runs down the line, the lead flashes,
 //! and the spark drops onto the board where the new card appears.
 
+use std::time::Instant;
+
 use iced::widget::canvas::{self, Frame, Path, Stroke};
 use iced::{Color, Point, Rectangle, Renderer, Theme, Vector, mouse};
 
@@ -723,6 +725,38 @@ fn bezier(p0: Point, p1: Point, p2: Point, p3: Point, t: f32) -> Point {
     )
 }
 
+/// Seconds a celebration takes from start to end.
+pub const CHEER: f32 = 1.6;
+
+/// Seconds from `start` to `at`; nothing before it starts.
+fn since(start: Instant, at: Instant) -> f32 {
+    at.saturating_duration_since(start).as_secs_f32()
+}
+
+/// When a spark leaves and how long it takes. The canvas works out where
+/// it is when it draws, so a flight needs no rebuild of the board (#366).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flight {
+    /// When the spark leaves.
+    pub start: Instant,
+    /// Seconds it flies.
+    pub fly: f32,
+    /// Seconds the card then takes to open.
+    pub open: f32,
+}
+
+impl Flight {
+    /// How far the spark has flown and how far the card has opened at this
+    /// moment, each from 0 to 1.
+    pub fn at(&self, at: Instant) -> (f32, f32) {
+        let t = since(self.start, at);
+        (
+            (t / self.fly).clamp(0.0, 1.0),
+            ((t - self.fly) / self.open).clamp(0.0, 1.0),
+        )
+    }
+}
+
 /// One spark on its way to a card's place on the board.
 pub struct Spark {
     pub from: Point,
@@ -730,10 +764,7 @@ pub struct Spark {
     pub plug: Option<Point>,
     /// The card's place: its top-left corner and its width.
     pub slot: Rectangle,
-    /// How far the spark has flown (0 to 1).
-    pub fly: f32,
-    /// How far the card has opened (0 to 1).
-    pub open: f32,
+    pub flight: Flight,
     pub color: Color,
 }
 
@@ -741,23 +772,76 @@ pub struct Spark {
 pub struct Cheer {
     /// The card's place.
     pub slot: Rectangle,
-    /// How far the celebration has come (0 to 1).
-    pub t: f32,
+    /// When the celebration started.
+    pub start: Instant,
+    /// Seconds after `start` at which it stops, even if not done.
+    pub end: f32,
     /// The team lead the finished work reports to.
     pub lead: Point,
+}
+
+impl Cheer {
+    /// How far the celebration has come at this moment (0 to 1).
+    pub fn at(&self, at: Instant) -> f32 {
+        let t = since(self.start, at);
+        if t >= self.end {
+            1.0
+        } else {
+            (t / CHEER).min(1.0)
+        }
+    }
 }
 
 /// Lies on top of the map and the boards. Draws the sparks that fly into the
 /// boards and open up into cards, like a unit appearing in a game, and the
 /// celebration when a task is merged.
+///
+/// It reads the clock when it draws and asks for its own frames, about 60 a
+/// second, while something on it moves. So a flying card is drawn again
+/// without a message: the board is not rebuilt or laid out for it.
 pub struct Sparks {
     pub sparks: Vec<Spark>,
     pub cheers: Vec<Cheer>,
     pub zoom: f32,
+    /// False when motion is reduced or the window is hidden: then it asks
+    /// for no frames of its own.
+    pub live: bool,
+}
+
+impl Sparks {
+    /// When the next frame is due, if anything on it still moves: at once
+    /// while something flies, or when the first spark that waits leaves.
+    pub fn next_frame(&self, now: Instant) -> Option<Instant> {
+        let sparks = self.sparks.iter().filter_map(|spark| {
+            let (_, open) = spark.flight.at(now);
+            (open < 1.0).then(|| spark.flight.start.max(now + ambient::GLIDE))
+        });
+        let cheers = self
+            .cheers
+            .iter()
+            .filter(|cheer| cheer.at(now) < 1.0)
+            .map(|_| now + ambient::GLIDE);
+        sparks.chain(cheers).min()
+    }
 }
 
 impl canvas::Program<Message> for Sparks {
     type State = ();
+
+    fn update(
+        &self,
+        _state: &mut (),
+        event: &iced::Event,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        match event {
+            iced::Event::Window(iced::window::Event::RedrawRequested(now)) if self.live => {
+                self.next_frame(*now).map(canvas::Action::request_redraw_at)
+            }
+            _ => None,
+        }
+    }
 
     fn draw(
         &self,
@@ -769,11 +853,13 @@ impl canvas::Program<Message> for Sparks {
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         frame.scale(self.zoom);
+        let now = Instant::now();
         for spark in &self.sparks {
-            draw_spark(&mut frame, spark);
+            let (fly, open) = spark.flight.at(now);
+            draw_spark(&mut frame, spark, fly, open);
         }
         for cheer in &self.cheers {
-            draw_cheer(&mut frame, cheer);
+            draw_cheer(&mut frame, cheer, cheer.at(now));
         }
         vec![frame.into_geometry()]
     }
@@ -834,8 +920,7 @@ fn half_outline(slot: Rectangle, side: f32) -> Vec<Point> {
 /// Task done. A green line runs round the card from the top, a ring and a
 /// check mark draw themselves, and then the finished work rises as a green
 /// spark to its team lead.
-fn draw_cheer(frame: &mut Frame, cheer: &Cheer) {
-    let t = cheer.t;
+fn draw_cheer(frame: &mut Frame, cheer: &Cheer, t: f32) {
     if t <= 0.0 || t >= 1.0 {
         return;
     }
@@ -976,7 +1061,7 @@ fn draw_cheer(frame: &mut Frame, cheer: &Cheer) {
     }
 }
 
-fn draw_spark(frame: &mut Frame, spark: &Spark) {
+fn draw_spark(frame: &mut Frame, spark: &Spark, fly: f32, open: f32) {
     let slot = spark.slot;
     let color = spark.color;
     let bright = mix(color, Color::WHITE, 0.55);
@@ -1007,9 +1092,9 @@ fn draw_spark(frame: &mut Frame, spark: &Spark) {
             ),
         }
     };
-    if spark.fly > 0.0 && spark.open <= 0.0 {
+    if fly > 0.0 && open <= 0.0 {
         // Slow at the start, fast at the end, like something falling.
-        let at = spark.fly * (0.35 + 0.65 * spark.fly);
+        let at = fly * (0.35 + 0.65 * fly);
         for tail in (1..14).rev() {
             let behind = at - tail as f32 * 0.022;
             if behind < 0.0 {
@@ -1027,8 +1112,7 @@ fn draw_spark(frame: &mut Frame, spark: &Spark) {
         frame.fill(&Path::circle(head, 5.5), bright);
         frame.fill(&Path::circle(head, 2.5), Color::WHITE);
     }
-    if spark.open > 0.0 && spark.open < 1.0 {
-        let open = spark.open;
+    if open > 0.0 && open < 1.0 {
         let left = 1.0 - open;
         // First the spark stretches sideways into a bar, then the bar
         // opens downward into the card.
@@ -1085,5 +1169,99 @@ fn draw_spark(frame: &mut Frame, spark: &Spark) {
                 .with_color(color.scale_alpha(0.5 * left * left))
                 .with_width(2.0),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn spark(flight: Flight) -> Spark {
+        Spark {
+            from: Point::ORIGIN,
+            plug: None,
+            slot: Rectangle::new(Point::new(0.0, 100.0), iced::Size::new(200.0, 80.0)),
+            flight,
+            color: VIOLET,
+        }
+    }
+
+    fn after(start: Instant, seconds: f32) -> Instant {
+        start + Duration::from_secs_f32(seconds)
+    }
+
+    #[test]
+    fn a_spark_works_out_where_it_is_when_drawn() {
+        let start = Instant::now();
+        let flight = Flight {
+            start: after(start, 0.3),
+            fly: 0.35,
+            open: 0.5,
+        };
+        // Not gone yet while the card shrinks.
+        assert_eq!(flight.at(start), (0.0, 0.0));
+        let (fly, open) = flight.at(after(start, 0.3 + 0.175));
+        assert!((fly - 0.5).abs() < 0.01 && open == 0.0);
+        let (fly, open) = flight.at(after(start, 0.3 + 0.35 + 0.25));
+        assert!(fly == 1.0 && (open - 0.5).abs() < 0.01);
+        assert_eq!(flight.at(after(start, 2.0)), (1.0, 1.0));
+    }
+
+    #[test]
+    fn sparks_ask_for_frames_only_while_something_moves() {
+        let start = Instant::now();
+        let flight = Flight {
+            start: after(start, 0.3),
+            fly: 0.35,
+            open: 0.5,
+        };
+        let sparks = Sparks {
+            sparks: vec![spark(flight)],
+            cheers: Vec::new(),
+            zoom: 1.0,
+            live: true,
+        };
+        // While the card still shrinks, the next frame is when it leaves.
+        assert_eq!(sparks.next_frame(start), Some(flight.start));
+        // In flight: about 60 frames a second.
+        let flying = after(start, 0.5);
+        assert_eq!(sparks.next_frame(flying), Some(flying + ambient::GLIDE));
+        // Landed and opened: no more frames.
+        assert_eq!(sparks.next_frame(after(start, 1.2)), None);
+        let empty = Sparks {
+            sparks: Vec::new(),
+            cheers: Vec::new(),
+            zoom: 1.0,
+            live: true,
+        };
+        assert_eq!(empty.next_frame(start), None);
+    }
+
+    #[test]
+    fn a_celebration_stops_at_its_end() {
+        let start = Instant::now();
+        let cheer = |end| Cheer {
+            slot: Rectangle::new(Point::ORIGIN, iced::Size::new(200.0, 80.0)),
+            start,
+            end,
+            lead: Point::ORIGIN,
+        };
+        let merged = cheer(CHEER);
+        assert!((merged.at(after(start, 0.8)) - 0.5).abs() < 0.01);
+        assert_eq!(merged.at(after(start, 2.0)), 1.0);
+        // An ended card stops celebrating when it starts to travel.
+        let ended = cheer(1.1);
+        assert!(ended.at(after(start, 1.0)) < 1.0);
+        assert_eq!(ended.at(after(start, 1.15)), 1.0);
+        let sparks = Sparks {
+            sparks: Vec::new(),
+            cheers: vec![ended],
+            zoom: 1.0,
+            live: true,
+        };
+        assert!(sparks.next_frame(after(start, 0.5)).is_some());
+        assert_eq!(sparks.next_frame(after(start, 1.2)), None);
     }
 }

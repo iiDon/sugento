@@ -194,24 +194,43 @@ impl Watch {
         self.started = true;
     }
 
-    /// Is a chip lit right now? Then every frame is drawn.
-    pub fn glowing(&self) -> bool {
-        self.cards
-            .values()
-            .any(|(_, at)| at.is_some_and(|at| at.elapsed() < PULSE))
+    /// When the last chip of this project that is lit right now goes dark.
+    /// Until then the strip asks for about 60 frames a second by itself,
+    /// without rebuilding the board (#366).
+    pub fn glow_ends(&self, place: usize) -> Option<Instant> {
+        let (built, strip) = self.built.as_ref()?;
+        if *built != place {
+            return None;
+        }
+        // Merged cards still count towards Done today but have no chip.
+        let now = Instant::now();
+        strip
+            .chips
+            .iter()
+            .filter_map(|chip| self.lit((place, chip.card)).map(|at| at + PULSE))
+            .filter(|end| *end > now)
+            .max()
     }
 
-    /// How strongly the chip is lit: up from 0 to 1 and back, once.
-    fn glow(&self, key: (usize, u64)) -> f32 {
-        let Some(at) = self.cards.get(&key).and_then(|(_, at)| *at) else {
-            return 0.0;
-        };
-        let part = at.elapsed().as_secs_f32() / PULSE.as_secs_f32();
-        if part >= 1.0 {
-            0.0
-        } else {
-            (part * std::f32::consts::PI).sin()
-        }
+    /// When this chip began to light up, if it was ever lit.
+    fn lit(&self, key: (usize, u64)) -> Option<Instant> {
+        self.cards.get(&key).and_then(|(_, at)| *at)
+    }
+}
+
+/// A recent change gets a steady highlight with reduced motion. The
+/// ordinary tick clears it without scheduling any animation frames.
+fn glow(lit: Option<Instant>, live: bool) -> f32 {
+    let Some(at) = lit else {
+        return 0.0;
+    };
+    let part = at.elapsed().as_secs_f32() / PULSE.as_secs_f32();
+    if part >= 1.0 {
+        0.0
+    } else if !live {
+        1.0
+    } else {
+        (part * std::f32::consts::PI).sin()
     }
 }
 
@@ -230,13 +249,16 @@ fn counter<'a>(many: usize, label: &'a str, color: Color) -> El<'a> {
     .into()
 }
 
-fn chip(chip: &Chip, glow: f32) -> El<'_> {
+fn chip(chip: &Chip, lit: Option<Instant>, live: bool) -> El<'_> {
     let color = chip.group.color();
     let id = chip.card;
     let look = button(text(chip.name.as_str()).size(11).font(bold()).color(TEXT))
         .padding([2, 8])
         .on_press(Message::OpenCard(id))
         .style(move |_, status| {
+            // Only colours and the border change, so the glow is worked
+            // out when the chip is drawn, not when the board is built.
+            let glow = glow(lit, live);
             let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let fill = 0.18 + 0.6 * glow + if hover { 0.12 } else { 0.0 };
             button::Style {
@@ -265,14 +287,15 @@ fn chip(chip: &Chip, glow: f32) -> El<'_> {
 pub fn view(app: &App) -> El<'_> {
     let place = app.state.current.unwrap_or_default();
     let all = match &app.strip.built {
-        Some((built, strip)) if *built == place => draw(&app.strip, place, strip),
+        Some((built, strip)) if *built == place => draw(&app.strip, place, strip, app.live()),
         // Another project was just opened: the next tick builds it.
         _ => column![].into(),
     };
     container(all).width(Fill).padding([8, 14]).into()
 }
 
-fn draw<'a>(watch: &'a Watch, place: usize, strip: &'a Strip) -> El<'a> {
+/// Only animated chips need their own frames.
+fn draw<'a>(watch: &'a Watch, place: usize, strip: &'a Strip, live: bool) -> El<'a> {
     let counters = Row::new()
         .push(counter(strip.done_today, "Done today", GREEN))
         .push(counter(strip.running, "Running", BLUE))
@@ -287,14 +310,15 @@ fn draw<'a>(watch: &'a Watch, place: usize, strip: &'a Strip) -> El<'a> {
             strip
                 .chips
                 .iter()
-                .map(|one| chip(one, watch.glow((place, one.card)))),
+                .map(|one| chip(one, watch.lit((place, one.card)), live)),
         )
         .spacing(5)
         .wrap()
         .vertical_spacing(5);
         all = all.push(container(scrollable(chips).width(Fill)).max_height(CHIPS_HIGH));
     }
-    all.into()
+    let ends = watch.glow_ends(place).filter(|_| live);
+    crate::ambient::glide(all, ends)
 }
 
 #[cfg(test)]
@@ -436,7 +460,7 @@ mod tests {
         let mut watch = Watch::default();
         watch.look(&projects, Some(0));
         assert_eq!(watch.cards[&key], (Group::Running, None));
-        assert!(!watch.glowing());
+        assert!(watch.glow_ends(0).is_none());
         // A new step is not a new state.
         projects[0].agent_mut(id).unwrap().activity = "Testing".into();
         watch.look(&projects, Some(0));
@@ -446,10 +470,27 @@ mod tests {
         watch.look(&projects, Some(0));
         let (group, at) = watch.cards[&key];
         assert_eq!(group, Group::InReview);
-        assert!(at.is_some() && watch.glowing());
+        assert!(at.is_some() && watch.glow_ends(0).is_some());
+        assert!(watch.glow_ends(1).is_none());
+        // Lit at once, dark again when its pulse is over.
+        assert_eq!(glow(None, true), 0.0);
+        assert!(glow(Some(Instant::now() - PULSE / 2), true) > 0.9);
+        assert_eq!(glow(Some(Instant::now() - PULSE), true), 0.0);
         // The same state again keeps the time of the change.
         watch.look(&projects, Some(0));
         assert_eq!(watch.cards[&key].1, at);
+        projects[0].cards[0].merged = true;
+        watch.look(&projects, Some(0));
+        assert!(watch.glow_ends(0).is_none());
+    }
+
+    #[test]
+    fn reduced_motion_highlights_a_change_without_pulsing() {
+        let now = Instant::now();
+        assert_eq!(glow(None, false), 0.0);
+        assert_eq!(glow(Some(now), false), 1.0);
+        assert_eq!(glow(Some(now - PULSE / 2), false), 1.0);
+        assert_eq!(glow(Some(now - PULSE), false), 0.0);
     }
 
     #[test]

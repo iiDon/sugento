@@ -43,6 +43,7 @@ mod plan_view;
 mod prompts;
 mod question;
 mod queue;
+mod quiet;
 mod quote;
 mod rename;
 mod resume;
@@ -122,8 +123,8 @@ struct KeptLook {
 /// steps, so every timer that counts ticks keeps its length in seconds.
 const SLOW_STEPS: u64 = 30;
 const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
-/// The time between two frames of a slide or a glow: about 60 a second.
-const GLIDE: Duration = Duration::from_nanos(16_666_667);
+/// The time between two frames of a slide: about 60 a second.
+const GLIDE: Duration = ambient::GLIDE;
 
 /// How many fast steps one tick stands for. Only real motion (flying cards,
 /// sliding panes) needs the fast tick; slow motion asks for its own frames
@@ -1874,13 +1875,14 @@ impl App {
         // While a popup slides in, redraw about 60 times a second so it
         // moves smoothly instead of in steps. Not on every screen frame: a
         // fast monitor gives 240 a second, and each one rebuilds and lays
-        // out the whole board (#358).
+        // out the whole board (#358). A flying card and a lit strip chip
+        // ask for their own frames and need no rebuild (#366).
         let sliding = [self.popup.map(|p| p.1), self.agent_popup.map(|p| p.1)]
             .into_iter()
             .flatten()
             .any(|opened| opened.elapsed() < POPUP + Duration::from_millis(60));
         // A minimised window draws nothing, so it needs no frames either.
-        let frames = if !self.hidden && (sliding || self.sliding() || self.strip.glowing()) {
+        let frames = if !self.hidden && (sliding || self.sliding()) {
             iced::time::every(GLIDE).map(|_| Message::Frame)
         } else {
             Subscription::none()
@@ -2027,6 +2029,11 @@ impl App {
         }
     }
 
+    /// Where the board's scroll view was last seen or sent.
+    pub fn board_offset(&self) -> iced::widget::scrollable::AbsoluteOffset {
+        self.board_at
+    }
+
     /// How far the boards are scrolled sideways.
     pub fn board_x(&self) -> f32 {
         self.board_at.x.min(self.board_max_x.get()).max(0.0)
@@ -2050,16 +2057,20 @@ impl App {
         !self.hidden && !self.state.reduce_motion
     }
 
+    fn clear_flights(&mut self) {
+        self.pulses.clear();
+        self.births.clear();
+        self.ghosts.clear();
+        self.moved.clear();
+    }
+
     /// Discard transient effects when hidden. On return take the current
     /// board as the starting point, including changes since the last tick.
     fn set_hidden(&mut self, hidden: bool) {
         if self.hidden == hidden {
             return;
         }
-        self.pulses.clear();
-        self.births.clear();
-        self.ghosts.clear();
-        self.moved.clear();
+        self.clear_flights();
         self.step_pops.clear();
         self.bars.clear();
         if hidden {
@@ -2325,9 +2336,9 @@ impl App {
             .fold(0.0, f32::max)
     }
 
-    /// New workers on their way to the board: the repo each belongs to, how
-    /// far its spark has flown and how far its card has opened (0 to 1).
-    pub fn dives(&self) -> Vec<(usize, f32, f32)> {
+    /// New workers on their way to the board: the repo each belongs to and
+    /// the flight of its spark. The canvas reads the clock when it draws.
+    pub fn dives(&self) -> Vec<(usize, map::Flight)> {
         let Some(project) = self.project() else {
             return Vec::new();
         };
@@ -2337,12 +2348,13 @@ impl App {
             .filter(|b| Some(b.project) == current)
             .filter_map(|b| {
                 let repo = project.cards.iter().find(|c| c.id == b.card)?.repo;
-                let t = b.at.elapsed().as_secs_f32();
-                Some((
-                    repo,
-                    ((t - DIVE) / (LAND - DIVE)).clamp(0.0, 1.0),
-                    ((t - LAND) / 0.5).clamp(0.0, 1.0),
-                ))
+                // Flies from DIVE to LAND, then the card opens for 0.5 s.
+                let flight = map::Flight {
+                    start: b.at + Duration::from_secs_f32(DIVE),
+                    fly: LAND - DIVE,
+                    open: 0.5,
+                };
+                Some((repo, flight))
             })
             .collect()
     }
@@ -2359,10 +2371,10 @@ impl App {
         current.is_some_and(|project| self.archive_open.contains(&(project, column)))
     }
 
-    /// Cards on their way to another column: repo, from, to, the card, how
-    /// far the spark has flown and how far the card has opened (0 to 1), and
-    /// how it left.
-    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, f32, f32, Left)> {
+    /// Cards on their way to another column: repo, from, to, the card, the
+    /// flight of its spark, and how it left. The canvas reads the clock when
+    /// it draws, so the spark moves without a rebuild.
+    pub fn hops(&self) -> Vec<(usize, u64, u64, u64, map::Flight, Left)> {
         let current = self.state.current;
         self.ghosts
             .iter()
@@ -2374,36 +2386,38 @@ impl App {
                 if matches!(g.how, Left::Shipped | Left::Removed) || t < 0.0 {
                     return None;
                 }
-                Some((
-                    g.repo,
-                    g.column,
-                    g.to?,
-                    g.card,
-                    ((t - SHRINK) / HOP).clamp(0.0, 1.0),
-                    ((t - SHRINK - HOP) / ARRIVE).clamp(0.0, 1.0),
-                    g.how,
-                ))
+                // It flies once the card shrank, then the card opens.
+                let flight = map::Flight {
+                    start: g.at + Duration::from_secs_f32(g.how.hold() + SHRINK),
+                    fly: HOP,
+                    open: ARRIVE,
+                };
+                Some((g.repo, g.column, g.to?, g.card, flight, g.how))
             })
             .collect()
     }
 
     /// Cards that were just merged or ended with success: repo, the column
-    /// they were in, the card and how far the celebration has come (0 to 1).
-    pub fn cheers(&self) -> Vec<(usize, u64, u64, f32)> {
+    /// they were in, the card, when the celebration started and how many
+    /// seconds after that it stops.
+    pub fn cheers(&self) -> Vec<(usize, u64, u64, Instant, f32)> {
         let current = self.state.current;
         self.ghosts
             .iter()
             .filter(|g| Some(g.project) == current)
             .filter_map(|g| {
-                let t = g.at.elapsed().as_secs_f32();
-                let t = match g.how {
-                    Left::Shipped => (t / 1.6).min(1.0),
+                let end = match g.how {
+                    Left::Shipped => map::CHEER,
                     // The same celebration, up to where its spark would
                     // leave: here the card itself travels on.
-                    Left::Ended(Outcome::Success) if t < g.how.hold() => t / 1.6,
+                    Left::Ended(Outcome::Success)
+                        if g.at.elapsed().as_secs_f32() < g.how.hold() =>
+                    {
+                        g.how.hold()
+                    }
                     _ => return None,
                 };
-                Some((g.repo, g.column, g.card, t))
+                Some((g.repo, g.column, g.card, g.at, end))
             })
             .collect()
     }
@@ -2546,6 +2560,7 @@ impl App {
         ];
         /// About this many tasks are on the boards at once.
         const CROWD: usize = 42;
+        let live = self.live();
         let Some(project) = self.state.projects.get_mut(0) else {
             return;
         };
@@ -2588,7 +2603,7 @@ impl App {
         // Messages travel between the orchestrator and the leads.
         if self.ticks.is_multiple_of(20) {
             let repo = roll(project.repos.len());
-            if let Some(lead) = project.lead_of(repo) {
+            if live && let Some(lead) = project.lead_of(repo) {
                 self.pulses.push(Pulse {
                     project: 0,
                     lead: lead.id,
@@ -2790,12 +2805,14 @@ impl App {
                     design: Default::default(),
                     marks: Default::default(),
                 });
-                self.births.push(Birth {
-                    project: 0,
-                    lead: lead.0,
-                    card: card_id,
-                    at: Instant::now(),
-                });
+                if live {
+                    self.births.push(Birth {
+                        project: 0,
+                        lead: lead.0,
+                        card: card_id,
+                        at: Instant::now(),
+                    });
+                }
             }
         }
     }
@@ -2926,6 +2943,8 @@ impl App {
             message,
             Message::Tick
                 | Message::Frame
+                | Message::LaneScrolled(..)
+                | Message::BoardScrolled(_)
                 | Message::Mouse(_)
                 | Message::Ctrl(_)
                 | Message::Wheel(_)
@@ -3375,6 +3394,9 @@ impl App {
             }
             Message::ToggleMotion => {
                 self.state.reduce_motion = !self.state.reduce_motion;
+                if self.state.reduce_motion {
+                    self.clear_flights();
+                }
                 self.save();
                 Task::none()
             }
@@ -6202,7 +6224,7 @@ impl App {
             if let Some(issue) = issue {
                 queue::started(project, repo, issue, card);
             }
-            if !self.state.reduce_motion {
+            if !self.hidden && !self.state.reduce_motion {
                 self.births.push(Birth {
                     project: pi,
                     lead,
