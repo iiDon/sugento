@@ -8,6 +8,8 @@ use crate::{App, Message, SLOW_STEPS, SLOW_TICK, TICK, beat_steps, crossed, demo
 use iced::keyboard::{Key, key::Named};
 use iced_test::Simulator;
 
+mod click_points;
+
 /// Runs `steps` on the current screen as one person would, then gives every
 /// message it made to the app, like the real window does. The drawer is
 /// chosen in `.cargo/config.toml`.
