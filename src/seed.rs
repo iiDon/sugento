@@ -28,8 +28,20 @@
 //!   main checkout and the worker folders. It must be *finished*: no file in it changed in the last
 //!   `QUIET` seconds (a running build keeps writing files), and no file changes
 //!   while it is copied. A copy that sees a change is dropped.
-//! - Plain copy. Links (symlinks, junctions) are never copied. No hard links,
-//!   no shared target folder. Cargo's `incremental` folders are left out.
+//! - Plain copy. Links (symlinks, junctions) are never copied. No shared
+//!   target folder. Cargo's `incremental` folders are left out.
+//! - One exception to the copy: in a cargo `target`, compiled libraries
+//!   (`.rlib`, `.rmeta`) are hard links to the source's files (`shareable`),
+//!   so they take no new disk space. That is safe because nothing writes into
+//!   them after they are made: rustc writes each one to a temporary file in
+//!   the same folder and renames it over the old one (sccache does the same),
+//!   so a rebuild in either folder gets a new file and the other folder keeps
+//!   its own. Everything else is copied: cargo rewrites its fingerprints,
+//!   `.d` files and build script output in place, and the Windows linker
+//!   rewrites `.exe`/`.pdb` in place. Linked, those writes reach the other
+//!   folder: measured in #344, a source folder's `cargo test` said `Fresh`
+//!   and ran the worker's code. When a link cannot be made (another drive,
+//!   too many links), the file is copied.
 //! - Never into a folder that already holds something.
 //! - Skipped with one log line when the disk would be left with less than
 //!   `MARGIN` free, or when it takes longer than `LIMIT`.
@@ -194,6 +206,9 @@ pub struct Env {
     /// Bytes that running copies still plan to write. Copies that share this
     /// share one free-space budget.
     pub budget: Arc<Mutex<u64>>,
+    /// Compiled libraries of a cargo target are hard links, not copies
+    /// (`shareable`). Off only to measure the plain copy.
+    pub hard_links: bool,
 }
 
 /// The budget every real copy of the app shares.
@@ -208,6 +223,7 @@ impl Env {
             quiet: QUIET,
             cancel: Arc::new(AtomicBool::new(false)),
             budget: BUDGET.get_or_init(Default::default).clone(),
+            hard_links: true,
         }
     }
     fn stop(&self) -> Option<Stop> {
@@ -224,7 +240,8 @@ impl Env {
 /// How one folder went. `Skipped` holds the one line to log.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
-    Copied(String, u64),
+    /// The folder's name, its bytes, and how many of them are hard links.
+    Copied(String, u64, u64),
     Skipped(String),
     /// The copy was made, but the worker made the folder first.
     Dropped(String),
@@ -272,6 +289,11 @@ fn unused_cache(root: &Path, dir: &Path) -> bool {
     {
         return false;
     }
+    cargo_target(root)
+}
+
+/// True when `root` is a cargo target folder: it has cargo's `CACHEDIR.TAG`.
+fn cargo_target(root: &Path) -> bool {
     let path = root.join("CACHEDIR.TAG");
     if !std::fs::symlink_metadata(&path)
         .is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() < 4096)
@@ -283,6 +305,20 @@ fn unused_cache(root: &Path, dir: &Path) -> bool {
         lines.next() == Some("Signature: 8a477f597d28d172789f06886806bc55")
             && lines.next() == Some("# This file is a cache directory tag created by cargo.")
     })
+}
+
+/// True for a file of a cargo target that may be a hard link to the source's
+/// file: a compiled library (`.rlib`) or its metadata (`.rmeta`). Rustc never
+/// writes into these, it replaces them (temporary file, then rename; see the
+/// module doc). Only true when `link` is: the source is a cargo target.
+fn shareable(name: &std::ffi::OsStr, link: bool) -> bool {
+    let name = name.to_string_lossy();
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let is =
+        |expected: &str| ext == expected || (cfg!(windows) && ext.eq_ignore_ascii_case(expected));
+    link && (is("rlib") || is("rmeta"))
 }
 
 /// Counts the bytes that will be copied and finds the newest file time.
@@ -380,7 +416,8 @@ fn no_link_below(base: &Path, path: &Path) -> bool {
 /// Copies one folder. Every file keeps its time (cargo compares them).
 /// Links are left out. A file that changes while it is copied (its time or
 /// size differs after the copy) stops the copy: it could be half written but
-/// carry its old time, and cargo would call it Fresh.
+/// carry its old time, and cargo would call it Fresh. With `link`, the
+/// `shareable` files are hard links instead. Returns the linked bytes.
 fn copy_tree(
     root: &Path,
     from: &Path,
@@ -388,7 +425,9 @@ fn copy_tree(
     env: &Env,
     started: SystemTime,
     held: Option<&Reserved>,
-) -> Result<(), Stop> {
+    link: bool,
+) -> Result<u64, Stop> {
+    let mut linked = 0;
     std::fs::create_dir_all(to).map_err(|_| Stop::Busy)?;
     let entries = std::fs::read_dir(from).map_err(|_| Stop::Busy)?;
     for entry in entries.flatten() {
@@ -407,7 +446,7 @@ fn copy_tree(
             if unused_cache(root, &path) {
                 continue;
             }
-            copy_tree(root, &path, &target, env, started, held)?;
+            linked += copy_tree(root, &path, &target, env, started, held, link)?;
         } else if meta.is_file() {
             let time = meta.modified().map_err(|_| Stop::Busy)?;
             if time > started {
@@ -417,7 +456,12 @@ fn copy_tree(
             if !no_link_below(root, &path) {
                 return Err(Stop::Busy);
             }
-            std::fs::copy(&path, &target).map_err(|_| Stop::Busy)?;
+            // A link shares the file, time and all; anything else is copied.
+            let shared =
+                shareable(&entry.file_name(), link) && std::fs::hard_link(&path, &target).is_ok();
+            if !shared {
+                std::fs::copy(&path, &target).map_err(|_| Stop::Busy)?;
+            }
             let after = std::fs::symlink_metadata(&path).map_err(|_| Stop::Busy)?;
             let same = !is_link(&after)
                 && after.len() == meta.len()
@@ -425,6 +469,13 @@ fn copy_tree(
                 && std::fs::metadata(&target).is_ok_and(|m| m.len() == meta.len());
             if !same {
                 return Err(Stop::Busy);
+            }
+            if shared {
+                linked += meta.len();
+                if let Some(held) = held {
+                    held.release(meta.len());
+                }
+                continue;
             }
             // Not every platform's copy keeps the time. A virus scanner may
             // hold the new file for a moment: try a few times.
@@ -448,7 +499,7 @@ fn copy_tree(
             }
         }
     }
-    Ok(())
+    Ok(linked)
 }
 
 /// Start of the name of the temporary folder a copy is made in.
@@ -582,15 +633,19 @@ pub fn seed_one(
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = copy_tree(&source, &source, &tmp, env, started, Some(&reserved));
-    if let Err(stop) = result {
-        remove_tmp(folder, &tmp);
-        return match stop {
-            Stop::Timeout => skip("it took longer than the time limit"),
-            Stop::Cancelled => skip("the worker was stopped"),
-            Stop::Busy => skip("the source changed while it was copied"),
-        };
-    }
+    let link = env.hard_links && cargo_target(&source);
+    let result = copy_tree(&source, &source, &tmp, env, started, Some(&reserved), link);
+    let linked = match result {
+        Ok(linked) => linked,
+        Err(stop) => {
+            remove_tmp(folder, &tmp);
+            return match stop {
+                Stop::Timeout => skip("it took longer than the time limit"),
+                Stop::Cancelled => skip("the worker was stopped"),
+                Stop::Busy => skip("the source changed while it was copied"),
+            };
+        }
+    };
     // Into place only if the folder is still missing, the worker folder is
     // still there and no link was put on the way.
     let free_to_place = env.stop().is_none()
@@ -603,7 +658,7 @@ pub fn seed_one(
             .is_some_and(|up| std::fs::create_dir_all(up).is_ok())
         && std::fs::rename(&tmp, &dest).is_ok();
     if placed {
-        return Outcome::Copied(name, need);
+        return Outcome::Copied(name, need, linked);
     }
     remove_tmp(folder, &tmp);
     if env.stop().is_some() {
@@ -868,8 +923,12 @@ pub fn run_with(
             }
         };
         match seed_one(&places, &folder, worktree, &clean, env) {
-            Outcome::Copied(name, bytes) => {
-                lines.push(format!("seed {name}: done, copied {} MB", bytes >> 20));
+            Outcome::Copied(name, bytes, linked) => {
+                lines.push(format!(
+                    "seed {name}: done, {} MB, of which {} MB hard-linked (no new disk space)",
+                    bytes >> 20,
+                    linked >> 20
+                ));
             }
             Outcome::Skipped(line) | Outcome::Dropped(line) => lines.push(line),
         }

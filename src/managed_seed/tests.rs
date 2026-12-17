@@ -540,6 +540,7 @@ fn a_new_worker_is_seeded_from_the_finished_app_seed_and_never_into_the_seed() {
         quiet: Duration::from_secs(0),
         cancel: std::sync::Arc::new(AtomicBool::new(false)),
         budget: Default::default(),
+        hard_links: true,
     };
     let want = [("target".to_owned(), true)];
     // No finished seed: one line, no copy, no crash.
@@ -1000,6 +1001,7 @@ fn the_app_seed_wins_over_the_main_checkout_and_no_seed_means_no_copy() {
         quiet: Duration::from_secs(0),
         cancel: std::sync::Arc::new(AtomicBool::new(false)),
         budget: Default::default(),
+        hard_links: true,
     };
     let want = [("target".to_owned(), true)];
     // Not finished: one line, and the main checkout is NOT used instead.
