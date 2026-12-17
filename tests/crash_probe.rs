@@ -97,6 +97,35 @@ fn an_access_violation_leaves_a_line_an_exit_code_and_a_dump() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// #491: a `--demo` run holds no folder lock. Its crash must still leave
+/// the line and the dump, and leave the lock owner's `exit.log` alone.
+#[cfg(windows)]
+#[test]
+fn a_run_without_the_lock_still_leaves_a_line_and_a_dump() {
+    let home = crash("copy");
+    let dumps = home.join("crash-dumps");
+    let until = Instant::now() + Duration::from_secs(30);
+    let dump = loop {
+        let found = std::fs::read_dir(&dumps)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| entry.metadata().is_ok_and(|meta| meta.len() > 0));
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(Instant::now() < until, "no dump in {dumps:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(dump.file_name().to_string_lossy().ends_with(".dmp"));
+    let line = std::fs::read_to_string(home.join("crash.log")).unwrap();
+    assert!(line.starts_with("code=0xc0000005"), "{line}");
+    // The watcher writes its exit line just after the app is gone.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!home.join("exit.log").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[cfg(windows)]
 #[test]
 fn a_fast_fail_still_leaves_its_exit_code() {

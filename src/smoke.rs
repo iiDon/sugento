@@ -27,15 +27,16 @@ pub fn run(args: &[String]) -> Option<i32> {
     handler(args)
 }
 
-/// `sugento --crash-probe <access|abort|handover> <folder>`: sets up the crash records
-/// in the given folder, then crashes on purpose (see tests/crash_probe.rs).
+/// `sugento --crash-probe <access|abort|handover|copy> <folder>`: sets up the crash
+/// records in the given folder, then crashes on purpose (see tests/crash_probe.rs).
 /// On Windows `abort` is a fast fail, which no handler in the app sees.
+/// `copy` is `access` in a run without the folder lock, like `--demo`.
 fn crash_probe(args: &[String]) -> Option<i32> {
     let at = args.iter().position(|a| a == "--crash-probe")?;
     let (Some(kind), Some(home)) = (args.get(at + 1), args.get(at + 2)) else {
         return Some(2);
     };
-    if !matches!(kind.as_str(), "access" | "abort" | "handover") {
+    if !matches!(kind.as_str(), "access" | "abort" | "handover" | "copy") {
         return Some(2);
     }
     crate::store::use_explicit_test_folder(std::path::Path::new(home));
@@ -44,7 +45,7 @@ fn crash_probe(args: &[String]) -> Option<i32> {
         use windows_sys::Win32::System::Diagnostics::Debug::{
             GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode,
         };
-        crate::crash::install();
+        crate::crash::install(kind != "copy");
         // These deliberate faults test our filter and watcher. Do not
         // wait for a system crash dialog or ask WER to collect a test dump.
         unsafe {
@@ -72,7 +73,7 @@ fn crash_probe(args: &[String]) -> Option<i32> {
         // Ask the OS to deliver a fault instead of dereferencing an invalid
         // Rust pointer (undefined even with write_volatile).
         #[cfg(windows)]
-        "access" => unsafe {
+        "access" | "copy" => unsafe {
             windows_sys::Win32::System::Diagnostics::Debug::RaiseException(
                 0xC0000005,
                 1,

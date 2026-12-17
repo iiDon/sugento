@@ -497,10 +497,10 @@ fn main() -> iced::Result {
         Some(Ok(taken)) => taken.lock(),
         None => None,
     };
+    // Also without the lock (`--demo`, a second copy): such a crash left
+    // no line and no dump at all (#491).
     #[cfg(windows)]
-    if _lock.is_some() {
-        crash::install();
-    }
+    crash::install(_lock.is_some());
     #[cfg(unix)]
     if _lock.is_some() {
         crash_unix::install();
@@ -571,9 +571,9 @@ fn main() -> iced::Result {
                 iced::Error::GraphicsCreationFailed(_) => "event loop failed: graphics creation",
             }),
         }
-        #[cfg(windows)]
-        crash::stop_watcher();
     }
+    #[cfg(windows)]
+    crash::stop_watcher();
     result
 }
 
