@@ -893,6 +893,19 @@ pub fn big() -> bool {
     *BIG.get_or_init(|| std::env::args().any(|arg| arg == "--big"))
 }
 
+/// Why the arguments may not start the app, if `--big` or `--bench` is used
+/// without `--demo` (they would touch real data), or `--bench` without `--big`.
+pub fn speed_flags_problem(args: &[String]) -> Option<String> {
+    let has = |flag: &str| args.iter().skip(1).any(|arg| arg == flag);
+    if (has("--big") || has("--bench")) && !has("--demo") {
+        return Some("--big and --bench only work with --demo; not starting.".to_owned());
+    }
+    if has("--bench") && !has("--big") {
+        return Some("--bench needs --demo --big; not starting.".to_owned());
+    }
+    None
+}
+
 /// Grows the demo state to the size `big` describes. Each agent's chat is
 /// as full as the app keeps one (see `Agent::push`).
 pub fn make_big(state: &mut State) {

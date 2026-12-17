@@ -511,6 +511,12 @@ fn main() -> iced::Result {
     if let Some(code) = crash::watcher() {
         std::process::exit(code);
     }
+    // The speed tools only make sense on the demo data: refuse to start
+    // before anything real (data folder, lock, agents) is touched.
+    if let Some(problem) = demo::speed_flags_problem(&std::env::args().collect::<Vec<_>>()) {
+        eprintln!("{problem}");
+        std::process::exit(2);
+    }
     fix_path();
     perf::mark("PATH fixed");
     // Reads the user's git settings in the background, so no UI-thread call
@@ -7243,6 +7249,10 @@ impl App {
     /// `SUGENTO_PERF=1`: it waits, does one thing and prints what it cost.
     fn bench(&mut self, step: u32) -> Task<Message> {
         use iced::widget::text_editor::{Action, Edit};
+        // Never run the script on real data (it opens chats and types keys).
+        if !self.demo {
+            return iced::exit();
+        }
         let wait = |ms: u64, next: u32| {
             Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |()| {
                 Message::Bench(next)
@@ -11076,6 +11086,22 @@ fn worker_branch(
 pub(crate) mod tests {
     use super::*;
 
+    /// `--big` and `--bench` never start without `--demo`.
+    #[test]
+    fn the_speed_flags_refuse_to_run_on_real_data() {
+        let check = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            demo::speed_flags_problem(&args)
+        };
+        assert!(check(&["sugento"]).is_none());
+        assert!(check(&["sugento", "--demo"]).is_none());
+        assert!(check(&["sugento", "--demo", "--big", "--bench"]).is_none());
+        assert!(check(&["sugento", "--big"]).is_some());
+        assert!(check(&["sugento", "--bench"]).is_some());
+        assert!(check(&["sugento", "--big", "--bench"]).is_some());
+        assert!(check(&["sugento", "--demo", "--bench"]).is_some());
+    }
+
     /// The registry is read in place, and finds the same `Path` that
     /// `reg query` prints. A key that is not there gives nothing.
     #[cfg(windows)]
@@ -11091,7 +11117,11 @@ pub(crate) mod tests {
             .unwrap();
         let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
         let printed = printed.lines().find_map(|l| l.split_once("_SZ")).unwrap().1;
-        assert_eq!(read.trim(), printed.trim());
+        // `reg query` garbles non-English folder names (the bug this fixes),
+        // so only compare when it printed plain text.
+        if printed.is_ascii() {
+            assert_eq!(read.trim(), printed.trim());
+        }
         assert_eq!(
             registry_path(HKEY_CURRENT_USER, r"Software\Sugento\NoSuchKey"),
             None
