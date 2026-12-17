@@ -228,6 +228,13 @@ fn searched(app: &App, project: &Project, agent: &Agent, thread: Option<Thread>)
             if entry.who == Who::Tool || entry.moved_to.is_some() {
                 return None;
             }
+            // An answer set aside by Retry is folded on its own row.
+            let fold = match *item {
+                Item::Entry(_) if entry.replaced => {
+                    fold.or(Some(entry.id as usize | chatlog::EARLIER))
+                }
+                _ => fold,
+            };
             let (plain, words) = words_of(entry);
             // Only answers and mail are shown cut (see `message::view`).
             let cuts = !plain
