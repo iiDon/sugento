@@ -4194,9 +4194,14 @@ fn check_composer_focus(action: &str) {
         "enter" => keys.key(Named::Enter),
         "queue" => keys.ctrl_key(Named::Enter),
         "send" => {
-            // Activate the actual button from its keyboard focus stop.
-            keys.tab(true);
+            // Send follows the editor. Shift+Tab from the first stop leaves
+            // both unfocused, which used to trigger the editor anyway.
+            keys.tab(false);
+            assert_eq!(keys.stops(), (2, Some(1)));
+            keys.command_char("r");
+            assert!(keys.messages.is_empty());
             keys.key(Named::Enter);
+            assert!(matches!(keys.messages.as_slice(), [Message::Send]));
         }
         _ => {}
     }
