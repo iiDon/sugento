@@ -5933,6 +5933,10 @@ fn stream_events_show_the_live_line_and_move_the_card() {
     app.panes = [1.0, 0.0];
     let title = "Show balance in the header";
     let turn = live_worker(&mut app, title);
+    let thinking = |app: &mut App| {
+        let event = crate::runner::RunEvent::Text("Updating the plan.".into());
+        let _ = app.update(Message::Run(0, turn.0, turn.1, event));
+    };
     let shows = |app: &App, words: &str| {
         let size = iced::Size::new(1700.0, 1100.0);
         let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
@@ -5964,6 +5968,19 @@ fn stream_events_show_the_live_line_and_move_the_card() {
     assert!(since.ends_with("s ago"), "{since}");
     assert!(shows(&app, "Running cargo test"));
     assert!(shows(&app, "Testing"));
+    let at = worker(&app).activity_at;
+    assert_eq!(
+        crate::card_design::since(&worker(&app), at + 12).unwrap(),
+        "12s ago"
+    );
+    assert_eq!(
+        crate::card_design::since(&worker(&app), at - 1).unwrap(),
+        "0s ago"
+    );
+    stream_line(&mut app, turn, "Running make private-token");
+    assert_eq!(card_named(&app, title).label, "Running make");
+    assert_eq!(worker(&app).activity, "Running make");
+    assert_eq!(worker(&app).transcript.last().unwrap().text, "Running make");
 
     // The push is work too; opening the pull request moves it to checking.
     stream_line(&mut app, turn, "Running git push -u origin header-balance");
@@ -5972,6 +5989,9 @@ fn stream_events_show_the_live_line_and_move_the_card() {
     stream_line(&mut app, turn, "Running gh pr create --fill");
     assert_eq!(card_named(&app, title).kind, Kind::InReview);
     assert!(shows(&app, "Opening the pull request"));
+    thinking(&mut app);
+    stream_line(&mut app, turn, "Reading messages");
+    assert_eq!(card_named(&app, title).kind, Kind::InReview);
 
     // CI runs: it waits in checking and counts the checks.
     set_pr(&mut app, 2, 0, "");
@@ -5979,9 +5999,14 @@ fn stream_events_show_the_live_line_and_move_the_card() {
     assert_eq!(card_named(&app, title).kind, Kind::InReview);
     assert!(shows(&app, "Waiting for CI 2/3"));
     assert!(shows(&app, "CI 2/3 passed"));
+    stream_line(&mut app, turn, "Editing Header.tsx");
+    thinking(&mut app);
+    assert_eq!(card_named(&app, title).kind, Kind::Working);
 
     // CI failed: the worker fixes it in the working column.
     set_pr(&mut app, 2, 1, "");
+    stream_line(&mut app, turn, "Running gh pr checks 900");
+    assert_eq!(card_named(&app, title).kind, Kind::Working);
     stream_line(&mut app, turn, "Editing Header.tsx");
     assert_eq!(card_named(&app, title).kind, Kind::Working);
     assert!(shows(&app, "Editing Header.tsx"));
@@ -5997,4 +6022,21 @@ fn stream_events_show_the_live_line_and_move_the_card() {
     let _ = app.update(Message::Run(0, turn.0, turn.1, end));
     assert!(worker(&app).activity.is_empty());
     assert_eq!(crate::card_design::since(&worker(&app), now), None);
+}
+
+#[test]
+fn the_header_counts_working_cards_in_their_visible_columns() {
+    let mut app = live_board();
+    let project = &mut app.state.projects[0];
+    project.cards.retain(|c| {
+        matches!(
+            c.title.as_str(),
+            "Show balance in the header" | "Scan gift card QR code" | "Checkout accepts gift cards"
+        )
+    });
+    let summary = crate::status::summary(&crate::status::of_project(project));
+    assert!(
+        summary.starts_with("1 working · 2 waiting for review"),
+        "{summary}"
+    );
 }

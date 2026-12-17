@@ -487,7 +487,33 @@ pub fn stalled(project: &Project, card: &Card) -> bool {
 }
 
 pub fn of_card(project: &Project, card: &Card) -> State {
-    derive(&card_facts(project, card))
+    let state = derive(&card_facts(project, card));
+    // The app reviews an idle author's PR. A green GitHub snapshot alone
+    // must not put it back in Ready while that review is unresolved.
+    if matches!(state, State::Done { ready: true })
+        && let Some(pr) = card.pr.as_ref().filter(|pr| pr.state == "OPEN")
+    {
+        let review = &card.review;
+        let current = review.pr == pr.number;
+        if current && review.running {
+            return State::WaitingForReview;
+        }
+        if current
+            && matches!(
+                review.verdict,
+                crate::review::Verdict::Findings | crate::review::Verdict::Failed
+            )
+        {
+            return State::Failed(review.word().to_owned());
+        }
+        // A repository without CI can still complete its own review.
+        if pr.checks_total == 0
+            && !(current && review.checks == 0 && review.verdict == crate::review::Verdict::Clean)
+        {
+            return State::WaitingForReview;
+        }
+    }
+    state
 }
 
 /// A worker's state is its card's state.
@@ -500,8 +526,8 @@ pub fn of_agent(project: &Project, agent: &Agent) -> State {
     derive(&agent_facts(project, agent))
 }
 
-/// The states shown in the status line: every open card, and the
-/// orchestrator and leads that are doing or asking something.
+/// The status line counts working cards. Questions, waits and problems
+/// from the orchestrator and leads still belong in the summary.
 pub fn of_project(project: &Project) -> Vec<State> {
     of_part(project, None)
 }
@@ -521,7 +547,20 @@ fn of_part(project: &Project, repo: Option<usize>) -> Vec<State> {
         .cards
         .iter()
         .filter(|c| !c.is_over() && repo.is_none_or(|repo| c.repo == repo))
-        .map(|c| of_card(project, c));
+        .map(|c| {
+            let state = of_card(project, c);
+            // Count a busy worker once, where its card is actually shown.
+            // A lead may have selected a different column for this stage.
+            if matches!(state, State::Working { .. }) {
+                let kind = project.column_for(c).map_or(c.kind, |column| column.kind);
+                match kind {
+                    Kind::InReview => return State::WaitingForReview,
+                    Kind::Ready => return State::Done { ready: true },
+                    _ => {}
+                }
+            }
+            state
+        });
     let bosses = project
         .agents
         .iter()
@@ -530,7 +569,8 @@ fn of_part(project: &Project, repo: Option<usize>) -> Vec<State> {
             Role::Lead { repo: theirs } => repo.is_none_or(|repo| theirs == repo),
             Role::Chief => repo.is_none(),
         })
-        .map(|a| derive(&agent_facts(project, a)));
+        .map(|a| derive(&agent_facts(project, a)))
+        .filter(|state| !matches!(state, State::Working { .. }));
     cards.chain(bosses).collect()
 }
 
@@ -1470,6 +1510,39 @@ mod tests {
         card.marks.ended = None;
         card.marks.placed = None;
         index
+    }
+
+    #[test]
+    fn the_app_review_and_findings_keep_an_idle_card_out_of_ready() {
+        use crate::review::Verdict;
+        let mut project = crate::demo::state().projects.remove(0);
+        let index = open_card(&mut project);
+        let worker = project.cards[index].worker;
+        let agent = project.agent_mut(worker).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let card = &mut project.cards[index];
+        card.pr = Some(pr(|_| {}));
+        card.review.pr = 1;
+        card.review.running = true;
+        project.refresh_cards();
+        assert_eq!(project.cards[index].kind, Kind::InReview);
+        project.cards[index].review.running = false;
+        project.cards[index].review.verdict = Verdict::Findings;
+        project.refresh_cards();
+        assert_eq!(project.cards[index].kind, Kind::Working);
+        project.cards[index].review = Default::default();
+        project.cards[index].pr = Some(pr(|p| {
+            p.checks_total = 0;
+            p.checks_passed = 0;
+        }));
+        project.refresh_cards();
+        assert_eq!(project.cards[index].kind, Kind::InReview);
+        project.cards[index].review.pr = 1;
+        project.cards[index].review.verdict = Verdict::Clean;
+        project.refresh_cards();
+        assert_eq!(project.cards[index].kind, Kind::Ready);
     }
 
     // #369: a problem an agent can fix stays in its working or review column,
