@@ -2736,22 +2736,58 @@ fn group<'a>(content: impl Into<El<'a>>) -> El<'a> {
         .into()
 }
 
+/// A pick list measures its longest option. Keep the toolbar usable for
+/// long names, and keep even identical labels tied to the right repo.
+#[derive(Clone, PartialEq)]
+struct RepoChoice {
+    repo: Option<usize>,
+    label: String,
+}
+
+impl std::fmt::Display for RepoChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+fn repo_choices(project: &Project) -> Vec<RepoChoice> {
+    let all = all_repos(project);
+    let mut choices = vec![RepoChoice {
+        repo: None,
+        label: all.to_owned(),
+    }];
+    let mut names = std::collections::HashSet::from([all]);
+    let number = project
+        .repos
+        .iter()
+        .any(|repo| !names.insert(repo.name.as_str()));
+    for (at, repo) in project.repos.iter().enumerate() {
+        let short = cut_cells(&repo.name, 14);
+        let label = if number || short != repo.name {
+            format!("{} ? {}", at + 1, cut_cells(&repo.name, 11))
+        } else {
+            short.into_owned()
+        };
+        choices.push(RepoChoice {
+            repo: Some(at),
+            label,
+        });
+    }
+    choices
+}
+
 /// "All repos" or one repo, as a dropdown: for a bar too narrow for the
 /// repo buttons side by side.
 fn repo_menu<'a>(app: &'a App, project: &'a Project) -> El<'a> {
-    let all = all_repos(project);
-    let mut options = vec![all.to_owned()];
-    options.extend(project.repos.iter().map(|repo| repo.name.clone()));
-    let picked = app
-        .focus
-        .and_then(|at| project.repos.get(at))
-        .map_or_else(|| all.to_owned(), |repo| repo.name.clone());
-    let names = options.clone();
-    tip(
-        iced::widget::pick_list(options, Some(picked), move |choice: String| {
-            // The first choice is every repo, the rest one each.
-            let at = names.iter().position(|name| *name == choice);
-            Message::Focus(at.and_then(|at| at.checked_sub(1)))
+    let options = repo_choices(project);
+    let picked = options
+        .iter()
+        .find(|item| item.repo == app.focus)
+        .unwrap_or(&options[0])
+        .clone();
+    tip_at(
+        iced::widget::pick_list(options, Some(picked), |choice: RepoChoice| {
+            Message::Focus(choice.repo)
         })
         .text_size(text_size::LABEL)
         .padding([sp::S6, sp::S12])
@@ -2780,7 +2816,9 @@ fn repo_menu<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             selected_background: VIOLET.scale_alpha(0.24).into(),
             shadow: crate::style::SHADOW_CARD,
         }),
+        // A tooltip below the button would cover the first menu item.
         words::PICK_REPOS,
+        iced::widget::tooltip::Position::Right,
     )
 }
 
@@ -7809,6 +7847,22 @@ mod tests {
         }
         assert_eq!(app.selected, Some(lead.id));
         assert!(app.state.chat_open);
+    }
+
+    #[test]
+    fn the_repo_dropdown_keeps_long_and_duplicate_names_distinct() {
+        let mut state = crate::demo::state();
+        let project = &mut state.projects[0];
+        project.repos[0].name = words::ALL_REPOS.to_owned();
+        project.repos[1].name = "long-repository-name".repeat(10);
+        project.repos[2].name = project.repos[1].name.clone();
+        let choices = repo_choices(project);
+        assert_eq!(choices[0].repo, None);
+        for (at, choice) in choices[1..].iter().enumerate() {
+            assert_eq!(choice.repo, Some(at));
+            assert!(choice.label.chars().count() <= 15);
+            assert_ne!(choice.label, choices[at].label);
+        }
     }
 
     #[test]
