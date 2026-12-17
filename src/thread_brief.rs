@@ -49,7 +49,7 @@ pub struct Told {
 /// Writes one decision line for the other threads to know. The same line is
 /// not written twice in a row.
 pub fn decide(project: &mut Project, card: u64, what: &str) {
-    let _ = record(project, Some(card), what, false);
+    let _ = record(project, Some(card), what, false, false);
 }
 
 /// One line on one row, cut to `chars`.
@@ -64,8 +64,20 @@ pub(crate) fn one_line(text: &str, chars: usize) -> String {
 /// The orchestrator's `note_decision`: one line every thread is told once,
 /// after the card's title when it is about a card. The newest
 /// `KEEP_DECISIONS` are kept.
+#[cfg(test)]
 pub fn note(project: &mut Project, card: Option<u64>, what: &str) -> Result<(), String> {
-    record(project, card, what, true)
+    note_from(project, card, what, false)
+}
+
+/// `note`, from a turn that answers a message `again` (Retry): a line that
+/// is already there is not written, so no thread hears it twice.
+pub fn note_from(
+    project: &mut Project,
+    card: Option<u64>,
+    what: &str,
+    again: bool,
+) -> Result<(), String> {
+    record(project, card, what, true, again)
 }
 
 fn record(
@@ -73,6 +85,7 @@ fn record(
     card: Option<u64>,
     what: &str,
     from_chat: bool,
+    again: bool,
 ) -> Result<(), String> {
     let what = crate::card_design::clean(what);
     if what.is_empty() {
@@ -99,7 +112,12 @@ fn record(
     {
         return Err("The user changed that decision during this turn. Their edit stands.".into());
     }
-    if project.decisions.last() != Some(&line) {
+    let known = if again {
+        project.decisions.contains(&line)
+    } else {
+        project.decisions.last() == Some(&line)
+    };
+    if !known {
         push(project, line);
     }
     Ok(())
@@ -595,6 +613,10 @@ fn pending(chief: &Agent) -> impl Iterator<Item = &String> {
 /// Everything else, system notes included, is General's.
 pub fn thread_of(project: &Project, chief: &crate::model::Agent, text: &str) -> Thread {
     if let Some(thread) = crate::resume::continue_thread(text) {
+        return project.home(thread);
+    }
+    // What a Retry tells goes with the message it sends again.
+    if let Some(thread) = crate::retry::note_thread(text) {
         return project.home(thread);
     }
     const WROTE: &str = "[from system] The user wrote this in the thread of card #";

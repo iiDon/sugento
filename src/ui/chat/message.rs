@@ -381,6 +381,92 @@ pub struct Look<'a, 'p> {
     pub toggle: Message,
     /// The user's messages offer "Move to card...": the orchestrator's chat.
     pub movable: bool,
+    /// Retry on the agent's last answer.
+    pub retry: Retry,
+    /// Set on an answer a retry set aside: whether it is open, and what
+    /// opens or folds it.
+    pub earlier: Option<(bool, Message)>,
+}
+
+/// Retry on an answer (#34).
+#[derive(Clone, Debug)]
+pub enum Retry {
+    /// Not the last answer: no button.
+    None,
+    /// What a press sends.
+    Ready(Message),
+    /// The agent is at work: the button is off and says why.
+    Busy,
+}
+
+/// The Retry button of the action bar.
+fn retry_button<'a>(retry: &Retry) -> Option<El<'a>> {
+    let face = || {
+        row![
+            icon(Icon::Refresh, icon_size::XS, MUTED),
+            text(words::RETRY_ANSWER)
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        ]
+        .spacing(sp::S4)
+        .align_y(Center)
+    };
+    let make = |press: Option<Message>| {
+        button(face())
+            .padding(sp::CHIP)
+            .style(ghost(false))
+            .on_press_maybe(press)
+    };
+    match retry {
+        Retry::None => None,
+        Retry::Ready(press) => Some(make(Some(press.clone())).into()),
+        Retry::Busy => Some(tip(make(None), words::RETRY_BUSY)),
+    }
+}
+
+/// The folded row of an answer a retry set aside: "Earlier answer" and its
+/// first words. A click opens it.
+fn earlier<'a>(words: &str, open: bool, toggle: Message) -> El<'a> {
+    let arrow = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let head = button(
+        row![
+            icon(arrow, icon_size::SM, MUTED),
+            text(words::EARLIER_ANSWER)
+                .size(text_size::CAPTION)
+                .font(semibold())
+                .color(MUTED),
+            container(
+                text(excerpt(words))
+                    .size(text_size::CAPTION)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None)
+                    .shaping(text::Shaping::Advanced),
+            )
+            .width(Fill)
+            .clip(true),
+        ]
+        .spacing(sp::S8)
+        .align_y(Center),
+    )
+    .width(Fill)
+    .padding([sp::S6, sp::S10])
+    .style(ghost(true))
+    .on_press(toggle);
+    container(head).max_width(WIDEST).into()
+}
+
+/// Shows a message's action bar at all times, for screenshots: the demo's
+/// `--retry` (hover cannot be faked there).
+fn pinned() -> bool {
+    static PINNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PINNED.get_or_init(|| {
+        let has = |flag: &str| std::env::args().any(|arg| arg == flag);
+        has("--demo") && has("--retry")
+    })
 }
 
 /// The small button that starts moving a message to a card's thread.
@@ -415,10 +501,19 @@ pub fn continued<'a>(entry: &crate::model::Entry) -> El<'a> {
 
 /// A message between the user and an agent, or between agents. `mine` is set
 /// for what the chat's agent said.
-pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
+pub fn view<'a>(mut look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     let Some(entry) = said.entry else {
         return Space::new().into();
     };
+    // An answer set aside by a retry: one quiet row, the whole answer under
+    // it when opened.
+    if let Some((open, toggle)) = look.earlier.take() {
+        let head = earlier(&entry.text, open, toggle);
+        if !open {
+            return head;
+        }
+        return column![head, view(look, said, mine)].spacing(sp::S6).into();
+    }
     let from_user = entry.who == Who::User && said.sender == Party::User;
     // The agent gets "Attached image: path" lines; the user sees thumbnails.
     let (words, pictures) = if from_user {
@@ -498,8 +593,14 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     let Frame::Card { mine } = card else {
         // The agent's own replies lie on the chat itself.
         let answer = all.max_width(WIDEST).width(Fill);
-        let when = after_copy(bar_time(look.stacked, said.at));
-        return with_actions(answer, words, picked, when, side);
+        let retry = retry_button(&look.retry);
+        let pin = retry.is_some() && pinned();
+        // Retry first (a button), then the time of a stacked message.
+        let more = after_copy(retry.into_iter().chain(bar_time(look.stacked, said.at)));
+        if pin {
+            return hover::pinned(answer, actions_bar(words, picked, more), side);
+        }
+        return with_actions(answer, words, picked, more, side);
     };
     // Mail is a compact card, tinted and set to the side it came from.
     let tint = if mine { GREEN } else { BLUE };

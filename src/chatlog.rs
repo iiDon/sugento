@@ -12,6 +12,8 @@ const FIRST: usize = 30;
 pub const TURN: usize = 1 << 20;
 /// Set in the key of a long reply the user opened.
 pub const MORE: usize = 1 << 21;
+/// Set in the key of an earlier (replaced) answer the user opened.
+pub const EARLIER: usize = 1 << 22;
 
 /// What a message's Copy button puts on the clipboard: all of its words,
 /// folded or not.
@@ -173,6 +175,7 @@ mod tests {
             reply_to: None,
             thread: Default::default(),
             moved_to: None,
+            replaced: false,
         }
     }
 

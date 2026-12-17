@@ -51,6 +51,7 @@ mod quiet;
 mod quote;
 mod rename;
 mod resume;
+mod retry;
 mod review;
 mod roles;
 mod route;
@@ -941,6 +942,9 @@ pub enum Message {
     Choose(AgentId, u64, usize),
     /// Try again after a failed or unfinished turn.
     Retry(AgentId),
+    /// Retry on the agent's last answer: its user message goes out again and
+    /// the answer, by entry id, is set aside (#34).
+    RetryAnswer(AgentId, u64),
     /// A look at the cards' folders is done.
     Folders(Vec<(PathBuf, status::Seen)>),
     OpenSettings,
@@ -1787,6 +1791,10 @@ impl App {
         // For screenshots of the demo: `--popup` opens a card (`--remove` with
         // its Remove card question), `--solo` one board,
         // `--plan` the Plan page.
+        // `--retry` shows Retry on the orchestrator's last answer (#34).
+        if demo && std::env::args().any(|arg| arg == "--retry") {
+            demo::retried(&mut app.state.projects[0]);
+        }
         // `--ask` opens the chat of a worker with an open question.
         if demo && std::env::args().any(|arg| arg == "--ask") {
             let asking = app.project().and_then(|p| {
@@ -3705,7 +3713,9 @@ impl App {
                     }
                     // `--ended` holds the demo still, then ends its cards after a
                     // moment, so only their way to the done column moves.
-                    if demo::still() || std::env::args().any(|arg| arg == "--archived") {
+                    if demo::still()
+                        || std::env::args().any(|arg| arg == "--archived" || arg == "--retry")
+                    {
                         // Keep empty projects empty and the sample archive intact.
                         // The animated demo removes merged cards after three seconds.
                     } else if !std::env::args().any(|arg| arg == "--ended") {
@@ -5411,6 +5421,7 @@ impl App {
             Message::Answer(id, text) => self.answer(id, &text),
             Message::Choose(id, question, button) => self.choose(id, question, button),
             Message::Retry(id) => self.retry(id),
+            Message::RetryAnswer(id, answer) => self.retry_answer(id, answer),
             Message::Folders(seen) => self.on_folders(seen),
             Message::Stop(id) => {
                 let Some(pi) = self.state.current else {
@@ -6986,6 +6997,39 @@ impl App {
             question::cancel(agent);
         }
         clear_lfs_lines(&mut self.state.projects[pi]);
+    }
+
+    /// Retry on the last answer: the user's message goes out again as a new
+    /// turn, in its thread, and the old answer stays folded. Only while the
+    /// agent is idle, and only for the answer the chat shows last, so a second
+    /// click (or a stale one) starts nothing.
+    fn retry_answer(&mut self, id: AgentId, answer: u64) -> Task<Message> {
+        let Some(pi) = self.state.current else {
+            return Task::none();
+        };
+        let open = self.open_thread();
+        let project = &mut self.state.projects[pi];
+        let Some(agent) = project.agent(id) else {
+            return Task::none();
+        };
+        let in_chief = agent.role == model::Role::Chief;
+        let target = retry::target(project, agent, in_chief.then_some(open))
+            .filter(|target| target.answer == answer && !retry::busy(agent));
+        let Some(target) = target else {
+            return Task::none();
+        };
+        // The orchestrator's message goes out again in the thread on screen.
+        let Some((text, _)) = project
+            .agent_mut(id)
+            .and_then(|agent| retry::take(agent, target))
+        else {
+            return Task::none();
+        };
+        self.chat_rows.show_mine(id);
+        if in_chief {
+            self.tell_card(id, open);
+        }
+        self.answer_in(id, &text, in_chief.then_some(open))
     }
 
     /// Tries again: makes the worker's folder if that failed, otherwise asks
@@ -8654,7 +8698,9 @@ impl App {
                     model::Thread::General => None,
                 });
                 let before = thread_brief::Shared::of(project);
-                thread_brief::note(project, card, &text)?;
+                // A retried answer may note what the earlier one did.
+                let again = project.agent(from).is_some_and(retry::retried_turn);
+                thread_brief::note_from(project, card, &text, again)?;
                 self.knows_own_brief(pi, from, &before);
             }
             Action::SetGoal { text } => {

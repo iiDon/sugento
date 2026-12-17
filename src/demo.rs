@@ -906,6 +906,41 @@ pub fn end_cards(project: &mut Project) {
     }
 }
 
+/// `--retry`: the orchestrator's last answer has Retry in its action bar,
+/// shown as if hovered, and an answer set aside by an earlier Retry is folded
+/// above it as "Earlier answer". The demo holds still for the picture.
+pub fn retried(project: &mut Project) {
+    let Some(chief) = project.agents.iter_mut().find(|a| a.role == Role::Chief) else {
+        return;
+    };
+    chief.busy = false;
+    chief.inbox.clear();
+    // The long checklist makes way for a short one.
+    let keep = chief
+        .transcript
+        .iter()
+        .rposition(|e| e.who == Who::User)
+        .unwrap_or(chief.transcript.len());
+    chief.transcript.truncate(keep);
+    let asked = crate::quote::with_quote(
+        "Write the release checklist.",
+        "Web has one pull request ready for you to merge",
+    );
+    chief.push(Who::User, asked.clone());
+    chief.push(
+        Who::Agent,
+        "Release checklist: merge the web pull request, then ship.",
+    );
+    if let Some(old) = chief.transcript.last_mut() {
+        old.replaced = true;
+    }
+    chief.push(Who::User, asked);
+    chief.push(
+        Who::Agent,
+        "**Release checklist**\n- Merge the web pull request\n- Buy a gift card on staging\n- Redeem it in the mobile app\n- Tag the release",
+    );
+}
+
 /// `--quote`: in the open chat, a message the user sent earlier with a quote
 /// of a reply, then Ctrl+R once, so the agent's last reply waits over the box.
 pub fn quote_reply(app: &mut App) {
