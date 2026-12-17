@@ -1629,6 +1629,57 @@ fn a_deleted_or_finished_open_card_falls_back_to_general() {
 }
 
 #[test]
+fn a_closed_cards_thread_is_archived_found_by_ctrl_k_and_its_chat_freed() {
+    use crate::palette::{Go, Msg};
+    let mut app = chief_app();
+    let chief = app.selected.unwrap();
+    let project = &mut app.state.projects[0];
+    let (key, id) = (
+        project.key,
+        project
+            .cards
+            .iter()
+            .find(|c| c.title == "Gift card purchase page")
+            .unwrap()
+            .id,
+    );
+    project.archive_threads();
+    project
+        .agent_mut(chief)
+        .unwrap()
+        .chats
+        .insert(id, model::ThreadChat::default());
+    project
+        .cards
+        .iter_mut()
+        .find(|c| c.id == id)
+        .unwrap()
+        .merged = true;
+    project.archive_threads();
+    assert!(project.is_archived_thread(id));
+    assert!(!project.chief().unwrap().chats.contains_key(&id));
+    // The thread list shows the Archived group; a click opens it.
+    let mut found = false;
+    interact_sized(&mut app, iced::Size::new(2400.0, 1600.0), |screen| {
+        found = screen.find(crate::words::ARCHIVED).is_ok();
+    });
+    assert!(found);
+    let _ = app.update(Message::ArchivedThreads);
+    assert!(app.archived_open);
+    // Ctrl+K finds it by the card's title and opens it.
+    let _ = app.toggle_palette();
+    let _ = app.update(Message::Palette(Msg::Query("Gift card purchase".into())));
+    let thread = Go::Thread(key, id);
+    assert!(app.palette.rows().any(|(_, item)| item.go == thread));
+    let _ = app.update(Message::Palette(Msg::Run(Some(thread))));
+    assert_eq!(app.selected, Some(chief));
+    assert_eq!(app.open_thread(), model::Thread::Card(id));
+    // A tick keeps it open: it did not go away.
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.thread, model::Thread::Card(id));
+}
+
+#[test]
 fn the_old_chat_view_has_no_thread_bar() {
     let mut app = chief_app();
     let found = |app: &mut App| {

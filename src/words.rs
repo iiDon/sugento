@@ -225,6 +225,33 @@ pub const REMOVE_ASK_ISSUE: &str = "Remove this card? The issue stays on GitHub.
 /// What an agent that waits for nothing is, on the map.
 pub const READY: &str = "ready";
 
+// ------------------------------------------------- archived card threads
+
+/// The collapsed group of the threads of closed cards, in the thread list.
+pub const ARCHIVED: &str = "Archived";
+
+/// A closed card's thread, in the Ctrl+K search.
+pub const ARCHIVED_THREAD: &str = "Archived thread";
+
+/// What Enter does on a thread in the Ctrl+K search.
+pub const OPEN_THREAD: &str = "Open thread";
+
+/// The one quiet line in General when a card closes and its thread is
+/// archived: "Login page: merged". A click opens the thread.
+pub fn thread_closed(title: &str, card: &crate::model::Card) -> String {
+    let title: String = title.chars().take(80).collect();
+    use crate::card_tools::Outcome;
+    let how = match card.marks.ended.as_ref().map(|e| e.outcome) {
+        _ if card.closed => "closed",
+        _ if card.merged => "merged",
+        Some(Outcome::Success) => "done",
+        Some(Outcome::Cancelled) => "cancelled",
+        Some(Outcome::Failed) => "failed",
+        None => "closed",
+    };
+    format!("{title}: {how}")
+}
+
 // ------------------------------------------------- the bar above the board
 //
 // Short names show on the buttons in a wide window; the longer words show

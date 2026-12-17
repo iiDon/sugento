@@ -1207,6 +1207,8 @@ pub enum Message {
     OpenThread(model::Thread),
     /// From a card's popup: the orchestrator chat, on that card's thread.
     TalkAboutCard(u64),
+    /// Show or hide the threads of closed cards in the thread list.
+    ArchivedThreads,
     /// Start (or end) choosing a card for one message of the user.
     MovePick(Option<u64>),
     /// Move the talk from this chat entry to the thread of this card.
@@ -1360,6 +1362,8 @@ pub struct App {
     pub thread: model::Thread,
     /// The key of the project `thread` belongs to: card ids are per project.
     pub thread_project: u64,
+    /// The Archived group of the thread list is open.
+    pub archived_open: bool,
     /// The away digest of each project, by project key, until dismissed.
     pub digests: Vec<(u64, digest::Digest)>,
     /// The latest progress report of each project, by project key.
@@ -1624,6 +1628,7 @@ impl App {
         }
         for project in &mut state.projects {
             project.ensure_columns();
+            project.keep_old_talk();
         }
         let lock_notice = lock::NOTICE.get().cloned();
         let mut app = Self {
@@ -1637,6 +1642,7 @@ impl App {
             texts: Default::default(),
             chat_rows: Default::default(),
             moving: None,
+            archived_open: false,
             thread: Default::default(),
             thread_project: 0,
             digests: Vec::new(),
@@ -1820,6 +1826,12 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--closed") {
             app.selected = demo::close_one(&mut app.state.projects[0]);
+        }
+        // `--archived` merges a card that has talk: its thread is archived,
+        // and the Archived group of the thread list is open.
+        if demo && std::env::args().any(|arg| arg == "--archived") {
+            demo::archive_one(&mut app.state.projects[0]);
+            app.archived_open = true;
         }
         // `--columns <n>` gives the demo n columns; `--born` starts it with
         // none and sets them up after a moment.
@@ -3530,6 +3542,7 @@ impl App {
                     | Message::ShowLead(..)
                     | Message::OpenThread(_)
                     | Message::TalkAboutCard(_)
+                    | Message::ArchivedThreads
                     | Message::Select(..)
                     | Message::Input(_)
                     | Message::Focus(_)
@@ -5108,6 +5121,10 @@ impl App {
                 let _ = self.apply(Message::ChatWith(chief));
                 let _ = self.apply(Message::OpenThread(model::Thread::Card(card)));
                 focus::composer()
+            }
+            Message::ArchivedThreads => {
+                self.archived_open = !self.archived_open;
+                Task::none()
             }
             Message::MovePick(entry) => {
                 self.moving = entry.map(ui::threads::Picker::new);
@@ -7074,6 +7091,7 @@ impl App {
         let queued = self.start_queued(pi);
         if let Some(project) = self.state.projects.get_mut(pi) {
             project.refresh_cards();
+            project.archive_threads();
         }
         self.save();
         Task::batch([queued, self.pump(pi, steered)])
@@ -7288,15 +7306,7 @@ impl App {
         let mut tasks = Vec::new();
         clear_lfs_lines(project);
         // A closed card's thread is archived: its chat is not kept.
-        let open: Vec<u64> = project
-            .cards
-            .iter()
-            .filter(|c| !c.is_over())
-            .map(|c| c.id)
-            .collect();
-        for agent in &mut project.agents {
-            agent.chats.retain(|card, _| open.contains(card));
-        }
+        project.archive_threads();
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
@@ -9782,6 +9792,8 @@ fn build_project(form: &Form) -> Result<Project, (usize, String)> {
         decided: 0,
         goal: String::new(),
         brief_edits: 0,
+        talk_in_general: Some(Default::default()),
+        open_threads: Default::default(),
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();

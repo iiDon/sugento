@@ -54,6 +54,8 @@ pub enum Go {
     Question(u64, AgentId),
     /// Try a stuck task again, by its worker.
     Retry(u64, AgentId),
+    /// Open the archived thread of a closed card: project key and card id.
+    Thread(u64, u64),
     /// A page of the settings, by its place.
     Page(usize),
     Do(Act),
@@ -67,7 +69,8 @@ impl Go {
             | Go::Card(key, _)
             | Go::Agent(key, _)
             | Go::Question(key, _)
-            | Go::Retry(key, _) => Some(key),
+            | Go::Retry(key, _)
+            | Go::Thread(key, _) => Some(key),
             Go::Page(_) | Go::Do(_) => None,
         }
     }
@@ -80,6 +83,9 @@ impl Go {
             Go::Project(key) => project(key).is_some(),
             Go::Card(key, id) => project(key).is_some_and(|p| p.cards.iter().any(|c| c.id == id)),
             Go::Agent(key, id) => project(key).and_then(|p| p.agent(id)).is_some(),
+            Go::Thread(key, id) => {
+                project(key).is_some_and(|p| p.chief().is_some() && p.is_archived_thread(id))
+            }
             Go::Question(key, id) => project(key)
                 .and_then(|p| p.agent(id))
                 .and_then(question::pending)
@@ -612,6 +618,29 @@ pub fn items(app: &App) -> Vec<Item> {
     // Live tasks before the ones that are over.
     out.extend(live);
     out.extend(over);
+    // The archived threads of closed cards, found by the card's title.
+    if let Some(project) = current
+        && let Some(chief) = project.chief()
+        && !app.state.old_chat
+    {
+        for line in crate::ui::threads::archived(project, chief, crate::model::Thread::General) {
+            let crate::model::Thread::Card(id) = line.thread else {
+                continue;
+            };
+            out.push(Item {
+                go: Go::Thread(project.key, id),
+                icon: Icon::Chat,
+                tint: MUTED,
+                title: line.title,
+                detail: words::ARCHIVED_THREAD.to_owned(),
+                tool: None,
+                hint: words::OPEN_THREAD,
+                number: None,
+                key: None,
+                boost: 0,
+            });
+        }
+    }
     for project in &app.state.projects {
         if current.is_some_and(|c| c.key == project.key) {
             continue;
@@ -841,6 +870,21 @@ pub fn messages(app: &App, go: Go) -> Vec<Message> {
         Go::Retry(key, id) => {
             if enter(key, &mut out) {
                 out.push(Message::Retry(id));
+            }
+        }
+        Go::Thread(key, id) => {
+            let chief = app
+                .state
+                .projects
+                .iter()
+                .find(|p| p.key == key)
+                .and_then(|p| p.chief())
+                .map(|a| a.id);
+            if let Some(chief) = chief
+                && enter(key, &mut out)
+            {
+                out.push(Message::SelectAgent(chief));
+                out.push(Message::OpenThread(crate::model::Thread::Card(id)));
             }
         }
         Go::Page(page) => {

@@ -468,6 +468,8 @@ pub fn state() -> State {
         decided: 0,
         goal: String::new(),
         brief_edits: 0,
+        talk_in_general: Some(Default::default()),
+        open_threads: Default::default(),
     };
 
     let id = project.next();
@@ -818,6 +820,20 @@ fn card_talk(project: &mut Project) {
             }
         }
     }
+}
+
+/// `--archived`: the card with calm talk in its thread is merged, so its
+/// thread is archived with one quiet line in General.
+pub fn archive_one(project: &mut Project) {
+    project.archive_threads();
+    if let Some(card) = project
+        .cards
+        .iter_mut()
+        .find(|c| c.title == "Gift card purchase page")
+    {
+        card.merged = true;
+    }
+    project.archive_threads();
 }
 
 /// Ends three cards, for screenshots of the done column.
