@@ -326,8 +326,12 @@ fn cargos_incremental_folders_are_not_copied_or_counted() {
         "k",
         100,
     );
-    // Room for what is copied (105 bytes), not for the incremental cache too
-    // (157 bytes).
+    let outputs = ["build", "deps", ".fingerprint", "examples"];
+    for output in outputs {
+        let file = format!("target/debug/{output}/incremental/keep.txt");
+        put(&main.0, &file, "k", 100);
+    }
+    // Room for the retained files, but not the incremental cache too.
     let mut tight = env();
     tight.free_bytes = |_| Some(130);
     let out = seed_one(
@@ -338,6 +342,10 @@ fn cargos_incremental_folders_are_not_copied_or_counted() {
     );
     assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
     let to = tree.0.join("target");
+    for output in outputs {
+        let file = format!("debug/{output}/incremental/keep.txt");
+        assert!(to.join(file).is_file());
+    }
     assert!(to.join("debug/deps/a.rlib").is_file());
     assert!(!to.join("debug/incremental").exists());
     assert!(!tree.0.join(triple).join("release/incremental").exists());
@@ -353,7 +361,7 @@ fn incremental_is_copied_when_the_folder_is_not_cargos() {
     put(
         &main.0,
         "out/CACHEDIR.TAG",
-        "Signature: 8a477f597d28d172789f06886806bc55\n",
+        "Signature: 8a477f597d28d172789f06886806bc55\n# Not created by cargo.\n",
         100,
     );
     let out = seed_one(
@@ -686,6 +694,10 @@ fn with_the_opt_in_the_newest_finished_worker_folder_is_used() {
     put(&repo, "target/who.txt", "main", 7200);
     put(&older, "target/who.txt", "old", 3600);
     put(&newer, "target/who.txt", "new", 600);
+    put(&newer, "target/CACHEDIR.TAG", CARGO_TAG, 600);
+    put(&newer, "target/fast/incremental/x", "cache", 600);
+    put(&newer, "target/fast/Incremental2/x", "keep", 600);
+    put(&newer, "target/debug/Incremental/x", "case", 600);
     let busy = root.0.join(".sugento-worktrees/a-w3");
     git(
         &repo,
@@ -706,6 +718,12 @@ fn with_the_opt_in_the_newest_finished_worker_folder_is_used() {
     let has = |p: &Path| all.iter().any(|x| same_folder(x, p));
     assert!(has(&repo) && has(&older) && has(&newer), "{all:?}");
     let out = seed_one(&all, &tree, Path::new("target"), &env());
+    assert!(!tree.join("target/fast/incremental").exists());
+    assert!(tree.join("target/fast/Incremental2/x").is_file());
+    assert_eq!(
+        tree.join("target/debug/Incremental/x").is_file(),
+        !cfg!(windows)
+    );
     assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
     assert_eq!(
         fs::read_to_string(tree.join("target/who.txt")).unwrap(),

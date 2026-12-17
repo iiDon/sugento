@@ -249,15 +249,40 @@ enum Stop {
 /// ignoring cache because of differing commandline arguments" and starts
 /// over. In this repo it is a third to a half of `target`.
 fn unused_cache(root: &Path, dir: &Path) -> bool {
-    if dir.file_name().is_none_or(|n| n != "incremental") {
+    let matches = |name: &std::ffi::OsStr, expected: &str| {
+        name == expected || (cfg!(windows) && name.eq_ignore_ascii_case(expected))
+    };
+    let Ok(relative) = dir.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.iter().rev();
+    if !parts.next().is_some_and(|n| matches(n, "incremental")) {
         return false;
     }
-    let depth = dir
-        .strip_prefix(root)
-        .map_or(0, |rest| rest.components().count());
-    (depth == 2 || depth == 3)
-        && std::fs::read_to_string(root.join("CACHEDIR.TAG"))
-            .is_ok_and(|tag| tag.contains("created by cargo"))
+    let Some(profile) = parts.next() else {
+        return false;
+    };
+    // A third component may be a target triple, but debug/build/incremental
+    // and similar paths are build output, not a cross-compiled profile.
+    if parts.next().is_some()
+        && (parts.next().is_some()
+            || ["build", "deps", ".fingerprint", "examples"]
+                .iter()
+                .any(|name| matches(profile, name)))
+    {
+        return false;
+    }
+    let path = root.join("CACHEDIR.TAG");
+    if !std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() < 4096)
+    {
+        return false;
+    }
+    std::fs::read_to_string(path).is_ok_and(|tag| {
+        let mut lines = tag.lines();
+        lines.next() == Some("Signature: 8a477f597d28d172789f06886806bc55")
+            && lines.next() == Some("# This file is a cache directory tag created by cargo.")
+    })
 }
 
 /// Counts the bytes that will be copied and finds the newest file time.
