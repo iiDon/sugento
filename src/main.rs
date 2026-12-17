@@ -6522,6 +6522,7 @@ impl App {
     /// so no agent counts as stopped by the user.
     fn halt_all(&mut self) {
         self.closing = true;
+        self.outside = None;
         // Idle live processes too: nothing stays open after the app.
         let mut running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
         running.extend(self.lives.keys().copied());

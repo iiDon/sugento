@@ -1202,11 +1202,17 @@ struct Request {
 async fn read(stream: &mut TcpStream, max_body: usize) -> Result<Request, u16> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut scanned = 0;
     let head_end = loop {
-        if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at;
+        // Recheck only the overlap when a header arrives in small pieces.
+        if let Some(at) = data[scanned..].windows(4).position(|w| w == b"\r\n\r\n") {
+            if scanned + at > MAX_HEAD {
+                return Err(431);
+            }
+            break scanned + at;
         }
-        if data.len() > MAX_HEAD {
+        scanned = data.len().saturating_sub(3);
+        if scanned > MAX_HEAD {
             return Err(431);
         }
         match stream.read(&mut chunk).await {
@@ -1216,7 +1222,11 @@ async fn read(stream: &mut TcpStream, max_body: usize) -> Result<Request, u16> {
     };
     let head = std::str::from_utf8(&data[..head_end]).map_err(|_| 400u16)?;
     let mut lines = head.split("\r\n");
-    let mut first = lines.next().unwrap_or_default().split(' ');
+    let line = lines.next().unwrap_or_default();
+    if line.contains(['\r', '\n']) {
+        return Err(400);
+    }
+    let mut first = line.split(' ');
     let (Some(method), Some(path)) = (first.next(), first.next()) else {
         return Err(400);
     };
@@ -1224,9 +1234,21 @@ async fn read(stream: &mut TcpStream, max_body: usize) -> Result<Request, u16> {
     let mut headers = HashMap::new();
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
-        let name = name.trim().to_ascii_lowercase();
+        // Reject folded lines, bare line breaks and ambiguous field names.
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return Err(400);
+        }
+        let name = name.to_ascii_lowercase();
         // Two of one kind could be read two ways.
-        if headers.insert(name, value.trim().to_owned()).is_some() {
+        if headers
+            .insert(name, value.trim_matches([' ', '\t']).to_owned())
+            .is_some()
+        {
             return Err(400);
         }
     }
@@ -1234,7 +1256,10 @@ async fn read(stream: &mut TcpStream, max_body: usize) -> Result<Request, u16> {
         return Err(411);
     }
     let length = match headers.get("content-length") {
-        Some(text) => text.parse::<usize>().map_err(|_| 400u16)?,
+        Some(text) if text.bytes().all(|b| b.is_ascii_digit()) => {
+            text.parse::<usize>().map_err(|_| 400u16)?
+        }
+        Some(_) => return Err(400),
         None => 0,
     };
     if length > max_body {

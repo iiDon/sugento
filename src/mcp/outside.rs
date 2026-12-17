@@ -20,11 +20,12 @@
 //! saved state, the log or a command line. Turning the switch off closes the
 //! port.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,7 @@ use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::future::{Either, select};
 use iced::futures::{SinkExt, Stream};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -50,9 +51,9 @@ const MAX_BODY: usize = 64 * 1024;
 /// The longest message or answer, in characters.
 const MAX_TEXT: usize = 8000;
 /// Requests per minute, for all callers together.
-const PER_MINUTE: u32 = 120;
+const PER_MINUTE: usize = 120;
 /// Wrong tokens per minute before the door locks.
-const WRONG_PER_MINUTE: u32 = 10;
+const WRONG_PER_MINUTE: usize = 10;
 /// How long a locked door stays locked.
 const LOCKED: Duration = Duration::from_secs(60);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -186,19 +187,11 @@ pub fn new_token(folder: Option<&Path>) -> io::Result<Secret> {
     Ok(token)
 }
 
-/// Are the two the same? Takes as long whatever the answer, so the time of
-/// a refusal tells nothing about the token. Both sides are hashed first, so
-/// neither does the length.
+/// Always compare 64 bytes, even for a missing, short or overlong header.
+/// Only the caller's own length determines which slice is compared.
 fn same(given: &str, token: &str) -> bool {
-    let (a, b) = (
-        Sha256::digest(given.as_bytes()),
-        Sha256::digest(token.as_bytes()),
-    );
-    let differ = a
-        .iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y));
-    std::hint::black_box(differ) == 0
+    let candidate = given.as_bytes().get(..64).unwrap_or(&[0; 64]);
+    bool::from(candidate.ct_eq(token.as_bytes())) & (given.len() == 64)
 }
 
 /// Only this computer.
@@ -213,61 +206,54 @@ fn loopback(peer: &SocketAddr) -> bool {
 
 // ------------------------------------------------------------------- door
 
-/// Counts the starts of the server, so a call of a server that was turned
-/// off is not carried out by the next one.
+/// Starts and token rotations both invalidate queued calls.
 static STARTS: AtomicU64 = AtomicU64::new(0);
 
 /// How many requests came this minute, and whether the door is locked.
+#[derive(Default)]
 struct Limits {
-    since: Instant,
-    requests: u32,
-    wrong: u32,
+    requests: VecDeque<Instant>,
+    wrong: VecDeque<Instant>,
     locked: Option<Instant>,
 }
 
 impl Limits {
-    fn new() -> Self {
-        Limits {
-            since: Instant::now(),
-            requests: 0,
-            wrong: 0,
-            locked: None,
-        }
-    }
-
     /// May one more request in now?
     fn admit(&mut self, now: Instant) -> bool {
         if self.locked.is_some_and(|until| now < until) {
             return false;
         }
         self.locked = None;
-        if now.duration_since(self.since) >= MINUTE {
-            self.since = now;
-            self.requests = 0;
-            self.wrong = 0;
+        self.requests.retain(|t| now.duration_since(*t) < MINUTE);
+        if self.requests.len() >= PER_MINUTE {
+            return false;
         }
-        self.requests += 1;
-        self.requests <= PER_MINUTE
+        self.requests.push_back(now);
+        true
     }
 
     fn wrong(&mut self, now: Instant) {
-        self.wrong += 1;
-        if self.wrong >= WRONG_PER_MINUTE {
+        self.wrong.retain(|t| now.duration_since(*t) < MINUTE);
+        self.wrong.push_back(now);
+        if self.wrong.len() >= WRONG_PER_MINUTE {
             self.locked = Some(now + LOCKED);
         }
     }
 }
 
+struct Access {
+    start: u64,
+    token: Secret,
+    limits: Limits,
+}
+
 struct Door {
     port: u16,
-    start: u64,
-    token: Mutex<Secret>,
+    access: Mutex<Access>,
     /// Where the log goes; none in the demo.
     folder: Option<PathBuf>,
     stop: Notify,
     stopped: AtomicBool,
-    limits: Mutex<Limits>,
-    open: AtomicUsize,
 }
 
 impl Door {
@@ -277,12 +263,8 @@ impl Door {
         }
     }
 
-    fn limits(&self) -> MutexGuard<'_, Limits> {
-        self.limits.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn token(&self) -> MutexGuard<'_, Secret> {
-        self.token.lock().unwrap_or_else(PoisonError::into_inner)
+    fn access(&self) -> MutexGuard<'_, Access> {
+        self.access.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -314,13 +296,14 @@ impl Running {
         let port = listener.local_addr()?.port();
         let door = Door {
             port,
-            start: STARTS.fetch_add(1, Ordering::SeqCst) + 1,
-            token: Mutex::new(token),
+            access: Mutex::new(Access {
+                start: STARTS.fetch_add(1, Ordering::SeqCst) + 1,
+                token,
+                limits: Limits::default(),
+            }),
             folder,
             stop: Notify::new(),
             stopped: AtomicBool::new(false),
-            limits: Mutex::new(Limits::new()),
-            open: AtomicUsize::new(0),
         };
         let running = Running {
             port,
@@ -343,12 +326,14 @@ impl Running {
 
     /// The token's text, for the Copy button only.
     pub fn token_text(&self) -> String {
-        self.door.token().0.clone()
+        self.door.access().token.0.clone()
     }
 
     /// From now on only `token` gets in.
     pub fn set_token(&self, token: Secret) {
-        *self.door.token() = token;
+        let mut access = self.door.access();
+        access.start = STARTS.fetch_add(1, Ordering::SeqCst) + 1;
+        access.token = token;
     }
 
     fn log(&self, line: &str) {
@@ -369,6 +354,9 @@ async fn accept(listener: TcpListener, door: Arc<Door>, calls: mpsc::Sender<Call
         door.log("outside access did not start");
         return;
     };
+    // Dropping the set also aborts connections waiting for headers, a
+    // tool reply, or a client that stopped reading.
+    let mut clients = tokio::task::JoinSet::new();
     loop {
         if door.stopped.load(Ordering::SeqCst) {
             // The listener is dropped here: the port is closed.
@@ -387,27 +375,36 @@ async fn accept(listener: TcpListener, door: Arc<Door>, calls: mpsc::Sender<Call
             continue;
         }
         // A runaway client must not pile up tasks without end.
-        if door.open.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN {
-            door.open.fetch_sub(1, Ordering::SeqCst);
+        while clients.try_join_next().is_some() {}
+        if clients.len() >= MAX_OPEN {
             continue;
         }
         let (door, calls) = (door.clone(), calls.clone());
-        tokio::spawn(async move {
-            handle(stream, &door, calls).await;
-            door.open.fetch_sub(1, Ordering::SeqCst);
+        clients.spawn(async move {
+            handle(stream, &door, calls, READ_LIMIT).await;
         });
     }
 }
 
-async fn handle(mut stream: TcpStream, door: &Door, calls: mpsc::Sender<Call>) {
-    let request = timeout(READ_LIMIT, read(&mut stream, MAX_BODY)).await;
+async fn handle(
+    mut stream: TcpStream,
+    door: &Door,
+    calls: mpsc::Sender<Call>,
+    read_limit: Duration,
+) {
+    let request = timeout(read_limit, read(&mut stream, MAX_BODY)).await;
     // Read first, so the refusal reaches the caller instead of a reset.
-    let admitted = door.limits().admit(Instant::now());
-    let (status, body) = match request {
-        Ok(Ok(_)) if !admitted => (429, None),
-        Ok(Ok(request)) => answer(&request, door, calls).await,
-        Ok(Err(status)) => (status, None),
-        Err(_) => (408, None),
+    let request = request.unwrap_or(Err(408));
+    let (status, body) = match authorize(door, request) {
+        Ok((request, start)) => answer(&request, start, calls).await,
+        Err(status) => {
+            match status {
+                401 => door.log("outside refused: no valid token"),
+                403 => door.log("outside refused: foreign host or origin"),
+                _ => {}
+            }
+            (status, None)
+        }
     };
     let reason = match status {
         200 => "OK",
@@ -426,50 +423,57 @@ async fn handle(mut stream: TcpStream, door: &Door, calls: mpsc::Sender<Call>) {
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(reply.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    let _ = timeout(READ_LIMIT, async {
+        stream.write_all(reply.as_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await;
 }
 
 /// Does the request look like it came from a web page? Browsers send these
 /// on every request a page makes; the user's tools do not.
-fn from_browser(request: &Request, port: u16) -> bool {
-    let own = |value: &str| {
-        let host = value.strip_prefix("http://");
-        host.is_some_and(|h| own_host(h, port))
-    };
-    let origin = request.headers.get("origin");
-    origin.is_some_and(|o| !own(o)) || request.headers.keys().any(|k| k.starts_with("sec-fetch-"))
+fn from_browser(request: &Request) -> bool {
+    request.headers.contains_key("origin")
+        || request.headers.keys().any(|k| k.starts_with("sec-fetch-"))
 }
 
 /// Our own address, as the `Host` header names it. Any other name is a
 /// page that made its own name point here (DNS rebinding).
 fn own_host(host: &str, port: u16) -> bool {
-    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+    host == format!("127.0.0.1:{port}") || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
 }
 
-/// Checks who is asking and answers: the HTTP status and the JSON reply.
-async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u16, Option<Value>) {
+/// Admission, comparison, failure accounting and the call's generation are
+/// one operation across all connections. No I/O while holding this lock.
+fn authorize(door: &Door, request: Result<Request, u16>) -> Result<(Request, u64), u16> {
+    let mut access = door.access();
+    let now = Instant::now();
+    if door.stopped.load(Ordering::SeqCst) || !access.limits.admit(now) {
+        return Err(429);
+    }
+    let request = request?;
     let header = |name: &str| request.headers.get(name).map(String::as_str);
     let host = header("host").is_some_and(|h| own_host(h, door.port));
-    if !host || from_browser(request, door.port) {
-        door.log("outside refused: foreign host or origin");
-        return (403, None);
+    if !host || from_browser(&request) {
+        return Err(403);
     }
     if request.path != "/mcp" {
-        return (404, None);
+        return Err(404);
+    }
+    if request.method != "POST" {
+        return Err(405);
     }
     let given = header("authorization")
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default();
-    let right = same(given, &door.token().0);
-    if !right {
-        door.limits().wrong(Instant::now());
-        door.log("outside refused: no valid token");
-        return (401, None);
+    if !same(given, &access.token.0) {
+        access.limits.wrong(now);
+        return Err(401);
     }
-    if request.method != "POST" {
-        return (405, None);
-    }
+    Ok((request, access.start))
+}
+
+async fn answer(request: &Request, start: u64, calls: mpsc::Sender<Call>) -> (u16, Option<Value>) {
     let Ok(message) = serde_json::from_slice::<Value>(&request.body) else {
         return (400, Some(failure(Value::Null, -32700, "Not valid JSON.")));
     };
@@ -480,9 +484,16 @@ async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u
         );
     };
     // A notification wants no answer.
-    let Some(id) = message.get("id").cloned() else {
+    let Some(id) = message.get("id") else {
         return (202, None);
     };
+    if !id.is_string() && !id.is_number() {
+        return (
+            400,
+            Some(failure(Value::Null, -32600, "Invalid request ID.")),
+        );
+    }
+    let id = id.clone();
     let params = &message["params"];
     let result = match method {
         "initialize" => Ok(json!({
@@ -495,7 +506,7 @@ async fn answer(request: &Request, door: &Door, calls: mpsc::Sender<Call>) -> (u
             let tools: Vec<Value> = Tool::ALL.into_iter().map(Tool::listing).collect();
             Ok(json!({"tools": tools}))
         }
-        "tools/call" => call(params, door.start, calls).await,
+        "tools/call" => call(params, start, calls).await,
         _ => Err((-32601, "Method not found.".to_owned())),
     };
     let reply = match result {
@@ -517,11 +528,15 @@ async fn call(
     };
     let arguments = match &params["arguments"] {
         Value::Null => json!({}),
-        other => other.clone(),
+        Value::Object(fields) if fields.values().all(|v| !v.is_array() && !v.is_object()) => {
+            Value::Object(fields.clone())
+        }
+        _ => {
+            return Ok(outcome(
+                Err("`arguments` must be a flat object.".to_owned()),
+            ));
+        }
     };
-    if !arguments.is_object() {
-        return Ok(outcome(Err("`arguments` must be an object.".to_owned())));
-    }
     let (call, answer) = Call::new(tool, arguments, start);
     let busy = || Err("Sugento is busy. Nothing was done; call again.".to_owned());
     let result = timeout(ANSWER_LIMIT, async {
@@ -751,7 +766,7 @@ impl crate::App {
     pub(crate) fn start_outside(&mut self) -> Task<crate::Message> {
         // The old one goes first: its port closes.
         self.outside = None;
-        if !self.state.outside_access {
+        if !self.state.outside_access || self.closing {
             return Task::none();
         }
         let folder = self.outside_folder();
@@ -801,11 +816,11 @@ impl crate::App {
         let live = self
             .outside
             .as_ref()
-            .is_some_and(|running| running.door.start == call.start);
+            .is_some_and(|running| running.door.access().start == call.start);
         let (result, task) = if live {
             self.carry_out_outside(&call)
         } else {
-            let why = "Outside access is off, so nothing was done.";
+            let why = "Outside access was turned off or the token changed. Nothing was done.";
             (Err(why.to_owned()), Task::none())
         };
         if let Some(running) = &self.outside {

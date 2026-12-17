@@ -130,6 +130,16 @@ fn browsers_and_other_hosts_are_refused() {
         // A page on another site.
         format!("Host: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n{auth}"),
         format!("Host: 127.0.0.1:{port}\r\nOrigin: null\r\n{auth}"),
+        format!("Host: localhost:{port}\r\noRiGiN: http://localhost:{port}\r\n{auth}"),
+        format!("Host: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n{auth}"),
+        format!("Host: localhost:{port}\r\nOrigin:\r\n{auth}"),
+        format!("Host: localhost.:{port}\r\n{auth}"),
+        format!("Host: localhost\r\n{auth}"),
+        format!("Host: 127.0.0.1:{port}.\r\n{auth}"),
+        format!("Host: 127.1:{port}\r\n{auth}"),
+        format!("Host: 2130706433:{port}\r\n{auth}"),
+        format!("Host: [::1]:{port}\r\n{auth}"),
+        format!("Host: [::ffff:127.0.0.1]:{port}\r\n{auth}"),
         // A browser's own marks.
         format!("Host: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n{auth}"),
         format!("Host: 127.0.0.1:{port}\r\nSec-Fetch-Mode: no-cors\r\n{auth}"),
@@ -140,7 +150,11 @@ fn browsers_and_other_hosts_are_refused() {
         assert_eq!(post_with(port, &headers, &init).0, 403, "{headers}");
     }
     // Control: our own names get in.
-    for host in [format!("127.0.0.1:{port}"), format!("localhost:{port}")] {
+    for host in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("LOCALhost:{port}"),
+    ] {
         let headers = format!("Host: {host}\r\n{auth}");
         assert_eq!(post_with(port, &headers, &init).0, 200, "{host}");
     }
@@ -153,6 +167,68 @@ fn browsers_and_other_hosts_are_refused() {
     assert!(!loopback(&peer("192.168.1.20:5000")));
     assert!(!loopback(&peer("10.0.0.5:5000")));
     assert!(!loopback(&peer("[2001:db8::1]:5000")));
+    assert!(!loopback(&peer("[::ffff:192.168.1.20]:5000")));
+    assert!(!loopback(&peer("[::]:5000")));
+}
+
+#[test]
+fn fallback_stays_on_ipv4_loopback() {
+    let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let (running, listener) = Running::bind(port, secret(), None).unwrap();
+    assert_ne!(port, running.port);
+    assert_eq!(
+        listener.local_addr().unwrap(),
+        (Ipv4Addr::LOCALHOST, running.port).into()
+    );
+}
+
+#[test]
+fn preflight_and_ambiguous_headers_are_refused() {
+    let running = serving();
+    let port = running.port;
+    let host = format!("Host: localhost:{port}\r\n");
+    let options = format!("OPTIONS /mcp HTTP/1.1\r\n{host}");
+    assert_eq!(
+        send(
+            port,
+            &format!("{options}Origin: null\r\nAccess-Control-Request-Method: POST\r\n\r\n")
+        )
+        .0,
+        403
+    );
+    assert_eq!(send(port, &format!("{options}\r\n")).0, 405);
+    let auth = format!("Authorization: Bearer {TOKEN_TEXT}\r\n");
+    for extra in [
+        "Host: bad",
+        "X: x\nOrigin: null",
+        " Origin: null",
+        "Content-Length: 0",
+        "Authorization: other",
+    ] {
+        let headers = format!("{host}{auth}{extra}\r\n");
+        assert_eq!(post_with(port, &headers, "{}").0, 400);
+    }
+    let large = format!(
+        "POST /mcp HTTP/1.1\r\n{host}X: {}\r\n\r\n",
+        "a".repeat(super::super::MAX_HEAD)
+    );
+    assert_eq!(send(port, &large).0, 431);
+}
+
+#[test]
+fn deeply_nested_json_and_nested_tool_arguments_never_reach_the_app() {
+    let running = serving();
+    let port = running.port;
+    let body = format!("{}0{}", "[".repeat(1000), "]".repeat(1000));
+    assert_eq!(post(port, TOKEN_TEXT, &body).0, 400);
+    let body = rpc(
+        "tools/call",
+        json!({"name":"status", "arguments":{"project":[{}]}}),
+    );
+    assert_eq!(post(port, TOKEN_TEXT, &body).1["result"]["isError"], true);
+    let body = rpc("ping", json!({"s": "a".repeat(MAX_BODY - 128)}));
+    assert_eq!(post(port, TOKEN_TEXT, &body).0, 200);
 }
 
 #[test]
@@ -177,21 +253,48 @@ fn big_requests_and_floods_are_refused() {
 
 #[test]
 fn the_limits_count_per_minute() {
-    let mut limits = Limits::new();
-    let start = limits.since;
+    let mut limits = Limits::default();
+    let start = Instant::now();
     for _ in 0..PER_MINUTE {
         assert!(limits.admit(start));
     }
     assert!(!limits.admit(start), "one too many");
     assert!(limits.admit(start + MINUTE), "a new minute");
 
-    let mut limits = Limits::new();
-    let start = limits.since;
+    let mut limits = Limits::default();
+    assert!(limits.admit(start));
+    let start = start + Duration::from_secs(59);
     for _ in 0..WRONG_PER_MINUTE {
-        limits.wrong(start);
+        let now = start + Duration::from_millis(200 * limits.wrong.len() as u64);
+        assert!(limits.admit(now));
+        limits.wrong(now);
     }
     assert!(!limits.admit(start + Duration::from_secs(59)));
-    assert!(limits.admit(start + LOCKED));
+    assert!(limits.admit(start + LOCKED + Duration::from_secs(2)));
+}
+
+#[test]
+fn concurrent_bad_tokens_share_one_lockout() {
+    let (running, _listener) = Running::bind(0, secret(), None).unwrap();
+    let door = &running.door;
+    let attempt = || {
+        let request = Request {
+            method: "POST".into(),
+            path: "/mcp".into(),
+            headers: [("host".into(), format!("localhost:{}", door.port))].into(),
+            body: vec![],
+        };
+        authorize(door, Ok(request)).err().unwrap()
+    };
+    for _ in 1..WRONG_PER_MINUTE {
+        assert_eq!(attempt(), 401);
+    }
+    std::thread::scope(|scope| {
+        let tries: Vec<_> = (0..MAX_OPEN).map(|_| scope.spawn(attempt)).collect();
+        let results: Vec<_> = tries.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|s| **s == 401).count(), 1);
+        assert_eq!(results.iter().filter(|s| **s == 429).count(), MAX_OPEN - 1);
+    });
 }
 
 #[test]
@@ -239,11 +342,42 @@ fn closes_within(port: u16, limit: Duration) -> bool {
 }
 
 #[test]
+fn partial_headers_have_one_deadline() {
+    let (running, listener) = Running::bind(0, secret(), None).unwrap();
+    let mut client = Client::connect(listener.local_addr().unwrap()).unwrap();
+    client.write_all(b"POST /mcp HTTP/1.1\r\nHost: ").unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (calls, _rx) = mpsc::channel(1);
+            handle(stream, &running.door, calls, Duration::from_millis(20)).await;
+        });
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 408"));
+}
+
+#[test]
 fn turning_it_off_closes_the_port() {
     let running = serving();
     let port = running.port;
     assert_eq!(post(port, TOKEN_TEXT, &rpc("ping", json!({}))).0, 200);
+    let mut slow = Client::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    slow.write_all(b"POST /mcp HTTP/1.1\r\nHo").unwrap();
+    assert_eq!(post(port, TOKEN_TEXT, &rpc("ping", json!({}))).0, 200);
     drop(running);
+    match slow.read(&mut [0; 1]) {
+        Ok(n) => assert_eq!(n, 0),
+        Err(e) => assert!(matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+        )),
+    }
     assert!(closes_within(port, Duration::from_secs(5)), "still open");
 }
 
@@ -268,7 +402,7 @@ fn app() -> App {
 }
 
 fn ask(app: &mut App, tool: Tool, arguments: Value) -> Result<String, String> {
-    let start = app.outside.as_ref().map_or(0, |r| r.door.start);
+    let start = app.outside.as_ref().map_or(0, |r| r.door.access().start);
     let (call, mut answer) = Call::new(tool, arguments, start);
     let _ = app.update(Message::Outside(call));
     answer.try_recv().unwrap().expect("an answer")
@@ -497,9 +631,27 @@ fn approvals_and_stop_belong_to_the_user() {
 }
 
 #[test]
+fn regenerating_or_quitting_revokes_already_authenticated_calls() {
+    let mut app = app();
+    for quit in [false, true] {
+        let start = app.outside.as_ref().unwrap().door.access().start;
+        let (call, mut answer) = Call::new(Tool::SendMessage, json!({"text":"old call"}), start);
+        if quit {
+            app.halt_all();
+        } else {
+            let _ = app.update(Message::NewOutsideToken);
+        }
+        let _ = app.update(Message::Outside(call));
+        assert!(answer.try_recv().unwrap().unwrap().is_err());
+        let chief = app.state.projects[0].chief().unwrap();
+        assert!(!chief.transcript.iter().any(|e| e.text.contains("old call")));
+    }
+}
+
+#[test]
 fn a_call_after_turning_it_off_does_nothing() {
     let mut app = app();
-    let start = app.outside.as_ref().unwrap().door.start;
+    let start = app.outside.as_ref().unwrap().door.access().start;
     let (call, mut answer) = Call::new(Tool::SendMessage, json!({"text": "late"}), start);
     // Off; then on again, which is a new server: the old call is refused.
     let _ = app.update(Message::ToggleOutside);
