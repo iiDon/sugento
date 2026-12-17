@@ -19,6 +19,7 @@ use crate::question;
 use crate::style::{BG, CARD, LINE, MUTED, ORANGE, RED, SMALL, TEXT, VIOLET, ghost, panel, solid};
 use crate::style::{INK, alpha, icon_size, radius, sp, text_size};
 use crate::ui::{El, labeled};
+use crate::words;
 use crate::{App, HeldAct, Message};
 
 /// What the user said to this agent, the newest first, each only once.
@@ -419,14 +420,20 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     } else {
         LINE
     };
-    let composer = container(
-        writing
-            .push(container(editor).max_height(170).clip(true))
-            .push(buttons),
-    )
-    .width(Fill)
-    .padding(sp::S10)
-    .style(panel(BG, edge, radius::LG));
+    writing = writing.push(container(editor).max_height(170).clip(true));
+    // Below the editor, so the note coming and going never moves the editor
+    // in the widget tree (it would lose focus on every Ctrl+V).
+    if app.adding_images > 0 {
+        writing = writing.push(
+            text(words::ADDING_IMAGE)
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        );
+    }
+    let composer = container(writing.push(buttons))
+        .width(Fill)
+        .padding(sp::S10)
+        .style(panel(BG, edge, radius::LG));
     let picker = mention_picker(app, is_chief);
     let mut all = column![].spacing(sp::S10);
     if !agent.held.is_empty() {

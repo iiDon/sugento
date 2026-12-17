@@ -1231,6 +1231,9 @@ pub enum Message {
     Recall(bool),
     /// Ctrl+V in the message box: attach an image, or paste text.
     PasteKey,
+    /// An image read from the clipboard and saved in the background: the
+    /// image, none (paste the text), or why it could not be added.
+    ImagePasted(Result<Option<paste::PastedImage>, String>),
     /// The clipboard's text, for a normal paste.
     PasteText(Option<String>),
     /// Take an attached image out of the message box.
@@ -1380,6 +1383,8 @@ pub struct App {
     pub palette: palette::Palette,
     /// Images pasted into the message box, sent with the next message.
     pub images: Vec<paste::PastedImage>,
+    /// Pastes still being read and saved in the background.
+    pub adding_images: usize,
     /// Words quoted for the next message, sent as `> ` lines before it.
     pub quote: Option<Quoted>,
     /// Small pictures of the images sent in this run, by saved path.
@@ -1654,6 +1659,7 @@ impl App {
             palette: Default::default(),
             images: Vec::new(),
             quote: None,
+            adding_images: 0,
             sent_thumbs: Default::default(),
             steps_open: std::collections::HashSet::new(),
             notice: None,
@@ -1959,6 +1965,16 @@ impl App {
             end_leftovers(&app.state.projects);
             // Off the UI thread: a big temp folder must not delay the first frame.
             std::thread::spawn(|| keep::remove_old_folders(&std::env::temp_dir()));
+            // Likewise the chat images nobody needs any more.
+            if let Some(folder) = store::folder() {
+                std::thread::spawn(move || {
+                    paste::remove_old(
+                        &folder.join("images"),
+                        &folder.join("state.json"),
+                        paste::KEEP,
+                    );
+                });
+            }
             app.restart_cut_turns()
         };
         // `--paste` does what Ctrl+V does, once, with the real clipboard.
@@ -3597,6 +3613,7 @@ impl App {
                     | Message::Edit(_)
                     | Message::Recall(_)
                     | Message::PasteKey
+                    | Message::ImagePasted(_)
                     | Message::PasteText(_)
                     | Message::RemoveImage(_)
                     | Message::QuoteWords(_)
@@ -5247,10 +5264,27 @@ impl App {
                     None => Task::none(),
                 }
             }
-            Message::PasteKey => match paste::clipboard_image() {
-                Some(image) => self.paste_image(image),
-                None => iced::clipboard::read().map(Message::PasteText),
-            },
+            Message::PasteKey => {
+                // Reading a big screenshot and saving its PNG takes a while:
+                // a thread of its own does it, and the box says so meanwhile.
+                // The demo never writes to the data folder.
+                let folder = store::folder()
+                    .filter(|_| !self.demo)
+                    .map(|folder| folder.join("images"));
+                self.adding_images += 1;
+                Task::perform(paste::read_in_background(folder), Message::ImagePasted)
+            }
+            Message::ImagePasted(result) => {
+                self.adding_images = self.adding_images.saturating_sub(1);
+                match result {
+                    Ok(Some(image)) => self.paste_image(image),
+                    Ok(None) => iced::clipboard::read().map(Message::PasteText),
+                    Err(error) => {
+                        self.notice = Some(error);
+                        Task::none()
+                    }
+                }
+            }
             Message::PasteText(Some(text)) => {
                 use iced::widget::text_editor::{Action, Edit};
                 let edit = self.update(Message::Edit(Action::Edit(Edit::Paste(text.into()))));
@@ -6327,6 +6361,8 @@ impl App {
         if self.images.len() < paste::MAX_IMAGES {
             self.images.push(image);
         } else {
+            // Its file is not needed: the message cannot carry it.
+            discard_unsent(std::slice::from_ref(&image));
             self.notice = Some(format!(
                 "A message can carry {} images at most.",
                 paste::MAX_IMAGES
@@ -6338,6 +6374,11 @@ impl App {
     /// The user wrote to the picked agent.
     /// Sends what is typed in the chat box to the agent that is open there.
     fn send(&mut self) -> Task<Message> {
+        // A pasted image still on its way belongs to this message.
+        if self.adding_images > 0 {
+            self.notice = Some(words::WAIT_FOR_IMAGE.to_owned());
+            return Task::none();
+        }
         let text = self.input.trim().to_owned();
         match self.selected {
             Some(id) if !text.is_empty() || !self.images.is_empty() => {
@@ -6415,6 +6456,10 @@ impl App {
     /// agent that is not working and not paused gets it at once, so a card
     /// is never left without a turn end to send it.
     fn hold(&mut self) -> Task<Message> {
+        if self.adding_images > 0 {
+            self.notice = Some(words::WAIT_FOR_IMAGE.to_owned());
+            return Task::none();
+        }
         let text = self.input.trim().to_owned();
         let (Some(pi), Some(id)) = (self.state.current, self.selected) else {
             return Task::none();
@@ -12692,6 +12737,43 @@ pub(crate) mod tests {
         let _ = app.update(Message::RemoveImage(0));
         assert!(app.images.is_empty());
         assert!(!path.exists(), "the file of an image taken out is removed");
+    }
+
+    #[test]
+    fn pasting_starts_a_task_and_leaves_the_window_free() {
+        let mut app = test_app();
+        // The task is only built here, not run: nothing is read or saved yet.
+        let task = app.update(Message::PasteKey);
+        assert_eq!(task.units(), 1, "the work is a task, not done inline");
+        assert!(app.images.is_empty());
+        assert_eq!(app.adding_images, 1, "the box says it is adding an image");
+        // When the work is done the image is in the box and the note is gone.
+        let _ = app.update(Message::ImagePasted(Ok(Some(paste::sample()))));
+        assert_eq!((app.images.len(), app.adding_images), (1, 0));
+    }
+
+    #[test]
+    fn sending_waits_for_an_image_still_being_added() {
+        let mut app = test_app();
+        app.input = "look at this".to_owned();
+        let _ = app.update(Message::PasteKey);
+        let _ = app.send();
+        assert_eq!(app.notice.as_deref(), Some(words::WAIT_FOR_IMAGE));
+        assert_eq!(
+            app.input, "look at this",
+            "nothing went out without the image"
+        );
+        let _ = app.update(Message::ImagePasted(Ok(Some(paste::sample()))));
+        assert_eq!((app.images.len(), app.adding_images), (1, 0));
+    }
+
+    #[test]
+    fn a_paste_that_fails_says_why_in_plain_words() {
+        let mut app = test_app();
+        let _ = app.update(Message::PasteKey);
+        let _ = app.update(Message::ImagePasted(Err(words::CLIPBOARD_BUSY.to_owned())));
+        assert_eq!(app.notice.as_deref(), Some(words::CLIPBOARD_BUSY));
+        assert_eq!((app.images.len(), app.adding_images), (0, 0));
     }
 
     #[test]

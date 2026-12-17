@@ -202,6 +202,23 @@ pub fn image_number(number: usize) -> String {
     format!("Image {number}")
 }
 
+/// Shown in the message box while a pasted image is read and saved.
+pub const ADDING_IMAGE: &str = "Adding image…";
+
+/// Send was pressed while a pasted image is still being added.
+pub const WAIT_FOR_IMAGE: &str = "Wait a moment: the image is still being added.";
+
+/// A paste found the clipboard in use by another program.
+pub const CLIPBOARD_BUSY: &str = "Could not read the image: the clipboard is busy. Try again.";
+
+/// A pasted image that cannot be used.
+pub const IMAGE_UNREADABLE: &str = "Could not add that image. Copy it again and try once more.";
+
+/// A pasted image that could not be written to the data folder.
+pub fn image_not_saved(reason: &str) -> String {
+    format!("Could not save the image: {reason}")
+}
+
 /// The Quote button of a message.
 pub const QUOTE: &str = "Quote";
 
