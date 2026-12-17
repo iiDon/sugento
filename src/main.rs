@@ -7245,11 +7245,9 @@ impl App {
             // the project, not the General history. A new chat gets the whole
             // brief; after that only what changed is told.
             let told = card.and_then(|card| {
-                let held = agent
-                    .chats
-                    .get(&card)
-                    .filter(|c| !reopening && c.session.is_some());
-                let (said, told) = thread_brief::tell(project, card, held.map(|c| &c.told))?;
+                let held = agent.chats.get(&card).filter(|c| c.session.is_some());
+                let (said, told) =
+                    thread_brief::tell_in(project, card, held.map(|c| &c.told), reopening)?;
                 Some((card, said, told))
             });
             // General hears each decision made in a card thread once.
@@ -8305,7 +8303,7 @@ impl App {
             }
             Action::NoteDecision { card, text } => {
                 // By default the decision is about the thread's own card.
-                let card = card.or_else(|| match project.agent(from)?.turn_thread {
+                let card = card.or_else(|| match project.agent(from)?.cut_thread {
                     model::Thread::Card(card) => {
                         project.cards.iter().any(|c| c.id == card).then_some(card)
                     }
@@ -8446,7 +8444,9 @@ impl App {
         let Some(agent) = project.agent_mut(from) else {
             return;
         };
-        match agent.turn_thread {
+        // A move or a queued user message can redirect the reply. Only
+        // the chat that received this prompt knows what it wrote.
+        match agent.cut_thread {
             model::Thread::Card(card) => {
                 if let Some(chat) = agent.chats.get_mut(&card)
                     && !chat.told.card.is_empty()

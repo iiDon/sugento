@@ -564,7 +564,7 @@ mod tests {
             (1, 0, "")
         );
         // No goal line in the brief while there is no goal.
-        assert!(!crate::thread_brief::project_brief(project).contains("Goal"));
+        assert!(!crate::thread_brief::project_brief(project).contains("Project goal:"));
     }
 
     #[test]

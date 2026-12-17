@@ -30,7 +30,8 @@ pub struct Told {
     /// The card: title, state, lead, pull request, steps.
     #[serde(default)]
     pub card: String,
-    /// The open cards by column.
+    /// The open cards by column. Cleared to refresh an interrupted card
+    /// without forgetting an acknowledged shared brief.
     #[serde(default)]
     pub board: String,
     /// `Project::decided` when it was told: later decisions are new to it.
@@ -198,30 +199,32 @@ fn goal_change(told: &str, goal: &str) -> String {
 }
 
 /// The whole decisions list after the user edited it.
-fn edited(project: &Project) -> String {
+fn edited<'a>(project: &'a Project, older: impl Iterator<Item = &'a String>) -> String {
     if project.decisions.is_empty() {
         "\nThe user removed all decisions.".to_owned()
     } else {
         listed(
             "The user edited the decisions. Decisions now:",
-            &project.decisions,
+            older.chain(&project.decisions),
         )
     }
 }
 
-/// The small brief every card thread shares: the project, its goal, columns
-/// with counts, and the decisions so far.
+/// The small brief every card thread shares.
 pub fn project_brief(project: &Project) -> String {
-    let goal = if project.goal.is_empty() {
-        String::new()
-    } else {
-        format!("{DATA} Goal: {}\n", data(&project.goal, GOAL_CHARS))
-    };
     format!(
-        "Project {}. {goal}{}{}",
-        crate::quoted(&project.name),
-        board(project),
+        "{}{}{}",
+        project_overview(project),
+        goal_change("", &project.goal),
         listed("Decisions so far:", &project.decisions)
+    )
+}
+
+fn project_overview(project: &Project) -> String {
+    format!(
+        "Project {}. {}",
+        crate::quoted(&project.name),
+        board(project)
     )
 }
 
@@ -293,6 +296,11 @@ fn last_report(project: &Project, card: u64) -> String {
 /// The whole brief of one open card thread: the card, then the project. None
 /// when the card is gone or over.
 pub fn brief(project: &Project, card: u64) -> Option<String> {
+    card_context(project, card, &project_brief(project))
+}
+
+/// A fresh process needs the card context even if it resumes an existing chat.
+fn card_context(project: &Project, card: u64, overview: &str) -> Option<String> {
     let mut text = format!(
         "[from system] This chat is only about card #{card} {}",
         card_line(project, card)?
@@ -302,7 +310,7 @@ pub fn brief(project: &Project, card: u64) -> Option<String> {
         text.push_str(&format!(" Last report: {}", crate::quoted(&last)));
     }
     text.push('\n');
-    text.push_str(&project_brief(project));
+    text.push_str(overview);
     text.push_str(
         "\nYou do not have the General chat. Talk about other cards or new work belongs in General.",
     );
@@ -315,7 +323,17 @@ pub fn brief(project: &Project, card: u64) -> Option<String> {
 /// decisions (all of them after the user edited the list).
 /// It is not told the last report again: that came to it as mail. Nothing is
 /// said when nothing changed. None when the card is gone or over.
+#[cfg(test)]
 pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option<String>, Told)> {
+    tell_in(project, card, told, false)
+}
+
+pub fn tell_in(
+    project: &Project,
+    card: u64,
+    told: Option<&Told>,
+    reopening: bool,
+) -> Option<(Option<String>, Told)> {
     let now = Told {
         card: card_line(project, card)?,
         board: board(project),
@@ -328,11 +346,12 @@ pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option
     let Some(told) = told.filter(|t| !t.card.is_empty()) else {
         return Some((brief(project, card), now));
     };
+    let reopening = reopening || told.board.is_empty();
     let mut text = String::new();
-    if now.card != told.card {
+    if !reopening && now.card != told.card {
         text.push_str(&format!("\nCard #{card} {}", now.card));
     }
-    if now.board != told.board {
+    if !reopening && now.board != told.board {
         text.push_str(&format!("\n{}", now.board));
     }
     text.push_str(&goal_change(&told.goal, &now.goal));
@@ -342,9 +361,19 @@ pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option
             decided_since(project, told.decided),
         ));
     } else {
-        text.push_str(&edited(project));
+        text.push_str(&edited(project, std::iter::empty()));
     }
-    let said = (!text.is_empty()).then(|| format!("[from system] Since your last message:{text}"));
+    // A live process closing does not erase the provider's chat history.
+    // Refresh the card on reopen, but diff the shared brief as usual.
+    let said = if reopening {
+        card_context(
+            project,
+            card,
+            &format!("{}{text}", project_overview(project)),
+        )
+    } else {
+        (!text.is_empty()).then(|| format!("[from system] Since your last message:{text}"))
+    };
     Some((said, now))
 }
 
@@ -461,7 +490,7 @@ pub fn for_general_chat(project: &Project, agent: &Agent) -> Option<String> {
     let goal = if new { "" } else { agent.goal_told.as_str() };
     let mut text = goal_change(goal, &project.goal);
     if !new && agent.edits_told != project.brief_edits {
-        text.push_str(&edited(project));
+        text.push_str(&edited(project, pending(agent)));
     } else {
         text.push_str(&general_decisions(project, (!new).then_some(agent.decided)));
     }
@@ -486,12 +515,16 @@ fn general_decisions(project: &Project, seen: Option<u64>) -> String {
     let Some(chief) = project.chief() else {
         return String::new();
     };
-    let older = chief
+    listed(head, pending(chief).chain(lines))
+}
+
+/// Includes evictions after an edit, before General has seen the edited list.
+fn pending(chief: &Agent) -> impl Iterator<Item = &String> {
+    chief
         .pending_decisions
         .iter()
         .filter(|(n, _)| *n > chief.decided)
-        .map(|(_, line)| line);
-    listed(head, older.chain(lines))
+        .map(|(_, line)| line)
 }
 
 /// The thread one waiting message belongs to, by what it says. Mail is filed

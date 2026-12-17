@@ -3746,7 +3746,7 @@ fn the_goal_is_in_every_brief_and_told_again_only_when_it_changes() {
     // A new card chat has it in its whole brief.
     let new = turn_in(&mut app, chief, &threads, 2, "hello");
     assert!(
-        new.contains("Goal: \"A shop app people can pay in\""),
+        new.contains("Project goal: \"A shop app people can pay in\""),
         "{new}"
     );
     // The user changes it in Settings: every chat is told the new goal once.
@@ -3849,6 +3849,80 @@ fn the_users_edit_of_the_decisions_wins_and_every_chat_hears_the_new_list() {
     assert!(app.state.projects[0].decisions.is_empty());
     let told = turn_in(&mut app, chief, &threads, 1, "news?");
     assert!(told.contains("The user removed all decisions."), "{told}");
+}
+
+#[test]
+fn reopening_live_chats_refreshes_the_card_but_only_delivers_unseen_shared_data() {
+    use crate::thread_brief::{note, set_goal};
+    let (mut app, chief) = quiet_chief_app();
+    let threads = three_threads(&app);
+    let project = &mut app.state.projects[0];
+    project.live_session = true;
+    chief_mut(project).set_spec(model::ModelSpec::parse("codex").unwrap());
+    set_goal(project, "Original goal");
+    note(project, None, "Original decision").unwrap();
+    start_chats(&mut app, chief, &threads[..2]);
+    for round in 0..2 {
+        let project = &mut app.state.projects[0];
+        set_goal(project, "Edited goal");
+        note(project, None, "Another decision").unwrap();
+        app.save();
+        app.state = crate::store::load();
+        for live in app.lives.values() {
+            live.close();
+        }
+        for at in [1, 0] {
+            let said = turn_in(&mut app, chief, &threads, at, "back");
+            if at == 1 {
+                assert!(said.contains("only about card"), "{said}");
+            }
+            assert!(!said.contains("Original"), "{said}");
+            for line in ["Edited goal", "Another decision"] {
+                assert_eq!(
+                    said.matches(line).count(),
+                    usize::from(round == 0),
+                    "{said}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_recovered_block_credits_the_card_chat_that_wrote_it() {
+    use crate::actions::parse_calls;
+    let (mut app, chief) = quiet_chief_app();
+    let threads = three_threads(&app);
+    start_chats(&mut app, chief, &threads[..2]);
+    let block = r#"```sugento
+[{"do":"note_decision","text":"Recovered decision"},{"do":"set_goal","text":"Recovered goal"}]
+```"#;
+    let agent = chief_mut(&mut app.state.projects[0]);
+    agent.in_flight = true;
+    assert!(agent.outbox.store(parse_calls(block).0));
+    app.save();
+    app.state = crate::store::load();
+    let _ = app.restart_cut_turns();
+    let continuation = prompt_of(&app, chief);
+    assert!(continuation.contains("only about card"), "{continuation}");
+    assert!(!continuation.contains("Recovered"), "{continuation}");
+    give_session(&mut app, chief, "chat-1");
+    end_turn(&mut app, chief);
+    let model::Thread::Card(card) = threads[1] else {
+        unreachable!()
+    };
+    let project = &app.state.projects[0];
+    let title = &project.cards.iter().find(|c| c.id == card).unwrap().title;
+    assert_eq!(
+        project.decisions[0],
+        format!("{}: Recovered decision", crate::card_design::clean(title))
+    );
+    for at in [0, 1] {
+        let said = turn_in(&mut app, chief, &threads, at, "back");
+        for line in ["Recovered goal", "Recovered decision"] {
+            assert_eq!(said.matches(line).count(), usize::from(at == 0), "{said}");
+        }
+    }
 }
 
 #[test]
