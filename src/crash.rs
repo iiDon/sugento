@@ -273,20 +273,23 @@ pub fn stop_watcher() -> bool {
 /// counts: WM_QUERYENDSESSION can still be cancelled.
 pub fn observe_session_end(hwnd: std::num::NonZeroIsize) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_ENDSESSION, WM_NCDESTROY};
 
     unsafe extern "system" fn session(
         hwnd: HWND,
         msg: u32,
         w: WPARAM,
         l: LPARAM,
-        _: usize,
+        id: usize,
         _: usize,
     ) -> LRESULT {
         if msg == WM_ENDSESSION && w != 0 {
             crate::store::log_exit("Windows session ended");
             stop_watcher();
+        } else if msg == WM_NCDESTROY {
+            // Remove only this callback, then pass destruction down the chain.
+            unsafe { RemoveWindowSubclass(hwnd, Some(session), id) };
         }
         unsafe { DefSubclassProc(hwnd, msg, w, l) }
     }
