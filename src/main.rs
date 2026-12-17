@@ -6893,7 +6893,10 @@ impl App {
                     let over = self.state.projects[pi]
                         .agent(id)
                         .is_some_and(|a| a.inbox.is_empty() && !a.needs_user);
-                    if let Some(why) = broke.as_ref().filter(|_| over) {
+                    if let Some(why) = broke
+                        .as_deref()
+                        .filter(|why| over && *why != session::NOT_STARTED)
+                    {
                         self.attempt_failed(pi, card, why);
                     }
                     // A worker that reported completion need not hold a live
@@ -7893,6 +7896,10 @@ impl App {
         else {
             return Task::none();
         };
+        // A late setup result must not overwrite the failure shown until Retry.
+        if queue::broken_card(project, card_id) {
+            return Task::none();
+        }
         let mut broke = None;
         match result {
             Ok(()) => {
@@ -7926,7 +7933,7 @@ impl App {
         let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
             return;
         };
-        let (repo, worker, issue) = (card.repo, card.worker, card.issue.unwrap_or_default());
+        let (repo, issue) = (card.repo, card.issue.unwrap_or_default());
         let lead = project.lead_of(repo).map(|a| a.id);
         match queue::attempt_failed(project, card_id, why) {
             Some(queue::Failure::Retry { tries }) => {
@@ -7939,21 +7946,7 @@ impl App {
                 }
                 self.remove_card(pi, card_id);
             }
-            Some(queue::Failure::Broken) => {
-                if let Some(agent) = project.agent_mut(worker) {
-                    agent.error = format!(
-                        "This task failed {} times, so it is not tried again. Last reason: {why}. Press Retry to try once more.",
-                        queue::MAX_FAILURES
-                    );
-                }
-                if let Some(lead) = lead {
-                    let text = format!(
-                        "Issue #{issue} failed {} times (last: {why}). It is not tried again until the user retries it. Do not start it another way.",
-                        queue::MAX_FAILURES
-                    );
-                    project.deliver(lead, "system", &text);
-                }
-            }
+            Some(queue::Failure::Broken) => queue::report_breaker(project, card_id),
             None => {}
         }
     }
@@ -10358,8 +10351,15 @@ pub(crate) mod tests {
             "Could not make its folder: no"
         );
         assert_eq!(state.attention(), Some(status::Attention::Problem));
+        let error = worker.error.clone();
+        let id = worker.id;
         let _ = app.on_worktree(0, last, Err("again".to_owned()));
         assert_eq!(breaker_mail(&app), 1);
+        assert_eq!(app.state.projects[0].agent(id).unwrap().error, error);
+        app.state.current = Some(0);
+        let _ = app.retry(id);
+        let item = &app.state.projects[0].queue[0];
+        assert_eq!((item.failed, item.last_failure.as_str()), (0, ""));
     }
 
     #[test]

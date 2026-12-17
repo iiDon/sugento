@@ -48,10 +48,14 @@ impl Item {
 
     /// What the board shows for an open breaker: the count and the last reason.
     pub fn broken_line(&self) -> String {
-        let count = format!("Failed {} times", self.failed);
+        format!("Failed {} times.{}", self.failed, self.reason())
+    }
+
+    fn reason(&self) -> String {
         match self.last_failure.trim() {
-            "" => format!("{count}."),
-            why => format!("{count}. Last reason: {why}."),
+            "" => String::new(),
+            why if why.ends_with(['.', '!', '?']) => format!(" Last reason: {why}"),
+            why => format!(" Last reason: {why}."),
         }
     }
 }
@@ -155,6 +159,33 @@ pub fn broken_note(project: &Project, repo: usize, issue: u64) -> Option<String>
     Some(format!(
         "Issue #{issue} failed {MAX_FAILURES} times{last}, so nothing new was started. Only the user can try it again."
     ))
+}
+
+/// Use the same saved reason for ordinary failures and interrupted turns.
+pub fn report_breaker(project: &mut Project, card_id: u64) {
+    let Some(item) = project
+        .queue
+        .iter()
+        .find(|i| i.card == Some(card_id) && i.broken())
+    else {
+        return;
+    };
+    let Some(card) = project.cards.iter().find(|c| c.id == card_id) else {
+        return;
+    };
+    let worker = card.worker;
+    let lead = project.lead_of(item.repo).map(|a| a.id);
+    let issue = item.issue;
+    let failure = format!("failed {} times.{}", item.failed, item.reason());
+    if let Some(agent) = project.agent_mut(worker) {
+        agent.error = format!("This task {failure} Press Retry to try again.");
+    }
+    if let Some(lead) = lead {
+        let text = format!(
+            "Issue #{issue} {failure} Wait for the user to retry it. Do not start it another way."
+        );
+        project.deliver(lead, "system", &text);
+    }
 }
 
 /// Is the breaker open for the task on this card?

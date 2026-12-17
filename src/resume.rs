@@ -535,6 +535,11 @@ fn continue_cut(project: &mut Project, id: AgentId) {
 /// Too many cut turns: nothing starts by itself, and the lead hears of it.
 fn give_up(project: &mut Project, id: AgentId) {
     let lead = project.parent_of(id);
+    let broken = project
+        .cards
+        .iter()
+        .find(|c| c.worker == id && queue::broken_card(project, c.id))
+        .map(|c| c.id);
     let Some(agent) = project.agent_mut(id) else {
         return;
     };
@@ -543,6 +548,10 @@ fn give_up(project: &mut Project, id: AgentId) {
     agent.notes.extend(notes.into_iter().chain(mail));
     agent.notes.extend(agent.inbox.drain(..));
     agent.resume.nudges = MAX_NUDGES;
+    if let Some(card) = broken {
+        queue::report_breaker(project, card);
+        return;
+    }
     agent.error = "Its turn was cut by restarts too often, so it is not continued. \
                    Press Retry to try once more."
         .to_owned();
@@ -1334,6 +1343,37 @@ mod tests {
         app.state.projects[0].queue.clear();
         let app = restart(&restart(&restart(&app)));
         assert!(!app.turns.contains_key(&(0, id)));
+    }
+
+    #[test]
+    fn a_restart_after_two_other_failures_shows_the_last_reason() {
+        let (mut app, id, _) = cut_app();
+        app.state.projects[0].queue[0].failed = 2;
+        let app = restart(&restart(&app));
+        let item = &app.state.projects[0].queue[0];
+        assert_eq!(item.last_failure, queue::RESTART);
+        assert!(
+            agent_of(&app, id)
+                .error
+                .contains("failed 3 times. Last reason: its turn was cut when the app closed.")
+        );
+    }
+
+    #[test]
+    fn a_pause_does_not_replace_a_queued_tasks_last_failure() {
+        for why in [crate::session::NOT_STARTED, "usage limit reached"] {
+            let (mut app, id, _) = cut_app();
+            let item = &mut app.state.projects[0].queue[0];
+            item.failed = 2;
+            item.last_failure = "earlier".to_owned();
+            let number = app.turns[&(0, id)].number;
+            let event = crate::runner::RunEvent::Finished {
+                error: Some(why.to_owned()),
+            };
+            let _ = app.update(crate::Message::Run(0, id, number, event));
+            let item = &app.state.projects[0].queue[0];
+            assert_eq!((item.failed, item.last_failure.as_str()), (2, "earlier"));
+        }
     }
 
     #[test]
