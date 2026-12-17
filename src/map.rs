@@ -60,11 +60,10 @@ pub struct MapView {
     pub chief: Option<Node>,
     pub leads: Vec<Node>,
     pub flows: Vec<Flow>,
-    /// The time to draw at. `None` while an agent is busy: the map reads the
-    /// clock at each redraw and asks for its own frames (see `ambient`).
-    /// Otherwise the time of the last rebuild: the redraws in between (a
-    /// card's spinner asks for ten a second) reuse the cached drawing.
-    pub time: Option<f32>,
+    /// Idle maps keep geometry only for the lifetime of this view. A new
+    /// agent state, selection, zoom or theme builds a new view even when
+    /// two rebuilds read exactly the same clock. Cache::draw checks size.
+    pub idle: Option<(f32, canvas::Cache)>,
     /// Everything is drawn this many times bigger.
     pub zoom: f32,
 }
@@ -89,20 +88,12 @@ impl MapView {
     }
 }
 
-/// The map drawn at one time, kept between rebuilds (#358).
-#[derive(Default)]
-pub struct MapCache {
-    cache: canvas::Cache,
-    /// The time (its bits) the cached drawing is of.
-    at: std::cell::Cell<Option<u32>>,
-}
-
 impl canvas::Program<Message> for MapView {
-    type State = MapCache;
+    type State = ();
 
     fn update(
         &self,
-        _state: &mut MapCache,
+        _state: &mut (),
         event: &iced::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -118,37 +109,28 @@ impl canvas::Program<Message> for MapView {
             };
             return Some(canvas::Action::publish(message).and_capture());
         }
-        ambient::on_event(event, self.time.is_none())
+        None
     }
 
     fn draw(
         &self,
-        state: &MapCache,
+        _state: &(),
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let Some(time) = self.time else {
-            // Read at draw time, so a redraw moves the orbits without a rebuild.
-            let mut frame = Frame::new(renderer, bounds.size());
-            self.paint(&mut frame, ambient::clock());
-            return vec![frame.into_geometry()];
-        };
-        // A rebuild brings a new time, and with it whatever else changed.
-        if state.at.replace(Some(time.to_bits())) != Some(time.to_bits()) {
-            state.cache.clear();
+        if let Some((time, cache)) = &self.idle {
+            return vec![cache.draw(renderer, bounds.size(), |frame| self.paint(frame, *time))];
         }
-        vec![
-            state
-                .cache
-                .draw(renderer, bounds.size(), |frame| self.paint(frame, time)),
-        ]
+        let mut frame = Frame::new(renderer, bounds.size());
+        self.paint(&mut frame, ambient::clock());
+        vec![frame.into_geometry()]
     }
 
     fn mouse_interaction(
         &self,
-        _state: &MapCache,
+        _state: &(),
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
@@ -693,23 +675,11 @@ fn draw_birth(frame: &mut Frame, p: f32, chief: Point, lead: Point, down: [Point
 /// A small ring of dots that goes round: "an agent is busy here".
 pub struct Spinner {
     pub color: Color,
-    /// Asks for its own frames (see `ambient`); false while the window is
-    /// minimised.
     pub live: bool,
 }
 
 impl canvas::Program<Message> for Spinner {
     type State = ();
-
-    fn update(
-        &self,
-        _state: &mut (),
-        event: &iced::Event,
-        _bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        ambient::on_event(event, self.live)
-    }
 
     fn draw(
         &self,
@@ -722,8 +692,11 @@ impl canvas::Program<Message> for Spinner {
         let mut frame = Frame::new(renderer, bounds.size());
         let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
         let reach = bounds.width.min(bounds.height) / 2.0 - 1.6;
-        // About a third of a turn of the bright dot a second.
-        let phase = (ambient::clock() * SPIN).fract();
+        let phase = if self.live {
+            (ambient::clock() * SPIN).fract()
+        } else {
+            0.0
+        };
         for step in 0..8 {
             let turn = step as f32 / 8.0;
             let angle = turn * std::f32::consts::TAU;

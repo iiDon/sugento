@@ -2011,10 +2011,9 @@ impl App {
         beat_steps(self.fast_motion(), self.hidden)
     }
 
-    /// Is slow motion on screen asking for its own frames? Not while the
-    /// window is minimised.
+    /// Should the visible widgets animate and ask for their own frames?
     pub fn live(&self) -> bool {
-        !self.hidden
+        !self.hidden && !self.state.reduce_motion
     }
 
     /// The time between two ticks now.

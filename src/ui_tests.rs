@@ -4231,19 +4231,57 @@ fn the_tick_is_slow_while_nothing_moves_and_fast_while_something_does() {
     assert_eq!(busy.ticks, 100 + SLOW_STEPS);
 }
 
-/// Guard for #358: the cost of an animation is the number of redraws a
-/// second (each tick rebuilds and lays out the whole board). A working card
-/// alone must stay at 10 a second; flying cards keep 30.
+/// Send real window events through iced. In particular, a zero-size ticker
+/// would silently disappear from the stack when the dots were the only motion.
 #[test]
-fn working_card_redraws_at_most_ten_times_a_second() {
-    // The rebuilds a second; the spinner and the breath draw their own ten
-    // frames a second without a rebuild (see `ambient`).
+fn typing_alone_requests_frames_only_while_visible_and_live() {
+    use iced::window::{Event, RedrawRequest};
+    use iced_runtime::user_interface::State;
+
+    let now = std::time::Instant::now();
+    let request = |view, event| {
+        let mut keys = Keys::new(view);
+        let (state, _) = keys.ui.update(
+            &[event],
+            keys.cursor,
+            &mut keys.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut keys.messages,
+        );
+        assert!(keys.messages.is_empty());
+        let State::Updated { redraw_request, .. } = state else {
+            panic!("a frame must not rebuild the view");
+        };
+        redraw_request
+    };
+    let mut app = test_app();
+    let dots = |app: &App| crate::ui::typing(app, iced::Color::WHITE);
+    let redraw = || iced::Event::Window(Event::RedrawRequested(now));
+    let next = RedrawRequest::At(now + std::time::Duration::from_millis(100));
+    assert_eq!(request(dots(&app), redraw()), next);
+    let moved = iced::Event::Mouse(iced::mouse::Event::CursorLeft);
+    assert_eq!(request(dots(&app), moved), RedrawRequest::Wait);
+    let below = iced::widget::column![iced::widget::Space::new().height(900), dots(&app)];
+    let scroll = iced::widget::scrollable(below).height(100);
+    assert_eq!(request(scroll.into(), redraw()), RedrawRequest::Wait);
+    app.hidden = true;
+    assert_eq!(request(dots(&app), redraw()), RedrawRequest::Wait);
+    app.hidden = false;
+    app.state.reduce_motion = true;
+    assert_eq!(request(dots(&app), redraw()), RedrawRequest::Wait);
+}
+
+/// The activity age on a working card (#446) reads wall time on each
+/// rebuild. A slow tick still has to rebuild it at least once a second.
+#[test]
+fn a_working_card_rebuilds_once_a_second_and_slides_keep_the_fast_tick() {
     let mut app = demo_app();
     app.demo = false;
     app.ticks = 100;
     assert!(app.animating() && !app.fast_motion());
     let per_second = |app: &App| 1000 / app.tick_interval().as_millis();
-    assert!(per_second(&app) <= 10, "{}", per_second(&app));
+    assert_eq!(app.tick_interval(), SLOW_TICK);
+    assert!(app.tick_interval() <= std::time::Duration::from_secs(1));
     // Real motion still runs at the full rate.
     app.tree_open = !app.tree_open;
     assert!(app.sliding() && per_second(&app) >= 30);
