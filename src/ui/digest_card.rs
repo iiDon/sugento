@@ -8,13 +8,14 @@ use crate::Message;
 use crate::digest::{Digest, Mark};
 use crate::icons::{Icon, icon};
 use crate::model::Project;
-use crate::style::{GREEN, LANE, MUTED, ORANGE, RED, TEXT, bold, ghost, mix, panel};
+use crate::style::{BLUE, GREEN, LANE, MUTED, ORANGE, RED, TEXT, bold, ghost, mix, panel};
 
 fn look(mark: Mark) -> (Icon, Color) {
     match mark {
         Mark::Done => (Icon::CheckCircle, GREEN),
         Mark::Waiting => (Icon::User, ORANGE),
         Mark::Failed => (Icon::Alert, RED),
+        Mark::Moving => (Icon::Play, BLUE),
         Mark::More => (Icon::Chat, MUTED),
     }
 }
@@ -74,8 +75,9 @@ fn card<'a>(title: &'a str, digest: &Digest) -> El<'a> {
             .on_press(Message::DismissDigest),
     ]
     .align_y(Center);
+    let summary = text(digest.summary()).size(12).color(MUTED);
     container(
-        container(column![head, lines].spacing(7))
+        container(column![head, summary, lines].spacing(7))
             .width(Fill)
             .padding(12)
             .style(panel(mix(LANE, GREEN, 0.05), GREEN.scale_alpha(0.3), 12.0)),

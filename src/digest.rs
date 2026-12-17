@@ -6,7 +6,7 @@
 use crate::card_design::clean;
 use crate::model::{Project, Thread};
 use crate::question;
-use crate::status::{self, Attention};
+use crate::status::{self, Attention, State};
 use crate::status_card::{TITLE, short};
 
 /// No input for this many seconds counts as being away.
@@ -19,6 +19,8 @@ pub enum Mark {
     Done,
     Waiting,
     Failed,
+    /// Work that is going on now: only the progress report has these.
+    Moving,
     /// The "and N more" line.
     More,
 }
@@ -38,13 +40,16 @@ pub struct Digest {
 }
 
 impl Digest {
-    /// The lines of the card: waiting first, then failed, then merged, at
-    /// most `MOST_LINES` with the last one saying how many more.
+    /// The lines of the card: what needs the user first, then what is
+    /// stuck, then what got done, then what is moving, at most `MOST_LINES`
+    /// with the last one saying how many more.
     pub fn shown(&self) -> Vec<Line> {
         let rank = |l: &Line| match l.mark {
             Mark::Waiting => 0,
             Mark::Failed => 1,
-            _ => 2,
+            Mark::Done => 2,
+            Mark::Moving => 3,
+            Mark::More => 4,
         };
         let mut lines = self.lines.clone();
         lines.sort_by_key(rank);
@@ -58,6 +63,32 @@ impl Digest {
             });
         }
         lines
+    }
+
+    /// One short line of counts, such as "2 need you · 1 stuck · 3 done".
+    /// Empty kinds are left out.
+    pub fn summary(&self) -> String {
+        let count = |mark| self.lines.iter().filter(|l| l.mark == mark).count();
+        let waiting = count(Mark::Waiting);
+        let parts = [
+            (
+                waiting,
+                if waiting == 1 {
+                    "needs you"
+                } else {
+                    "need you"
+                },
+            ),
+            (count(Mark::Failed), "stuck"),
+            (count(Mark::Done), "done"),
+            (count(Mark::Moving), "moving"),
+        ];
+        parts
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, word)| format!("{n} {word}"))
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ")
     }
 }
 
@@ -96,20 +127,27 @@ pub fn build(project: &Project, since: u64) -> Option<Digest> {
                 text: format!("Merged: {}{link}", name(&card.title)),
                 card: Some(card.id),
             });
+        } else if let Some(ended) = card.marks.ended.as_ref().filter(|_| !card.merged) {
+            let line = ended_line(card, ended);
+            if line.mark == Mark::Failed {
+                failed.push(line);
+            } else {
+                merged.push(line);
+            }
         } else if !card.is_over() {
             let state = status::of_card(project, card);
-            match state.attention() {
-                Some(Attention::NeedsYou) => waiting.push(Line {
+            if let Some(action) = action(&state) {
+                waiting.push(Line {
                     mark: Mark::Waiting,
-                    text: format!("Waiting for you: {}", name(&card.title)),
+                    text: format!("Needs you: {}. {action}", name(&card.title)),
                     card: Some(card.id),
-                }),
-                Some(Attention::Problem) => failed.push(Line {
+                });
+            } else if let Some(why) = stuck(&state) {
+                failed.push(Line {
                     mark: Mark::Failed,
-                    text: format!("{}: {}", name(&card.title), state.text(0)),
+                    text: format!("Stuck: {}. {why}", name(&card.title)),
                     card: Some(card.id),
-                }),
-                _ => {}
+                });
             }
         }
     }
@@ -133,6 +171,75 @@ pub fn build(project: &Project, since: u64) -> Option<Digest> {
     }
     let lines: Vec<Line> = waiting.into_iter().chain(failed).chain(merged).collect();
     (!lines.is_empty()).then_some(Digest { lines })
+}
+
+/// The one thing the user should do about a card in `state`, if it waits
+/// for them. Only a real decision counts, as in the needs-you column.
+fn action(state: &State) -> Option<&'static str> {
+    match state {
+        State::NeedsAnswer { yes_no: true, .. } => Some("Answer yes or no"),
+        State::NeedsAnswer { .. } => Some("Answer its question"),
+        State::LostToUser => Some("Its agent stopped replying: retry or end it"),
+        _ => None,
+    }
+}
+
+/// Why a card is stuck, in one plain sentence, if it is: it failed, ended
+/// early, waits out a usage limit, or its agent went quiet.
+fn stuck(state: &State) -> Option<String> {
+    if matches!(state, State::Lost { .. }) || state.attention() == Some(Attention::Problem) {
+        let text = state.text(crate::resume::local_offset());
+        let why = text.strip_prefix("Problem: ").unwrap_or(&text);
+        let mut why = why.trim_end_matches('.').to_owned();
+        if let Some(first) = why.get(..1).map(str::to_uppercase) {
+            why.replace_range(..1, &first);
+        }
+        return Some(why);
+    }
+    None
+}
+
+/// The line of a task its lead ended: done, or given up with its reason.
+fn ended_line(card: &crate::model::Card, ended: &crate::card_tools::Ended) -> Line {
+    use crate::card_tools::Outcome;
+    let title = name(&card.title);
+    let why = short(&clean(&ended.summary), TITLE).0;
+    let (mark, text) = match ended.outcome {
+        Outcome::Success => (Mark::Done, format!("Finished: {title}")),
+        Outcome::Cancelled => (Mark::Done, format!("Cancelled: {title}")),
+        Outcome::Failed if why.is_empty() => (Mark::Failed, format!("Gave up: {title}")),
+        Outcome::Failed => (Mark::Failed, format!("Gave up: {title}. {why}")),
+    };
+    Line {
+        mark,
+        text,
+        card: Some(card.id),
+    }
+}
+
+/// What a card is doing now, if it is moving: its live stage ("Testing",
+/// "CI 3/5 passed"), a review, or ready to merge. None for a card that is
+/// stuck, waits for the user, or has not started.
+fn moving(project: &Project, card: &crate::model::Card) -> Option<String> {
+    if card.is_over() || card.closed {
+        return None;
+    }
+    let state = status::of_card(project, card);
+    if state.attention().is_some() || state.needs_you() {
+        return None;
+    }
+    let live = project
+        .agent(card.worker)
+        .filter(|a| a.busy)
+        .and_then(|a| crate::stage::word(a.stage, card));
+    let doing = match state {
+        State::Working { step, .. } => live.unwrap_or(step),
+        State::ChecksRunning { passed, total } => format!("CI {passed}/{total} passed"),
+        State::WaitingForReview => "Waiting for review".to_owned(),
+        State::Done { ready: true } => "Ready to merge".to_owned(),
+        _ => return None,
+    };
+    Some(format!("{} ({doing})", name(&card.title)))
 }
 
 /// The digests after the user came back: what changed since `since` is added
@@ -177,6 +284,11 @@ pub fn update_all(projects: &[Project], since: u64, old: Vec<(u64, Digest)>) -> 
 // Built by the app from board facts with `build`; it never asks an agent, so
 // a report costs no tokens, and it never starts, restarts or messages any
 // agent. A stop or cancel by the user is therefore never undone by it.
+//
+// Each line is one of four kinds, in this order on the card: what needs the
+// user (with the one thing to do), what is stuck (with why), what got done
+// (merged, finished, cancelled), and what is moving (its live stage from
+// `stage::word`, CI counts, review, ready to merge).
 
 /// The default minutes between reports. 0 turns them off.
 pub const DEFAULT_REPORT_MINUTES: u32 = 60;
@@ -264,6 +376,19 @@ pub fn report(
             line.text = format!("{} (since {})", line.text, crate::model::ago(card.updated));
         }
     }
+    // What is moving now. It alone never makes a report: `fresh` did.
+    for card in &project.cards {
+        if lines.iter().any(|l| l.card == Some(card.id)) {
+            continue;
+        }
+        if let Some(text) = moving(project, card) {
+            lines.push(Line {
+                mark: Mark::Moving,
+                text: format!("Moving: {text}"),
+                card: Some(card.id),
+            });
+        }
+    }
     // What was merged and not yet seen stays, within the cap `shown` applies.
     for line in old.into_iter().flat_map(|d| d.lines.iter()) {
         if line.mark == Mark::Done && !lines.iter().any(|l| l.card == line.card) {
@@ -271,6 +396,14 @@ pub fn report(
         }
     }
     Some(Digest { lines })
+}
+
+/// For screenshots of the demo: `project` in Autopilot, with the report
+/// it would make if the last one was an hour ago.
+pub fn demo(project: &mut Project) -> Option<Digest> {
+    project.mode = crate::model::Mode::Autopilot;
+    let now = crate::model::now();
+    report(project, project.report_minutes, now - 3600, now, None)
 }
 
 #[cfg(test)]
@@ -415,5 +548,165 @@ mod report_tests {
         let second = report(&p, 60, 5000, 5000 + 3600, Some(&first)).unwrap();
         let done = |d: &Digest| d.lines.iter().filter(|l| l.mark == Mark::Done).count();
         assert_eq!(done(&second), 2);
+    }
+    fn pr(checks_failed: u32) -> crate::model::PrInfo {
+        crate::model::PrInfo {
+            number: 77,
+            branch: "b".to_owned(),
+            state: "OPEN".to_owned(),
+            review: String::new(),
+            mergeable: "MERGEABLE".to_owned(),
+            checks_total: 2,
+            checks_passed: 1,
+            checks_failed,
+        }
+    }
+
+    /// Four open cards changed at 2000: merged, asks a yes/no question, has
+    /// a failed check, and one testing (not changed). Every worker starts idle.
+    fn board() -> Project {
+        let mut p = project(true);
+        p.cards.retain(|c| !c.is_over());
+        assert!(p.cards.len() >= 4, "the demo has four open cards");
+        for a in &mut p.agents {
+            a.busy = false;
+            a.ready = true;
+            a.kept.clear();
+            a.inbox.clear();
+            a.error.clear();
+            a.transcript.clear();
+            a.stopped_by_user = false;
+            a.resume.paused_until = 0;
+        }
+        for c in &mut p.cards {
+            c.updated = 10;
+        }
+        p.cards[0].merged = true;
+        p.cards[0].merged_at = 2000;
+        p.cards[0].pr = Some(pr(0));
+        p.cards[1].updated = 2000;
+        let asker = p.cards[1].worker;
+        crate::question::ask(p.agent_mut(asker).unwrap(), 1, "Can I add a cache?", vec![]);
+        p.cards[2].updated = 2000;
+        p.cards[2].done = true;
+        p.cards[2].pr = Some(pr(1));
+        p.cards[3].pr = None;
+        p.cards[3].done = false;
+        let tester = p.cards[3].worker;
+        let a = p.agent_mut(tester).unwrap();
+        a.busy = true;
+        a.activity = "Running cargo test".to_owned();
+        a.stage = crate::stage::of(&a.activity);
+        p
+    }
+
+    fn line_of(d: &Digest, card: u64) -> &Line {
+        d.lines
+            .iter()
+            .find(|l| l.card == Some(card))
+            .unwrap_or_else(|| panic!("no line for card {card}: {:?}", d.lines))
+    }
+
+    #[test]
+    fn a_report_says_done_moving_stuck_and_needs_you_from_the_board() {
+        let p = board();
+        let d = report(&p, 60, 1000, 1000 + 3600, None).unwrap();
+        let ids: Vec<u64> = p.cards.iter().take(4).map(|c| c.id).collect();
+        let done = line_of(&d, ids[0]);
+        assert_eq!(done.mark, Mark::Done);
+        assert!(done.text.starts_with("Merged: ") && done.text.ends_with("(#77)"));
+        // One action for the user, with how long it has waited.
+        let ask = line_of(&d, ids[1]);
+        assert_eq!(ask.mark, Mark::Waiting);
+        assert!(ask.text.contains(". Answer yes or no"), "{}", ask.text);
+        assert!(ask.text.contains("(since "), "{}", ask.text);
+        // Stuck, and why, without the "Problem:" prefix.
+        let stuck = line_of(&d, ids[2]);
+        assert_eq!(stuck.mark, Mark::Failed);
+        assert!(
+            stuck.text.starts_with("Stuck: ")
+                && stuck.text.ends_with(". A check failed on the pull request"),
+            "{}",
+            stuck.text
+        );
+        // Moving, with the live stage of its worker.
+        let moving = line_of(&d, ids[3]);
+        assert_eq!(moving.mark, Mark::Moving);
+        assert!(moving.text.ends_with("(Testing)"), "{}", moving.text);
+        // The user's line comes first; moving comes after what got done.
+        let shown = d.shown();
+        assert_eq!(shown[0].mark, Mark::Waiting);
+        let rank = |m| shown.iter().position(|l| l.mark == m);
+        if let (Some(done), Some(moving)) = (rank(Mark::Done), rank(Mark::Moving)) {
+            assert!(done < moving);
+        }
+    }
+
+    #[test]
+    fn moving_work_alone_makes_no_report() {
+        let mut p = board();
+        // Nothing changed after the last report; one card is still testing.
+        for c in &mut p.cards {
+            c.updated = 10;
+            c.merged_at = c.merged_at.min(10);
+        }
+        let asker = p.cards[1].worker;
+        if let Some(a) = p.agent_mut(asker) {
+            a.transcript.clear();
+        }
+        assert!(report(&p, 60, 1000, 1000 + 3600, None).is_none());
+    }
+
+    #[test]
+    fn nothing_running_makes_no_report() {
+        let mut p = board();
+        p.agents.iter_mut().for_each(|a| a.busy = false);
+        assert!(report(&p, 60, 1000, 1000 + 99_999, None).is_none());
+    }
+
+    #[test]
+    fn an_ended_task_is_done_or_given_up_with_its_reason() {
+        use crate::card_tools::{Ended, Outcome};
+        let mut p = board();
+        let end = |outcome, summary: &str| Ended {
+            outcome,
+            summary: summary.to_owned(),
+            column: 0,
+            cancelled_issue: false,
+        };
+        p.cards[2].pr = None;
+        p.cards[2].marks.ended = Some(end(Outcome::Failed, "The API has no such field."));
+        p.cards[3].updated = 2000;
+        p.cards[3].marks.ended = Some(end(Outcome::Success, "Shipped."));
+        let d = build(&p, 1000).unwrap();
+        let gave_up = line_of(&d, p.cards[2].id);
+        assert_eq!(gave_up.mark, Mark::Failed);
+        assert!(gave_up.text.starts_with("Gave up: "), "{}", gave_up.text);
+        assert!(gave_up.text.ends_with("The API has no such field."));
+        let finished = line_of(&d, p.cards[3].id);
+        assert_eq!(finished.mark, Mark::Done);
+        assert!(finished.text.starts_with("Finished: "));
+    }
+
+    #[test]
+    fn the_summary_counts_each_kind_and_skips_empty_ones() {
+        let line = |mark| Line {
+            mark,
+            text: String::new(),
+            card: None,
+        };
+        let d = Digest {
+            lines: vec![
+                line(Mark::Waiting),
+                line(Mark::Done),
+                line(Mark::Done),
+                line(Mark::Moving),
+            ],
+        };
+        assert_eq!(d.summary(), "1 needs you \u{b7} 2 done \u{b7} 1 moving");
+        let d = Digest {
+            lines: vec![line(Mark::Waiting), line(Mark::Waiting), line(Mark::Failed)],
+        };
+        assert_eq!(d.summary(), "2 need you \u{b7} 1 stuck");
     }
 }
