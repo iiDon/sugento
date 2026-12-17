@@ -2,22 +2,41 @@
 //! and dots that travel along a line when work goes down or a report comes up.
 //! When a lead starts a worker, a spark runs down the line, the lead flashes,
 //! and the spark drops onto the board where the new card appears.
+//!
+//! The map is a short strip of its own above the boards (#454). It is scaled
+//! to the strip's width, apart from the board zoom, so the whole team shows
+//! at once; its text is never drawn smaller than [`MIN_TEXT`]. With too
+//! little room it scrolls sideways instead.
 
 use std::time::Instant;
 
 use iced::widget::canvas::{self, Frame, Path, Stroke};
-use iced::{Color, Point, Rectangle, Renderer, Theme, Vector, mouse};
+use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
 use crate::Message;
 use crate::ambient;
 use crate::model::AgentId;
 use crate::style::{BG, BLUE, GREEN, LINE, MUTED, ORANGE, TEXT, VIOLET, bold, mix};
 
-pub const HEIGHT: f32 = 214.0;
-const CHIEF_Y: f32 = 48.0;
-pub const LEAD_Y: f32 = 150.0;
+/// The map's own height, before it is scaled to the strip.
+pub const HEIGHT: f32 = 156.0;
+const CHIEF_Y: f32 = 46.0;
+const LEAD_Y: f32 = 122.0;
 const CHIEF_R: f32 = 28.0;
-pub const LEAD_R: f32 = 18.0;
+const LEAD_R: f32 = 18.0;
+/// The strip above the boards is never taller than this.
+pub const STRIP_MAX_H: f32 = 140.0;
+/// No text on the map, and no card text after Fit, is drawn smaller than
+/// this many pixels.
+pub const MIN_TEXT: f32 = 10.0;
+/// The smallest text on the map: the state line under a name.
+const SMALL_TEXT: f32 = 12.0;
+/// The map is never drawn smaller than this, so its text stays readable.
+pub const MIN_SCALE: f32 = MIN_TEXT / SMALL_TEXT;
+/// Room at both ends of the strip, before scaling.
+const MARGIN: f32 = 12.0;
+/// The least room between two leads and their words, before scaling.
+const LEAD_GAP: f32 = 20.0;
 /// How far a spinner's phase goes in a second (the old 0.01 per 33 ms tick).
 const SPIN: f32 = 0.01 / 0.033;
 
@@ -42,8 +61,11 @@ pub struct Node {
     pub selected: bool,
     /// Drawn fainter: the repo's board is not on screen right now.
     pub dim: bool,
-    /// Where this lead's board starts below the map: new workers drop there.
-    pub drop_x: f32,
+    /// The repo of a team lead; `None` for the orchestrator.
+    pub repo: Option<usize>,
+    /// How far to scroll the boards sideways to bring this lead's board
+    /// into view; `None` when its board is not on screen.
+    pub board_x: Option<f32>,
     /// One small moon per task of this lead, in the colour of its column.
     pub moons: Vec<Color>,
 }
@@ -70,7 +92,103 @@ pub struct MapView {
     pub zoom: f32,
 }
 
+/// Where everything on the map goes in a strip of a given width.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Framing {
+    /// Everything is drawn this many times bigger; never below
+    /// [`MIN_SCALE`].
+    pub scale: f32,
+    /// The size of the drawing on screen. Wider than the strip means the
+    /// strip scrolls sideways.
+    pub size: Size,
+    /// Where the orchestrator stands, before scaling.
+    pub chief_x: f32,
+    /// Where each lead stands, before scaling, in the order given.
+    pub lead_xs: Vec<f32>,
+}
+
+/// How far a node with its name and state line reaches to its left and to
+/// its right, before scaling.
+pub fn reach(node: &Node, is_chief: bool) -> (f32, f32) {
+    let radius = if is_chief { CHIEF_R } else { LEAD_R };
+    let orbit = orbit_of(radius, is_chief);
+    let title_size = if is_chief { 17.0 } else { 14.0 };
+    let measure = |words: &str, size: f32, font: iced::Font| {
+        crate::ui::words_width(words, size, font, f32::INFINITY)
+    };
+    let title = measure(&node.title, title_size, bold());
+    // The status dot, the state, and " · " with the model or tasks.
+    let mut line = 14.0 + measure(&node.state.0, SMALL_TEXT, iced::Font::DEFAULT);
+    if !node.info.is_empty() {
+        line += measure(
+            &format!(" · {}", node.info),
+            SMALL_TEXT,
+            iced::Font::DEFAULT,
+        );
+    }
+    // An orbit dot sticks out 5 px past the orbit.
+    (orbit + 5.0, orbit + label_gap(is_chief) + title.max(line))
+}
+
+/// Lays the map out in a strip `width` pixels wide: the orchestrator in the
+/// middle on top, the leads in a row under it with the spare room shared
+/// out between them. Scaled so it fits the strip's width and height, but
+/// never below [`MIN_SCALE`]; then it is wider than the strip and scrolls.
+pub fn frame(width: f32, chief: Option<&Node>, leads: &[Node]) -> Framing {
+    let reaches: Vec<(f32, f32)> = leads.iter().map(|lead| reach(lead, false)).collect();
+    let row: f32 = reaches
+        .iter()
+        .map(|(left, right)| left + right)
+        .sum::<f32>()
+        + LEAD_GAP * leads.len().saturating_sub(1) as f32;
+    let chief_reach = chief.map(|chief| reach(chief, true));
+    let top = chief_reach.map_or(0.0, |(left, right)| left + right);
+    let needed = row.max(top) + 2.0 * MARGIN;
+    let scale = (STRIP_MAX_H / HEIGHT)
+        .min(1.0)
+        .min(width.max(1.0) / needed)
+        .max(MIN_SCALE);
+    let room = (width / scale).max(needed);
+    // Spare room goes round each lead evenly, so they spread out.
+    let spare = (room - 2.0 * MARGIN - row + LEAD_GAP * leads.len().saturating_sub(1) as f32)
+        / leads.len().max(1) as f32;
+    let mut at = MARGIN;
+    let lead_xs = reaches
+        .iter()
+        .map(|(left, right)| {
+            let x = at + spare / 2.0 + left;
+            at += spare + left + right;
+            x
+        })
+        .collect();
+    // The orchestrator stands in the middle, unless its words would run
+    // off the right end.
+    let chief_x = chief_reach.map_or(room / 2.0, |(left, right)| {
+        (room / 2.0).min(room - MARGIN - right).max(MARGIN + left)
+    });
+    Framing {
+        scale,
+        size: Size::new(room * scale, HEIGHT * scale),
+        chief_x,
+        lead_xs,
+    }
+}
+
 impl MapView {
+    /// Places the nodes for a strip `width` pixels wide and returns the
+    /// size of the drawing on screen.
+    pub fn frame(&mut self, width: f32) -> Size {
+        let framing = frame(width, self.chief.as_ref(), &self.leads);
+        if let Some(chief) = &mut self.chief {
+            chief.x = framing.chief_x;
+        }
+        for (lead, x) in self.leads.iter_mut().zip(&framing.lead_xs) {
+            lead.x = *x;
+        }
+        self.zoom = framing.scale;
+        framing.size
+    }
+
     fn spots(&self) -> impl Iterator<Item = (&Node, Point, f32, bool)> {
         let chief = self
             .chief
@@ -104,9 +222,16 @@ impl canvas::Program<Message> for MapView {
         if let iced::Event::Mouse(mouse::Event::ButtonPressed(button)) = event {
             let at = cursor.position_in(bounds)?;
             let id = self.hit(Point::new(at.x / self.zoom, at.y / self.zoom))?;
-            let message = match button {
-                mouse::Button::Left => Message::SelectAgent(id),
-                mouse::Button::Right => Message::OpenAgent(id),
+            // A lead's click also brings its board into view.
+            let board_x = self
+                .leads
+                .iter()
+                .find(|l| l.id == id)
+                .and_then(|l| l.board_x);
+            let message = match (button, board_x) {
+                (mouse::Button::Left, Some(x)) => Message::ShowLead(id, x),
+                (mouse::Button::Left, None) => Message::SelectAgent(id),
+                (mouse::Button::Right, _) => Message::OpenAgent(id),
                 _ => return None,
             };
             return Some(canvas::Action::publish(message).and_capture());
@@ -138,7 +263,7 @@ impl canvas::Program<Message> for MapView {
     ) -> mouse::Interaction {
         let over = cursor
             .position_in(bounds)
-            .and_then(|at| self.hit(at))
+            .and_then(|at| self.hit(Point::new(at.x / self.zoom, at.y / self.zoom)))
             .is_some();
         if over {
             mouse::Interaction::Pointer
@@ -159,8 +284,9 @@ impl MapView {
                 let to = Point::new(lead.x, LEAD_Y - LEAD_R);
                 // Leaves the orchestrator going straight down and arrives at
                 // the lead going straight down, like a tidy org chart.
-                let c1 = Point::new(from.x, from.y + 46.0);
-                let c2 = Point::new(to.x, to.y - 48.0);
+                let drop = to.y - from.y;
+                let c1 = Point::new(from.x, from.y + drop * 0.82);
+                let c2 = Point::new(to.x, to.y - drop * 0.86);
                 let line = Path::new(|builder| {
                     builder.move_to(from);
                     builder.bezier_curve_to(c1, c2, to);
@@ -172,21 +298,6 @@ impl MapView {
                         .with_color(LINE.scale_alpha(fade))
                         .with_width(2.0),
                 );
-                // The short line from the lead down to its board.
-                let down_from = Point::new(lead.x, LEAD_Y + LEAD_R);
-                let down_to = Point::new(lead.drop_x, HEIGHT);
-                let d1 = Point::new(down_from.x, down_from.y + 22.0);
-                let d2 = Point::new(down_to.x, down_to.y - 24.0);
-                if !lead.dim {
-                    let drop = Path::new(|builder| {
-                        builder.move_to(down_from);
-                        builder.bezier_curve_to(d1, d2, down_to);
-                    });
-                    frame.stroke(&drop, Stroke::default().with_color(LINE).with_width(2.0));
-                    // The plug where the line enters the board's frame.
-                    frame.fill(&Path::circle(down_to, 5.0), LINE);
-                    frame.fill(&Path::circle(down_to, 2.5), mix(LINE, VIOLET, 0.6));
-                }
                 // A real message on its way: blue from the orchestrator
                 // down to the lead, green from the lead up with a report.
                 if let Some((t, down)) = flow.pulse {
@@ -329,7 +440,7 @@ fn draw_node(
         (Mood::Idle, false) => GREEN,
     };
     let busy = node.mood == Mood::Busy;
-    let orbit = radius + if is_chief { 11.0 } else { 9.0 };
+    let orbit = orbit_of(radius, is_chief);
     let spin = time * if busy { 2.6 } else { 0.5 };
 
     // The orbit: a thin track, a soft sweep that goes round like a
@@ -545,7 +656,7 @@ fn draw_node(
 
     // The name, and under it one line: a status dot, what the agent is
     // doing, and its model or number of tasks.
-    let left = center.x + orbit + if is_chief { 20.0 } else { 16.0 };
+    let left = center.x + orbit + label_gap(is_chief);
     let title_size = if is_chief { 17.0 } else { 14.0 };
     let top = center.y - (title_size + 22.0) / 2.0;
     frame.fill_text(canvas::Text {
@@ -579,22 +690,33 @@ fn draw_node(
         content: state.clone(),
         position: Point::new(left + 14.0, row),
         color: mix(status_color, TEXT, 0.25).scale_alpha(fade),
-        size: 12.0.into(),
+        size: SMALL_TEXT.into(),
         shaping: iced::widget::text::Shaping::Advanced,
         ..canvas::Text::default()
     });
     if !node.info.is_empty() {
-        let after =
-            left + 14.0 + crate::ui::words_width(state, 12.0, iced::Font::DEFAULT, f32::INFINITY);
+        let after = left
+            + 14.0
+            + crate::ui::words_width(state, SMALL_TEXT, iced::Font::DEFAULT, f32::INFINITY);
         frame.fill_text(canvas::Text {
             content: format!(" · {}", node.info),
             position: Point::new(after, row),
             color: MUTED.scale_alpha(fade),
-            size: 12.0.into(),
+            size: SMALL_TEXT.into(),
             shaping: iced::widget::text::Shaping::Advanced,
             ..canvas::Text::default()
         });
     }
+}
+
+/// The ring of dots round a node of this radius.
+fn orbit_of(radius: f32, is_chief: bool) -> f32 {
+    radius + if is_chief { 11.0 } else { 9.0 }
+}
+
+/// The room between a node's orbit and its name.
+fn label_gap(is_chief: bool) -> f32 {
+    if is_chief { 20.0 } else { 16.0 }
 }
 
 /// A worker is born. `p` goes from 0 to 1:
@@ -1265,5 +1387,140 @@ mod tests {
         };
         assert!(sparks.next_frame(after(start, 0.5)).is_some());
         assert_eq!(sparks.next_frame(after(start, 1.2)), None);
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    fn node(id: u64, title: &str, state: &str, info: &str) -> Node {
+        Node {
+            id,
+            x: 0.0,
+            title: title.to_owned(),
+            state: (state.to_owned(), Mood::NeedsUser),
+            info: info.to_owned(),
+            mark: None,
+            mood: Mood::Idle,
+            selected: false,
+            dim: false,
+            repo: None,
+            board_x: None,
+            moons: Vec::new(),
+        }
+    }
+
+    /// The demo team with its longest words: every lead needs you.
+    fn demo_team() -> (Node, Vec<Node>) {
+        let chief = node(0, "Orchestrator", "needs you", "Fable 5.2");
+        let leads = vec![
+            node(1, "web", "needs you", "11 tasks"),
+            node(2, "api", "needs you", "6 tasks"),
+            node(3, "mobile", "needs you", "5 tasks"),
+        ];
+        (chief, leads)
+    }
+
+    /// The strip's width in a window this wide, with the project list
+    /// (232 px), the chat (372 px) and their two grips (7 px each) open.
+    fn strip_width(window: f32) -> f32 {
+        window - 232.0 - 372.0 - 2.0 * 7.0
+    }
+
+    /// Asserts every node and its words lie inside the drawing and that no
+    /// two leads overlap.
+    fn assert_inside(framing: &Framing, chief: &Node, leads: &[Node], what: &str) {
+        let room = framing.size.width / framing.scale;
+        let (left, right) = reach(chief, true);
+        assert!(
+            framing.chief_x - left >= -0.01 && framing.chief_x + right <= room + 0.01,
+            "{what}: the orchestrator runs off the strip"
+        );
+        let mut end = 0.0;
+        for (lead, x) in leads.iter().zip(&framing.lead_xs) {
+            let (left, right) = reach(lead, false);
+            assert!(x - left >= end - 0.01, "{what}: {} overlaps", lead.title);
+            assert!(x + right <= room + 0.01, "{what}: {} runs off", lead.title);
+            end = x + right;
+        }
+        assert!(
+            framing.size.height <= STRIP_MAX_H + 0.01,
+            "{what}: too tall"
+        );
+        assert!(framing.scale >= MIN_SCALE, "{what}: text too small");
+        assert!(SMALL_TEXT * framing.scale >= MIN_TEXT - 0.01);
+    }
+
+    #[test]
+    fn the_strip_shows_the_whole_team_readably_at_common_window_sizes() {
+        let (chief, leads) = demo_team();
+        for (window, height) in [(1280.0, 800.0), (1440.0, 900.0), (1920.0, 1080.0)] {
+            let width = strip_width(window);
+            let framing = frame(width, Some(&chief), &leads);
+            let what = format!("{window}x{height}, strip {width}");
+            assert_inside(&framing, &chief, &leads, &what);
+            assert!(
+                framing.size.width <= width + 0.01,
+                "{what}: the strip scrolls ({} wide)",
+                framing.size.width
+            );
+            assert_eq!(framing.lead_xs.len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_narrow_strip_scrolls_instead_of_shrinking_the_text() {
+        let (chief, leads) = demo_team();
+        let framing = frame(240.0, Some(&chief), &leads);
+        assert_eq!(framing.scale, MIN_SCALE);
+        assert!(
+            framing.size.width > 240.0,
+            "the drawing is wider: it scrolls"
+        );
+        assert_inside(&framing, &chief, &leads, "240 px");
+    }
+
+    #[test]
+    fn a_wide_strip_spreads_the_leads_and_stays_short() {
+        let (chief, leads) = demo_team();
+        let framing = frame(3000.0, Some(&chief), &leads);
+        assert_inside(&framing, &chief, &leads, "3000 px");
+        assert!((framing.size.width - 3000.0).abs() < 0.5, "fills the strip");
+        // The spare room is shared out: the leads stand far apart.
+        let first = framing.lead_xs[0];
+        let last = framing.lead_xs[2];
+        assert!(last - first > 1500.0 / framing.scale);
+        // The orchestrator stands in the middle.
+        assert!((framing.chief_x * framing.scale - 1500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn many_leads_keep_readable_text() {
+        let chief = node(0, "Orchestrator", "working", "Fable 5.2");
+        let leads: Vec<Node> = (1..=8)
+            .map(|n| node(n, &format!("repo-{n}"), "working", "12 tasks"))
+            .collect();
+        let framing = frame(strip_width(1440.0), Some(&chief), &leads);
+        assert_inside(&framing, &chief, &leads, "eight leads");
+    }
+
+    #[test]
+    fn framing_places_the_nodes_and_sets_the_scale() {
+        let (chief, leads) = demo_team();
+        let mut view = MapView {
+            chief: Some(chief),
+            leads,
+            flows: Vec::new(),
+            idle: None,
+            zoom: 1.0,
+        };
+        let size = view.frame(800.0);
+        let framing = frame(800.0, view.chief.as_ref(), &view.leads);
+        assert_eq!(size, framing.size);
+        assert_eq!(view.zoom, framing.scale);
+        assert_eq!(view.chief.as_ref().map(|c| c.x), Some(framing.chief_x));
+        let xs: Vec<f32> = view.leads.iter().map(|l| l.x).collect();
+        assert_eq!(xs, framing.lead_xs);
     }
 }

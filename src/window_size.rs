@@ -22,6 +22,22 @@ pub const START: Size = Size::new(1480.0, 880.0);
 /// The smallest the window can be made, in logical pixels.
 pub const MIN: Size = Size::new(1100.0, 640.0);
 
+/// `--demo --size 1280x800` requests a window size in logical pixels.
+pub fn requested() -> Size {
+    let demo = std::env::args().any(|arg| arg == "--demo");
+    from_args(demo, crate::argument("--size").as_deref())
+}
+
+fn from_args(demo: bool, size: Option<&str>) -> Size {
+    let size = size
+        .filter(|_| demo)
+        .and_then(|raw| raw.split_once('x'))
+        .and_then(|(w, h)| Some(Size::new(w.trim().parse().ok()?, h.trim().parse().ok()?)))
+        .filter(|s| s.width >= 400.0 && s.height >= 300.0)
+        .unwrap_or(START);
+    clamp(size, 1.0, None)
+}
+
 /// `size` (logical pixels) made safe to draw. Each side is at most
 /// [`MAX_SIDE`] physical pixels at `scale` (physical pixels per logical
 /// pixel), and at most the `screen` side when that is known. A size with a
@@ -67,7 +83,7 @@ pub fn fit<T: Send + 'static>(zoom: f32) -> Task<T> {
                 .chain(window::set_mode(id, window::Mode::Windowed));
             #[cfg(not(windows))]
             let fitted = window::monitor_size(id).then(move |screen| {
-                let fitted = clamp(START, scale, screen);
+                let fitted = clamp(requested(), scale, screen);
                 if fitted == START {
                     Task::none()
                 } else {
@@ -88,6 +104,17 @@ mod tests {
 
     fn physical(size: Size, scale: f32) -> (f32, f32) {
         (size.width * scale, size.height * scale)
+    }
+
+    #[test]
+    fn only_demo_accepts_a_size_and_the_surface_limit_still_applies() {
+        assert_eq!(from_args(false, Some("1280x800")), START);
+        assert_eq!(from_args(true, None), START);
+        assert_eq!(from_args(true, Some("badx800")), START);
+        assert_eq!(from_args(true, Some("1280x800")), Size::new(1280.0, 800.0));
+        let large = from_args(true, Some("2317x40912"));
+        assert_eq!(large, Size::new(2317.0, MAX_SIDE));
+        assert_eq!(clamp(large, 2.0, None), Size::new(2317.0, 4096.0));
     }
 
     #[test]

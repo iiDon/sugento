@@ -1625,14 +1625,11 @@ fn edge_fades<'a>(app: &App, content: El<'a>) -> El<'a> {
     layers.into()
 }
 
-/// Where a repo's team lead stands on the map. With every board on screen,
-/// each lead stands above the middle of its own board.
-fn lead_x(project: &Project, shown: &[usize], index: usize, width: f32, board_width: f32) -> f32 {
-    let all = shown.len() == project.repos.len();
-    match shown.iter().position(|&repo| repo == index) {
-        Some(place) if all => place as f32 * (board_width + GAP) + board_width / 2.0,
-        _ => width * (index as f32 + 0.5) / project.repos.len().max(1) as f32,
-    }
+/// The middle of a repo's board, measured from the left of the first
+/// board; `None` when the board is not on screen.
+fn board_middle(shown: &[usize], index: usize, board_width: f32) -> Option<f32> {
+    let place = shown.iter().position(|&repo| repo == index)?;
+    Some(place as f32 * (board_width + GAP) + board_width / 2.0)
 }
 
 /// Every card is this tall, so the place of each one is known and sparks
@@ -2173,8 +2170,8 @@ fn item_height(app: &App, id: u64, item: &Item) -> f32 {
     }
 }
 
-/// Where a card sits, measured from the top-left corner of the map. `card`
-/// is its id; `None` means the top place of the column.
+/// Where a card sits, measured from the top-left corner of the boards.
+/// `card` is its id; `None` means the top place of the column.
 fn slot_of(
     app: &App,
     project: &Project,
@@ -2188,7 +2185,7 @@ fn slot_of(
 ) -> Option<iced::Rectangle> {
     let place = shown.iter().position(|&r| r == repo)? as f32;
     let lane = lanes.iter().find(|l| l.column.id == column && !l.folded)?;
-    let top = map::HEIGHT + 1.0;
+    let top = 1.0;
     let items = lane_items(app, project, repo, column);
     let index = match card {
         Some(id) => items.iter().position(|(other, _)| *other == id)?,
@@ -2229,7 +2226,6 @@ fn sparks(
     project: &Project,
     shown: &[usize],
     lanes: &[columns::Lane<'_>],
-    width: f32,
     board_width: f32,
     lane_h: f32,
 ) -> Sparks {
@@ -2250,10 +2246,12 @@ fn sparks(
         ) else {
             continue;
         };
-        let x = lead_x(project, shown, repo, width, board_width);
+        // The map is a strip of its own above the boards: the new worker
+        // comes in at the top of its board, under the strip.
+        let x = board_middle(shown, repo, board_width).unwrap_or(slot.x + slot.width / 2.0);
         all.push(Spark {
-            from: iced::Point::new(x, map::LEAD_Y + map::LEAD_R),
-            plug: Some(iced::Point::new(x, map::HEIGHT)),
+            from: iced::Point::new(x, 0.0),
+            plug: Some(iced::Point::new(x, 0.0)),
             slot,
             flight,
             color: VIOLET,
@@ -2306,12 +2304,14 @@ fn sparks(
             from,
             Some(card),
         ) {
-            let x = lead_x(project, shown, repo, width, board_width);
+            // The finished work rises to the top of its board, towards
+            // the lead in the strip above.
+            let x = board_middle(shown, repo, board_width).unwrap_or(slot.x + slot.width / 2.0);
             cheers.push(Cheer {
                 slot,
                 start,
                 end,
-                lead: iced::Point::new(x, map::LEAD_Y),
+                lead: iced::Point::new(x, 0.0),
             });
         }
     }
@@ -2513,11 +2513,18 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     }))
     .height(BAR);
     let body = iced::widget::responsive(move |size| {
-        // The summary row takes the top; the boards get the rest.
-        let size = iced::Size::new(size.width, (size.height - columns::SUMMARY_H).max(0.0));
+        // The map is a short strip of its own on top, scaled to the width
+        // apart from the board zoom, so the whole team is always in view.
+        let shown = shown_repos(app, project);
+        let mut team = map_view(app, project, &shown);
+        let drawing = team.frame(size.width);
+        let strip_h = strip_height(drawing, size.width);
+        let size = iced::Size::new(
+            size.width,
+            (size.height - strip_h - columns::SUMMARY_H).max(0.0),
+        );
         // Zoomed in, the same window holds less; zoomed out, more.
         let width = (size.width - 2.0 * PAD) / z(1.0);
-        let shown = shown_repos(app, project);
         let boards_count = shown.len().max(1) as f32;
         // Columns the user collapsed take little room.
         let open = project
@@ -2529,7 +2536,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // Remember the zoom at which every board would fit side by side
         // and in height, for the Fit button.
         let needed = boards_count * min_board(open) + (boards_count - 1.0) * GAP;
-        let tall = map::HEIGHT + MIN_LANE_H + 8.0;
+        let tall = MIN_LANE_H + 8.0;
         let all_lanes = open as f32;
         let room_w = size.width - 2.0 * PAD;
         let room_h = size.height - 2.0 * PAD;
@@ -2538,11 +2545,14 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             boards_count * (all_lanes * (MAX_LANE + 1.0) + 1.0) + (boards_count - 1.0) * GAP;
         let fit = if room_w > widest {
             // Room to spare: grow until the boards fill the window.
-            (room_w / widest).min(room_h / (map::HEIGHT + MIN_LANE_H + 8.0))
+            (room_w / widest).min(room_h / tall)
         } else {
             (room_w / needed).min(room_h / tall).min(1.0)
         };
-        app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.2, 2.0));
+        // Fit never makes card text too small to read: past that, the
+        // boards scroll instead.
+        app.fit
+            .set(((fit * 100.0).floor() / 100.0).clamp(min_fit(), 2.0));
         let share = (width - (boards_count - 1.0) * GAP) / boards_count;
         // Use the entire viewport for paging across repos. The extra inset
         // keeps the edge arrow clear of the rightmost visible card.
@@ -2558,7 +2568,7 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let width = boards_count * board_width + (boards_count - 1.0) * GAP;
         // Lanes take the room that is left under the map, so the cards
         // scroll inside their lane and the lanes stay put.
-        let room = (size.height - 2.0 * PAD) / z(1.0) - map::HEIGHT - 6.0;
+        let room = (size.height - 2.0 * PAD) / z(1.0) - 6.0;
         let lane_h = room.floor().max(MIN_LANE_H);
         let boards = Row::with_children(
             shown
@@ -2566,20 +2576,9 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .map(|&repo| board(app, project, repo, &lanes, board_width, lane_h)),
         )
         .spacing(z(GAP));
-        // The map sits right on top of the boards, so each lead's line
-        // runs straight into the frame of its own board.
-        let content = column![map_canvas(app, project, &shown, width, board_width), boards];
-        let effects = canvas(sparks(
-            app,
-            project,
-            &shown,
-            &lanes,
-            width,
-            board_width,
-            lane_h,
-        ))
-        .width(Fill)
-        .height(Fill);
+        let effects = canvas(sparks(app, project, &shown, &lanes, board_width, lane_h))
+            .width(Fill)
+            .height(Fill);
         // Boards narrower than the window sit in its middle. Around them is
         // some empty room, so the view can be dragged freely, but not far.
         let spare = ((size.width - 2.0 * PAD - z(width)) / 2.0).max(0.0);
@@ -2587,12 +2586,9 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         // How far the view can scroll, and where the boards lie in it.
         app.board_max_x
             .set((2.0 * (PAD + slack_x + spare) + z(width) - size.width).max(0.0));
-        app.board_rows.set((
-            PAD + slack_y,
-            PAD + slack_y + z(map::HEIGHT + 6.0 + lane_h),
-            size.height,
-        ));
-        let content = edge_fades(app, stack![content, effects].into());
+        app.board_rows
+            .set((PAD + slack_y, PAD + slack_y + z(6.0 + lane_h), size.height));
+        let content = edge_fades(app, stack![boards, effects].into());
         let boards = scrollable(container(content).padding(Padding {
             top: PAD + slack_y,
             bottom: PAD + slack_y,
@@ -2616,15 +2612,35 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .map(|place| slack_x + PAD + spare + place as f32 * z(board_width + GAP) + z(1.0))
             .collect();
         let spans = columns::spans(&lanes, &origins);
-        columns::around(
-            app,
-            project,
-            &shown,
-            &lanes,
-            spans,
-            size.width,
-            boards.into(),
-        )
+        // A click on a lead brings its board into view.
+        for lead in &mut team.leads {
+            lead.board_x = lead
+                .repo
+                .and_then(|repo| shown.iter().position(|&r| r == repo))
+                .map(|place| {
+                    let left = origins[place] - z(1.0);
+                    let board = crate::board::Span {
+                        id: 0,
+                        left,
+                        right: left + z(board_width),
+                    };
+                    crate::board::jump(&spans, board, size.width)
+                });
+        }
+        let strip = map_strip(app, team, drawing, strip_h);
+        column![
+            strip,
+            columns::around(
+                app,
+                project,
+                &shown,
+                &lanes,
+                spans,
+                size.width,
+                boards.into(),
+            )
+        ]
+        .into()
     });
     let body: El<'a> = if app.page == Page::Plan {
         plan::view(app, project)
@@ -2733,13 +2749,58 @@ pub(crate) fn map_state(project: &Project, agent: &Agent) -> (String, Mood) {
     (word.to_owned(), mood)
 }
 
-fn map_canvas<'a>(
-    app: &'a App,
-    project: &'a Project,
-    shown: &[usize],
-    width: f32,
-    board_width: f32,
-) -> El<'a> {
+/// The lowest board zoom Fit picks: card text stays at least
+/// [`map::MIN_TEXT`] pixels high.
+pub(crate) fn min_fit() -> f32 {
+    (map::MIN_TEXT / text_size::CAPTION * 100.0).ceil() / 100.0
+}
+
+/// How tall the map strip is for a drawing of this size: a thin scroll bar
+/// joins it when the drawing is wider than the strip.
+fn strip_height(drawing: iced::Size, width: f32) -> f32 {
+    let bar = if drawing.width > width + 0.5 {
+        sp::S6
+    } else {
+        0.0
+    };
+    drawing.height.ceil() + bar
+}
+
+/// The map strip: the drawing, scrolled sideways when it is wider than
+/// the window. Its cache lives in the view, so a new framing draws anew.
+fn map_strip<'a>(app: &'a App, mut team: MapView, drawing: iced::Size, height: f32) -> El<'a> {
+    // A busy agent's orbit spins fast: the map then asks for its own frames.
+    // Otherwise it stays as drawn at this rebuild, cached between redraws.
+    let live = app.live()
+        && team
+            .chief
+            .iter()
+            .chain(&team.leads)
+            .any(|n| n.mood == Mood::Busy);
+    team.idle = (!live).then(|| {
+        let time = if app.live() {
+            crate::ambient::clock()
+        } else {
+            0.0
+        };
+        (time, canvas::Cache::new())
+    });
+    let map = canvas(team)
+        .width(Length::Fixed(drawing.width))
+        .height(Length::Fixed(drawing.height));
+    let map = scrollable(crate::ambient::animate(map, live))
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new()
+                .width(sp::S4)
+                .scroller_width(sp::S4),
+        ))
+        .width(Fill)
+        .height(Fill);
+    container(map).width(Fill).height(height).into()
+}
+
+/// The orchestrator and the leads, not yet placed: see [`MapView::frame`].
+fn map_view(app: &App, project: &Project, shown: &[usize]) -> MapView {
     let mood = |agent: &Agent| {
         if status::of_agent(project, agent).needs_you() {
             Mood::NeedsUser
@@ -2756,7 +2817,6 @@ fn map_canvas<'a>(
         let Some(agent) = project.lead_of(index) else {
             continue;
         };
-        let x = lead_x(project, shown, index, width, board_width);
         let moons = project
             .cards
             .iter()
@@ -2770,7 +2830,7 @@ fn map_canvas<'a>(
             .count();
         leads.push(Node {
             id: agent.id,
-            x,
+            x: 0.0,
             title: repo.name.clone(),
             state: state_word(agent),
             info: words::tasks(workers),
@@ -2778,7 +2838,8 @@ fn map_canvas<'a>(
             selected: app.selected == Some(agent.id),
             dim: !shown.contains(&index),
             mark: Some(map_mark(agent)),
-            drop_x: x,
+            repo: Some(index),
+            board_x: None,
             moons,
         });
         flows.push(Flow {
@@ -2788,7 +2849,7 @@ fn map_canvas<'a>(
     }
     let chief = project.chief().map(|agent| Node {
         id: agent.id,
-        x: width / 2.0,
+        x: 0.0,
         title: "Orchestrator".to_owned(),
         state: state_word(agent),
         info: words::model(&agent.spec),
@@ -2796,29 +2857,17 @@ fn map_canvas<'a>(
         mood: mood(agent),
         selected: app.selected == Some(agent.id),
         dim: false,
-        drop_x: width / 2.0,
+        repo: None,
+        board_x: None,
         moons: Vec::new(),
     });
-    // A busy agent's orbit spins fast: the map then asks for its own frames.
-    // Otherwise it stays as drawn at this rebuild, cached between redraws.
-    let live = app.live() && chief.iter().chain(&leads).any(|n| n.mood == Mood::Busy);
-    let map = canvas(MapView {
+    MapView {
         chief,
         leads,
         flows,
-        idle: (!live).then(|| {
-            let time = if app.live() {
-                crate::ambient::clock()
-            } else {
-                0.0
-            };
-            (time, canvas::Cache::new())
-        }),
-        zoom: z(1.0),
-    })
-    .width(Length::Fixed(z(width)))
-    .height(Length::Fixed(z(map::HEIGHT)));
-    crate::ambient::animate(map, live)
+        idle: None,
+        zoom: 1.0,
+    }
 }
 
 /// "All repos" or one repo: which boards are on screen.

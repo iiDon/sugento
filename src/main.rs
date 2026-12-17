@@ -515,6 +515,11 @@ fn main() -> iced::Result {
         .theme(App::theme)
         .subscription(App::subscription)
         .window(iced::window::Settings {
+            // Windows guards physical sizes during creation. Elsewhere
+            // defer custom sizes until fit() knows the display scale.
+            #[cfg(windows)]
+            size: window_size::requested(),
+            #[cfg(not(windows))]
             size: window_size::START,
             // Closing goes through `Message::Quit`, which stops the agents.
             exit_on_close_request: false,
@@ -1071,6 +1076,9 @@ pub enum Message {
     /// the user.
     OpenLink(u64, String),
     SelectAgent(AgentId),
+    /// A team lead was clicked on the map: pick it and scroll the boards
+    /// sideways to here, so its board is in view.
+    ShowLead(AgentId, f32),
     /// Show one thread of the orchestrator chat.
     OpenThread(model::Thread),
     /// Start (or end) choosing a card for one message of the user.
@@ -3088,6 +3096,7 @@ impl App {
                 Message::Tick
                     | Message::Quit
                     | Message::SelectAgent(_)
+                    | Message::ShowLead(..)
                     | Message::OpenThread(_)
                     | Message::Select(..)
                     | Message::Input(_)
@@ -4471,6 +4480,14 @@ impl App {
                 // Bring the chat into view if it was tucked away.
                 self.state.chat_open = true;
                 Task::none()
+            }
+            Message::ShowLead(id, x) => {
+                let picked = self.update(Message::SelectAgent(id));
+                self.board_at.x = x.clamp(0.0, self.board_max_x.get());
+                Task::batch([
+                    picked,
+                    iced::widget::operation::scroll_to(BOARD, self.board_at),
+                ])
             }
             Message::OpenThread(thread) => {
                 let before = std::mem::replace(&mut self.thread, thread);
