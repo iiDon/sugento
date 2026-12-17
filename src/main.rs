@@ -7899,14 +7899,13 @@ impl App {
                     Some(job) => job?,
                     None => return Err("Unknown issue action.".into()),
                 };
-                let path = project
+                let target = project
                     .repos
                     .get(repo)
-                    .ok_or("Your repo is not in this project.")?
-                    .path
-                    .clone();
+                    .ok_or("Your repo is not in this project.")?;
+                let gh = tracker::RealGh::new(target)?;
                 let key = project.key;
-                let task = Task::perform(tracker::run(path, job), move |result| {
+                let task = Task::perform(tracker::run(gh, job), move |result| {
                     Message::Tracker(key, from, result)
                 });
                 return Ok(Applied(

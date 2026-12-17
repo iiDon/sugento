@@ -4,14 +4,14 @@
 //!
 //! The two actions, `sub_issue` and `set_labels`, are checked here first and
 //! then carried out with `gh api` in the lead's repo. A missing label is made
-//! before it is used, so a lead can name `area:web` the first time. Every
-//! step can be run again without harm.
+//! before it is used, so a lead can name `area:web` the first time.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::actions::Action;
+use crate::plan_cache::Trouble;
 
 /// The most labels one action may name.
 const MAX_LABELS: usize = 10;
@@ -102,6 +102,9 @@ fn sub_issue(
     if body.chars().count() > MAX_BODY {
         return Err(format!("The body must be at most {MAX_BODY} characters."));
     }
+    if body.contains('\0') {
+        return Err("The body cannot contain a null character.".into());
+    }
     Ok(Job::SubIssue {
         parent,
         issue,
@@ -131,6 +134,12 @@ fn label_names(list: &[String]) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     for name in list {
         let name = name.trim();
+        if name
+            .split(['/', '\\'])
+            .any(|part| matches!(part, "." | ".."))
+        {
+            return Err("A label cannot contain a . or .. path segment.".into());
+        }
         if name.is_empty()
             || name.chars().count() > MAX_LABEL
             || name.chars().any(|c| c.is_control() || c == ',')
@@ -140,11 +149,11 @@ fn label_names(list: &[String]) -> Result<Vec<String>, String> {
             ));
         }
         if !names.iter().any(|n| same(n, name)) {
+            if names.len() == MAX_LABELS {
+                return Err(format!("At most {MAX_LABELS} labels at once."));
+            }
             names.push(name.to_owned());
         }
-    }
-    if names.len() > MAX_LABELS {
-        return Err(format!("At most {MAX_LABELS} labels at once."));
     }
     Ok(names)
 }
@@ -178,30 +187,60 @@ pub fn color_for(name: &str) -> &'static str {
 }
 
 /// How `gh` is run: for real in the app, faked in the tests.
-pub trait Gh {
+trait Gh {
+    fn repo(&self) -> &str;
+
     /// Runs `gh` with these arguments; the output, or what went wrong.
     fn call(&mut self, args: Vec<String>) -> impl Future<Output = Result<String, String>> + Send;
 }
 
 /// `gh` in a repo folder, through `safe_git`.
-pub struct RealGh(pub PathBuf);
+pub struct RealGh {
+    dir: PathBuf,
+    repo: String,
+    deadline: tokio::time::Instant,
+}
+
+impl RealGh {
+    pub fn new(repo: &crate::model::Repo) -> Result<Self, String> {
+        // A folder may be registered in more than one project. Keep this
+        // lead's recorded owner/name for the entire job, across all calls.
+        let slug = repo.github.as_deref().unwrap_or_default();
+        let (owner, name) = slug
+            .split_once('/')
+            .ok_or("Your repo has no recorded GitHub address.")?;
+        crate::add_repo::github_name(owner)?;
+        crate::add_repo::github_name(name)?;
+        Ok(Self {
+            dir: repo.path.clone(),
+            repo: slug.to_owned(),
+            deadline: tokio::time::Instant::now() + WAIT,
+        })
+    }
+}
 
 impl Gh for RealGh {
+    fn repo(&self) -> &str {
+        &self.repo
+    }
+
     fn call(&mut self, args: Vec<String>) -> impl Future<Output = Result<String, String>> + Send {
-        let dir = self.0.clone();
+        let dir = self.dir.clone();
+        let deadline = self.deadline;
         async move {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            crate::github::run(&dir, &args).await
+            // Preserve the new issue number if the final link times out.
+            tokio::time::timeout_at(deadline, crate::github::run(&dir, &args))
+                .await
+                .unwrap_or_else(|_| Err("GitHub did not answer in time.".to_owned()))
         }
     }
 }
 
 /// Carries out a job in a repo folder, in the background.
-pub async fn run(repo: PathBuf, job: Job) -> Result<Done, String> {
-    let mut gh = RealGh(repo);
-    tokio::time::timeout(WAIT, carry_out(&mut gh, &job))
+pub async fn run(mut gh: RealGh, job: Job) -> Result<Done, String> {
+    carry_out(&mut gh, &job)
         .await
-        .unwrap_or_else(|_| Err("GitHub did not answer in time.".to_owned()))
         .map_err(|why| format!("{} failed: {why}", job.name()))
 }
 
@@ -214,8 +253,31 @@ impl Job {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct Issue {
+    id: u64,
+    url: String,
+    parent_issue_url: Option<String>,
+}
+
+/// GitHub follows redirects for moved repos and transferred issues. Never
+/// use a global issue id from a different repo, even under the same owner.
+async fn local_issue(gh: &mut impl Gh, number: u64) -> Result<Issue, String> {
+    let path = format!("issues/{number}");
+    let reply = api(gh, "GET", &path, &[]).await?;
+    let issue: Issue = serde_json::from_str(&reply)
+        .map_err(|_| format!("GitHub sent incomplete details for #{number}."))?;
+    let expected = format!("https://api.github.com/repos/{}/{path}", gh.repo());
+    if !issue.url.eq_ignore_ascii_case(&expected) || issue.id == 0 {
+        return Err(format!(
+            "Issue #{number} is outside your repo or has moved."
+        ));
+    }
+    Ok(issue)
+}
+
 /// The steps of a job, one `gh` call at a time.
-pub async fn carry_out<G: Gh>(gh: &mut G, job: &Job) -> Result<Done, String> {
+async fn carry_out<G: Gh>(gh: &mut G, job: &Job) -> Result<Done, String> {
     match job {
         Job::SubIssue {
             parent,
@@ -224,17 +286,26 @@ pub async fn carry_out<G: Gh>(gh: &mut G, job: &Job) -> Result<Done, String> {
             body,
             labels,
         } => {
-            make_labels(gh, labels).await?;
-            let (number, id, made) = match issue {
+            let target = local_issue(gh, *parent).await?;
+            let (number, id, made, previous) = match issue {
                 Some(number) => {
-                    let reply =
-                        api(gh, "GET", &format!("issues/{number}"), &["--jq", ".id"]).await?;
+                    let child = local_issue(gh, *number).await?;
+                    let previous = child.parent_issue_url;
+                    let prefix = format!("https://api.github.com/repos/{}/issues/", gh.repo());
+                    if previous.as_ref().is_some_and(|url| {
+                        !url.to_ascii_lowercase()
+                            .starts_with(&prefix.to_ascii_lowercase())
+                    }) {
+                        return Err(format!("Issue #{number} has a parent outside your repo."));
+                    }
+                    make_labels(gh, labels).await?;
                     if !labels.is_empty() {
                         add_labels(gh, *number, labels).await?;
                     }
-                    (*number, id_of(&reply)?, false)
+                    (*number, child.id, false, previous)
                 }
                 None => {
+                    make_labels(gh, labels).await?;
                     let mut fields = vec![
                         "-f".to_owned(),
                         format!("title={title}"),
@@ -244,33 +315,38 @@ pub async fn carry_out<G: Gh>(gh: &mut G, job: &Job) -> Result<Done, String> {
                     for label in labels {
                         fields.extend(["-f".to_owned(), format!("labels[]={label}")]);
                     }
-                    fields.extend(["--jq".to_owned(), "\"\\(.number) \\(.id)\"".to_owned()]);
-                    let reply = api_owned(gh, "POST", "issues", fields).await?;
-                    let mut parts = reply.split_whitespace();
-                    let number = parts
-                        .next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .ok_or_else(|| format!("GitHub sent no issue number: {reply}"))?;
-                    let id = id_of(parts.next().unwrap_or_default())?;
-                    (number, id, true)
+                    #[derive(serde::Deserialize)]
+                    struct Created {
+                        number: u64,
+                        id: u64,
+                    }
+                    let reply = api_owned(gh, "POST", "issues", fields)
+                        .await
+                        .map_err(|why| format!("{why} Check for the new issue before retrying."))?;
+                    let created: Created = serde_json::from_str(&reply).map_err(|_| {
+                        "GitHub sent incomplete issue details. Check for the new issue before retrying."
+                    })?;
+                    (created.number, created.id, true, None)
                 }
             };
             let mut fields = vec!["-F".to_owned(), format!("sub_issue_id={id}")];
-            if !made {
-                // An issue under another parent moves here.
+            if previous.is_some() {
+                // Only replace a parent we saw in this repo.
                 fields.extend(["-F".to_owned(), "replace_parent=true".to_owned()]);
             }
             let path = format!("issues/{parent}/sub_issues");
-            match api_owned(gh, "POST", &path, fields).await {
-                Ok(_) => {}
-                // Already under this parent: nothing to do.
-                Err(why) if why.contains("duplicate sub-issues") => {}
-                Err(why) if made => {
-                    return Err(format!(
-                        "issue #{number} was made, but could not be put under #{parent}: {why}. Run `sub_issue` with \"issue\":{number}."
-                    ));
+            if !previous.is_some_and(|url| url.eq_ignore_ascii_case(&target.url)) {
+                match api_owned(gh, "POST", &path, fields).await {
+                    Ok(_) => {}
+                    // Already under this parent: nothing to do.
+                    Err(why) if why.contains("duplicate sub-issues") => {}
+                    Err(why) if made => {
+                        return Err(format!(
+                            "issue #{number} was made, but could not be put under #{parent}: {why} Run `sub_issue` with \"issue\":{number}."
+                        ));
+                    }
+                    Err(why) => return Err(why),
                 }
-                Err(why) => return Err(why),
             }
             let with = if labels.is_empty() {
                 String::new()
@@ -292,6 +368,7 @@ pub async fn carry_out<G: Gh>(gh: &mut G, job: &Job) -> Result<Done, String> {
             })
         }
         Job::Labels { issue, add, remove } => {
+            local_issue(gh, *issue).await?;
             make_labels(gh, add).await?;
             if !add.is_empty() {
                 add_labels(gh, *issue, add).await?;
@@ -362,7 +439,8 @@ async fn api<G: Gh>(gh: &mut G, method: &str, path: &str, rest: &[&str]) -> Resu
     api_owned(gh, method, path, rest).await
 }
 
-/// One REST call on the repo of the folder: `gh` fills in `{owner}/{repo}`.
+/// One REST call on the lead's recorded GitHub repo. Pin the API host too:
+/// `gh api` otherwise takes it from the default account or GH_HOST.
 /// Every value goes in as `key=value` after `-f` or `-F`, so nothing an agent
 /// writes can become a flag.
 async fn api_owned<G: Gh>(
@@ -375,16 +453,12 @@ async fn api_owned<G: Gh>(
         "api".to_owned(),
         "-X".to_owned(),
         method.to_owned(),
-        format!("repos/{{owner}}/{{repo}}/{path}"),
+        format!("repos/{}/{path}", gh.repo()),
+        "--hostname".to_owned(),
+        "github.com".to_owned(),
     ];
     args.extend(rest);
     gh.call(args).await
-}
-
-fn id_of(text: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("GitHub sent no issue id: {}", text.trim()))
 }
 
 /// A label name as one part of a URL path: "P1 now" is `P1%20now`.
@@ -425,6 +499,8 @@ mod tests {
     struct Fake {
         labels: Vec<String>,
         calls: Vec<Vec<String>>,
+        moved: Option<&'static str>,
+        parent: Option<&'static str>,
         /// (parent, sub-issue id)
         links: Vec<(u64, u64)>,
         /// A call whose path ends like this fails with this text.
@@ -432,6 +508,10 @@ mod tests {
     }
 
     impl Gh for Fake {
+        fn repo(&self) -> &str {
+            "octo/web"
+        }
+
         fn call(
             &mut self,
             args: Vec<String>,
@@ -447,7 +527,7 @@ mod tests {
             assert_eq!(args[0], "api");
             let (method, path) = (args[2].as_str(), args[3].as_str());
             let path = path
-                .strip_prefix("repos/{owner}/{repo}/")
+                .strip_prefix("repos/octo/web/")
                 .expect("every call names the folder's repo");
             if let Some((end, why)) = &self.fail
                 && path.ends_with(end.as_str())
@@ -474,9 +554,21 @@ mod tests {
                     for label in field("labels[]") {
                         assert!(self.labels.contains(&label), "{label} used before made");
                     }
-                    Ok("14 9014".into())
+                    Ok(r#"{"number":14,"id":9014}"#.into())
                 }
-                ("GET", p) if p.starts_with("issues/") => Ok("9007\n".into()),
+                ("GET", p) if p.starts_with("issues/") => {
+                    let repo = if self.moved == Some(p) {
+                        "elsewhere/web"
+                    } else {
+                        "octo/web"
+                    };
+                    Ok(serde_json::json!({
+                        "url": format!("https://api.github.com/repos/{repo}/{p}"),
+                        "id": 9007,
+                        "parent_issue_url": self.parent,
+                    })
+                    .to_string())
+                }
                 ("POST", p) if p.ends_with("/sub_issues") => {
                     let parent = p.split('/').nth(1).unwrap().parse().unwrap();
                     let id = field("sub_issue_id").remove(0).parse().unwrap();
@@ -545,7 +637,10 @@ mod tests {
 
     #[test]
     fn labels_are_made_once_and_running_again_is_harmless() {
-        let mut gh = Fake::default();
+        let mut gh = Fake {
+            parent: Some("https://api.github.com/repos/octo/web/issues/6"),
+            ..Fake::default()
+        };
         let job = Job::SubIssue {
             parent: 5,
             issue: Some(7),
@@ -562,35 +657,79 @@ mod tests {
         let made = |gh: &Fake| {
             gh.calls
                 .iter()
-                .filter(|c| c[2] == "POST" && c[3].ends_with("{repo}/labels"))
+                .filter(|c| c[2] == "POST" && c[3] == "repos/octo/web/labels")
                 .count()
         };
         assert_eq!(made(&gh), 1);
-        // The same again: no second label, no error for the existing link.
-        let again = block_on(carry_out(&mut gh, &job)).unwrap();
-        assert_eq!(again, first);
-        assert_eq!(made(&gh), 1);
-        assert_eq!(gh.labels, ["P1 now"]);
-        assert_eq!(gh.links, [(5, 9007)]);
-        // An existing issue moves from any other parent.
+        // Only a parent in this repo may be replaced.
         assert!(
             gh.calls
                 .last()
                 .unwrap()
                 .contains(&"replace_parent=true".to_owned())
         );
+        gh.parent = Some("https://api.github.com/repos/octo/web/issues/5");
+        // The same again: no second label, no error for the existing link.
+        let again = block_on(carry_out(&mut gh, &job)).unwrap();
+        assert_eq!(again, first);
+        assert_eq!(made(&gh), 1);
+        assert_eq!(gh.labels, ["P1 now"]);
+        assert_eq!(gh.links, [(5, 9007)]);
+        assert_eq!(
+            gh.calls
+                .iter()
+                .filter(|c| c[3].ends_with("/sub_issues"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn moved_issues_and_foreign_parents_are_refused_before_any_write() {
+        let job = sub_issue(5, Some(7), None, "", &strings(&["bug"])).unwrap();
+        for (moved, parent) in [
+            (Some("issues/5"), None),
+            (Some("issues/7"), None),
+            (
+                None,
+                Some("https://api.github.com/repos/octo/other/issues/5"),
+            ),
+            (
+                None,
+                Some("https://api.github.com/repos/other/web/issues/5"),
+            ),
+        ] {
+            let mut gh = Fake {
+                moved,
+                parent,
+                ..Fake::default()
+            };
+            assert!(block_on(carry_out(&mut gh, &job)).is_err());
+            assert!(gh.calls.iter().all(|c| c[2] == "GET"));
+        }
+        let mut gh = Fake {
+            moved: Some("issues/7"),
+            ..Fake::default()
+        };
+        let labels = set_labels(7, &strings(&["bug"]), &[]).unwrap();
+        assert!(block_on(carry_out(&mut gh, &labels)).is_err());
+        assert_eq!(gh.calls.len(), 1);
     }
 
     #[test]
     fn a_label_made_by_someone_else_meanwhile_is_fine() {
         struct Racy(Fake);
         impl Gh for Racy {
+            fn repo(&self) -> &str {
+                self.0.repo()
+            }
+
             fn call(
                 &mut self,
                 args: Vec<String>,
             ) -> impl Future<Output = Result<String, String>> + Send {
                 // The list is read before another agent makes the label.
-                let reply = if args[2] == "GET" && args[3].ends_with("{repo}/labels") {
+                let reply = if args[2] == "GET" && args[3] == "repos/octo/web/labels" {
                     self.0.labels.push("bug".into());
                     Ok(String::new())
                 } else {
@@ -630,14 +769,14 @@ mod tests {
                 "api",
                 "-X",
                 "DELETE",
-                "repos/{owner}/{repo}/issues/3/labels/P2%20next"
+                "repos/octo/web/issues/3/labels/P2%20next"
             ])
         );
         // A new label gets the colour of its kind.
         let made = gh
             .calls
             .iter()
-            .find(|c| c[2] == "POST" && c[3].ends_with("{repo}/labels"));
+            .find(|c| c[2] == "POST" && c[3] == "repos/octo/web/labels");
         assert!(made.unwrap().contains(&"color=D73A4A".to_owned()));
     }
 
@@ -664,7 +803,8 @@ mod tests {
         };
         block_on(carry_out(&mut gh, &job)).unwrap();
         for call in &gh.calls {
-            for (at, arg) in call.iter().enumerate().skip(4) {
+            assert_eq!(&call[4..6], ["--hostname", "github.com"]);
+            for (at, arg) in call.iter().enumerate().skip(6) {
                 if arg.starts_with('-') {
                     // Only our own flags, each followed by our own key.
                     assert!(
@@ -673,6 +813,9 @@ mod tests {
                     );
                     if arg == "-f" || arg == "-F" {
                         assert!(!call[at + 1].starts_with('-'), "{call:?}");
+                        if arg == "-F" {
+                            assert!(call[at + 1].starts_with("sub_issue_id="));
+                        }
                     }
                 }
             }
@@ -697,6 +840,8 @@ mod tests {
         assert!(sub(0, Some(6), None, &[]).is_err());
         assert!(sub(5, None, Some("a\nb"), &[]).is_err());
         assert!(sub(5, None, Some("t"), &["a,b"]).is_err());
+        assert!(sub(5, None, Some("t"), &[".."]).is_err());
+        assert!(sub(5, None, Some("t"), &["area/../x"]).is_err());
         assert!(sub(5, None, Some("t"), &[" "]).is_err());
         let many: Vec<String> = (0..11).map(|n| format!("l{n}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
