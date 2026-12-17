@@ -9,7 +9,7 @@
 use iced::advanced::layout::{Layout, Limits, Node};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
-use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector, window};
+use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, window};
 
 use crate::Message;
 use crate::style::sp;
@@ -20,7 +20,9 @@ pub enum Side {
     /// Over the top right corner of the message: an agent's reply or card.
     Over,
     /// Outside, left of the message: the user's bubble, which sits right.
-    Before,
+    Before { stacked: bool },
+    /// A continuation has no header to draw over. Keep its text selectable.
+    Beside,
     /// Outside, right of the message: a short note in the middle.
     After,
 }
@@ -38,12 +40,6 @@ pub fn actions<'a>(
     })
 }
 
-/// Whether the bar is drawn: the pointer is on the message or the bar, or a
-/// button of the bar has the keyboard.
-pub fn shown(hovered: bool, focused: bool) -> bool {
-    hovered || focused
-}
-
 struct Reveal<'a> {
     content: Element<'a, Message>,
     bar: Element<'a, Message>,
@@ -59,13 +55,20 @@ struct State {
 impl Reveal<'_> {
     fn shown(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor) -> bool {
         let mut parts = layout.children();
-        let content = parts.next().map(|part| part.bounds());
-        let bar = parts.next().map(|part| part.bounds());
-        let hovered = [content, bar]
-            .into_iter()
-            .flatten()
-            .any(|bounds| cursor.is_over(bounds));
-        shown(hovered, crate::focus::has_focus(&tree.children[1]))
+        let (Some(content), Some(bar)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        // Bridge the small gap between a bubble and its controls, without
+        // revealing a bar on empty space beside the rest of a tall message.
+        let content = content.bounds();
+        let bar = bar.bounds();
+        let hovered = cursor.is_over(content)
+            || cursor.is_over(bar)
+            || cursor.is_over(Rectangle {
+                height: bar.height.min(content.height),
+                ..content.union(&bar)
+            });
+        hovered || crate::focus::has_focus(&tree.children[1])
     }
 }
 
@@ -86,23 +89,55 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Reveal<'_> {
         self.content.as_widget().size()
     }
     fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &Limits) -> Node {
-        let content = self
-            .content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits);
-        let loose = Limits::new(Size::ZERO, limits.max());
+        // No header on a continuation or note: leave a gutter for the
+        // actions so they cannot intercept selection (including RTL text).
+        let gutter = matches!(
+            self.side,
+            Side::Before { stacked: true } | Side::Beside | Side::After
+        );
+        let mut loose = limits.loose();
+        if gutter {
+            loose = loose.max_width(limits.max().width / 2.0);
+        }
         let bar = self
             .bar
             .as_widget_mut()
             .layout(&mut tree.children[1], renderer, &loose);
-        let (outer, inner) = (content.size(), bar.size());
-        let at = match self.side {
-            // A little up, so it sits on the header line.
-            Side::Over => Point::new((outer.width - inner.width).max(0.0), -sp::S2),
-            Side::Before => Point::new(-inner.width - sp::S6, 0.0),
-            Side::After => Point::new(outer.width + sp::S6, 0.0),
+        let space = bar.size().width + sp::S6;
+        let available = if gutter {
+            limits.shrink(Size::new(space, 0.0))
+        } else {
+            *limits
         };
-        Node::with_children(outer, vec![content, bar.move_to(at)])
+        let content =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &available);
+        let mut outer = content.size();
+        let (x, bar_x) = match self.side {
+            Side::Over => (0.0, (outer.width - bar.size().width).max(0.0)),
+            Side::Before { .. } => {
+                // Wide bubbles have no room on the left. The bar can share
+                // their header, but must stay inside the scroll viewport.
+                let left = space.min((limits.max().width - outer.width).max(0.0));
+                outer.width += left;
+                (left, 0.0)
+            }
+            Side::Beside | Side::After => {
+                let left = if self.side == Side::After {
+                    space.min((limits.max().width - outer.width - space).max(0.0))
+                } else {
+                    0.0
+                };
+                outer.width += left + space;
+                (left, outer.width - bar.size().width)
+            }
+        };
+        outer.height = outer.height.max(bar.size().height);
+        Node::with_children(
+            outer,
+            vec![content.move_to((x, 0.0)), bar.move_to((bar_x, 0.0))],
+        )
     }
     fn draw(
         &self,
@@ -235,7 +270,7 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Reveal<'_> {
         let (Some(content), Some(bar)) = (parts.next(), parts.next()) else {
             return mouse::Interaction::None;
         };
-        if self.shown(tree, layout, cursor) && cursor.is_over(bar.bounds()) {
+        if cursor.is_over(bar.bounds()) {
             return self.bar.as_widget().mouse_interaction(
                 &tree.children[1],
                 bar,
@@ -276,6 +311,7 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Reveal<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::Point;
     use iced::advanced::renderer::Headless;
     use iced::advanced::widget::operation::{Focusable, Outcome, focusable};
     use iced::advanced::widget::{Id, Operation};
@@ -330,16 +366,50 @@ mod tests {
     }
 
     #[test]
+    fn actions_fit_a_narrow_chat_even_beside_a_full_width_message() {
+        let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(crate::style::text_size::TITLE),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+        let width = crate::layout::CHAT_MIN - 2.0 * crate::ui::PAD;
+        for side in [
+            Side::Before { stacked: false },
+            Side::Before { stacked: true },
+            Side::After,
+            Side::Beside,
+        ] {
+            let extra = crate::focus::button(text(crate::words::MOVE_TO_CARD))
+                .on_press(Message::MovePick(Some(1)));
+            let bar =
+                super::super::message::actions_bar("مرحبا", Some("مرحبا"), Some(extra.into()));
+            let body = text("مرحبا بالعالم").width(Length::Fill);
+            let view = actions(body, bar, side);
+            let size = Size::new(width, SIZE.height);
+            let mut ui = UserInterface::build(view, size, Default::default(), &mut r);
+            let buttons = stops(&mut ui, &r);
+            assert_eq!(buttons.len(), 3, "{side:?}: {buttons:?}");
+            for bounds in buttons {
+                assert!(
+                    bounds.x >= 0.0 && bounds.x + bounds.width <= width,
+                    "{side:?}: {bounds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_bar_shows_on_hover_and_on_tab_and_enter_presses_it() {
         let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(
             iced::Font::DEFAULT,
-            iced::Pixels(16.0),
+            iced::Pixels(crate::style::text_size::TITLE),
             Some("tiny-skia"),
         ))
         .expect("headless renderer");
         let quote = Message::QuoteWords("Hello there".to_owned());
         let bar = crate::focus::button(text("Quote")).on_press(quote);
-        let view = column![actions(text("Hello there"), bar, Side::After)].padding(20);
+        let view = column![actions(text("Hello there"), bar, Side::After)].padding(sp::S20);
         let mut ui = UserInterface::build(view, SIZE, Default::default(), &mut r);
         // Hidden, yet a Tab stop: the keyboard reaches it.
         let stops = stops(&mut ui, &r);
@@ -348,8 +418,10 @@ mod tests {
         let idle = mouse::Cursor::Unavailable;
         assert!(!drawn(&mut ui, &mut r, idle, button), "hidden at rest");
         // The pointer on the words shows it.
-        let on_words = mouse::Cursor::Available(Point::new(30.0, 30.0));
+        let on_words = mouse::Cursor::Available(Point::new(button.x - sp::S20, button.center_y()));
         assert!(drawn(&mut ui, &mut r, on_words, button), "shown on hover");
+        let between = mouse::Cursor::Available(Point::new(button.x - sp::S2, button.center_y()));
+        assert!(drawn(&mut ui, &mut r, between, button), "crossing the gap");
         let away = mouse::Cursor::Available(Point::new(390.0, 110.0));
         assert!(!drawn(&mut ui, &mut r, away, button), "hidden again");
         // Tab shows it, and Enter presses it.
@@ -373,6 +445,10 @@ mod tests {
             &mut messages,
         );
         assert!(matches!(messages.as_slice(), [Message::QuoteWords(w)] if w == "Hello there"));
-        assert!(shown(false, true) && shown(true, false) && !shown(false, false));
+        assert_eq!(
+            self::stops(&mut ui, &r),
+            stops,
+            "hover never moves a button"
+        );
     }
 }

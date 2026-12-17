@@ -2635,26 +2635,39 @@ fn the_chat_actions_are_reached_by_tab_and_pressed_with_enter() {
     chief.push(model::Who::Agent, "**Release checklist** is ready.");
     app.selected = Some(chief.id);
     let mut keys = Keys::new(app.view());
-    let (total, _) = keys.stops();
-    let (mut quoted, mut copied) = (None, None);
+    use iced::advanced::widget::{Id, operation::focusable};
+    let mut composer = focusable::focus::<()>(Id::new(crate::focus::COMPOSER));
+    keys.ui.operate(&keys.renderer, &mut composer);
+    let (total, focused) = keys.stops();
+    assert!(focused.is_some(), "start in the composer");
+    let mut actions = Vec::new();
     for _ in 0..total {
         keys.tab(true);
         keys.messages.clear();
         keys.key(Named::Enter);
         for message in keys.messages.drain(..) {
             match message {
-                Message::QuoteWords(words) => quoted = quoted.or(Some(words)),
-                Message::Copy(words) => copied = copied.or(Some(words)),
+                Message::QuoteWords(words) => actions.push(("quote", words)),
+                Message::Copy(words) => actions.push(("copy", words)),
+                Message::MovePick(Some(_)) => actions.push(("move", String::new())),
                 _ => {}
             }
         }
-        if quoted.is_some() && copied.is_some() {
+        if actions.len() >= 5 {
             break;
         }
     }
-    let quoted = quoted.expect("Tab reaches a Quote button");
-    assert!(quoted.starts_with("**Release checklist**"), "{quoted}");
-    assert_eq!(copied.as_deref(), Some(quoted.as_str()));
+    let reply = "**Release checklist** is ready.";
+    assert_eq!(
+        actions,
+        [
+            ("copy", reply.to_owned()),
+            ("quote", reply.to_owned()),
+            ("move", String::new()),
+            ("copy", "Where are we?".to_owned()),
+            ("quote", "Where are we?".to_owned()),
+        ]
+    );
 }
 
 #[test]

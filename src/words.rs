@@ -170,6 +170,21 @@ pub fn quote_keys() -> String {
 pub const QUOTE_HELP: &str =
     "In the message box, quote the latest reply. Press again for an older one.";
 
+/// People and actions in a message header.
+pub const YOU: &str = "You";
+pub const APP_NAME: &str = "Sugento";
+pub const MOVE_TO_CARD: &str = "Move to card…";
+pub const SHOW_MORE: &str = "Show more";
+pub const COPY: &str = "Copy";
+
+pub fn recipient(name: &str) -> String {
+    format!("→ {name}")
+}
+
+pub fn image_number(number: usize) -> String {
+    format!("Image {number}")
+}
+
 /// The Quote button of a message.
 pub const QUOTE: &str = "Quote";
 
