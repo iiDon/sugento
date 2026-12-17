@@ -149,7 +149,8 @@ pub fn notice(run: &Unclean, log: &Path, dump: Option<&Path>) -> String {
 /// Names of the files to delete so only the newest `keep` remain.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn beyond_newest<T: Ord + Copy>(mut files: Vec<(T, PathBuf)>, keep: usize) -> Vec<PathBuf> {
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    // Parallel watchers must pick the same survivors even on a timestamp tie.
+    files.sort_by(|a, b| b.cmp(a));
     files.into_iter().skip(keep).map(|(_, path)| path).collect()
 }
 
@@ -266,6 +267,11 @@ mod tests {
         let gone = beyond_newest(files, KEEP_DUMPS);
         assert_eq!(gone, [PathBuf::from("2.dmp"), PathBuf::from("1.dmp")]);
         assert!(beyond_newest(vec![(1u64, PathBuf::from("a"))], KEEP_DUMPS).is_empty());
+        let tied = [(1, PathBuf::from("a")), (1, PathBuf::from("b"))];
+        assert_eq!(
+            beyond_newest(tied.to_vec(), 1),
+            beyond_newest(tied.into_iter().rev().collect(), 1)
+        );
     }
 
     #[test]

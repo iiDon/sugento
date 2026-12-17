@@ -27,28 +27,53 @@ pub fn run(args: &[String]) -> Option<i32> {
     handler(args)
 }
 
-/// `sugento --crash-probe <access|abort|handover> <folder>`: sets up the crash records
-/// in the given folder, then crashes on purpose (see tests/crash_probe.rs).
+/// `sugento --crash-probe <kind> <folder>`: sets up the crash
+/// records in the given folder, then crashes on purpose (see tests/crash_probe.rs).
 /// On Windows `abort` is a fast fail, which no handler in the app sees.
+/// `copy` exercises the real `--demo` startup path without opening a window.
 fn crash_probe(args: &[String]) -> Option<i32> {
     let at = args.iter().position(|a| a == "--crash-probe")?;
     let (Some(kind), Some(home)) = (args.get(at + 1), args.get(at + 2)) else {
         return Some(2);
     };
-    if !matches!(kind.as_str(), "access" | "abort" | "handover") {
+    if !matches!(
+        kind.as_str(),
+        "access" | "abort" | "handover" | "handover-copy" | "copy"
+    ) {
         return Some(2);
     }
     crate::store::use_explicit_test_folder(std::path::Path::new(home));
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::{
-            GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+            GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
         };
-        crate::crash::install();
-        // These deliberate faults test our filter and watcher. Do not
-        // wait for a system crash dialog or ask WER to collect a test dump.
+        use windows_sys::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_NO_UI, WerSetFlags};
+
+        // Suppress both hard-error and WER dialogs, even under a GUI parent.
+        // Don't raise a deliberate fault if we couldn't disable reporting UI.
+        let quiet = unsafe { GetErrorMode() } | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
         unsafe {
-            SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX);
+            SetErrorMode(quiet);
+            // A fresh process can have no WER state (WerGetFlags returns
+            // ERROR_NOT_FOUND). Set the probe's own flags directly.
+            let result = WerSetFlags(WER_FAULT_REPORTING_NO_UI);
+            if result < 0 {
+                eprintln!("WerSetFlags failed: {result:#x}");
+                return Some(2);
+            }
+        }
+        if matches!(kind.as_str(), "copy" | "handover-copy") {
+            if !matches!(crate::lock_and_record(crate::store::folder()), Ok(None)) {
+                return Some(2);
+            }
+        } else {
+            crate::crash::install(true);
+            // The owner enables WER for real crashes. Undo that for this probe.
+            unsafe { SetErrorMode(quiet) };
+        }
+        if unsafe { GetErrorMode() } != quiet {
+            return Some(2);
         }
     }
     #[cfg(unix)]
@@ -56,7 +81,7 @@ fn crash_probe(args: &[String]) -> Option<i32> {
     match kind.as_str() {
         // Let the test rename its private exe while both images are mapped.
         #[cfg(windows)]
-        "handover" => {
+        "handover" | "handover-copy" => {
             let dir = std::path::Path::new(home);
             if std::fs::write(dir.join("ready"), "ready").is_err() {
                 return Some(1);
@@ -72,7 +97,7 @@ fn crash_probe(args: &[String]) -> Option<i32> {
         // Ask the OS to deliver a fault instead of dereferencing an invalid
         // Rust pointer (undefined even with write_volatile).
         #[cfg(windows)]
-        "access" => unsafe {
+        "access" | "copy" => unsafe {
             windows_sys::Win32::System::Diagnostics::Debug::RaiseException(
                 0xC0000005,
                 1,

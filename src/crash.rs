@@ -12,10 +12,15 @@
 //!   suspended holds, and a separate process is what Microsoft recommends.
 //! - WER's per-user LocalDumps key sends WER's own dump of a fast fail or
 //!   stack overflow to the same folder, on machines where WER is on.
+//!
+//! A copy without the folder lock (`--demo`, a second copy) gets the filter
+//! and the watcher's dump too, but its watcher leaves the owner's `exit.log`
+//! alone and it keeps the error mode it was started with (#491).
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -44,6 +49,10 @@ use crate::last_run::{DUMPS, KEEP_DUMPS, ended_line};
 
 /// The first argument that makes this exe the crash watcher.
 pub const WATCH: &str = "--crash-watch";
+/// The watcher's last argument: whether it adds the exit code to `exit.log`.
+/// Only the run that holds the folder lock owns that log.
+const LOG_EXIT: &str = "log-exit";
+const NO_EXIT_LOG: &str = "no-exit-log";
 /// How long a crashing thread waits for its dump. After that the crash goes
 /// on to Windows, dump or not.
 const DUMP_WAIT_MS: u32 = 10_000;
@@ -82,18 +91,23 @@ unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
-pub fn install() {
+/// `owner`: this run holds the data folder lock. Every run gets the crash
+/// line and the dump; only the owner logs its exit and changes WER settings.
+pub fn install(owner: bool) {
     static INSTALL: Once = Once::new();
-    INSTALL.call_once(install_once);
+    INSTALL.call_once(|| install_once(owner));
 }
 
-fn install_once() {
+fn install_once(owner: bool) {
     let Some(folder) = crate::store::folder() else {
         return;
     };
     // A parent such as a Node-based terminal passes down an error mode that
-    // turns WER off for its children: no event, no LocalDumps dump.
-    unsafe { SetErrorMode(GetErrorMode() & !SEM_NOGPFAULTERRORBOX) };
+    // turns WER off for its children: no event, no LocalDumps dump. A copy
+    // an agent starts keeps it, so a crash leaves no modal box behind.
+    if owner {
+        unsafe { SetErrorMode(GetErrorMode() & !SEM_NOGPFAULTERRORBOX) };
+    }
     let dumps = folder.join(DUMPS);
     let available = std::fs::create_dir_all(&dumps).is_ok();
     if available {
@@ -101,10 +115,10 @@ fn install_once() {
     }
     // WER reads LocalDumps per exe name. A dev build (and its crash test)
     // must not point the installed app's key at its own folder.
-    if available && !cfg!(any(debug_assertions, test)) {
+    if available && owner && !cfg!(any(debug_assertions, test)) {
         register_local_dumps(&dumps);
     }
-    if let Some(watcher) = start_watcher(&folder) {
+    if let Some(watcher) = start_watcher(&folder, owner) {
         let _ = WATCHER.set(watcher);
     }
     let file = OpenOptions::new()
@@ -215,7 +229,7 @@ fn event(manual: bool) -> Option<OwnedHandle> {
     (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn start_watcher(folder: &Path) -> Option<Watcher> {
+fn start_watcher(folder: &Path, owner: bool) -> Option<Watcher> {
     let ask = event(false)?;
     let done = event(true)?;
     let stop = event(true)?;
@@ -224,6 +238,7 @@ fn start_watcher(folder: &Path) -> Option<Watcher> {
         .arg(std::process::id().to_string())
         .arg((&raw const FAULT as usize).to_string())
         .arg(folder)
+        .arg(if owner { LOG_EXIT } else { NO_EXIT_LOG })
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -363,25 +378,31 @@ pub fn watcher() -> Option<i32> {
     if args.get(1).is_none_or(|first| first != WATCH) {
         return None;
     }
-    let Some((pid, fault, folder)) = watch_args(&args[2..]) else {
+    let Some((pid, fault, folder, log_exit)) = watch_args(&args[2..]) else {
         return Some(2);
     };
-    watch(pid, fault, &folder);
+    watch(pid, fault, &folder, log_exit);
     Some(0)
 }
 
-fn watch_args(args: &[OsString]) -> Option<(u32, usize, PathBuf)> {
-    let [pid, fault, folder] = args else {
+fn watch_args(args: &[OsString]) -> Option<(u32, usize, PathBuf, bool)> {
+    let [pid, fault, folder, log] = args else {
         return None;
+    };
+    let log_exit = match log.to_str()? {
+        LOG_EXIT => true,
+        NO_EXIT_LOG => false,
+        _ => return None,
     };
     Some((
         pid.to_str()?.parse().ok()?,
         fault.to_str()?.parse().ok()?,
         PathBuf::from(folder),
+        log_exit,
     ))
 }
 
-fn watch(pid: u32, fault: usize, folder: &Path) {
+fn watch(pid: u32, fault: usize, folder: &Path, log_exit: bool) {
     let mut handles = [0usize; 4];
     for handle in &mut handles {
         let mut bytes = [0; size_of::<usize>()];
@@ -415,7 +436,10 @@ fn watch(pid: u32, fault: usize, folder: &Path) {
             woke = WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE);
         }
         let mut code = 0;
-        if woke == WAIT_OBJECT_0 && GetExitCodeProcess(process as HANDLE, &mut code) != 0 {
+        if log_exit
+            && woke == WAIT_OBJECT_0
+            && GetExitCodeProcess(process as HANDLE, &mut code) != 0
+        {
             crate::store::append_line(&folder.join("exit.log"), pid, &ended_line(code));
         }
     }
@@ -441,7 +465,7 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
     }
     let _ = std::fs::create_dir_all(dumps);
     let path = dumps.join(dump_name(pid));
-    let Ok(file) = std::fs::File::create(&path) else {
+    let Ok(file) = create_dump(&path) else {
         return;
     };
     let info = MINIDUMP_EXCEPTION_INFORMATION {
@@ -469,7 +493,18 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
     }
 }
 
-/// Keeps the newest `KEEP_DUMPS` dumps.
+/// Live processes have distinct PIDs. While DbgHelp is writing, another
+/// launch or watcher must neither delete this file nor count it as complete.
+fn create_dump(path: &Path) -> std::io::Result<std::fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(path)
+}
+
+/// Keeps the newest `KEEP_DUMPS` completed dumps of this executable.
 fn prune(dumps: &Path) {
     let Ok(entries) = std::fs::read_dir(dumps) else {
         return;
@@ -483,9 +518,16 @@ fn prune(dumps: &Path) {
                 .to_string_lossy()
                 .strip_prefix(&prefix)
                 .and_then(|rest| rest.strip_suffix(".dmp"))
-                .is_some_and(|pid| pid.parse::<u32>().is_ok())
+                .is_some_and(|pid| !pid.starts_with(['+', '0']) && pid.parse::<u32>().is_ok())
         })
-        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            let file = std::fs::File::open(&path).ok()?;
+            Some((file.metadata().ok()?.modified().ok()?, path))
+        })
         .collect();
     for old in crate::last_run::beyond_newest(files, KEEP_DUMPS) {
         let _ = std::fs::remove_file(old);
@@ -501,9 +543,23 @@ fn pruning_leaves_unrelated_dumps_alone() {
     }
     let unrelated = dir.join("other.exe.1.dmp");
     std::fs::write(&unrelated, b"other").unwrap();
+    let lookalike = dir.join(format!("{}.+8.dmp", exe_name()));
+    std::fs::File::create(&lookalike)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let writing = dir.join(dump_name(9));
+    let file = create_dump(&writing).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
     prune(&dir);
     assert!(unrelated.exists());
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_DUMPS + 1);
+    assert!(lookalike.exists());
+    assert!(writing.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_DUMPS + 3);
+    drop(file);
+    prune(&dir);
+    assert!(!writing.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_DUMPS + 2);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -520,15 +576,20 @@ fn fixed_fields_fit_the_crash_line() {
 
 #[test]
 fn watcher_arguments_round_trip() {
-    let args: Vec<OsString> = ["12", "4096", r"C:\Users\a b\Sugento"]
-        .map(OsString::from)
-        .to_vec();
-    assert_eq!(
-        watch_args(&args),
-        Some((12, 4096, PathBuf::from(r"C:\Users\a b\Sugento")))
-    );
-    assert_eq!(watch_args(&args[..2]), None);
-    let bad: Vec<OsString> = ["x", "1", "f"].map(OsString::from).to_vec();
+    let folder = PathBuf::from(r"C:\Users\a b\Sugento");
+    for (log, log_exit) in [(LOG_EXIT, true), (NO_EXIT_LOG, false)] {
+        let args: Vec<OsString> = ["12", "4096", r"C:\Users\a b\Sugento", log]
+            .map(OsString::from)
+            .to_vec();
+        assert_eq!(
+            watch_args(&args),
+            Some((12, 4096, folder.clone(), log_exit))
+        );
+        assert_eq!(watch_args(&args[..3]), None);
+    }
+    let bad: Vec<OsString> = ["x", "1", "f", LOG_EXIT].map(OsString::from).to_vec();
     assert_eq!(watch_args(&bad), None);
+    let unknown: Vec<OsString> = ["1", "1", "f", "maybe"].map(OsString::from).to_vec();
+    assert_eq!(watch_args(&unknown), None);
     assert!(dump_name(7).ends_with(".7.dmp"));
 }
