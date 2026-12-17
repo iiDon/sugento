@@ -92,6 +92,35 @@ pub(crate) const MAX_BOARDS: usize = 3;
 
 type El<'a> = Element<'a, Message>;
 
+/// Gets the text system ready on a thread of its own, from the start of
+/// `main` (#538). Otherwise the UI thread pays for it before the first frame,
+/// when `boot` makes the first text editor: reading the list of the system's
+/// fonts and the fonts the app shows (15–17 ms on Windows). Both threads
+/// share one font system, so nothing is done twice; at worst the UI thread
+/// waits for what is left.
+pub fn warm_fonts() -> Option<std::thread::JoinHandle<()>> {
+    use iced::advanced::graphics::text::Paragraph;
+    use iced::advanced::text::{self as core_text, Paragraph as _};
+    std::thread::Builder::new()
+        .name("font-warm".to_owned())
+        .spawn(|| {
+            for font in [iced::Font::DEFAULT, bold(), iced::Font::MONOSPACE] {
+                let _ = Paragraph::with_text(core_text::Text {
+                    content: "Sugento 0123 \u{2014} \u{2026} \u{b7}",
+                    bounds: iced::Size::INFINITE,
+                    size: iced::Pixels(SMALL),
+                    line_height: core_text::LineHeight::default(),
+                    font,
+                    align_x: core_text::Alignment::Default,
+                    align_y: iced::alignment::Vertical::Top,
+                    shaping: core_text::Shaping::Advanced,
+                    wrapping: core_text::Wrapping::None,
+                });
+            }
+        })
+        .ok()
+}
+
 thread_local! {
     /// How much bigger the boards are drawn than normal.
     static ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
@@ -117,7 +146,13 @@ pub fn view(app: &App) -> El<'_> {
     if left > 0.01 {
         layout = match panes.sidebar {
             crate::layout::Pane::Open(width) => layout
-                .push(container(sidebar(app)).width(width * left).clip(true))
+                .push(crate::perf::part(
+                    "sidebar",
+                    container(sidebar(app))
+                        .width(width * left)
+                        .clip(true)
+                        .into(),
+                ))
                 .push(grip(Side::Left)),
             crate::layout::Pane::Rail => layout.push(
                 container(sidebar_rail(app))
@@ -130,14 +165,21 @@ pub fn view(app: &App) -> El<'_> {
         (Some(form), _, _) => layout.push(form_view(app, form)),
         (None, Some(settings), Some(project)) => layout.push(settings_view(app, settings, project)),
         (None, _, Some(project)) => {
-            layout = layout.push(project_view(app, project));
+            layout = layout.push(crate::perf::part(
+                "board",
+                project_view(app, project).into(),
+            ));
             if right > 0.01 {
                 layout = match panes.chat {
-                    crate::layout::Pane::Open(width) => layout.push(grip(Side::Right)).push(
-                        container(chat(app, project))
-                            .width(width * right)
-                            .clip(true),
-                    ),
+                    crate::layout::Pane::Open(width) => {
+                        layout.push(grip(Side::Right)).push(crate::perf::part(
+                            "chat",
+                            container(chat(app, project))
+                                .width(width * right)
+                                .clip(true)
+                                .into(),
+                        ))
+                    }
                     crate::layout::Pane::Rail => layout.push(
                         container(chat_rail(app, project))
                             .width(crate::layout::RAIL * right)

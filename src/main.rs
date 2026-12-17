@@ -105,6 +105,8 @@ use runner::{RunEvent, Tree, TurnRequest};
 const PULSE: Duration = Duration::from_millis(1400);
 /// The screen is redrawn this often, which is what makes the map move.
 const TICK: Duration = Duration::from_millis(33);
+/// The `Message::Bench` step of the input probe (see `perf::probe`).
+const PROBE: u32 = u32::MAX;
 /// About one hour of ticks: how often the app seeds are looked at.
 const HOUR_TICKS: u64 = 109_000;
 /// The least time between two `gh pr list` starts for one repo: 10 seconds.
@@ -551,6 +553,8 @@ fn main() -> iced::Result {
     }
     // The grammars for coloured code, read while the window opens.
     ui::chat::warm();
+    // Likewise the fonts, so `boot` does not wait for them.
+    drop(ui::warm_fonts());
     // One app for each data folder.
     let folder = store::folder();
     eprintln!(
@@ -1691,6 +1695,7 @@ impl App {
         if demo && demo::big() {
             demo::make_big(&mut state);
         }
+        perf::mark("boot: state ready");
         metrics::loaded(&mut state.projects);
         // Repos with no record yet are looked at off the UI thread, below.
         let mut unrecorded = if demo {
@@ -1841,6 +1846,7 @@ impl App {
             mcp_shown: Default::default(),
             nudged: Default::default(),
         };
+        perf::mark("boot: app made");
         // Back after the app was closed for a while: say what changed.
         if !demo {
             app.note_presence();
@@ -2044,6 +2050,12 @@ impl App {
         if demo && demo::big() && std::env::args().any(|arg| arg == "--bench") {
             start = Task::done(Message::Bench(0));
         }
+        // With timing on, one message is sent at the first frame, to see how
+        // soon the window answers it (#538).
+        if perf::on() {
+            let probe = Task::perform(perf::probe(), |()| Message::Bench(PROBE));
+            start = Task::batch([start, probe]);
+        }
         if demo && let Some(words) = argument("--palette") {
             start = app.update(Message::Shortcut(shortcuts::Shortcut::Palette));
             let _ = app.update(Message::Palette(palette::Msg::Query(words)));
@@ -2169,7 +2181,9 @@ impl App {
             // The marker reaches the disk now, so this is said only once.
             app.save();
         }
+        perf::mark("boot: chat words next");
         app.sync_texts();
+        perf::mark("boot: chat words made");
         if !demo {
             app.kick_managed_seeds();
             app.clean_off_seeds();
@@ -7376,6 +7390,11 @@ impl App {
     /// `SUGENTO_PERF=1`: it waits, does one thing and prints what it cost.
     fn bench(&mut self, step: u32) -> Task<Message> {
         use iced::widget::text_editor::{Action, Edit};
+        // The input probe of `SUGENTO_PERF=1` (any data): it only prints.
+        if step == PROBE {
+            perf::answered();
+            return Task::none();
+        }
         // Never run the script on real data (it opens chats and types keys).
         if !self.demo {
             return iced::exit();

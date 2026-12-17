@@ -55,16 +55,18 @@ static LAYOUT: Kind = Kind::new();
 static DRAW: Kind = Kind::new();
 
 /// Counts one `update` or `view` call (from `slow::timed`).
-pub fn count(what: &str, took: std::time::Duration) {
+pub fn count(what: &str, name: &str, took: std::time::Duration) {
     if !on() {
         return;
     }
-    // The first message handled after the first frame: the board answers.
-    static ANSWERED: AtomicBool = AtomicBool::new(false);
-    if what == "update" && FIRST.load(Ordering::Relaxed) && !ANSWERED.swap(true, Ordering::Relaxed)
-    {
+    trace(what, name, took);
+    // The first message handled after the first frame. Often a timer that
+    // was not due yet, so it is no measure of how soon input is answered:
+    // the probe (`probe`, `answered`) is.
+    static NEXT: AtomicBool = AtomicBool::new(false);
+    if what == "update" && FIRST.load(Ordering::Relaxed) && !NEXT.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "PERF interactive (first message after the first frame) at {:.0} ms",
+            "PERF next message after the first frame at {:.0} ms",
             since_start()
         );
     }
@@ -96,6 +98,39 @@ pub fn since_start() -> f64 {
 }
 
 static START: OnceLock<Instant> = OnceLock::new();
+
+/// How many calls `trace` prints at most.
+const TRACED: u64 = 150;
+
+/// The start-up trace (#538): each update, view, layout and draw from the
+/// boot on (the first `TRACED` of them), with when it started and what it
+/// cost, so the gap between the first frame and the first answer can be read.
+/// Ticks under a millisecond are only counted: many queue up while the window
+/// opens.
+fn trace(what: &str, name: &str, took: std::time::Duration) {
+    static PRINTED: AtomicU64 = AtomicU64::new(0);
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    if PRINTED.load(Ordering::Relaxed) >= TRACED {
+        return;
+    }
+    if name == "Tick" && took.as_micros() < 1000 {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    PRINTED.fetch_add(1, Ordering::Relaxed);
+    let ms = took.as_secs_f64() * 1000.0;
+    let end = since_start();
+    let ticks = TICKS.swap(0, Ordering::Relaxed);
+    let ticks = if ticks > 0 {
+        format!(" (after {ticks} quick ticks)")
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "PERF trace {what} {name} at {:.0} ms, {ms:.1} ms{ticks}",
+        end - ms
+    );
+}
 
 /// Call first thing in `main`.
 pub fn start() {
@@ -212,10 +247,41 @@ pub fn typing() {
 
 /// Set once the first frame is drawn.
 static FIRST: AtomicBool = AtomicBool::new(false);
+/// When the first frame was drawn.
+static FIRST_AT: OnceLock<Instant> = OnceLock::new();
+/// Told when the first frame is drawn (see `probe`).
+static PROBE: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
+
+/// The input probe (#538): finishes as soon as the first frame is drawn. Its
+/// message then waits behind whatever the window still does, as a click
+/// would, so `answered` shows how soon the window answers input.
+pub fn probe() -> impl std::future::Future<Output = ()> + use<> {
+    let (told, wait) = tokio::sync::oneshot::channel();
+    *PROBE.lock().unwrap() = Some(told);
+    async move {
+        let _ = wait.await;
+    }
+}
+
+/// The probe's message is being handled: prints how long after the first
+/// frame that is.
+pub fn answered() {
+    if let Some(at) = FIRST_AT.get() {
+        eprintln!(
+            "PERF interactive: input sent at the first frame answered {:.1} ms later, at {:.0} ms",
+            at.elapsed().as_secs_f64() * 1000.0,
+            since_start()
+        );
+    }
+}
 
 fn drawn() {
     if !FIRST.swap(true, Ordering::Relaxed) {
+        FIRST_AT.get_or_init(Instant::now);
         eprintln!("PERF first frame drawn at {:.0} ms", since_start());
+        if let Some(told) = PROBE.lock().unwrap().take() {
+            let _ = told.send(());
+        }
     }
     if let Some((name, at)) = ACTION.lock().unwrap().take() {
         let took = at.elapsed().as_secs_f64() * 1000.0;
@@ -230,7 +296,23 @@ fn drawn() {
 /// Wraps the whole window when timing is on, to time its layout and draw.
 pub fn root(content: Element<'_, Message>) -> Element<'_, Message> {
     if on() {
-        Element::new(Timed { content })
+        Element::new(Timed {
+            content,
+            part: None,
+        })
+    } else {
+        content
+    }
+}
+
+/// Wraps one part of the window when timing is on: its layout and draw go
+/// into the start-up trace under `name`.
+pub fn part<'a>(name: &'static str, content: Element<'a, Message>) -> Element<'a, Message> {
+    if on() {
+        Element::new(Timed {
+            content,
+            part: Some(name),
+        })
     } else {
         content
     }
@@ -238,6 +320,8 @@ pub fn root(content: Element<'_, Message>) -> Element<'_, Message> {
 
 struct Timed<'a> {
     content: Element<'a, Message>,
+    /// None for the whole window.
+    part: Option<&'static str>,
 }
 
 impl Widget<Message, Theme, Renderer> for Timed<'_> {
@@ -273,7 +357,12 @@ impl Widget<Message, Theme, Renderer> for Timed<'_> {
     ) -> layout::Node {
         let start = Instant::now();
         let node = self.content.as_widget_mut().layout(tree, renderer, limits);
+        if let Some(part) = self.part {
+            trace("layout", part, start.elapsed());
+            return node;
+        }
         LAYOUT.add(start.elapsed());
+        trace("layout", "", start.elapsed());
         node
     }
 
@@ -319,7 +408,12 @@ impl Widget<Message, Theme, Renderer> for Timed<'_> {
         self.content
             .as_widget()
             .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        if let Some(part) = self.part {
+            trace("draw", part, start.elapsed());
+            return;
+        }
         DRAW.add(start.elapsed());
+        trace("draw", "", start.elapsed());
         drawn();
     }
 
@@ -347,5 +441,28 @@ impl Widget<Message, Theme, Renderer> for Timed<'_> {
         self.content
             .as_widget_mut()
             .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #538: the probe's message goes out when the first frame is drawn, and
+    /// not before, so `answered` measures the wait for input from there.
+    #[test]
+    fn the_input_probe_waits_for_the_first_frame() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut probe = Box::pin(probe());
+        let early = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut probe).await
+        });
+        assert!(early.is_err(), "the probe went out before the first frame");
+        drawn();
+        runtime.block_on(probe);
+        assert!(FIRST_AT.get().is_some());
     }
 }

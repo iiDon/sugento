@@ -182,3 +182,23 @@ fn save_cost_on_the_ui_thread_before_and_after() {
     assert!(store::finish());
     assert!(after < LIMIT, "store::save took {after:?}");
 }
+
+/// #538: the first frame with the 400-message chat on screen. Its view and
+/// first layout run on the UI thread before the window shows anything, so a
+/// change that lays out the whole chat (not only the rows on screen) shows
+/// here. The fonts are made ready first, as `main` does while the window
+/// opens.
+#[test]
+fn first_frame_with_a_long_chat_stays_fast() {
+    if let Some(warm) = crate::ui::warm_fonts() {
+        warm.join().expect("the font thread finishes");
+    }
+    let mut app = big_app();
+    app.sync_texts();
+    let size = iced::Size::new(1600.0, 1000.0);
+    let (screen, took) = time("first view and layout, long chat", || {
+        iced_test::Simulator::with_size(iced::Settings::default(), size, app.view())
+    });
+    drop(screen);
+    assert!(took < LIMIT, "first view and layout took {took:?}");
+}
