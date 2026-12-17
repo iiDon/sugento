@@ -7093,14 +7093,24 @@ impl App {
             let card = thread_card(project, agent);
             let (preamble, instructions) = opening_in(project, agent, wanted, pass.is_some(), card);
             // A card thread has its own short chat: it is told the card and
-            // the project, not the General history.
-            // The brief is sent again only when it changed (or the chat is new).
-            let brief = card.and_then(|card| Some((card, thread_brief::brief(project, card)?)));
-            let said = brief.as_ref().and_then(|(card, brief)| {
-                let held = agent.chats.get(card);
-                held.is_none_or(|c| c.session.is_none() || c.brief != *brief)
-                    .then_some(brief.clone())
+            // the project, not the General history. A new chat gets the whole
+            // brief; after that only what changed is told.
+            let told = card.and_then(|card| {
+                let held = agent.chats.get(&card).filter(|c| c.session.is_some());
+                let (said, told) = thread_brief::tell(project, card, held.map(|c| &c.told))?;
+                Some((card, said, told))
             });
+            // General hears each decision made in a card thread once.
+            let general = (told.is_none() && agent.role == Role::Chief).then_some(project.decided);
+            let said = match &told {
+                Some((_, said, _)) => said.clone(),
+                None if general.is_some() => {
+                    let seen = agent.session.is_some().then_some(agent.decided);
+                    thread_brief::for_general(project, seen)
+                }
+                None => None,
+            };
+            let brief = told.map(|(card, _, told)| (card, told));
             // The brief is part of the opening, not a note: a stopped turn
             // leaves no copy of it behind to be said twice.
             let opening_len = preamble.len();
@@ -7352,6 +7362,7 @@ impl App {
                     output: false,
                     empty: false,
                     chat: brief,
+                    general,
                     #[cfg(test)]
                     prompt: said_prompt,
                     requested_spec,
@@ -7460,17 +7471,20 @@ impl App {
                 let new = given.is_some();
                 if agent.tool_changed {
                     // Even switching back to the original tool starts a fresh chat.
-                } else if let Some((card, brief)) = &turn.chat {
+                } else if let Some((card, told)) = &turn.chat {
                     // A card thread has its own chat; General keeps its own.
                     let chat = agent.chats.entry(*card).or_default();
                     chat.session = Some(session);
-                    chat.brief = brief.clone();
+                    chat.told = told.clone();
                     if let Some(version) = given {
                         chat.instructions = version;
                     }
                 } else {
                     agent.session = Some(session);
                     agent.primed = true;
+                    if let Some(decided) = turn.general {
+                        agent.decided = decided;
+                    }
                     if let Some(version) = given {
                         agent.instructions = version;
                     }
@@ -9383,6 +9397,7 @@ fn build_project(form: &Form) -> Result<Project, (usize, String)> {
         mode: Default::default(),
         queue: Vec::new(),
         decisions: Vec::new(),
+        decided: 0,
     };
     let chief_id = project.next();
     let home = project.repos[0].path.clone();
@@ -9769,9 +9784,12 @@ struct Turn {
     output: bool,
     /// The tool's result said `num_turns: 0` with no text.
     empty: bool,
-    /// Set when the turn runs in a card thread's own chat: the card, and the
-    /// brief the turn was given (kept once the tool has the prompt).
-    chat: Option<(u64, String)>,
+    /// Set when the turn runs in a card thread's own chat: the card, and what
+    /// the chat knows of it after this turn (kept once the tool has the prompt).
+    chat: Option<(u64, thread_brief::Told)>,
+    /// Set when the orchestrator's turn runs in General: how many decisions
+    /// it has heard after this turn (kept once the tool has the prompt).
+    general: Option<u64>,
     /// All the turn was told, for tests that count the text sent.
     #[cfg(test)]
     prompt: String,

@@ -1,6 +1,12 @@
 //! What a card thread's own orchestrator chat is told instead of the whole
 //! General history: one card's brief and a small brief of the project.
 //! Also the decisions list the threads share.
+//!
+//! A new chat gets the whole brief. After that a chat is told only what
+//! changed since its last turn, so a report or a moved card does not send
+//! the whole brief again.
+
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Project, Thread, Who};
 
@@ -12,6 +18,21 @@ const DECISION_CHARS: usize = 160;
 const MAX_STEPS: usize = 8;
 /// Longest last report in a brief, in characters.
 const REPORT_CHARS: usize = 300;
+
+/// What a card thread's chat has been told, so its next turn is told only
+/// what changed.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Told {
+    /// The card: title, state, lead, pull request, steps.
+    #[serde(default)]
+    pub card: String,
+    /// The open cards by column.
+    #[serde(default)]
+    pub board: String,
+    /// `Project::decided` when it was told: later decisions are new to it.
+    #[serde(default)]
+    pub decided: u64,
+}
 
 /// Writes one decision line for the other threads to know. The same line is
 /// not written twice in a row.
@@ -37,17 +58,35 @@ pub fn decide(project: &mut Project, card: u64, what: &str) {
         return;
     }
     project.decisions.push(line);
+    project.decided += 1;
     let extra = project.decisions.len().saturating_sub(KEEP_DECISIONS);
     project.decisions.drain(..extra);
 }
 
-/// The small brief every card thread shares: goal, columns with counts, and
-/// the decisions so far.
-pub fn project_brief(project: &Project) -> String {
-    let mut text = format!(
-        "Project {}. Open cards by column:",
-        crate::quoted(&project.name)
-    );
+/// The decisions written after a chat saw `seen` of them (a count of
+/// `Project::decided`), newest last.
+fn decided_since(project: &Project, seen: u64) -> &[String] {
+    let new = project.decided.saturating_sub(seen);
+    let all = project.decisions.len();
+    let new = usize::try_from(new).unwrap_or(usize::MAX).min(all);
+    &project.decisions[all - new..]
+}
+
+/// The decision lines under a heading, or nothing when there are none.
+fn listed(head: &str, lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut text = format!("\n{head}");
+    for line in lines {
+        text.push_str(&format!("\n- {line}"));
+    }
+    text
+}
+
+/// The open cards by column, in one line.
+fn board(project: &Project) -> String {
+    let mut text = "Open cards by column:".to_owned();
     let mut any = false;
     for column in project.columns.iter().filter(|c| c.shown) {
         let count = project
@@ -63,18 +102,23 @@ pub fn project_brief(project: &Project) -> String {
     if !any {
         text.push_str(" none.");
     }
-    if !project.decisions.is_empty() {
-        text.push_str("\nDecisions so far:");
-        for line in &project.decisions {
-            text.push_str(&format!("\n- {line}"));
-        }
-    }
     text
 }
 
-/// The brief of one open card thread: the card, then the project. None when
-/// the card is gone or over.
-pub fn brief(project: &Project, card: u64) -> Option<String> {
+/// The small brief every card thread shares: the project, columns with
+/// counts, and the decisions so far.
+pub fn project_brief(project: &Project) -> String {
+    format!(
+        "Project {}. {}{}",
+        crate::quoted(&project.name),
+        board(project),
+        listed("Decisions so far:", &project.decisions)
+    )
+}
+
+/// One open card in one line: "(title: ...). State: ... Lead: ...", with its
+/// pull request and steps. None when the card is gone or over.
+fn card_line(project: &Project, card: u64) -> Option<String> {
     let found = project
         .cards
         .iter()
@@ -85,22 +129,8 @@ pub fn brief(project: &Project, card: u64) -> Option<String> {
     let state = project
         .column_of(found.kind)
         .map_or(found.kind.title(), |c| c.name.as_str());
-    let last = project
-        .agents
-        .iter()
-        .find(|a| a.role == crate::model::Role::Chief)
-        .and_then(|chief| {
-            chief
-                .transcript
-                .iter()
-                .rev()
-                .find(|e| e.thread == Thread::Card(card) && matches!(e.who, Who::From(_)))
-        })
-        .map(|e| crate::card_design::clean(&e.text))
-        .map(|t| t.chars().take(REPORT_CHARS).collect::<String>())
-        .unwrap_or_default();
     let mut text = format!(
-        "[from system] This chat is only about card #{card} (title: {}). State: {}. Lead: `{lead}`. Worker: `worker:{}`.",
+        "(title: {}). State: {}. Lead: `{lead}`. Worker: `worker:{}`.",
         crate::quoted(&found.title),
         crate::card_design::clean(state),
         found.worker,
@@ -130,6 +160,35 @@ pub fn brief(project: &Project, card: u64) -> Option<String> {
             .collect();
         text.push_str(&format!(" Steps: {}.", steps.join(", ")));
     }
+    Some(text)
+}
+
+/// The newest report a lead or worker made in the card's thread, short.
+fn last_report(project: &Project, card: u64) -> String {
+    project
+        .agents
+        .iter()
+        .find(|a| a.role == crate::model::Role::Chief)
+        .and_then(|chief| {
+            chief
+                .transcript
+                .iter()
+                .rev()
+                .find(|e| e.thread == Thread::Card(card) && matches!(e.who, Who::From(_)))
+        })
+        .map(|e| crate::card_design::clean(&e.text))
+        .map(|t| t.chars().take(REPORT_CHARS).collect::<String>())
+        .unwrap_or_default()
+}
+
+/// The whole brief of one open card thread: the card, then the project. None
+/// when the card is gone or over.
+pub fn brief(project: &Project, card: u64) -> Option<String> {
+    let mut text = format!(
+        "[from system] This chat is only about card #{card} {}",
+        card_line(project, card)?
+    );
+    let last = last_report(project, card);
     if !last.is_empty() {
         text.push_str(&format!(" Last report: {}", crate::quoted(&last)));
     }
@@ -139,6 +198,53 @@ pub fn brief(project: &Project, card: u64) -> Option<String> {
         "\nYou do not have the General chat. Talk about other cards or new work belongs in General.",
     );
     Some(text)
+}
+
+/// What a card thread's chat is told as its turn starts, and what it knows
+/// after. A new chat (`told` is None) gets the whole brief. A chat that has
+/// one gets only what changed: the card, the column counts, new decisions.
+/// It is not told the last report again: that came to it as mail. Nothing is
+/// said when nothing changed. None when the card is gone or over.
+pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option<String>, Told)> {
+    let now = Told {
+        card: card_line(project, card)?,
+        board: board(project),
+        decided: project.decided,
+    };
+    let Some(told) = told else {
+        return Some((brief(project, card), now));
+    };
+    let mut text = String::new();
+    if now.card != told.card {
+        text.push_str(&format!("\nCard #{card} {}", now.card));
+    }
+    if now.board != told.board {
+        text.push_str(&format!("\n{}", now.board));
+    }
+    text.push_str(&listed(
+        "New decisions:",
+        decided_since(project, told.decided),
+    ));
+    let said = (!text.is_empty()).then(|| format!("[from system] Since your last message:{text}"));
+    Some((said, now))
+}
+
+/// The decisions the General chat has not been told yet: all of them for a
+/// new chat (`seen` is None), else the ones written after it saw `seen`.
+/// None when there is nothing new.
+pub fn for_general(project: &Project, seen: Option<u64>) -> Option<String> {
+    let (head, lines) = match seen {
+        None => (
+            "Decisions made in card threads so far:",
+            &project.decisions[..],
+        ),
+        Some(seen) => (
+            "New decisions made in card threads:",
+            decided_since(project, seen),
+        ),
+    };
+    let text = listed(head, lines);
+    (!text.is_empty()).then(|| format!("[from system]{text}"))
 }
 
 /// The thread one waiting message belongs to, by what it says. Mail is filed

@@ -3148,14 +3148,17 @@ fn a_card_thread_has_its_own_chat_and_the_brief_is_said_when_it_changes() {
     say(&mut app, chief, there, "more");
     assert!(!prompt_of(&app, chief).contains("only about card"));
     end_turn(&mut app, chief);
-    // A change of state, a title and a decision: said again, once each turn.
+    // A change of state, a title and a decision: told once each turn, as
+    // what changed, not the whole brief again.
     // The board moved the card to another column name.
     let project = &mut app.state.projects[0];
     let kind = project.cards[0].kind;
     let column = project.columns.iter_mut().find(|c| c.kind == kind).unwrap();
     column.name = "Being checked".to_owned();
     say(&mut app, chief, there, "state");
-    assert!(prompt_of(&app, chief).contains("only about card"));
+    let changed = prompt_of(&app, chief);
+    assert!(changed.contains("Since your last message") && changed.contains("Being checked"));
+    assert!(!changed.contains("only about card"), "{changed}");
     give_session(&mut app, chief, "card-1");
     end_turn(&mut app, chief);
     app.state.projects[0].cards[0].title = "New name".to_owned();
@@ -3434,6 +3437,226 @@ fn a_brief_stays_small_however_much_the_card_and_project_hold() {
     let text = crate::thread_brief::brief(project, card).unwrap();
     println!("brief size: {} chars", text.chars().count());
     assert!(text.chars().count() <= 4500, "{}", text.chars().count());
+}
+
+#[test]
+fn a_card_chat_is_told_only_what_changed() {
+    let (mut app, chief) = quiet_chief_app();
+    let project = &mut app.state.projects[0];
+    let card = project.cards[0].id;
+    let other = project
+        .cards
+        .iter()
+        .find(|c| c.id != card && !c.is_over())
+        .unwrap()
+        .id;
+    crate::thread_brief::decide(project, card, "old choice");
+    // A new chat gets the whole brief.
+    let (said, told) = crate::thread_brief::tell(project, card, None).unwrap();
+    let said = said.unwrap();
+    assert!(
+        said.contains("only about card") && said.contains("old choice"),
+        "{said}"
+    );
+    // Nothing changed: nothing is said.
+    let (said, _) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
+    assert_eq!(said, None);
+    // A report in the thread came as mail: not said again.
+    let agent = project.agent_mut(chief).unwrap();
+    agent.push(model::Who::From("lead:web".into()), "Card news");
+    let last = agent.transcript.len() - 1;
+    agent.transcript[last].thread = model::Thread::Card(card);
+    let (said, _) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
+    assert_eq!(said, None);
+    // New decisions: only the new ones.
+    crate::thread_brief::decide(project, other, "use the blue one");
+    let (said, told) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
+    let said = said.unwrap();
+    assert!(said.contains("New decisions") && said.contains("use the blue one"));
+    assert!(!said.contains("old choice") && !said.contains("only about card"));
+    assert!(!said.contains("Open cards") && !said.contains(&format!("Card #{card}")));
+    // Another card moved: only the column counts.
+    let moved = project.cards.iter_mut().find(|c| c.id == other).unwrap();
+    moved.kind = if moved.kind == model::Kind::Working {
+        model::Kind::InReview
+    } else {
+        model::Kind::Working
+    };
+    let (said, told) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
+    let said = said.unwrap();
+    assert!(said.contains("Open cards by column"), "{said}");
+    assert!(!said.contains(&format!("Card #{card}")) && !said.contains("decisions"));
+    // Its own card changed: the card line, nothing else.
+    project.cards[0].title = "Signup".to_owned();
+    let (said, told) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
+    let said = said.unwrap();
+    assert!(
+        said.contains(&format!("Card #{card} (title: \"Signup\")")),
+        "{said}"
+    );
+    assert!(!said.contains("Open cards"));
+    // Many decisions at once: no more than the list holds.
+    for n in 0..30 {
+        crate::thread_brief::decide(project, card, &format!("choice {n}"));
+    }
+    let (said, _) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
+    assert_eq!(said.unwrap().matches("\n- ").count(), 12);
+    // Over: no brief at all.
+    project.cards[0].merged = true;
+    assert!(crate::thread_brief::tell(project, card, Some(&told)).is_none());
+}
+
+#[test]
+fn general_hears_each_decision_made_in_a_card_thread_once() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let general = model::Thread::General;
+    // A new General chat is told the decisions so far.
+    crate::thread_brief::decide(&mut app.state.projects[0], card, "email only");
+    say(&mut app, chief, general, "hello");
+    let first = prompt_of(&app, chief);
+    assert!(
+        first.contains("so far") && first.contains("email only"),
+        "{first}"
+    );
+    give_session(&mut app, chief, "general-1");
+    end_turn(&mut app, chief);
+    say(&mut app, chief, general, "nothing new");
+    assert!(!prompt_of(&app, chief).contains("email only"));
+    give_session(&mut app, chief, "general-1");
+    end_turn(&mut app, chief);
+    // A new one is told once, without the old ones.
+    crate::thread_brief::decide(&mut app.state.projects[0], card, "dark mode first");
+    say(&mut app, chief, general, "news?");
+    let news = prompt_of(&app, chief);
+    assert!(
+        news.contains("dark mode first") && !news.contains("email only"),
+        "{news}"
+    );
+    // Stopped before the tool answered: told again next time.
+    let _ = app.update(Message::Stop(chief));
+    say(&mut app, chief, general, "again");
+    assert_eq!(prompt_of(&app, chief).matches("dark mode first").count(), 1);
+    give_session(&mut app, chief, "general-1");
+    end_turn(&mut app, chief);
+    say(&mut app, chief, general, "and now");
+    assert!(!prompt_of(&app, chief).contains("dark mode first"));
+}
+
+/// Talks in five card threads while the board moves, from the real prompts.
+/// Before each message a lead reports on the card, another card changes
+/// column, and every fourth message a decision is written. The old rule sent
+/// the whole brief again on any change; the new one sends only the change.
+/// A chat reads its own past again on each message (as the tool resumes it),
+/// so "read" is the chat so far plus what is sent now, with 600-char answers.
+/// Returns [turns, sent old, sent new, brief old, brief new, read old, read new]
+/// in characters.
+fn briefs_while_the_board_moves() -> [usize; 7] {
+    let (mut app, chief) = quiet_chief_app();
+    let cards: Vec<u64> = app.state.projects[0]
+        .cards
+        .iter()
+        .filter(|c| !c.is_over())
+        .map(|c| c.id)
+        .take(5)
+        .collect();
+    assert_eq!(cards.len(), 5);
+    let answer = 600;
+    let mut last_full: std::collections::HashMap<u64, String> = Default::default();
+    let mut past: std::collections::HashMap<u64, [usize; 2]> = Default::default();
+    let mut out = [0; 7];
+    for round in 0..8 {
+        for (i, &card) in cards.iter().enumerate() {
+            let project = &mut app.state.projects[0];
+            let report = format!("card #{card}: round {round} done. {}", "r".repeat(150));
+            project.deliver(chief, "lead:web", &report);
+            crate::route_to_card(project, chief, &report);
+            let next = cards[(i + 1) % cards.len()];
+            let moved = project.cards.iter_mut().find(|c| c.id == next).unwrap();
+            moved.kind = if moved.kind == model::Kind::Working {
+                model::Kind::InReview
+            } else {
+                model::Kind::Working
+            };
+            if out[0] % 4 == 0 {
+                crate::thread_brief::decide(project, card, &format!("choice {}", out[0]));
+            }
+            say(
+                &mut app,
+                chief,
+                model::Thread::Card(card),
+                &format!("message {round} about it. {}", "x".repeat(200)),
+            );
+            // What each rule says to this message (the chat has not taken it yet).
+            let project = &app.state.projects[0];
+            let full = crate::thread_brief::brief(project, card).unwrap();
+            let old = if last_full.get(&card) == Some(&full) {
+                0
+            } else {
+                full.len() + 2
+            };
+            last_full.insert(card, full);
+            let held = chief_of(&app, chief)
+                .chats
+                .get(&card)
+                .filter(|c| c.session.is_some())
+                .map(|c| c.told.clone());
+            let (said, _) = crate::thread_brief::tell(project, card, held.as_ref()).unwrap();
+            let new = said.as_ref().map_or(0, |s| s.len() + 2);
+            let text = prompt_of(&app, chief);
+            if let Some(said) = &said {
+                assert!(text.contains(said.as_str()), "{text}");
+            }
+            let sent_new = text.len();
+            let sent_old = sent_new - new + old;
+            let chat = past.entry(card).or_default();
+            out[0] += 1;
+            out[1] += sent_old;
+            out[2] += sent_new;
+            out[3] += old;
+            out[4] += new;
+            out[5] += chat[0] + sent_old;
+            out[6] += chat[1] + sent_new;
+            chat[0] += sent_old + answer;
+            chat[1] += sent_new + answer;
+            give_session(&mut app, chief, &format!("s{card}"));
+            end_turn(&mut app, chief);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_report_or_a_moved_card_does_not_send_the_whole_brief_again() {
+    let [
+        turns,
+        sent_old,
+        sent_new,
+        brief_old,
+        brief_new,
+        read_old,
+        read_new,
+    ] = briefs_while_the_board_moves();
+    // About 4 characters make a token.
+    let per = |chars: usize| chars / turns / 4;
+    println!("{turns} card-thread turns, tokens per turn (chars / 4):");
+    println!(
+        "  brief part:        old {} new {}",
+        per(brief_old),
+        per(brief_new)
+    );
+    println!(
+        "  whole prompt sent: old {} new {}",
+        per(sent_old),
+        per(sent_new)
+    );
+    println!(
+        "  read with history: old {} new {}",
+        per(read_old),
+        per(read_new)
+    );
+    assert!(brief_new * 2 < brief_old, "{brief_new} vs {brief_old}");
+    assert!(sent_new < sent_old && read_new < read_old);
 }
 
 /// Closes the app and starts it again on the same saved file.

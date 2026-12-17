@@ -464,6 +464,7 @@ pub fn state() -> State {
         mode: Default::default(),
         queue: Vec::new(),
         decisions: Vec::new(),
+        decided: 0,
     };
 
     let id = project.next();
