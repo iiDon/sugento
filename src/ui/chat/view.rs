@@ -43,6 +43,8 @@ const FLASH: Duration = Duration::from_millis(1600);
 const TOGETHER: u64 = 5 * 60;
 /// Scrolled up further than this, there is a button back to the newest.
 const AWAY: f32 = 80.0;
+/// How long a code block's Copy button says "Copied".
+const COPIED: Duration = Duration::from_millis(1500);
 
 /// What happens inside the new chat.
 #[derive(Clone, Debug)]
@@ -57,6 +59,10 @@ pub enum Event {
     Filter(Filter),
     /// The search bar over the chat (Ctrl+F).
     Find(Find),
+    /// The Copy button of a code block (message, block): its exact code.
+    CopyCode(u64, usize, String),
+    /// The moment of "Copied" on a code block may be over.
+    CopyShown,
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -64,6 +70,25 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
     match event {
         Event::Select(key, part, editor, action) => {
             view.texts.perform(key, part, editor, action);
+            Task::none()
+        }
+        Event::CopyCode(key, part, code) => {
+            view.texts.copied = Some(((key, part), Instant::now()));
+            // Made when run, inside the runtime that keeps time.
+            let wait = async { tokio::time::sleep(COPIED).await };
+            let over = Task::perform(wait, |()| Message::Chat(Event::CopyShown));
+            Task::batch([iced::clipboard::write(code), over])
+        }
+        Event::CopyShown => {
+            // A later copy keeps its own moment.
+            let early = Duration::from_millis(50);
+            if view
+                .texts
+                .copied
+                .is_some_and(|(_, at)| at.elapsed() + early >= COPIED)
+            {
+                view.texts.copied = None;
+            }
             Task::none()
         }
         Event::Latest => {

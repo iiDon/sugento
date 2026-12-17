@@ -192,3 +192,5 @@ Sugento runs the official tools on your own machine with your own sign-in, the s
 ## License
 
 [MIT](LICENSE)
+
+Code in chat is coloured with [syntect](https://github.com/trishume/syntect) (MIT) and the syntax definitions it bundles, from Sublime Text's [Packages](https://github.com/sublimehq/Packages) (permissive: use, modify and distribute are granted; a few files carry their own licence).

@@ -114,6 +114,47 @@ pub fn status_report(agent: &mut Agent) {
     let _ = crate::status_card::add(agent, report, now());
 }
 
+/// A reply with Rust, JSON and shell code, for screenshots of code blocks.
+pub fn code_blocks(agent: &mut Agent) {
+    agent.push(Who::User, "How do we check a gift card code?");
+    agent.push(
+        Who::Agent,
+        r#"The API checks the code, then the amount left:
+
+```rust
+/// A gift card can pay while it has money left.
+pub fn redeem(card: &mut GiftCard, amount: u32) -> Result<u32, Error> {
+    if card.expired() {
+        return Err(Error::Expired);
+    }
+    let paid = amount.min(card.balance);
+    card.balance -= paid; // never below zero
+    Ok(paid)
+}
+```
+
+It answers with JSON:
+
+```json
+{
+  "code": "GIFT-7K2Q",
+  "balance": 2500,
+  "currency": "EUR",
+  "expired": false
+}
+```
+
+Try it from a terminal:
+
+```sh
+# Redeem 10 euros from a card
+curl -X POST "$API/gift-cards/redeem" \
+  -H "Content-Type: application/json" \
+  -d '{"code": "GIFT-7K2Q", "amount": 1000}'
+```"#,
+    );
+}
+
 /// A turn in the middle of its work, for screenshots of the live rows.
 pub fn live_turn(agent: &mut Agent) {
     agent.busy = true;

@@ -508,6 +508,23 @@ mod tests {
         assert_eq!(search.count(), (None, 0));
     }
 
+    /// Words in a coloured code block are found, by the bytes of the code.
+    #[test]
+    fn words_in_a_code_block_are_found() {
+        let source = "Look:\n```rust\nlet cat = \"cat\"; // cat\n```";
+        let (mut search, mut texts) = search(&[source]);
+        search.look_for("cat".to_owned());
+        assert_eq!(search.count(), (Some(3), 3));
+        texts.paint(search.marks());
+        let key = search.target().unwrap().0.full;
+        let line = "let cat = \"cat\"; // cat";
+        let found = texts.found(key);
+        assert_eq!(found.len(), 3);
+        for (_, range, _) in &found {
+            assert_eq!(&line[range.clone()], "cat");
+        }
+    }
+
     #[test]
     fn the_keys_of_the_bar_leave_a_box_its_own() {
         use iced::event::Status;

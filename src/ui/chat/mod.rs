@@ -2,11 +2,13 @@
 //!
 //! `row` says what the rows are, `window` which of them to build, and `view`
 //! lists them. `message` draws one message, with `text` for its words as
-//! `markdown` reads them, `tools` the steps and folded turns, `hover` its
-//! action bar, and `composer` the box the user writes in. `filter` picks one
-//! conversation, and `search` finds words in it (Ctrl+F). This is a child of
-//! `ui`, so it can use its widgets without making them public.
+//! `markdown` reads them and `code` for the colours of its code, `tools` the
+//! steps and folded turns, `hover` its action bar, and `composer` the box the
+//! user writes in. `filter` picks one conversation, and `search` finds words
+//! in it (Ctrl+F). This is a child of `ui`, so it can use its widgets without
+//! making them public.
 
+mod code;
 mod composer;
 mod filter;
 mod hover;
@@ -19,6 +21,7 @@ mod tools;
 mod view;
 mod window;
 
+pub use code::warm;
 #[cfg(test)]
 pub use composer::suggestion_for;
 pub use composer::{recall, view as composer};

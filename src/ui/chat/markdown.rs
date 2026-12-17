@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 
+use super::code::Syntax;
 use crate::table::{self, Align};
 
 /// What a marked part of a line is.
@@ -18,6 +19,8 @@ pub enum Tone {
     Address,
     /// The dot or number of a list item.
     Bullet,
+    /// A word of a code block, coloured by what it is.
+    Syntax(Syntax),
 }
 
 /// How a part of a line looks.
@@ -446,6 +449,12 @@ mod tests {
         assert_eq!(
             blocks("```\nlet"),
             [Block::Code(String::new(), "let".into())]
+        );
+        // Windows line ends do not reach the code, so Copy code gives the
+        // same text as Copy does.
+        assert_eq!(
+            blocks("```rust\r\nlet a = 1;\r\n  b\r\n```\r\n"),
+            [Block::Code("rust".into(), "let a = 1;\n  b".into())]
         );
     }
 }

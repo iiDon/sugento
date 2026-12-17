@@ -193,6 +193,9 @@ pub fn open_cards(count: usize) -> String {
 }
 pub const SHOW_MORE: &str = "Show more";
 pub const COPY: &str = "Copy";
+/// The Copy button of a code block, and what it says after a press.
+pub const COPY_CODE: &str = "Copy code";
+pub const COPIED: &str = "Copied";
 
 pub fn recipient(name: &str) -> String {
     format!("→ {name}")
