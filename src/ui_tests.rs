@@ -5076,6 +5076,103 @@ fn the_named_buttons_of_a_wide_header_respond_and_show_the_result() {
     assert!(said, "the result is by the Refresh button");
 }
 
+// ---- Pane widths at normal window sizes (issue #460) ----
+
+/// The demo in a window of this size, as the window would say it.
+fn sized_app(width: f32, height: f32) -> (App, iced::Size) {
+    let mut app = demo_app();
+    let size = iced::Size::new(width, height);
+    let _ = app.update(Message::Resized(size));
+    (app, size)
+}
+
+#[test]
+fn a_1280_window_folds_the_project_list_and_names_the_pages() {
+    use crate::layout::Pane;
+    let (mut app, size) = sized_app(1280.0, 800.0);
+    let panes = app.panes();
+    assert_eq!(panes.sidebar, Pane::Rail);
+    assert!(matches!(panes.chat, Pane::Open(w) if w >= crate::layout::CHAT_MIN));
+    let (mut list, mut board, mut plan, mut name) = (true, false, false, false);
+    interact_sized(&mut app, size, |screen| {
+        list = screen.find("PROJECTS").is_ok();
+        board = screen.find("Board").is_ok();
+        plan = screen.find("Plan").is_ok();
+        name = screen.find("Acme Store").is_ok();
+    });
+    assert!(!list, "the project list is a rail");
+    assert!(board && plan, "the two pages keep their names");
+    assert!(name, "the project name shows");
+    // A wide window shows the whole list again.
+    let (mut app, size) = sized_app(1920.0, 1080.0);
+    assert_eq!(app.panes().sidebar, Pane::Open(app.state.sidebar));
+    let mut list = false;
+    interact_sized(&mut app, size, |screen| {
+        list = screen.find("PROJECTS").is_ok();
+    });
+    assert!(list, "the project list is whole");
+}
+
+#[test]
+fn a_rail_opens_when_clicked_and_folds_back_from_the_bar() {
+    use crate::Side;
+    use crate::layout::Pane;
+    let (mut app, _) = sized_app(1100.0, 700.0);
+    assert_eq!(app.panes().chat, Pane::Rail);
+    let _ = app.update(Message::Peek(Side::Right));
+    assert_eq!(app.panes().chat, Pane::Open(app.state.chat));
+    // The chat button of the bar folds it back to its rail first.
+    let _ = app.update(Message::TogglePane(Side::Right));
+    assert!(app.state.chat_open);
+    assert_eq!(app.panes().chat, Pane::Rail);
+    // A new window size folds an opened rail too.
+    let _ = app.update(Message::Peek(Side::Left));
+    assert!(matches!(app.panes().sidebar, Pane::Open(_)));
+    let _ = app.update(Message::Resized(iced::Size::new(1120.0, 700.0)));
+    assert_eq!(app.panes().sidebar, Pane::Rail);
+}
+
+/// Drags the chat's border `dx` pixels to the right and lets go.
+fn drag_chat(app: &mut App, dx: f32) {
+    use iced::mouse::{Button, Event as Mouse};
+    // The pointer comes in fresh, so the first move only says where it is.
+    let _ = app.update(Message::Mouse(Mouse::CursorLeft));
+    let _ = app.update(Message::Grab(crate::Side::Right));
+    for x in [800.0, 800.0 + dx] {
+        let _ = app.update(Message::Mouse(Mouse::CursorMoved {
+            position: iced::Point::new(x, 300.0),
+        }));
+    }
+    let _ = app.update(Message::Mouse(Mouse::ButtonReleased(Button::Left)));
+}
+
+#[test]
+fn the_dragged_chat_width_is_saved_and_kept_within_its_limits() {
+    let mut app = test_app();
+    app.state = demo::state();
+    app.state.current = Some(0);
+    let _ = app.update(Message::Resized(iced::Size::new(1920.0, 1080.0)));
+    let start = app.state.chat;
+    drag_chat(&mut app, -60.0);
+    assert_eq!(app.state.chat, start + 60.0);
+    assert_eq!(
+        crate::store::load().chat,
+        start + 60.0,
+        "the width is saved"
+    );
+    // Never narrower than the least.
+    drag_chat(&mut app, 2000.0);
+    assert_eq!(app.state.chat, crate::layout::CHAT_MIN);
+    // In a normal window it cannot be dragged so wide that the board
+    // loses its columns.
+    let _ = app.update(Message::Resized(iced::Size::new(1440.0, 900.0)));
+    drag_chat(&mut app, -2000.0);
+    let most = app.panes().chat_most;
+    assert_eq!(app.state.chat, most);
+    assert!(most < crate::layout::CHAT_MAX);
+    assert_eq!(crate::store::load().chat, most);
+}
+
 // ---- Shortcuts: other layouts, AltGr, typed work, text boxes ----
 
 fn key_event(

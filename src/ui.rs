@@ -71,7 +71,7 @@ fn offset() -> i64 {
 
 /// Every pane starts with a bar of this height, so their lines meet.
 const BAR: f32 = 64.0;
-const GRIP: f32 = 7.0;
+const GRIP: f32 = crate::layout::GRIP;
 const PAD: f32 = sp::S20;
 const GAP: f32 = sp::S20;
 /// Width of the soft fade at an edge that hides more columns.
@@ -106,15 +106,21 @@ pub fn view(app: &App) -> El<'_> {
     let on_board = app.form.is_none() && app.settings.is_none() && app.project().is_some();
     let left = if on_board { app.pane(Side::Left) } else { 1.0 };
     let right = app.pane(Side::Right);
+    // In a narrow window a pane folds to a rail, so the board keeps its
+    // columns (see `layout`).
+    let panes = app.panes();
     let mut layout = Row::new().height(Fill);
     if left > 0.01 {
-        layout = layout
-            .push(
-                container(sidebar(app))
-                    .width(app.state.sidebar * left)
+        layout = match panes.sidebar {
+            crate::layout::Pane::Open(width) => layout
+                .push(container(sidebar(app)).width(width * left).clip(true))
+                .push(grip(Side::Left)),
+            crate::layout::Pane::Rail => layout.push(
+                container(sidebar_rail(app))
+                    .width(crate::layout::RAIL * left)
                     .clip(true),
-            )
-            .push(grip(Side::Left));
+            ),
+        };
     }
     layout = match (&app.form, &app.settings, app.project()) {
         (Some(form), _, _) => layout.push(form_view(app, form)),
@@ -122,11 +128,18 @@ pub fn view(app: &App) -> El<'_> {
         (None, _, Some(project)) => {
             layout = layout.push(project_view(app, project));
             if right > 0.01 {
-                layout = layout.push(grip(Side::Right)).push(
-                    container(chat(app, project))
-                        .width(app.state.chat * right)
-                        .clip(true),
-                );
+                layout = match panes.chat {
+                    crate::layout::Pane::Open(width) => layout.push(grip(Side::Right)).push(
+                        container(chat(app, project))
+                            .width(width * right)
+                            .clip(true),
+                    ),
+                    crate::layout::Pane::Rail => layout.push(
+                        container(chat_rail(app, project))
+                            .width(crate::layout::RAIL * right)
+                            .clip(true),
+                    ),
+                };
             }
             layout
         }
@@ -523,7 +536,7 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
         // (never silently clipped) when the sidebar is narrow.
         let all = folded_usage(&app.usage);
         // Room beside the clock, the "PLAN USAGE" label and the padding.
-        let room = (((app.state.sidebar - 190.0) / 6.0) as usize).max(6);
+        let room = (((app.pane_width(Side::Left) - 190.0) / 6.0) as usize).max(6);
         let line = row![
             icon(Icon::Clock, icon_size::XS, MUTED),
             text("PLAN USAGE").size(SMALL).font(bold()).color(MUTED),
@@ -647,6 +660,132 @@ fn grip<'a>(side: Side) -> El<'a> {
     .into()
 }
 
+/// The side of a square button on a rail.
+const RAIL_BUTTON: f32 = 40.0;
+
+/// The project list folded to a rail in a narrow window: the logo, which
+/// opens the whole list, a tile for each project (with a red dot when it
+/// needs you) and the settings.
+fn sidebar_rail(app: &App) -> El<'_> {
+    let open = tip_at(
+        button(center(logo(24.0)))
+            .width(RAIL_BUTTON)
+            .height(RAIL_BUTTON)
+            .padding(0)
+            .style(ghost(false))
+            .on_press(Message::Peek(Side::Left)),
+        words::SHOW_PROJECTS,
+        iced::widget::tooltip::Position::Right,
+    );
+    let mut tiles = Column::new().spacing(sp::S6).align_x(Center);
+    for (index, project) in app.state.projects.iter().enumerate() {
+        let active = app.form.is_none() && app.state.current == Some(index);
+        let (waiting, _) = sidebar_counts(project, None);
+        let tint = if active { VIOLET } else { MUTED };
+        let letter: String = project
+            .name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default();
+        let tile = container(text(letter).size(text_size::BODY).font(bold()).color(tint))
+            .center_x(Fill)
+            .center_y(Fill);
+        let face: El<'_> = if waiting > 0 {
+            stack![
+                tile,
+                container(dot(RED))
+                    .width(Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .padding(sp::S4),
+            ]
+            .into()
+        } else {
+            tile.into()
+        };
+        let name = if waiting > 0 {
+            words::needs_you(&project.name, waiting)
+        } else {
+            project.name.clone()
+        };
+        tiles = tiles.push(tip_at(
+            button(face)
+                .width(RAIL_BUTTON)
+                .height(RAIL_BUTTON)
+                .padding(0)
+                .style(nav(active))
+                .on_press(Message::SelectProject(index)),
+            name,
+            iced::widget::tooltip::Position::Right,
+        ));
+    }
+    let settings = tip_at(
+        button(center(icon(Icon::Settings, icon_size::MD, MUTED)))
+            .width(RAIL_BUTTON)
+            .height(RAIL_BUTTON)
+            .padding(0)
+            .style(ghost(app.settings.is_some()))
+            .on_press(Message::OpenSettings),
+        words::with_keys(
+            words::SETTINGS,
+            &crate::shortcuts::keys(crate::shortcuts::Shortcut::Settings),
+        ),
+        iced::widget::tooltip::Position::Right,
+    );
+    let content = column![
+        container(open).center_x(Fill).center_y(BAR),
+        hline(),
+        scrollable(container(tiles).center_x(Fill).padding([sp::S10, 0.0])).height(Fill),
+        hline(),
+        container(settings).center_x(Fill).padding(sp::S10),
+    ];
+    row![
+        container(content)
+            .width(Fill)
+            .height(Fill)
+            .style(panel(PANEL, PANEL, 0.0)),
+        vline(),
+    ]
+    .into()
+}
+
+/// The chat folded to a rail in a narrow window: one button opens it.
+fn chat_rail<'a>(app: &'a App, project: &'a Project) -> El<'a> {
+    // Who the chat is with, so the rail says where a click goes.
+    let with = app
+        .selected
+        .and_then(|id| project.agent(id))
+        .map(|agent| match agent.role {
+            Role::Chief => "Orchestrator".to_owned(),
+            _ => words::agent(&agent.name),
+        });
+    let hint = match with {
+        Some(with) => format!("{}: {with}", words::SHOW_CHAT),
+        None => words::SHOW_CHAT.to_owned(),
+    };
+    let open = tip_at(
+        button(center(icon(Icon::Chat, icon_size::MD, TEXT)))
+            .width(RAIL_BUTTON)
+            .height(RAIL_BUTTON)
+            .padding(0)
+            .style(ghost(false))
+            .on_press(Message::Peek(Side::Right)),
+        hint,
+        iced::widget::tooltip::Position::Left,
+    );
+    row![
+        vline(),
+        container(column![
+            container(open).center_x(Fill).center_y(BAR),
+            hline()
+        ])
+        .width(Fill)
+        .height(Fill)
+        .style(panel(PANEL, PANEL, 0.0)),
+    ]
+    .into()
+}
+
 fn vline<'a>() -> El<'a> {
     rule::vertical(sp::HAIR).style(line).into()
 }
@@ -659,19 +798,36 @@ fn dot<'a>(color: Color) -> El<'a> {
 
 /// Shows a small label under a control while the pointer rests on it.
 fn tip<'a>(control: impl Into<El<'a>>, label: impl text::IntoFragment<'a>) -> El<'a> {
-    tooltip(control, label).into()
+    tip_at(control, label, iced::widget::tooltip::Position::Bottom)
+}
+
+/// Like `tip`, on the given side of the control.
+fn tip_at<'a>(
+    control: impl Into<El<'a>>,
+    label: impl text::IntoFragment<'a>,
+    side: iced::widget::tooltip::Position,
+) -> El<'a> {
+    tooltip_at(control, label, side).into()
 }
 
 fn tooltip<'a>(
     control: impl Into<El<'a>>,
     label: impl text::IntoFragment<'a>,
 ) -> iced::widget::Tooltip<'a, Message> {
+    tooltip_at(control, label, iced::widget::tooltip::Position::Bottom)
+}
+
+fn tooltip_at<'a>(
+    control: impl Into<El<'a>>,
+    label: impl text::IntoFragment<'a>,
+    side: iced::widget::tooltip::Position,
+) -> iced::widget::Tooltip<'a, Message> {
     iced::widget::tooltip(
         control,
         container(text(label).size(text_size::CAPTION).color(TEXT))
             .padding(sp::BUTTON_SM)
             .style(panel(CARD, LINE, radius::MD)),
-        iced::widget::tooltip::Position::Bottom,
+        side,
     )
     .gap(sp::S6)
 }
@@ -1398,7 +1554,7 @@ fn sidebar(app: &App) -> El<'_> {
         );
     }
     container(column![bar(brand), hline(), body])
-        .width(app.state.sidebar)
+        .width(app.pane_width(Side::Left))
         .height(Fill)
         .style(panel(PANEL, PANEL, 0.0))
         .into()
@@ -2329,11 +2485,14 @@ fn sparks(
     }
 }
 
-/// The top bar of a project: its name, the two pages, the counts, the repo
-/// buttons and the tools. `width` is the room it has.
+/// The top bar of a project, in groups: the project list button and the
+/// name; the two pages; which repos show; the view tools (map, fit); the
+/// app tools (refresh, settings); and the chat button. `width` is the room
+/// it has. Every button says on hover what it does, with its key if it has
+/// one.
 fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> {
-    // A narrow window drops the repo buttons and the page names, so nothing
-    // in the bar is ever squashed or cut off.
+    use crate::shortcuts::Shortcut;
+    // The repo buttons side by side, when there is room for them.
     let repos_width = if project.repos.len() < 2 {
         0.0
     } else {
@@ -2347,32 +2506,46 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
     // Six named buttons need about 320 px more than six bare icons.
     let fixed = 960.0 + project.name.chars().count() as f32 * 10.0;
     let compact = width < fixed;
-    let page = |which: Icon, label: &'static str, page: Page| -> El<'a> {
-        let go = button(if compact {
-            row![icon(which, icon_size::MD, TEXT)]
+    // The two pages keep their names in a bar this wide (a 1280 px window).
+    let page_names = width >= PAGE_NAMES_FROM;
+    let page = |which: Icon, label: &'static str, hint: String, page: Page| -> El<'a> {
+        let on = app.page == page;
+        let tint = if on { VIOLET } else { MUTED };
+        let face: El<'a> = if page_names {
+            labeled(which, label, tint).into()
         } else {
-            labeled(which, label, TEXT)
-        })
-        .padding([sp::S6, sp::S12])
-        .style(nav(app.page == page))
-        .on_press(Message::ShowPage(page));
-        // Without its name on it, a button says it on hover.
-        if compact { tip(go, label) } else { go.into() }
+            icon(which, icon_size::MD, tint)
+        };
+        tip(
+            button(container(face).center_y(Fill))
+                .height(CONTROL_H)
+                .padding([0.0, sp::S12])
+                .style(move |_, status| toolbar_style(on, status))
+                .on_press(Message::ShowPage(page)),
+            hint,
+        )
     };
     // The name gives way first: it is cut off before any button is.
     let name = text(&project.name)
         .size(text_size::SUBHEAD)
         .font(bold())
         .wrapping(text::Wrapping::None);
-    let repos: El<'a> = if width >= fixed + repos_width {
-        switcher(app, project)
+    // "All repos" or one repo: buttons side by side in a wide bar, else a
+    // dropdown; only a very tight bar (a rail opened by hand in a small
+    // window) leaves it out, to keep the project name readable.
+    let repos: Option<El<'a>> = if project.repos.len() < 2 {
+        None
+    } else if width >= fixed + repos_width {
+        Some(switcher(app, project))
+    } else if width >= REPO_MENU_FROM {
+        Some(repo_menu(app, project))
     } else {
-        Space::new().width(0).height(0).into()
+        None
     };
     // A newer version is out: one click on this installs it. It shows
     // even when the project list, with its update card, is closed.
-    let update: El<'a> = match &app.update {
-        Some(release) if !release.zip.is_empty() => tip(
+    let update: Option<El<'a>> = match &app.update {
+        Some(release) if !release.zip.is_empty() => Some(tip(
             button(center(icon(
                 Icon::Down,
                 icon_size::MD,
@@ -2402,115 +2575,222 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             } else {
                 "A new version is out: update and restart"
             },
-        ),
-        _ => Space::new().width(0).height(0).into(),
+        )),
+        _ => None,
     };
     // The result of a look by hand shows by the button for a few seconds,
     // only when there is room for it; the tooltip always has it.
-    let refresh_note: El<'a> =
-        if app.check_result_at.is_some() && !compact && width >= fixed + repos_width + 220.0 {
+    let refresh_note: Option<El<'a>> = (app.check_result_at.is_some()
+        && !compact
+        && width >= fixed + repos_width + 220.0)
+        .then(|| {
             text(refresh_words(app))
                 .size(text_size::CAPTION)
                 .color(if app.check_failed { ORANGE } else { GREEN })
                 .wrapping(text::Wrapping::None)
                 .into()
-        } else {
-            Space::new().width(0).height(0).into()
-        };
-    bar(row![
-        header_button(
+        });
+    let shortcut = crate::shortcuts::keys;
+    let mut bar_row = Row::new()
+        .push(header_button(
             app,
             Icon::PanelLeft,
-            "Projects",
+            words::PROJECTS,
             (app.state.sidebar_open, false),
             compact,
             Message::TogglePane(Side::Left),
             if app.state.sidebar_open {
-                "Hide the projects"
+                words::HIDE_PROJECTS
             } else {
-                "Show the projects"
-            }
-        ),
-        if compact {
+                words::SHOW_PROJECTS
+            },
+        ))
+        .push(if compact {
             El::from(container(name).width(Fill).clip(true))
         } else {
             El::from(name)
-        },
-        // Two pages: the boards, or the plan with every issue.
-        container(
+        })
+        // Two pages: the board, or the plan with every issue.
+        .push(group(
             row![
-                page(Icon::Grid, "Boards", Page::Board),
-                page(Icon::Alert, "Plan & issues", Page::Plan),
+                page(
+                    Icon::Grid,
+                    words::BOARD,
+                    words::with_keys(words::SHOW_BOARD, &shortcut(Shortcut::Boards)),
+                    Page::Board
+                ),
+                page(
+                    Icon::List,
+                    words::PLAN,
+                    words::with_keys(words::SHOW_PLAN, &shortcut(Shortcut::Plan)),
+                    Page::Plan
+                ),
             ]
-            .spacing(sp::S4)
-        )
-        .padding(sp::S4)
-        .style(panel(PANEL, LINE, radius::LG)),
-        if compact {
-            El::from(Space::new().width(0))
-        } else {
-            El::from(space::horizontal())
-        },
-        repos,
-        update,
-        // Show or hide the map with the orchestrator and team leads.
-        header_button(
-            app,
-            Icon::Map,
-            "Map",
-            (app.state.show_map, false),
-            compact,
-            Message::ToggleMap,
-            if app.state.show_map {
-                "Hide the team map: plain board"
-            } else {
-                "Show the team map"
-            }
-        ),
-        header_button(
-            app,
-            Icon::Fit,
-            "Fit",
-            (false, false),
-            compact,
-            Message::FitBoard,
-            "Fit the boards in the window"
-        ),
-        refresh_note,
-        header_button(
+            .spacing(sp::S4),
+        ));
+    if let Some(repos) = repos {
+        bar_row = bar_row.push(repos);
+    }
+    // The command palette, so its key is one hover away. A tight bar
+    // leaves it out; the key still works.
+    if page_names {
+        bar_row = bar_row.push(tip(
+            button(container(labeled(Icon::Search, words::FIND, MUTED)).center_y(Fill))
+                .height(CONTROL_H)
+                .padding([0.0, sp::S12])
+                .style(move |_, status| toolbar_style(false, status))
+                .on_press(Message::Shortcut(Shortcut::Palette)),
+            format!(
+                "{}. {}",
+                words::with_keys(words::FIND_HINT, &shortcut(Shortcut::Palette)),
+                words::with_keys(words::NEXT_HINT, &shortcut(Shortcut::Next)),
+            ),
+        ));
+    }
+    if !compact {
+        bar_row = bar_row.push(space::horizontal());
+    }
+    if let Some(update) = update {
+        bar_row = bar_row.push(update);
+    }
+    // How the board shows: with or without the map, and fitted.
+    bar_row = bar_row.push(group(
+        row![
+            header_button(
+                app,
+                Icon::Map,
+                words::MAP,
+                (app.state.show_map, false),
+                compact,
+                Message::ToggleMap,
+                if app.state.show_map {
+                    words::HIDE_MAP
+                } else {
+                    words::SHOW_MAP
+                }
+            ),
+            header_button(
+                app,
+                Icon::Fit,
+                words::FIT,
+                (false, false),
+                compact,
+                Message::FitBoard,
+                words::FIT_BOARD
+            ),
+        ]
+        .spacing(sp::S4),
+    ));
+    if let Some(note) = refresh_note {
+        bar_row = bar_row.push(note);
+    }
+    bar_row = bar_row
+        .push(header_button(
             app,
             Icon::Refresh,
-            "Refresh",
+            words::REFRESH,
             (app.checking, app.checking),
             compact,
             Message::RefreshAll,
-            refresh_words(app)
-        ),
-        header_button(
+            refresh_words(app),
+        ))
+        .push(header_button(
             app,
             Icon::Settings,
-            "Settings",
+            words::SETTINGS,
             (app.settings.is_some(), false),
             compact,
             Message::OpenSettings,
-            "Project settings"
-        ),
-        header_button(
+            words::with_keys(words::PROJECT_SETTINGS, &shortcut(Shortcut::Settings)),
+        ))
+        .push(header_button(
             app,
             Icon::PanelRight,
-            "Chat",
+            words::CHAT,
             (app.state.chat_open, false),
             compact,
             Message::TogglePane(Side::Right),
             if app.state.chat_open {
-                "Hide the chat"
+                words::HIDE_CHAT
             } else {
-                "Show the chat"
-            }
-        ),
-    ]
-    .spacing(if compact { 8 } else { 14 })
-    .align_y(Center))
+                words::SHOW_CHAT
+            },
+        ));
+    bar(bar_row
+        .spacing(if compact { sp::S8 } else { sp::S14 })
+        .align_y(Center))
+}
+
+/// The bar shows the page names from this width (a 1280 px window with
+/// the project list folded).
+const PAGE_NAMES_FROM: f32 = 700.0;
+/// The bar shows the repo dropdown from this width, which leaves the
+/// project name at least 12 letters.
+const REPO_MENU_FROM: f32 = 760.0;
+
+/// Buttons that belong together, on one quiet strip.
+fn group<'a>(content: impl Into<El<'a>>) -> El<'a> {
+    container(content)
+        .padding(sp::S4)
+        .style(panel(PANEL, LINE, radius::LG))
+        .into()
+}
+
+/// "All repos" or one repo, as a dropdown: for a bar too narrow for the
+/// repo buttons side by side.
+fn repo_menu<'a>(app: &'a App, project: &'a Project) -> El<'a> {
+    let all = all_repos(project);
+    let mut options = vec![all.to_owned()];
+    options.extend(project.repos.iter().map(|repo| repo.name.clone()));
+    let picked = app
+        .focus
+        .and_then(|at| project.repos.get(at))
+        .map_or_else(|| all.to_owned(), |repo| repo.name.clone());
+    let names = options.clone();
+    tip(
+        iced::widget::pick_list(options, Some(picked), move |choice: String| {
+            // The first choice is every repo, the rest one each.
+            let at = names.iter().position(|name| *name == choice);
+            Message::Focus(at.and_then(|at| at.checked_sub(1)))
+        })
+        .text_size(text_size::LABEL)
+        .padding([sp::S6, sp::S12])
+        .style(|theme, status| {
+            let mut look = iced::widget::pick_list::default(theme, status);
+            let lit = !matches!(status, iced::widget::pick_list::Status::Active);
+            look.text_color = TEXT;
+            look.handle_color = MUTED;
+            look.background = (if lit { CARD_HOVER } else { PANEL }).into();
+            look.border = iced::Border {
+                color: if lit { VIOLET.scale_alpha(0.4) } else { LINE },
+                width: sp::HAIR,
+                radius: radius::LG.into(),
+            };
+            look
+        })
+        .menu_style(|_| iced::overlay::menu::Style {
+            background: CARD.into(),
+            border: iced::Border {
+                color: LINE,
+                width: sp::HAIR,
+                radius: radius::MD.into(),
+            },
+            text_color: TEXT,
+            selected_text_color: TEXT,
+            selected_background: VIOLET.scale_alpha(0.24).into(),
+            shadow: crate::style::SHADOW_CARD,
+        }),
+        words::PICK_REPOS,
+    )
+}
+
+/// The first choice of the repo switcher.
+fn all_repos(project: &Project) -> &'static str {
+    if project.repos.len() > MAX_BOARDS {
+        words::FIRST_REPOS
+    } else {
+        words::ALL_REPOS
+    }
 }
 
 /// Size the columns for both the current view and a lead's destination
@@ -2542,10 +2822,16 @@ pub(crate) fn lead_target(app: &App, repo: usize, viewport: f32) -> Option<f32> 
     let shown = shown_repos(app, project);
     let place = shown.iter().position(|&r| r == repo)?;
     let right = app.pane(Side::Right);
+    // The chat as it shows in this window: whole, or a rail.
+    let chat = app.panes().chat;
     let extra = if right > 0.01 {
-        app.state.chat * (1.0 - right)
+        let width = match chat {
+            crate::layout::Pane::Open(width) => width,
+            crate::layout::Pane::Rail => crate::layout::RAIL,
+        };
+        width * (1.0 - right)
     } else {
-        app.state.chat + GRIP
+        chat.room()
     };
     let width = (viewport - extra).max(1.0);
     let (_, board) = board_lanes(app, project, &shown, width);
@@ -2910,18 +3196,15 @@ fn switcher<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     if project.repos.len() < 2 {
         return Space::new().width(0).height(0).into();
     }
+    // The same chosen look as the other buttons of the bar.
     let chip = |which: Icon, label: &'a str, active: bool, message: Message| {
         let tint = if active { VIOLET } else { MUTED };
         button(labeled(which, label, tint))
             .padding([sp::S6, sp::S12])
-            .style(ghost(active))
+            .style(move |_, status| toolbar_style(active, status))
             .on_press(message)
     };
-    let all_label = if project.repos.len() > MAX_BOARDS {
-        "First 3 repos"
-    } else {
-        "All repos"
-    };
+    let all_label = all_repos(project);
     let mut chips = row![chip(
         Icon::Grid,
         all_label,
@@ -5647,7 +5930,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .size(text_size::LABEL)
                 .color(MUTED),
         )
-        .width(app.state.chat)
+        .width(app.pane_width(Side::Right))
         .height(Fill)
         .padding(PAD)
         .style(panel(PANEL, PANEL, 0.0))
@@ -5778,7 +6061,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         container(chat::composer(app, agent)).padding(sp::S14),
     ];
     container(content)
-        .width(app.state.chat)
+        .width(app.pane_width(Side::Right))
         .height(Fill)
         .style(panel(PANEL, PANEL, 0.0))
         .into()

@@ -89,16 +89,33 @@ pub(crate) fn modifier() -> &'static str {
     }
 }
 
+/// The keys of a shortcut, as they read on hover: "Ctrl+1".
+pub fn keys(shortcut: Shortcut) -> String {
+    let m = modifier();
+    match shortcut {
+        Shortcut::NewProject => format!("{m}+N"),
+        Shortcut::Settings => format!("{m}+,"),
+        Shortcut::Boards => format!("{m}+1"),
+        Shortcut::Plan => format!("{m}+2"),
+        Shortcut::Help => "F1".to_owned(),
+        Shortcut::Palette => format!("{m}+K"),
+        Shortcut::Next => format!("{m}+J"),
+    }
+}
+
 /// Every shortcut, as (keys, what it does).
 pub fn list() -> Vec<(String, &'static str)> {
     let m = modifier();
     vec![
-        (format!("{m}+K"), "Find a project, task, agent or action"),
-        (format!("{m}+J"), "Go to the next thing that needs you"),
-        (format!("{m}+N"), "New project"),
-        (format!("{m}+,"), "Open or close the settings"),
-        (format!("{m}+1"), "Show the boards"),
-        (format!("{m}+2"), "Show the plan and issues"),
+        (
+            keys(Shortcut::Palette),
+            "Find a project, task, agent or action",
+        ),
+        (keys(Shortcut::Next), "Go to the next thing that needs you"),
+        (keys(Shortcut::NewProject), "New project"),
+        (keys(Shortcut::Settings), "Open or close the settings"),
+        (keys(Shortcut::Boards), "Show the boards"),
+        (keys(Shortcut::Plan), "Show the plan and issues"),
         // Zoom is Ctrl on every system, a Mac included.
         ("Ctrl++ / Ctrl+-".to_owned(), "Zoom in / out"),
         ("F1 or ".to_owned() + m + "+/", "Show or hide this list"),

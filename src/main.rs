@@ -29,6 +29,7 @@ mod heartbeat;
 mod icons;
 mod keep;
 mod last_run;
+mod layout;
 mod lock;
 mod managed_seed;
 mod map;
@@ -1062,6 +1063,9 @@ pub enum Message {
     Minimized(Option<bool>),
     /// Show or tuck away a side pane.
     TogglePane(Side),
+    /// A pane folded to a rail was clicked: open it in full although the
+    /// window is narrow, until it is tucked away or the window changes.
+    Peek(Side),
     /// The board area was scrolled to here.
     BoardScrolled(iced::widget::scrollable::AbsoluteOffset),
     /// A side pane's border was grabbed.
@@ -1284,6 +1288,12 @@ pub struct App {
     pub edges: std::cell::Cell<(bool, bool)>,
     /// The window size the board last got its resting place for.
     window: Option<iced::Size>,
+    /// The whole-window zoom at which `window` was measured. The window
+    /// reports its size in zoomed pixels and says nothing when only the
+    /// zoom changes.
+    window_scale: f32,
+    /// Side panes (left, right) the user opened from their rail.
+    peek: [bool; 2],
     /// The window is minimised (or has no size): nothing on it moves, and
     /// the tick is slow (#358).
     pub hidden: bool,
@@ -1518,6 +1528,8 @@ impl App {
             fit: std::cell::Cell::new(1.0),
             edges: std::cell::Cell::new((false, false)),
             window: None,
+            window_scale: 1.0,
+            peek: [false, false],
             hidden: false,
             poll_window: None,
             board_max_x: std::cell::Cell::new(f32::MAX),
@@ -1925,7 +1937,9 @@ impl App {
             },
             // A new window size: the board view goes back to its resting
             // place, so the boards stay where they belong.
-            iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::Resized(size)),
+            iced::Event::Window(
+                iced::window::Event::Resized(size) | iced::window::Event::Opened { size, .. },
+            ) => Some(Message::Resized(size)),
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::Ctrl(mods.control()))
             }
@@ -2348,6 +2362,55 @@ impl App {
     /// How far the cards of a column are scrolled down.
     pub fn lane_offset(&self, repo: Option<usize>, column: u64) -> f32 {
         self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
+    }
+
+    /// The window width in the pixels the screen is laid out in, once the
+    /// window said its size. The size it said was in the zoom of that
+    /// moment; a zoom since then makes the same window more or fewer pixels.
+    pub fn window_width(&self) -> Option<f32> {
+        self.window
+            .map(|size| size.width * self.window_scale / self.scale())
+    }
+
+    /// How the side panes show in this window: open, or folded to a rail.
+    /// Off the board (settings, a form, the welcome page) the project list
+    /// is always whole.
+    pub fn panes(&self) -> layout::Panes {
+        let on_board = self.form.is_none() && self.settings.is_none() && self.project().is_some();
+        let wants = self.pane_wants();
+        let mut panes = layout::panes(self.window_width(), wants);
+        if !on_board {
+            panes.sidebar = layout::Pane::Open(
+                wants
+                    .sidebar
+                    .clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX),
+            );
+        }
+        panes
+    }
+
+    /// The pane widths and states the user chose.
+    pub fn pane_wants(&self) -> layout::Wants {
+        layout::Wants {
+            sidebar: self.state.sidebar,
+            chat: self.state.chat,
+            sidebar_open: self.state.sidebar_open,
+            chat_open: self.state.chat_open,
+            peek: self.peek,
+        }
+    }
+
+    /// The width a side pane is drawn at when whole.
+    pub fn pane_width(&self, side: Side) -> f32 {
+        let panes = self.panes();
+        let (pane, least) = match side {
+            Side::Left => (panes.sidebar, layout::SIDEBAR_MIN),
+            Side::Right => (panes.chat, layout::CHAT_MIN),
+        };
+        match pane {
+            layout::Pane::Open(width) => width,
+            layout::Pane::Rail => least,
+        }
     }
 
     /// How far open a side pane is, from 0 (hidden) to 1, eased.
@@ -3220,6 +3283,7 @@ impl App {
                     | Message::FitBoard
                     | Message::Zoom(_)
                     | Message::Grab(_)
+                    | Message::Peek(_)
                     | Message::Copy(_)
                     | Message::SelectProject(_)
                     | Message::OpenQuestion(..)
@@ -3711,9 +3775,12 @@ impl App {
                 }
                 // The same size again (some systems say it on a focus or a
                 // state change) is no reason to move the board.
+                self.window_scale = self.scale();
                 if self.window.replace(size) == Some(size) {
                     return Task::none();
                 }
+                // A rail opened by hand folds again in the new size.
+                self.peek = [false, false];
                 self.board_at = self.home();
                 iced::widget::operation::scroll_to(BOARD, self.home())
             }
@@ -3784,11 +3851,25 @@ impl App {
                 Task::none()
             }
             Message::TogglePane(side) => {
+                let at = side as usize;
+                // A rail clicked open folds back to its rail first.
+                if self.peek[at] {
+                    self.peek[at] = false;
+                    return Task::none();
+                }
                 match side {
                     Side::Left => self.state.sidebar_open = !self.state.sidebar_open,
                     Side::Right => self.state.chat_open = !self.state.chat_open,
                 }
                 self.save();
+                Task::none()
+            }
+            Message::Peek(side) => {
+                self.peek[side as usize] = true;
+                match side {
+                    Side::Left => self.state.sidebar_open = true,
+                    Side::Right => self.state.chat_open = true,
+                }
                 Task::none()
             }
             Message::BoardScrolled(at) => {
@@ -3798,6 +3879,14 @@ impl App {
                 Task::none()
             }
             Message::Grab(side) => {
+                // A pane drawn narrower than its saved width (the window is
+                // small) is dragged from where it is on screen.
+                let panes = self.panes();
+                match (side, panes.sidebar, panes.chat) {
+                    (Side::Left, layout::Pane::Open(width), _) => self.state.sidebar = width,
+                    (Side::Right, _, layout::Pane::Open(width)) => self.state.chat = width,
+                    _ => {}
+                }
                 self.grabbed = Some(side);
                 Task::none()
             }
@@ -3828,12 +3917,17 @@ impl App {
                             return Task::none();
                         };
                         let (dx, dy) = (position.x - last.x, position.y - last.y);
+                        // Never wider than leaves the board its columns.
                         match self.grabbed {
                             Some(Side::Left) => {
-                                self.state.sidebar = (self.state.sidebar + dx).clamp(190.0, 440.0);
+                                let most = self.panes().sidebar_most;
+                                self.state.sidebar =
+                                    (self.state.sidebar + dx).clamp(layout::SIDEBAR_MIN, most);
                             }
                             Some(Side::Right) => {
-                                self.state.chat = (self.state.chat - dx).clamp(300.0, 720.0);
+                                let most = self.panes().chat_most;
+                                self.state.chat =
+                                    (self.state.chat - dx).clamp(layout::CHAT_MIN, most);
                             }
                             None => {}
                         }
