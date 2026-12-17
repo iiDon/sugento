@@ -1251,9 +1251,15 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let tree = Tree::default();
             let _stuck = Stopping::new(tree.clone(), None);
-            // Returns after its own limit although the stop never ends; a
-            // wait that held on would hang this test, not pass it slowly.
-            ended_within(vec![tree.clone()], Duration::from_millis(100)).await;
+            // Returns after its own limit although the stop never ends. The
+            // outer cap only turns a wait that held on into a failure, not a
+            // hang; no load stretches a 100 ms limit to it.
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                ended_within(vec![tree.clone()], Duration::from_millis(100)),
+            )
+            .await
+            .expect("held on past its limit");
             assert!(!tree.gone());
         });
     }
