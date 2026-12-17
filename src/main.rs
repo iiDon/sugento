@@ -2616,7 +2616,16 @@ impl App {
     /// A look at GitHub was asked for while its gate was shut.
     fn poll_held(&self) -> bool {
         let gate = self.poll_gate.lock().unwrap_or_else(|e| e.into_inner());
-        gate.values().any(|entry| entry.2)
+        // A repo that is gone never runs its look, so it must not hold the
+        // tick at a second for good.
+        gate.iter().any(|(&(pi, repo), entry)| {
+            entry.2
+                && self
+                    .state
+                    .projects
+                    .get(pi)
+                    .is_some_and(|project| repo < project.repos.len())
+        })
     }
 
     /// A busy lead has mail, so the watchdog may cut its turn

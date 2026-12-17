@@ -6425,6 +6425,63 @@ fn a_tick_that_would_change_nothing_does_not_reach_the_app() {
     assert!(app.pace.take(app.tick_at + Duration::from_secs(1)));
 }
 
+/// #526: where a label's wording changes, the pace changes with it: 59 s is
+/// still counted in seconds, 60 s in minutes; 59 m is still every 10 s,
+/// 60 m every minute.
+#[test]
+fn the_pace_changes_where_a_label_changes_its_unit() {
+    use std::time::Duration;
+
+    let mut app = calm_app();
+    let now = model::now();
+    let second = Duration::from_secs;
+    let busy_at = |app: &mut App, age: u64| {
+        let project = &mut app.state.projects[0];
+        project
+            .agents
+            .iter_mut()
+            .find(|a| a.busy)
+            .unwrap()
+            .activity_at = now - age;
+    };
+    busy_at(&mut app, 59);
+    assert_eq!(app.labels_wait(now), SLOW_TICK);
+    busy_at(&mut app, 60);
+    assert_eq!(app.labels_wait(now), second(10));
+    busy_at(&mut app, 3599);
+    assert_eq!(app.labels_wait(now), second(10));
+    busy_at(&mut app, 3600);
+    assert_eq!(app.labels_wait(now), second(60));
+
+    // A card's "just now" turns into minutes at 60 s: one second before,
+    // the next tick is due in one second.
+    busy_at(&mut app, 7200);
+    app.state.projects[0].cards[0].updated = now - 59;
+    assert_eq!(app.labels_wait(now), second(1));
+    app.state.projects[0].cards[0].updated = now - 60;
+    assert_eq!(app.labels_wait(now), second(10));
+    app.state.projects[0].cards[0].updated = now - 3599;
+    assert_eq!(app.labels_wait(now), second(10));
+    app.state.projects[0].cards[0].updated = now - 3600;
+    assert_eq!(app.labels_wait(now), second(60));
+}
+
+/// `steps_to` names the tick at which `crossed` fires next, so the slow tick
+/// is there when a timer falls due.
+#[test]
+fn steps_to_agrees_with_crossed() {
+    for (period, offset) in [(30, 7), (60, 0), (60, 30), (152, 0), (900, 45)] {
+        for ticks in (0..2 * period + 3).chain([10_000, 10_007]) {
+            let steps = crate::steps_to(ticks, period, offset);
+            assert!((1..=period).contains(&steps), "{ticks} {period} {offset}");
+            assert!(crate::crossed(ticks, ticks + steps, period, offset));
+            if steps > 1 {
+                assert!(!crate::crossed(ticks, ticks + steps - 1, period, offset));
+            }
+        }
+    }
+}
+
 /// A beat after skipped ones counts their seconds, so every timer keeps
 /// its length.
 #[test]

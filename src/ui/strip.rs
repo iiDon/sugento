@@ -61,9 +61,11 @@ impl Watch {
         self.stale = true;
     }
 
-    /// Will the next tick look again because something happened?
+    /// Will the next tick look again because something happened? With no
+    /// project open `built` stays empty for good, so that is not news: only
+    /// the first look is.
     pub fn pending(&self) -> bool {
-        self.stale || self.built.is_none()
+        self.stale || !self.started
     }
 
     /// Looks if something happened, and twice a second for what time alone
@@ -488,6 +490,21 @@ mod tests {
         assert_eq!(glow(None, true), 0.0);
         assert!(glow(Some(Instant::now() - PULSE / 2), true) > 0.9);
         assert_eq!(glow(Some(Instant::now() - PULSE), true), 0.0);
+    }
+
+    #[test]
+    fn with_no_project_open_the_first_look_is_the_only_news() {
+        let mut watch = Watch::default();
+        assert!(watch.pending());
+        watch.tick(false, &[], None);
+        // Nothing is built without a project, and that must not keep the
+        // slow tick at once a second (#526).
+        assert!(watch.built.is_none());
+        assert!(!watch.pending());
+        watch.changed();
+        assert!(watch.pending());
+        watch.tick(false, &[], None);
+        assert!(!watch.pending());
     }
 
     #[test]

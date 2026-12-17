@@ -133,7 +133,10 @@ mod tests {
         pace.set(now + Duration::from_secs(10));
         assert!(!pace.take(now));
         assert!(!pace.take(now + Duration::from_secs(9)));
-        // The timer is a little early: still on time.
+        // The timer is a little early: still on time, but not much earlier
+        // than the slack.
+        assert!(!pace.take(now + Duration::from_millis(9_599)));
+        assert!(pace.take(now + Duration::from_millis(9_600)));
         assert!(pace.take(now + Duration::from_millis(9_700)));
         assert!(pace.take(now + Duration::from_secs(11)));
 
