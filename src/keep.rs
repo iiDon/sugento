@@ -1512,11 +1512,18 @@ mod tests {
     fn a_git_call_that_hangs_is_given_up() {
         let (root, work) = repo("slow");
         let mut command = crate::safe_git::command(&work);
-        command.args(["-c", "alias.slow=!sleep 20", "slow"]);
-        // Left to run, the alias would end by itself after 20 s with `Ok`;
-        // the "took too long" error is the proof it was given up on.
+        command.args(["-c", "alias.slow=!sleep 60", "slow"]);
+        // Left to run, the alias would end by itself after 60 s with `Ok`;
+        // the "took too long" error is the proof it was given up on. A give-up
+        // that still waited for the alias to end cannot return before its
+        // 60 s, so the bound holds that apart with no load margin needed.
+        let began = Instant::now();
         let given_up = run(command, Duration::from_millis(500));
         assert_eq!(given_up, Err("took too long".to_owned()));
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "waited for the hang"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
