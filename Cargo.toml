@@ -40,6 +40,8 @@ getrandom = "0.4"
 # written and tested against; it only reads a 64 KB header, never writes.
 serde_yaml = "0.9"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+unicode-segmentation = "1"
+lru = { version = "0.16", default-features = false }
 emojis = "0.9.1"
 
 # The user id, to check who owns the hooks folder.

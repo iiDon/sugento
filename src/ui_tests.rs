@@ -3578,9 +3578,17 @@ fn a_cards_status_line_shows_on_the_board() {
 fn ended_board(n: u64) -> App {
     use crate::card_tools::{Ended, Outcome};
     let mut app = demo_app();
+    // Only the board, and no numbers on the cards: a summary gets the room
+    // it needs, so it is not cut to "summary…".
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.state.sidebar_open = false;
+    app.panes = [1.0, 0.0];
     let project = &mut app.state.projects[0];
     let done = project.column_of(model::Kind::Shipped).unwrap().id;
     let mut card = project.cards[0].clone();
+    card.pr = None;
+    card.issue = None;
     project.cards.clear();
     let outcomes = [Outcome::Success, Outcome::Cancelled, Outcome::Failed];
     for i in 0..n {
@@ -4808,32 +4816,43 @@ fn the_live_session_switch_is_on_by_default_and_turns_off_in_settings() {
 #[test]
 fn a_lost_worker_card_says_who_acts_next() {
     let mut app = demo_app();
+    let title = "Send the gift card by email";
+    let card = card_named(&app, title);
+    let (worker, id) = (card.worker, card.id);
     let project = &mut app.state.projects[0];
-    let card = project
-        .cards
-        .iter()
-        .find(|c| c.pr.is_none() && !c.needs_user && !c.is_finished())
-        .map(|c| (c.worker, c.id))
-        .unwrap();
-    let agent = project.agent_mut(card.0).unwrap();
+    let agent = project.agent_mut(worker).unwrap();
     agent.busy = false;
     agent.error.clear();
     agent.stopped_by_user = false;
     agent.resume = Default::default();
     agent.resume.lost = true;
     project.refresh_cards();
-    let lead = project
-        .parent_of(card.0)
-        .and_then(|id| project.agent(id))
-        .unwrap()
-        .name
-        .clone();
-    let sentence = format!("Lost: no reply to reminders. {lead} acts next");
-    let mut shown = false;
-    interact(&mut app, |screen| {
-        shown = screen.find(sentence.as_str()).is_ok()
-    });
-    assert!(shown, "the card shows: {sentence}");
+
+    // Check the full label independently of how many words the system font fits.
+    let sentence = "Lost: no reply to reminders. The web team lead acts next";
+    assert_eq!(card_named(&app, title).label, sentence);
+    let texts = texts_at(&app, iced::Size::new(1024.0, 768.0));
+    let (shown, _) = texts
+        .iter()
+        .find(|(s, _)| s.starts_with("Lost:"))
+        .expect("lost card label");
+    assert!(
+        shown == sentence
+            || shown
+                .strip_suffix('…')
+                .is_some_and(|prefix| sentence.starts_with(prefix)),
+        "{shown}"
+    );
+
+    // The open card must always show the full next step.
+    let _ = app.update(Message::OpenCard(id));
+    let popup = texts_on_screen(&app);
+    assert!(
+        popup
+            .iter()
+            .any(|s| s.starts_with("It did not answer its reminders. The web team lead acts next."))
+    );
+    assert!(!popup.iter().any(|s| s.contains("lead:web")));
 }
 
 // ---- Toolbar buttons that respond (issue #65) ----
@@ -6890,4 +6909,77 @@ fn ctrl_j_with_nothing_waiting_says_so_and_typed_work_stays() {
     let _ = app.update(Message::Shortcut(S::Next));
     assert!(!app.palette.open && app.popup.is_none());
     assert_eq!(app.form.as_ref().map(|f| f.name.as_str()), Some("My shop"));
+}
+
+/// #456: a card with a problem says it once, in its own line, and does not
+/// spin as if work went on. The live demo used to start its worker again,
+/// which put the problem in the live line and the foot as well.
+#[test]
+fn a_problem_card_has_no_spinner_and_shows_the_problem_once() {
+    let mut app = demo_app();
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.panes = [1.0, 0.0];
+    let title = "Send the gift card by email";
+    let project = &mut app.state.projects[0];
+    // What the live demo does on every tick.
+    for _ in 0..3 {
+        demo::sync(project);
+        project.refresh_cards();
+    }
+    let card = project.cards.iter().find(|c| c.title == title).unwrap();
+    let state = crate::status::of_card(project, card);
+    assert!(state.is_problem(), "{state:?}");
+    for lane in [model::Kind::Working, model::Kind::InReview] {
+        assert!(!crate::ui::spins(&state, lane, false), "{lane:?}");
+    }
+    // Work going on still spins.
+    let busy = crate::status::State::Working {
+        step: "Testing".to_owned(),
+        quiet: None,
+    };
+    assert!(crate::ui::spins(&busy, model::Kind::Working, false));
+    let size = iced::Size::new(1700.0, 1100.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    let head = screen.find(title).expect("the card's title").bounds();
+    // Every text on the card: below its title, in its column.
+    let mut said = Vec::new();
+    let _ = screen.find(|c: Candidate<'_>| -> Option<()> {
+        let b = c.bounds();
+        let on_card = (b.x - head.x).abs() < 60.0 && b.y >= head.y && b.y < head.y + 170.0;
+        if let Candidate::Text { content, .. } = c
+            && on_card
+        {
+            said.push(content.to_owned());
+        }
+        None
+    });
+    let problem = said
+        .iter()
+        .filter(|words| words.contains("Could not") || words.contains("Problem"))
+        .count();
+    assert_eq!(problem, 1, "{said:?}");
+}
+
+#[test]
+fn a_retry_shows_live_progress_in_place_of_the_problem() {
+    let mut app = demo_app();
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.panes = [1.0, 0.0];
+    let title = "Send the gift card by email";
+    let state = |app: &App| crate::status::of_card(&app.state.projects[0], card_named(app, title));
+    assert!(state(&app).is_problem());
+
+    let turn = live_worker(&mut app, title);
+    stream_line(&mut app, turn, "Running cargo test --workspace");
+    assert!(crate::ui::spins(
+        &state(&app),
+        card_named(&app, title).kind,
+        false
+    ));
+    let size = iced::Size::new(1900.0, 1100.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    assert!(screen.find("Running cargo test").is_ok());
+    assert!(screen.find("Testing").is_ok());
 }

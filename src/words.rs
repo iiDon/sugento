@@ -17,6 +17,13 @@ const CLAUDE_MODELS: [(&str, &str); 4] = [
     ("haiku", "Haiku 5.5"),
 ];
 
+/// A card's foot while its worker runs and the live line above already says
+/// what it does.
+pub const WORKING: &str = "Working";
+
+/// A time under a minute, where "0s" would read as a broken timer.
+pub const JUST_NOW: &str = "just now";
+
 /// The name of a tool.
 pub fn tool(provider: Provider) -> &'static str {
     match provider {
@@ -101,6 +108,16 @@ pub fn agent(name: &str) -> String {
         format!("Worker {number}")
     } else {
         name.to_owned()
+    }
+}
+
+/// Who takes over after reminders go unanswered.
+pub fn acts_next(name: &str) -> String {
+    let who = agent(name);
+    if name == "lead" || name.starts_with("lead:") {
+        format!("The {who} acts next")
+    } else {
+        format!("{} acts next", capital(&who))
     }
 }
 
@@ -208,6 +225,8 @@ mod tests {
         assert_eq!(agent("chief"), "Orchestrator");
         assert_eq!(agent("lead:web"), "web team lead");
         assert_eq!(agent("worker:15"), "Worker 15");
+        assert_eq!(acts_next("lead:web"), "The web team lead acts next");
+        assert_eq!(acts_next("the orchestrator"), "The orchestrator acts next");
         assert_eq!(speaker("lead:web"), "Team lead · web");
         assert_eq!(speaker("lead"), "Team lead");
         assert_eq!(speaker("worker:5"), "Worker 5");

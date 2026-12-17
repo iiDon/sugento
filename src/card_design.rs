@@ -626,10 +626,13 @@ fn command_name(command: &str) -> String {
     UNKNOWN.to_owned()
 }
 
-/// "in Building 12m": how long a card has been in its column. `since` is 0
-/// when that is not known.
+/// "in Building 12m": how long a card has been in its column, and "just now"
+/// under a minute. `since` is 0 when that is not known.
 pub fn in_column(column: &str, since: u64, now: u64) -> Option<String> {
-    (since > 0).then(|| format!("in {column} {}", metrics::span(now.saturating_sub(since))))
+    (since > 0).then(|| match now.saturating_sub(since) {
+        0..60 => format!("in {column} {}", crate::words::JUST_NOW),
+        secs => format!("in {column} {}", metrics::span(secs)),
+    })
 }
 
 /// The card the sender may change. Who the sender is decides; `card` only
@@ -1137,6 +1140,20 @@ mod tests {
             Some("in Building 12m")
         );
         assert_eq!(in_column("Building", 0, 100), None);
+        // Never "0s": under a minute is "just now".
+        assert_eq!(
+            in_column("Your call", 100, 100).as_deref(),
+            Some("in Your call just now")
+        );
+        assert_eq!(
+            in_column("Building", 100, 159).as_deref(),
+            Some("in Building just now")
+        );
+        // A card that moved in the future (a clock change) is not negative.
+        assert_eq!(
+            in_column("Building", 200, 100).as_deref(),
+            Some("in Building just now")
+        );
     }
 
     #[test]
