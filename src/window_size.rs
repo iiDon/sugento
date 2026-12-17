@@ -6,11 +6,9 @@
 //! iced sets the surface to the window's size before the app hears of a
 //! resize, so the size is stopped at the window itself:
 //! - the window's maximum size is set from the real scale ([`fit`]);
-//! - on Windows, every size change is clamped before it happens ([`guard`]).
+//! - on Windows, every size change is clamped from window creation.
 //!   winit answers `WM_WINDOWPOSCHANGING` itself, so a maximum size alone
 //!   does not stop a `SetWindowPos` from another program.
-//!
-//! Every size goes through [`clamp`].
 
 use iced::{Size, Task};
 
@@ -60,96 +58,29 @@ pub fn fit<T: Send + 'static>(zoom: f32) -> Task<T> {
     window::latest().and_then(move |id| {
         window::scale_factor(id).then(move |system| {
             let scale = system * zoom;
+            // Unlike the initial Settings, iced converts this maximum to
+            // physical pixels now. It stays physical across DPI/zoom changes.
+            let limit = window::set_max_size(id, Some(largest(scale)));
+            #[cfg(windows)]
+            let fitted = window::run(id, windows::prepare)
+                .discard()
+                .chain(window::set_mode(id, window::Mode::Windowed));
+            #[cfg(not(windows))]
             let fitted = window::monitor_size(id).then(move |screen| {
-                let fitted = clamp(START, scale, work_area(scale).or(screen));
+                let fitted = clamp(START, scale, screen);
                 if fitted == START {
                     Task::none()
                 } else {
                     window::resize(id, fitted)
                 }
             });
-            window::set_max_size(id, Some(largest(scale))).chain(fitted)
+            limit.chain(fitted)
         })
     })
 }
 
-/// The primary screen without the taskbar, in logical pixels. A new
-/// window opens there.
 #[cfg(windows)]
-fn work_area(scale: f32) -> Option<Size> {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
-    let mut area = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    // SAFETY: SPI_GETWORKAREA writes one RECT to the pointer it is given.
-    let found = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    (found != 0 && scale > 0.0).then(|| {
-        Size::new(
-            (area.right - area.left) as f32 / scale,
-            (area.bottom - area.top) as f32 / scale,
-        )
-    })
-}
-
-/// iced does not report the work area; its monitor size is used instead.
-#[cfg(not(windows))]
-fn work_area(_scale: f32) -> Option<Size> {
-    None
-}
-
-/// Clamps every size change of the window before Windows makes it, so the
-/// surface never gets a side over [`MAX_SIDE`].
-#[cfg(windows)]
-pub fn guard(window: &dyn iced::window::Window) {
-    use raw_window_handle::RawWindowHandle;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SWP_NOSIZE, WINDOWPOS, WM_WINDOWPOSCHANGING,
-    };
-
-    unsafe extern "system" fn capped(
-        hwnd: HWND,
-        msg: u32,
-        w: WPARAM,
-        l: LPARAM,
-        _: usize,
-        _: usize,
-    ) -> LRESULT {
-        if msg == WM_WINDOWPOSCHANGING && l != 0 {
-            // SAFETY: for this message, `l` points to the new position and
-            // size, which a window procedure may change.
-            let pos = unsafe { &mut *(l as *mut WINDOWPOS) };
-            // Outer size in physical pixels; the surface is never bigger.
-            if pos.flags & SWP_NOSIZE == 0 && (pos.cx as f32 > MAX_SIDE || pos.cy as f32 > MAX_SIDE)
-            {
-                let safe = clamp(Size::new(pos.cx as f32, pos.cy as f32), 1.0, None);
-                pos.cx = safe.width as i32;
-                pos.cy = safe.height as i32;
-            }
-        }
-        unsafe { DefSubclassProc(hwnd, msg, w, l) }
-    }
-
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
-    if let RawWindowHandle::Win32(win) = handle.as_raw() {
-        // Called on the window thread with iced's live HWND. The callback
-        // has process lifetime and owns no per-window data. Id 1 is the
-        // crash module's subclass.
-        unsafe {
-            SetWindowSubclass(win.hwnd.get() as HWND, Some(capped), 2, 0);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn guard(_window: &dyn iced::window::Window) {}
+pub mod windows;
 
 #[cfg(test)]
 mod tests {
@@ -163,7 +94,7 @@ mod tests {
     fn a_huge_size_is_cut_to_the_gpu_limit() {
         let safe = clamp(Size::new(2317.0, 40912.0), 1.0, None);
         assert_eq!(safe, Size::new(2317.0, 8192.0));
-        for scale in [0.6, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 2.56] {
+        for scale in [0.6, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 2.56, 3.2, 8.0] {
             let safe = clamp(Size::new(40000.0, 40000.0), scale, None);
             let (w, h) = physical(safe, scale);
             assert!(w <= MAX_SIDE && h <= MAX_SIDE, "{scale}: {w}x{h}");
