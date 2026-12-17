@@ -14,6 +14,14 @@ use iced::{keyboard, widget};
 use crate::Message;
 use crate::style::VIOLET;
 
+pub const COMPOSER: &str = "chat-composer";
+
+/// A button can take focus, and adding or removing a chip or held message
+/// can move the editor to a new position in iced's widget tree.
+pub fn composer() -> iced::Task<Message> {
+    widget::operation::focus(COMPOSER)
+}
+
 /// A button the keyboard can reach. Builds like `iced::widget::button`.
 pub struct Button<'a> {
     inner: widget::Button<'a, Message>,

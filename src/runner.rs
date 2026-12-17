@@ -1559,6 +1559,46 @@ mod tests {
         assert!(!args("", codex_command).contains("model_reasoning_effort"));
     }
 
+    #[test]
+    fn codex_picker_models_reach_exec_and_resume() {
+        let offers = crate::ui::codex_specs();
+        assert!(offers.contains(&"codex"));
+        assert!(offers.contains(&"codex:gpt-6.3-astra"));
+        for raw in offers {
+            let spec = crate::model::ModelSpec::parse(&format!("{raw}@medium")).unwrap();
+            assert_eq!(spec.provider, Provider::Codex);
+            assert_eq!(spec.model, raw.strip_prefix("codex:").unwrap_or_default());
+            for session in [None, Some("s1".to_owned())] {
+                let request = TurnRequest {
+                    provider: spec.provider,
+                    model: spec.model.clone(),
+                    effort: spec.effort.clone(),
+                    session,
+                    ..request_in(Path::new("."))
+                };
+                let command = codex_command(&request);
+                let args: Vec<_> = command
+                    .as_std()
+                    .get_args()
+                    .map(|a| a.to_str().unwrap())
+                    .collect();
+                let models: Vec<_> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-m")
+                    .map(|pair| pair[1])
+                    .collect();
+                assert_eq!(
+                    models,
+                    raw.strip_prefix("codex:").into_iter().collect::<Vec<_>>()
+                );
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["-c", "model_reasoning_effort=\"medium\""])
+                );
+            }
+        }
+    }
+
     /// Pins what Sugento passes to Codex on every start (#241): model, effort
     /// and sandbox are explicit, so no user default is needed for them.
     /// It does not forbid a later `--ignore-user-config` (see #241).

@@ -1852,6 +1852,22 @@ mod effort_tests {
 mod typed_model_tests {
     use super::*;
 
+    #[test]
+    fn codex_worker_specs_keep_the_model_and_effort() {
+        for (raw, model) in [
+            ("codex@medium", ""),
+            ("codex:gpt-6.3-astra@medium", "gpt-6.3-astra"),
+        ] {
+            let spec = ModelSpec::parse(raw).unwrap();
+            assert_eq!(spec.provider, Provider::Codex);
+            assert_eq!(spec.model, model);
+            assert_eq!(spec.effort, "medium");
+            assert_eq!(spec.label(), raw);
+            let saved = serde_json::to_string(&spec).unwrap();
+            assert_eq!(serde_json::from_str::<ModelSpec>(&saved).unwrap(), spec);
+        }
+    }
+
     /// Models that could only be typed (the boxes are gone) still load.
     #[test]
     fn a_typed_model_survives_saving_and_loading() {
