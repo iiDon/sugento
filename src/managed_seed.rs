@@ -129,12 +129,20 @@ impl Consent {
 
 /// `None` when no build command is known for the repo: nothing to allow.
 pub fn consent(repo: &Path, root: &Path) -> Option<Consent> {
+    consent_with_clock(repo, root, std::time::Instant::now)
+}
+
+fn consent_with_clock(
+    repo: &Path,
+    root: &Path,
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Option<Consent> {
     let commands = commands(repo);
     if commands.is_empty() {
         return None;
     }
-    let (known, whole) =
-        folder_bytes_until(&repo.join("target"), Some(std::time::Instant::now() + LOOK));
+    let deadline = now() + LOOK;
+    let (known, whole) = folder_bytes_until(&repo.join("target"), || now() >= deadline);
     let disk = if known > 0 {
         format!(
             "{} {} (the size of this repo's target folder now{})",
@@ -160,9 +168,9 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// Total size of the files below `dir`, links not followed. With a
-/// `deadline` it stops there; the flag says the walk was whole.
-fn folder_bytes_until(dir: &Path, deadline: Option<std::time::Instant>) -> (u64, bool) {
+/// Total size below `dir`, skipping links. The flag says whether the walk
+/// finished before `stop` asked it to return.
+fn folder_bytes_until(dir: &Path, mut stop: impl FnMut() -> bool) -> (u64, bool) {
     let mut total = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
@@ -170,7 +178,7 @@ fn folder_bytes_until(dir: &Path, deadline: Option<std::time::Instant>) -> (u64,
             continue;
         };
         for entry in entries.flatten() {
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            if stop() {
                 return (total, false);
             }
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
@@ -659,7 +667,7 @@ pub fn refresh(
     if let Err(e) = build(&next, &commands, cancel) {
         return fail(e);
     }
-    let bytes = folder_bytes_until(&next.join("target"), None).0;
+    let bytes = folder_bytes_until(&next.join("target"), || false).0;
     if bytes > CAP {
         return fail(format!("it is {} and the cap is {}", gb(bytes), gb(CAP)));
     }
