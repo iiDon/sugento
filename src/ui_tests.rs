@@ -4578,6 +4578,46 @@ fn ctrl_enter_is_not_a_press_even_with_a_ring() {
 }
 
 #[test]
+fn a_popup_exposes_only_the_scroll_view_under_it() {
+    use iced::advanced::widget::{Id, Operation, operation::Scrollable};
+    use iced::widget::{container, scrollable, text_input};
+
+    #[derive(Default)]
+    struct Probe {
+        container: bool,
+        scroll: bool,
+    }
+    impl Operation for Probe {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn container(&mut self, id: Option<&Id>, _: iced::Rectangle) {
+            self.container |= id == Some(&Id::new("under"));
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            _: iced::Rectangle,
+            _: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            self.scroll |= id == Some(&Id::new("scroll"));
+        }
+    }
+    for blocked in [false, true] {
+        let field = text_input("Name", "").on_input(Message::SetName);
+        let under = container(scrollable(field).id("scroll")).id("under");
+        let mut keys = Keys::new(crate::focus::inert(under.into(), blocked, false));
+        let mut probe = Probe::default();
+        keys.ui.operate(&keys.renderer, &mut probe);
+        assert!(probe.scroll);
+        assert_eq!(probe.container, !blocked);
+        assert_eq!(keys.stops().0, usize::from(!blocked));
+    }
+}
+
+#[test]
 fn tab_stays_in_a_popup() {
     use crate::focus::{button, inert};
     let board = |blocked| -> iced::Element<'static, Message> {

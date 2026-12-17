@@ -354,9 +354,6 @@ impl Operation for ScrollOnly<'_> {
         self.0
             .traverse(&mut |inner| operate(&mut ScrollOnly(inner)));
     }
-    fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: Rectangle) {
-        self.0.container(id, bounds);
-    }
     fn scrollable(
         &mut self,
         id: Option<&iced::advanced::widget::Id>,
