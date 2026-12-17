@@ -83,15 +83,20 @@ fn overview_button<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .into()
 }
 
-/// The plan is the orchestrator's latest answer that reads like one.
+/// The plan is the orchestrator's latest answer that reads like one. An
+/// answer the user set aside with Retry (#34) only shows while there is no
+/// other, so the box is not empty until the new answer comes.
 fn plan_box<'a>(project: &'a Project) -> El<'a> {
-    let said: Vec<&Entry> = project
+    let mut said: Vec<&Entry> = project
         .chief()
         .map(|chief| {
             let answers = chief.transcript.iter();
             answers.filter(|entry| entry.who == Who::Agent).collect()
         })
         .unwrap_or_default();
+    if said.iter().any(|entry| !entry.replaced) {
+        said.retain(|entry| !entry.replaced);
+    }
     let plan = said
         .iter()
         .rev()
