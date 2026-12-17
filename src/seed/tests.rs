@@ -296,6 +296,95 @@ fn links_in_the_source_are_not_copied() {
     assert!(outside.0.join("secret.txt").is_file());
 }
 
+const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+     # This file is a cache directory tag created by cargo.\n";
+
+#[test]
+fn cargos_incremental_folders_are_not_copied_or_counted() {
+    let main = Temp::new("incr-main");
+    let tree = Temp::new("incr-tree");
+    put(&main.0, "target/CACHEDIR.TAG", CARGO_TAG, 100);
+    put(&main.0, "target/debug/deps/a.rlib", "aaaa", 100);
+    put(
+        &main.0,
+        "target/debug/incremental/s/x.bin",
+        &"x".repeat(50),
+        100,
+    );
+    let triple = "target/x86_64-pc-windows-msvc";
+    put(
+        &main.0,
+        &format!("{triple}/release/incremental/s/y.bin"),
+        "yy",
+        100,
+    );
+    // Other folders of that name are ordinary build output.
+    put(&main.0, "target/incremental/keep.txt", "k", 100);
+    put(
+        &main.0,
+        "target/debug/build/p/incremental/keep.txt",
+        "k",
+        100,
+    );
+    // Room for what is copied (105 bytes), not for the incremental cache too
+    // (157 bytes).
+    let mut tight = env();
+    tight.free_bytes = |_| Some(130);
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &tight,
+    );
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    let to = tree.0.join("target");
+    assert!(to.join("debug/deps/a.rlib").is_file());
+    assert!(!to.join("debug/incremental").exists());
+    assert!(!tree.0.join(triple).join("release/incremental").exists());
+    assert!(to.join("incremental/keep.txt").is_file());
+    assert!(to.join("debug/build/p/incremental/keep.txt").is_file());
+}
+
+#[test]
+fn incremental_is_copied_when_the_folder_is_not_cargos() {
+    let main = Temp::new("incr-other-main");
+    let tree = Temp::new("incr-other-tree");
+    put(&main.0, "out/debug/incremental/x.txt", "x", 100);
+    put(
+        &main.0,
+        "out/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+        100,
+    );
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("out"),
+        &env(),
+    );
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert!(tree.0.join("out/debug/incremental/x.txt").is_file());
+}
+
+#[test]
+fn a_build_writing_only_its_incremental_cache_is_still_busy() {
+    let main = Temp::new("incr-busy-main");
+    let tree = Temp::new("incr-busy-tree");
+    put(&main.0, "target/CACHEDIR.TAG", CARGO_TAG, 100);
+    put(&main.0, "target/debug/deps/a.rlib", "a", 100);
+    put(&main.0, "target/debug/incremental/s/x.bin", "x", 0);
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(
+        matches!(out, Outcome::Skipped(ref l) if l.contains("no finished")),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn a_destination_under_a_link_is_refused() {
     let main = Temp::new("destlink-main");
@@ -415,6 +504,9 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
         &quiet,
     );
     assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    // A debug build has an incremental cache; it is left out of the copy.
+    assert!(main.0.join("target/debug/incremental").is_dir());
+    assert!(!tree.0.join("target/debug/incremental").exists());
 
     // The sources keep their times (`fs::copy` does), so the seed alone must
     // be enough: the crate is Fresh, nothing is compiled. (A git checkout has
