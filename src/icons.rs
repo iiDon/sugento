@@ -10,7 +10,7 @@ use iced::{Color, Element, Point, Rectangle, Renderer, Size, Theme, Vector, mous
 
 use crate::map::{MIN_SCALE, MIN_TEXT};
 use crate::model::Provider;
-use crate::style::{BG, BLUE, CLAUDE, INK, TEXT, bold, panel};
+use crate::style::{BG, BLUE, CLAUDE, INK, TEXT, bold, mark, panel};
 use crate::words;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,10 +205,10 @@ pub fn provider_mark<'a, Message: 'a>(provider: Provider, size: f32) -> Element<
     match brand(provider) {
         Brand::OpenAi => canvas(Blossom).width(size).height(size).into(),
         Brand::Initial(initial, tint) => {
-            container(text(initial).size(size * 0.65).font(bold()).color(INK))
+            container(text(initial).size(size * mark::INK).font(bold()).color(INK))
                 .center_x(size)
                 .center_y(size)
-                .style(panel(tint, tint, size * 0.28))
+                .style(panel(tint, tint, size * mark::CORNER))
                 .into()
         }
     }
@@ -233,7 +233,7 @@ pub fn draw_provider_mark(frame: &mut Frame, provider: Provider, at: Point, size
             frame.fill_text(canvas::Text {
                 content: initial.to_owned(),
                 position: at,
-                color: Color::BLACK.scale_alpha(fade),
+                color: INK.scale_alpha(fade),
                 size: (size * 1.15).max(MIN_TEXT / MIN_SCALE).into(),
                 font: bold(),
                 align_x: iced::alignment::Horizontal::Center.into(),

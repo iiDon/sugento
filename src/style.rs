@@ -56,6 +56,35 @@ pub const PINK: Color = Color::from_rgb(0.949, 0.435, 0.753);
 pub const VIOLET: Color = Color::from_rgb(0.545, 0.486, 0.965);
 /// The colour used for agents that run on Claude Code.
 pub const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
+/// Card accents an agent may pick, beside the colours above.
+pub const TEAL: Color = Color::from_rgb(0.18, 0.78, 0.78);
+pub const GREY: Color = Color::from_rgb(0.62, 0.64, 0.68);
+pub const BROWN: Color = Color::from_rgb(0.70, 0.52, 0.38);
+/// What a dot or a card lights up towards for a moment, when it flashes.
+pub const LIGHT: Color = Color::WHITE;
+
+/// The see-through black behind a popup, `progress` (0 to 1) of the way in.
+pub fn shade(progress: f32) -> Color {
+    Color::from_rgba(0.0, 0.0, 0.0, SHADE * progress)
+}
+
+/// How strongly a colour shows through when it paints a background or an
+/// edge (never text: faded text uses `TEXT_2` or `MUTED`, which stay at full
+/// strength so they pass AA).
+pub mod alpha {
+    /// The faint wash behind a note or a box.
+    pub const WASH: f32 = 0.07;
+    /// A tag, a chip or a count.
+    pub const TINT: f32 = 0.14;
+    /// A lit tag, a selection, a stronger fill.
+    pub const FILL: f32 = 0.25;
+    /// The edge of a washed box.
+    pub const EDGE: f32 = 0.3;
+    /// A lit edge, and a sunken well over the window.
+    pub const STRONG: f32 = 0.5;
+    /// A thin bar or a line that should read as almost solid.
+    pub const BAR: f32 = 0.7;
+}
 
 // ------------------------------------------------------------- chosen state
 //
@@ -178,6 +207,10 @@ pub mod icon_size {
     pub const SM: f32 = 14.0;
     pub const MD: f32 = 16.0;
     pub const LG: f32 = 20.0;
+    /// The logo in the side bar.
+    pub const XL: f32 = 24.0;
+    /// The big logo on the welcome screen.
+    pub const HERO: f32 = 56.0;
 }
 
 /// The height of a square icon button and of a one-line control.
@@ -188,6 +221,17 @@ pub const PROJECT_NAME_W: f32 = 260.0;
 
 /// The smallest text in the app.
 pub const SMALL: f32 = text_size::CAPTION;
+
+/// A tool's initial in its coloured square stands in for the tool's logo, so
+/// it is sized like an icon: a share of the square, with rounded corners.
+pub mod mark {
+    /// The letter, as a share of the square.
+    pub const INK: f32 = 0.65;
+    /// The corner, as a share of the square.
+    pub const CORNER: f32 = 0.28;
+    /// The gap to the name beside it, as a share of the name's size.
+    pub const GAP: f32 = 0.5;
+}
 
 // ----------------------------------------------------------------- shadows
 
@@ -274,6 +318,25 @@ pub fn wash(color: Color, strength: f32, radius: f32) -> impl Fn(&Theme) -> cont
     move |_| container::Style {
         background: Some(Background::Color(color.scale_alpha(strength))),
         border: border(Color::TRANSPARENT, 0.0, radius),
+        ..container::Style::default()
+    }
+}
+
+/// A box in the chat or on a page that takes a hint of one colour: a status
+/// report, an update, the plan.
+pub fn note_box(tint: Color) -> impl Fn(&Theme) -> container::Style {
+    panel(
+        mix(LANE, tint, 0.06),
+        tint.scale_alpha(alpha::EDGE),
+        radius::LG,
+    )
+}
+
+/// A sunken well over the window, such as a log or a list of paths.
+pub fn well(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG.scale_alpha(0.45))),
+        border: border(LINE.scale_alpha(0.6), sp::HAIR, radius::LG),
         ..container::Style::default()
     }
 }
@@ -614,6 +677,9 @@ mod tests {
             ("VIOLET", VIOLET),
             ("PINK", PINK),
             ("CLAUDE", CLAUDE),
+            ("TEAL", TEAL),
+            ("GREY", GREY),
+            ("BROWN", BROWN),
         ];
         for (surface, under) in surfaces {
             for (ink, over) in inks {
@@ -726,6 +792,23 @@ mod tests {
         }
     }
 
+    /// #465: a switch that is off can still be found. Its knob and the edge
+    /// of its track stand out from the page it sits on at 3:1.
+    #[test]
+    fn an_off_switch_stands_out_from_its_page() {
+        let track = switch_track(false)(&Theme::Dark);
+        let Some(Background::Color(knob)) = switch_knob(false)(&Theme::Dark).background else {
+            panic!("a knob is filled");
+        };
+        assert_eq!((knob.a, track.border.color.a), (1.0, 1.0));
+        for (surface, under) in UNDER {
+            for (part, color) in [("knob", knob), ("track edge", track.border.color)] {
+                let ratio = contrast(color, under);
+                assert!(ratio >= 3.0, "off {part} on {surface}: {ratio:.2}:1");
+            }
+        }
+    }
+
     /// Every `.rs` file under `src`, but this one, with its path.
     fn sources() -> Vec<(String, String)> {
         let mut found = Vec::new();
@@ -810,6 +893,198 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The files that draw something, other than this one and the tests.
+    /// The map keeps its own look: its numbers draw a picture, they are not
+    /// sizes of text or boxes.
+    fn ui_sources() -> Vec<(String, String)> {
+        const KEEPS_ITS_LOOK: [&str; 1] = ["src/map.rs"];
+        sources()
+            .into_iter()
+            .filter(|(path, code)| {
+                let path = path.replace('\\', "/");
+                let test = path.ends_with("tests.rs") || path.contains("/tests/");
+                let draws = path.contains("/src/ui/")
+                    || code.contains("iced::widget")
+                    || code.contains("widget::{");
+                draws && !test && !KEEPS_ITS_LOOK.iter().any(|kept| path.ends_with(kept))
+            })
+            .collect()
+    }
+
+    /// A number other than zero, as written: `12`, `0.3`, `-4.0`.
+    fn number(tokens: &[proc_macro2::TokenTree]) -> Option<String> {
+        use proc_macro2::TokenTree;
+        let literal = match tokens {
+            [TokenTree::Literal(l)] => l.to_string(),
+            [TokenTree::Punct(p), TokenTree::Literal(l)] if p.as_char() == '-' => l.to_string(),
+            _ => return None,
+        };
+        let digits = literal.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
+        let value: f64 = digits.parse().ok()?;
+        (value != 0.0).then_some(literal)
+    }
+
+    /// The arguments of a call, split at the top-level commas. A `[a, b]`
+    /// argument (a padding) is split too.
+    fn arguments(body: proc_macro2::TokenStream) -> Vec<Vec<proc_macro2::TokenTree>> {
+        use proc_macro2::{Delimiter, TokenTree};
+        let mut all = vec![Vec::new()];
+        for token in body {
+            match &token {
+                TokenTree::Punct(p) if p.as_char() == ',' => all.push(Vec::new()),
+                _ => all.last_mut().unwrap().push(token),
+            }
+        }
+        let mut flat = Vec::new();
+        for arg in all {
+            match arg.as_slice() {
+                [TokenTree::Group(g)] if g.delimiter() == Delimiter::Bracket => {
+                    flat.extend(arguments(g.stream()));
+                }
+                _ => flat.push(arg),
+            }
+        }
+        flat
+    }
+
+    /// Calls that take a size, a gap, a radius, a strength or a colour. A
+    /// bare number there must be a token from this file instead. A sum with
+    /// a moving value (an animation) is fine.
+    const TAKES_A_TOKEN: [&str; 17] = [
+        "size",
+        "text_size",
+        "spacing",
+        "gap",
+        "padding",
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "expand",
+        "icon",
+        "logo",
+        "panel",
+        "wash",
+        "scale_alpha",
+        "words_width",
+        "clipped",
+    ];
+
+    /// What a UI file must not write by hand; each problem with its place.
+    fn raw_values(path: &str, tokens: proc_macro2::TokenStream, found: &mut Vec<String>) {
+        use proc_macro2::{Delimiter, TokenTree};
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        for (i, token) in tokens.iter().enumerate() {
+            let before = |back: usize| i.checked_sub(back).and_then(|j| tokens.get(j));
+            match token {
+                TokenTree::Group(group) => {
+                    raw_values(path, group.stream(), found);
+                    if group.delimiter() != Delimiter::Parenthesis {
+                        continue;
+                    }
+                    let Some(TokenTree::Ident(name)) = before(1) else {
+                        continue;
+                    };
+                    let name = name.to_string();
+                    if TAKES_A_TOKEN.contains(&name.as_str()) {
+                        // `words_width` and `clipped` take a width as well;
+                        // only their text size must be a token.
+                        let args = arguments(group.stream());
+                        let checked = match name.as_str() {
+                            "words_width" | "clipped" => {
+                                &args[1.min(args.len())..2.min(args.len())]
+                            }
+                            _ => &args[..],
+                        };
+                        let raw: Vec<_> = checked.iter().filter_map(|arg| number(arg)).collect();
+                        if !raw.is_empty() {
+                            found.push(format!("{path}: {name}({}) needs a token", raw.join(", ")));
+                        }
+                    }
+                    let body = group.stream().to_string();
+                    if name == "color" && body.contains("scale_alpha (alpha ::") {
+                        found.push(format!(
+                            "{path}: faded text ({body}) uses TEXT_2 or MUTED, not an alpha"
+                        ));
+                    }
+                }
+                // `Color::WHITE`, `Color::from_rgb(..)`: a colour by hand.
+                TokenTree::Ident(id)
+                    if [
+                        "WHITE",
+                        "BLACK",
+                        "from_rgb",
+                        "from_rgba",
+                        "from_rgb8",
+                        "from_rgba8",
+                    ]
+                    .contains(&id.to_string().as_str())
+                        && matches!(before(3), Some(TokenTree::Ident(c)) if c == "Color") =>
+                {
+                    found.push(format!("{path}: Color::{id} needs a colour token"));
+                }
+                // `size: 12.0` or `radius: 8.0.into()` in a struct.
+                TokenTree::Literal(_)
+                    if matches!(before(1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                        && !matches!(before(2), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                        && matches!(before(2), Some(TokenTree::Ident(f)) if f == "size" || f == "radius") =>
+                {
+                    if let Some(n) = number(std::slice::from_ref(token)) {
+                        found.push(format!("{path}: {} {n} needs a token", tokens[i - 2]));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// #465: no raw text size, gap, radius, alpha or colour outside this
+    /// file, so a new one cannot slip in.
+    #[test]
+    fn screens_take_sizes_and_colours_from_here() {
+        let mut found = Vec::new();
+        for (path, code) in ui_sources() {
+            raw_values(&path, code.parse().expect(&path), &mut found);
+        }
+        assert!(found.is_empty(), "raw values:\n{}", found.join("\n"));
+    }
+
+    /// The scan catches what it is meant to, so a passing test means
+    /// something.
+    #[test]
+    fn the_raw_value_scan_catches_each_kind() {
+        let caught = |code: &str| {
+            let mut found = Vec::new();
+            raw_values("x.rs", code.parse().unwrap(), &mut found);
+            found.len()
+        };
+        for bad in [
+            "text(a).size(11)",
+            "row![].spacing(6)",
+            "b.padding([3, 6])",
+            "panel(CARD, LINE, 8.0)",
+            "MUTED.scale_alpha(0.7)",
+            "Color::from_rgb(0.1, 0.2, 0.3)",
+            "iced::Color::WHITE",
+            "Ink { size: 12.0 }",
+            "Border { radius: 8.0.into() }",
+            "text(a).color(MUTED.scale_alpha(alpha::BAR))",
+        ] {
+            assert_eq!(caught(bad), 1, "{bad}");
+        }
+        for fine in [
+            "text(a).size(text_size::CAPTION)",
+            "b.padding([0.0, sp::S12])",
+            "b.padding(0)",
+            "tint.scale_alpha(0.25 * glow)",
+            "panel(tint, tint, radius::ROUND)",
+            "Color::TRANSPARENT",
+            "words_width(w, text_size::LABEL, Font::DEFAULT, 394.0)",
+        ] {
+            assert_eq!(caught(fine), 0, "{fine}");
         }
     }
 

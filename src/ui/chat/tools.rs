@@ -10,6 +10,7 @@ use crate::chatlog;
 use crate::icons::{Icon, icon};
 use crate::stream::State;
 use crate::style::{BG, BLUE, GREEN, LINE, MUTED, ORANGE, TEXT, bold, ghost, line, panel};
+use crate::style::{icon_size, radius, sp, text_size};
 use crate::ui::{El, spinner, step_icon};
 use crate::{App, Message};
 
@@ -84,7 +85,7 @@ fn arrow<'a>(open: bool) -> El<'a> {
     } else {
         Icon::ChevronRight
     };
-    icon(which, 13.0, MUTED)
+    icon(which, icon_size::SM, MUTED)
 }
 
 /// One line of words that is cut where it does not fit.
@@ -116,16 +117,16 @@ pub fn steps<'a>(
     let lead: El<'a> = if running {
         spinner(app, BLUE)
     } else if rows.iter().any(|row| row.state == State::Failed) {
-        icon(Icon::Close, 13.0, ORANGE)
+        icon(Icon::Close, icon_size::SM, ORANGE)
     } else {
-        icon(Icon::CheckCircle, 13.0, GREEN.scale_alpha(0.8))
+        icon(Icon::CheckCircle, icon_size::SM, GREEN)
     };
     let head = button(
         row![
             lead,
             container(
                 text(title(rows, running))
-                    .size(12)
+                    .size(text_size::CAPTION)
                     .font(bold())
                     .color(if running { TEXT } else { MUTED })
                     .shaping(text::Shaping::Advanced),
@@ -133,22 +134,22 @@ pub fn steps<'a>(
             .width(Fill),
             arrow(unfolded),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center),
     )
     .width(Fill)
-    .padding([7, 10])
+    .padding([sp::S8, sp::S10])
     .style(ghost(false))
     .on_press(toggle);
     let mut all = column![head];
     if unfolded {
         let hidden = rows.len().saturating_sub(SHOWN);
-        let mut list = Column::new().spacing(7);
+        let mut list = Column::new().spacing(sp::S8);
         if hidden > 0 {
             list = list.push(
                 text(format!("{hidden} earlier steps"))
-                    .size(11)
-                    .color(MUTED.scale_alpha(0.7)),
+                    .size(text_size::CAPTION)
+                    .color(MUTED),
             );
         }
         for (at, said) in rows.iter().enumerate().skip(hidden) {
@@ -161,11 +162,11 @@ pub fn steps<'a>(
             let lead: El<'a> = if active {
                 spinner(app, BLUE)
             } else if failed {
-                icon(Icon::Close, 13.0, ORANGE)
+                icon(Icon::Close, icon_size::SM, ORANGE)
             } else if said.call.is_some() {
-                icon(Icon::CheckCircle, 13.0, GREEN)
+                icon(Icon::CheckCircle, icon_size::SM, GREEN)
             } else {
-                icon(step_icon(step(said)), 13.0, MUTED)
+                icon(step_icon(step(said)), icon_size::SM, MUTED)
             };
             let words = if active {
                 step(said).to_owned()
@@ -176,36 +177,32 @@ pub fn steps<'a>(
                 row![
                     lead,
                     text(words)
-                        .size(12)
+                        .size(text_size::CAPTION)
                         .font(Font::MONOSPACE)
                         .color(if active { TEXT } else { MUTED })
                         .shaping(text::Shaping::Advanced)
                 ]
-                .spacing(9)
+                .spacing(sp::S10)
                 .align_y(Center),
             );
             // What the tool gave back, as one short line under the step.
             if let Some(preview) = result(said) {
-                let tint = if failed {
-                    ORANGE
-                } else {
-                    MUTED.scale_alpha(0.7)
-                };
+                let tint = if failed { ORANGE } else { MUTED };
                 list = list.push(
-                    container(clipped(preview, 11.0, Font::MONOSPACE, tint))
-                        .padding(Padding::ZERO.left(22)),
+                    container(clipped(preview, text_size::CAPTION, Font::MONOSPACE, tint))
+                        .padding(Padding::ZERO.left(sp::S24)),
                 );
             }
         }
         all = all
             .push(rule::horizontal(1).style(line))
-            .push(container(list).padding([9, 12]));
+            .push(container(list).padding([sp::S10, sp::S12]));
     }
     container(all)
         .width(Fill)
-        .padding(1)
+        .padding(sp::HAIR)
         .clip(true)
-        .style(panel(BG, LINE, 10.0))
+        .style(panel(BG, LINE, radius::LG))
         .into()
 }
 
@@ -226,10 +223,10 @@ fn label(hidden: &[&Row]) -> String {
 pub fn fold<'a>(hidden: &[&Row], open: bool, toggle: Message) -> El<'a> {
     button(
         row![
-            icon(Icon::CheckCircle, 13.0, GREEN.scale_alpha(0.8)),
+            icon(Icon::CheckCircle, icon_size::SM, GREEN),
             container(
                 text(label(hidden))
-                    .size(12)
+                    .size(text_size::CAPTION)
                     .color(MUTED)
                     .wrapping(text::Wrapping::None)
             )
@@ -237,11 +234,11 @@ pub fn fold<'a>(hidden: &[&Row], open: bool, toggle: Message) -> El<'a> {
             .clip(true),
             arrow(open),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center),
     )
     .width(Fill)
-    .padding([7, 10])
+    .padding([sp::S8, sp::S10])
     .style(ghost(true))
     .on_press(toggle)
     .into()

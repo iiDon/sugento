@@ -16,9 +16,8 @@ use crate::chatlog;
 use crate::icons::{Icon, icon};
 use crate::model::{Project, Who};
 use crate::paste;
-use crate::style::{
-    BLUE, CARD, GREEN, LANE, LINE, MUTED, ORANGE, TEXT, VIOLET, bold, ghost, mix, panel,
-};
+use crate::style::{BLUE, CARD, GREEN, LINE, MUTED, ORANGE, TEXT, VIOLET, bold, ghost, mix, panel};
+use crate::style::{alpha, icon_size, note_box, radius, sp, text_size};
 use crate::ui::{El, action_chips, copy_button, tool_color, undo_button, words_width};
 
 /// The widest a message gets, so that lines stay easy to read.
@@ -62,12 +61,12 @@ fn times(at: u64) -> Option<(String, String)> {
 
 fn time<'a>(at: u64) -> Option<El<'a>> {
     let (short, exact) = times(at)?;
-    let label = container(text(exact).size(12).color(TEXT))
-        .padding([5, 9])
-        .style(panel(CARD, LINE, 6.0));
+    let label = container(text(exact).size(text_size::CAPTION).color(TEXT))
+        .padding(sp::BUTTON_SM)
+        .style(panel(CARD, LINE, radius::SM));
     Some(
         tooltip(
-            text(short).size(11).color(MUTED),
+            text(short).size(text_size::CAPTION).color(MUTED),
             label,
             tooltip::Position::Top,
         )
@@ -91,10 +90,14 @@ fn avatar<'a>(project: &Project, party: Party) -> El<'a> {
         Party::App => Icon::Alert,
         Party::Agent(_) => Icon::Cpu,
     };
-    container(icon(which, 12.0, tint))
+    container(icon(which, icon_size::XS, tint))
         .center_x(20)
         .center_y(20)
-        .style(panel(tint.scale_alpha(0.14), tint.scale_alpha(0.35), 6.0))
+        .style(panel(
+            tint.scale_alpha(alpha::TINT),
+            tint.scale_alpha(alpha::EDGE),
+            radius::SM,
+        ))
         .into()
 }
 
@@ -103,19 +106,23 @@ fn header<'a>(project: &Project, said: &Row) -> iced::widget::Row<'a, Message> {
     let mut head = row![
         avatar(project, said.sender),
         text(name(said.sender))
-            .size(12)
+            .size(text_size::CAPTION)
             .font(bold())
             .color(color(project, said.sender)),
         text("→")
-            .size(12)
+            .size(text_size::CAPTION)
             .color(MUTED)
             .shaping(text::Shaping::Advanced),
-        text(name(said.receiver)).size(12).color(MUTED),
+        text(name(said.receiver))
+            .size(text_size::CAPTION)
+            .color(MUTED),
     ]
-    .spacing(6)
+    .spacing(sp::S6)
     .align_y(Center);
     if let Some(time) = time(said.at) {
-        head = head.push(text("·").size(11).color(MUTED)).push(time);
+        head = head
+            .push(text("·").size(text_size::CAPTION).color(MUTED))
+            .push(time);
     }
     head
 }
@@ -144,30 +151,30 @@ pub fn excerpt(words: &str) -> String {
 /// The strip over a reply with what it answers. A click goes to the original,
 /// when this chat shows it.
 fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>) -> El<'a> {
-    let mut said = Column::new().spacing(2).width(Fill);
+    let mut said = Column::new().spacing(sp::S2).width(Fill);
     if let Quote::Message { from, at, .. } = quote {
         let mut head = row![
             text(name(*from))
-                .size(11)
+                .size(text_size::CAPTION)
                 .font(bold())
                 .color(color(project, *from))
         ]
-        .spacing(6);
+        .spacing(sp::S6);
         if let Some((short, _)) = times(*at) {
-            head = head.push(text(short).size(11).color(MUTED));
+            head = head.push(text(short).size(text_size::CAPTION).color(MUTED));
         }
         said = said.push(head);
     }
     said = said.push(
         text(excerpt(quote.words()))
-            .size(12)
+            .size(text_size::CAPTION)
             .color(MUTED)
             .shaping(text::Shaping::Advanced),
     );
     let bar = bar();
-    button(row![bar, said].spacing(8).height(iced::Shrink))
+    button(row![bar, said].spacing(sp::S8).height(iced::Shrink))
         .width(Fill)
-        .padding([5, 8])
+        .padding([sp::S6, sp::S8])
         .style(ghost(true))
         .on_press_maybe(target.map(|key| Message::Chat(Event::Jump(key))))
         .into()
@@ -176,7 +183,11 @@ fn quoted<'a>(project: &Project, quote: &Quote, target: Option<Key>) -> El<'a> {
 /// The blue bar at the side of a quote.
 pub fn bar<'a>() -> El<'a> {
     container(Space::new().width(3).height(Fill))
-        .style(panel(BLUE.scale_alpha(0.7), Color::TRANSPARENT, 2.0))
+        .style(panel(
+            BLUE.scale_alpha(alpha::BAR),
+            Color::TRANSPARENT,
+            radius::XS,
+        ))
         .into()
 }
 
@@ -204,11 +215,11 @@ fn sent_strip<'a>(words: &str) -> El<'a> {
     row![
         bar,
         text(excerpt(words))
-            .size(12)
+            .size(text_size::CAPTION)
             .color(MUTED)
             .shaping(text::Shaping::Advanced)
     ]
-    .spacing(8)
+    .spacing(sp::S8)
     .height(iced::Shrink)
     .into()
 }
@@ -229,18 +240,18 @@ fn thumbnails<'a>(paths: &[&str], thumbs: &paste::Thumbs) -> El<'a> {
         let face: El<'a> = match thumb {
             Some(thumb) => image(thumb).width(72).height(72).into(),
             None => text(format!("Image {}", index + 1))
-                .size(12)
+                .size(text_size::CAPTION)
                 .color(TEXT)
                 .into(),
         };
         button(face)
-            .padding(3)
+            .padding(sp::S4)
             .style(ghost(false))
             .on_press(Message::OpenImage((*path).to_owned()))
             .into()
     });
     iced::widget::Row::with_children(items)
-        .spacing(6)
+        .spacing(sp::S6)
         .wrap()
         .into()
 }
@@ -264,8 +275,8 @@ pub struct Look<'a, 'p> {
 
 /// The small button that starts moving a message to a card's thread.
 fn move_button<'a>(entry: &crate::model::Entry) -> El<'a> {
-    button(text("Move to card…").size(11).color(MUTED))
-        .padding([3, 6])
+    button(text("Move to card…").size(text_size::CAPTION).color(MUTED))
+        .padding([sp::S4, sp::S6])
         .style(ghost(false))
         .on_press(Message::MovePick(Some(entry.id)))
         .into()
@@ -277,11 +288,15 @@ pub fn continued<'a>(entry: &crate::model::Entry) -> El<'a> {
     let thread = entry
         .moved_to
         .map_or(crate::model::Thread::General, crate::model::Thread::Card);
-    button(text(entry.text.clone()).size(12).color(BLUE))
-        .padding([3, 6])
-        .style(ghost(false))
-        .on_press(Message::OpenThread(thread))
-        .into()
+    button(
+        text(entry.text.clone())
+            .size(text_size::CAPTION)
+            .color(BLUE),
+    )
+    .padding([sp::S4, sp::S6])
+    .style(ghost(false))
+    .on_press(Message::OpenThread(thread))
+    .into()
 }
 
 /// A message between the user and an agent, or between agents. `mine` is set
@@ -313,13 +328,13 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     };
     let key = super::text::key(said.id, from_user, shown);
     let picked = look.texts.selected(key);
-    let mut all = Column::new().spacing(6);
+    let mut all = Column::new().spacing(sp::S6);
     if !look.stacked {
         let mut head = header(look.project, said);
         if !words.is_empty() {
             head = if from_user {
                 row![space::horizontal(), copy_and_quote(words, picked), head]
-                    .spacing(6)
+                    .spacing(sp::S6)
                     .align_y(Center)
             } else {
                 head.push(space::horizontal())
@@ -348,19 +363,19 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
         if words.is_empty() {
             return container(all.max_width(WIDEST)).align_right(Fill).into();
         }
-        let width = words_width(words, 13.0, Font::DEFAULT, 394.0);
+        let width = words_width(words, text_size::LABEL, Font::DEFAULT, 394.0);
         let ink = Ink {
             line_height: 1.3,
             ..Ink::default()
         };
         let bubble = container(container(look.texts.show(key, words, ink)).width(width))
-            .padding([9, 13])
+            .padding([sp::S10, sp::S14])
             .style(panel(
                 mix(CARD, VIOLET, 0.30),
-                VIOLET.scale_alpha(0.5),
-                14.0,
+                VIOLET.scale_alpha(alpha::STRONG),
+                radius::LG,
             ));
-        let mut line = row![space::horizontal()].spacing(4);
+        let mut line = row![space::horizontal()].spacing(sp::S4);
         if look.movable && entry.thread == crate::model::Thread::General {
             line = line.push(move_button(entry));
         }
@@ -375,17 +390,17 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
         let body = look.texts.show(key, shown, Ink::default());
         let body = if cut.is_some() {
             let label = if look.open { "Show less" } else { "Show more" };
-            let more = button(text(label).size(12).color(BLUE))
-                .padding([3, 6])
+            let more = button(text(label).size(text_size::CAPTION).color(BLUE))
+                .padding([sp::S4, sp::S6])
                 .style(ghost(false))
                 .on_press(look.toggle);
-            column![body, more].spacing(6).into()
+            column![body, more].spacing(sp::S6).into()
         } else {
             body
         };
         all = all.push(if look.stacked {
             row![container(body).width(Fill), copy_and_quote(words, picked)]
-                .spacing(6)
+                .spacing(sp::S6)
                 .into()
         } else {
             body
@@ -403,8 +418,8 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     let card = container(all)
         .width(Fill)
         .max_width(WIDEST)
-        .padding(12)
-        .style(panel(mix(LANE, tint, 0.07), tint.scale_alpha(0.3), 12.0));
+        .padding(sp::S12)
+        .style(note_box(tint));
     let aside = if mine {
         Padding::ZERO.left(ASIDE)
     } else {
@@ -424,18 +439,18 @@ pub fn note<'a>(texts: &'a Texts, said: &Row<'a>) -> El<'a> {
         return Space::new().into();
     };
     let ink = Ink {
-        size: 12.0,
+        size: text_size::CAPTION,
         color: MUTED,
         ..Ink::default()
     };
     // The room the buttons beside it leave.
-    let width = words_width(&entry.text, 12.0, Font::DEFAULT, 300.0);
+    let width = words_width(&entry.text, text_size::CAPTION, Font::DEFAULT, 300.0);
     let key = super::text::key(said.id, false, &entry.text);
     let mut line = row![
-        icon(Icon::Alert, 12.0, ORANGE.scale_alpha(0.8)),
+        icon(Icon::Alert, icon_size::XS, ORANGE),
         container(texts.show(key, &entry.text, ink)).width(width),
     ]
-    .spacing(8)
+    .spacing(sp::S8)
     .align_y(Center)
     .push(undo_button(entry))
     .push(copy_button(&entry.text));

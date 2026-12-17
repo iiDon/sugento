@@ -55,7 +55,7 @@ pub(super) fn view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             filters(app, project),
             tree(app, project),
         ]
-        .spacing(14)
+        .spacing(sp::S14)
         .padding(PAD),
     )
     .width(Fill)
@@ -77,7 +77,7 @@ fn overview_button<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         "The plan and task queue"
     };
     button(labeled(arrow, label, VIOLET))
-        .padding([6, 10])
+        .padding([sp::S6, sp::S10])
         .style(nav(false))
         .on_press(send(Msg::Overview))
         .into()
@@ -100,28 +100,28 @@ fn plan_box<'a>(project: &'a Project) -> El<'a> {
     container(
         column![
             row![
-                icon(Icon::Cpu, 15.0, VIOLET),
-                text("The plan").size(16).font(bold()),
+                icon(Icon::Cpu, icon_size::MD, VIOLET),
+                text("The plan").size(text_size::TITLE).font(bold()),
                 space::horizontal(),
-                text("from the orchestrator").size(12).color(MUTED),
+                text("from the orchestrator").size(text_size::CAPTION).color(MUTED),
             ]
-            .spacing(8)
+            .spacing(sp::S8)
             .align_y(Center),
             match plan {
                 Some(entry) => rich(&entry.text),
                 None => text(
                     "No plan yet. Tell the orchestrator what you want to build, and its plan shows here."
                 )
-                .size(13)
+                .size(text_size::LABEL)
                 .color(MUTED)
                 .into(),
             },
         ]
-        .spacing(12),
+        .spacing(sp::S12),
     )
     .width(Fill)
-    .padding(18)
-    .style(panel(mix(PANEL, VIOLET, 0.05), VIOLET.scale_alpha(0.3), 14.0))
+    .padding(sp::S18)
+    .style(note_box(VIOLET))
     .into()
 }
 
@@ -135,35 +135,35 @@ fn updated<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let status = app.plan.status(&repos, crate::model::now());
     row![
         text(status.text)
-            .size(12)
+            .size(text_size::CAPTION)
             .color(if status.failed { ORANGE } else { MUTED })
             .width(Fill),
         button(
             row![
-                icon(Icon::Refresh, 13.0, MUTED),
+                icon(Icon::Refresh, icon_size::SM, MUTED),
                 text(if status.refreshing {
                     "Refreshing…"
                 } else {
                     "Refresh"
                 })
-                .size(12)
+                .size(text_size::CAPTION)
                 .color(TEXT),
             ]
-            .spacing(6)
+            .spacing(sp::S6)
             .align_y(Center),
         )
-        .padding([4, 10])
+        .padding(sp::BUTTON_SM)
         .style(nav(false))
         .on_press_maybe((!status.refreshing).then_some(Message::RefreshPlan)),
     ]
-    .spacing(12)
+    .spacing(sp::S12)
     .align_y(Center)
     .into()
 }
 
 fn chip<'a>(label: &'a str, on: bool, message: Message) -> El<'a> {
-    button(text(label).size(12))
-        .padding([5, 11])
+    button(text(label).size(text_size::CAPTION))
+        .padding(sp::BUTTON_SM)
         .style(nav(on))
         .on_press(message)
         .into()
@@ -187,15 +187,15 @@ fn choice<'a>(
     pick_list(options, Some(shown), move |value: String| {
         send(to((value != all).then_some(value)))
     })
-    .text_size(12)
-    .padding([5, 10])
+    .text_size(text_size::CAPTION)
+    .padding(sp::BUTTON_SM)
     .style(|theme, status| {
         let mut look = pick_list::default(theme, status);
         look.background = CARD.into();
         look.border = iced::Border {
             color: LINE,
-            width: 1.0,
-            radius: 8.0.into(),
+            width: sp::HAIR,
+            radius: radius::MD.into(),
         };
         look
     })
@@ -207,8 +207,8 @@ fn filters<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let issues = listed(app, project);
     let search = text_input("Search by title or number", &view.search)
         .on_input(|words| send(Msg::Search(words)))
-        .padding([6, 12])
-        .size(13)
+        .padding([sp::S6, sp::S12])
+        .size(text_size::LABEL)
         .style(input);
     let narrow = row![
         choice(
@@ -235,12 +235,12 @@ fn filters<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         view.filtering()
             .then(|| chip("Clear filters", false, send(Msg::ClearFilters))),
     ]
-    .spacing(6)
+    .spacing(sp::S6)
     .align_y(Center)
     .wrap();
     let group = |label, which| chip(label, view.group == which, send(Msg::Group(which)));
     let arrange = row![
-        text("Group by").size(12).color(MUTED),
+        text("Group by").size(text_size::CAPTION).color(MUTED),
         group("Parent", Group::Parent),
         group("Release", Group::Release),
         group("State", Group::State),
@@ -255,9 +255,9 @@ fn filters<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             send(Msg::Newest),
         ),
     ]
-    .spacing(6)
+    .spacing(sp::S6)
     .align_y(Center);
-    column![search, narrow, arrange].spacing(8).into()
+    column![search, narrow, arrange].spacing(sp::S8).into()
 }
 
 fn tree<'a>(app: &'a App, project: &'a Project) -> El<'a> {
@@ -279,7 +279,10 @@ fn tree<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         } else {
             "No open issues."
         };
-        table = table.push(container(text(nothing).size(12).color(MUTED)).padding([12, 14]));
+        table = table.push(
+            container(text(nothing).size(text_size::CAPTION).color(MUTED))
+                .padding([sp::S12, sp::S14]),
+        );
     }
     let many = project.repos.len() > 1;
     let mut named = None;
@@ -293,20 +296,22 @@ fn tree<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     }
     if waiting {
         for wide in [360.0, 280.0, 420.0, 310.0] {
-            let bar = mix(PANEL, Color::WHITE, 0.08);
+            let bar = LINE;
             table = table.push(hline()).push(
-                container(
-                    container(Space::new().width(wide).height(10)).style(panel(bar, bar, 5.0)),
-                )
-                .padding([12, 14]),
+                container(container(Space::new().width(wide).height(10)).style(panel(
+                    bar,
+                    bar,
+                    radius::ROUND,
+                )))
+                .padding([sp::S12, sp::S14]),
             );
         }
     }
     container(table)
         .width(Fill)
-        .padding(1)
+        .padding(sp::HAIR)
         .clip(true)
-        .style(panel(mix(PANEL, Color::WHITE, 0.02), LINE, 12.0))
+        .style(panel(CARD, LINE, radius::LG))
         .into()
 }
 
@@ -320,21 +325,20 @@ fn headings<'a>(
     named: &mut Option<usize>,
 ) -> Column<'a, Message> {
     let heading = |content: El<'a>, tint: Color| {
-        container(content).width(Fill).padding([8, 14]).style(panel(
-            mix(PANEL, tint, 0.06),
-            Color::TRANSPARENT,
-            0.0,
-        ))
+        container(content)
+            .width(Fill)
+            .padding([sp::S8, sp::S14])
+            .style(panel(mix(PANEL, tint, 0.06), Color::TRANSPARENT, 0.0))
     };
     let first = section.lines.first().map(|line| line.repo);
     if many && group == Group::Parent && *named != first {
         *named = first;
         if let Some(repo) = first.and_then(|index| project.repos.get(index)) {
             let name = row![
-                icon(Icon::Folder, 13.0, MUTED),
-                text(&repo.name).size(13).font(bold()),
+                icon(Icon::Folder, icon_size::SM, MUTED),
+                text(&repo.name).size(text_size::LABEL).font(bold()),
             ]
-            .spacing(8)
+            .spacing(sp::S8)
             .align_y(Center);
             table = table.push(heading(name.into(), VIOLET));
         }
@@ -345,7 +349,7 @@ fn headings<'a>(
             label = format!("{label} · {}", section.lines.len());
         }
         let title = text(label).size(SMALL).font(bold()).color(MUTED);
-        table = table.push(heading(title.into(), Color::WHITE));
+        table = table.push(heading(title.into(), TEXT));
     }
     table
 }
@@ -354,16 +358,19 @@ fn headings<'a>(
 fn progress<'a>(done: u32, total: u32) -> El<'a> {
     const WIDE: f32 = 90.0;
     let part = |width: f32, ink: Color| {
-        container(Space::new().width(width).height(6)).style(panel(ink, ink, 3.0))
+        container(Space::new().width(width).height(6)).style(panel(ink, ink, radius::ROUND))
     };
     let lit = WIDE * (done.min(total) as f32 / total.max(1) as f32);
     row![
-        stack![part(WIDE, VIOLET.scale_alpha(0.22)), part(lit, VIOLET)],
+        stack![
+            part(WIDE, VIOLET.scale_alpha(alpha::FILL)),
+            part(lit, VIOLET)
+        ],
         text(format!("{done} of {total} done"))
-            .size(12)
+            .size(text_size::CAPTION)
             .color(MUTED),
     ]
-    .spacing(8)
+    .spacing(sp::S8)
     .align_y(Center)
     .into()
 }
@@ -434,15 +441,19 @@ fn card_button<'a>(project: &'a Project, card: &'a Card) -> El<'a> {
         None => column,
     };
     button(text(label).size(SMALL).font(bold()).color(color))
-        .padding([3, 9])
+        .padding(sp::BUTTON_SM)
         .style(move |_, status| {
             let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
             iced::widget::button::Style {
-                background: Some(color.scale_alpha(if lit { 0.28 } else { 0.13 }).into()),
+                background: Some(
+                    color
+                        .scale_alpha(if lit { alpha::FILL } else { alpha::TINT })
+                        .into(),
+                ),
                 border: iced::Border {
-                    color: color.scale_alpha(0.5),
-                    width: 1.0,
-                    radius: 20.0.into(),
+                    color: color.scale_alpha(alpha::STRONG),
+                    width: sp::HAIR,
+                    radius: radius::ROUND.into(),
                 },
                 ..Default::default()
             }
@@ -453,9 +464,9 @@ fn card_button<'a>(project: &'a Project, card: &'a Card) -> El<'a> {
 
 fn state_icon<'a>(issue: &Issue) -> El<'a> {
     if issue.open {
-        icon(Icon::Alert, 15.0, GREEN)
+        icon(Icon::Alert, icon_size::MD, GREEN)
     } else {
-        icon(Icon::CheckCircle, 15.0, VIOLET)
+        icon(Icon::CheckCircle, icon_size::MD, VIOLET)
     }
 }
 
@@ -477,8 +488,8 @@ fn issue_line<'a>(
         } else {
             Icon::ChevronRight
         };
-        button(icon(arrow, 13.0, TEXT))
-            .padding([3, 4])
+        button(icon(arrow, icon_size::SM, TEXT))
+            .padding([sp::S4, sp::S4])
             .style(nav(false))
             .on_press(send(Msg::Fold(key.0.clone(), key.1)))
             .into()
@@ -487,10 +498,12 @@ fn issue_line<'a>(
     };
     let mut title = row![
         state_icon(issue),
-        text(&issue.title).size(13).color(TEXT),
-        text(format!("#{}", issue.number)).size(13).color(MUTED),
+        text(&issue.title).size(text_size::LABEL).color(TEXT),
+        text(format!("#{}", issue.number))
+            .size(text_size::LABEL)
+            .color(MUTED),
     ]
-    .spacing(8)
+    .spacing(sp::S8)
     .align_y(Center);
     // Outside the tree by parent, a line does not say which repo it is from.
     if many && group != Group::Parent {
@@ -499,7 +512,7 @@ fn issue_line<'a>(
     let selected = app.plan_view.selected.as_ref() == Some(&key);
     let open = button(title)
         .width(Fill)
-        .padding([4, 6])
+        .padding([sp::S4, sp::S6])
         .style(nav(selected))
         .on_press(send(Msg::Show(key.0, key.1)));
     let mut tags = tags(project, line.repo, issue);
@@ -512,18 +525,24 @@ fn issue_line<'a>(
     let indent = line.depth as f32 * 22.0;
     let mut cell = column![
         row![Space::new().width(indent), fold, open]
-            .spacing(4)
+            .spacing(sp::S4)
             .align_y(Center)
     ]
-    .spacing(2);
+    .spacing(sp::S2);
     if !tags.is_empty() {
         // Under the title, so nothing is cut off when the window is narrow.
         cell = cell.push(row![
             Space::new().width(indent + 51.0),
-            Row::with_children(tags).spacing(6).align_y(Center).wrap(),
+            Row::with_children(tags)
+                .spacing(sp::S6)
+                .align_y(Center)
+                .wrap(),
         ]);
     }
-    container(cell).width(Fill).padding([6, 10]).into()
+    container(cell)
+        .width(Fill)
+        .padding([sp::S6, sp::S10])
+        .into()
 }
 
 /// The text and comments of the picked issue.
@@ -540,33 +559,35 @@ fn side_panel<'a>(app: &'a App, project: &'a Project) -> Option<El<'a>> {
     let mut body = column![
         row![
             state_icon(issue),
-            text(format!("#{}", issue.number)).size(13).color(MUTED),
+            text(format!("#{}", issue.number))
+                .size(text_size::LABEL)
+                .color(MUTED),
             space::horizontal(),
             icon_button(Icon::Close, send(Msg::Hide)),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center),
-        text(&issue.title).size(17).font(bold()),
+        text(&issue.title).size(text_size::SUBHEAD).font(bold()),
     ]
-    .spacing(10);
+    .spacing(sp::S10);
     let tags = tags(project, repo, issue);
     if !tags.is_empty() {
-        body = body.push(Row::with_children(tags).spacing(6).wrap());
+        body = body.push(Row::with_children(tags).spacing(sp::S6).wrap());
     }
     let card = card_of(project, repo, issue);
     let on_github = (!issue.url.is_empty()).then(|| {
         button(labeled(Icon::Open, "Open on GitHub", MUTED))
-            .padding([5, 10])
+            .padding(sp::BUTTON_SM)
             .style(nav(false))
             .on_press(Message::Open(issue.url.clone()))
     });
     body = body.push(
         row![card.map(|card| card_button(project, card)), on_github]
-            .spacing(8)
+            .spacing(sp::S8)
             .align_y(Center),
     );
     body = body.push(hline());
-    let note = |words: String, color: Color| text(words).size(13).color(color);
+    let note = |words: String, color: Color| text(words).size(text_size::LABEL).color(color);
     if let Some(error) = talk.and_then(|talk| talk.error.as_ref()) {
         let first = error.lines().next().unwrap_or_default();
         body = body.push(note(format!("GitHub could not be read. ({first})"), ORANGE));
@@ -587,11 +608,11 @@ fn side_panel<'a>(app: &'a App, project: &'a Project) -> Option<El<'a>> {
                 body = body.push(
                     container(
                         column![text(who).size(SMALL).font(bold()).color(MUTED), rich(said)]
-                            .spacing(6),
+                            .spacing(sp::S6),
                     )
                     .width(Fill)
-                    .padding(12)
-                    .style(panel(CARD, LINE, 10.0)),
+                    .padding(sp::S12)
+                    .style(panel(CARD, LINE, radius::LG)),
                 );
             }
         }
