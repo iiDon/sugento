@@ -6147,7 +6147,39 @@ const CATALOG: [(&str, Provider, &[Offer]); 3] = [
     (
         "codex",
         Provider::Codex,
-        &[offer("codex", "The model your Codex is set to", 0, 0)],
+        // Visible GPT entries from `codex debug models` (codex-cli 0.172.0).
+        &[
+            offer("codex", "The model your Codex is set to", 0, 0),
+            offer("codex:gpt-6.3-astra", "Most capable model", 0, 0),
+            offer(
+                "codex:gpt-6.2-astra",
+                "Complex coding and professional work",
+                0,
+                0,
+            ),
+            offer("codex:gpt-6.2-sol", "Fast coding and everyday work", 0, 0),
+            offer("codex:gpt-6.1-terra", "Visual tasks and computer use", 0, 0),
+            offer("codex:gpt-6.1-sol", "Coding and everyday work", 0, 0),
+            offer(
+                "codex:gpt-6-astra",
+                "Complex coding and professional work",
+                0,
+                0,
+            ),
+            offer("codex:gpt-6-sol", "Legacy model for everyday work", 0, 0),
+            offer(
+                "codex:gpt-6-luna",
+                "Fast and affordable for simpler tasks",
+                0,
+                0,
+            ),
+            offer(
+                "codex:gpt-5.6-luna",
+                "Fast legacy model for simpler tasks",
+                0,
+                0,
+            ),
+        ],
     ),
     (
         "gemini",
@@ -6158,6 +6190,15 @@ const CATALOG: [(&str, Provider, &[Offer]); 3] = [
         ],
     ),
 ];
+
+#[cfg(test)]
+pub(crate) fn codex_specs() -> Vec<&'static str> {
+    let (_, _, offers) = CATALOG
+        .iter()
+        .find(|(_, provider, _)| *provider == Provider::Codex)
+        .unwrap();
+    offers.iter().map(|offer| offer.spec).collect()
+}
 
 /// Three small dots, `filled` of them lit.
 fn rating<'a>(label: &'a str, filled: usize) -> El<'a> {
