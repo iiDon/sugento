@@ -425,6 +425,46 @@ fn the_lead_is_told_to_pick_the_model_by_task_size() {
 }
 
 #[test]
+fn lead_popup_picks_the_next_turns_model_and_effort() {
+    let mut app = demo_app();
+    for tool in &mut app.tools {
+        tool.state = ToolState::Ready("test".to_owned());
+    }
+    let id = app.state.projects[0].lead_of(0).unwrap().id;
+    let _ = app.update(Message::OpenAgent(id));
+    app.agent_popup = Some((id, std::time::Instant::now() - crate::POPUP));
+    interact(&mut app, |screen| click_nth(screen, "Opus 5.5", 0));
+    interact(&mut app, |screen| {
+        screen.click("High").expect("effort chip");
+    });
+    if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+        Keys::new(app.view()).save(&dir, "lead-model");
+    }
+    assert_eq!(app.state.projects[0].chief_spec.label(), "claude:fable");
+    let _ = app.update(Message::QuickChief("codex".to_owned()));
+    let project = &mut app.state.projects[0];
+    assert_eq!(project.lead_of(1).unwrap().spec.label(), "codex");
+    let lead = project.agent_mut(id).unwrap();
+    lead.busy = false;
+    lead.ready = true;
+    lead.inbox.push_back("Plan the change".to_owned());
+    let _ = app.pump(0, None);
+    assert_eq!(
+        app.turns[&(0, id)].requested_spec.label(),
+        "claude:opus@high"
+    );
+
+    interact(&mut app, |screen| {
+        screen.click("Same as the orchestrator").expect("inherit");
+    });
+    give_session(&mut app, id, "late-claude-session");
+    let lead = app.state.projects[0].agent(id).unwrap();
+    assert!(lead.session.is_none());
+    assert!(!lead.lead_override);
+    assert_eq!(lead.spec.label(), "codex");
+}
+
+#[test]
 fn a_model_and_an_effort_are_picked_in_the_team_page() {
     let mut app = demo_app();
     // The tools are looked for on this computer's PATH: treat all as ready,
