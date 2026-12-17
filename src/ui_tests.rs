@@ -7214,6 +7214,9 @@ fn popup_detail_rows_follow_tab_order_and_branch_copy_does_not_open_a_link() {
 fn strip_app() -> App {
     let mut app = demo_app();
     app.state.chat = 900.0;
+    // The strip must fit the displayed chat even with a wide saved preference.
+    let _ = app.update(Message::Resized(iced::Size::new(1600.0, 1000.0)));
+    assert!(app.pane_width(crate::Side::Right) < app.state.chat);
     let project = &mut app.state.projects[0];
     for agent in &mut project.agents {
         agent.busy = false;

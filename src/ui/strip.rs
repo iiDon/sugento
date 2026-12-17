@@ -216,7 +216,11 @@ pub fn view<'a>(app: &'a App, project: &'a Project, agent: &'a Agent) -> El<'a> 
         return column![].into();
     }
     let live = app.live();
-    let room = app.state.chat - 2.0 * sp::S14 - 2.0 * sp::S8 - icon_size::SM - 2.0 * sp::S8;
+    let room = app.pane_width(crate::Side::Right)
+        - 2.0 * sp::S14
+        - 2.0 * sp::S8
+        - icon_size::SM
+        - 2.0 * sp::S8;
     let chars = (room / CHAR_W).max(16.0) as usize;
     let shown = if watch.open { lines.len() } else { ROWS };
     let list = Column::with_children(lines.iter().take(shown).map(|line| {
