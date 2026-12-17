@@ -11,8 +11,24 @@
 //! line, the environment, the saved state or the log. Who is calling comes
 //! from the token alone. Every call is checked again by the app when it is
 //! carried out, so a call that waits while the user presses Stop is refused.
+//!
+//! Which turn a call belongs to (#350, #363). A turn on the usual runner
+//! (Claude Code with `--mcp-config`, Codex with its `-p` profile) gets a token
+//! of its own, revoked when the turn ends; a turn that falls back from a live
+//! process gets a new one too. So a late call of such a turn carries its own
+//! token and is refused with a plain answer however late it connects, even
+//! after a flood. A live process (Claude Code's open session, `codex
+//! app-server`) is given its server once, when it starts, and neither CLI can
+//! take a new header per turn: its one token is bound to each turn in turn.
+//! There a call is tied to its turn by when its connection was taken in,
+//! marked in the door's queue at every change. The gap left: a connect of an
+//! interrupted turn that never got into the queue (the kernel refused it) and
+//! is retried by the client after the next turn was bound counts as that
+//! turn's. The next turn is bound only after the interrupted one has ended
+//! (`Live::settled`), which makes that need a flood and a client that keeps
+//! retrying a call it was told to drop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
@@ -142,16 +158,14 @@ type Drain = Arc<Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>;
 struct Marks {
     pending: Mutex<HashMap<std::net::SocketAddr, (u64, std::net::TcpStream)>>,
     accepted: AtomicU64,
-    /// The latest change that could not be marked in the queue.
-    unmarked: AtomicU64,
+    /// The latest change whose mark went into the queue.
+    marked: AtomicU64,
+    /// The server stopped: a mark still owed is given up.
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 /// Writes a mark into the queue of the door at `address`, trying again until
-/// `limit`. If the door stays full, the change is still written down: the
-/// accept thread then stamps every connection it takes in from now on with
-/// the new count, so the calls of the turn that starts are not refused (the
-/// ones already waiting are then counted as new: the limit of a full door).
-/// Returns whether the mark went into the queue.
+/// `limit`. Returns whether the mark went into the queue.
 fn write_mark(marks: &Marks, address: std::net::SocketAddr, count: u64, limit: Duration) -> bool {
     let until = std::time::Instant::now() + limit;
     loop {
@@ -161,15 +175,30 @@ fn write_mark(marks: &Marks, address: std::net::SocketAddr, count: u64, limit: D
         {
             if let Ok(local) = client.local_addr() {
                 pending.insert(local, (count, client));
+                marks.marked.fetch_max(count, Ordering::SeqCst);
             }
             return true;
         }
         drop(pending);
         if std::time::Instant::now() >= until {
-            marks.unmarked.fetch_max(count, Ordering::SeqCst);
             return false;
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A mark the full door refused, written once there is room. Until then the
+/// accept thread stamps what it takes in with the count before the change, so
+/// a late call of the earlier turn is refused, never carried out; a call of
+/// the new turn that comes in a flood is refused too, with a plain answer it
+/// can try again (#363). Ends early once a later change was marked: that mark
+/// stands for this one too.
+fn mark_later(marks: &Marks, address: std::net::SocketAddr, count: u64) {
+    while !marks.stopped.load(Ordering::SeqCst) && marks.marked.load(Ordering::SeqCst) < count {
+        if write_mark(marks, address, count, DRAIN_LIMIT) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -188,6 +217,20 @@ fn changed(drain: &Drain) -> u64 {
 /// the tool has asked for our tools with it, and the count of its last change.
 type Tokens = Arc<Mutex<HashMap<Secret, (Owner, Role, bool, u64)>>>;
 
+/// The fingerprints of the latest revoked tokens, so a late call with one is
+/// told plainly that its turn is over (#363). Only a fingerprint is kept.
+type Retired = Arc<Mutex<VecDeque<[u8; 32]>>>;
+
+/// How many revoked tokens are remembered.
+const RETIRED: usize = 1024;
+
+fn fingerprint(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+/// The answer to a call that came too late for its turn.
+const OVER: &str = "This turn is over, so nothing was done.";
+
 fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<Secret, (Owner, Role, bool, u64)>> {
     tokens.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -198,6 +241,7 @@ pub struct Pass {
     attach: Attach,
     tokens: Tokens,
     drain: Drain,
+    retired: Retired,
 }
 
 impl Pass {
@@ -249,7 +293,15 @@ impl Pass {
 impl Drop for Pass {
     fn drop(&mut self) {
         // Revoked first: the file is of no use from here on.
-        lock(&self.tokens).remove(&self.attach.token);
+        let mut tokens = lock(&self.tokens);
+        if tokens.remove(&self.attach.token).is_some() {
+            let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+            if retired.len() >= RETIRED {
+                retired.pop_front();
+            }
+            retired.push_back(fingerprint(&self.attach.token.0));
+        }
+        drop(tokens);
         let _ = std::fs::remove_file(&self.attach.config);
         if let Some(project) = &self.attach.project {
             let _ = std::fs::remove_file(project);
@@ -265,6 +317,7 @@ pub struct Server {
     tokens: Tokens,
     drain: Drain,
     marks: Arc<Marks>,
+    retired: Retired,
     /// Where Codex keeps its config; see `use_codex_home`.
     codex_home: Option<PathBuf>,
 }
@@ -294,6 +347,7 @@ impl Server {
             tokens: Tokens::default(),
             drain: Drain::default(),
             marks: Arc::default(),
+            retired: Retired::default(),
             codex_home: None,
         };
         Ok((server, listener))
@@ -308,6 +362,7 @@ impl Server {
             tokens: self.tokens.clone(),
             drain: self.drain.clone(),
             marks: self.marks.clone(),
+            retired: self.retired.clone(),
         };
         iced::stream::channel(32, async move |calls| accept(listener, door, calls).await)
     }
@@ -398,6 +453,7 @@ impl Server {
             },
             tokens: self.tokens.clone(),
             drain: self.drain.clone(),
+            retired: self.retired.clone(),
         };
         file.write_all(text.as_bytes())?;
         let mut tokens = lock(&self.tokens);
@@ -1108,15 +1164,17 @@ struct Door {
     tokens: Tokens,
     drain: Drain,
     marks: Arc<Marks>,
+    retired: Retired,
 }
 
-/// Stops the accept thread when the server's stream is dropped: the flag is
-/// set and the blocked `accept` is woken by a connection to its own port.
-struct Stop(Arc<std::sync::atomic::AtomicBool>, u16);
+/// Stops the accept thread (and a mark still owed) when the server's stream
+/// is dropped: the flag is set and the blocked `accept` is woken by a
+/// connection to its own port.
+struct Stop(Arc<Marks>, u16);
 
 impl Drop for Stop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stopped.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect_timeout(
             &(Ipv4Addr::LOCALHOST, self.1).into(),
             Duration::from_millis(100),
@@ -1161,10 +1219,21 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
         let (marks, folder) = (door.marks.clone(), door.folder.clone());
         let address: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, door.port).into();
         move |count: u64| {
-            if !write_mark(&marks, address, count, DRAIN_LIMIT) {
+            if write_mark(&marks, address, count, DRAIN_LIMIT) {
+                return;
+            }
+            log(
+                &folder,
+                "the door was full: calls are refused until the change is marked",
+            );
+            let marks = marks.clone();
+            let later = std::thread::Builder::new()
+                .name("mcp-mark".to_owned())
+                .spawn(move || mark_later(&marks, address, count));
+            if later.is_err() {
                 log(
                     &folder,
-                    "the door was full: a change was marked without its queue",
+                    "the change could not be marked: calls stay refused",
                 );
             }
         }
@@ -1172,15 +1241,14 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
     *door.drain.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(mark));
     // A thread of its own takes the connections in, so a busy app (or a
     // handler that is slow) cannot let the kernel's backlog fill (#363).
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _stop = Stop(stop.clone(), door.port);
+    let _stop = Stop(door.marks.clone(), door.port);
     let thread = {
         let (marks, calls) = (door.marks.clone(), calls.clone());
         let mut seen = EPOCH.load(Ordering::SeqCst);
         move || {
             loop {
                 let accepted = listener.accept();
-                if stop.load(Ordering::SeqCst) {
+                if marks.stopped.load(Ordering::SeqCst) {
                     return;
                 }
                 let Ok((stream, peer)) = accepted else {
@@ -1190,12 +1258,12 @@ async fn accept(listener: TcpListener, door: Door, calls: mpsc::Sender<Call>) {
                 marks.accepted.fetch_add(1, Ordering::SeqCst);
                 let mut pending = marks.pending.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some((count, _client)) = pending.remove(&peer) {
-                    // A mark: what comes after it is of the new count.
-                    seen = count;
+                    // A mark: what comes after it is of the new count. A mark
+                    // the full door took late may come after a later one.
+                    seen = seen.max(count);
                     continue;
                 }
                 drop(pending);
-                seen = seen.max(marks.unmarked.load(Ordering::SeqCst));
                 start(stream, calls.clone(), seen);
             }
         }
@@ -1353,6 +1421,10 @@ async fn answer(
         .map(|token| Secret(token.to_owned()))
         .filter(|token| lock(&door.tokens).contains_key(token));
     let Some(token) = token else {
+        if let Some(reply) = too_late(request, door) {
+            log(&door.folder, "refused: a call with an ended turn's token");
+            return (200, Some(reply));
+        }
         log(&door.folder, "refused: no valid token");
         return (401, None);
     };
@@ -1399,6 +1471,30 @@ async fn answer(
         Err((code, why)) => failure(id, code, &why),
     };
     (200, Some(reply))
+}
+
+/// The plain answer to a tool call with the token of a turn that ended
+/// (#363); `None` for anything else, which is refused as unknown.
+fn too_late(request: &Request, door: &Door) -> Option<Value> {
+    let token = request
+        .headers
+        .get("authorization")?
+        .strip_prefix("Bearer ")?;
+    if request.method != "POST" {
+        return None;
+    }
+    let print = fingerprint(token);
+    let retired = door.retired.lock().unwrap_or_else(PoisonError::into_inner);
+    if !retired.contains(&print) {
+        return None;
+    }
+    drop(retired);
+    let message = serde_json::from_slice::<Value>(&request.body).ok()?;
+    if message["method"].as_str() != Some("tools/call") {
+        return None;
+    }
+    let id = message.get("id")?.clone();
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": outcome(Err(OVER.to_owned()))}))
 }
 
 /// The tools a role is shown: only those it may call, and only the
@@ -1453,8 +1549,7 @@ async fn call(
         .filter(|(.., changed)| *changed <= seen)
         .map(|(owner, ..)| *owner);
     let Some(stamp) = stamp.filter(|owner| owner.turn != IDLE) else {
-        let why = "This turn is over, so nothing was done.".to_owned();
-        return Ok(outcome(Err(why)));
+        return Ok(outcome(Err(OVER.to_owned())));
     };
     let name = params["name"].as_str().unwrap_or_default();
     let Some(tool) = Tool::named(name) else {
@@ -1522,7 +1617,7 @@ impl crate::App {
     /// the request came in.
     fn carry_out(&mut self, call: &Call) -> (String, Result<String, String>, Task<crate::Message>) {
         let refuse = |who: &str, why: &str| (who.to_owned(), Err(why.to_owned()), Task::none());
-        let over = || refuse("?", "This turn is over, so nothing was done.");
+        let over = || refuse("?", OVER);
         let owner = self.mcp.as_ref().and_then(|s| s.owner(&call.token));
         let Some(owner) = owner else {
             return over();

@@ -179,9 +179,16 @@ fn the_server_speaks_mcp_to_a_known_token_only() {
     drop(pass);
     assert_eq!(post(port, &token, &list).0, 401);
     assert!(!config.exists());
+    // A late call with the revoked token is told plainly, not asked to log in.
+    let (status, reply) = post(port, &token, &rpc("tools/call", json!({"name": "whoami"})));
+    assert_eq!(status, 200);
+    assert_eq!(reply["id"], 7);
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(reply["result"]["content"][0]["text"], OVER);
 
     let log = std::fs::read_to_string(folder.join("calls.log")).unwrap();
     assert!(log.contains("refused: no valid token"));
+    assert!(log.contains("refused: a call with an ended turn's token"));
     assert!(!log.contains(&token));
     let _ = std::fs::remove_dir_all(folder);
 }
@@ -2367,23 +2374,140 @@ fn a_connection_taken_in_just_before_a_bind_is_not_stamped_after_it() {
 }
 
 #[test]
-fn a_change_the_full_door_refuses_to_mark_is_still_written_down() {
-    // A port nobody listens on refuses every mark, like a full door. The
-    // socket stays bound (never listening) for the whole test, so no other
-    // test can get the port.
+fn a_change_the_full_door_refuses_to_mark_is_marked_once_there_is_room() {
+    // A port bound but not listening refuses every mark, like a full door.
+    // The socket stays bound for the whole test, so no other test gets the
+    // port; it starts to listen when the door has room again.
     let holder = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     holder
         .bind(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
         .unwrap();
-    let closed = holder.local_addr().unwrap().as_socket().unwrap();
-    let marks = Marks::default();
+    let address = holder.local_addr().unwrap().as_socket().unwrap();
+    let marks = Arc::new(Marks::default());
     let began = std::time::Instant::now();
-    assert!(!write_mark(&marks, closed, 42, Duration::from_millis(30)));
+    assert!(!write_mark(&marks, address, 42, Duration::from_millis(30)));
     assert!(began.elapsed() < Duration::from_secs(60));
-    assert_eq!(marks.unmarked.load(Ordering::SeqCst), 42);
-    // A later, smaller count never lowers it.
-    assert!(!write_mark(&marks, closed, 7, Duration::from_millis(30)));
-    assert_eq!(marks.unmarked.load(Ordering::SeqCst), 42);
+    // Nothing counts as marked: until the mark is in, what the door takes in
+    // keeps the count before the change, so an old call is refused.
+    assert_eq!(marks.marked.load(Ordering::SeqCst), 0);
     assert!(marks.pending.lock().unwrap().is_empty());
+    let later = {
+        let marks = marks.clone();
+        std::thread::spawn(move || mark_later(&marks, address, 42))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(marks.pending.lock().unwrap().is_empty());
+    // Room again: the owed mark goes in.
+    holder.listen(8).unwrap();
+    later.join().unwrap();
+    assert_eq!(marks.marked.load(Ordering::SeqCst), 42);
+    let pending = marks.pending.lock().unwrap();
+    assert_eq!(
+        pending
+            .values()
+            .map(|(count, _)| *count)
+            .collect::<Vec<_>>(),
+        [42]
+    );
+    drop(pending);
+    // A mark owed for an earlier change is not written once a later one is.
+    let began = std::time::Instant::now();
+    mark_later(&marks, address, 7);
+    assert!(began.elapsed() < Duration::from_secs(60));
+    assert_eq!(marks.pending.lock().unwrap().len(), 1);
+    // A stopped server gives an owed mark up.
+    let closed = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    closed
+        .bind(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+        .unwrap();
+    let closed = closed.local_addr().unwrap().as_socket().unwrap();
+    marks.stopped.store(true, Ordering::SeqCst);
+    mark_later(&marks, closed, 99);
+    assert_eq!(marks.marked.load(Ordering::SeqCst), 42);
     drop(holder);
+}
+
+#[test]
+fn a_late_call_of_an_ended_turn_is_refused_after_a_flood_beyond_the_backlog() {
+    let folder = folder("retired");
+    let (server, listener) = Server::bind(folder.clone()).unwrap();
+    let port = server.port;
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let stream = server.serve(listener);
+    // The handler blocks the runtime's thread: only the accept thread of its
+    // own takes connections in.
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stream.for_each(async |call| {
+                let _ = entered_tx.send(());
+                let _ = released.recv();
+                if let Some(reply) = call.take_reply() {
+                    let _ = reply.send(Ok(call.tool.name().to_owned()));
+                }
+            }));
+    });
+    let role = Role::Lead { repo: 0 };
+    let first = server.pass(owner(1), role.clone()).unwrap();
+    let old = token_in(&first.attach().config);
+    let call = rpc("tools/call", json!({"name": "whoami", "arguments": {}}));
+    let held = {
+        let (old, call) = (old.clone(), call.clone());
+        std::thread::spawn(move || post(port, &old, &call))
+    };
+    entered.recv().unwrap();
+    // Turn 1's late calls: far more connections than any backlog holds.
+    let with = |token: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Length: {}\r\n\r\n{call}",
+            call.len()
+        )
+    };
+    let flood: Vec<Client> = (0..1500)
+        .filter_map(|_| {
+            let mut client = Client::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
+            client.write_all(with(&old).as_bytes()).ok()?;
+            Some(client)
+        })
+        .collect();
+    // Turn 1 ends and turn 2 starts with a token of its own.
+    drop(first);
+    let second = server.pass(owner(2), role).unwrap();
+    let new = token_in(&second.attach().config);
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    held.join().unwrap();
+    // Every call of the flood was refused or dropped; none was carried out.
+    let mut refused = 0;
+    for mut client in flood {
+        let mut reply = String::new();
+        let _ = client.read_to_string(&mut reply);
+        if let Some((_, body)) = reply.split_once("\r\n\r\n") {
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["result"]["isError"], true, "{body}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+    // A call of turn 1 that never got into the full backlog and is tried
+    // again now: taken in long after the change, it still carries turn 1's
+    // token, so it is refused with a plain answer.
+    let mut late = Client::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    late.write_all(with(&old).as_bytes()).unwrap();
+    let mut reply = String::new();
+    late.read_to_string(&mut reply).unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    assert_eq!(body["result"]["content"][0]["text"], OVER);
+    // Turn 2's own call works.
+    let (_, reply) = post(port, &new, &call);
+    assert_eq!(reply["result"]["content"][0]["text"], "whoami");
+    drop(second);
+    let _ = std::fs::remove_dir_all(folder);
 }

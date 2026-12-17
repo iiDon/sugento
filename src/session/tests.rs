@@ -1005,6 +1005,59 @@ fn after_a_cut_with_no_answer_the_fallback_turn_gets_a_new_token() {
 }
 
 #[test]
+fn a_fallback_from_a_busy_process_gets_a_new_token_and_revokes_the_old_one() {
+    use token::{fixture, owner, role};
+    runtime().block_on(async {
+        let f = fixture("busy-fresh", 0);
+        // Turn 1 is held, so turn 2 finds the process busy and falls back
+        // while the process still has its token (#363).
+        f.live.send("slow", true, Some((owner(1), role()))).unwrap();
+        let server = f.server.clone();
+        f.live.set_fresh(
+            Box::new(move || server.pass(owner(2), role()).ok()),
+            "block".into(),
+        );
+        let seen = Arc::new(Mutex::new(None));
+        let (slot, server) = (seen.clone(), f.server.clone());
+        let events: Vec<RunEvent> = tokio::time::timeout(
+            Duration::from_secs(120),
+            turn_with(
+                f.live.clone(),
+                TurnRequest {
+                    mcp: Some(f.attach.clone()),
+                    ..request("the new message")
+                },
+                true,
+                Some((owner(2), role())),
+                Tree::default(),
+                Vec::new(),
+                move |request, _| {
+                    let bound = request
+                        .mcp
+                        .as_ref()
+                        .and_then(|attach| server.owner(&attach.token));
+                    *slot.lock().unwrap() = request.mcp.clone().zip(bound);
+                    Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
+                },
+            )
+            .collect(),
+        )
+        .await
+        .expect("the next turn hung");
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { error: None })
+        ));
+        let (attach, bound) = seen.lock().unwrap().clone().expect("the turn had no tools");
+        // Turn 2 has a token no process held, bound to turn 2; the process's
+        // is revoked, so a late call of turn 1 cannot count for turn 2.
+        assert_ne!(attach.token, f.attach.token);
+        assert_eq!(bound, owner(2));
+        assert!(f.server.owner(&f.attach.token).is_none());
+    });
+}
+
+#[test]
 fn a_fallback_without_a_fresh_token_uses_the_block_prompt() {
     use token::{fixture, owner, role};
     runtime().block_on(async {
