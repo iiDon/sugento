@@ -1274,13 +1274,41 @@ impl Project {
 
     /// Like `deliver`, for mail that answers an earlier one.
     pub fn deliver_reply(&mut self, to: AgentId, from: &str, text: &str, reply_to: Option<MailId>) {
-        self.deliver_as(to, from, text, reply_to, true);
+        self.deliver_as(to, from, text, reply_to, Slot::Back);
     }
 
     /// Like `deliver_reply`, for news that needs no turn: it shows in the
     /// agent's chat and is read with its next turn, but starts none.
     pub fn deliver_quiet(&mut self, to: AgentId, from: &str, text: &str, reply_to: Option<MailId>) {
-        self.deliver_as(to, from, text, reply_to, false);
+        self.deliver_as(to, from, text, reply_to, Slot::Notes);
+    }
+
+    /// Like `deliver_reply`, for a worker's question to a lead: it goes
+    /// ahead of the other waiting mail (behind the user's messages and
+    /// earlier questions), so the lead reads it first when its step ends,
+    /// even when that step could not be cut.
+    pub fn deliver_question(
+        &mut self,
+        to: AgentId,
+        from: &str,
+        text: &str,
+        reply_to: Option<MailId>,
+    ) {
+        let at = self.agent(to).map_or(0, |agent| {
+            crate::route::question_slot(&agent.inbox, |line| {
+                line.starts_with("[from user]") || self.worker_asks(line)
+            })
+        });
+        self.deliver_as(to, from, text, reply_to, Slot::At(at));
+    }
+
+    /// Is this inbox line a question from one of this project's workers?
+    pub fn worker_asks(&self, line: &str) -> bool {
+        crate::route::asks(line, |name| {
+            self.agents
+                .iter()
+                .any(|a| a.name == name && matches!(a.role, Role::Worker { .. }))
+        })
     }
 
     fn deliver_as(
@@ -1289,15 +1317,15 @@ impl Project {
         from: &str,
         text: &str,
         reply_to: Option<MailId>,
-        wake: bool,
+        slot: Slot,
     ) {
         let id = self.new_mail();
         if let Some(agent) = self.agent_mut(to) {
             let line = format!("[from {from}] {text}");
-            if wake {
-                agent.inbox.push_back(line);
-            } else {
-                agent.notes.push(line);
+            match slot {
+                Slot::Back => agent.inbox.push_back(line),
+                Slot::At(at) => agent.inbox.insert(at.min(agent.inbox.len()), line),
+                Slot::Notes => agent.notes.push(line),
             }
             agent.push(sender(from), text);
             if let Some(entry) = agent.transcript.last_mut() {
@@ -1568,6 +1596,16 @@ impl Default for State {
             live_flip_said: false,
         }
     }
+}
+
+/// Where delivered mail is kept.
+enum Slot {
+    /// The end of the inbox: it starts a turn when the agent is free.
+    Back,
+    /// This place in the inbox, for mail that is read before older mail.
+    At(usize),
+    /// The notes: read with the next turn, but starts none.
+    Notes,
 }
 
 /// Seconds a finished card may wait for its pull request to show up.
