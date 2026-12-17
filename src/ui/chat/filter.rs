@@ -2,8 +2,9 @@
 //! time: All, With me, With <agent>.
 
 use crate::focus::button;
+use crate::style::{sp, text_size};
+use iced::Fill;
 use iced::widget::{Row as Line, container, text};
-use iced::{Fill, Padding};
 
 use super::Event;
 use super::message::name;
@@ -83,19 +84,14 @@ pub fn chips<'a>(partners: &[&str], on: &Filter) -> Option<El<'a>> {
         (Filter::With(address.to_owned()), label)
     });
     let chips = all.into_iter().chain(with).map(|(filter, label)| {
-        button(text(label).size(12))
-            .padding([4, 10])
+        button(text(label).size(text_size::CAPTION))
+            .padding(sp::S4)
             .style(nav(filter == *on))
             .on_press(Message::Chat(Event::Filter(filter)))
             .into()
     });
-    let line = Line::with_children(chips).spacing(6).wrap();
-    Some(
-        container(line)
-            .width(Fill)
-            .padding(Padding::new(8.0).left(14).right(14))
-            .into(),
-    )
+    let line = Line::with_children(chips).spacing(sp::S4).wrap();
+    Some(container(line).width(Fill).padding([sp::S6, sp::S8]).into())
 }
 
 #[cfg(test)]

@@ -20,14 +20,14 @@ use crate::icons::{Icon, icon};
 use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Who};
 use crate::question;
 use crate::status::State as Status;
-use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid};
+use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid, sp};
 use crate::ui::{
     El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing, update_card,
 };
 use crate::{App, Message};
 
 /// The room between two things in the chat.
-const GAP: f32 = 14.0;
+const GAP: f32 = sp::S10;
 /// The scrolling list, for moving it.
 const LIST: &str = "chat-rows";
 /// How long a message flashes after a click on its quote.
@@ -656,14 +656,15 @@ pub fn log<'a>(
 ) -> El<'a> {
     let view = &app.chat_rows;
     let list = List::new(app, project, agent);
-    let chips = filter::chips(&list.partners, &list.filter).unwrap_or_else(|| Space::new().into());
+    let chips =
+        filter::chips(&list.partners, &list.filter).map(|chips| column![chips, crate::ui::hline()]);
     let key_of = |at: usize| list.entry_key(at);
     let opened = |key: usize| app.steps_open.contains(&(agent.id, key));
     let heights = list.heights(view, agent.id);
     // What is under the messages scrolls too.
     let under = match view.height_of(agent.id, Key::Below) {
-        Some(height) if !below.is_empty() => height + GAP + PAD,
-        _ => PAD,
+        Some(height) if !below.is_empty() => height + GAP + sp::S12,
+        _ => sp::S12,
     };
     view.under.set(under);
     let mut shown = window::visible(&heights, GAP, view.from_end - under, view.height);
@@ -791,7 +792,7 @@ pub fn log<'a>(
     });
     let mut column = Column::new()
         .spacing(GAP)
-        .padding(PAD)
+        .padding([sp::S12, PAD])
         .extend(above)
         .extend(rows)
         .width(Fill);

@@ -30,7 +30,7 @@ use crate::style::{
     card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::style::{
-    CARD_HOVER, CLAUDE, CONTROL_H, SHADE, TEXT_2, icon_size, radius, semibold, sheet, soft,
+    CARD_HOVER, CLAUDE, CONTROL_H, INK, SHADE, TEXT_2, icon_size, radius, semibold, sheet, soft,
     soft_line, sp, text_size, wash,
 };
 use crate::table::{self, Align};
@@ -70,10 +70,10 @@ fn offset() -> i64 {
 
 /// Every pane starts with a bar of this height, so their lines meet.
 const BAR: f32 = 64.0;
-const PAD: f32 = 20.0;
-const GAP: f32 = 20.0;
+const PAD: f32 = sp::S20;
+const GAP: f32 = sp::S20;
 /// Width of the soft fade at an edge that hides more columns.
-const FADE: f32 = 36.0;
+const FADE: f32 = sp::S36;
 /// Width of the card popup and of an agent's popup, and how tall either
 /// may get.
 const CARD_POPUP_W: f32 = 580.0;
@@ -362,7 +362,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
     }
 
     let mut actions = row![
-        button(labeled(Icon::Chat, "Chat with it", Color::BLACK))
+        button(labeled(Icon::Chat, "Chat with it", INK))
             .padding(sp::BUTTON)
             .style(solid(VIOLET))
             .on_press(Message::ClosePopup)
@@ -427,7 +427,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
 // ---------------------------------------------------------------- pieces
 
 fn hline<'a>() -> El<'a> {
-    rule::horizontal(1).style(line).into()
+    rule::horizontal(sp::HAIR).style(line).into()
 }
 
 /// Says that a newer version is out, with one button to switch to it.
@@ -548,7 +548,7 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
         .spacing(sp::S6)
         .align_y(Center)
     ]
-    .spacing(sp::S10);
+    .spacing(sp::S8);
     let now = crate::model::now();
     for usage in &app.usage {
         let tint = if usage.tool == "Claude" { CLAUDE } else { TEXT };
@@ -579,10 +579,10 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
             };
             let lit = (full.round() as u16).max(1);
             let bar = row![
-                container(Space::new().height(5))
+                container(Space::new().height(sp::S4))
                     .width(Length::FillPortion(lit))
                     .style(panel(ink, ink, radius::ROUND)),
-                container(Space::new().height(5))
+                container(Space::new().height(sp::S4))
                     .width(Length::FillPortion((100 - lit.min(100)).max(1)))
                     .style(panel(LINE, LINE, radius::ROUND)),
             ]
@@ -599,19 +599,19 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
             list = list.push(
                 column![
                     row![
-                        text(&meter.label).size(SMALL).color(MUTED).width(Fill),
+                        text(&meter.label).size(SMALL).color(TEXT_2),
+                        space::horizontal(),
+                        text(left.map_or_else(String::new, |left| format!("resets in {left}")))
+                            .size(SMALL)
+                            .color(MUTED),
+                        space::horizontal(),
                         text(format!("{}%", full.round()))
                             .size(SMALL)
                             .font(bold())
                             .color(ink),
-                    ],
+                    ]
+                    .spacing(sp::S4),
                     bar,
-                    text(match left {
-                        Some(left) => format!("resets in {left}"),
-                        None => String::new(),
-                    })
-                    .size(SMALL)
-                    .color(MUTED),
                 ]
                 .spacing(sp::S4),
             );
@@ -631,7 +631,7 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
 /// The border of a side pane. Drag it to make the pane wider or narrower.
 fn grip<'a>(side: Side) -> El<'a> {
     mouse_area(
-        container(rule::vertical(1).style(line))
+        container(rule::vertical(sp::HAIR).style(line))
             .width(7)
             .height(Fill)
             .center_x(7),
@@ -642,11 +642,11 @@ fn grip<'a>(side: Side) -> El<'a> {
 }
 
 fn vline<'a>() -> El<'a> {
-    rule::vertical(1).style(line).into()
+    rule::vertical(sp::HAIR).style(line).into()
 }
 
 fn dot<'a>(color: Color) -> El<'a> {
-    container(Space::new().width(8).height(8))
+    container(Space::new().width(sp::S8).height(sp::S8))
         .style(panel(color, color, radius::ROUND))
         .into()
 }
@@ -661,7 +661,7 @@ fn tip<'a>(control: impl Into<El<'a>>, label: impl text::IntoFragment<'a>) -> El
             .style(panel(CARD, LINE, radius::MD)),
         iced::widget::tooltip::Position::Bottom,
     )
-    .gap(6)
+    .gap(sp::S6)
     .into()
 }
 
@@ -694,7 +694,7 @@ pub(crate) fn toolbar_style(on: bool, status: button::Status) -> button::Style {
             } else {
                 Color::TRANSPARENT
             },
-            width: 1.0,
+            width: sp::HAIR,
             radius: radius::MD.into(),
         },
         ..button::Style::default()
@@ -740,11 +740,11 @@ fn header_button<'a>(
         }
     };
     let face = if compact {
-        button(center(glyph(16.0))).width(32)
+        button(center(glyph(icon_size::MD))).width(CONTROL_H)
     } else {
         button(
             container(
-                row![glyph(15.0), text(label).size(text_size::LABEL)]
+                row![glyph(icon_size::MD), text(label).size(text_size::LABEL)]
                     .spacing(sp::S8)
                     .align_y(Center),
             )
@@ -753,7 +753,7 @@ fn header_button<'a>(
         )
     };
     tip(
-        face.height(32)
+        face.height(CONTROL_H)
             .padding(0)
             .style(move |_, status| toolbar_style(on, status))
             .on_press(message),
@@ -804,8 +804,6 @@ fn project_list(app: &App) -> El<'_> {
         .padding([0.0, sp::S6])
     ]
     .spacing(sp::S6);
-    // About how many characters fit beside the tile, the badge and the arrow.
-    let name_room = (((app.state.sidebar - 112.0) / 7.5) as usize).max(8);
     for (index, project) in app.state.projects.iter().enumerate() {
         let active = app.form.is_none() && app.state.current == Some(index);
         let waiting = status::needs_you_count(project, None);
@@ -830,37 +828,27 @@ fn project_list(app: &App) -> El<'_> {
                 tint.scale_alpha(0.4),
                 radius::MD,
             ));
-        // The badge and the arrow take room from the name.
-        let room = name_room
-            .saturating_sub(if waiting > 0 { 4 } else { 0 } + if many { 2 } else { 0 })
-            .max(6);
         let repos = project.repos.len();
-        let sub = cut_cells(
-            &format!(
-                "{repos} {} · {tasks} {}",
-                if repos == 1 { "repo" } else { "repos" },
-                if tasks == 1 { "task" } else { "tasks" }
-            ),
-            room + room / 2,
-        )
-        .into_owned();
+        let sub = format!(
+            "{repos} {} · {tasks} {}",
+            if repos == 1 { "repo" } else { "repos" },
+            if tasks == 1 { "task" } else { "tasks" }
+        );
         let mut item = row![
             tile,
             column![
-                text(cut_cells(&project.name, room).into_owned())
-                    .size(text_size::BODY)
-                    .font(bold())
-                    .wrapping(text::Wrapping::None),
-                text(sub)
-                    .size(SMALL)
-                    .color(MUTED)
-                    .wrapping(text::Wrapping::None),
+                fitted_line(
+                    project.name.clone(),
+                    text_size::BODY,
+                    bold(),
+                    if whole { TEXT } else { MUTED }
+                ),
+                fitted_line(sub, SMALL, iced::Font::DEFAULT, MUTED),
             ]
             .spacing(sp::S2)
-            .width(Fill)
-            .clip(true),
+            .width(Fill),
         ]
-        .spacing(sp::S10)
+        .spacing(sp::S6)
         .align_y(Center);
         if waiting > 0 {
             item = item.push(pill(waiting.to_string(), RED));
@@ -876,7 +864,7 @@ fn project_list(app: &App) -> El<'_> {
             item = if active {
                 item.push(
                     button(icon(arrow, icon_size::SM, TEXT))
-                        .padding([sp::S4, sp::S6])
+                        .padding(sp::S4)
                         .style(nav(false))
                         .on_press(Message::ToggleTree),
                 )
@@ -886,7 +874,7 @@ fn project_list(app: &App) -> El<'_> {
         }
         let head = button(item)
             .width(Fill)
-            .padding([sp::S8, sp::S8])
+            .padding(sp::S6)
             .style(nav(whole))
             .on_press(Message::SelectProject(index));
         let unfolded = app.tree * app.tree * (3.0 - 2.0 * app.tree);
@@ -895,6 +883,7 @@ fn project_list(app: &App) -> El<'_> {
             continue;
         }
         // The repos hang on a thin line under the project, like a tree.
+        const REPO_ROW: f32 = CONTROL_H + sp::S2;
         let mut branches = Column::new().spacing(sp::S2);
         for (place, repo) in project.repos.iter().enumerate() {
             let picked = app.focus == Some(place);
@@ -910,18 +899,21 @@ fn project_list(app: &App) -> El<'_> {
                 .map_or(MUTED, |lead| status_color(&status::of_agent(project, lead)));
             let mut line = row![
                 // A short twig from the tree line to the row.
-                container(rule::horizontal(1).style(line)).width(10),
-                container(dot(state)).center_x(16).center_y(16).style(panel(
-                    state.scale_alpha(0.16),
-                    state.scale_alpha(0.4),
-                    radius::MD
-                )),
-                text(cut_cells(&repo.name, name_room.saturating_sub(4).max(6)).into_owned())
-                    .size(text_size::LABEL)
-                    .font(if picked { bold() } else { iced::Font::DEFAULT })
-                    .color(if picked { TEXT } else { MUTED })
-                    .width(Fill)
-                    .wrapping(text::Wrapping::None)
+                container(rule::horizontal(sp::HAIR).style(line)).width(sp::S10),
+                container(dot(state))
+                    .center_x(sp::S16)
+                    .center_y(sp::S16)
+                    .style(panel(
+                        state.scale_alpha(0.16),
+                        state.scale_alpha(0.4),
+                        radius::MD
+                    )),
+                fitted_line(
+                    repo.name.clone(),
+                    text_size::LABEL,
+                    if picked { bold() } else { iced::Font::DEFAULT },
+                    if picked { TEXT } else { MUTED }
+                )
             ]
             .spacing(sp::S8)
             .align_y(Center);
@@ -936,38 +928,41 @@ fn project_list(app: &App) -> El<'_> {
             branches = branches.push(
                 button(line)
                     .width(Fill)
+                    .height(CONTROL_H)
                     .padding(Padding {
-                        top: 7.0,
-                        bottom: 7.0,
+                        top: sp::S6,
+                        bottom: sp::S6,
                         left: 0.0,
-                        right: 10.0,
+                        right: sp::S10,
                     })
                     .style(nav(picked))
                     .on_press(Message::SelectRepo(index, place)),
             );
         }
         let tree = row![
-            container(rule::vertical(1).style(line))
-                .width(1)
-                .height(Length::Fixed(project.repos.len() as f32 * 35.0 - 6.0)),
+            container(rule::vertical(sp::HAIR).style(line))
+                .width(sp::HAIR)
+                .height(Length::Fixed(
+                    project.repos.len() as f32 * REPO_ROW - sp::S6
+                )),
             branches
         ]
         .spacing(0.0)
         .height(Length::Shrink)
         .padding(Padding {
-            left: 22.0,
-            right: 6.0,
+            left: sp::S20,
+            right: sp::S6,
             ..Padding::ZERO
         });
         // The list of repos slides open and shut.
-        let full = project.repos.len() as f32 * 35.0;
+        let full = project.repos.len() as f32 * REPO_ROW;
         let tree = container(tree)
             .height(Length::Fixed(full * unfolded))
             .clip(true);
         list = list.push(
             container(column![head, tree].spacing(sp::S4))
                 .padding(Padding {
-                    bottom: 6.0,
+                    bottom: sp::S6,
                     ..Padding::ZERO
                 })
                 .style(panel(
@@ -1015,7 +1010,7 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
                         .size(text_size::CAPTION)
                         .color(MUTED),
                     button(
-                        container(labeled(Icon::Back, "Exit demo", Color::BLACK))
+                        container(labeled(Icon::Back, "Exit demo", INK))
                             .width(Fill)
                             .center_x(Fill)
                     )
@@ -1126,7 +1121,7 @@ fn ask_card<'a>(
     }
     // Room for the scrollbar, which lies over the right edge.
     let scroll = scrollable(column.padding(Padding {
-        right: 14.0,
+        right: sp::S14,
         ..Padding::ZERO
     }));
     let scroll = container(scroll).max_height(220);
@@ -1140,11 +1135,11 @@ fn ask_card<'a>(
         );
     }
     body = body.push(
-        button(text("Approve").size(text_size::CAPTION).color(if all {
-            Color::BLACK
-        } else {
-            MUTED
-        }))
+        button(
+            text("Approve")
+                .size(text_size::CAPTION)
+                .color(if all { INK } else { MUTED }),
+        )
         .padding([sp::S6, sp::S10])
         .style(solid(VIOLET))
         .on_press_maybe(all.then_some(approve)),
@@ -1198,7 +1193,7 @@ fn side_layout(height: f32, cards: f32, cards_folded: f32) -> SideLayout {
 // too small is absorbed by `ESTIMATE_MARGIN` in `side_layout`. The test
 // `the_list_keeps_its_minimum_for_every_mix_of_cards` checks only the
 // arithmetic on these numbers, not how tall a card really renders.
-const CARD_GAP: f32 = 10.0;
+const CARD_GAP: f32 = sp::S10;
 const UPDATE_CARD: f32 = 120.0;
 const DEMO_CARD: f32 = 130.0;
 const NOTICE_CARD: f32 = 50.0;
@@ -1207,7 +1202,7 @@ const MCP_LINE: f32 = 16.0;
 const USAGE_FOLDED: f32 = 34.0;
 const USAGE_HEAD: f32 = 34.0;
 const USAGE_TOOL: f32 = 30.0;
-const USAGE_METER: f32 = 46.0;
+const USAGE_METER: f32 = 36.0;
 const USAGE_NOTE: f32 = 16.0;
 
 /// What sits under the list, as plain numbers (so the sizes can be tested).
@@ -1295,9 +1290,14 @@ fn sidebar(app: &App) -> El<'_> {
                 let fold = side_layout(size.height, whole, folded) == SideLayout::PinnedFolded;
                 column![
                     scrollable(container(list).padding(Padding {
-                        right: 10.0,
+                        right: sp::S6,
                         ..Padding::ZERO
                     }))
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(sp::S4)
+                            .scroller_width(sp::S4),
+                    ))
                     .height(Fill),
                     sidebar_cards(app, fold)
                 ]
@@ -1307,7 +1307,9 @@ fn sidebar(app: &App) -> El<'_> {
             SideLayout::Scroll => {
                 scrollable(column![list, sidebar_cards(app, true)].spacing(sp::S12))
                     .direction(scrollable::Direction::Vertical(
-                        scrollable::Scrollbar::new().width(4).scroller_width(4),
+                        scrollable::Scrollbar::new()
+                            .width(sp::S4)
+                            .scroller_width(sp::S4),
                     ))
                     .spacing(sp::S2)
                     .height(Fill)
@@ -1315,7 +1317,7 @@ fn sidebar(app: &App) -> El<'_> {
             }
         }
     });
-    let mut body = column![middle].spacing(sp::S12).padding(sp::S14);
+    let mut body = column![middle].spacing(sp::S10).padding(sp::S10);
     // Settings stays in sight at every height.
     if app.project().is_some() {
         body = body.push(hline()).push(
@@ -1379,7 +1381,7 @@ fn welcome(app: &App) -> El<'_> {
             .size(text_size::BODY)
             .color(MUTED),
         row![
-            button(labeled(Icon::Plus, "Set up my first project", Color::BLACK))
+            button(labeled(Icon::Plus, "Set up my first project", INK))
                 .padding([sp::S12, sp::S20])
                 .style(solid(VIOLET))
                 .on_press(Message::NewProject),
@@ -1471,15 +1473,12 @@ fn cut_cells(title: &str, max: usize) -> std::borrow::Cow<'_, str> {
     }
     let mut used = 0;
     let mut end = 0;
-    for (at, w) in &groups {
+    for (index, &(_, w)) in groups.iter().enumerate() {
         if used + w + 1 > max {
             break;
         }
         used += w;
-        end = groups
-            .iter()
-            .find(|g| g.0 > *at)
-            .map_or(title.len(), |g| g.0);
+        end = groups.get(index + 1).map_or(title.len(), |g| g.0);
     }
     format!("{}\u{2026}", title[..end].trim_end()).into()
 }
@@ -1645,12 +1644,14 @@ fn lead_x(project: &Project, shown: &[usize], index: usize, width: f32, board_wi
 /// Every card is this tall, so the place of each one is known and sparks
 /// can fly exactly from and to it.
 const CARD_H: f32 = 151.0;
+/// Two lines of title, including the font's leading.
+const CARD_TITLE_H: f32 = sp::S36;
 /// The progress part of a card with steps: a bar and the current step.
 const STEPS_H: f32 = 34.0;
 /// The line that shows a card is alive: activity and time in its column.
 const LIFE_H: f32 = 20.0;
 /// The plain line an agent sets under the title.
-const LINE_H: f32 = 18.0;
+const LINE_H: f32 = sp::S18;
 
 /// A card with steps is taller by its progress part; a card still on its
 /// way, by its sign of life.
@@ -1689,11 +1690,11 @@ fn progress_line<'a>(percent: u8, shown: f32, color: Color) -> El<'a> {
     let bar = row![
         container(Space::new())
             .width(Length::FillPortion(done))
-            .height(z(4.0))
+            .height(z(sp::S4))
             .style(panel(color, color, radius::XS)),
         container(Space::new())
             .width(Length::FillPortion(1000 - done))
-            .height(z(4.0)),
+            .height(z(sp::S4)),
     ];
     let bar = container(bar)
         .width(Fill)
@@ -1717,6 +1718,44 @@ fn progress_line<'a>(percent: u8, shown: f32, color: Color) -> El<'a> {
 
 fn life_h(item: &Card) -> f32 {
     if item.is_over() { 0.0 } else { LIFE_H }
+}
+
+/// Give the label exactly the space left by its siblings. Measure it with
+/// its displayed font so that a wide letter cannot hide the ellipsis.
+fn fitted_line<'a>(words: String, size: f32, font: iced::Font, tint: Color) -> El<'a> {
+    iced::widget::responsive(move |space| {
+        let fits = |s: &str| words_width(s, size, font, f32::INFINITY) <= space.width;
+        let label = if fits(&words) {
+            words.clone()
+        } else {
+            let mut low = 0;
+            let mut high = words.chars().map(cells).sum::<usize>();
+            while low + 1 < high {
+                let mid = (low + high) / 2;
+                if fits(&cut_cells(&words, mid)) {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            cut_cells(&words, low).into_owned()
+        };
+        text(label)
+            .size(size)
+            .font(font)
+            .color(tint)
+            .shaping(text::Shaping::Advanced)
+            .wrapping(text::Wrapping::None)
+            .into()
+    })
+    .width(Fill)
+    .height(
+        text::LineHeight::default()
+            .to_absolute(size.into())
+            .0
+            .ceil(),
+    )
+    .into()
 }
 
 /// One line cut with an ellipsis to what the width it gets can hold.
@@ -1894,7 +1933,7 @@ const MAX_LANE: f32 = 330.0;
 /// Lanes are at least this tall.
 const MIN_LANE_H: f32 = 320.0;
 /// Height of a lane's title bar on the plain board.
-const PLAIN_HEAD: f32 = 44.0;
+const LANE_HEAD: f32 = 44.0;
 /// Height of the hint in a lane without cards.
 const HINT_H: f32 = 60.0;
 
@@ -1918,13 +1957,13 @@ enum Item<'a> {
 /// How many cards a done column shows before it folds the older ones.
 const NEWEST_SHOWN: usize = 5;
 /// Height of the button that folds them.
-const OLDER_H: f32 = 32.0;
+const OLDER_H: f32 = CONTROL_H;
 /// The id of that button's item; no card has it.
 const OLDER_ID: u64 = u64::MAX;
 const ARCHIVE_ID: u64 = u64::MAX - 1;
 const SEARCH_ID: u64 = u64::MAX - 2;
 /// Height of the field that searches the archive.
-const SEARCH_H: f32 = 32.0;
+const SEARCH_H: f32 = CONTROL_H;
 
 /// Folds the older cards of a done column behind a button. The items are
 /// newest first; the places cards just left do not count.
@@ -2062,7 +2101,7 @@ fn quiet_button<'a>(words: String, press: Message) -> El<'a> {
             background: over.then_some(iced::Background::Color(PANEL)),
             border: iced::Border {
                 color: LINE,
-                width: 1.0,
+                width: sp::HAIR,
                 radius: radius::MD.into(),
             },
             ..button::Style::default()
@@ -2161,20 +2200,20 @@ fn slot_of(
     };
     let above: f32 = items[..index]
         .iter()
-        .map(|(id, item)| item_height(app, *id, item) + 10.0)
+        .map(|(id, item)| item_height(app, *id, item) + sp::S10)
         .sum();
-    let y = top + 45.0 + 12.0 + above - app.lane_offset(repo, column);
+    let y = top + LANE_HEAD + sp::HAIR + sp::S12 + above - app.lane_offset(repo, column);
     let height = card
         .and_then(|id| project.cards.iter().find(|c| c.id == id))
         .map_or(CARD_H, card_h);
     // Not when the place is scrolled out of the column's window.
-    if y + height / 2.0 < top + 45.0 || y + height / 2.0 > top + lane_h {
+    if y + height / 2.0 < top + LANE_HEAD + sp::HAIR || y + height / 2.0 > top + lane_h {
         return None;
     }
     Some(iced::Rectangle {
-        x: place * (board_width + GAP) + 1.0 + lane.x + 12.0,
+        x: place * (board_width + GAP) + 1.0 + lane.x + sp::S12,
         y,
-        width: lane.width - 24.0,
+        width: lane.width - 2.0 * sp::S12,
         height,
     })
 }
@@ -2334,11 +2373,11 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
         Some(release) if !release.zip.is_empty() => tip(
             button(center(icon(
                 Icon::Down,
-                16.0,
+                icon_size::MD,
                 if app.updating { MUTED } else { GREEN },
             )))
-            .width(32)
-            .height(32)
+            .width(CONTROL_H)
+            .height(CONTROL_H)
             .padding(0)
             .style(|_, status| button::Style {
                 background: Some(iced::Background::Color(GREEN.scale_alpha(
@@ -2350,7 +2389,7 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
                 ))),
                 border: iced::Border {
                     color: GREEN.scale_alpha(0.55),
-                    width: 1.0,
+                    width: sp::HAIR,
                     radius: radius::MD.into(),
                 },
                 ..button::Style::default()
@@ -2476,34 +2515,29 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
 /// own, so no window width cuts it off.
 fn status_line<'a>(project: &Project) -> El<'a> {
     let states = status::of_project(project);
-    let tint = if states.iter().any(Status::needs_you) {
-        RED
-    } else if states
-        .iter()
-        .any(|s| s.attention() == Some(Attention::Problem))
-    {
-        ORANGE
-    } else {
-        MUTED
-    };
-    let mut line = status::summary(&states);
+    let mut parts = status::summary_parts(&states);
     let ready = states
         .iter()
         .filter(|s| matches!(s, Status::Done { ready: true }))
         .count();
     if ready > 0 {
-        line = format!("{line} · {ready} ready to ship");
+        parts.push((format!("{ready} ready to ship"), None));
     }
-    container(
-        text(line)
-            .size(text_size::CAPTION)
-            .color(tint)
-            .wrapping(text::Wrapping::None),
-    )
-    .width(Fill)
-    .padding([sp::S8, PAD])
-    .clip(true)
-    .into()
+    let mut spans: Vec<Span<'a, (), iced::Font>> = Vec::new();
+    for (words, attention) in parts {
+        if !spans.is_empty() {
+            spans.push(span(" · ").color(MUTED));
+        }
+        spans.push(span(words).color(match attention {
+            Some(Attention::Problem) => ORANGE,
+            Some(Attention::NeedsYou) => RED,
+            _ => TEXT_2,
+        }));
+    }
+    container(rich_text(spans).size(text_size::CAPTION))
+        .width(Fill)
+        .padding([sp::S8, PAD])
+        .into()
 }
 
 fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
@@ -2541,9 +2575,16 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         };
         app.fit.set(((fit * 100.0).floor() / 100.0).clamp(0.2, 2.0));
         let share = (width - (boards_count - 1.0) * GAP) / boards_count;
-        // A board is as wide as its columns need at least, and stops growing
-        // once they are wide enough.
-        let (lanes, inner) = columns::lanes(app, project, &shown, share - 2.0, Some(MAX_LANE));
+        // Use the entire viewport for paging across repos. The extra inset
+        // keeps the edge arrow clear of the rightmost visible card.
+        let (lanes, inner) = columns::lanes(
+            app,
+            project,
+            &shown,
+            share - 2.0,
+            width - PAD / z(1.0) - 2.0,
+            Some(MAX_LANE),
+        );
         let board_width = inner + 2.0;
         let width = boards_count * board_width + (boards_count - 1.0) * GAP;
         // Lanes take the room that is left under the map, so the cards
@@ -2592,8 +2633,12 @@ fn project_view<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         .id(BOARD)
         .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
         .direction(scrollable::Direction::Both {
-            vertical: scrollable::Scrollbar::new().width(4).scroller_width(4),
-            horizontal: scrollable::Scrollbar::new().width(4).scroller_width(4),
+            vertical: scrollable::Scrollbar::new()
+                .width(sp::S4)
+                .scroller_width(sp::S4),
+            horizontal: scrollable::Scrollbar::new()
+                .width(sp::S4)
+                .scroller_width(sp::S4),
         })
         .width(Fill)
         .height(Fill);
@@ -2845,14 +2890,14 @@ fn head<'a>(
         row![
             // A dot with a soft ring in the column's colour.
             container(
-                container(Space::new().width(z(8.0)).height(z(8.0))).style(panel(
+                container(Space::new().width(z(sp::S8)).height(z(sp::S8))).style(panel(
                     mix(tint, Color::WHITE, flash),
                     mix(tint, Color::WHITE, flash),
                     radius::ROUND
                 ))
             )
-            .center_x(z(18.0))
-            .center_y(z(18.0))
+            .center_x(z(sp::S18))
+            .center_y(z(sp::S18))
             .style(wash(tint, 0.18 + 0.3 * flash, radius::ROUND)),
             columns::title(app, column, lane.width, mix(TEXT, tint, flash)),
             space::horizontal(),
@@ -2884,8 +2929,8 @@ fn head<'a>(
             color: Color::TRANSPARENT,
             width: 0.0,
             radius: iced::border::Radius {
-                top_left: if corners.0 { 13.0 } else { 0.0 },
-                top_right: if corners.1 { 13.0 } else { 0.0 },
+                top_left: if corners.0 { radius::LG } else { 0.0 },
+                top_right: if corners.1 { radius::LG } else { 0.0 },
                 bottom_right: 0.0,
                 bottom_left: 0.0,
             },
@@ -2952,7 +2997,14 @@ fn board<'a>(
                 // A card that left: it shrinks into a spark right where it
                 // was. A moving one then flies off; a removed one fades.
                 Item::Gone(title, t, how) => {
-                    list = list.push(gone_view(title, t, how, tint, height, lane.width - 24.0));
+                    list = list.push(gone_view(
+                        title,
+                        t,
+                        how,
+                        tint,
+                        height,
+                        lane.width - 2.0 * sp::S12,
+                    ));
                 }
             }
         }
@@ -2962,12 +3014,23 @@ fn board<'a>(
             .width(Fill)
             .height(Fill)
             .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new().width(4).scroller_width(4),
+                scrollable::Scrollbar::new()
+                    .width(sp::S4)
+                    .scroller_width(sp::S4),
             ))
             .on_scroll(move |view| {
                 Message::LaneScrolled(repo, column_id, view.absolute_offset().y / z(1.0))
             });
-        let head = head(app, project, &[repo], lane, count, flash, 44.0, corners);
+        let head = head(
+            app,
+            project,
+            &[repo],
+            lane,
+            count,
+            flash,
+            LANE_HEAD,
+            corners,
+        );
         column![head, hline(), cards]
             .width(if last {
                 Fill
@@ -2998,7 +3061,7 @@ fn board<'a>(
             background: Some(iced::Background::Color(LANE)),
             border: iced::Border {
                 color: mix(LINE, VIOLET, lit),
-                width: 1.0 + lit,
+                width: sp::HAIR + lit,
                 radius: radius::XL.into(),
             },
             shadow: iced::Shadow {
@@ -3093,7 +3156,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         let repos = shown_repos(app, project);
         // Widths before zoom; one pixel between lanes is a line.
         let room = size.width / z(1.0);
-        let (shown, total) = columns::lanes(app, project, &repos, room, None);
+        let (shown, total) = columns::lanes(app, project, &repos, room, room, None);
         let scrolls = total > room + 0.5;
         // All lanes side by side: the window, or more when they do not fit.
         // Always a fixed width: "fill" has no meaning inside a view that
@@ -3126,7 +3189,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 lane,
                 cards_here,
                 flash,
-                PLAIN_HEAD,
+                LANE_HEAD,
                 (false, false),
             );
             let mut list = Column::new().spacing(z(sp::S10)).padding(z(sp::S12));
@@ -3157,16 +3220,23 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                         Left::Removed,
                         GREEN,
                         height,
-                        lane.width - 24.0,
+                        lane.width - 2.0 * sp::S12,
                     )),
-                    Item::Gone(title, t, how) => {
-                        list.push(gone_view(title, t, how, tint, height, lane.width - 24.0))
-                    }
+                    Item::Gone(title, t, how) => list.push(gone_view(
+                        title,
+                        t,
+                        how,
+                        tint,
+                        height,
+                        lane.width - 2.0 * sp::S12,
+                    )),
                 };
             }
             let cards = scrollable(list).width(Fill).height(Fill).direction(
                 scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                    scrollable::Scrollbar::new()
+                        .width(sp::S4)
+                        .scroller_width(sp::S4),
                 ),
             );
             let content = column![head, hline(), cards]
@@ -3185,9 +3255,9 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let index = items.iter().position(|(id, _)| *id == card)?;
             let above: f32 = items[..index]
                 .iter()
-                .map(|(id, item)| item_height(app, *id, item) + 10.0)
+                .map(|(id, item)| item_height(app, *id, item) + sp::S10)
                 .sum();
-            let y = PLAIN_HEAD + 1.0 / z(1.0) + 12.0 + above;
+            let y = LANE_HEAD + 1.0 / z(1.0) + sp::S12 + above;
             // Not when the place is below the window.
             let height = project
                 .cards
@@ -3198,9 +3268,9 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 return None;
             }
             Some(iced::Rectangle {
-                x: lane.x + 12.0,
+                x: lane.x + sp::S12,
                 y,
-                width: lane.width - 24.0,
+                width: lane.width - 2.0 * sp::S12,
                 height,
             })
         };
@@ -3249,7 +3319,9 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .id(BOARD)
             .on_scroll(|view| Message::BoardScrolled(view.absolute_offset()))
             .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(4).scroller_width(4),
+                scrollable::Scrollbar::new()
+                    .width(sp::S4)
+                    .scroller_width(sp::S4),
             ))
             .width(Fill)
             .height(Fill);
@@ -3283,8 +3355,8 @@ fn spinner<'a>(app: &App, color: Color) -> El<'a> {
         phase: app.phase,
         color,
     })
-    .width(14)
-    .height(14)
+    .width(icon_size::SM)
+    .height(icon_size::SM)
     .into()
 }
 
@@ -3295,7 +3367,7 @@ fn tool_mark<'a>(provider: Provider, size: f32) -> El<'a> {
         text(words::initial(provider))
             .size(size * 0.65)
             .font(bold())
-            .color(Color::BLACK),
+            .color(INK),
     )
     .center_x(size)
     .center_y(size)
@@ -3458,8 +3530,8 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let working = item.kind == Lane::Working && matches!(state, Status::Working { .. });
     let tool = tool_color(project.agent(item.worker));
     let avatar = container(icon(Icon::Cpu, z(icon_size::MD), tool))
-        .center_x(z(28.0))
-        .center_y(z(28.0))
+        .center_x(z(sp::S28))
+        .center_y(z(sp::S28))
         .style(wash(tool, 0.14, radius::MD));
     let mut head = Row::new().spacing(z(sp::S10));
     if let Some(chosen) = item.design.accent {
@@ -3485,16 +3557,13 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     );
     let top = column![
         // Room for two lines of title, so every card is the same height.
-        container(head).height(z(38.0)).clip(true),
+        container(head).height(z(CARD_TITLE_H)).clip(true),
         // The branch on the left; the model doing the work on the right.
         row![
             container(
                 row![
                     icon(Icon::Branch, z(icon_size::SM), MUTED),
-                    text(&item.branch)
-                        .size(z(text_size::CAPTION))
-                        .color(MUTED)
-                        .wrapping(text::Wrapping::None)
+                    fitted_line(item.branch.clone(), z(SMALL), iced::Font::DEFAULT, MUTED)
                 ]
                 .spacing(z(sp::S6))
                 .align_y(Center)
@@ -3569,8 +3638,8 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                 phase: app.phase,
                 color: accent,
             })
-            .width(z(14.0))
-            .height(z(14.0)),
+            .width(z(icon_size::SM))
+            .height(z(icon_size::SM)),
         );
     }
     // Grey for waiting on an agent; otherwise the column's color.
@@ -3592,7 +3661,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     if item.kind == Lane::Ready && item.pr.is_some() {
         foot = foot.push(
             button({
-                let ink = if reviewing { MUTED } else { Color::BLACK };
+                let ink = if reviewing { MUTED } else { INK };
                 row![
                     icon(Icon::Merge, z(icon_size::SM), ink),
                     text("Merge")
@@ -3652,7 +3721,6 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                     text(label)
                         .size(z(text_size::CAPTION))
                         .font(semibold())
-                        .color(tint)
                         .wrapping(text::Wrapping::None),
                 )
                 .padding([z(sp::S4), z(sp::S10)])
@@ -3670,14 +3738,15 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
                     ]
                     .spacing(z(sp::S8))
                 )
-                .height(z(18.0))
+                .max_height(z(CARD_TITLE_H))
                 .clip(true),
+                // A one-line title leaves room for another line of the question.
                 container(text(sentence).size(z(text_size::CAPTION)).color(tint))
-                    .height(z(34.0))
+                    .height(Fill)
                     .clip(true),
                 metrics_line(item),
             ]
-            .spacing(z(sp::S8));
+            .spacing(z(sp::S4));
             let mut foot = Row::new().spacing(z(sp::S6)).align_y(Center);
             // Only a real, open yes/no question gets bare buttons.
             let yes_no = question::pending(agent)
@@ -3725,7 +3794,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let body = body.push(Space::new().height(z(sp::HAIR))).push(
         container(foot)
             .padding([z(sp::S4), z(sp::S12)])
-            .height(z(36.0))
+            .height(z(sp::S36))
             .align_y(Center),
     );
 
@@ -4186,7 +4255,7 @@ fn card_popup<'a>(
         match next {
             Next::Retry => {
                 steps = steps.push(
-                    button(labeled(Icon::Refresh, "Retry", Color::BLACK))
+                    button(labeled(Icon::Refresh, "Retry", INK))
                         .padding(sp::BUTTON)
                         .style(solid(VIOLET))
                         .on_press(Message::Retry(agent.id)),
@@ -4194,7 +4263,7 @@ fn card_popup<'a>(
             }
             Next::Answer => {
                 steps = steps.push(
-                    button(labeled(Icon::Chat, "Answer in chat", Color::BLACK))
+                    button(labeled(Icon::Chat, "Answer in chat", INK))
                         .padding(sp::BUTTON)
                         .style(solid(VIOLET))
                         .on_press(chat.clone()),
@@ -4207,11 +4276,7 @@ fn card_popup<'a>(
         let merge = button(labeled(
             Icon::Merge,
             "Merge",
-            if next == Next::Merge {
-                Color::BLACK
-            } else {
-                GREEN
-            },
+            if next == Next::Merge { INK } else { GREEN },
         ))
         .padding(sp::BUTTON)
         .on_press(Message::Merge(item.id));
@@ -4228,7 +4293,7 @@ fn card_popup<'a>(
         let chat = button(labeled(
             Icon::Chat,
             "Chat with this worker",
-            if main { Color::BLACK } else { MUTED },
+            if main { INK } else { MUTED },
         ))
         .padding(sp::BUTTON)
         .on_press(Message::ChatWith(agent.id));
@@ -4338,7 +4403,7 @@ fn typing<'a>(app: &App, color: Color) -> El<'a> {
     Row::with_children((0..3).map(|step| {
         let wave = ((app.clock() * 5.0 - step as f32 * 0.9).sin() * 0.5 + 0.5).powi(2);
         let tint = color.scale_alpha(0.25 + 0.75 * wave);
-        container(Space::new().width(6).height(6))
+        container(Space::new().width(sp::S6).height(sp::S6))
             .style(panel(tint, tint, radius::ROUND))
             .into()
     }))
@@ -4405,7 +4470,7 @@ fn rich<'a>(source: &str) -> El<'a> {
             next += taken - 1;
             block = block.push(rich_table(table));
         } else if trimmed.is_empty() {
-            block = block.push(Space::new().height(2));
+            block = block.push(Space::new().height(sp::S2));
         } else if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim().replace("**", "");
             block = block.push(text(title).size(text_size::BODY).font(bold()));
@@ -4431,7 +4496,7 @@ fn rich<'a>(source: &str) -> El<'a> {
 }
 
 /// The room around the words of a table cell.
-const CELL: (f32, f32) = (8.0, 5.0);
+const CELL: (f32, f32) = (sp::S8, sp::S4);
 
 /// A table as a grid with thin lines. `natural` is how wide each column would
 /// like to be; `cell` shows the words at a row and column, in that width. A
@@ -4476,8 +4541,8 @@ fn grid<'a>(
         scrollable(framed)
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new()
-                    .width(4)
-                    .scroller_width(4)
+                    .width(sp::S4)
+                    .scroller_width(sp::S4)
                     .spacing(sp::S4),
             ))
             .into()
@@ -4496,7 +4561,7 @@ fn natural_widths<'w>(
     let mut widths = vec![16.0_f32; columns];
     for (at, (words, font)) in cells.enumerate() {
         let column = &mut widths[at % columns];
-        *column = column.max(words_width(words, 13.0, font, WIDEST));
+        *column = column.max(words_width(words, text_size::LABEL, font, WIDEST));
     }
     widths
 }
@@ -4576,7 +4641,7 @@ fn steps<'a>(
                 text(if unfolded || !running { "" } else { last_text })
                     .size(text_size::CAPTION)
                     .font(iced::Font::MONOSPACE)
-                    .color(MUTED.scale_alpha(0.7))
+                    .color(MUTED)
                     .wrapping(text::Wrapping::None)
             )
             .width(Fill)
@@ -4587,7 +4652,7 @@ fn steps<'a>(
                 } else {
                     Icon::ChevronRight
                 },
-                13.0,
+                icon_size::SM,
                 MUTED
             ),
         ]
@@ -4606,7 +4671,7 @@ fn steps<'a>(
             list = list.push(
                 text(format!("{hidden} earlier steps"))
                     .size(text_size::CAPTION)
-                    .color(MUTED.scale_alpha(0.7)),
+                    .color(MUTED),
             );
         }
         let last = count - hidden - 1;
@@ -4870,7 +4935,7 @@ fn chat_text<'a>(
                 at,
                 part,
                 Ink {
-                    size: 14.0,
+                    size: text_size::BODY,
                     color: TEXT,
                     font: bold(),
                     ..words
@@ -4881,14 +4946,14 @@ fn chat_text<'a>(
             Block::Table(align, rows) => selectable_table(key, at, part, align, rows, words),
             Block::Code(code) => {
                 let ink = Ink {
-                    size: 12.0,
+                    size: text_size::CAPTION,
                     color: mix(VIOLET, TEXT, 0.6),
                     font: iced::Font::MONOSPACE,
                     line_height: 1.3,
                 };
                 let area = container(selectable(key, at, part, ink))
                     .width(Fill)
-                    .padding(Padding::new(10.0).right(36.0))
+                    .padding(Padding::new(sp::S10).right(sp::S36))
                     .style(panel(BG, LINE, radius::MD));
                 let copy = container(copy_button(code))
                     .align_right(Fill)
@@ -4902,7 +4967,8 @@ fn chat_text<'a>(
 /// A message's words. A long one shows its first part until opened.
 fn long<'a>(texts: &'a Texts, words: &'a str, open: bool, toggle: Message) -> El<'a> {
     let shown = |source: &'a str| {
-        chat_text(texts, Kind::Markdown, source, 13.0, TEXT).unwrap_or_else(|| rich(source))
+        chat_text(texts, Kind::Markdown, source, text_size::LABEL, TEXT)
+            .unwrap_or_else(|| rich(source))
     };
     let Some(first) = chatlog::cut(words) else {
         return shown(words);
@@ -5084,13 +5150,18 @@ fn message_view<'a>(
                     0,
                     part,
                     Ink {
-                        size: 13.0,
+                        size: text_size::LABEL,
                         color: TEXT,
                         font: iced::Font::DEFAULT,
                         line_height: 1.3,
                     },
                 )
-                .width(words_width(&entry.text, 13.0, iced::Font::DEFAULT, 394.0))
+                .width(words_width(
+                    &entry.text,
+                    text_size::LABEL,
+                    iced::Font::DEFAULT,
+                    394.0,
+                ))
                 .into(),
                 None => text(&entry.text)
                     .size(text_size::LABEL)
@@ -5157,7 +5228,7 @@ fn message_view<'a>(
             row![
                 icon(Icon::Alert, icon_size::SM, ORANGE),
                 container(
-                    chat_text(texts, Kind::Note, &entry.text, 12.0, MUTED)
+                    chat_text(texts, Kind::Note, &entry.text, text_size::CAPTION, MUTED)
                         .unwrap_or_else(|| inline(&entry.text, SMALL, MUTED))
                 )
                 .width(Fill),
@@ -5257,7 +5328,7 @@ fn chat_log<'a>(
             log = log.push(match (&entry.question, &entry.report) {
                 (Some(asked), _) => {
                     let body = question::text(entry);
-                    let words = chat_text(&app.texts, Kind::Markdown, body, 13.0, TEXT)
+                    let words = chat_text(&app.texts, Kind::Markdown, body, text_size::LABEL, TEXT)
                         .unwrap_or_else(|| rich(body));
                     question_card(words, agent.id, entry, asked, speaker)
                 }
@@ -5358,7 +5429,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         column![
             text(title).size(text_size::TITLE).font(bold()),
             row![
-                model_chip(&agent.spec, 12.0),
+                model_chip(&agent.spec, text_size::CAPTION),
                 text("·").size(text_size::CAPTION).color(MUTED),
                 state
             ]
@@ -5414,7 +5485,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
     let content = column![
         bar(head),
         hline(),
-        container(tabs.wrap()).padding(sp::BUTTON),
+        container(tabs.wrap()).padding([sp::S4, sp::S14]),
         hline(),
         threads,
         digest_card::view(app, project, is_chief),
@@ -5493,7 +5564,7 @@ fn lined<'a>(items: Vec<El<'a>>, side: f32) -> El<'a> {
     let mut list = Column::new();
     for (at, item) in items.into_iter().enumerate() {
         if at > 0 {
-            list = list.push(rule::horizontal(1).style(soft_line));
+            list = list.push(rule::horizontal(sp::HAIR).style(soft_line));
         }
         list = list.push(container(item).width(Fill).padding([sp::GROUP, side]));
     }
@@ -5655,8 +5726,8 @@ fn saved_note<'a>(settings: &Settings, which: Saved) -> El<'a> {
     } else {
         Space::new().into()
     })
-    .width(72)
-    .height(24)
+    .width(SAVED_W)
+    .height(sp::S24)
     .align_y(Center)
     .into()
 }
@@ -5699,7 +5770,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             n => format!("{n} workers"),
         };
         if index > 0 {
-            repos = repos.push(rule::horizontal(1).style(soft_line));
+            repos = repos.push(rule::horizontal(sp::HAIR).style(soft_line));
         }
         let changed = settings
             .repo_names
@@ -6117,7 +6188,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 setting(
                 "Remove this project",
                 "Removes it from Sugento only. Your repos, branches and pull requests are not touched.",
-                button(labeled(Icon::Trash, delete_label, Color::BLACK))
+                button(labeled(Icon::Trash, delete_label, INK))
                     .padding(sp::BUTTON)
                     .style(solid(RED))
                     .on_press(Message::DeleteProject)
@@ -6427,7 +6498,9 @@ fn rating<'a>(label: &'a str, filled: usize) -> El<'a> {
 
 /// A picked model on top of the picker, with a button to drop it.
 fn picked_chip<'a>(spec: &ModelSpec, drop: Option<Message>) -> El<'a> {
-    let mut chip = row![model_chip(spec, 13.0)].spacing(sp::S8).align_y(Center);
+    let mut chip = row![model_chip(spec, text_size::LABEL)]
+        .spacing(sp::S8)
+        .align_y(Center);
     if let Some(drop) = drop {
         chip = chip.push(
             button(icon(Icon::Close, icon_size::XS, MUTED))
@@ -6561,7 +6634,7 @@ fn model_picker<'a>(
                 button(face)
                     .width(Fill)
                     .padding(Padding {
-                        left: 36.0,
+                        left: sp::S36,
                         ..Padding::from([8, 10])
                     })
                     .style(nav(on))
@@ -6682,10 +6755,10 @@ fn effort_row<'a>(spec: &ModelSpec, pick: impl Fn(String) -> Message + Copy) -> 
     }
     container(line)
         .padding(Padding {
-            top: 2.0,
-            bottom: 6.0,
-            left: 36.0,
-            right: 10.0,
+            top: sp::S2,
+            bottom: sp::S6,
+            left: sp::S36,
+            right: sp::S10,
         })
         .into()
 }
@@ -6720,9 +6793,9 @@ fn wizard_steps<'a>(current: usize) -> El<'a> {
     let mut bar = Row::new().spacing(sp::S10).align_y(Center);
     for (index, name) in NAMES.iter().enumerate() {
         let (fill, ink, label) = if index < current {
-            (GREEN, Color::BLACK, MUTED)
+            (GREEN, INK, MUTED)
         } else if index == current {
-            (VIOLET, Color::BLACK, TEXT)
+            (VIOLET, INK, TEXT)
         } else {
             (CARD, MUTED, MUTED)
         };
@@ -6747,11 +6820,13 @@ fn wizard_steps<'a>(current: usize) -> El<'a> {
         );
         if index + 1 < NAMES.len() {
             let tint = if index < current { GREEN } else { LINE };
-            bar = bar.push(container(Space::new().width(40).height(2)).style(panel(
-                tint,
-                tint,
-                radius::XS,
-            )));
+            bar = bar.push(
+                container(Space::new().width(40).height(sp::S2)).style(panel(
+                    tint,
+                    tint,
+                    radius::XS,
+                )),
+            );
         }
     }
     bar.into()
@@ -7106,7 +7181,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                 button(labeled(
                     Icon::Send,
                     "Create and start",
-                    if start { Color::BLACK } else { MUTED },
+                    if start { INK } else { MUTED },
                 ))
                 .padding([sp::S10, sp::S20])
                 .style(solid(VIOLET))

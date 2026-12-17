@@ -8,7 +8,7 @@ use crate::model::BoardColumn;
 
 /// A column is never narrower than this, so a card's title and model chip
 /// stay readable. When the columns do not fit, the board scrolls sideways.
-pub const MIN_COLUMN: f32 = 300.0;
+pub const MIN_COLUMN: f32 = 264.0;
 /// Width of a collapsed column.
 pub const STRIP: f32 = 44.0;
 
@@ -66,6 +66,26 @@ pub fn widths(room: f32, folded: &[bool]) -> Vec<f32> {
         .collect()
 }
 
+/// When sideways scrolling is necessary, size the open lanes so the
+/// viewport ends between columns. Account for any folded strips on page one.
+pub fn page_width(room: f32, folded: &[bool]) -> f32 {
+    let mut remaining = room;
+    let mut open = 0;
+    for &strip in folded {
+        let width = if strip { STRIP } else { MIN_COLUMN };
+        if remaining < width {
+            break;
+        }
+        remaining -= width + 1.0;
+        open += usize::from(!strip);
+    }
+    if open == 0 {
+        return min_width(folded);
+    }
+    let extra = ((remaining + 1.0).max(0.0) / open as f32).floor();
+    min_width(folded) + extra * folded.iter().filter(|&&strip| !strip).count() as f32
+}
+
 /// Where one column, or one copy of it on a board, lies from side to side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Span {
@@ -105,13 +125,27 @@ pub fn jump(spans: &[Span], to: Span, width: f32) -> f32 {
         .max(0.0)
 }
 
-/// Where an arrow button scrolls: most of a window further, not past the end.
+/// Put the first incomplete column on the next page in full view. When a
+/// column itself is wider than the viewport, pan through it instead.
 pub fn page(spans: &[Span], view: f32, width: f32, right: bool) -> f32 {
     let (first, last) = ends(spans);
     let to = if right {
-        (view + width * 0.8).min(last + MARGIN - width)
+        spans
+            .iter()
+            .find(|s| s.right > view + width + 1.0)
+            .map(|s| s.left - MARGIN)
+            .filter(|&x| x > view + 1.0)
+            .unwrap_or(view + width * 0.8)
+            .min(last + MARGIN - width)
     } else {
-        (view - width * 0.8).max(first - MARGIN)
+        spans
+            .iter()
+            .rev()
+            .find(|s| s.left < view - 1.0)
+            .map(|s| s.right + MARGIN - width)
+            .filter(|&x| x < view - 1.0)
+            .unwrap_or(view - width * 0.8)
+            .max(first - MARGIN)
     };
     to.max(0.0)
 }
@@ -344,18 +378,33 @@ mod tests {
     fn columns_share_a_wide_window() {
         assert_eq!(widths(1603.0, &[false; 4]), [400.0; 4]);
         // Exactly the narrowest that fits, and one pixel less.
-        assert_eq!(widths(1203.0, &[false; 4]), [MIN_COLUMN; 4]);
-        assert_eq!(widths(1202.0, &[false; 4]), [MIN_COLUMN; 4]);
-        assert!(min_width(&[false; 4]) > 1202.0);
+        assert_eq!(widths(1059.0, &[false; 4]), [MIN_COLUMN; 4]);
+        assert_eq!(widths(1058.0, &[false; 4]), [MIN_COLUMN; 4]);
+        assert!(min_width(&[false; 4]) > 1058.0);
         assert_eq!(widths(2567.0, &[false; 8]), [320.0; 8]);
         assert_eq!(widths(200.0, &[false]), [MIN_COLUMN]);
+    }
+
+    #[test]
+    fn the_first_page_ends_after_a_whole_column() {
+        // Default desktop window with both panes open and room for the arrow.
+        let folded = [false; 4];
+        let lanes = widths(page_width(800.0, &folded), &folded);
+        assert_eq!(lanes, [266.0; 4]);
+        assert_eq!(lanes[..3].iter().sum::<f32>() + 2.0, 800.0);
+        let folded = [false, true, false, false];
+        assert_eq!(
+            widths(page_width(640.0, &folded), &folded),
+            [297.0, STRIP, 297.0, 297.0]
+        );
+        assert_eq!(page_width(100.0, &folded), min_width(&folded));
     }
 
     #[test]
     fn a_strip_leaves_the_rest_to_the_open_columns() {
         let folded = [false, true, false];
         assert_eq!(widths(846.0, &folded), [400.0, STRIP, 400.0]);
-        assert_eq!(min_width(&folded), 646.0);
+        assert_eq!(min_width(&folded), 574.0);
     }
 
     #[test]
@@ -403,7 +452,7 @@ mod tests {
         assert_eq!(jump(&spans, spans[0], 500.0), 80.0);
         assert_eq!(jump(&spans, spans[2], 500.0), 522.0);
         assert_eq!(jump(&spans, spans[1], 500.0), 301.0);
-        assert_eq!(page(&spans, 80.0, 500.0, true), 480.0);
+        assert_eq!(page(&spans, 80.0, 500.0, true), 381.0);
         assert_eq!(page(&spans, 480.0, 500.0, true), 522.0);
         assert_eq!(page(&spans, 300.0, 500.0, false), 80.0);
     }

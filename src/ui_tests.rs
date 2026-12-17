@@ -749,8 +749,12 @@ fn the_decision_mode_is_chosen_with_the_segmented_control() {
     } else {
         ("Autopilot", model::Mode::Autopilot)
     };
-    // Tall enough to show the whole Project page with the three demo repos.
-    interact_sized(&mut app, iced::Size::new(1200.0, 2000.0), |screen| {
+    // Keep the three repos and reach the control through the page's scrollable.
+    interact_sized(&mut app, iced::Size::new(1200.0, 800.0), |screen| {
+        screen.point_at(iced::Point::new(800.0, 450.0));
+        screen.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -2000.0 },
+        })]);
         screen.click(click).expect("the other side of the control");
     });
     assert_eq!(app.state.projects[0].mode, want);

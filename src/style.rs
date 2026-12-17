@@ -14,7 +14,7 @@ use crate::model::Kind;
 // ------------------------------------------------------------------ colours
 //
 // Contrast (WCAG 2.1; AA needs 4.5:1 for body text). The test at the end
-// of this file checks every text colour on every surface.
+// of this file checks the opaque palette and the board's action buttons.
 //   TEXT   on BG 16.5:1, on PANEL 15.7:1, on TASK 14.4:1
 //   TEXT_2 on BG 10.7:1, on PANEL 10.2:1, on TASK 9.4:1
 //   MUTED  on BG 6.4:1,  on PANEL 6.1:1,  on TASK 5.6:1
@@ -72,10 +72,12 @@ pub mod sp {
     pub const S12: f32 = 12.0;
     pub const S14: f32 = 14.0;
     pub const S16: f32 = 16.0;
+    pub const S18: f32 = 18.0;
     pub const S20: f32 = 20.0;
     pub const S24: f32 = 24.0;
     pub const S28: f32 = 28.0;
     pub const S32: f32 = 32.0;
+    pub const S36: f32 = 36.0;
 
     /// Inside a normal button: top and bottom, then the sides.
     pub const BUTTON: [f32; 2] = [S8, S14];
@@ -337,14 +339,16 @@ pub fn solid(color: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
 pub fn soft(color: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let strength = match status {
-            button::Status::Pressed => 0.34,
-            button::Status::Hovered => 0.26,
+            button::Status::Pressed => 0.24,
+            button::Status::Hovered => 0.20,
             button::Status::Disabled => 0.06,
             button::Status::Active => 0.15,
         };
         button::Style {
-            background: Some(Background::Color(color.scale_alpha(strength))),
-            text_color: color,
+            // Composite against a fixed base so a glowing or red card cannot
+            // reduce the label's contrast.
+            background: Some(Background::Color(mix(TASK, color, strength))),
+            text_color: mix(color, TEXT, 0.16),
             border: border(Color::TRANSPARENT, 0.0, radius::MD),
             ..button::Style::default()
         }
@@ -475,7 +479,7 @@ mod tests {
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
 
-    /// Every text colour passes WCAG AA (4.5:1) on every surface it is put on.
+    /// Base text colours and opaque surfaces, before interaction or animation.
     #[test]
     fn text_colours_pass_aa_on_every_surface() {
         let surfaces = [
@@ -483,6 +487,7 @@ mod tests {
             ("PANEL", PANEL),
             ("LANE", LANE),
             ("CARD", CARD),
+            ("CARD_HOVER", CARD_HOVER),
             ("TASK", TASK),
             ("TASK_HOVER", TASK_HOVER),
         ];
@@ -495,6 +500,8 @@ mod tests {
             ("ORANGE", ORANGE),
             ("GREEN", GREEN),
             ("VIOLET", VIOLET),
+            ("PINK", PINK),
+            ("CLAUDE", CLAUDE),
         ];
         for (surface, under) in surfaces {
             for (ink, over) in inks {
@@ -502,9 +509,27 @@ mod tests {
                 assert!(ratio >= 4.5, "{ink} on {surface}: {ratio:.2}:1");
             }
         }
-        for (fill, color) in [("VIOLET", VIOLET), ("GREEN", GREEN), ("RED", RED)] {
-            let ratio = contrast(INK, color);
-            assert!(ratio >= 4.5, "INK on {fill}: {ratio:.2}:1");
+    }
+
+    #[test]
+    fn action_labels_pass_aa_in_each_button_state() {
+        use button::Status::{Active, Disabled, Hovered, Pressed};
+        for state in [Active, Hovered, Pressed, Disabled] {
+            for look in [
+                solid(VIOLET)(&Theme::Dark, state),
+                solid(GREEN)(&Theme::Dark, state),
+                solid(RED)(&Theme::Dark, state),
+                soft(BLUE)(&Theme::Dark, state),
+                soft(RED)(&Theme::Dark, state),
+                soft(GREEN)(&Theme::Dark, state),
+            ] {
+                let Some(Background::Color(fill)) = look.background else {
+                    panic!("action requires a solid background");
+                };
+                assert_eq!((look.text_color.a, fill.a), (1.0, 1.0));
+                let ratio = contrast(look.text_color, fill);
+                assert!(ratio >= 4.5, "{state:?} {look:?}: {ratio:.2}:1");
+            }
         }
     }
 }

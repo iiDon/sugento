@@ -49,6 +49,7 @@ pub(super) fn lanes<'a>(
     project: &'a Project,
     repos: &[usize],
     room: f32,
+    viewport: f32,
     most: Option<f32>,
 ) -> (Vec<Lane<'a>>, f32) {
     let shown: Vec<&'a BoardColumn> = project
@@ -66,6 +67,7 @@ pub(super) fn lanes<'a>(
     let folded = board::folds(room, &choice, &bare);
     let need = board::min_width(&folded);
     let width = match most {
+        _ if need > room && need > viewport => board::page_width(viewport, &folded),
         _ if need > room => need,
         Some(most) => {
             let wide: f32 = folded
@@ -173,7 +175,7 @@ fn hover<'a>(control: impl Into<El<'a>>, words: String) -> El<'a> {
             .style(panel(CARD, LINE, radius::MD)),
         iced::widget::tooltip::Position::Bottom,
     )
-    .gap(6)
+    .gap(sp::S6)
     .into()
 }
 
@@ -370,7 +372,7 @@ fn arrow<'a>(left: bool, to: f32) -> El<'a> {
             ))),
             border: iced::Border {
                 color: LINE,
-                width: 1.0,
+                width: sp::HAIR,
                 radius: radius::ROUND.into(),
             },
             ..button::Style::default()
