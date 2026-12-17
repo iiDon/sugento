@@ -6446,7 +6446,7 @@ fn debug_settings() -> bool {
 }
 
 /// A heading over a group of rows.
-fn group<'a>(title: &'a str, items: Vec<El<'a>>) -> El<'a> {
+fn settings_group<'a>(title: &'a str, items: Vec<El<'a>>) -> El<'a> {
     column![section(title), rows(items)].spacing(sp::S8).into()
 }
 
@@ -6922,7 +6922,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 .into(),
             );
             vec![
-                group(
+                settings_group(
                     "GENERAL",
                     vec![
                         setting(
@@ -6952,8 +6952,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         ),
                     ],
                 ),
-                group("REPOS", repos),
-                group(
+                settings_group("REPOS", repos),
+                settings_group(
                     "WORKERS AND CHECKS",
                     vec![
                         setting(
@@ -6978,8 +6978,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         ),
                     ],
                 ),
-                group("STORAGE", vec![storage_row(settings)]),
-                group(
+                settings_group("STORAGE", vec![storage_row(settings)]),
+                settings_group(
                     "REMOVE",
                     vec![setting(
                         "Remove this project",
@@ -7014,7 +7014,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                 Message::ToggleWorker,
             );
             vec![
-                group(
+                settings_group(
                     "MODELS",
                     vec![
                         field(
@@ -7043,7 +7043,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         ),
                     ],
                 ),
-                group(
+                settings_group(
                     "WHILE WORK RUNS",
                     vec![
                         setting(
@@ -7082,7 +7082,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
         )],
         PAGE_SPEED => {
             let mut body = vec![
-                group(
+                settings_group(
                     "REPLIES",
                     vec![setting(
                         words::FASTER_REPLIES,
@@ -7090,7 +7090,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         saved_row(settings, Setting::Live, switch(project.live_session, Message::ToggleLiveSession)),
                     )],
                 ),
-                group(
+                settings_group(
                     "NEW WORKERS",
                     project
                         .repos
@@ -7110,7 +7110,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         .color(MUTED),
                 );
             }
-            body.push(group(
+            body.push(settings_group(
                 "TASKS",
                 vec![field(
                     "Time per task",
@@ -7165,8 +7165,8 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                     ),
                 ),
             ];
-            let mut body = vec![group("LOOK", look)];
-            body.push(group(
+            let mut body = vec![settings_group("LOOK", look)];
+            body.push(settings_group(
                 "UPDATES AND PLANS",
                 vec![
                     setting(
@@ -7188,7 +7188,7 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
             // An internal switch: shown only for testing, or to turn it
             // back off when it is on.
             if debug_settings() || app.state.old_chat {
-                body.push(group(
+                body.push(settings_group(
                     "TESTING",
                     vec![setting(
                         "Use the old chat view",
