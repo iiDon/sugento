@@ -400,10 +400,20 @@ pub const ALL_PROJECTS: &str = "All projects";
 /// A repo's worker limit when its team lead decides.
 pub const AUTO_WORKERS: &str = "Auto (team lead decides)";
 
+/// Disk space shown in Settings, in decimal units.
+pub fn disk_space(bytes: u64) -> String {
+    match bytes {
+        0 => "0 MB".to_owned(),
+        1..1_000_000 => "less than 1 MB".to_owned(),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
+        _ => format!("{:.1} GB", bytes as f64 / 1_000_000_000.0),
+    }
+}
+
 /// The kind of a new board column, as the "Add a column" buttons say it.
 pub fn column_kind(kind: Kind) -> &'static str {
     match kind {
-        Kind::Working => "Working",
+        Kind::Working => WORKING,
         Kind::InReview => "Being checked",
         Kind::NeedsYou => "Needs you",
         Kind::Ready => "Finished",
