@@ -44,6 +44,7 @@ mod rename;
 mod resume;
 mod review;
 mod roles;
+mod route;
 mod runner;
 mod safe_git;
 mod seed;
@@ -83,6 +84,7 @@ use model::{
     Who,
 };
 use roles::{Caller, Verb};
+use route::Route;
 use runner::{RunEvent, Tree, TurnRequest};
 
 /// How long the dot on a map line travels.
@@ -5890,6 +5892,25 @@ impl App {
         true
     }
 
+    /// A worker question must not discard a lead's unfinished block or
+    /// actions saved for the end of its turn. The inbox already holds the
+    /// question, so the lead can finish safely and read it next.
+    fn cut_for_mail(&mut self, pi: usize, target: AgentId, question: bool) -> bool {
+        let Some(agent) = self.state.projects[pi].agent(target) else {
+            return false;
+        };
+        if question
+            && (agent.outbox.waiting().next().is_some()
+                || actions::writing_block(&agent.turn_text, &agent.live))
+        {
+            return false;
+        }
+        agent.busy
+            && self.turns.contains_key(&(pi, target))
+            && self.lives.contains_key(&(pi, target))
+            && self.interrupt_for_message(pi, target)
+    }
+
     /// Stops a turn because the user has something new to say.
     fn interrupt(&mut self, pi: usize, id: AgentId) {
         self.stop_turn(pi, id, "Interrupted to read your message.");
@@ -6844,6 +6865,7 @@ impl App {
                     return Err(note.into());
                 };
                 let target = agent.id;
+                let target_role = agent.role.clone();
                 roles::may_send(role, &agent.role)?;
                 if project.ended(agent) {
                     return Err(format!("`{to}` has ended; use `reopen_card` first.").into());
@@ -6863,11 +6885,36 @@ impl App {
                     column_actions::answered(project, target);
                 }
                 let reply_to = answers(project, from, target);
-                project.deliver_reply(target, &from_name, &text, reply_to);
+                let own_lead = project.parent_of(from) == Some(target);
+                let task = match *role {
+                    Role::Worker { card, .. } => project.cards.iter().find(|c| c.id == card),
+                    _ => None,
+                };
+                // spawn_worker delivers the assignment as the first mail.
+                // Keep its reply link, but only a later message from the
+                // lead makes a routine update an answer that needs a turn.
+                let assignment = project.agent(from).and_then(|worker| {
+                    let first = worker.transcript.first()?;
+                    (first.id == 1 && first.text.strip_prefix(&task?.title)?.starts_with("\n\n"))
+                        .then_some(first.mail?)
+                });
+                let mail = route::Mail::Tell {
+                    text: &text,
+                    answers: reply_to.is_some() && reply_to != assignment,
+                    tracked: task
+                        .filter(|card| !now && !card.is_over())
+                        .and_then(|card| card.pr.as_ref())
+                        .filter(|pr| pr.state == "OPEN")
+                        .map(|pr| pr.number),
+                };
+                let routed = route::route(role, &target_role, own_lead, mail);
+                if routed == Route::Quiet {
+                    project.deliver_quiet(target, &from_name, &text, reply_to);
+                } else {
+                    project.deliver_reply(target, &from_name, &text, reply_to);
+                }
                 // It now waits for the one it reports to.
-                if project.parent_of(from) == Some(target)
-                    && let Some(agent) = project.agent_mut(from)
-                {
+                if own_lead && let Some(agent) = project.agent_mut(from) {
                     agent.reported = true;
                 }
                 self.note_pulse(pi, from, target);
@@ -6876,21 +6923,29 @@ impl App {
                 // orchestrator to anyone, a lead to its own workers), and only
                 // when the target has a live turn to cut; otherwise it is a
                 // normal tell and waits for the end of its running turn.
-                if now {
-                    let cut = self.state.projects[pi]
-                        .agent(target)
-                        .is_some_and(|a| a.busy && sends_down(&caller.role, &a.role))
-                        && self.turns.contains_key(&(pi, target))
-                        && self.lives.contains_key(&(pi, target));
-                    // Only a successful cut counts: if the interrupt itself
-                    // fails (the turn runs on the per-turn runner, or an
-                    // earlier cut is still open) nothing is done.
-                    let cut = cut && self.interrupt_for_message(pi, target);
-                    said = Some(if cut {
-                        "interrupted: its running step was cut; it reads your message next."
-                    } else {
-                        "queued: `now` only cuts a running live step, from the orchestrator or from a lead to its own workers; it reads your message when its step ends."
-                    });
+                // A worker's question to a lead is urgent by itself: it cuts
+                // the busy lead like a message from the user does.
+                let asks = routed == Route::Cut;
+                if now || asks {
+                    let cut = (asks || sends_down(role, &target_role))
+                        && self.cut_for_mail(pi, target, asks);
+                    said = match (cut, asks) {
+                        (true, true) => Some(
+                            "interrupted: your question cut its running step; it reads it next.",
+                        ),
+                        (true, false) => Some(
+                            "interrupted: its running step was cut; it reads your message next.",
+                        ),
+                        // Not busy, or its step could not be cut: it reads the
+                        // question as its next turn, as any message.
+                        (false, true) if !now => None,
+                        (false, true) => Some(
+                            "queued: its running step could not be cut; it reads your question when the step ends.",
+                        ),
+                        (false, false) => Some(
+                            "queued: `now` only cuts a running live step, from the orchestrator or from a lead to its own workers; it reads your message when its step ends.",
+                        ),
+                    };
                 }
             }
             Action::Report { text } => {
@@ -6972,12 +7027,30 @@ impl App {
                     .iter_mut()
                     .find(|c| c.id == card)
                     .ok_or("Your task is not on the board any more.")?;
+                // Blocks can repeat a completion just like report_done.
+                if item.done {
+                    return Ok(Applied(None, None));
+                }
                 item.done = true;
                 item.finished = Some(true);
+                // A closed PR produces neither a merge nor a NoPr event.
+                let closed = item.pr.as_ref().is_some_and(|pr| pr.state == "CLOSED");
                 if let Some(parent) = project.parent_of(from) {
                     let text = format!("Task finished. {summary}");
                     let reply_to = answers(project, from, parent);
-                    project.deliver_reply(parent, &from_name, &text, reply_to);
+                    // Routine news: the app takes the pull request from here
+                    // and wakes the lead when it merges, fails or is missing.
+                    let lead = project.agent(parent).map(|a| a.role.clone());
+                    let mail = route::Mail::Done { summary: &summary };
+                    let routed = lead.map(|lead| route::route(role, &lead, true, mail));
+                    if routed == Some(Route::Quiet) && !closed {
+                        project.deliver_quiet(parent, &from_name, &text, reply_to);
+                    } else {
+                        project.deliver_reply(parent, &from_name, &text, reply_to);
+                        if routed == Some(Route::Cut) {
+                            self.cut_for_mail(pi, parent, true);
+                        }
+                    }
                 }
             }
             Action::Spawn {
@@ -12124,6 +12197,182 @@ pub(crate) mod tests {
                 .any(|m| m.contains("urgent from below"))
         );
         app.halt_all();
+    }
+
+    #[test]
+    fn a_workers_question_cuts_its_busy_live_lead_like_a_user_message() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker, lead, live) = busy_live_lead();
+        let to = app.state.projects[0].agent(lead).unwrap().name.clone();
+        let tell = Action::Tell {
+            to,
+            text: "Which endpoint returns the users?".to_owned(),
+            now: false,
+        };
+        let _ = app.apply_actions(0, worker, vec![tell]);
+        assert!(live.was_cut() && !live.is_over());
+        assert!(!app.turns.contains_key(&(0, lead)));
+        let notes = &app.state.projects[0].agent(worker).unwrap().notes;
+        assert!(
+            notes.iter().any(|n| n.contains("interrupted:")),
+            "{notes:?}"
+        );
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(!agent.busy && !agent.stopped_by_user);
+        assert!(agent.inbox.iter().any(|m| m.contains("Which endpoint")));
+        app.halt_all();
+    }
+
+    fn busy_live_lead() -> (App, AgentId, AgentId, session::Live) {
+        let (mut app, worker) = resumed_worker();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let agent = app.state.projects[0].agent_mut(lead).unwrap();
+        agent.busy = false;
+        agent.ready = true;
+        agent.inbox.clear();
+        let _ = app.answer(lead, "go");
+        let live = session::tests::started(0);
+        live.send("slow job", true, None).unwrap();
+        app.lives.insert((0, lead), live.clone());
+        app.state.projects[0].agent_mut(lead).unwrap().busy = true;
+        (app, worker, lead, live)
+    }
+
+    #[test]
+    fn a_question_waits_for_a_streaming_or_pending_action() {
+        let rt = session::tests::runtime();
+        let _guard = rt.enter();
+        let (mut app, worker, lead, live) = busy_live_lead();
+        let number = app.turns[&(0, lead)].number;
+        let to = app.state.projects[0].agent(lead).unwrap().name.clone();
+        let block = "```sugento\n{\"do\":\"report\",\"text\":\"ready\"}\n```";
+        for (text, event) in [
+            ("أي فرع؟", RunEvent::Delta("```sugento\n{".into())),
+            ("Which endpoint?", RunEvent::Text(block.into())),
+        ] {
+            let _ = app.on_run(0, lead, number, event);
+            let tell = Action::Tell {
+                to: to.clone(),
+                text: text.into(),
+                now: false,
+            };
+            let _ = app.apply_actions(0, worker, vec![tell]);
+            assert!(!live.was_cut());
+            assert!(
+                app.state.projects[0]
+                    .agent(lead)
+                    .unwrap()
+                    .inbox
+                    .iter()
+                    .any(|m| m.contains(text))
+            );
+        }
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert_eq!(agent.outbox.waiting().count(), 1);
+        app.halt_all();
+    }
+
+    #[test]
+    fn a_finished_task_is_kept_for_the_lead_and_starts_no_turn() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let worker = app.state.projects[0].cards[0].worker;
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        app.state.projects[0].agent_mut(lead).unwrap().inbox.clear();
+        let done = Action::Done {
+            summary: "Added the page; PR #4.".into(),
+        };
+        let _ = app.apply_actions(0, worker, vec![done.clone(), done]);
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(agent.inbox.is_empty(), "{:?}", agent.inbox);
+        assert_eq!(
+            agent
+                .notes
+                .iter()
+                .filter(|n| n.contains("Task finished"))
+                .count(),
+            1
+        );
+        // It still shows in the lead's chat.
+        assert_eq!(
+            agent
+                .transcript
+                .iter()
+                .filter(|e| e.text.contains("Added the page"))
+                .count(),
+            1
+        );
+        // A question from the same worker still wakes it.
+        let to = agent.name.clone();
+        let ask = Action::Tell {
+            to,
+            text: "Shall I also add the test?".into(),
+            now: false,
+        };
+        let _ = app.apply_actions(0, worker, vec![ask]);
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(agent.inbox.iter().any(|m| m.contains("Shall I")));
+    }
+
+    #[test]
+    fn tracked_news_survives_reload_once_and_a_follow_up_answer_wakes_the_lead() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let lead = project.lead_of(0).unwrap().id;
+        let to = project.agent(lead).unwrap().name.clone();
+        project.agent_mut(lead).unwrap().inbox.clear();
+        let card = &mut project.cards[0];
+        card.pr = Some(PrInfo {
+            number: 4,
+            branch: card.branch.clone(),
+            state: "OPEN".into(),
+            review: String::new(),
+            mergeable: "UNKNOWN".into(),
+            checks_total: 1,
+            checks_passed: 1,
+            checks_failed: 0,
+        });
+        let worker = card.worker;
+        let agent = project.agent_mut(worker).unwrap();
+        agent.turn_mail = agent.mail_ids(agent.inbox.iter());
+        agent.inbox.clear();
+        let assignment = answers(project, worker, lead).unwrap();
+        let news = Action::Tell {
+            to: to.clone(),
+            text: "PR open, checks green".into(),
+            now: false,
+        };
+        let _ = app.apply_actions(0, worker, vec![news.clone()]);
+        let saved = serde_json::to_vec(&app.state.projects[0]).unwrap();
+        let project = &mut app.state.projects[0];
+        *project = serde_json::from_slice(&saved).unwrap();
+        let index = project.agents.iter().position(|a| a.id == lead).unwrap();
+        let agent = &project.agents[index];
+        assert!(agent.inbox.is_empty());
+        let entry = agent.transcript.last().unwrap();
+        assert_eq!(entry.reply_to, Some(assignment));
+        let id = entry.mail.unwrap();
+        project.deliver(lead, "user", "next");
+        let (notes, mail) = thread_brief::take(project, index);
+        let prompt = turn_prompt(String::new(), false, &notes, &mail);
+        assert_eq!(prompt.matches("PR open, checks green").count(), 1);
+        assert!(project.agents[index].mail_ids(notes.iter()).contains(&id));
+        let (notes, mail) = thread_brief::take(project, index);
+        assert!(notes.is_empty() && mail.is_empty());
+
+        project.deliver(worker, &to, "How are checks?");
+        let agent = project.agent_mut(worker).unwrap();
+        agent.turn_mail = agent.mail_ids(agent.inbox.iter());
+        let _ = app.apply_actions(0, worker, vec![news]);
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(
+            agent
+                .inbox
+                .iter()
+                .any(|m| m.contains("PR open, checks green"))
+        );
     }
 
     #[test]
