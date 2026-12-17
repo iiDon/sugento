@@ -297,6 +297,9 @@ pub struct Agent {
     /// told, so it hears each decision made in a card thread once.
     #[serde(default)]
     pub decided: u64,
+    /// Lines evicted from the short card brief before General heard them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_decisions: Vec<(u64, String)>,
     /// The thread the agent's next words go to: where the user last wrote.
     #[serde(skip)]
     pub reply_thread: Thread,
@@ -460,6 +463,7 @@ impl Agent {
             seen: BTreeMap::new(),
             chats: BTreeMap::new(),
             decided: 0,
+            pending_decisions: Vec::new(),
             reply_thread: Thread::General,
             turn_thread: Thread::General,
             cut_thread: Thread::General,

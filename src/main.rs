@@ -7091,17 +7091,28 @@ impl App {
             let (notes, mail) = thread_brief::take(project, index);
             let agent = &project.agents[index];
             let card = thread_card(project, agent);
+            // A live process belongs to one chat. Even a new card with no
+            // session id must never inherit General's live Claude process.
+            let switched_chat = agent.role == Role::Chief && agent.cut_thread != agent.reply_thread;
+            let reopening = project.live_session
+                && matches!(agent.spec.provider, Provider::Claude | Provider::Codex)
+                && !self.live_off.contains(&(pi, id))
+                && self.lives.get(&(pi, id)).is_none_or(session::Live::is_over);
             let (preamble, instructions) = opening_in(project, agent, wanted, pass.is_some(), card);
             // A card thread has its own short chat: it is told the card and
             // the project, not the General history. A new chat gets the whole
             // brief; after that only what changed is told.
             let told = card.and_then(|card| {
-                let held = agent.chats.get(&card).filter(|c| c.session.is_some());
+                let held = agent
+                    .chats
+                    .get(&card)
+                    .filter(|c| !reopening && c.session.is_some());
                 let (said, told) = thread_brief::tell(project, card, held.map(|c| &c.told))?;
                 Some((card, said, told))
             });
             // General hears each decision made in a card thread once.
-            let general = (told.is_none() && agent.role == Role::Chief).then_some(project.decided);
+            let general = (told.is_none() && agent.role == Role::Chief)
+                .then(|| thread_brief::General::new(project, agent));
             let said = match &told {
                 Some((_, said, _)) => said.clone(),
                 None if general.is_some() => {
@@ -7258,6 +7269,7 @@ impl App {
                 && !self.live_off.contains(&(pi, id));
             if !wants_live
                 || tool_changed
+                || switched_chat
                 || !self
                     .lives
                     .get(&(pi, id))
@@ -7482,8 +7494,8 @@ impl App {
                 } else {
                     agent.session = Some(session);
                     agent.primed = true;
-                    if let Some(decided) = turn.general {
-                        agent.decided = decided;
+                    if let Some(general) = &turn.general {
+                        general.received(agent);
                     }
                     if let Some(version) = given {
                         agent.instructions = version;
@@ -7621,6 +7633,18 @@ impl App {
                 }
                 let mut broke = None;
                 let role = agent.role.clone();
+                // Session can precede a crash, a limit or a dropped prompt.
+                // The retry must not depend on the rejected turn's brief.
+                let empty = turn.empty && turn.resumed && !turn.output;
+                if (failed || empty)
+                    && let Some((card, _)) = &turn.chat
+                    && let Some(chat) = agent.chats.get_mut(card)
+                {
+                    chat.told = Default::default();
+                }
+                if let Some(general) = &turn.general {
+                    general.finish(agent, empty || (failed && !turn.answered));
+                }
                 let unsent = agent.unsent.take();
                 let turn = self.turns.remove(&(pi, id));
                 if turn.as_ref().is_some_and(|t| t.retire_live)
@@ -7628,9 +7652,6 @@ impl App {
                 {
                     live.close();
                 }
-                let empty = turn
-                    .as_ref()
-                    .is_some_and(|t| t.empty && t.resumed && !t.output);
                 let connected = turn.as_ref().is_some_and(|t| t.connected);
                 let used = turn.map(|t| t.used).unwrap_or_default();
                 if let Some(error) = error {
@@ -9789,7 +9810,7 @@ struct Turn {
     chat: Option<(u64, thread_brief::Told)>,
     /// Set when the orchestrator's turn runs in General: how many decisions
     /// it has heard after this turn (kept once the tool has the prompt).
-    general: Option<u64>,
+    general: Option<thread_brief::General>,
     /// All the turn was told, for tests that count the text sent.
     #[cfg(test)]
     prompt: String,

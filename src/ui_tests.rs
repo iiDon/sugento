@@ -3019,9 +3019,12 @@ fn the_orchestrators_resend_stays_in_its_card_thread() {
     assert!(turn.resumed);
     let again = turn.prompt.clone();
     let at = |text: &str, word: &str| text.find(word).unwrap_or_else(|| panic!("{word}: {text}"));
-    assert!(at(&again, "one") < at(&again, "two") && at(&again, "two") < at(&again, "three"));
-    // Only the "interrupted" line of the steered first turn is not repeated.
-    assert!(first.ends_with(&again), "{first}\n--\n{again}");
+    let one = at(&again, "[from user] one");
+    let two = at(&again, "[from user] two");
+    assert!(one < two && two < at(&again, "[from user] three"));
+    // The fresh process also gets the full brief.
+    assert!(again.contains("only about card"), "{again}");
+    assert!(first.ends_with(&again[one..]), "{first}\n--\n{again}");
     assert_eq!(chief_of(&app, chief).reply_thread, there);
 }
 
@@ -3279,6 +3282,7 @@ fn a_restart_in_the_middle_of_a_card_turn_continues_in_the_card_chat() {
     assert_eq!(chief_of(&app, chief).cut_thread, there);
     // Closed and opened again from what was saved.
     let saved = serde_json::to_string(&app.state).unwrap();
+    let told = chief_of(&app, chief).chats[&card].told.clone();
     let mut app = crate::tests::test_app();
     app.state = serde_json::from_str(&saved).unwrap();
     for agent in &mut app.state.projects[0].agents {
@@ -3286,16 +3290,72 @@ fn a_restart_in_the_middle_of_a_card_turn_continues_in_the_card_chat() {
     }
     app.state.current = Some(0);
     assert!(chief_of(&app, chief).chats[&card].session.is_some());
+    assert!(!told.card.is_empty());
+    assert_eq!(chief_of(&app, chief).chats[&card].told, told);
     let _ = app.restart_cut_turns();
     let agent = chief_of(&app, chief);
     assert_eq!(agent.turn_thread, there, "the card's chat carries on");
     let text = prompt_of(&app, chief);
     assert!(text.contains("restarted"), "{text}");
-    assert!(
-        !text.contains("only about card"),
-        "it has the brief already"
-    );
+    assert!(text.contains("only about card"), "{text}");
     assert!(agent.session.is_none(), "General's chat was not used");
+}
+
+#[test]
+fn a_card_gets_its_brief_after_a_limit_and_a_provider_change() {
+    use crate::runner::RunEvent;
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let there = model::Thread::Card(card);
+    say(&mut app, chief, there, "start");
+    give_session(&mut app, chief, "card-1");
+    end_turn(&mut app, chief);
+    say(&mut app, chief, there, "more");
+    assert!(!prompt_of(&app, chief).contains("only about card"));
+    give_session(&mut app, chief, "card-1");
+    let number = app.turns[&(0, chief)].number;
+    let error = Some("usage limit reached, resets in 1 hour".to_owned());
+    let _ = app.on_run(0, chief, number, RunEvent::Finished { error });
+    assert!(chief_of(&app, chief).resume.limited);
+    chief_mut(&mut app.state.projects[0]).resume.paused_until = 0;
+    let _ = app.after_change(0);
+    assert!(prompt_of(&app, chief).contains("only about card"));
+    give_session(&mut app, chief, "card-1");
+    end_turn(&mut app, chief);
+    for provider in ["codex", "gemini", "claude"] {
+        chief_mut(&mut app.state.projects[0]).set_spec(model::ModelSpec::parse(provider).unwrap());
+        say(&mut app, chief, there, provider);
+        assert!(prompt_of(&app, chief).contains("only about card"));
+        give_session(&mut app, chief, provider);
+        end_turn(&mut app, chief);
+    }
+}
+
+#[test]
+fn live_chats_are_separate_and_a_reopened_process_gets_the_card_brief() {
+    for provider in ["claude", "codex"] {
+        let (mut app, chief) = quiet_chief_app();
+        app.state.projects[0].live_session = true;
+        chief_mut(&mut app.state.projects[0]).set_spec(model::ModelSpec::parse(provider).unwrap());
+        let there = model::Thread::Card(app.state.projects[0].cards[0].id);
+        say(&mut app, chief, model::Thread::General, "plans");
+        let general = app.lives[&(0, chief)].clone();
+        give_session(&mut app, chief, "general");
+        end_turn(&mut app, chief);
+        say(&mut app, chief, there, "details");
+        assert!(general.is_over());
+        give_session(&mut app, chief, "card");
+        end_turn(&mut app, chief);
+        let live = app.lives[&(0, chief)].clone();
+        say(&mut app, chief, there, "more");
+        assert!(!live.is_over());
+        assert!(!prompt_of(&app, chief).contains("only about card"));
+        give_session(&mut app, chief, "card");
+        end_turn(&mut app, chief);
+        live.close();
+        say(&mut app, chief, there, "back");
+        assert!(prompt_of(&app, chief).contains("only about card"));
+    }
 }
 
 #[test]
@@ -3541,6 +3601,41 @@ fn general_hears_each_decision_made_in_a_card_thread_once() {
     end_turn(&mut app, chief);
     say(&mut app, chief, general, "and now");
     assert!(!prompt_of(&app, chief).contains("dark mode first"));
+}
+
+#[test]
+fn a_dropped_general_prompt_replays_only_the_unheard_decisions_even_after_restart() {
+    let (mut app, chief) = quiet_chief_app();
+    let card = app.state.projects[0].cards[0].id;
+    let general = model::Thread::General;
+    crate::thread_brief::decide(&mut app.state.projects[0], card, "already heard");
+    say(&mut app, chief, general, "start");
+    give_session(&mut app, chief, "general");
+    end_turn(&mut app, chief);
+    for n in 0..15 {
+        crate::thread_brief::decide(&mut app.state.projects[0], card, &format!("choice {n:02}"));
+    }
+    app.save();
+    app.state = crate::store::load();
+    say(&mut app, chief, general, "news");
+    let first = prompt_of(&app, chief);
+    assert!(!first.contains("already heard"));
+    assert_eq!(first.matches("choice ").count(), 15);
+    give_session(&mut app, chief, "general");
+    crate::thread_brief::decide(&mut app.state.projects[0], card, "made during turn");
+    let number = app.turns[&(0, chief)].number;
+    let _ = app.on_run(0, chief, number, crate::runner::RunEvent::Empty);
+    end_turn(&mut app, chief);
+    let retry = prompt_of(&app, chief);
+    assert_eq!(retry.matches("choice ").count(), 15);
+    assert_eq!(retry.matches("made during turn").count(), 1);
+    give_session(&mut app, chief, "general");
+    end_turn(&mut app, chief);
+    app.state = crate::store::load();
+    assert!(chief_of(&app, chief).pending_decisions.is_empty());
+    say(&mut app, chief, general, "again");
+    let next = prompt_of(&app, chief);
+    assert!(!next.contains("choice ") && !next.contains("made during turn"));
 }
 
 /// Talks in five card threads while the board moves, from the real prompts.

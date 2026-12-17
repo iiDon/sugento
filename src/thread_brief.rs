@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Project, Thread, Who};
+use crate::model::{Agent, Project, Role, Thread, Who};
 
 /// Decisions kept, newest last. Older ones fall off.
 const KEEP_DECISIONS: usize = 12;
@@ -60,7 +60,16 @@ pub fn decide(project: &mut Project, card: u64, what: &str) {
     project.decisions.push(line);
     project.decided += 1;
     let extra = project.decisions.len().saturating_sub(KEEP_DECISIONS);
-    project.decisions.drain(..extra);
+    let first = project.decided - project.decisions.len() as u64 + 1;
+    let dropped = project.decisions.drain(..extra);
+    if let Some(chief) = project.agents.iter_mut().find(|a| a.role == Role::Chief) {
+        for (number, line) in (first..).zip(dropped) {
+            // The running General turn can still be rejected after Session.
+            if number > chief.decided || (chief.in_flight && chief.cut_thread == Thread::General) {
+                chief.pending_decisions.push((number, line));
+            }
+        }
+    }
 }
 
 /// The decisions written after a chat saw `seen` of them (a count of
@@ -73,12 +82,12 @@ fn decided_since(project: &Project, seen: u64) -> &[String] {
 }
 
 /// The decision lines under a heading, or nothing when there are none.
-fn listed(head: &str, lines: &[String]) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-    let mut text = format!("\n{head}");
+fn listed<'a>(head: &str, lines: impl IntoIterator<Item = &'a String>) -> String {
+    let mut text = String::new();
     for line in lines {
+        if text.is_empty() {
+            text.push_str(&format!("\n{head}"));
+        }
         text.push_str(&format!("\n- {line}"));
     }
     text
@@ -211,7 +220,9 @@ pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option
         board: board(project),
         decided: project.decided,
     };
-    let Some(told) = told else {
+    // An older save (or an interrupted turn) can have a session id but
+    // no trustworthy baseline for this chat.
+    let Some(told) = told.filter(|t| !t.card.is_empty()) else {
         return Some((brief(project, card), now));
     };
     let mut text = String::new();
@@ -229,6 +240,33 @@ pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option
     Some((said, now))
 }
 
+/// A session id acknowledges the prompt, but a later empty Claude result
+/// or limit can explicitly reject it. Keep enough to undo that acknowledgement.
+pub struct General {
+    through: u64,
+    before: u64,
+}
+
+impl General {
+    pub fn new(project: &Project, agent: &Agent) -> Self {
+        Self {
+            through: project.decided,
+            before: agent.session.as_ref().map_or(0, |_| agent.decided),
+        }
+    }
+
+    pub fn received(&self, agent: &mut Agent) {
+        agent.decided = self.through;
+    }
+
+    pub fn finish(&self, agent: &mut Agent, rejected: bool) {
+        if rejected {
+            agent.decided = self.before;
+        }
+        agent.pending_decisions.retain(|(n, _)| *n > agent.decided);
+    }
+}
+
 /// The decisions the General chat has not been told yet: all of them for a
 /// new chat (`seen` is None), else the ones written after it saw `seen`.
 /// None when there is nothing new.
@@ -243,7 +281,13 @@ pub fn for_general(project: &Project, seen: Option<u64>) -> Option<String> {
             decided_since(project, seen),
         ),
     };
-    let text = listed(head, lines);
+    let chief = project.chief()?;
+    let older = chief
+        .pending_decisions
+        .iter()
+        .filter(|(n, _)| *n > chief.decided)
+        .map(|(_, line)| line);
+    let text = listed(head, older.chain(lines));
     (!text.is_empty()).then(|| format!("[from system]{text}"))
 }
 
