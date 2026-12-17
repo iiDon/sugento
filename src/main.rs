@@ -3362,6 +3362,8 @@ impl App {
                 Task::none()
             }
             Message::OpenCard(card) => {
+                self.cancel_ask = None;
+                self.remove_ask = None;
                 self.popup = Some((card, Instant::now()));
                 self.popup_github = self.project().and_then(|project| {
                     let item = project.cards.iter().find(|c| c.id == card)?;
@@ -3863,7 +3865,12 @@ impl App {
                 } else if self.agent_popup.is_some() {
                     self.agent_popup = None;
                 } else if self.popup.is_some() {
-                    self.popup = None;
+                    // Escape backs out of the question before closing the card.
+                    if self.remove_ask.is_none() && self.cancel_ask.is_none() {
+                        return self.update(Message::ClosePopup);
+                    }
+                    self.remove_ask = None;
+                    self.cancel_ask = None;
                 } else if self.settings.is_some() {
                     self.settings = None;
                 } else if self.page == Page::Plan && self.plan_view.selected.is_some() {
@@ -3901,6 +3908,8 @@ impl App {
                 Task::none()
             }
             Message::ChatWith(id) => {
+                self.remove_ask = None;
+                self.cancel_ask = None;
                 self.popup = None;
                 self.selected = Some(id);
                 Task::none()
@@ -4682,6 +4691,7 @@ impl App {
                 exit_when_ended()
             }
             Message::CancelCard(card_id) => {
+                self.remove_ask = None;
                 let Some(pi) = self.state.current else {
                     return Task::none();
                 };
@@ -4764,11 +4774,20 @@ impl App {
                 Task::batch(tasks)
             }
             Message::AskRemove(card) => {
-                self.remove_ask = card;
+                self.cancel_ask = None;
+                self.remove_ask = card.filter(|id| self.popup.is_some_and(|(open, _)| open == *id));
                 Task::none()
             }
             Message::DismissCard(card_id) => {
+                // Consume one confirmation before even starting the folder
+                // check. A queued second click must not start another check.
+                if self.remove_ask != Some(card_id)
+                    || !self.popup.is_some_and(|(open, _)| open == card_id)
+                {
+                    return Task::none();
+                }
                 self.remove_ask = None;
+                self.popup = None;
                 let Some(pi) = self.state.current else {
                     return Task::none();
                 };
@@ -4892,7 +4911,6 @@ impl App {
                 {
                     agent.remove_warned = true;
                     // The card itself shows the warning.
-                    self.popup = None;
                     self.notice = Some(
                         "That card has unpushed work. Press Remove card again to remove it."
                             .to_owned(),
@@ -8638,7 +8656,11 @@ impl App {
 
     /// The user's Remove card.
     fn dismiss(&mut self, pi: usize, card_id: u64) -> Task<Message> {
-        self.popup = None;
+        if self.state.current == Some(pi) && self.popup.is_some_and(|(open, _)| open == card_id) {
+            self.popup = None;
+            self.remove_ask = None;
+            self.cancel_ask = None;
+        }
         let Some(project) = self.state.projects.get_mut(pi) else {
             return Task::none();
         };
@@ -10530,6 +10552,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn remove_confirmation_belongs_to_one_open_card_and_is_consumed_once() {
+        let (mut app, card, worker) = merged_app();
+        app.state.current = Some(0);
+        app.popup = Some((card, Instant::now()));
+        let _ = app.update(Message::CancelCard(card));
+        let _ = app.update(Message::AskRemove(Some(card)));
+        assert_eq!(app.cancel_ask, None);
+        assert_eq!(app.remove_ask, Some(card));
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.remove_ask, None);
+        assert_eq!(app.popup.unwrap().0, card);
+        let _ = app.update(Message::DismissCard(card));
+        assert!(app.state.projects[0].agent(worker).is_some());
+        let _ = app.update(Message::AskRemove(Some(card)));
+        let _ = app.update(Message::ChatWith(worker));
+        let _ = app.update(Message::OpenCard(card));
+        assert_eq!(app.remove_ask, None);
+        let _ = app.update(Message::AskRemove(Some(card)));
+        let _ = app.update(Message::DismissCard(card));
+        assert!(app.state.projects[0].agent(worker).is_none());
+        assert_eq!(app.remove_ask, None);
+        app.popup = Some((card + 1, Instant::now()));
+        let _ = app.update(Message::DismissCard(card));
+        assert_eq!(app.popup.unwrap().0, card + 1);
+    }
+
+    #[test]
     fn removing_a_card_with_unpushed_work_warns_first() {
         let (mut app, card, worker) = merged_app();
         app.state.current = Some(0);
@@ -10537,6 +10586,8 @@ pub(crate) mod tests {
         let project = &app.state.projects[0];
         assert!(project.agent(worker).unwrap().remove_warned);
         assert!(project.cards[0].label.contains("Unpushed work"));
+        app.popup = Some((card, Instant::now()));
+        let _ = app.update(Message::AskRemove(Some(card)));
         let _ = app.update(Message::DismissCard(card));
         assert!(app.state.projects[0].cards.is_empty());
     }
