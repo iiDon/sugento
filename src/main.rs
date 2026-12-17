@@ -302,6 +302,16 @@ fn tint_title_bar(window: &dyn iced::window::Window) {
 /// The tick at which `--demo --born` sets the columns up.
 const BORN_TICK: u64 = 300;
 
+/// One press of − or + on a repo's worker limit. Auto (0) goes to 1 on +,
+/// and − stops at 1: Auto is its own choice, not a step below 1.
+fn workers_step(now: usize, step: i32) -> usize {
+    match now {
+        0 if step > 0 => 1,
+        0 => 0,
+        n => (n as i32 + step).clamp(1, 20) as usize,
+    }
+}
+
 /// The value that follows `name` on the command line.
 fn argument(name: &str) -> Option<String> {
     let mut args = std::env::args().skip_while(move |arg| arg != name);
@@ -747,6 +757,7 @@ pub enum Row {
     Usage,
     OldChat,
     Zoom,
+    BoardZoom,
     Profile,
     Motion,
 }
@@ -784,6 +795,7 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
         Message::ToggleUsage => Row::Usage,
         Message::ToggleOldChat => Row::OldChat,
         Message::Zoom(_) => Row::Zoom,
+        Message::BoardZoom(_) => Row::BoardZoom,
         Message::SetProfile(_) => Row::Profile,
         Message::ToggleMotion => Row::Motion,
         _ => return None,
@@ -899,8 +911,11 @@ pub enum Message {
     ShowMcp(String),
     SetMode(model::Mode),
     Parallel(i32),
-    /// Change how many workers one repo's lead may run at once.
+    /// Change how many workers one repo's lead may run at once. It stays
+    /// at 1 or more; `RepoWorkersAuto` lets the team lead decide.
     RepoWorkers(usize, i32),
+    /// Let one repo's team lead decide how many workers it runs.
+    RepoWorkersAuto(usize),
     /// Switch copying build folders into new worker folders, for one repo.
     RepoSeed(usize),
     /// Also seed from other worker folders, for one repo.
@@ -937,6 +952,8 @@ pub enum Message {
         Result<Vec<github::Issue>, String>,
     ),
     Zoom(i32),
+    /// The board zoom, in steps of 10%, like Ctrl and the mouse wheel.
+    BoardZoom(i32),
     AddRepo,
     RepoAdded(Option<PathBuf>),
     /// Pick another folder for one repo.
@@ -1765,8 +1782,16 @@ impl App {
                 let _ = app.update(Message::OpenAgent(id));
             }
         }
+        // `--settings [page]` opens the settings, at a page by its name.
         if demo && std::env::args().any(|arg| arg == "--settings") {
             let _ = app.update(Message::OpenSettings);
+            let wanted = argument("--settings").unwrap_or_default();
+            if let Some(page) = ui::SETTINGS_PAGES
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(&wanted))
+            {
+                let _ = app.update(Message::SettingsPage(page));
+            }
         }
         // `--jump` presses Ctrl+J once; `--palette <words>` opens the command
         // palette with the words typed in it.
@@ -3103,6 +3128,7 @@ impl App {
         // "Saved" shows beside the control that saved, and only after it did.
         let mark = match &message {
             Message::RepoWorkers(index, _)
+            | Message::RepoWorkersAuto(index)
             | Message::RepoSeed(index)
             | Message::RepoSeedWorkers(index)
             | Message::ManagedSeedAllow(index)
@@ -3377,6 +3403,7 @@ impl App {
                     | Message::PrTalk(..)
                     | Message::FitBoard
                     | Message::Zoom(_)
+                    | Message::BoardZoom(_)
                     | Message::Grab(_)
                     | Message::Peek(_)
                     | Message::Copy(_)
@@ -3653,12 +3680,13 @@ impl App {
                 // Ctrl + wheel makes the boards bigger or
                 // smaller. The wheel also scrolled the area, so put it back.
                 if self.ctrl && lines != 0.0 {
-                    let step = if lines > 0.0 { 10 } else { -10 };
-                    let percent = (self.state.board_zoom * 100.0).round() as i32 + step;
-                    self.state.board_zoom = percent.clamp(20, 200) as f32 / 100.0;
-                    self.save();
+                    self.step_board_zoom(if lines > 0.0 { 1 } else { -1 });
                     return iced::widget::operation::scroll_to(BOARD, self.board_at);
                 }
+                Task::none()
+            }
+            Message::BoardZoom(step) => {
+                self.step_board_zoom(step);
                 Task::none()
             }
             Message::LaneScrolled(repo, column, at) => {
@@ -4212,7 +4240,8 @@ impl App {
                     column_names: BTreeMap::new(),
                     seed_typed: BTreeMap::new(),
                     confirm_reset: false,
-                    build_bytes: None,
+                    // The demo has no folders to count: it shows a sample.
+                    build_bytes: self.demo.then_some(Some(demo::BUILD_BYTES)),
                     confirm_free: false,
                     free_note: String::new(),
                     page: 0,
@@ -4240,6 +4269,9 @@ impl App {
             }
             Message::SettingsPage(page) => {
                 if let Some(settings) = &mut self.settings {
+                    if settings.page != page {
+                        settings.confirm_free = false;
+                    }
                     settings.page = page;
                     settings.saved = None;
                 }
@@ -4328,7 +4360,12 @@ impl App {
             }),
             Message::RepoWorkers(index, step) => self.edit_project(|p| {
                 if let Some(repo) = p.repos.get_mut(index) {
-                    repo.max_workers = (repo.max_workers as i32 + step).clamp(0, 20) as usize;
+                    repo.max_workers = workers_step(repo.max_workers, step);
+                }
+            }),
+            Message::RepoWorkersAuto(index) => self.edit_project(|p| {
+                if let Some(repo) = p.repos.get_mut(index) {
+                    repo.max_workers = 0;
                 }
             }),
             Message::RepoSeedWorkers(index) => self.edit_project(|p| {
@@ -5208,9 +5245,10 @@ impl App {
                 }
                 self.freeing = false;
                 if let Some(settings) = &mut self.settings {
+                    let freed = words::disk_space(bytes);
                     settings.free_note = match why {
-                        Some(why) => format!("Freed {} MB. Not all: {why}", bytes >> 20),
-                        None => format!("Freed {} MB.", bytes >> 20),
+                        Some(why) => format!("Freed {freed}. Not all: {why}"),
+                        None => format!("Freed {freed}."),
                     };
                 }
                 self.count_build_folders()
@@ -5308,7 +5346,7 @@ impl App {
         })
     }
 
-    /// 'Free now': the same checked removal, for ended cards only. The
+    /// 'Free up': the same checked removal, for ended cards only. The
     /// folders are marked in `tidying` until `BuildFreed`, like the normal
     /// cleanup, so no retry, reopen or new turn starts in them meanwhile.
     fn free_build_now(&mut self) -> Task<Message> {
@@ -5480,6 +5518,13 @@ impl App {
                 managed_seed::kick(repo.path.clone(), workers.clone());
             }
         }
+    }
+
+    /// The board zoom, 10% per step, from 20% to 200%.
+    fn step_board_zoom(&mut self, step: i32) {
+        let percent = (self.state.board_zoom * 100.0).round() as i32 + step * 10;
+        self.state.board_zoom = percent.clamp(20, 200) as f32 / 100.0;
+        self.save();
     }
 
     /// Changes a setting of the current project and saves at once.
@@ -9932,7 +9977,7 @@ const OLD_ATTEMPT: &str = "This attempt is over, so nothing was recorded.";
 
 /// Said once, when live sessions were switched on for existing projects.
 const LIVE_FLIP_NOTICE: &str =
-    "Live sessions are now on: agents answer faster. Turn off in Settings.";
+    "Faster replies are now on: agents answer sooner. Turn off in Settings, Speed.";
 
 /// Turns live sessions off for one agent after an error, with one log line.
 /// No dialog, no retry; the setting stays on for the other agents.

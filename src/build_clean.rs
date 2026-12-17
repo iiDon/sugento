@@ -31,7 +31,12 @@ fn checked(repo: &Path, worktree: &Path, folders: &[String]) -> Result<Vec<PathB
     if repo.canonicalize().is_ok_and(|r| r == root) {
         return Err("it is the main checkout".to_owned());
     }
-    if !crate::keep::in_worktrees(repo, worktree) {
+    if !crate::keep::in_worktrees(repo, worktree)
+        || !repo
+            .parent()
+            .and_then(|p| std::fs::symlink_metadata(p.join(".sugento-worktrees")).ok())
+            .is_some_and(|m| m.is_dir() && !is_link(&m))
+    {
         return Err("it is not in the worktrees folder".to_owned());
     }
     let mut found = Vec::new();
@@ -49,6 +54,10 @@ fn checked(repo: &Path, worktree: &Path, folders: &[String]) -> Result<Vec<PathB
             .is_ok_and(|c| c.starts_with(&root) && c != root)
         {
             return Err(format!("{name:?} is not inside the folder"));
+        }
+        // Skip git entirely for ended workers with no remaining output.
+        if found.is_empty() && !crate::seed::owns_worker(repo, worktree) {
+            return Err("it is not a worker folder of this repo".to_owned());
         }
         let rel_text = rel.to_string_lossy().replace('\\', "/");
         if crate::keep::git(worktree, &["check-ignore", "-q", "--", &rel_text]).is_err() {
@@ -138,11 +147,9 @@ pub fn usage(worktrees: &[(PathBuf, PathBuf, bool, Vec<String>)]) -> u64 {
     worktrees
         .iter()
         .flat_map(|(repo, tree, off, names)| {
-            crate::seed::folders_from(repo, *off, names)
-                .into_iter()
-                .map(move |n| tree.join(n))
+            let folders = crate::seed::folders_from(repo, *off, names);
+            checked(repo, tree, &folders).unwrap_or_default()
         })
-        .filter(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m)))
         .map(|dir| size(&dir))
         .sum()
 }
@@ -193,6 +200,21 @@ mod tests {
         assert!(!work.join("target").exists());
         assert!(work.join("src/a.rs").exists());
         assert!(work.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn another_repos_worker_is_neither_counted_nor_cleaned() {
+        let (base, repo, work) = setup("other-repo");
+        let other = base.join("other");
+        std::fs::create_dir(&other).unwrap();
+        sh(&other, &["init", "-q", "-b", "main"]);
+        let folders = names(&["target"]);
+        let count = |r: &Path| usage(&[(r.to_owned(), work.clone(), false, folders.clone())]);
+        assert_eq!(count(&repo), 1000);
+        assert_eq!(count(&other), 0);
+        assert!(clean(&other, &work, &folders).is_err());
+        assert!(work.join("target/debug/big").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

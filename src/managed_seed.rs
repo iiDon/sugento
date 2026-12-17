@@ -28,6 +28,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::words::disk_space;
+
 /// Main must have moved by more than this many commits to rebuild.
 pub const MIN_COMMITS: u64 = 20;
 /// The shortest time between two builds of one repo.
@@ -117,12 +119,12 @@ impl Consent {
         format!(
             "Sugento will run `{}` in {}, a separate copy of origin/main kept by the app. \
              Expected disk: {}. It runs in the background at low priority, one at a time, \
-             never on battery, and never leaves the disk with under {} GB free. \
+             never on battery, and never leaves the disk with under {} free. \
              Git hooks of the repo are not run. Turning it off deletes the copy.",
             self.command,
             self.folder.join("current").display(),
             self.disk,
-            crate::seed::MARGIN >> 30,
+            disk_space(crate::seed::MARGIN),
         )
     }
 }
@@ -147,7 +149,7 @@ fn consent_with_clock(
         format!(
             "{} {} (the size of this repo's target folder now{})",
             if whole { "about" } else { "at least" },
-            gb(known),
+            disk_space(known),
             if whole { "" } else { ", a quick look" }
         )
     } else {
@@ -162,10 +164,6 @@ fn consent_with_clock(
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn gb(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 /// Total size below `dir`, skipping links. The flag says whether the walk
@@ -669,7 +667,11 @@ pub fn refresh(
     }
     let bytes = folder_bytes_until(&next.join("target"), || false).0;
     if bytes > CAP {
-        return fail(format!("it is {} and the cap is {}", gb(bytes), gb(CAP)));
+        return fail(format!(
+            "it is {} and the cap is {}",
+            disk_space(bytes),
+            disk_space(CAP)
+        ));
     }
     if cancel.load(Ordering::Relaxed) || !(machine.allowed)(repo) {
         return fail("the app seed was switched off".to_owned());
@@ -753,7 +755,7 @@ pub fn refresh(
     Report::Built(format!(
         "managed seed: built {} ({})",
         &done.commit[..done.commit.len().min(8)],
-        gb(bytes)
+        disk_space(bytes)
     ))
 }
 
@@ -1010,7 +1012,7 @@ pub fn status_line(repo: &Path, root: &Path) -> String {
             } else {
                 format!("{} days", age / 86_400)
             };
-            format!("App seed: {}, built {age} ago", gb(m.bytes))
+            format!("App seed: {}, built {age} ago", disk_space(m.bytes))
         }
         None => "App seed: not built yet".to_owned(),
     }
