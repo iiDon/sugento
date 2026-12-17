@@ -158,8 +158,15 @@ pub fn view(app: &App) -> El<'_> {
     let popup = app.popup().and_then(|(card_id, progress)| {
         let project = app.project()?;
         let item = project.cards.iter().find(|c| c.id == card_id)?;
+        let thread_open = project
+            .chief()
+            .is_some_and(|chief| app.selected == Some(chief.id))
+            && app.state.chat_open
+            && !app.is_rail(crate::Side::Right)
+            && app.open_thread() == crate::model::Thread::Card(card_id);
         Some(card_popup(
             project,
+            thread_open,
             item,
             progress,
             app.bar(item),
@@ -4560,6 +4567,7 @@ fn verdict(
 /// turns the rows into links.
 fn card_popup<'a>(
     project: &'a Project,
+    thread_open: bool,
     item: &'a Card,
     progress: f32,
     bar: f32,
@@ -4846,7 +4854,7 @@ fn card_popup<'a>(
     // The orchestrator's thread about this card, made on the first message.
     // A card that is over has no thread of its own any more.
     if let Some(chief) = project.chief().filter(|_| !item.is_over()) {
-        let line = threads::card_line(project, chief, item);
+        let line = threads::card_line(project, chief, item, thread_open);
         let tint = if line.needs_you { ORANGE } else { MUTED };
         let mut label = labeled(Icon::Chat, words::TALK_ABOUT_CARD, tint);
         if line.needs_you || line.unread > 0 {
@@ -8770,7 +8778,17 @@ mod tests {
             ("Issue", format!("{site}/issues/{issue}")),
         ];
         let press = |label: &str, at_right: bool| -> Vec<Message> {
-            let view = card_popup(&project, item, 1.0, 1.0, Some("acme/api"), &[], None, None);
+            let view = card_popup(
+                &project,
+                false,
+                item,
+                1.0,
+                1.0,
+                Some("acme/api"),
+                &[],
+                None,
+                None,
+            );
             let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
             if at_right {
                 let y = screen.find(label).expect(label).bounds().center_y();
@@ -8807,7 +8825,7 @@ mod tests {
         let item = &project.cards[0];
         let size = iced::Size::new(1280.0, 1000.0);
         let click = |ask: Option<u64>, label: &str| -> Vec<Message> {
-            let view = card_popup(&project, item, 1.0, 1.0, None, &[], None, ask);
+            let view = card_popup(&project, false, item, 1.0, 1.0, None, &[], None, ask);
             let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
             screen.click(label).expect(label);
             screen.into_messages().collect()
@@ -8819,10 +8837,20 @@ mod tests {
         let keep = click(Some(item.id), "Keep");
         assert!(matches!(keep.as_slice(), [Message::AskRemove(None)]));
 
-        let view = card_popup(&project, item, 1.0, 1.0, None, &[], None, None);
+        let view = card_popup(&project, false, item, 1.0, 1.0, None, &[], None, None);
         let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
         let original = screen.find("Remove card").unwrap().bounds().center();
-        let view = card_popup(&project, item, 1.0, 1.0, None, &[], None, Some(item.id));
+        let view = card_popup(
+            &project,
+            false,
+            item,
+            1.0,
+            1.0,
+            None,
+            &[],
+            None,
+            Some(item.id),
+        );
         let mut screen = Simulator::with_size(iced::Settings::default(), size, view);
         screen.point_at(original);
         let _ = screen.simulate(iced_test::simulator::click());

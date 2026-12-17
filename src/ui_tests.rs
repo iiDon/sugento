@@ -1087,7 +1087,7 @@ fn quiet_card(app: &App) -> u64 {
         .iter()
         .filter(|c| !c.is_over())
         .find(|c| {
-            let line = crate::ui::threads::card_line(project, chief, c);
+            let line = crate::ui::threads::card_line(project, chief, c, false);
             !line.needs_you
                 && !chief
                     .transcript
