@@ -1,5 +1,7 @@
 //! The crash records end to end: a debug build crashes on purpose
 //! (`--crash-probe`) and must leave its trace in the folder it was given.
+#![cfg(debug_assertions)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -32,6 +34,30 @@ fn wait_for(file: &Path, text: &str) -> String {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn updater_can_rename_the_running_exe_and_installer_can_replace_it_after_quit() {
+    let home = std::env::temp_dir().join(format!("sugento-handover-{}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
+    let exe = home.join("sugento.exe");
+    let old = home.join("sugento.old");
+    std::fs::copy(env!("CARGO_BIN_EXE_sugento"), &exe).unwrap();
+    let mut child = Command::new(&exe)
+        .args(["--crash-probe", "handover"])
+        .arg(&home)
+        .spawn()
+        .unwrap();
+    wait_for(&home.join("ready"), "ready");
+    std::fs::rename(&exe, &old).unwrap();
+    std::fs::write(&exe, b"new version").unwrap();
+    std::fs::write(home.join("renamed"), b"").unwrap();
+    assert!(child.wait().unwrap().success());
+    // The old image can immediately be overwritten, not just renamed.
+    std::fs::write(&old, b"replacement").unwrap();
+    assert!(!home.join("exit.log").exists());
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[cfg(windows)]

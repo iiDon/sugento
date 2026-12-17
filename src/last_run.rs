@@ -53,7 +53,9 @@ pub fn unclean(log: &str) -> Option<Unclean> {
             continue;
         }
         // A worker panic or a hang the app came back from still ends here.
-        if reason == "clean quit" || reason.starts_with("event loop ended") {
+        if matches!(reason, "clean quit" | "Windows session ended")
+            || reason.starts_with("event loop ended")
+        {
             return None;
         }
         if let Some(rest) = reason.strip_prefix(ENDED) {
@@ -162,6 +164,20 @@ mod tests {
         // The watcher's own line after a normal end changes nothing.
         let log = format!("{log}13 pid=7 {}\n", ended_line(0));
         assert_eq!(unclean(&log), None);
+    }
+
+    #[test]
+    fn updates_and_confirmed_session_ends_need_no_notice() {
+        for reason in [
+            "event loop ended: update installed",
+            "Windows session ended",
+        ] {
+            let log = format!(
+                "1 pid=9 start v1\n2 pid=9 {reason}\n3 pid=9 {}\n",
+                ended_line(1)
+            );
+            assert_eq!(unclean(&log), None);
+        }
     }
 
     #[test]

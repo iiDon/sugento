@@ -256,6 +256,7 @@ fn tint_title_bar(window: &dyn iced::window::Window) {
         return;
     };
     if let RawWindowHandle::Win32(win) = handle.as_raw() {
+        crash::observe_session_end(win.hwnd);
         // Border, bar and title text, each as 0x00BBGGRR.
         for (attribute, color) in [
             (34u32, 0x0032_241Eu32),
@@ -526,6 +527,8 @@ fn main() -> iced::Result {
                 iced::Error::GraphicsCreationFailed(_) => "event loop failed: graphics creation",
             }),
         }
+        #[cfg(windows)]
+        crash::stop_watcher();
     }
     result
 }

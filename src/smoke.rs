@@ -27,7 +27,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     handler(args)
 }
 
-/// `sugento --crash-probe <access|abort> <folder>`: sets up the crash records
+/// `sugento --crash-probe <access|abort|handover> <folder>`: sets up the crash records
 /// in the given folder, then crashes on purpose (see tests/crash_probe.rs).
 /// On Windows `abort` is a fast fail, which no handler in the app sees.
 fn crash_probe(args: &[String]) -> Option<i32> {
@@ -35,12 +35,30 @@ fn crash_probe(args: &[String]) -> Option<i32> {
     let (Some(kind), Some(home)) = (args.get(at + 1), args.get(at + 2)) else {
         return Some(2);
     };
+    if !matches!(kind.as_str(), "access" | "abort" | "handover") {
+        return Some(2);
+    }
     crate::store::use_explicit_test_folder(std::path::Path::new(home));
     #[cfg(windows)]
     crate::crash::install();
     #[cfg(unix)]
     crate::crash_unix::install();
     match kind.as_str() {
+        // Let the test rename its private exe while both images are mapped.
+        #[cfg(windows)]
+        "handover" => {
+            let dir = std::path::Path::new(home);
+            if std::fs::write(dir.join("ready"), "ready").is_err() {
+                return Some(1);
+            }
+            for _ in 0..300 {
+                if dir.join("renamed").exists() {
+                    return Some(if crate::crash::stop_watcher() { 0 } else { 1 });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return Some(1);
+        }
         // An address no program owns, out of sight of the optimiser.
         "access" => unsafe {
             std::ptr::without_provenance_mut::<u8>(std::hint::black_box(16)).write_volatile(1)

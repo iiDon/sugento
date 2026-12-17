@@ -14,14 +14,15 @@
 //!   stack overflow to the same folder, on machines where WER is on.
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Once;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+use std::sync::{Once, OnceLock};
+use windows_sys::Win32::Foundation::{DuplicateHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, GetErrorMode, MINIDUMP_EXCEPTION_INFORMATION,
@@ -33,8 +34,8 @@ use windows_sys::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcessId, GetCurrentThreadId,
-    GetExitCodeProcess, INFINITE, OpenEventW, OpenProcess, PROCESS_DUP_HANDLE,
+    CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetCurrentProcessId,
+    GetCurrentThreadId, GetExitCodeProcess, GetProcessId, INFINITE, PROCESS_DUP_HANDLE,
     PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, SYNCHRONIZATION_SYNCHRONIZE,
     SetEvent, SetThreadStackGuarantee, WaitForMultipleObjects, WaitForSingleObject,
 };
@@ -103,14 +104,13 @@ fn install_once() {
     if available && !cfg!(any(debug_assertions, test)) {
         register_local_dumps(&dumps);
     }
-    start_watcher(&folder);
-    let Ok(file) = OpenOptions::new()
+    if let Some(watcher) = start_watcher(&folder) {
+        let _ = WATCHER.set(watcher);
+    }
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(folder.join("crash.log"))
-    else {
-        return;
-    };
+        .open(folder.join("crash.log"));
     // SAFETY: called once before publishing the buffer. Rust also reserves
     // emergency stack space on threads created by std::thread.
     unsafe {
@@ -119,7 +119,9 @@ fn install_once() {
         hex(&mut line[50..66], &raw const __ImageBase as usize);
         hex(&mut line[88..96], GetCurrentProcessId() as usize);
         LINE = line;
-        LOG.store(file.into_raw_handle(), Ordering::Release);
+        if let Ok(file) = file {
+            LOG.store(file.into_raw_handle(), Ordering::Release);
+        }
         let mut reserve = 32 * 1024;
         SetThreadStackGuarantee(&mut reserve);
         SetUnhandledExceptionFilter(Some(unhandled));
@@ -136,10 +138,6 @@ fn hex(field: &mut [u8], mut value: usize) {
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
-}
-
-fn event_name(what: &str, pid: u32) -> Vec<u16> {
-    wide(format!("Local\\sugento-crash-{what}-{pid}"))
 }
 
 /// The dump's file name, the same one WER's LocalDumps uses, so a crash
@@ -204,34 +202,99 @@ fn register_local_dumps(dumps: &Path) {
     }
 }
 
-fn start_watcher(folder: &Path) {
-    let pid = std::process::id();
-    // SAFETY: plain event objects; on failure they stay null and no thread waits.
-    let (ask, done) = unsafe {
-        (
-            CreateEventW(null(), 0, 0, event_name("ask", pid).as_ptr()),
-            CreateEventW(null(), 1, 0, event_name("done", pid).as_ptr()),
-        )
-    };
-    if ask.is_null() || done.is_null() {
-        return;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let started = std::process::Command::new(exe)
+struct Watcher {
+    child: std::process::Child,
+    stop: OwnedHandle,
+}
+
+static WATCHER: OnceLock<Watcher> = OnceLock::new();
+
+fn event(manual: bool) -> Option<OwnedHandle> {
+    // SAFETY: an unnamed event with one owner on success.
+    let handle = unsafe { CreateEventW(null(), manual.into(), 0, null()) };
+    (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn start_watcher(folder: &Path) -> Option<Watcher> {
+    let ask = event(false)?;
+    let done = event(true)?;
+    let stop = event(true)?;
+    let mut child = std::process::Command::new(std::env::current_exe().ok()?)
         .arg(WATCH)
-        .arg(pid.to_string())
+        .arg(std::process::id().to_string())
         .arg((&raw const FAULT as usize).to_string())
         .arg(folder)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    if started.is_ok() {
-        ASK.store(ask, Ordering::Release);
-        DONE.store(done, Ordering::Release);
+        .spawn()
+        .ok()?;
+
+    // Give the child handles directly. Opening our PID later can miss an
+    // immediate fast fail or wait forever on a different process reusing it.
+    // No inheritable handles leak into other children. EOF aborts a partial setup.
+    let mut pipe = child.stdin.take()?;
+    let me = unsafe { GetCurrentProcess() };
+    let access =
+        PROCESS_SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE;
+    for (source, rights) in [
+        (me, access),
+        (stop.as_raw_handle(), SYNCHRONIZATION_SYNCHRONIZE),
+        (ask.as_raw_handle(), SYNCHRONIZATION_SYNCHRONIZE),
+        (done.as_raw_handle(), EVENT_MODIFY_STATE),
+    ] {
+        let mut remote = null_mut();
+        // SAFETY: both processes and each source handle are live. Only
+        // the child uses the returned handle value, until it exits.
+        if unsafe { DuplicateHandle(me, source, child.as_raw_handle(), &mut remote, rights, 0, 0) }
+            == 0
+        {
+            return None;
+        }
+        pipe.write_all(&(remote as usize).to_ne_bytes()).ok()?;
+    }
+    ASK.store(ask.into_raw_handle(), Ordering::Release);
+    DONE.store(done.into_raw_handle(), Ordering::Release);
+    Some(Watcher { child, stop })
+}
+
+/// The app already recorded a normal end. Release the installer's second
+/// image mapping before giving up the folder lock or returning to Windows.
+pub fn stop_watcher() -> bool {
+    WATCHER.get().is_some_and(|watcher| unsafe {
+        SetEvent(watcher.stop.as_raw_handle());
+        WaitForSingleObject(watcher.child.as_raw_handle(), 2000) == WAIT_OBJECT_0
+    })
+}
+
+/// Windows can terminate the app without returning from the event loop
+/// on sign-out, shutdown or an installer restart. Only a confirmed end
+/// counts: WM_QUERYENDSESSION can still be cancelled.
+pub fn observe_session_end(hwnd: std::num::NonZeroIsize) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
+
+    unsafe extern "system" fn session(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if msg == WM_ENDSESSION && w != 0 {
+            crate::store::log_exit("Windows session ended");
+            stop_watcher();
+        }
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+
+    // Called on the window thread with iced's live HWND. The callback
+    // has process lifetime and owns no per-window data.
+    unsafe {
+        SetWindowSubclass(hwnd.get() as HWND, Some(session), 1, 0);
     }
 }
 
@@ -316,37 +379,40 @@ fn watch_args(args: &[OsString]) -> Option<(u32, usize, PathBuf)> {
 }
 
 fn watch(pid: u32, fault: usize, folder: &Path) {
-    let access =
-        PROCESS_SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE;
-    // SAFETY: handles are checked before use and live until this process ends.
-    unsafe {
-        let process = OpenProcess(access, 0, pid);
-        if process.is_null() {
+    let mut handles = [0usize; 4];
+    for handle in &mut handles {
+        let mut bytes = [0; size_of::<usize>()];
+        if std::io::stdin().read_exact(&mut bytes).is_err() {
             return;
         }
-        let ask = OpenEventW(
-            SYNCHRONIZATION_SYNCHRONIZE,
-            0,
-            event_name("ask", pid).as_ptr(),
-        );
-        let done = OpenEventW(EVENT_MODIFY_STATE, 0, event_name("done", pid).as_ptr());
-        let waits = [process, ask];
-        let count = if ask.is_null() || done.is_null() {
-            1
-        } else {
-            2
-        };
-        let ended = loop {
-            match WaitForMultipleObjects(count, waits.as_ptr(), 0, INFINITE) {
-                woke if woke == WAIT_OBJECT_0 + 1 => {
-                    write_dump(process, pid, fault, &folder.join(DUMPS));
-                    SetEvent(done);
-                }
-                woke => break woke == WAIT_OBJECT_0,
+        *handle = usize::from_ne_bytes(bytes);
+    }
+    let [process, stop, ask, done] = handles;
+    // SAFETY: these handles were duplicated into this process and are
+    // never closed before process exit. The parent is identified by handle.
+    unsafe {
+        if pid == 0 || pid == std::process::id() || GetProcessId(process as HANDLE) != pid {
+            return;
+        }
+        let waits = [process as HANDLE, stop as HANDLE, ask as HANDLE];
+        let mut woke = WaitForMultipleObjects(3, waits.as_ptr(), 0, INFINITE);
+        if woke == WAIT_OBJECT_0 + 2 {
+            // DbgHelp can stall. Keep waiting for the process on this thread
+            // so even a stuck dump cannot keep the watcher alive after exit.
+            let dumps = folder.join(DUMPS);
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    write_dump(process as HANDLE, pid, fault, &dumps);
+                    SetEvent(done as HANDLE);
+                })
+                .is_err()
+            {
+                SetEvent(done as HANDLE);
             }
-        };
+            woke = WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE);
+        }
         let mut code = 0;
-        if ended && GetExitCodeProcess(process, &mut code) != 0 {
+        if woke == WAIT_OBJECT_0 && GetExitCodeProcess(process as HANDLE, &mut code) != 0 {
             crate::store::append_line(&folder.join("exit.log"), pid, &ended_line(code));
         }
     }
