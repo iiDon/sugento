@@ -4326,6 +4326,15 @@ fn a_minimised_window_ticks_slowly_and_its_motion_asks_for_no_frames() {
     assert_eq!(app.tick_interval(), TICK);
     let scrolled = iced::widget::scrollable::AbsoluteOffset { x: 123.0, y: 0.0 };
     app.board_at = scrolled;
+    let card = app.state.projects[0].cards[0].id;
+    app.births.push(crate::Birth {
+        project: 0,
+        lead: 1,
+        card,
+        at: std::time::Instant::now() - std::time::Duration::from_secs(1),
+    });
+    assert_eq!(app.dives().len(), 1);
+    let _ = app.update(Message::LaneScrolled(0, 1, 42.0));
 
     // Minimised on Windows: size 0. Slow tick, no frames asked; back at the
     // same size, the board is still where the user scrolled it.
@@ -4336,6 +4345,9 @@ fn a_minimised_window_ticks_slowly_and_its_motion_asks_for_no_frames() {
     assert!(!app.hidden);
     assert_eq!(app.tick_interval(), TICK);
     assert_eq!(app.board_at, scrolled);
+    assert_eq!(app.lane_offset(0, 1), 42.0);
+    assert!(app.dives().is_empty());
+    assert_eq!(app.reveal(card), 1.0);
 
     // Elsewhere: the focus goes, the tick asks, the answer hides it; the
     // focus coming back shows it again. No answer changes nothing.

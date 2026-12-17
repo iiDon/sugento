@@ -2057,16 +2057,20 @@ impl App {
         !self.hidden && !self.state.reduce_motion
     }
 
+    fn clear_flights(&mut self) {
+        self.pulses.clear();
+        self.births.clear();
+        self.ghosts.clear();
+        self.moved.clear();
+    }
+
     /// Discard transient effects when hidden. On return take the current
     /// board as the starting point, including changes since the last tick.
     fn set_hidden(&mut self, hidden: bool) {
         if self.hidden == hidden {
             return;
         }
-        self.pulses.clear();
-        self.births.clear();
-        self.ghosts.clear();
-        self.moved.clear();
+        self.clear_flights();
         self.step_pops.clear();
         self.bars.clear();
         if hidden {
@@ -2556,6 +2560,7 @@ impl App {
         ];
         /// About this many tasks are on the boards at once.
         const CROWD: usize = 42;
+        let live = self.live();
         let Some(project) = self.state.projects.get_mut(0) else {
             return;
         };
@@ -2598,7 +2603,7 @@ impl App {
         // Messages travel between the orchestrator and the leads.
         if self.ticks.is_multiple_of(20) {
             let repo = roll(project.repos.len());
-            if let Some(lead) = project.lead_of(repo) {
+            if live && let Some(lead) = project.lead_of(repo) {
                 self.pulses.push(Pulse {
                     project: 0,
                     lead: lead.id,
@@ -2800,12 +2805,14 @@ impl App {
                     design: Default::default(),
                     marks: Default::default(),
                 });
-                self.births.push(Birth {
-                    project: 0,
-                    lead: lead.0,
-                    card: card_id,
-                    at: Instant::now(),
-                });
+                if live {
+                    self.births.push(Birth {
+                        project: 0,
+                        lead: lead.0,
+                        card: card_id,
+                        at: Instant::now(),
+                    });
+                }
             }
         }
     }
@@ -3387,6 +3394,9 @@ impl App {
             }
             Message::ToggleMotion => {
                 self.state.reduce_motion = !self.state.reduce_motion;
+                if self.state.reduce_motion {
+                    self.clear_flights();
+                }
                 self.save();
                 Task::none()
             }
@@ -6214,7 +6224,7 @@ impl App {
             if let Some(issue) = issue {
                 queue::started(project, repo, issue, card);
             }
-            if !self.state.reduce_motion {
+            if !self.hidden && !self.state.reduce_motion {
                 self.births.push(Birth {
                     project: pi,
                     lead,
