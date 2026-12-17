@@ -29,12 +29,15 @@ pub enum Mark {
 pub struct Line {
     pub mark: Mark,
     pub text: String,
+    /// The plain, short title of the task the line is about ("Orchestrator"
+    /// for a question that is not about a task). Empty on the "more" line.
+    pub title: String,
     /// The card the line is about; the line opens it.
     pub card: Option<u64>,
     /// A question from the orchestrator opens its thread, not the worker.
     pub thread: Option<Thread>,
     /// Unix time of the event, independent of edits to the card.
-    at: u64,
+    pub(crate) at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +66,7 @@ impl Digest {
             lines.push(Line {
                 mark: Mark::More,
                 text: format!("and {more} more"),
+                title: String::new(),
                 card: None,
                 thread: None,
                 at: 0,
@@ -126,6 +130,14 @@ fn name(title: &str) -> String {
 }
 
 impl Line {
+    /// What the line says after its kind and title: the one thing to do for
+    /// a "needs you" line ("Choose an option in chat"), the reason for a
+    /// "stuck" one. Empty when it says nothing more.
+    pub fn what(&self) -> &str {
+        let head = format!("{}. ", self.title);
+        self.text.split_once(&head).map_or("", |(_, rest)| rest)
+    }
+
     /// Render elapsed time when the card is drawn, even hours after delivery.
     pub fn label(&self, now: u64) -> String {
         let seconds = now.saturating_sub(self.at);
@@ -156,9 +168,16 @@ fn changes(
     report: bool,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
+    // Most of a long-running board can be archived tasks. Skip their text
+    // entirely unless they are new or in the undismissed digest.
+    let skip = |card: &Card, at: u64| {
+        card.is_over()
+            && at <= since
+            && !old.is_some_and(|d| d.lines.iter().any(|l| l.card == Some(card.id)))
+    };
     // The away digest is a list of changes. A periodic report also includes
     // ongoing work, even when it started before the previous report.
-    let mut add = |line: Line, ongoing: bool| {
+    walk(project, now, report, skip, |line, ongoing| {
         if line.at <= now
             && (line.at > since
                 || (report && ongoing)
@@ -166,7 +185,54 @@ fn changes(
         {
             lines.push(line);
         }
-    };
+    });
+    lines
+}
+
+/// What needs the user right now, the longest wait first, then what is
+/// stuck in board order: the same lines the digest and the progress report
+/// would show. Unlike those, it is not a list of changes: a question asked a day ago still counts. Tasks that are over
+/// (merged, finished or given up) are left out, as nothing can be done there.
+///
+/// The status strip above the chat lists exactly these.
+pub fn attention(project: &Project, now: u64) -> Vec<Line> {
+    let mut lines = Vec::new();
+    walk(
+        project,
+        now,
+        false,
+        |card, _| card.is_over(),
+        |line, _| {
+            if matches!(line.mark, Mark::Waiting | Mark::Failed) {
+                lines.push(line);
+            }
+        },
+    );
+    // Stable, so the stuck keep the board's order.
+    lines.sort_by_key(|line| line.mark != Mark::Waiting);
+    let waiting = lines.iter().take_while(|l| l.mark == Mark::Waiting).count();
+    longest_wait_first(&mut lines[..waiting], |line| line.at);
+    lines
+}
+
+/// The one order of what waits for the user: the longest wait first, by
+/// the time `at` gives (when the question was asked, as this digest dates
+/// it). Stable, so equal waits keep the board's order. Ctrl+J, the command
+/// palette (#464) and the status strip above the chat (#459) all use it.
+pub fn longest_wait_first<T>(items: &mut [T], at: impl Fn(&T) -> u64) {
+    items.sort_by_key(at);
+}
+
+/// One line for the orchestrator's open question and for each card that has
+/// something to say, given to `add` with whether the work still goes on.
+/// Cards for which `skip` (with the card's time) is true are not looked at.
+fn walk(
+    project: &Project,
+    now: u64,
+    report: bool,
+    skip: impl Fn(&Card, u64) -> bool,
+    mut add: impl FnMut(Line, bool),
+) {
     let chief = project
         .chief()
         .and_then(question::pending)
@@ -183,6 +249,7 @@ fn changes(
             Line {
                 mark: Mark::Waiting,
                 text: format!("Needs you: {title}. {action}"),
+                title,
                 card: card.map(|c| c.id),
                 thread: Some(thread),
                 at: entry.at,
@@ -200,17 +267,14 @@ fn changes(
         } else {
             card.updated
         };
-        // Most of a long-running board can be archived tasks. Skip their
-        // text entirely unless they are new or in the undismissed digest.
-        if card.is_over()
-            && at <= since
-            && !old.is_some_and(|d| d.lines.iter().any(|l| l.card == Some(card.id)))
-        {
+        if skip(card, at) {
             continue;
         }
+        let title = name(&card.title);
         let mut line = Line {
             mark: Mark::Done,
             text: String::new(),
+            title: title.clone(),
             card: Some(card.id),
             thread: None,
             at,
@@ -221,27 +285,27 @@ fn changes(
                 .as_ref()
                 .map(|pr| format!(" (#{})", pr.number))
                 .unwrap_or_default();
-            line.text = format!("Merged: {}{link}", name(&card.title));
+            line.text = format!("Merged: {title}{link}");
         } else if let Some(ended) = &card.marks.ended {
             (line.mark, line.text) = ended_line(card, ended);
         } else {
             let state = status::of_card_at(project, card, now);
             if let Some((action, at)) = action(project, card, &state) {
                 line.mark = Mark::Waiting;
-                line.text = format!("Needs you: {}. {action}", name(&card.title));
+                line.text = format!("Needs you: {title}. {action}");
                 if at > 0 {
                     line.at = at;
                 }
             } else if let Some(why) = stuck(&state) {
                 line.mark = Mark::Failed;
-                line.text = format!("Stuck: {}. {why}", name(&card.title));
+                line.text = format!("Stuck: {title}. {why}");
                 if let State::WaitingFor { since, .. } = state
                     && since > 0
                 {
                     line.at = since;
                 }
             } else if matches!(state, State::Done { ready: false }) {
-                line.text = format!("Finished: {}", name(&card.title));
+                line.text = format!("Finished: {title}");
             } else if report && let Some(text) = moving(project, card, state) {
                 line.mark = Mark::Moving;
                 line.text = format!("Moving: {text}");
@@ -252,7 +316,6 @@ fn changes(
         let ongoing = !card.is_over() && line.mark != Mark::Done;
         add(line, ongoing);
     }
-    lines
 }
 
 fn answer(text: &str, question: &question::Question) -> &'static str {
@@ -855,6 +918,7 @@ mod report_tests {
         let line = |mark| Line {
             mark,
             text: String::new(),
+            title: String::new(),
             card: None,
             thread: None,
             at: 0,

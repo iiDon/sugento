@@ -186,6 +186,15 @@ pub fn tasks(count: usize) -> String {
     format!("{count} {}", if count == 1 { "task" } else { "tasks" })
 }
 
+/// The link under the status strip above the chat that shows the rest of
+/// what needs the user: "+4 more".
+pub fn more(count: usize) -> String {
+    format!("+{count} more")
+}
+
+/// The same link once the whole list shows.
+pub const FEWER: &str = "Show less";
+
 /// Words that are only for the app and its agents. None may reach the
 /// screen: the tests look for them.
 #[cfg(test)]

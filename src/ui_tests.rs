@@ -7038,3 +7038,64 @@ fn popup_detail_rows_follow_tab_order_and_branch_copy_does_not_open_a_link() {
         assert!(matches!(sent, Message::Copy(value) if value == card.branch));
     }
 }
+
+/// The status strip above the chat lists what needs the user by its task's
+/// title and the one thing to do (#459), and a click on a row opens that
+/// card. With nothing to do it is not there at all.
+#[test]
+fn a_row_of_the_chat_strip_opens_its_card() {
+    let mut app = demo_app();
+    app.state.chat = 900.0;
+    let project = &mut app.state.projects[0];
+    for agent in &mut project.agents {
+        agent.busy = false;
+        agent.needs_user = false;
+        agent.inbox.clear();
+        agent.error.clear();
+        agent.transcript.clear();
+        agent.stopped_by_user = false;
+        agent.resume = Default::default();
+    }
+    project.cards.truncate(4);
+    for card in &mut project.cards {
+        card.merged = false;
+        card.closed = false;
+        card.pr = None;
+        card.done = false;
+        card.finished = Some(false);
+        card.marks.ended = None;
+    }
+    app.selected = project.chief().map(|a| a.id);
+    let shown = |app: &mut App, words: &'static str| {
+        app.strip.tick(true, &app.state.projects, app.state.current);
+        let mut screen = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1600.0, 1000.0),
+            app.view(),
+        );
+        count_text(&mut screen, words)
+    };
+    assert_eq!(shown(&mut app, "Choose Allow or Deny"), 0);
+
+    let project = &mut app.state.projects[0];
+    let (card, worker) = (project.cards[1].id, project.cards[1].worker);
+    let agent = project.agent_mut(worker).unwrap();
+    agent.needs_user = true;
+    crate::question::ask(agent, worker, "Can I add a cache?", Vec::new());
+    assert_eq!(shown(&mut app, "Choose Allow or Deny"), 1);
+    let messages: Vec<Message> = {
+        let mut screen = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1600.0, 1000.0),
+            app.view(),
+        );
+        click_nth(&mut screen, "Choose Allow or Deny", 0);
+        screen.into_messages().collect()
+    };
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::OpenCard(id) if *id == card)),
+        "{messages:?}"
+    );
+}

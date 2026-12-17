@@ -5771,7 +5771,7 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
         hline(),
         threads,
         digest_card::view(app, project, is_chief),
-        strip::view(app),
+        strip::view(app, project, agent),
         hline(),
         log,
         hline(),
