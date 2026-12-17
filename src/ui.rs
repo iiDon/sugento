@@ -810,7 +810,13 @@ pub(crate) fn sidebar_counts(project: &Project, repo: Option<usize>) -> (usize, 
 /// The red badge: how many cards wait in "Your call", by its name on the
 /// board.
 fn your_call_pill<'a>(project: &Project, cards: usize) -> El<'a> {
-    let column = project.column_title(Lane::NeedsYou);
+    let column = project
+        .columns
+        .iter()
+        .filter(|c| c.kind == Lane::NeedsYou && project.shows(c))
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ");
     let words = if cards == 1 {
         format!("1 card in {column}")
     } else {
@@ -3235,7 +3241,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .iter()
                 .find(|c| c.id == card)
                 .map_or(CARD_H, card_h);
-            if y + height / 2.0 > size.height / z(1.0) {
+            if y + height / 2.0 > (size.height - columns::SUMMARY_H) / z(1.0) {
                 return None;
             }
             Some(iced::Rectangle {

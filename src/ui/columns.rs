@@ -279,19 +279,27 @@ pub(super) fn spans(lanes: &[Lane<'_>], origins: &[f32]) -> Vec<Span> {
         .collect()
 }
 
-/// The columns that wait for the user: those that hold cards, or all of them
-/// when none does.
-fn asking(project: &Project, repos: &[usize], lanes: &[Lane<'_>]) -> Vec<u64> {
-    let mut asking: Vec<u64> = lanes
-        .iter()
-        .filter(|l| !l.closing && l.column.kind == crate::model::Kind::NeedsYou)
-        .map(|l| l.column.id)
-        .collect();
-    let cards = |id: u64| crate::stage::in_column(project, repos, id);
-    if asking.iter().any(|&id| cards(id) > 0) {
-        asking.retain(|&id| cards(id) > 0);
+/// With the map, each repo has a copy of each column, in board order.
+/// A visible empty copy must not hide the marker or attract a jump to cards
+/// on another board. An empty column can still be visited on any board.
+fn targets(
+    project: &Project,
+    repos: &[usize],
+    spans: &[Span],
+    map: bool,
+    total: &[(u64, usize)],
+) -> Vec<Span> {
+    if !map || repos.len() <= 1 || spans.is_empty() {
+        return spans.to_vec();
     }
-    asking
+    let mut targets = Vec::new();
+    for (&repo, board) in repos.iter().zip(spans.chunks(spans.len() / repos.len())) {
+        let here = crate::stage::counts(project, &[repo]);
+        targets.extend(board.iter().copied().filter(|s| {
+            total.contains(&(s.id, 0)) || here.iter().any(|&(id, n)| id == s.id && n > 0)
+        }));
+    }
+    targets
 }
 
 /// The board's one summary: a chip for each column with its name and its
@@ -300,18 +308,17 @@ fn asking(project: &Project, repos: &[usize], lanes: &[Lane<'_>]) -> Vec<u64> {
 /// last scheduled check saw.
 fn chips<'a>(
     app: &'a App,
-    project: &'a Project,
-    repos: &[usize],
+    counts: &[(u64, usize)],
     lanes: &[Lane<'a>],
     spans: &[Span],
+    targets: &[Span],
     width: f32,
 ) -> El<'a> {
     let view = app.board_x();
-    let counts = crate::stage::counts(project, repos);
     let mut row = Row::new().spacing(sp::S6).align_y(Center);
     for lane in lanes.iter().filter(|l| !l.closing) {
         let column = lane.column;
-        let mine: Vec<Span> = spans
+        let mine: Vec<Span> = targets
             .iter()
             .filter(|s| s.id == column.id)
             .copied()
@@ -358,9 +365,16 @@ fn chips<'a>(
             .padding([0.0, sp::S10]),
         );
     }
-    // One line: at a narrow width the end is cut off, not wrapped, so the
-    // boards below keep their room.
-    container(row)
+    // Keep every count reachable even if the names exceed the window width.
+    let summary = scrollable(row)
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new()
+                .width(sp::S4)
+                .scroller_width(sp::S4)
+                .spacing(sp::S4),
+        ))
+        .width(Fill);
+    container(summary)
         .width(Fill)
         .height(SUMMARY_H)
         .padding([0.0, PAD])
@@ -412,16 +426,21 @@ pub(super) fn around<'a>(
     let view = app.board_x();
     let (left, right) = board::hidden(&spans, view, width);
     app.edges.set((left, right));
-    let top = chips(app, project, repos, lanes, &spans, width);
+    let counts = crate::stage::counts(project, repos);
+    let targets = targets(project, repos, &spans, app.state.show_map, &counts);
+    let top = chips(app, &counts, lanes, &spans, &targets, width);
     let covered = app.popup().is_some() || app.agent_popup().is_some();
-    let needs = crate::stage::your_call(project, repos);
-    let asking = asking(project, repos, lanes);
-    let wanted: Vec<Span> = spans
+    let wanted: Vec<Span> = targets
         .iter()
-        .filter(|s| asking.contains(&s.id))
+        .filter(|s| {
+            project
+                .column(s.id)
+                .is_some_and(|c| c.kind == crate::model::Kind::NeedsYou)
+                && !counts.contains(&(s.id, 0))
+        })
         .copied()
         .collect();
-    let away = board::out_of_view(&wanted, view, width).filter(|_| needs > 0);
+    let away = board::out_of_view(&wanted, view, width);
     let mut layers = stack![boards];
     if !covered && (left || right) {
         let side = |show: bool, is_left: bool| -> El<'a> {
@@ -442,6 +461,7 @@ pub(super) fn around<'a>(
         );
     }
     if let Some((to_left, span)) = away.filter(|_| !covered) {
+        let needs = crate::stage::in_column(project, repos, span.id);
         // The name of the column it jumps to, as in its chip.
         let name = project
             .column(span.id)
@@ -521,10 +541,36 @@ mod tests {
         assert_eq!(crate::stage::in_column(&project, &repos, 6), 1);
         assert_eq!(crate::stage::in_column(&project, &repos, 3), 0);
         assert_eq!(crate::stage::in_column(&project, &[], 6), 0);
-        assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [6]);
-        // Without cards, any column for questions will do.
+        let spans = spans(&lanes(&project.columns), &[0.0, 2000.0]);
+        let both = [(repos[0] + 1) % project.repos.len(), repos[0]];
+        let counts = crate::stage::counts(&project, &both);
+        let found = targets(&project, &both, &spans, true, &counts);
+        let copies: Vec<_> = found.iter().filter(|s| s.id == 6).collect();
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].left >= 2000.0);
+        // Without cards, either copy will do.
         project.cards.clear();
-        assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [3, 6]);
+        let counts = crate::stage::counts(&project, &both);
+        assert_eq!(targets(&project, &both, &spans, true, &counts), spans);
+    }
+
+    #[test]
+    fn a_move_counts_once_and_archiving_removes_the_card() {
+        let mut project = project();
+        let repo = project.cards[0].repo;
+        let occupied = |project: &Project| {
+            crate::stage::counts(project, &[repo])
+                .into_iter()
+                .filter(|&(_, n)| n > 0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(occupied(&project), [(6, 1)]);
+        project.cards[0].marks.placed = None;
+        assert_eq!(occupied(&project), [(3, 1)]);
+        project.cards[0].merged = true;
+        project.cards[0].kind = Kind::Shipped;
+        project.cards[0].marks.archived = true;
+        assert!(occupied(&project).is_empty());
     }
 
     #[test]

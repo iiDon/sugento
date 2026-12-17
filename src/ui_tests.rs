@@ -6280,6 +6280,33 @@ fn the_header_counts_working_cards_in_their_visible_columns() {
     );
 }
 
+#[test]
+fn summary_jumps_to_the_last_column_even_when_collapsed_or_without_a_map() {
+    for map in [false, true] {
+        for folded in [false, true] {
+            let mut app = board_app(4, false);
+            app.state.show_map = map;
+            app.state.board_zoom = 1.5;
+            let last = &mut app.state.projects[0].columns[3];
+            last.name = "Release".into();
+            last.folded = Some(folded);
+            let size = iced::Size::new(1200.0, 800.0);
+            interact_sized(&mut app, size, |screen| {
+                screen.click("Release").expect("last summary chip");
+            });
+            assert!(app.board_max_x.get() > 100.0);
+            // The map has extra scrollable space after the last column.
+            let slack = if map { crate::SLACK.0 } else { 0.0 };
+            assert!(
+                app.board_x() >= app.board_max_x.get() - slack - 30.0,
+                "map {map}, folded {folded}: {} of {}",
+                app.board_x(),
+                app.board_max_x.get()
+            );
+        }
+    }
+}
+
 /// Every text on screen, with where it is.
 fn texts_at(app: &App, size: iced::Size) -> Vec<(String, iced::Rectangle)> {
     let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
