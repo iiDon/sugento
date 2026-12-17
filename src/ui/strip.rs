@@ -357,6 +357,29 @@ mod tests {
     }
 
     #[test]
+    fn equal_waits_put_the_card_before_the_orchestrator_as_in_ctrl_j() {
+        use crate::palette::Go;
+        let mut project = quiet();
+        ask(&mut project, 0, "Which one?");
+        let chief = project.chief().unwrap().id;
+        crate::ask_user(&mut project, chief, "Ship now?", vec![]);
+        let card = &mut project.cards[0];
+        card.kind = crate::model::Kind::NeedsYou;
+        card.marks.placed = None;
+        let id = card.id;
+        for agent in [card.worker, chief] {
+            let agent = project.agent_mut(agent).unwrap();
+            agent.transcript.last_mut().unwrap().at = 100;
+        }
+        let lines = built(&project);
+        assert_eq!(lines[0].card, Some(id));
+        assert_eq!(lines[1].thread, Some(Thread::General));
+        let jumps = crate::palette::waiting(std::slice::from_ref(&project));
+        assert_eq!(jumps[0], Go::Card(project.key, id));
+        assert_eq!(jumps[1], Go::Question(project.key, chief));
+    }
+
+    #[test]
     fn the_strip_is_empty_when_nothing_needs_the_user() {
         let project = quiet();
         assert!(built(&project).is_empty());

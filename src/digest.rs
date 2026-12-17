@@ -208,8 +208,9 @@ pub fn attention(project: &Project, now: u64) -> Vec<Line> {
             }
         },
     );
-    // Stable, so the stuck keep the board's order.
-    lines.sort_by_key(|line| line.mark != Mark::Waiting);
+    // The digest visits the orchestrator first. Ctrl+J visits cards first
+    // for equal waits. Keep that tie-break here and board order for stuck tasks.
+    lines.sort_by_key(|line| (line.mark != Mark::Waiting, line.thread.is_some()));
     let waiting = lines.iter().take_while(|l| l.mark == Mark::Waiting).count();
     longest_wait_first(&mut lines[..waiting], |line| line.at);
     lines
