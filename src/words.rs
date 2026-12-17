@@ -400,6 +400,10 @@ pub const ALL_PROJECTS: &str = "All projects";
 /// A repo's worker limit when its team lead decides.
 pub const AUTO_WORKERS: &str = "Auto (team lead decides)";
 
+pub const FREE_UP: &str = "Free up";
+pub const FASTER_REPLIES: &str = "Faster replies";
+pub const BOARD_ZOOM: &str = "Board zoom";
+
 /// Disk space shown in Settings, in decimal units.
 pub fn disk_space(bytes: u64) -> String {
     match bytes {

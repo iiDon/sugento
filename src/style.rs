@@ -146,6 +146,9 @@ pub mod icon_size {
 /// The height of a square icon button and of a one-line control.
 pub const CONTROL_H: f32 = 32.0;
 
+/// Width of the project name field beside its Save button.
+pub const PROJECT_NAME_W: f32 = 260.0;
+
 /// The smallest text in the app.
 pub const SMALL: f32 = text_size::CAPTION;
 
