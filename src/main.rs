@@ -1203,6 +1203,8 @@ pub enum Message {
     SelectAgent(AgentId),
     /// A map lead, its repo and the width available before opening chat.
     ShowLead(AgentId, usize, f32),
+    /// Show or hide the threads of closed cards in the thread list.
+    ArchivedThreads,
     /// Show one thread of the orchestrator chat.
     OpenThread(model::Thread),
     /// From a card's popup: the orchestrator chat, on that card's thread.
@@ -1360,6 +1362,8 @@ pub struct App {
     pub thread: model::Thread,
     /// The key of the project `thread` belongs to: card ids are per project.
     pub thread_project: u64,
+    /// The Archived group of the thread list is open.
+    pub archived_open: bool,
     /// The away digest of each project, by project key, until dismissed.
     pub digests: Vec<(u64, digest::Digest)>,
     /// The latest progress report of each project, by project key.
@@ -1624,6 +1628,7 @@ impl App {
         }
         for project in &mut state.projects {
             project.ensure_columns();
+            project.keep_old_talk();
         }
         let lock_notice = lock::NOTICE.get().cloned();
         let mut app = Self {
@@ -1637,6 +1642,7 @@ impl App {
             texts: Default::default(),
             chat_rows: Default::default(),
             moving: None,
+            archived_open: false,
             thread: Default::default(),
             thread_project: 0,
             digests: Vec::new(),
@@ -1820,6 +1826,12 @@ impl App {
         }
         if demo && std::env::args().any(|arg| arg == "--closed") {
             app.selected = demo::close_one(&mut app.state.projects[0]);
+        }
+        // `--archived` merges a card that has talk: its thread is archived,
+        // and the Archived group of the thread list is open.
+        if demo && std::env::args().any(|arg| arg == "--archived") {
+            demo::archive_one(&mut app.state.projects[0]);
+            app.archived_open = true;
         }
         // `--columns <n>` gives the demo n columns; `--born` starts it with
         // none and sets them up after a moment.
@@ -3463,7 +3475,7 @@ impl App {
     }
 
     /// The thread the orchestrator chat shows: General when it is of another
-    /// project, or its card is over or gone.
+    /// project, or its card has no thread of its own.
     /// The project, agent and thread of the chat that is open.
     fn here(&self) -> Option<(u64, AgentId, model::Thread)> {
         Some((self.project()?.key, self.selected?, self.open_thread()))
@@ -3528,6 +3540,7 @@ impl App {
                     | Message::Quit
                     | Message::SelectAgent(_)
                     | Message::ShowLead(..)
+                    | Message::ArchivedThreads
                     | Message::OpenThread(_)
                     | Message::TalkAboutCard(_)
                     | Message::Select(..)
@@ -3652,8 +3665,9 @@ impl App {
                     }
                     // `--ended` holds the demo still, then ends its cards after a
                     // moment, so only their way to the done column moves.
-                    if demo::still() {
-                        // An empty project stays empty.
+                    if demo::still() || std::env::args().any(|arg| arg == "--archived") {
+                        // Keep empty projects empty and the sample archive intact.
+                        // The animated demo removes merged cards after three seconds.
                     } else if !std::env::args().any(|arg| arg == "--ended") {
                         self.demo_tick();
                     } else if before < END_AT && ticks >= END_AT {
@@ -5091,6 +5105,10 @@ impl App {
                 }
                 iced::widget::operation::scroll_to(BOARD, self.board_at)
             }
+            Message::ArchivedThreads => {
+                self.archived_open = !self.archived_open;
+                Task::none()
+            }
             Message::OpenThread(thread) => {
                 let before = std::mem::replace(&mut self.thread, thread);
                 self.thread_project = self.project().map_or(0, |p| p.key);
@@ -5102,7 +5120,18 @@ impl App {
                 Task::none()
             }
             Message::TalkAboutCard(card) => {
-                let Some(chief) = self.project().and_then(Project::chief).map(|a| a.id) else {
+                // The card may have finished since the popup was drawn.
+                let Some(project) = self.project() else {
+                    return Task::none();
+                };
+                if !project
+                    .cards
+                    .iter()
+                    .any(|c| c.id == card && c.can_talk_about())
+                {
+                    return Task::none();
+                }
+                let Some(chief) = project.chief().map(|a| a.id) else {
                     return Task::none();
                 };
                 let _ = self.apply(Message::ChatWith(chief));
@@ -7074,6 +7103,7 @@ impl App {
         let queued = self.start_queued(pi);
         if let Some(project) = self.state.projects.get_mut(pi) {
             project.refresh_cards();
+            project.archive_threads();
         }
         self.save();
         Task::batch([queued, self.pump(pi, steered)])
@@ -7288,14 +7318,20 @@ impl App {
         let mut tasks = Vec::new();
         clear_lfs_lines(project);
         // A closed card's thread is archived: its chat is not kept.
-        let open: Vec<u64> = project
-            .cards
-            .iter()
-            .filter(|c| !c.is_over())
-            .map(|c| c.id)
-            .collect();
-        for agent in &mut project.agents {
-            agent.chats.retain(|card, _| open.contains(card));
+        project.archive_threads();
+        // The live process belongs to the last turn, even if new mail has
+        // already changed reply_thread. Let a running answer finish, but
+        // never resume its chat, even if the card reopens in the meantime.
+        if let Some(chief) = project.chief()
+            && let model::Thread::Card(card) = chief.cut_thread
+            && !project.open_threads.contains(&card)
+        {
+            let key = (pi, chief.id);
+            if let Some(turn) = self.turns.get_mut(&key) {
+                turn.discard_chat = true;
+            } else {
+                end_live(&mut self.lives, &mut self.ending, key, false);
+            }
         }
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
@@ -7672,6 +7708,7 @@ impl App {
                     pass,
                     tools,
                     retire_live: false,
+                    discard_chat: card.is_some_and(|id| !project.open_threads.contains(&id)),
                     live: used_live,
                     connected: live_connected,
                     used: Vec::new(),
@@ -7789,8 +7826,8 @@ impl App {
                 // The tool answered, so it has the prompt.
                 let given = turn.instructions.take();
                 let new = given.is_some();
-                if agent.tool_changed {
-                    // Even switching back to the original tool starts a fresh chat.
+                if agent.tool_changed || turn.discard_chat {
+                    // A retired card chat or a previous tool cannot be resumed.
                 } else if let Some((card, told)) = &turn.chat {
                     // A card thread has its own chat; General keeps its own.
                     let chat = agent.chats.entry(*card).or_default();
@@ -7955,10 +7992,11 @@ impl App {
                 }
                 let unsent = agent.unsent.take();
                 let turn = self.turns.remove(&(pi, id));
-                if turn.as_ref().is_some_and(|t| t.retire_live)
-                    && let Some(live) = self.lives.remove(&(pi, id))
+                if turn
+                    .as_ref()
+                    .is_some_and(|t| t.retire_live || t.discard_chat)
                 {
-                    live.close();
+                    end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                 }
                 let connected = turn.as_ref().is_some_and(|t| t.connected);
                 let used = turn.map(|t| t.used).unwrap_or_default();
@@ -9497,7 +9535,7 @@ impl App {
     }
 
     /// A card's pull request was merged: its worker is done, and the card
-    /// moves to the Shipped column. Only the newest few per repo are kept.
+    /// moves to the Shipped column. Only the newest few per repo stay visible.
     fn ship_card(&mut self, pi: usize, card_id: u64) {
         const KEPT: usize = 8;
         let Some(project) = self.state.projects.get_mut(pi) else {
@@ -9535,8 +9573,29 @@ impl App {
             .map(|c| (c.updated, c.id))
             .collect();
         shipped.sort();
-        let old: Vec<u64> = shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
-        project.cards.retain(|c| !old.contains(&c.id));
+        let old: std::collections::HashSet<_> =
+            shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
+        if !old.is_empty() {
+            // Trimming the board must not send archived talk back to General.
+            // Keep its card off the board while the transcript still needs it.
+            let homes = project.homes();
+            let talk: std::collections::HashSet<_> = project
+                .chief()
+                .into_iter()
+                .flat_map(|a| &a.transcript)
+                .filter_map(|e| match homes.of(e.thread) {
+                    model::Thread::Card(id) => Some(id),
+                    model::Thread::General => None,
+                })
+                .collect();
+            project.cards.retain_mut(|card| {
+                if !old.contains(&card.id) {
+                    return true;
+                }
+                card.marks.archived = true;
+                talk.contains(&card.id)
+            });
+        }
         // The worker's folder is removed by the caller, after `ending_of`
         // says its tree is gone; nothing else here touches a folder.
         self.halt(pi, worker, Halt::App);
@@ -9778,6 +9837,8 @@ fn build_project(form: &Form) -> Result<Project, (usize, String)> {
         column_time: Default::default(),
         mode: Default::default(),
         queue: Vec::new(),
+        talk_in_general: Some(Default::default()),
+        open_threads: Default::default(),
         decisions: Vec::new(),
         decided: 0,
         goal: String::new(),
@@ -10149,6 +10210,9 @@ struct Turn {
     tools: bool,
     /// The live process closes when this turn ends (its tools did not connect).
     retire_live: bool,
+    /// This turn was started in an archive or its card closed mid-turn.
+    /// Discard even a late session id and retire the process on completion.
+    discard_chat: bool,
     /// This turn ran in a live session.
     live: bool,
     /// The tool said Sugento's server is connected.
@@ -10270,7 +10334,7 @@ fn opening(
 }
 
 /// The orchestrator chat of a card thread, when the next turn is in one: its
-/// card. Only the orchestrator has them, and only for a card that is open.
+/// card. Only the orchestrator has them, including one-off archived turns.
 fn thread_card(project: &Project, agent: &Agent) -> Option<u64> {
     match project.home(agent.reply_thread) {
         model::Thread::Card(card) if agent.role == Role::Chief => Some(card),

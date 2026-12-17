@@ -1,7 +1,7 @@
 //! The data of the app: projects, repos, agents and board cards.
 //! Everything here is saved to disk, except fields marked `serde(skip)`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -157,12 +157,12 @@ fn starts_with_words(text: &str, needle: &str) -> bool {
             .is_some_and(char::is_alphanumeric)
 }
 
-/// The cards that are still open; see `Project::homes`.
+/// The cards that have their own thread; see `Project::homes`.
 pub struct Homes(std::collections::HashSet<u64>);
 
 impl Homes {
-    /// Where a message of this thread is shown: its card's while the card is
-    /// open, else General.
+    /// Where a message of this thread is shown: its card's while the card
+    /// exists (open, or over and archived), else General.
     pub fn of(&self, thread: Thread) -> Thread {
         match thread {
             Thread::Card(id) if self.0.contains(&id) => thread,
@@ -752,6 +752,11 @@ impl Card {
         self.done || self.finished == Some(true) || self.marks.ended.is_some()
     }
 
+    /// The popup starts a conversation only while the task is active.
+    pub fn can_talk_about(&self) -> bool {
+        !self.is_finished() && !self.is_over()
+    }
+
     /// Off the board because the user put it away.
     pub fn is_archived(&self) -> bool {
         self.marks.archived && self.is_over()
@@ -892,6 +897,16 @@ pub struct Project {
     /// The tasks the leads planned, in the order they should start.
     #[serde(default)]
     pub queue: Vec<crate::queue::Item>,
+    /// Cards whose talk is shown in General, as it was before a closed
+    /// card's thread was archived (#497): the ones already over when this
+    /// version first loaded the project. `None` in data from before that,
+    /// where every card that is over is one, until `keep_old_talk` fills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_in_general: Option<BTreeSet<u64>>,
+    /// The open cards as last seen, so a card that closes is noticed once:
+    /// its thread is archived with one quiet line in General.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub open_threads: BTreeSet<u64>,
     /// One line for each decision made in a card thread, so the other
     /// threads know it. Newest last; see `thread_brief`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1019,24 +1034,105 @@ impl Project {
         self.agents.iter_mut().find(|a| a.id == id)
     }
 
-    /// The thread a message is shown in: its card's, while the card is open;
-    /// General when the card is over or gone. Every message has one home.
+    /// The thread a message is shown in: its card's, while the card is open
+    /// and after it closed (archived); General when the card is gone, or
+    /// was already over in data from before threads were archived. Every
+    /// message has one home.
     pub fn home(&self, thread: Thread) -> Thread {
         self.homes().of(thread)
     }
 
-    /// The open cards, kept once so many messages can be placed without
-    /// looking at every card each time.
+    /// The cards with a thread of their own, kept once so many messages can
+    /// be placed without looking at every card each time.
     pub fn homes(&self) -> Homes {
         #[cfg(test)]
         HOMES_BUILT.with(|n| n.set(n.get() + 1));
         Homes(
             self.cards
                 .iter()
-                .filter(|c| !c.is_over())
+                .filter(|c| !c.is_over() || self.archives(c.id))
                 .map(|c| c.id)
                 .collect(),
         )
+    }
+
+    /// The thread of this card is kept when the card is over. Not for cards
+    /// that were over before this version: their talk stays in General.
+    fn archives(&self, card: u64) -> bool {
+        self.talk_in_general
+            .as_ref()
+            .is_some_and(|old| !old.contains(&card))
+    }
+
+    /// The card's thread is archived: the card is over and its talk stays in
+    /// its own thread, out of the thread list.
+    pub fn is_archived_thread(&self, card: u64) -> bool {
+        self.cards
+            .iter()
+            .any(|c| c.id == card && c.is_over() && self.archives(c.id))
+    }
+
+    /// Old data: the cards over now keep their talk in General, where it
+    /// was shown. Cards that close from now on are archived.
+    pub fn keep_old_talk(&mut self) {
+        if self.talk_in_general.is_none() {
+            let over = self.cards.iter().filter(|c| c.is_over()).map(|c| c.id);
+            self.talk_in_general = Some(over.collect());
+            self.open_threads = self
+                .cards
+                .iter()
+                .filter(|c| !c.is_over())
+                .map(|c| c.id)
+                .collect();
+        }
+    }
+
+    /// Archives the thread of each card that closed since the last look:
+    /// General gets one quiet line that opens it (when it has talk), and the
+    /// orchestrator's chat for it is dropped. A card that opens again gets
+    /// its thread back in the list.
+    pub fn archive_threads(&mut self) {
+        let open: BTreeSet<u64> = self
+            .cards
+            .iter()
+            .filter(|c| !c.is_over())
+            .map(|c| c.id)
+            .collect();
+        for agent in &mut self.agents {
+            agent.chats.retain(|card, _| open.contains(card));
+        }
+        if let Some(old) = &mut self.talk_in_general {
+            // Opened again: closing it later archives it.
+            old.retain(|card| !open.contains(card));
+        }
+        let closed: Vec<u64> = self.open_threads.difference(&open).copied().collect();
+        self.open_threads = open;
+        let Some(chief) = self.chief().map(|a| a.id) else {
+            return;
+        };
+        for card in closed {
+            let Some(found) = self.cards.iter().find(|c| c.id == card) else {
+                continue;
+            };
+            if !self.archives(card) {
+                continue;
+            }
+            let thread = Thread::Card(card);
+            let talked = self
+                .agent(chief)
+                .is_some_and(|a| a.transcript.iter().any(|e| e.thread == thread));
+            if !talked {
+                continue;
+            }
+            let line = crate::words::thread_closed(&crate::card_design::clean(&found.title), found);
+            let Some(agent) = self.agent_mut(chief) else {
+                return;
+            };
+            agent.push(Who::System, line);
+            if let Some(line) = agent.transcript.last_mut() {
+                line.moved_to = Some(card);
+            }
+        }
     }
 
     /// The open card a text is about: "card #12" (not inside another word,
@@ -1199,7 +1295,8 @@ impl Project {
     }
 
     /// The user has seen the thread of the orchestrator's chat. For General
-    /// that includes the talk of cards that ended, which moved there; talk
+    /// that includes the talk of deleted cards (and of cards over before
+    /// threads were archived), which moved there; talk
     /// of cards that are still open stays as it was.
     pub fn mark_read(&mut self, thread: Thread) {
         let Some(at) = self.agents.iter().position(|a| a.role == Role::Chief) else {
@@ -1914,6 +2011,8 @@ pub(super) mod lane_tests {
             column_time: Default::default(),
             mode: Mode::default(),
             queue: Vec::new(),
+            talk_in_general: Some(BTreeSet::new()),
+            open_threads: BTreeSet::new(),
             decisions: Vec::new(),
             decided: 0,
             goal: String::new(),

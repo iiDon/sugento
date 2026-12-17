@@ -289,18 +289,22 @@ fn project_overview(project: &Project) -> String {
 }
 
 /// One open card in one line: "(title: ...). State: ... Lead: ...", with its
-/// pull request and steps. None when the card is gone or over.
+/// pull request and steps. An archived card shows its outcome as the state.
 fn card_line(project: &Project, card: u64) -> Option<String> {
-    let found = project
-        .cards
-        .iter()
-        .find(|c| c.id == card && !c.is_over())?;
+    let found = project.cards.iter().find(|c| c.id == card)?;
+    if found.is_over() && !project.is_archived_thread(card) {
+        return None;
+    }
     let lead = project
         .lead_of(found.repo)
         .map_or("none", |a| a.name.as_str());
-    let state = project
-        .column_of(found.kind)
-        .map_or(found.kind.title(), |c| c.name.as_str());
+    let state = if found.is_over() {
+        crate::words::thread_outcome(found)
+    } else {
+        project
+            .column_of(found.kind)
+            .map_or(found.kind.title(), |c| c.name.as_str())
+    };
     let mut text = format!(
         "(title: {}). State: {}. Lead: `{lead}`. Worker: `worker:{}`.",
         crate::quoted(&found.title),
@@ -353,8 +357,7 @@ fn last_report(project: &Project, card: u64) -> String {
         .unwrap_or_default()
 }
 
-/// The whole brief of one open card thread: the card, then the project. None
-/// when the card is gone or over.
+/// The whole brief of one card thread: the card, then the project.
 pub fn brief(project: &Project, card: u64) -> Option<String> {
     card_context(project, card, &project_brief(project))
 }
@@ -377,17 +380,14 @@ fn card_context(project: &Project, card: u64, overview: &str) -> Option<String> 
     Some(text)
 }
 
-/// What a card thread's chat is told as its turn starts, and what it knows
-/// after. A new chat (`told` is None) gets the whole brief. A chat that has
-/// one gets only what changed: the card, the column counts, the goal, new
-/// decisions (all of them after the user edited the list).
-/// It is not told the last report again: that came to it as mail. Nothing is
-/// said when nothing changed. None when the card is gone or over.
 #[cfg(test)]
 pub fn tell(project: &Project, card: u64, told: Option<&Told>) -> Option<(Option<String>, Told)> {
     tell_in(project, card, told, false)
 }
 
+/// New and archived chats get the full brief. A resumed chat hears only
+/// changes to the shared brief, plus the card context on a fresh process.
+/// Deleted cards and legacy closed cards still belong to General.
 pub fn tell_in(
     project: &Project,
     card: u64,
@@ -403,7 +403,8 @@ pub fn tell_in(
     };
     // An older save (or an interrupted turn) can have a session id but
     // no trustworthy baseline for this chat.
-    let Some(told) = told.filter(|t| !t.card.is_empty()) else {
+    let Some(told) = told.filter(|t| !t.card.is_empty() && !project.is_archived_thread(card))
+    else {
         return Some((brief(project, card), now));
     };
     let reopening = reopening || told.board.is_empty();

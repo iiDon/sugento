@@ -936,21 +936,26 @@ mod tests {
         agent.transcript[4].thread = Thread::Card(u64::MAX);
         let rows = rows_of(&agent, 0);
         let folds = tools::folds(&rows, None);
-        let all = |keep| {
+        let all = |project: &Project, keep| {
             let mut list = items(&rows, &[], &folds, |_| false);
-            in_thread(&mut list, &rows, &[], &project, keep);
+            in_thread(&mut list, &rows, &[], project, keep);
             list
         };
-        // The messages of an ended or deleted card are General's.
+        // The messages of a deleted card are General's; an ended card keeps
+        // its own (archived) thread.
         let entries = |a: Vec<Item>| {
             a.into_iter()
                 .filter(|i| matches!(i, Item::Entry(_)))
                 .count()
         };
-        assert_eq!(entries(all(Thread::General)), 4);
-        assert_eq!(all(Thread::Card(open)), [Item::Entry(2)]);
-        assert_eq!(entries(all(Thread::Card(over))), 0);
-        assert_eq!(entries(all(Thread::Card(open))) + 4, 5);
+        assert_eq!(entries(all(&project, Thread::General)), 3);
+        assert_eq!(all(&project, Thread::Card(open)), [Item::Entry(2)]);
+        assert_eq!(all(&project, Thread::Card(over)), [Item::Entry(3)]);
+        // A card over in data from before archived threads: General's.
+        project.talk_in_general = Some([over].into());
+        assert_eq!(entries(all(&project, Thread::General)), 4);
+        assert_eq!(entries(all(&project, Thread::Card(over))), 0);
+        assert_eq!(entries(all(&project, Thread::Card(open))) + 4, 5);
     }
 
     #[test]

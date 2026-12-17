@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::focus::button;
+use crate::icons::{Icon, icon};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, Row, column, container, mouse_area, row, space, text, text_input};
 use iced::{Center, Fill};
@@ -27,7 +28,8 @@ pub struct Line {
 }
 
 /// The threads of the chat. A card has one once it has talk, or while it
-/// needs the user; a card that is over keeps its talk but leaves the list.
+/// needs the user; a card that is over keeps its talk but leaves the list
+/// for the Archived group (`archived`).
 /// The open thread is on screen, so it has no unread messages.
 pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
     // One pass each over the chat, not one per thread.
@@ -135,41 +137,121 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
     if app.state.old_chat {
         return iced::widget::Space::new().into();
     }
-    let mut list = Row::new().spacing(sp::S6);
-    for line in lines(project, chief, app.open_thread()) {
+    let open = app.open_thread();
+    let chip = |line: Line, archived: bool| {
         let tint = match line.thread {
-            Thread::General => MUTED,
-            Thread::Card(id) => project
+            Thread::Card(id) if !archived => project
                 .cards
                 .iter()
                 .find(|c| c.id == id)
                 .map_or(MUTED, |c| status_color(&status::of_card(project, c))),
+            _ => MUTED,
         };
         let mut label = Row::new().spacing(sp::S8).align_y(Center).push(dot(tint));
         let title = text(super::cut_title(&line.title, 24).into_owned()).size(text_size::CAPTION);
         label = label.push(if line.needs_you {
             title.font(bold()).color(ORANGE)
+        } else if archived {
+            title.color(MUTED)
         } else {
             title.color(TEXT)
         });
         if line.needs_you || line.unread > 0 {
             label = label.push(marks(&line));
         }
+        button(row![label])
+            .padding(sp::BUTTON_SM)
+            .style(nav(line.thread == open))
+            .on_press(Message::OpenThread(line.thread))
+    };
+    let mut list = Row::new().spacing(sp::S6);
+    for line in lines(project, chief, open) {
+        list = list.push(chip(line, false));
+    }
+    // The threads of closed cards: one collapsed chip, open on a click or
+    // while one of them is shown.
+    let archived = archived(project, chief, open);
+    let shown =
+        !archived.is_empty() && (app.archived_open || archived.iter().any(|l| l.thread == open));
+    if !archived.is_empty() {
+        let label = row![
+            icon(
+                if shown {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                crate::style::icon_size::XS,
+                MUTED
+            ),
+            text(crate::words::ARCHIVED)
+                .size(text_size::CAPTION)
+                .color(MUTED),
+            text(crate::words::archived_count(archived.len()))
+                .size(text_size::CAPTION)
+                .color(MUTED),
+        ]
+        .spacing(sp::S6)
+        .align_y(Center);
         list = list.push(
-            button(row![label])
+            button(label)
                 .padding(sp::BUTTON_SM)
-                .style(nav(line.thread == app.open_thread()))
-                .on_press(Message::OpenThread(line.thread)),
+                .style(nav(false))
+                .on_press(Message::ArchivedThreads),
         );
     }
     let mut all = iced::widget::Column::new()
         .spacing(sp::S6)
         .push(list.wrap());
+    if shown {
+        let mut old = Row::new().spacing(sp::S6);
+        for line in archived {
+            old = old.push(chip(line, true));
+        }
+        all = all.push(old.wrap());
+    }
     // "Move to card...": pick where the message goes.
     if let Some(pick) = &app.moving {
         all = all.push(picker(project, pick));
     }
     container(all).padding([sp::S8, sp::S14]).into()
+}
+
+/// The archived threads: of the cards that are over and kept their talk,
+/// the newest talk first. Out of the main list; the user opens them from
+/// the collapsed Archived group or Ctrl+K.
+pub fn archived(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
+    let homes = project.homes();
+    let mut newest: HashMap<u64, u64> = HashMap::new();
+    for e in &chief.transcript {
+        if let Thread::Card(id) = e.thread {
+            newest.insert(id, e.id);
+        }
+    }
+    let unreads = chief.unreads(project);
+    let asked = crate::question::pending(chief).map(|(e, _)| homes.of(e.thread));
+    let mut cards: Vec<(u64, Line)> = project
+        .cards
+        .iter()
+        .filter(|card| card.is_over() && homes.of(Thread::Card(card.id)) == Thread::Card(card.id))
+        .filter_map(|card| {
+            let thread = Thread::Card(card.id);
+            let talk = newest.get(&card.id).copied()?;
+            let line = Line {
+                thread,
+                title: card.title.clone(),
+                needs_you: asked == Some(thread),
+                unread: if thread == open {
+                    0
+                } else {
+                    unreads.get(&thread).copied().unwrap_or(0)
+                },
+            };
+            Some((talk, line))
+        })
+        .collect();
+    cards.sort_by(|a, b| b.0.cmp(&a.0));
+    cards.into_iter().map(|(_, line)| line).collect()
 }
 
 /// The id of the picker's search box, to put the cursor in it.
@@ -227,7 +309,7 @@ impl Picker {
 
 /// Every card a message can move to, best match for `query` first; with no
 /// words, in the board's order. Only open cards: one that is over (merged,
-/// ended, or archived, which needs it to be over) has no thread to move to.
+/// ended, or archived) can still be read but is never a move target.
 /// The title is matched as in the command palette, and so is a number
 /// typed with or without `#`.
 pub fn choices<'a>(project: &'a Project, query: &str) -> Vec<&'a Card> {
@@ -437,24 +519,158 @@ mod tests {
         assert_eq!(project.chief().unwrap().unread(&project, thread), 0);
     }
 
-    #[test]
-    fn talk_of_a_card_that_is_over_or_gone_shows_in_general() {
-        let mut project = demo();
-        let title = "Gift card purchase page";
-        let thread = talk(&mut project, title, Who::Agent);
-        let Thread::Card(id) = thread else { panic!() };
-        assert_eq!(project.home(thread), thread);
-        // One message read in the card thread, one not yet seen. Opening
-        // General meanwhile does not cover the unseen one.
-        project.mark_read(thread);
-        talk(&mut project, title, Who::Agent);
-        project.mark_read(Thread::General);
+    fn merge(project: &mut Project, id: u64, merged: bool) {
         project
             .cards
             .iter_mut()
             .find(|c| c.id == id)
             .unwrap()
-            .merged = true;
+            .merged = merged;
+    }
+
+    fn in_list(project: &Project, thread: Thread) -> (bool, bool) {
+        let chief = project.chief().unwrap();
+        let main = lines(project, chief, Thread::General)
+            .iter()
+            .any(|l| l.thread == thread);
+        let old = archived(project, chief, Thread::General)
+            .iter()
+            .any(|l| l.thread == thread);
+        (main, old)
+    }
+
+    #[test]
+    fn a_closed_cards_thread_is_archived_and_comes_back_when_it_reopens() {
+        let mut project = demo();
+        let title = "Gift card purchase page";
+        project.archive_threads();
+        let thread = talk(&mut project, title, Who::Agent);
+        let Thread::Card(id) = thread else { panic!() };
+        let chief_id = project.chief().unwrap().id;
+        project
+            .agent_mut(chief_id)
+            .unwrap()
+            .chats
+            .insert(id, crate::model::ThreadChat::default());
+        assert_eq!(in_list(&project, thread), (true, false));
+
+        merge(&mut project, id, true);
+        project.archive_threads();
+        // The talk stays in the card's thread, out of the main list and in
+        // the Archived group.
+        assert_eq!(project.home(thread), thread);
+        assert!(project.is_archived_thread(id));
+        assert_eq!(in_list(&project, thread), (false, true));
+        // Its orchestrator chat is freed.
+        let chief = project.chief().unwrap();
+        assert!(!chief.chats.contains_key(&id));
+        // General gets one quiet line that opens it.
+        let line = chief.transcript.last().unwrap();
+        assert_eq!(line.text, format!("{title}: merged"));
+        assert_eq!(line.moved_to, Some(id));
+        assert_eq!(project.home(line.thread), Thread::General);
+        let lines_now = chief.transcript.len();
+        let unread = chief.unread(&project, thread);
+        assert!(unread > 0);
+        let saved = serde_json::to_string(&project).unwrap();
+        let mut project: Project = serde_json::from_str(&saved).unwrap();
+        project.keep_old_talk();
+        project.archive_threads();
+        project.mark_read(Thread::General);
+        let chief = project.chief().unwrap();
+        assert_eq!(chief.unread(&project, Thread::General), 0);
+        let count = |open| {
+            archived(&project, chief, open)
+                .iter()
+                .find(|line| line.thread == thread)
+                .unwrap()
+                .unread
+        };
+        assert_eq!(count(Thread::General), unread);
+        assert_eq!(count(thread), 0);
+        project.mark_read(thread);
+        assert_eq!(project.chief().unwrap().unread(&project, thread), 0);
+        assert_eq!(project.chief().unwrap().transcript.len(), lines_now, "once");
+
+        // Opened again: back in the list.
+        merge(&mut project, id, false);
+        project.archive_threads();
+        assert_eq!(in_list(&project, thread), (true, false));
+        assert!(!project.is_archived_thread(id));
+        // Closed again: archived again, with a new line.
+        merge(&mut project, id, true);
+        project.archive_threads();
+        assert_eq!(in_list(&project, thread), (false, true));
+        assert_eq!(project.chief().unwrap().transcript.len(), lines_now + 1);
+    }
+
+    #[test]
+    fn a_card_without_talk_closes_without_a_line() {
+        let mut project = demo();
+        project.archive_threads();
+        let id = project
+            .cards
+            .iter()
+            .find(|c| c.title == "Checkout accepts gift cards")
+            .unwrap()
+            .id;
+        let before = project.chief().unwrap().transcript.len();
+        merge(&mut project, id, true);
+        project.archive_threads();
+        assert_eq!(project.chief().unwrap().transcript.len(), before);
+        assert_eq!(in_list(&project, Thread::Card(id)), (false, false));
+    }
+
+    #[test]
+    fn old_data_keeps_the_talk_of_cards_over_in_general() {
+        let mut project = demo();
+        let title = "Gift card purchase page";
+        let thread = talk(&mut project, title, Who::Agent);
+        let Thread::Card(id) = thread else { panic!() };
+        let later = talk(&mut project, "Checkout accepts gift cards", Who::Agent);
+        let Thread::Card(later_id) = later else {
+            panic!()
+        };
+        merge(&mut project, id, true);
+        // As saved by a version before threads were archived.
+        let mut saved = serde_json::to_value(&project).unwrap();
+        let fields = saved.as_object_mut().unwrap();
+        fields.remove("talk_in_general");
+        fields.remove("open_threads");
+        let mut project: Project = serde_json::from_value(saved).unwrap();
+        // Before the fix-up as it loads: as before, over is General's.
+        assert_eq!(project.home(thread), Thread::General);
+        project.keep_old_talk();
+        let before = project.chief().unwrap().transcript.len();
+        project.archive_threads();
+        // The old talk stays where it was shown: General, no line, no group.
+        assert_eq!(project.home(thread), Thread::General);
+        assert_eq!(in_list(&project, thread), (false, false));
+        assert_eq!(project.chief().unwrap().transcript.len(), before);
+        // A card that closes from now on is archived.
+        merge(&mut project, later_id, true);
+        project.archive_threads();
+        assert_eq!(project.home(later), later);
+        assert_eq!(in_list(&project, later), (false, true));
+        // Saved and loaded again, it stays so.
+        let again: Project =
+            serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert_eq!(again.home(thread), Thread::General);
+        assert_eq!(again.home(later), later);
+    }
+
+    #[test]
+    fn talk_of_a_deleted_card_shows_in_general() {
+        let mut project = demo();
+        let title = "Gift card purchase page";
+        let thread = talk(&mut project, title, Who::Agent);
+        let Thread::Card(id) = thread else { panic!() };
+        // One message read in the card thread, one not yet seen. Opening
+        // General meanwhile does not cover the unseen one.
+        project.mark_read(thread);
+        talk(&mut project, title, Who::Agent);
+        project.mark_read(Thread::General);
+        project.cards.retain(|c| c.id != id);
         assert_eq!(project.home(thread), Thread::General);
         // It leaves the list, and its words count as General's.
         let chief = project.chief().unwrap();
@@ -471,7 +687,5 @@ mod tests {
             project.chief().unwrap().unread(&project, Thread::General),
             0
         );
-        project.cards.retain(|c| c.id != id);
-        assert_eq!(project.home(thread), Thread::General);
     }
 }

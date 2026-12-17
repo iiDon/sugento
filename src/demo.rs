@@ -464,6 +464,8 @@ pub fn state() -> State {
         column_time: Default::default(),
         mode: Default::default(),
         queue: Vec::new(),
+        talk_in_general: Some(Default::default()),
+        open_threads: Default::default(),
         decisions: Vec::new(),
         decided: 0,
         goal: String::new(),
@@ -818,6 +820,26 @@ fn card_talk(project: &mut Project) {
             }
         }
     }
+}
+
+/// `--archived`: the card with calm talk in its thread is merged, so its
+/// thread is archived with one quiet line in General.
+pub fn archive_one(project: &mut Project) {
+    project.archive_threads();
+    if let Some(card) = project
+        .cards
+        .iter_mut()
+        .find(|c| c.title == "Gift card purchase page")
+    {
+        card.merged = true;
+        card.kind = Kind::Shipped;
+        card.merged_at = now();
+        card.label = "Merged".to_owned();
+        if let Some(pr) = &mut card.pr {
+            pr.state = "MERGED".to_owned();
+        }
+    }
+    project.archive_threads();
 }
 
 /// Ends three cards, for screenshots of the done column.

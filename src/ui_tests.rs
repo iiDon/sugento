@@ -1177,6 +1177,29 @@ fn talking_about_a_card_keeps_each_chats_draft_and_leaves_no_empty_thread() {
 }
 
 #[test]
+fn the_popup_cannot_open_a_finished_or_archived_thread() {
+    for merged in [false, true] {
+        let mut app = chief_app();
+        let id = app.state.projects[0].cards[0].id;
+        let _ = app.update(Message::OpenCard(id));
+        let project = &mut app.state.projects[0];
+        project.cards[0].merged = merged;
+        project.cards[0].finished = Some(!merged);
+        project.archive_threads();
+        let texts = texts_at(&app, iced::Size::new(1868.0, 1147.0));
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t == crate::words::TALK_ABOUT_CARD)
+        );
+        // A queued click from the previously active card must also be ignored.
+        let _ = app.update(Message::TalkAboutCard(id));
+        assert!(app.popup.is_some());
+        assert_eq!(app.open_thread(), model::Thread::General);
+    }
+}
+
+#[test]
 fn the_popup_action_shows_that_the_card_thread_needs_you() {
     let mut app = demo_app();
     let id = app.state.projects[0]
@@ -1626,6 +1649,91 @@ fn a_deleted_or_finished_open_card_falls_back_to_general() {
     assert_eq!(app.open_thread(), model::Thread::General);
     let _ = app.update(Message::Tick);
     assert_eq!(app.thread, model::Thread::General);
+}
+
+#[test]
+fn trimming_shipped_cards_keeps_the_archived_talk_out_of_general() {
+    let mut app = chief_app();
+    let project = &mut app.state.projects[0];
+    let mut card = project.cards[0].clone();
+    let id = card.id;
+    project.archive_threads();
+    card.merged = true;
+    card.updated = 1;
+    project.cards = vec![card.clone()];
+    project.archive_threads();
+    // Another nine merges in this repo push two cards off the board.
+    for n in 2..=10 {
+        card.id = project.next();
+        card.worker = project.next();
+        card.updated = n;
+        project.cards.push(card.clone());
+    }
+    app.ship_card(0, card.id);
+    let project = &app.state.projects[0];
+    let thread = model::Thread::Card(id);
+    assert_eq!(project.home(thread), thread);
+    assert!(project.cards.iter().any(|c| c.id == id && c.is_archived()));
+    assert_eq!(project.cards.len(), 9, "the other old card had no talk");
+    let archived =
+        crate::ui::threads::archived(project, project.chief().unwrap(), model::Thread::General);
+    assert!(archived.iter().any(|line| line.thread == thread));
+}
+
+#[test]
+fn a_closed_cards_thread_is_archived_found_by_ctrl_k_and_its_chat_freed() {
+    use crate::palette::{Go, Msg};
+    let mut app = chief_app();
+    let chief = app.selected.unwrap();
+    let project = &mut app.state.projects[0];
+    let (key, id) = (
+        project.key,
+        project
+            .cards
+            .iter()
+            .find(|c| c.title == "Gift card purchase page")
+            .unwrap()
+            .id,
+    );
+    project.archive_threads();
+    project
+        .agent_mut(chief)
+        .unwrap()
+        .chats
+        .insert(id, model::ThreadChat::default());
+    project
+        .cards
+        .iter_mut()
+        .find(|c| c.id == id)
+        .unwrap()
+        .merged = true;
+    project.archive_threads();
+    assert!(project.is_archived_thread(id));
+    assert!(!project.chief().unwrap().chats.contains_key(&id));
+    // Search can open this archive, but a message cannot move into it.
+    for query in ["", "Gift card purchase"] {
+        let choices = crate::ui::threads::choices(project, query);
+        assert!(choices.iter().all(|card| card.id != id));
+    }
+    // The thread list shows the Archived group; a click opens it.
+    let mut found = false;
+    interact_sized(&mut app, iced::Size::new(2400.0, 1600.0), |screen| {
+        found = screen.find(crate::words::ARCHIVED).is_ok();
+    });
+    assert!(found);
+    let _ = app.update(Message::ArchivedThreads);
+    assert!(app.archived_open);
+    // Ctrl+K finds it by the card's title and opens it.
+    let _ = app.toggle_palette();
+    let _ = app.update(Message::Palette(Msg::Query("Gift card purchase".into())));
+    let thread = Go::Thread(key, id);
+    assert!(app.palette.rows().any(|(_, item)| item.go == thread));
+    let _ = app.update(Message::Palette(Msg::Run(Some(thread))));
+    assert_eq!(app.selected, Some(chief));
+    assert_eq!(app.open_thread(), model::Thread::Card(id));
+    // A tick keeps it open: it did not go away.
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.thread, model::Thread::Card(id));
 }
 
 #[test]
@@ -3491,6 +3599,9 @@ fn a_card_brief_names_the_card_and_follows_its_title_state_steps_and_pr() {
         );
     }
     project.cards[0].merged = true;
+    let archived = crate::thread_brief::brief(project, card).unwrap();
+    assert!(archived.contains("State: merged"));
+    project.cards.remove(0);
     assert!(crate::thread_brief::brief(project, card).is_none());
 }
 
@@ -3727,6 +3838,87 @@ fn live_chats_are_separate_and_a_reopened_process_gets_the_card_brief() {
 }
 
 #[test]
+fn archived_turns_leave_general_alone_and_reopening_gets_a_full_brief() {
+    for provider in ["claude", "codex"] {
+        let (mut app, chief) = quiet_chief_app();
+        let project = &mut app.state.projects[0];
+        project.live_session = true;
+        let card = project.cards[0].id;
+        let thread = model::Thread::Card(card);
+        let agent = chief_mut(project);
+        agent.set_spec(model::ModelSpec::parse(provider).unwrap());
+        agent.session = Some("general".into());
+        say(&mut app, chief, thread, "before");
+        give_session(&mut app, chief, "before");
+        end_turn(&mut app, chief);
+        let key = (0, chief);
+        let idle = app.lives[&key].clone();
+        let project = &mut app.state.projects[0];
+        crate::thread_brief::set_goal(project, "Launch the gift shop");
+        crate::thread_brief::decide(project, card, "Use paper vouchers");
+        project.cards[0].merged = true;
+        let _ = app.after_change(0);
+        assert!(idle.is_over() && !app.lives.contains_key(&key));
+        assert!(!chief_of(&app, chief).chats.contains_key(&card));
+
+        say(&mut app, chief, thread, "after");
+        let archived = app.lives[&key].clone();
+        let prompt = prompt_of(&app, chief);
+        assert!(prompt.contains("only about card"));
+        assert!(prompt.contains("Launch the gift shop"));
+        assert!(prompt.contains("Use paper vouchers"));
+        assert!(app.turns[&key].general.is_none());
+        assert!(!app.turns[&key].resumed);
+        give_session(&mut app, chief, "temporary");
+        assert!(!chief_of(&app, chief).chats.contains_key(&card));
+        end_turn(&mut app, chief);
+        assert!(archived.is_over() && !app.lives.contains_key(&key));
+        assert_eq!(chief_of(&app, chief).session.as_deref(), Some("general"));
+
+        let project = &mut app.state.projects[0];
+        crate::thread_brief::set_goal(project, "Launch the online shop");
+        crate::thread_brief::decide(project, card, "Add digital vouchers");
+        project.cards[0].merged = false;
+        say(&mut app, chief, thread, "reopened");
+        let prompt = prompt_of(&app, chief);
+        assert!(prompt.contains("only about card"));
+        assert!(prompt.contains("Launch the online shop"));
+        assert!(!prompt.contains("Launch the gift shop"));
+        assert!(prompt.contains("Use paper vouchers"));
+        assert!(prompt.contains("Add digital vouchers"));
+        assert!(!app.turns[&key].resumed);
+        give_session(&mut app, chief, "reopened");
+        end_turn(&mut app, chief);
+        let told = &chief_of(&app, chief).chats[&card].told;
+        assert_eq!(told.goal, app.state.projects[0].goal);
+        assert_eq!(told.decided, app.state.projects[0].decided);
+    }
+}
+
+#[test]
+fn closing_mid_turn_does_not_revive_the_chat_on_a_late_session_event() {
+    let (mut app, chief) = quiet_chief_app();
+    let project = &mut app.state.projects[0];
+    project.live_session = true;
+    let card = project.cards[0].id;
+    chief_mut(project).set_spec(model::ModelSpec::parse("claude").unwrap());
+    let thread = model::Thread::Card(card);
+    say(&mut app, chief, thread, "before");
+    let running = app.lives[&(0, chief)].clone();
+    app.state.projects[0].cards[0].merged = true;
+    let _ = app.after_change(0);
+    assert!(!running.is_over());
+    app.state.projects[0].cards[0].merged = false;
+    let _ = app.after_change(0);
+    give_session(&mut app, chief, "too late");
+    end_turn(&mut app, chief);
+    assert!(running.is_over());
+    assert!(!chief_of(&app, chief).chats.contains_key(&card));
+    say(&mut app, chief, thread, "reopened");
+    assert!(prompt_of(&app, chief).contains("only about card"));
+}
+
+#[test]
 fn state_saved_before_card_chats_loads_and_keeps_working() {
     let old = include_str!("testdata/state-0.11.1.json");
     let state: model::State = serde_json::from_str(old).unwrap();
@@ -3929,8 +4121,12 @@ fn a_card_chat_is_told_only_what_changed() {
     }
     let (said, _) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
     assert_eq!(said.unwrap().matches("\n- ").count(), 12);
-    // Over: no brief at all.
+    // An archived turn gets a fresh brief even with an old baseline.
     project.cards[0].merged = true;
+    let (said, _) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
+    assert!(said.unwrap().contains("only about card"));
+    // A legacy closed card still belongs to General.
+    project.talk_in_general = Some([card].into());
     assert!(crate::thread_brief::tell(project, card, Some(&told)).is_none());
 }
 
