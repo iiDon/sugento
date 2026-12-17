@@ -6509,7 +6509,7 @@ fn repo_block<'a>(settings: &'a Settings, index: usize, repo: &'a crate::model::
     let changed = settings
         .repo_names
         .get(&repo.path)
-        .is_some_and(|typed| *typed != repo.name);
+        .is_some_and(|typed| typed.trim() != repo.name);
     // "Saved" takes the place of the button, but never while a typed name is unsaved.
     let beside: El<'a> = if !changed && settings.saved == Some(Saved::Repo(repo.path.clone())) {
         saved_note(settings, Saved::Repo(repo.path.clone()))
@@ -6696,7 +6696,7 @@ fn columns_editor<'a>(settings: &'a Settings, project: &'a Project) -> El<'a> {
         let mut line = row![dot(column_color(lane.kind)), name]
             .spacing(sp::S8)
             .align_y(Center);
-        if typed.is_some_and(|typed| *typed != lane.name) {
+        if typed.is_some_and(|typed| typed.trim() != lane.name) {
             line = line.push(save_button(true, Message::LaneRename(id)));
         }
         // The column for merged work stays where it is and as it is.
@@ -7310,8 +7310,8 @@ fn team_chip<'a>(spec: &ModelSpec) -> El<'a> {
 
 /// A model picker: every model of every tool in one list, so a mix of
 /// companies shows at once. A picked model is a tinted row with a check
-/// mark; with `many` true a second click drops it. With `many` false there
-/// is always exactly one.
+/// mark. The caller decides whether a second click removes it (workers)
+/// or replaces the single selection (orchestrator and leads).
 fn model_picker<'a>(
     app: &'a App,
     picked: Vec<String>,

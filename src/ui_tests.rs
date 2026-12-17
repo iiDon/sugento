@@ -102,6 +102,16 @@ fn a_column_is_added_by_hand_and_renamed() {
     assert_eq!(renamed.len(), added.len());
     // The typed text was used by the rename, so no half-typed name is kept.
     assert!(app.settings.as_ref().unwrap().column_names.is_empty());
+
+    // Redraw after typing so the switch and Save compete for the same row.
+    interact(&mut app, |screen| {
+        screen.click("Triage").expect("the renamed box");
+        screen.tap_key(Key::Named(Named::End));
+        screen.typewrite(" next");
+    });
+    interact(&mut app, |screen| click_save_of(screen, "Triage next"));
+    assert!(names(&app).contains(&"Triage next".to_owned()));
+    assert!(app.settings.as_ref().unwrap().column_names.is_empty());
 }
 
 // ---- The click points of the v0.11.6 smoke list (issue #235, part 2) ----
@@ -870,6 +880,36 @@ fn click_save_of(screen: &mut Simulator<'_, Message>, shown: &str) {
         .expect("the Save button of that repo");
     screen.point_at(found.center());
     let _ = screen.simulate(iced_test::simulator::click());
+}
+
+#[test]
+fn name_edits_stay_pending_until_their_own_save() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let project = &app.state.projects[0];
+    let name = project.name.clone();
+    let repo = &project.repos[0];
+    let lane = &project.columns[0];
+    let padding = [
+        Message::SetName(format!("{name} ")),
+        Message::SetRepoName(0, format!(" {}", repo.name)),
+        Message::LaneTitle(lane.id, format!("{} ", lane.name)),
+    ];
+    for message in padding {
+        let _ = app.update(message);
+    }
+    assert!(!app.unsaved(), "whitespace alone must not block shortcuts");
+    interact(&mut app, |screen| click_nth(screen, "Save", 0));
+    assert!(app.settings.as_ref().unwrap().saved.is_none());
+
+    let _ = app.update(Message::SetName("  New project  ".into()));
+    let _ = app.update(Message::PickChief("claude:opus".into()));
+    assert_eq!(app.state.projects[0].name, name);
+    assert!(app.unsaved());
+    interact(&mut app, |screen| click_nth(screen, "Save", 0));
+    assert_eq!(app.state.projects[0].name, "New project");
+    assert_eq!(app.settings.as_ref().unwrap().name, "New project");
+    assert!(!app.unsaved());
 }
 
 #[test]
