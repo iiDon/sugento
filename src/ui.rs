@@ -4843,6 +4843,23 @@ fn card_popup<'a>(
             chat.style(ghost(true))
         });
     }
+    // The orchestrator's thread about this card, made on the first message.
+    // A card that is over has no thread of its own any more.
+    if let Some(chief) = project.chief().filter(|_| !item.is_over()) {
+        let line = threads::card_line(project, chief, item);
+        let tint = if line.needs_you { ORANGE } else { MUTED };
+        let mut label = labeled(Icon::Chat, words::TALK_ABOUT_CARD, tint);
+        if line.needs_you || line.unread > 0 {
+            label = label.push(threads::marks(&line));
+        }
+        steps = steps.push(
+            button(label)
+                .id(format!("talk-card:{}", item.id))
+                .padding(sp::BUTTON)
+                .style(ghost(true))
+                .on_press(Message::TalkAboutCard(item.id)),
+        );
+    }
     let summary = container(
         column![
             text(sentence)

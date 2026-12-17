@@ -8,10 +8,10 @@ use iced::Center;
 use iced::widget::{Row, container, row, text};
 
 use super::{El, dot, status_color};
-use crate::model::{Agent, Project, Thread};
+use crate::model::{Agent, Card, Project, Thread};
 use crate::status;
-use crate::style::{MUTED, ORANGE, TEXT, alpha, bold, nav, panel, radius, sp, text_size};
-use crate::{App, Message};
+use crate::style::{MUTED, ORANGE, TEXT, bold, nav, panel};
+use crate::{App, Message, words};
 
 /// One line of the list.
 #[derive(Debug, PartialEq)]
@@ -39,8 +39,7 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
     for e in &chief.transcript {
         newest.insert(e.thread, e.id);
     }
-    // A question that waits for the user, in the thread it was asked in.
-    let asked = crate::question::pending(chief).map(|(e, _)| project.home(e.thread));
+    let asked = asked(project, chief);
     let mut cards: Vec<(bool, u64, Line)> = project
         .cards
         .iter()
@@ -48,7 +47,7 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
         .filter_map(|card| {
             let thread = Thread::Card(card.id);
             let talk = newest.get(&thread).copied();
-            let needs_you = status::of_card(project, card).needs_you() || asked == Some(thread);
+            let needs_you = needs_you(project, card, asked);
             if talk.is_none() && !needs_you && open != thread {
                 return None;
             }
@@ -74,12 +73,53 @@ pub fn lines(project: &Project, chief: &Agent, open: Thread) -> Vec<Line> {
         .collect()
 }
 
+/// A question that waits for the user, in the thread it was asked in.
+fn asked(project: &Project, chief: &Agent) -> Option<Thread> {
+    crate::question::pending(chief).map(|(e, _)| project.home(e.thread))
+}
+
+fn needs_you(project: &Project, card: &Card, asked: Option<Thread>) -> bool {
+    status::of_card(project, card).needs_you() || asked == Some(Thread::Card(card.id))
+}
+
+/// The line of one card's thread, whether it has talk yet or not: what the
+/// card popup shows on its way into that thread.
+pub fn card_line(project: &Project, chief: &Agent, card: &Card) -> Line {
+    let thread = Thread::Card(card.id);
+    Line {
+        thread,
+        title: card.title.clone(),
+        needs_you: needs_you(project, card, asked(project, chief)),
+        unread: chief.unread(project, thread),
+    }
+}
+
+/// "Needs you" and the unread count of a thread, as its chip shows them.
+pub fn marks<'a>(line: &Line) -> Row<'a, Message> {
+    let mut marks = Row::new().spacing(7).align_y(Center);
+    if line.needs_you {
+        marks = marks.push(text(words::NEEDS_YOU).size(11).color(ORANGE));
+    }
+    if line.unread > 0 {
+        marks = marks.push(
+            container(text(line.unread.to_string()).size(11).font(bold()))
+                .padding([1, 6])
+                .style(panel(
+                    ORANGE.scale_alpha(0.25),
+                    ORANGE.scale_alpha(0.5),
+                    8.0,
+                )),
+        );
+    }
+    marks
+}
+
 pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> {
     // The old chat view has no threads.
     if app.state.old_chat {
         return iced::widget::Space::new().into();
     }
-    let mut list = Row::new().spacing(sp::S6);
+    let mut list = Row::new().spacing(6);
     for line in lines(project, chief, app.open_thread()) {
         let tint = match line.thread {
             Thread::General => MUTED,
@@ -89,66 +129,47 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
                 .find(|c| c.id == id)
                 .map_or(MUTED, |c| status_color(&status::of_card(project, c))),
         };
-        let mut label = Row::new().spacing(sp::S8).align_y(Center).push(dot(tint));
-        let title = text(super::cut_title(&line.title, 24).into_owned()).size(text_size::CAPTION);
+        let mut label = Row::new().spacing(7).align_y(Center).push(dot(tint));
+        let title = text(super::cut_title(&line.title, 24).into_owned()).size(12);
         label = label.push(if line.needs_you {
             title.font(bold()).color(ORANGE)
         } else {
             title.color(TEXT)
         });
-        if line.needs_you {
-            label = label.push(text("Needs you").size(text_size::CAPTION).color(ORANGE));
-        }
-        if line.unread > 0 {
-            label = label.push(
-                container(
-                    text(line.unread.to_string())
-                        .size(text_size::CAPTION)
-                        .font(bold()),
-                )
-                .padding(sp::CHIP)
-                .style(panel(
-                    ORANGE.scale_alpha(alpha::FILL),
-                    ORANGE.scale_alpha(alpha::STRONG),
-                    radius::ROUND,
-                )),
-            );
+        if line.needs_you || line.unread > 0 {
+            label = label.push(marks(&line));
         }
         list = list.push(
             button(row![label])
-                .padding(sp::BUTTON_SM)
+                .padding([5, 10])
                 .style(nav(line.thread == app.open_thread()))
                 .on_press(Message::OpenThread(line.thread)),
         );
     }
-    let mut all = iced::widget::Column::new()
-        .spacing(sp::S6)
-        .push(list.wrap());
+    let mut all = iced::widget::Column::new().spacing(6).push(list.wrap());
     // "Move to card...": pick where the message goes.
     if let Some(entry) = app.moving {
         let mut pick = Row::new()
-            .spacing(sp::S6)
+            .spacing(6)
             .align_y(Center)
-            .push(text("Move to:").size(text_size::CAPTION).color(MUTED));
+            .push(text("Move to:").size(12).color(MUTED));
         for card in project.cards.iter().filter(|c| !c.is_over()).take(8) {
             pick = pick.push(
-                button(
-                    text(super::cut_title(&card.title, 24).into_owned()).size(text_size::CAPTION),
-                )
-                .padding(sp::BUTTON_SM)
-                .style(nav(false))
-                .on_press(Message::MoveTalk(entry, card.id)),
+                button(text(super::cut_title(&card.title, 24).into_owned()).size(12))
+                    .padding([5, 10])
+                    .style(nav(false))
+                    .on_press(Message::MoveTalk(entry, card.id)),
             );
         }
         pick = pick.push(
-            button(text("Cancel").size(text_size::CAPTION).color(MUTED))
-                .padding(sp::BUTTON_SM)
+            button(text("Cancel").size(12).color(MUTED))
+                .padding([5, 10])
                 .style(nav(false))
                 .on_press(Message::MovePick(None)),
         );
         all = all.push(pick.wrap());
     }
-    container(all).padding([sp::S8, sp::S14]).into()
+    container(all).padding([8, 14]).into()
 }
 
 #[cfg(test)]

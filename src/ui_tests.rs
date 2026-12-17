@@ -1075,6 +1075,116 @@ fn open_first_card_thread(app: &mut App) -> u64 {
     id
 }
 
+// ---- The card popup opens the card's orchestrator thread (#496) ----
+
+/// A card that is not over, has no talk with the orchestrator yet, and
+/// does not need the user.
+fn quiet_card(app: &App) -> u64 {
+    let project = &app.state.projects[0];
+    let chief = project.chief().unwrap();
+    project
+        .cards
+        .iter()
+        .filter(|c| !c.is_over())
+        .find(|c| {
+            let line = crate::ui::threads::card_line(project, chief, c);
+            !line.needs_you
+                && !chief
+                    .transcript
+                    .iter()
+                    .any(|e| e.thread == model::Thread::Card(c.id))
+        })
+        .expect("a quiet card in the demo")
+        .id
+}
+
+#[test]
+fn the_card_popup_opens_that_cards_thread_and_makes_it_on_the_first_message() {
+    let mut app = demo_app();
+    let id = quiet_card(&app);
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let _ = app.update(Message::OpenCard(id));
+    interact_sized(&mut app, iced::Size::new(1868.0, 1147.0), |screen| {
+        screen
+            .click(crate::words::TALK_ABOUT_CARD)
+            .expect("the popup's way into the card thread");
+    });
+    assert!(app.popup.is_none());
+    assert_eq!(app.selected, Some(chief));
+    assert_eq!(app.open_thread(), model::Thread::Card(id));
+    // Opening made no message: the thread is only on screen, its chip lit.
+    let project = &app.state.projects[0];
+    let thread = model::Thread::Card(id);
+    let chief_agent = project.chief().unwrap();
+    assert!(!chief_agent.transcript.iter().any(|e| e.thread == thread));
+    let lines = crate::ui::threads::lines(project, chief_agent, app.open_thread());
+    assert!(lines.iter().any(|l| l.thread == thread));
+    let texts = texts_on_screen(&app);
+    let title = &project.cards.iter().find(|c| c.id == id).unwrap().title;
+    assert!(
+        texts
+            .iter()
+            .any(|t| title.starts_with(t.trim_end_matches('…'))),
+        "the chip of {title}"
+    );
+    // The first message makes it, in that thread.
+    app.input = "how is it going?".to_owned();
+    let _ = app.update(Message::Send);
+    let chief_agent = app.state.projects[0].chief().unwrap();
+    let mine = chief_agent
+        .transcript
+        .iter()
+        .find(|e| e.text == "how is it going?")
+        .expect("the sent message");
+    assert_eq!(mine.thread, thread);
+}
+
+#[test]
+fn talking_about_a_card_unfolds_a_chat_folded_to_its_rail() {
+    use crate::layout::Pane;
+    let (mut app, _) = sized_app(1100.0, 700.0);
+    assert_eq!(app.panes().chat, Pane::Rail);
+    let id = quiet_card(&app);
+    let _ = app.update(Message::OpenCard(id));
+    let _ = app.update(Message::TalkAboutCard(id));
+    assert_eq!(app.panes().chat, Pane::Open(app.state.chat));
+    assert_eq!(app.open_thread(), model::Thread::Card(id));
+}
+
+#[test]
+fn the_popup_action_shows_that_the_card_thread_needs_you() {
+    let mut app = demo_app();
+    let id = app.state.projects[0]
+        .cards
+        .iter()
+        .find(|c| c.title == "Pick final card artwork layout")
+        .unwrap()
+        .id;
+    let _ = app.update(Message::OpenCard(id));
+    let texts = texts_at(&app, iced::Size::new(1868.0, 1147.0));
+    let (_, talk) = texts
+        .iter()
+        .find(|(t, _)| t == crate::words::TALK_ABOUT_CARD)
+        .expect("the popup action");
+    assert!(
+        texts.iter().any(|(t, at)| t == crate::words::NEEDS_YOU
+            && at.x > talk.x + talk.width
+            && (at.center_y() - talk.center_y()).abs() < 12.0),
+        "Needs you beside the action"
+    );
+    // A calm card's action says nothing more.
+    let calm = quiet_card(&app);
+    let _ = app.update(Message::OpenCard(calm));
+    let texts = texts_at(&app, iced::Size::new(1868.0, 1147.0));
+    let (_, talk) = texts
+        .iter()
+        .find(|(t, _)| t == crate::words::TALK_ABOUT_CARD)
+        .unwrap();
+    assert!(!texts.iter().any(|(t, at)| t == crate::words::NEEDS_YOU
+        && at.x > talk.x + talk.width
+        && (at.center_y() - talk.center_y()).abs() < 12.0));
+}
+
 #[test]
 fn sending_from_a_card_thread_stays_in_that_thread() {
     let mut app = chief_app();
@@ -7790,7 +7900,7 @@ fn popup_detail_rows_follow_tab_order_and_branch_copy_does_not_open_a_link() {
     let mut keys = Keys::new(app.view());
     let bounds = keys.stop_bounds();
     // Close, the status actions, then the detail rows in visual order.
-    for _ in 0..4 {
+    for _ in 0..5 {
         keys.tab(false);
         keys.key(Named::Enter);
         if matches!(keys.messages.last(), Some(Message::Open(_))) {
@@ -7798,6 +7908,14 @@ fn popup_detail_rows_follow_tab_order_and_branch_copy_does_not_open_a_link() {
         }
     }
     assert!(matches!(keys.messages.first(), Some(Message::ClosePopup)));
+    // The way into the card's thread is one of the keyboard stops (#496).
+    assert!(
+        keys.messages
+            .iter()
+            .any(|m| matches!(m, Message::TalkAboutCard(id) if *id == card.id)),
+        "{:?}",
+        keys.messages
+    );
     let first = keys.messages.len() - 1;
     for _ in 0..6 {
         keys.tab(false);

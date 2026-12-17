@@ -1162,6 +1162,8 @@ pub enum Message {
     ShowLead(AgentId, usize, f32),
     /// Show one thread of the orchestrator chat.
     OpenThread(model::Thread),
+    /// From a card's popup: the orchestrator chat, on that card's thread.
+    TalkAboutCard(u64),
     /// Start (or end) choosing a card for one message of the user.
     MovePick(Option<u64>),
     /// Move the talk from this chat entry to the thread of this card.
@@ -3153,6 +3155,7 @@ impl App {
                 | Message::Send
                 | Message::OpenCard(_)
                 | Message::OpenThread(_)
+                | Message::TalkAboutCard(_)
         ) && !self.demo
         {
             self.note_presence();
@@ -3389,6 +3392,7 @@ impl App {
                     | Message::SelectAgent(_)
                     | Message::ShowLead(..)
                     | Message::OpenThread(_)
+                    | Message::TalkAboutCard(_)
                     | Message::Select(..)
                     | Message::Input(_)
                     | Message::Focus(_)
@@ -4917,6 +4921,14 @@ impl App {
                     project.mark_read(thread);
                 }
                 Task::none()
+            }
+            Message::TalkAboutCard(card) => {
+                let Some(chief) = self.project().and_then(Project::chief).map(|a| a.id) else {
+                    return Task::none();
+                };
+                let _ = self.update(Message::ChatWith(chief));
+                let _ = self.update(Message::OpenThread(model::Thread::Card(card)));
+                focus::composer()
             }
             Message::MovePick(entry) => {
                 self.moving = entry;
