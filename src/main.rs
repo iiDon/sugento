@@ -1229,6 +1229,8 @@ pub enum Message {
     ToggleOutside,
     /// Make a new token for outside access; the old one stops working.
     NewOutsideToken,
+    /// Resolve the secret only when clicked. Keep it out of widget state and Debug.
+    CopyOutsideToken,
     /// One of the user's own tools called outside access.
     Outside(mcp::outside::Call),
 }
@@ -5132,6 +5134,14 @@ impl App {
             Message::NewOutsideToken => {
                 self.new_outside_token();
                 Task::none()
+            }
+            Message::CopyOutsideToken => {
+                let Some(running) = &self.outside else {
+                    return Task::none();
+                };
+                self.notice =
+                    Some("Token copied. Clear your clipboard after pasting it.".to_owned());
+                iced::clipboard::write(running.token_text())
             }
             Message::Outside(call) => self.on_outside(call),
             Message::Quit => {

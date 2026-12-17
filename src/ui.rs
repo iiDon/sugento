@@ -5411,10 +5411,14 @@ pub(crate) fn words_width(words: &str, size: f32, font: iced::Font, most: f32) -
 
 /// A small button that copies `words`.
 fn copy_button<'a>(words: &str) -> El<'a> {
+    copy_action(Message::Copy(words.to_owned()))
+}
+
+fn copy_action<'a>(message: Message) -> El<'a> {
     button(icon(Icon::Copy, icon_size::XS, MUTED))
         .padding(sp::CHIP)
         .style(ghost(false))
-        .on_press(Message::Copy(words.to_owned()))
+        .on_press(message)
         .into()
 }
 
@@ -6818,7 +6822,7 @@ fn update_control<'a>(app: &'a App) -> El<'a> {
 fn outside_access<'a>(app: &'a App, settings: &Settings) -> El<'a> {
     let switch_row = setting(
         "Outside access",
-        "Lets your own tools on this computer, such as Claude Code, list projects and cards, read the status, message the orchestrator and answer questions; they cannot touch files, git or settings.",
+        "Trusted local tools can read all projects and cards, message the orchestrator and answer questions. Agents can run code with your project permissions. Keep the token private.",
         saved_row(
             settings,
             Setting::Outside,
@@ -6841,8 +6845,7 @@ fn outside_access<'a>(app: &'a App, settings: &Settings) -> El<'a> {
         .align_y(Center)
         .into()
     };
-    let token = running.token_text();
-    let hidden = format!("••••••••{}", &token[token.len().saturating_sub(4)..]);
+    let hidden = running.masked_token();
     let new_token = button(text("Regenerate").size(text_size::LABEL))
         .padding(sp::BUTTON)
         .style(ghost(true))
@@ -6852,7 +6855,11 @@ fn outside_access<'a>(app: &'a App, settings: &Settings) -> El<'a> {
     column![
         switch_row,
         line("Address", address.clone(), vec![copy_button(&address)]),
-        line("Token", hidden, vec![copy_button(&token), new_token]),
+        line(
+            "Token",
+            hidden,
+            vec![copy_action(Message::CopyOutsideToken), new_token]
+        ),
         text("Send it as the header Authorization: Bearer <token>.")
             .size(text_size::CAPTION)
             .color(MUTED),

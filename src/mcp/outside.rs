@@ -143,16 +143,6 @@ impl Tool {
 
 // ------------------------------------------------------------------ token
 
-/// The folder of outside access, made if it is not there; only the user may
-/// enter it.
-fn make_folder(folder: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(folder)
-}
-
 /// Is it a token we made: 64 hex digits?
 fn well_formed(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
@@ -161,11 +151,17 @@ fn well_formed(text: &str) -> bool {
 /// The saved token, or a new one if there is none. Without a folder (the
 /// demo) the token lives only as long as the app.
 pub fn token(folder: Option<&Path>) -> io::Result<Secret> {
-    if let Some(folder) = folder
-        && let Ok(text) = std::fs::read_to_string(folder.join(TOKEN))
-        && well_formed(text.trim())
-    {
-        return Ok(Secret(text.trim().to_owned()));
+    if let Some(folder) = folder {
+        private::folder(folder)?;
+        let path = folder.join(TOKEN);
+        if private::owner_only(&path) && std::fs::metadata(&path)?.len() == 64 {
+            let bytes = std::fs::read(path)?;
+            if let Ok(text) = String::from_utf8(bytes)
+                && well_formed(&text)
+            {
+                return Ok(Secret(text));
+            }
+        }
     }
     new_token(folder)
 }
@@ -174,15 +170,24 @@ pub fn token(folder: Option<&Path>) -> io::Result<Secret> {
 pub fn new_token(folder: Option<&Path>) -> io::Result<Secret> {
     let token = Secret::random()?;
     if let Some(folder) = folder {
-        make_folder(folder)?;
+        private::folder(folder)?;
         // Written whole beside the old one, then moved over it: a crash
         // leaves the old token or the new one, never half of one.
         let fresh = folder.join(format!("{TOKEN}.new"));
         let _ = std::fs::remove_file(&fresh);
         let mut file = private::create(&fresh)?;
-        std::io::Write::write_all(&mut file, token.0.as_bytes())?;
-        drop(file);
-        std::fs::rename(&fresh, folder.join(TOKEN))?;
+        let save = || {
+            std::io::Write::write_all(&mut file, token.0.as_bytes())?;
+            drop(file);
+            if !private::owner_only(&fresh) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::rename(&fresh, folder.join(TOKEN))
+        };
+        if let Err(error) = save() {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(error);
+        }
     }
     Ok(token)
 }
@@ -290,10 +295,15 @@ impl Running {
             None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
         };
         listener.set_nonblocking(true)?;
-        if let Some(folder) = &folder {
-            make_folder(folder)?;
-        }
-        let port = listener.local_addr()?.port();
+        let bound = listener.local_addr()?.port();
+        // A client configured with the old URL might send its bearer to
+        // whoever now owns that port. Never accept it at the new address.
+        let token = if port != 0 && port != bound {
+            new_token(folder.as_deref())?
+        } else {
+            token
+        };
+        let port = bound;
         let door = Door {
             port,
             access: Mutex::new(Access {
@@ -327,6 +337,12 @@ impl Running {
     /// The token's text, for the Copy button only.
     pub fn token_text(&self) -> String {
         self.door.access().token.0.clone()
+    }
+
+    pub fn masked_token(&self) -> String {
+        let access = self.door.access();
+        let text = &access.token.0;
+        format!("••••••••{}", &text[text.len().saturating_sub(4)..])
     }
 
     /// From now on only `token` gets in.
@@ -775,6 +791,12 @@ impl crate::App {
         match started {
             Ok((running, listener)) => {
                 if self.state.outside_port != running.port {
+                    if self.state.outside_port != 0 {
+                        self.notice = Some(
+                            "The old port was busy. Copy the new address and token from Settings."
+                                .to_owned(),
+                        );
+                    }
                     self.state.outside_port = running.port;
                     self.save();
                 }

@@ -177,6 +177,7 @@ fn fallback_stays_on_ipv4_loopback() {
     let port = busy.local_addr().unwrap().port();
     let (running, listener) = Running::bind(port, secret(), None).unwrap();
     assert_ne!(port, running.port);
+    assert!(!same(TOKEN_TEXT, &running.token_text()));
     assert_eq!(
         listener.local_addr().unwrap(),
         (Ipv4Addr::LOCALHOST, running.port).into()
@@ -313,16 +314,41 @@ fn the_token_is_kept_in_a_private_file_and_a_new_one_replaces_it() {
     let _ = std::fs::remove_dir_all(&folder);
     let first = token(Some(&folder)).unwrap();
     assert!(well_formed(&first.0));
+    let path = folder.join(TOKEN);
+    private::tests::assert_owner_only(&path);
     // Kept across starts.
     assert_eq!(token(Some(&folder)).unwrap(), first);
     let second = new_token(Some(&folder)).unwrap();
     assert_ne!(second, first);
+    private::tests::assert_owner_only(&path);
     assert_eq!(token(Some(&folder)).unwrap(), second);
     assert!(!folder.join("token.new").exists());
     // A broken file gets a new token rather than letting anything in.
     std::fs::write(folder.join(TOKEN), "short").unwrap();
     let third = token(Some(&folder)).unwrap();
     assert!(well_formed(&third.0));
+    // A valid-looking token restored with default permissions must not
+    // become a credential. Windows inherits an ACL, Unix gets mode 0644.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, TOKEN_TEXT).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(!private::owner_only(&path));
+    assert_ne!(token(Some(&folder)).unwrap(), secret());
+    private::tests::assert_owner_only(&path);
+    #[cfg(unix)]
+    {
+        let other = folder.join("other");
+        std::fs::rename(&path, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let old = std::fs::read(&other).unwrap();
+        assert!(token(Some(&folder)).unwrap().0.as_bytes() != old);
+        assert!(std::fs::read(&other).unwrap() == old);
+        private::tests::assert_owner_only(&path);
+    }
     // The demo keeps nothing.
     assert!(well_formed(&token(None).unwrap().0));
     let _ = std::fs::remove_dir_all(&folder);
@@ -628,6 +654,25 @@ fn approvals_and_stop_belong_to_the_user() {
     crate::resume::user_stopped(chief);
     assert!(ask(&mut app, Tool::SendMessage, send).is_err());
     assert!(app.state.projects[0].chief().unwrap().stopped_by_user);
+}
+
+#[test]
+fn copy_and_request_logs_keep_the_secret_out_of_state_and_debug() {
+    let mut app = app();
+    let folder = app.outside_folder().unwrap();
+    let _ = app.start_outside();
+    let running = app.outside.as_ref().unwrap();
+    let token = running.token_text();
+    assert!(running.masked_token().ends_with(&token[60..]));
+    assert!(!running.masked_token().contains(&token));
+    assert!(!format!("{:?}", Message::CopyOutsideToken).contains(&token));
+    let _ = app.update(Message::CopyOutsideToken);
+    assert!(!app.notice.as_deref().unwrap().contains(&token));
+    ask(&mut app, Tool::ListProjects, json!({})).unwrap();
+    let log = std::fs::read_to_string(folder.join("calls.log")).unwrap();
+    assert!(log.contains("outside list_projects ok"));
+    assert!(!log.contains(&token));
+    assert!(!serde_json::to_string(&app.state).unwrap().contains(&token));
 }
 
 #[test]

@@ -20,7 +20,6 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -109,7 +108,8 @@ fn install_once(owner: bool) {
         unsafe { SetErrorMode(GetErrorMode() & !SEM_NOGPFAULTERRORBOX) };
     }
     let dumps = folder.join(DUMPS);
-    let available = std::fs::create_dir_all(&dumps).is_ok();
+    // Even a small dump can contain secrets from a thread's stack.
+    let available = crate::mcp::private::folder(&dumps).is_ok();
     if available {
         prune(&dumps);
     }
@@ -463,7 +463,9 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
     if ok == 0 || at.pointers == 0 {
         return;
     }
-    let _ = std::fs::create_dir_all(dumps);
+    if crate::mcp::private::folder(dumps).is_err() {
+        return;
+    }
     let path = dumps.join(dump_name(pid));
     let Ok(file) = create_dump(&path) else {
         return;
@@ -496,12 +498,12 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
 /// Live processes have distinct PIDs. While DbgHelp is writing, another
 /// launch or watcher must neither delete this file nor count it as complete.
 fn create_dump(path: &Path) -> std::io::Result<std::fs::File> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .share_mode(0)
-        .open(path)
+    // A reused PID can leave an older dump with a different ACL. Replace it
+    // with a new owner-only file. private::create also uses share mode zero.
+    if path.try_exists()? {
+        std::fs::remove_file(path)?;
+    }
+    crate::mcp::private::create(path)
 }
 
 /// Keeps the newest `KEEP_DUMPS` completed dumps of this executable.
