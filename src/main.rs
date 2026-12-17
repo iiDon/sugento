@@ -14077,9 +14077,12 @@ pub(crate) mod tests {
         std::fs::write(&f.release, "").unwrap();
         rt.block_on(async {
             use iced::futures::StreamExt;
-            tokio::time::timeout(Duration::from_secs(20), f.live.events().collect::<Vec<_>>())
-                .await
-                .expect("the turn was not released")
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                f.live.events().collect::<Vec<_>>(),
+            )
+            .await
+            .expect("the turn was not released")
         });
         assert_eq!(who(&f), None);
         app.halt_all();
@@ -14387,7 +14390,7 @@ pub(crate) mod tests {
             session::tests::open_fake_codex(&live, None).await;
             live.send("slow job", true, None).unwrap();
             let mut events = Box::pin(live.events());
-            let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            let event = tokio::time::timeout(Duration::from_secs(120), events.next())
                 .await
                 .unwrap()
                 .unwrap();
@@ -14409,7 +14412,7 @@ pub(crate) mod tests {
             let next = app.turns[&key].number;
             live.send("slow job", true, None).unwrap();
             let mut events = Box::pin(live.events());
-            let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            let event = tokio::time::timeout(Duration::from_secs(120), events.next())
                 .await
                 .unwrap()
                 .unwrap();

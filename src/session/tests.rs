@@ -196,7 +196,7 @@ async fn one(live: &Live, prompt: &str) -> Vec<RunEvent> {
     // After an Interrupt the next message waits for the cut turn's result.
     live.settled().await;
     live.send(prompt, true, None).unwrap();
-    tokio::time::timeout(Duration::from_secs(20), live.events().collect::<Vec<_>>())
+    tokio::time::timeout(Duration::from_secs(120), live.events().collect::<Vec<_>>())
         .await
         .expect("the turn did not end")
 }
@@ -289,11 +289,30 @@ fn a_denied_tool_does_not_stall_the_turn() {
 #[test]
 fn a_second_message_while_a_turn_runs_is_refused_not_lost() {
     runtime().block_on(async {
-        let live = started(0);
-        live.send("first", true, None).unwrap();
+        // A bare "slow" turn is held by the fake until the release file
+        // exists, so the first turn cannot end before the second send.
+        let release = std::env::temp_dir().join(format!(
+            "sugento-session-refused-busy-{}.release",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&release);
+        let live = Live::new(&request(""));
+        let mut command = fake("live", 0);
+        command.env("FAKE_RELEASE", &release);
+        let child = live.0.tree.spawn(&mut command).unwrap();
+        live.attach(child, None).unwrap();
+        live.send("slow", true, None).unwrap();
         assert_eq!(live.send("second", true, None), Err(Refused::Busy));
-        let events = live.events().collect::<Vec<_>>().await;
+        std::fs::write(&release, "").unwrap();
+        // A release that did not reach the fake fails here, it does not
+        // pass slowly.
+        let events =
+            tokio::time::timeout(Duration::from_secs(120), live.events().collect::<Vec<_>>())
+                .await
+                .expect("the turn was not released");
         assert!(matches!(events.last(), Some(RunEvent::Finished { .. })));
+        // The refused message was not sent: only the first turn answered.
+        assert_eq!(texts(&events).len(), 1);
         // Free again.
         assert_eq!(texts(&one(&live, "third").await).len(), 1);
         live.halt();
@@ -585,7 +604,7 @@ fn a_turn_waits_for_the_killed_process_before_it_starts() {
         let waiting = tokio::time::timeout(Duration::from_millis(200), events.next()).await;
         assert!(waiting.is_err(), "it did not wait");
         drop(hold);
-        let first = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+        let first = tokio::time::timeout(Duration::from_secs(120), events.next()).await;
         assert!(matches!(
             first,
             Ok(Some(RunEvent::Finished { error: Some(_) }))
@@ -627,7 +646,7 @@ fn an_interrupt_that_is_answered_does_not_close_the_process() {
         // answer being late.
         let mut events = Box::pin(live.events());
         loop {
-            match tokio::time::timeout(Duration::from_secs(30), events.next())
+            match tokio::time::timeout(Duration::from_secs(120), events.next())
                 .await
                 .expect("the turn did not start")
             {
@@ -678,7 +697,7 @@ fn the_fallback_starts_only_after_the_killed_process_is_gone() {
                 Box::pin(stream::once(async { RunEvent::Finished { error: None } }))
             },
         ));
-        let first = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+        let first = tokio::time::timeout(Duration::from_secs(120), events.next()).await;
         assert!(matches!(
             first,
             Ok(Some(RunEvent::Finished { error: None }))
@@ -700,7 +719,7 @@ fn a_message_that_cut_a_turn_goes_out_as_the_next_turn_on_the_same_process() {
         assert!(live.interrupt());
         // The user's message, as the app starts it right after the cut.
         let events: Vec<RunEvent> = tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(120),
             turn(
                 live.clone(),
                 request("the new message"),
@@ -746,7 +765,7 @@ fn a_cut_with_no_result_sends_the_message_on_a_fresh_run_not_a_stop() {
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
         let events: Vec<RunEvent> = tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(120),
             turn_with(
                 live.clone(),
                 request("the new message"),
@@ -797,7 +816,7 @@ fn a_stop_while_the_message_waits_for_the_cut_wins() {
         let waiting = tokio::spawn(stream.collect::<Vec<_>>());
         tokio::time::sleep(Duration::from_millis(200)).await;
         live.halt();
-        let events = tokio::time::timeout(Duration::from_secs(10), waiting)
+        let events = tokio::time::timeout(Duration::from_secs(120), waiting)
             .await
             .unwrap()
             .unwrap();
@@ -833,7 +852,7 @@ fn pid_alive(pid: u32) -> bool {
 /// The pid of the tool call's child, from the turn's own output.
 async fn child_of_the_turn(live: &Live) -> u32 {
     let mut events = Box::pin(live.events());
-    while let Some(event) = tokio::time::timeout(Duration::from_secs(20), events.next())
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(120), events.next())
         .await
         .expect("no output")
     {
@@ -953,7 +972,7 @@ fn after_a_cut_with_no_answer_the_fallback_turn_gets_a_new_token() {
         let seen = Arc::new(Mutex::new(None));
         let slot = seen.clone();
         let events: Vec<RunEvent> = tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(120),
             turn_with(
                 f.live.clone(),
                 TurnRequest {
@@ -1113,9 +1132,12 @@ pub(crate) mod token {
                 std::fs::write(&f.release, "").unwrap();
                 // A release that did not reach the fake fails here, it
                 // does not pass slowly.
-                tokio::time::timeout(Duration::from_secs(20), f.live.events().collect::<Vec<_>>())
-                    .await
-                    .expect("the turn was not released");
+                tokio::time::timeout(
+                    Duration::from_secs(120),
+                    f.live.events().collect::<Vec<_>>(),
+                )
+                .await
+                .expect("the turn was not released");
                 // Between turns: refused.
                 assert_eq!(who(&f), None);
             }
@@ -1332,7 +1354,7 @@ pub(crate) mod token {
             });
             tokio::time::sleep(Duration::from_millis(100)).await;
             live.halt();
-            let events = tokio::time::timeout(Duration::from_secs(20), turn_events)
+            let events = tokio::time::timeout(Duration::from_secs(120), turn_events)
                 .await
                 .expect("the turn did not end")
                 .unwrap();

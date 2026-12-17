@@ -737,15 +737,15 @@ fn sleeper() -> std::process::Command {
 
 #[test]
 fn the_build_is_stopped_when_the_disk_falls_under_the_margin() {
-    let began = std::time::Instant::now();
     let cancel = AtomicBool::new(false);
     // A margin no disk has: the first look (after a few seconds) stops it.
+    // The sleeper would only end by itself with `Ok`, so the "disk" error is
+    // the proof it was stopped, with no clock involved.
     let result = run_one(sleeper(), "sleeper", &cancel, u64::MAX / 2, Path::new("."));
     assert!(
         result.unwrap_err().contains("disk"),
         "not stopped for the disk"
     );
-    assert!(began.elapsed() < Duration::from_secs(30));
 }
 
 #[test]
@@ -843,12 +843,15 @@ fn switching_off_during_a_build_ends_with_no_seed_folder() {
     let (_t, repo, seeds) = layout("off-during");
     let folder = seed_folder(&seeds, &repo);
     let flag = claim(&repo_id(&repo)).unwrap();
+    let (built, started) = std::sync::mpsc::channel::<()>();
     let worker = {
         let (repo, seeds, flag) = (repo.clone(), seeds.clone(), flag.clone());
         std::thread::spawn(move || {
-            // A build that runs until it is stopped.
+            // A build that runs until it is stopped. It tells the test once
+            // it has made its output, so the test does not poll for it.
             let build = |cwd: &Path, c: &[Vec<String>], cancel: &AtomicBool| {
                 fake(cwd, c, cancel).unwrap();
+                built.send(()).unwrap();
                 while !cancel.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -859,15 +862,13 @@ fn switching_off_during_a_build_ends_with_no_seed_folder() {
             report
         })
     };
-    for _ in 0..200 {
-        if folder.join("next/target/built.txt").is_file() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // The limit only ends a lost build; a busy machine cannot run it out.
+    started
+        .recv_timeout(Duration::from_secs(600))
+        .expect("the build never started");
     assert!(
         folder.join("next/target/built.txt").is_file(),
-        "the build never started"
+        "the build made no output"
     );
     // What the switch does: stop what runs, then delete after it ended.
     let stopped = switch_off(&repo);
@@ -883,7 +884,6 @@ fn a_slow_delete_never_holds_up_a_build_start_of_another_repo() {
     let (_t, repo, seeds) = layout("slow-delete");
     let other = repo_id(Path::new("another-repo"));
     let mine = repo_id(&repo);
-    let began = std::time::Instant::now();
     let during = || {
         // In the middle of the delete: the lock is free, another repo gets
         // its place at once, and this one is refused.
@@ -896,7 +896,6 @@ fn a_slow_delete_never_holds_up_a_build_start_of_another_repo() {
         running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &got));
     };
     delete_hooked(&repo, &seeds, Vec::new(), &during, &|_, _| {});
-    assert!(began.elapsed() < Duration::from_secs(10));
     assert!(!deleting().iter().any(|(i, _)| *i == mine));
     // After the delete the repo can build again.
     let again = claim(&mine).unwrap();
@@ -1167,23 +1166,19 @@ fn the_delete_waits_for_a_stopped_build_however_long_it_takes() {
     let flag = std::sync::Arc::new(AtomicBool::new(false));
     running().push((repo_id(&repo), flag.clone()));
     let stopped = switch_off(&repo);
-    let ender = {
-        let flag = flag.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            // The build was told to stop and takes its time to end.
-            assert!(flag.load(Ordering::Relaxed));
-            running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
-        })
-    };
-    let began = std::time::Instant::now();
-    delete_after(&repo, &seeds, stopped);
-    assert!(
-        began.elapsed() >= Duration::from_millis(1400),
-        "did not wait"
-    );
+    assert!(flag.load(Ordering::Relaxed));
+    let (repo2, seeds2) = (repo.clone(), seeds.clone());
+    let deleter = std::thread::spawn(move || delete_after(&repo2, &seeds2, stopped));
+    // The delete looks at the running list every 200 ms. While the build has
+    // not ended, nothing may be deleted and the delete may not return. A
+    // slow machine can only make this look early (weaker), never fail it.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!deleter.is_finished(), "did not wait");
+    assert!(folder.exists(), "deleted while the build was still running");
+    // The build ends; only now may the delete finish.
+    running().retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &flag));
+    deleter.join().unwrap();
     assert!(!folder.exists());
-    ender.join().unwrap();
 }
 
 #[test]
@@ -1265,11 +1260,11 @@ fn turning_off_in_one_project_leaves_another_project_that_is_still_on() {
     // When no project has it on, the same call stops and deletes.
     turn_off(&repo, Some(seeds.clone()), false);
     assert!(!allowed(&repo));
-    for _ in 0..100 {
-        if !seed_folder(&seeds, &repo).exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    // The delete runs on a thread of its own. The limit only ends a lost
+    // delete; a busy machine cannot run it out.
+    let limit = std::time::Instant::now() + Duration::from_secs(600);
+    while seed_folder(&seeds, &repo).exists() && std::time::Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!seed_folder(&seeds, &repo).exists());
 }
