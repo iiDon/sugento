@@ -251,7 +251,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
                 ))
                 .push(field(
                     "Model for this team lead",
-                    "Changes apply on the next turn.",
+                    "Changes apply on the next turn. Switching to another tool starts a new conversation.",
                     column![
                         button(text("Same as the orchestrator").size(13))
                             .padding([6, 10])
