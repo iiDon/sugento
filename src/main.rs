@@ -3665,8 +3665,9 @@ impl App {
                     }
                     // `--ended` holds the demo still, then ends its cards after a
                     // moment, so only their way to the done column moves.
-                    if demo::still() {
-                        // An empty project stays empty.
+                    if demo::still() || std::env::args().any(|arg| arg == "--archived") {
+                        // Keep empty projects empty and the sample archive intact.
+                        // The animated demo removes merged cards after three seconds.
                     } else if !std::env::args().any(|arg| arg == "--ended") {
                         self.demo_tick();
                     } else if before < END_AT && ticks >= END_AT {
