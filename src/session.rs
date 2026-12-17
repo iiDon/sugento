@@ -414,6 +414,9 @@ impl Live {
         let opened = answer(rx).await?;
         let thread = codex::thread_of(&opened)
             .ok_or_else(|| "`codex app-server` opened no chat".to_owned())?;
+        if request.session.as_ref().is_some_and(|id| *id != thread) {
+            return Err("Codex did not resume the requested chat".to_owned());
+        }
         lock(&self.0.codex).thread = Some(thread);
         Ok(())
     }

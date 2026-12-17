@@ -254,6 +254,8 @@ fn load_from(path: &Path, blocked: &AtomicBool, keep: impl Fn(&Path) -> bool) ->
         state.projects.iter_mut().for_each(card_tools::upgrade);
         // A hand-edited or old value never shows outside the stepper's range.
         for project in &mut state.projects {
+            // Earlier versions saved the lines without a sequence number.
+            project.decided = project.decided.max(project.decisions.len() as u64);
             project.quiet_minutes = project
                 .quiet_minutes
                 .clamp(crate::resume::MIN_QUIET, crate::resume::MAX_QUIET);
@@ -517,6 +519,21 @@ mod tests {
 
     fn load(path: &Path) -> State {
         load_from(path, &AtomicBool::new(false), keep_bad_copy)
+    }
+
+    #[test]
+    fn saved_decisions_before_the_counter_are_new_to_general() {
+        let path = temp_folder("old-decisions").join("state.json");
+        let mut saved = serde_json::to_value(crate::demo::state()).unwrap();
+        let project = &mut saved["projects"][0];
+        project.as_object_mut().unwrap().remove("decided");
+        project["decisions"] = serde_json::json!(["already on file"]);
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let state = load(&path);
+        let project = &state.projects[0];
+        assert_eq!(project.decided, 1);
+        let text = crate::thread_brief::for_general(project, Some(0)).unwrap();
+        assert!(text.contains("already on file"));
     }
 
     #[test]

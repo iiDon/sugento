@@ -238,9 +238,10 @@ pub struct ThreadChat {
     /// prompts::version of the instructions this chat was last given.
     #[serde(default)]
     pub instructions: String,
-    /// The brief this chat was last given, so only a change is sent again.
+    /// What this chat was last told of its card and the project, so only a
+    /// change is told again.
     #[serde(default)]
-    pub brief: String,
+    pub told: crate::thread_brief::Told,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -292,6 +293,13 @@ pub struct Agent {
     /// card id). General keeps session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chats: BTreeMap<u64, ThreadChat>,
+    /// How many decisions (`Project::decided`) the General chat has been
+    /// told, so it hears each decision made in a card thread once.
+    #[serde(default)]
+    pub decided: u64,
+    /// Lines evicted from the short card brief before General heard them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_decisions: Vec<(u64, String)>,
     /// The thread the agent's next words go to: where the user last wrote.
     #[serde(skip)]
     pub reply_thread: Thread,
@@ -454,6 +462,8 @@ impl Agent {
             in_flight: false,
             seen: BTreeMap::new(),
             chats: BTreeMap::new(),
+            decided: 0,
+            pending_decisions: Vec::new(),
             reply_thread: Thread::General,
             turn_thread: Thread::General,
             cut_thread: Thread::General,
@@ -866,9 +876,13 @@ pub struct Project {
     #[serde(default)]
     pub queue: Vec<crate::queue::Item>,
     /// One line for each decision made in a card thread, so the other
-    /// threads know it. Newest last; see 	hread_brief.
+    /// threads know it. Newest last; see `thread_brief`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<String>,
+    /// How many decisions were ever written, also the ones that fell off the
+    /// list: a chat that saw this many has heard every decision.
+    #[serde(default)]
+    pub decided: u64,
 }
 
 /// A number no other project has: counted up from the start time.
@@ -1862,6 +1876,7 @@ pub(super) mod lane_tests {
             mode: Mode::default(),
             queue: Vec::new(),
             decisions: Vec::new(),
+            decided: 0,
         }
     }
 

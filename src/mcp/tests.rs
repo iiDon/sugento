@@ -969,6 +969,27 @@ fn without_a_connection_the_block_works_and_tools_are_refused() {
 }
 
 #[test]
+fn general_cannot_take_a_card_threads_report_with_check_mail() {
+    let (mut app, folder) = app("thread-mail");
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let card = app.state.projects[0].cards[0].id;
+    let token = start(&mut app, chief);
+    let project = &mut app.state.projects[0];
+    let report = format!("card #{card}: tests pass");
+    project.deliver(chief, "lead:web", &report);
+    crate::route_to_card(project, chief, &report);
+    project.deliver(chief, "user", "General news");
+    let mail = tool(&mut app, &token, "1", Tool::CheckMail, json!({})).unwrap();
+    assert_eq!(mail, "[from user] General news");
+    let mail = tool(&mut app, &token, "2", Tool::CheckMail, json!({})).unwrap();
+    assert_eq!(mail, "No new messages.");
+    let inbox = &app.state.projects[0].chief().unwrap().inbox;
+    assert_eq!(inbox.len(), 1);
+    assert!(inbox[0].contains(&report));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn check_mail_hands_over_waiting_messages_once() {
     let (mut app, folder) = app("mail");
     let (_, worker, _) = team(&mut app);
