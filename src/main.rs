@@ -689,7 +689,10 @@ impl Form {
             return Some(words::CHECKING.to_owned());
         }
         setup::repos_ok(&self.checks).err().or_else(|| {
-            self.name.trim().is_empty().then(|| words::NAME_REQUIRED.to_owned())
+            self.name
+                .trim()
+                .is_empty()
+                .then(|| words::NAME_REQUIRED.to_owned())
         })
     }
 
@@ -3856,7 +3859,9 @@ impl App {
                 iced::clipboard::write(text)
             }
             Message::AskChief(_) | Message::Suggest(_)
-                if !self.input.is_empty() || !self.images.is_empty() || self.quote_here().is_some() =>
+                if !self.input.is_empty()
+                    || !self.images.is_empty()
+                    || self.quote_here().is_some() =>
             {
                 // Keep the recipient and thread of the existing draft as well.
                 self.state.chat_open = true;
@@ -4532,7 +4537,9 @@ impl App {
                 };
                 let first = form.first_task().to_owned();
                 let looking = self.create_project();
-                if self.form.is_none() && let Some(id) = self.selected {
+                if self.form.is_none()
+                    && let Some(id) = self.selected
+                {
                     // Setup sends only its own task, never another chat's draft or attachments.
                     let start = self.answer_in(id, &first, Some(model::Thread::General));
                     return Task::batch([looking, start]);
@@ -4540,6 +4547,13 @@ impl App {
                 looking
             }
             Message::CheckTools => {
+                if self
+                    .tools
+                    .iter()
+                    .any(|tool| tool.state == setup::ToolState::Checking)
+                {
+                    return Task::none();
+                }
                 for tool in &mut self.tools {
                     tool.state = setup::ToolState::Checking;
                 }
@@ -5610,7 +5624,11 @@ impl App {
         };
         let mut project = match build_project(form) {
             Ok(project) => project,
-            Err(error) => {
+            // A folder may have moved since the Repos step. Show the same
+            // repair controls and keep the chosen task for when it is fixed.
+            Err((1, _)) if form.step == 3 => return self.edit_repos(|form| form.step = 1),
+            Err((step, error)) => {
+                form.step = step;
                 form.error = Some(error);
                 return Task::none();
             }
@@ -8966,11 +8984,11 @@ fn gone_note(project: &Project, to: &str) -> Option<String> {
     })
 }
 
-/// Checks the form and builds the project, or says what is wrong.
-fn build_project(form: &Form) -> Result<Project, String> {
+/// Build the project or return the setup step and problem to show.
+fn build_project(form: &Form) -> Result<Project, (usize, String)> {
     let name = form.name.trim().to_owned();
     if name.is_empty() {
-        return Err("Give the project a name.".to_owned());
+        return Err((1, words::NAME_REQUIRED.to_owned()));
     }
     let mut repos: Vec<Repo> = Vec::new();
     for raw in form
@@ -8981,7 +8999,7 @@ fn build_project(form: &Form) -> Result<Project, String> {
     {
         let path = PathBuf::from(raw);
         if !path.join(".git").exists() {
-            return Err(format!("{raw} is not a git repo (no .git inside)."));
+            return Err((1, words::NOT_GIT.to_owned()));
         }
         let repo_name = rename::default_name(&path, repos.iter().map(|r| r.name.as_str()));
         let mut repo = Repo {
@@ -9000,16 +9018,17 @@ fn build_project(form: &Form) -> Result<Project, String> {
         repos.push(repo);
     }
     if repos.is_empty() {
-        return Err("Add at least one repo folder.".to_owned());
+        return Err((1, words::NEED_FOLDER.to_owned()));
     }
-    let chief_spec = ModelSpec::parse(&form.chief).ok_or("Pick a model for the orchestrator.")?;
+    let chief_spec = ModelSpec::parse(&form.chief)
+        .ok_or_else(|| (2, "Pick a model for the orchestrator.".to_owned()))?;
     let worker_specs: Vec<ModelSpec> = form
         .workers
         .split(',')
         .filter_map(ModelSpec::parse)
         .collect();
     if worker_specs.is_empty() {
-        return Err("Pick at least one worker model.".to_owned());
+        return Err((2, "Pick at least one worker model.".to_owned()));
     }
 
     let mut project = Project {

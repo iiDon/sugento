@@ -3070,11 +3070,17 @@ fn board<'a>(
         if items.is_empty() {
             let first = first_open == Some(setup.id);
             list = list.push(
-                container(empty::lane(&setup.meaning, setup.kind, board_empty, first, repo_name))
-                    .width(Fill)
-                    .height(z(HINT_H))
-                    .padding([z(sp::S6), z(sp::S4)])
-                    .clip(true),
+                container(empty::lane(
+                    &setup.meaning,
+                    setup.kind,
+                    board_empty,
+                    first,
+                    repo_name,
+                ))
+                .width(Fill)
+                .height(z(HINT_H))
+                .padding([z(sp::S6), z(sp::S4)])
+                .clip(true),
             );
         }
         for (id, item) in items {
@@ -3353,9 +3359,15 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             if items.is_empty() {
                 let first = first_open == Some(setup.id);
                 list = list.push(
-                    container(empty::lane(&setup.meaning, setup.kind, board_empty, first, repo_name))
-                        .center_x(Fill)
-                        .padding([z(sp::S28), z(sp::S8)]),
+                    container(empty::lane(
+                        &setup.meaning,
+                        setup.kind,
+                        board_empty,
+                        first,
+                        repo_name,
+                    ))
+                    .center_x(Fill)
+                    .padding([z(sp::S28), z(sp::S8)]),
                 );
             }
             for (id, item) in items {
@@ -6858,7 +6870,7 @@ fn model_picker<'a>(
             continue;
         }
         // A tool that cannot be used stays in the list and says what to do.
-        let missing = tool.map(tool_warning).unwrap_or_default();
+        let missing = tool.map(words::tool_warning).unwrap_or_default();
         models = models.push(
             container(
                 row![
@@ -6952,35 +6964,19 @@ fn model_picker<'a>(
     .into()
 }
 
-/// What to tell the user about a tool that cannot be used yet, or nothing.
-fn tool_warning(tool: &Tool) -> String {
-    match &tool.state {
-        ToolState::Missing => format!("Not installed. Run: {}", tool.install),
-        ToolState::SignedOut => format!("Not signed in. Run: {}", tool.sign_in),
-        ToolState::Checking => "Checking…".to_owned(),
-        ToolState::Ready(_) => String::new(),
-    }
-}
-
-/// The tools the picked models run on that are missing or signed out, each
-/// with what to do, so the recommended team never hides a problem.
-fn team_problems(app: &App, form: &Form) -> Vec<(&'static str, String)> {
-    let mut found: Vec<(&'static str, String)> = Vec::new();
+/// Use the same copyable fixes here as on the Tools step.
+fn team_problems<'a>(app: &'a App, form: &Form) -> Vec<&'a Tool> {
+    let mut found: Vec<&Tool> = Vec::new();
     let picked = std::iter::once(form.chief.trim()).chain(form.workers.split(',').map(str::trim));
     for spec in picked.filter_map(ModelSpec::parse) {
         let Some((key, ..)) = CATALOG.iter().find(|(_, p, _)| *p == spec.provider) else {
             continue;
         };
-        let Some(tool) = app.tools.iter().find(|t| t.key == *key) else {
-            continue;
-        };
-        if matches!(tool.state, ToolState::Missing | ToolState::SignedOut)
-            && !found.iter().any(|(k, _)| k == key)
+        if let Some(tool) = app.tools.iter().find(|t| t.key == *key)
+            && matches!(tool.state, ToolState::Missing | ToolState::SignedOut)
+            && !found.iter().any(|t| t.key == tool.key)
         {
-            found.push((
-                key,
-                format!("{}: {}", words::tool(spec.provider), tool_warning(tool)),
-            ));
+            found.push(tool);
         }
     }
     found
@@ -7124,7 +7120,7 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
     let (mark, note): (El<'a>, El<'a>) = match &tool.state {
         ToolState::Checking => (
             spinner(app, MUTED),
-            text("Checking…")
+            text(words::CHECKING)
                 .size(text_size::CAPTION)
                 .color(MUTED)
                 .into(),
@@ -7132,9 +7128,9 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
         // The version, or the account, is there on hover.
         ToolState::Ready(detail) => {
             let said = if detail.starts_with("signed in") {
-                "Signed in"
+                words::SIGNED_IN
             } else {
-                "Installed"
+                words::INSTALLED
             };
             (
                 icon(Icon::CheckCircle, icon_size::MD, GREEN),
@@ -7146,14 +7142,14 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
         }
         ToolState::SignedOut => (
             icon(Icon::Alert, icon_size::MD, tint),
-            text("Not signed in")
+            text(words::SIGNED_OUT)
                 .size(text_size::CAPTION)
                 .color(tint)
                 .into(),
         ),
         ToolState::Missing => (
             icon(Icon::Alert, icon_size::MD, tint),
-            text("Not installed")
+            text(words::MISSING)
                 .size(text_size::CAPTION)
                 .color(tint)
                 .into(),
@@ -7180,7 +7176,7 @@ fn tool_row<'a>(app: &App, tool: &'a Tool) -> El<'a> {
         .align_y(Center)
     ]
     .spacing(sp::S12);
-    if let Some(fix) = setup::tool_fix(tool) {
+    if let Some(fix) = words::tool_fix(tool) {
         body = body.push(
             container(empty::fix(fix, tint, Vec::new())).padding(Padding {
                 left: sp::S16 + sp::S14,
@@ -7223,27 +7219,26 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             let checking = app.tools.iter().any(|t| t.state == ToolState::Checking);
             let failing = !checking && !setup::ready(&app.tools);
             let verdict: El<'a> = if checking {
-                text("Checking…").size(text_size::LABEL).color(MUTED).into()
+                text(words::CHECKING)
+                    .size(text_size::LABEL)
+                    .color(MUTED)
+                    .into()
             } else if !failing {
                 fact(Icon::CheckCircle, "You are ready to go.".to_owned(), GREEN)
             } else {
-                fact(
-                    Icon::Alert,
-                    "Fix the marked items, then press Check again.".to_owned(),
-                    ORANGE,
-                )
+                fact(Icon::Alert, words::FIX_TOOLS.to_owned(), ORANGE)
             };
             // While something fails, checking again is the next step.
             content = content.push(
                 row![
                     verdict,
                     space::horizontal(),
-                    empty::fix_button(Icon::Refresh, "Check again", Message::CheckTools, failing)
+                    empty::fix_button(Icon::Refresh, words::RECHECK, Message::CheckTools, failing)
                 ]
                 .align_y(Center),
             );
             if failing {
-                next_label = "Continue anyway";
+                next_label = words::CONTINUE_ANYWAY;
             }
         }
         1 => {
@@ -7254,7 +7249,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             let mut repos = Column::new().spacing(sp::S12);
             for (index, path) in form.repos.iter().enumerate() {
                 let check = form.checks.get(index);
-                let verdict: El<'a> = match (check, check.and_then(setup::repo_fix)) {
+                let verdict: El<'a> = match (check, check.and_then(words::repo_fix)) {
                     (Some(RepoCheck::Good(name)), _) => {
                         fact(Icon::CheckCircle, format!("GitHub repo {name}"), GREEN)
                     }
@@ -7264,7 +7259,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                         ORANGE,
                         vec![empty::fix_button(
                             Icon::Refresh,
-                            "Check again",
+                            words::RECHECK,
                             Message::FormRecheck,
                             false,
                         )],
@@ -7275,13 +7270,13 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                         vec![
                             empty::fix_button(
                                 Icon::Folder,
-                                "Pick another folder",
+                                words::PICK_AGAIN,
                                 Message::FormBrowse(index),
                                 true,
                             ),
                             empty::fix_button(
                                 Icon::Refresh,
-                                "Check again",
+                                words::RECHECK,
                                 Message::FormRecheck,
                                 false,
                             ),
@@ -7327,8 +7322,16 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
             ));
             let problems = team_problems(app, form);
             if form.show_models || !problems.is_empty() {
-                for (_, warning) in &problems {
-                    content = content.push(fact(Icon::Alert, warning.clone(), ORANGE));
+                if !problems.is_empty() {
+                    for tool in problems {
+                        content = content.push(tool_row(app, tool));
+                    }
+                    content = content.push(empty::fix_button(
+                        Icon::Refresh,
+                        words::RECHECK,
+                        Message::CheckTools,
+                        false,
+                    ));
                 }
                 let team: Vec<String> = std::iter::once(&*form.chief)
                     .chain(form.workers.split(','))
@@ -7421,7 +7424,9 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
                     &form.first,
                 )
                 .on_input(Message::FormFirst)
-                .on_submit_maybe((!form.first.trim().is_empty()).then_some(Message::FormCreateStart))
+                .on_submit_maybe(
+                    (!form.first.trim().is_empty()).then_some(Message::FormCreateStart),
+                )
                 .padding(sp::S14)
                 .size(text_size::TITLE)
                 .style(input),
@@ -7495,7 +7500,7 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
     // The Repos step lets you on only once its folders are fine, and says why.
     let blocked = (form.step == 1).then(|| form.repo_problem()).flatten();
     if form.step < 3 {
-        // Tools that still fail make "Continue anyway" the quiet choice.
+        // Tools that still fail make words::CONTINUE_ANYWAY the quiet choice.
         let anyway = next_label != "Next";
         if let Some(why) = &blocked {
             nav = nav.push(text(why.clone()).size(text_size::CAPTION).color(MUTED));
@@ -7519,13 +7524,13 @@ fn form_view<'a>(app: &'a App, form: &'a Form) -> El<'a> {
     } else {
         nav = nav
             .push(
-                button(text("Create without a task").size(text_size::BODY))
+                button(text(words::CREATE_ONLY).size(text_size::BODY))
                     .padding([sp::S10, sp::S16])
                     .style(ghost(false))
                     .on_press(Message::FormCreate),
             )
             .push(
-                button(labeled(Icon::Send, "Create and start", INK))
+                button(labeled(Icon::Send, words::CREATE_START, INK))
                     .padding([sp::S10, sp::S20])
                     .style(solid(VIOLET))
                     .on_press(Message::FormCreateStart),

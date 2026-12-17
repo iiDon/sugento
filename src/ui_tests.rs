@@ -7310,7 +7310,7 @@ fn each_tool_problem_shows_its_fix_a_command_to_copy_and_check_again() {
     let texts = all_texts(&app, tall);
     let mut failing = 0;
     for tool in &app.tools {
-        let Some(fix) = crate::setup::tool_fix(tool) else {
+        let Some(fix) = crate::words::tool_fix(tool) else {
             continue;
         };
         failing += 1;
@@ -7337,7 +7337,9 @@ fn each_tool_problem_shows_its_fix_a_command_to_copy_and_check_again() {
 /// Run the real asynchronous folder inspection and deliver its result.
 fn finish_folder_check(app: &mut App, task: iced::Task<Message>) {
     use iced::futures::StreamExt;
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let mut stream = iced_runtime::task::into_stream(task).expect("folder check");
     let Some(iced_runtime::Action::Output(result)) = runtime.block_on(stream.next()) else {
         panic!("expected a folder result");
@@ -7371,7 +7373,7 @@ fn a_bad_repo_folder_says_what_to_do_and_next_waits_until_it_is_fixed() {
     let _ = app.update(Message::FormName("shop".to_owned()));
     let size = iced::Size::new(1024.0, 1400.0);
     let texts = all_texts(&app, size);
-    let fix = crate::setup::repo_fix(&crate::setup::RepoCheck::NotGit).unwrap();
+    let fix = crate::words::repo_fix(&crate::setup::RepoCheck::NotGit).unwrap();
     for words in [&fix.problem, &fix.step] {
         assert!(texts.contains(words), "{words}");
     }
@@ -7399,7 +7401,9 @@ fn a_bad_repo_folder_says_what_to_do_and_next_waits_until_it_is_fixed() {
         "[remote \"origin\"]\n\turl = https://github.com/acme/shop.git\n",
     )
     .unwrap();
-    let retry = messages_of_click(&app, size, "Check again", 0).pop().unwrap();
+    let retry = messages_of_click(&app, size, "Check again", 0)
+        .pop()
+        .unwrap();
     let check = app.update(retry);
     assert!(messages_of_click(&app, size, "Next", 0).is_empty());
     finish_folder_check(&mut app, check);
@@ -7410,10 +7414,17 @@ fn a_bad_repo_folder_says_what_to_do_and_next_waits_until_it_is_fixed() {
     // The first task really sent is the one shown, without the old chat's draft.
     let _ = app.update(Message::Input("Unsent draft".into()));
     let _ = app.update(Message::FormStep(3));
-    interact_sized(&mut app, size, |screen| click_nth(screen, "Create and start", 0));
+    interact_sized(&mut app, size, |screen| {
+        click_nth(screen, "Create and start", 0)
+    });
     assert!(app.form.is_none());
     let chief = app.project().unwrap().chief().unwrap();
-    assert!(chief.transcript.iter().any(|e| e.text == crate::words::STARTERS[0]));
+    assert!(
+        chief
+            .transcript
+            .iter()
+            .any(|e| e.text == crate::words::STARTERS[0])
+    );
     assert_eq!(app.input, "Unsent draft");
 }
 
@@ -7424,8 +7435,15 @@ fn the_first_task_step_starts_the_chosen_idea_and_preselects_let_the_ai_decide()
     app.form.as_mut().unwrap().step = 3;
     let size = iced::Size::new(1024.0, 1400.0);
     // Nothing typed: Create and start is on, and starts the first idea.
-    assert!(all_texts(&app, size).iter().any(|s| s == crate::words::DEFAULT_TASK));
-    assert_eq!(app.form.as_ref().unwrap().first_task(), crate::words::STARTERS[0]);
+    assert!(
+        all_texts(&app, size)
+            .iter()
+            .any(|s| s == crate::words::DEFAULT_TASK)
+    );
+    assert_eq!(
+        app.form.as_ref().unwrap().first_task(),
+        crate::words::STARTERS[0]
+    );
     let sent = messages_of_click(&app, size, "Create and start", 0);
     assert!(
         matches!(sent.as_slice(), [Message::FormCreateStart]),
@@ -7435,7 +7453,11 @@ fn the_first_task_step_starts_the_chosen_idea_and_preselects_let_the_ai_decide()
     let idea = crate::words::STARTERS[2];
     interact_sized(&mut app, size, |screen| click_nth(screen, idea, 0));
     assert_eq!(app.form.as_ref().unwrap().first_task(), idea);
-    assert!(!all_texts(&app, size).iter().any(|s| s == crate::words::DEFAULT_TASK));
+    assert!(
+        !all_texts(&app, size)
+            .iter()
+            .any(|s| s == crate::words::DEFAULT_TASK)
+    );
     // "You are" shows a choice even before the user picks one.
     assert_eq!(app.state.profile, None);
     assert!(

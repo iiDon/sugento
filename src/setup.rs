@@ -52,11 +52,17 @@ pub fn tools() -> Vec<Tool> {
     // Each system's own installer, so the command can be pasted as it is.
     let (git, gh) = if cfg!(windows) {
         (
-            "winget install --id Git.Git -e",
-            "winget install --id GitHub.cli -e",
+            "winget install --id Git.Git -e --source winget",
+            "winget install --id GitHub.cli --source winget",
         )
     } else if cfg!(target_os = "macos") {
         ("brew install git", "brew install gh")
+    } else if Path::new("/usr/bin/pacman").is_file() {
+        ("sudo pacman -S git", "sudo pacman -S github-cli")
+    } else if Path::new("/usr/bin/dnf").is_file() {
+        ("sudo dnf install git", "sudo dnf install gh")
+    } else if Path::new("/usr/bin/zypper").is_file() {
+        ("sudo zypper install git", "sudo zypper install gh")
     } else {
         ("sudo apt install git", "sudo apt install gh")
     };
@@ -81,15 +87,25 @@ pub fn tools() -> Vec<Tool> {
             "claude",
             "Claude Code",
             "Runs agents on your Claude subscription.",
-            "npm install -g @anthropic-ai/claude-code",
-            "claude",
+            if cfg!(windows) {
+                "winget install Anthropic.ClaudeCode"
+            } else if cfg!(target_os = "macos") {
+                "brew install --cask claude-code"
+            } else {
+                "curl -fsSL https://claude.ai/install.sh | bash"
+            },
+            "claude auth login",
             false,
         ),
         tool(
             "codex",
             "Codex CLI",
             "Runs agents on your ChatGPT subscription.",
-            "npm install -g @openai/codex",
+            if cfg!(target_os = "macos") {
+                "brew install --cask codex"
+            } else {
+                "npm install -g @openai/codex"
+            },
             "codex login",
             false,
         ),
@@ -97,7 +113,11 @@ pub fn tools() -> Vec<Tool> {
             "gemini",
             "Gemini CLI",
             "Runs agents on your Google account.",
-            "npm install -g @google/gemini-cli",
+            if cfg!(target_os = "macos") {
+                "brew install gemini-cli"
+            } else {
+                "npm install -g @google/gemini-cli"
+            },
             "gemini",
             false,
         ),
@@ -115,66 +135,8 @@ pub struct Fix {
     pub command: Option<String>,
 }
 
-/// How to fix a tool that cannot be used yet; `None` when it is fine or
-/// still being checked.
-pub fn tool_fix(tool: &Tool) -> Option<Fix> {
-    let npm = tool.install.starts_with("npm ");
-    match &tool.state {
-        ToolState::Ready(_) | ToolState::Checking => None,
-        ToolState::Missing => Some(Fix {
-            problem: if tool.required {
-                format!("{} is not installed. Sugento needs it.", tool.name)
-            } else {
-                format!(
-                    "{} is not installed. You need only one agent tool.",
-                    tool.name
-                )
-            },
-            step: if npm {
-                "Run this in a terminal (it needs Node.js from nodejs.org), then press Check again."
-            } else {
-                "Run this in a terminal, then press Check again."
-            }
-            .to_owned(),
-            command: Some(tool.install.to_owned()),
-        }),
-        ToolState::SignedOut => Some(Fix {
-            problem: format!("{} is installed, but you are not signed in.", tool.name),
-            step: "Run this in a terminal and follow its steps, then press Check again.".to_owned(),
-            command: (!tool.sign_in.is_empty()).then(|| tool.sign_in.to_owned()),
-        }),
-    }
-}
-
 /// The command that puts a local repo on GitHub, run inside its folder.
 pub const PUBLISH: &str = "gh repo create --source . --private --push";
-
-/// How to fix a repo folder that cannot be used; `None` when it is fine
-/// or nothing is typed yet.
-pub fn repo_fix(check: &RepoCheck) -> Option<Fix> {
-    let pick = "Pick the folder you cloned from GitHub.".to_owned();
-    match check {
-        RepoCheck::Empty | RepoCheck::Good(_) => None,
-        RepoCheck::Missing => Some(Fix {
-            problem: "There is no folder at this path.".to_owned(),
-            step: pick,
-            command: None,
-        }),
-        RepoCheck::NotGit => Some(Fix {
-            problem: "This folder isn't a Git repo.".to_owned(),
-            step: pick,
-            command: None,
-        }),
-        RepoCheck::NoGithub => Some(Fix {
-            problem:
-                "This is a Git repo, but it is not on GitHub. Issues and pull requests need GitHub."
-                    .to_owned(),
-            step: "To put it on GitHub, run this inside the folder, then press Check again."
-                .to_owned(),
-            command: Some(PUBLISH.to_owned()),
-        }),
-    }
-}
 
 /// True when the tools allow a first project: Git, a signed-in GitHub CLI,
 /// and at least one agent tool.
@@ -238,14 +200,22 @@ async fn check(key: &'static str) -> (&'static str, ToolState) {
         .chars()
         .take(36)
         .collect();
-    if key != "gh" {
-        return (key, ToolState::Ready(version));
-    }
-    match output("gh", &["auth", "status"]).await {
-        Some((true, text)) => (
-            key,
-            ToolState::Ready(signed_in_as(&text).unwrap_or(version)),
-        ),
+    let status = match key {
+        "gh" | "claude" => ["auth", "status"],
+        "codex" => ["login", "status"],
+        // Gemini offers interactive /auth, not a non-interactive status check.
+        _ => return (key, ToolState::Ready(version)),
+    };
+    match output(key, &status).await {
+        Some((true, text)) => {
+            let detail = if key == "gh" {
+                signed_in_as(&text)
+                    .map_or_else(|| version.clone(), |who| format!("{who} · {version}"))
+            } else {
+                version
+            };
+            (key, ToolState::Ready(detail))
+        }
         _ => (key, ToolState::SignedOut),
     }
 }
@@ -314,13 +284,13 @@ fn github_name(line: &str) -> Option<String> {
 /// Says what stops the repo list from being used, if anything.
 pub fn repos_ok(checks: &[RepoCheck]) -> Result<(), String> {
     if checks.contains(&RepoCheck::Missing) {
-        return Err("One of the folders does not exist. Fix it above to go on.".to_owned());
+        return Err(crate::words::MISSING_FOLDER.to_owned());
     }
     if checks.contains(&RepoCheck::NotGit) {
-        return Err("One of the folders isn't a Git repo. Fix it above to go on.".to_owned());
+        return Err(crate::words::NOT_GIT.to_owned());
     }
     if checks.iter().all(|c| *c == RepoCheck::Empty) {
-        return Err("Pick the folder you cloned from GitHub to go on.".to_owned());
+        return Err(crate::words::NEED_FOLDER.to_owned());
     }
     Ok(())
 }
@@ -328,6 +298,7 @@ pub fn repos_ok(checks: &[RepoCheck]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::{repo_fix, tool_fix};
 
     #[test]
     fn github_names_are_read_from_both_address_styles() {
@@ -598,6 +569,21 @@ mod tests {
 
     /// Every way a check can fail says what is wrong and what to do, and a
     /// command it names is one that can be pasted as it is.
+    #[test]
+    fn sign_in_commands_match_the_tools() {
+        for tool in tools() {
+            let expected = match tool.key {
+                "git" => "",
+                "gh" => "gh auth login",
+                "claude" => "claude auth login",
+                "codex" => "codex login",
+                "gemini" => "gemini",
+                other => panic!("unexpected tool {other}"),
+            };
+            assert_eq!(tool.sign_in, expected);
+        }
+    }
+
     #[test]
     fn every_failed_tool_check_has_a_fix_line() {
         for tool in tools() {

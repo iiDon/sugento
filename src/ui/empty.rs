@@ -102,7 +102,9 @@ pub fn project<'a>(project: &'a Project) -> El<'a> {
     )
     .center_x(Fill)
     .padding(sp::S24);
-    container(iced::widget::scrollable(card)).center(Fill).into()
+    container(iced::widget::scrollable(card))
+        .center(Fill)
+        .into()
 }
 
 /// What an empty column on a board says. `first_open` is set on the first
@@ -178,7 +180,7 @@ fn command<'a>(line: String) -> El<'a> {
         .width(Fill)
         .padding([sp::S6, sp::S10])
         .style(panel(BG, LINE, radius::MD)),
-        button(labeled(Icon::Copy, "Copy", MUTED))
+        button(labeled(Icon::Copy, words::COPY_COMMAND, MUTED))
             .padding(sp::BUTTON_SM)
             .style(ghost(true))
             .on_press(Message::Copy(line)),
