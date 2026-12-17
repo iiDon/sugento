@@ -204,10 +204,10 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
         &folders,
         written.settings.as_ref().map(|f| f.0.as_path()),
     );
-    // Codex has no strict mode: each of the user's servers is switched off.
-    if request.provider == Provider::Codex && request.mcp.is_some() {
-        command.args(NO_PLUGINS);
-        command.args(switched_off(&codex_servers(&request.cwd).await?)?);
+    // Codex has no strict mode: each server of the user's or the repo's config
+    // is switched off, on every turn, with or without Sugento's server (#241).
+    if request.provider == Provider::Codex {
+        command.args(codex_only_ours(&codex_servers(&request.cwd).await?)?);
     }
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
@@ -308,10 +308,18 @@ pub(crate) fn codex_live_command(request: &TurnRequest) -> Command {
 }
 
 /// The settings of a live Codex chat, as the `codex exec` turn has them:
-/// effort, network in the sandbox, and with Sugento's server: no plugins,
-/// the user's servers switched off, and ours. Dotted keys, as `-c` takes them
-/// (checked with codex-cli 0.178).
+/// effort, network in the sandbox, no plugins, every server of the user's or
+/// the repo's config switched off, and Sugento's server when it is attached.
+/// Dotted keys, as `-c` takes them (checked with codex-cli 0.178).
 pub(crate) async fn codex_live_config(request: &TurnRequest) -> Result<Value, String> {
+    codex_live_config_with(request, &codex_servers(&request.cwd).await?)
+}
+
+/// Same, with the servers Codex listed for the folder.
+pub(crate) fn codex_live_config_with(
+    request: &TurnRequest,
+    servers: &[String],
+) -> Result<Value, String> {
     let mut config = serde_json::Map::new();
     if !request.effort.is_empty() {
         config.insert(
@@ -325,15 +333,13 @@ pub(crate) async fn codex_live_config(request: &TurnRequest) -> Result<Value, St
             true.into(),
         );
     }
+    // Not on the `app-server` command line: there `-c` does not reach the
+    // chat (#449). The same flags as a turn's, as keys of the chat's config.
+    for setting in codex_only_ours(servers)?.iter().filter(|f| *f != "-c") {
+        let key = setting.strip_suffix("=false").unwrap_or(setting);
+        config.insert(key.to_owned(), false.into());
+    }
     if let Some(attach) = &request.mcp {
-        config.insert("features.plugins".to_owned(), false.into());
-        let servers = codex_servers(&request.cwd).await?;
-        // Only names `switched_off` accepts: the same rule as for a turn.
-        let flags = switched_off(&servers)?;
-        for setting in flags.iter().filter(|flag| *flag != "-c") {
-            let key = setting.strip_suffix("=false").unwrap_or(setting);
-            config.insert(key.to_owned(), false.into());
-        }
         let (key, server) = attach
             .codex_server()
             .ok_or_else(|| "Could not read Sugento's Codex settings.".to_owned())?;
@@ -594,7 +600,8 @@ fn codex_command(request: &TurnRequest) -> Command {
     }
     // Not passed on purpose: `--ignore-user-config`. It would also drop the
     // user's own setup, and it is not proven to work with a Codex profile
-    // file (#217). See #241.
+    // file (#217). The servers of that config are switched off by name
+    // instead (`codex_only_ours`, added in `start`), #241.
     command.args(["--json", "--skip-git-repo-check"]);
     if !request.model.is_empty() {
         command.args(["-m", &request.model]);
@@ -625,6 +632,18 @@ fn profile(config: &Path) -> Option<&str> {
 
 /// Plugins bring servers of their own, which cannot be switched off by name.
 const NO_PLUGINS: [&str; 2] = ["-c", "features.plugins=false"];
+
+/// The flags that leave Codex only Sugento's server (when one is attached):
+/// no plugins, and each listed server switched off. `servers` is what
+/// `codex mcp list` says for the folder: the user's `config.toml` and, in a
+/// trusted project, the repo's `.codex/config.toml` (both proven to start
+/// without these, #241). A repo's servers have no approval path for Codex,
+/// so they never start.
+fn codex_only_ours(servers: &[String]) -> Result<Vec<String>, String> {
+    let mut flags: Vec<String> = NO_PLUGINS.map(str::to_owned).into();
+    flags.extend(switched_off(servers)?);
+    Ok(flags)
+}
 
 /// The names of the MCP servers Codex would load in this folder.
 async fn codex_servers(cwd: &Path) -> Result<Vec<String>, String> {
@@ -683,6 +702,12 @@ fn gemini_command(request: &TurnRequest) -> Command {
         Command::new("gemini")
     };
     command.args(["--output-format", "stream-json"]);
+    // No MCP server at all: Sugento attaches none to Gemini, and the user's
+    // `settings.json`, a trusted repo's `.gemini/settings.json` and
+    // extensions would each start theirs (proven with gemini-cli 0.74, #241).
+    // Only servers of the allowed names start; this name is new on every run.
+    command.args(["--allowed-mcp-server-names", &unknown_server_name()]);
+    command.args(["-e", "none"]);
     if !request.model.is_empty() {
         command.args(["-m", &request.model]);
     }
@@ -696,6 +721,18 @@ fn gemini_command(request: &TurnRequest) -> Command {
     };
     command.args(["--approval-mode", mode]);
     command
+}
+
+/// A server name no config can know in advance. A fixed one could be taken by
+/// a repo's own server, which would then be allowed (proven, #241).
+fn unknown_server_name() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        bytes = now.unwrap_or_default().as_nanos().to_le_bytes();
+    }
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sugento-none-{hex}")
 }
 
 fn flush_partial(running: &mut Running) {
@@ -1052,6 +1089,155 @@ mod tests {
             serde_json::json!({"name": "codex_app", "enabled": false}),
         ];
         assert_eq!(enabled(&list), ["a"]);
+    }
+
+    /// What `codex mcp list` said in the #241 probe: a server of the user's
+    /// config, one of a trusted repo's `.codex/config.toml`, and Sugento's.
+    fn listed() -> Vec<String> {
+        ["user_marker", "repo_marker", "sugento"]
+            .map(str::to_owned)
+            .into()
+    }
+
+    type Requests = Vec<(Option<crate::model::Role>, TurnRequest)>;
+
+    /// A Codex request for each role (Sugento's server attached) and for a
+    /// turn without it (reviewer, helper, or SUGENTO_MCP off), with the
+    /// passes that keep their profile files.
+    fn codex_requests(folder: &Path) -> (Requests, Vec<mcp::Pass>) {
+        use crate::model::Role;
+        let home = folder.join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let (mut server, _listener) = mcp::Server::bind(folder.join("mcp")).unwrap();
+        server.use_codex_home(home);
+        let roles = [
+            Some(Role::Chief),
+            Some(Role::Lead { repo: 0 }),
+            Some(Role::Worker { repo: 0, card: 7 }),
+            None,
+        ];
+        let mut turn = 0;
+        let mut passes = Vec::new();
+        let requests = roles
+            .into_iter()
+            .map(|role| {
+                turn += 1;
+                let owner = mcp::Owner {
+                    project: 0,
+                    agent: 1,
+                    turn,
+                };
+                let mcp = role.clone().map(|role| {
+                    let pass = server.pass_codex(owner, role).unwrap();
+                    let attach = pass.attach();
+                    passes.push(pass);
+                    attach
+                });
+                let request = TurnRequest {
+                    provider: Provider::Codex,
+                    model: String::new(),
+                    effort: String::new(),
+                    cwd: folder.to_path_buf(),
+                    session: None,
+                    prompt: String::new(),
+                    full_access: false,
+                    mcp,
+                    plugins: Vec::new(),
+                };
+                (role, request)
+            })
+            .collect();
+        (requests, passes)
+    }
+
+    /// #241: every Codex turn, of every role and also one without Sugento's
+    /// server, switches off each server of the user's and the repo's config,
+    /// and plugins. Only a turn with Sugento's server names its profile.
+    #[test]
+    fn codex_turns_of_every_role_start_with_only_sugentos_server() {
+        let folder = std::env::temp_dir().join(format!("sugento-241-exec-{}", std::process::id()));
+        let (requests, _passes) = codex_requests(&folder);
+        for (role, request) in requests {
+            // As `start` builds it: the command, then the switch-offs.
+            let (program, mut command) = command_for(&request);
+            command.args(codex_only_ours(&listed()).unwrap());
+            assert_eq!(program, "codex");
+            let args: Vec<String> = command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let set = |flag: &str| {
+                args.windows(2)
+                    .any(|pair| pair[0] == "-c" && pair[1] == flag)
+            };
+            assert!(set("features.plugins=false"), "{role:?}: {args:?}");
+            assert!(set("mcp_servers.user_marker.enabled=false"), "{role:?}");
+            assert!(set("mcp_servers.repo_marker.enabled=false"), "{role:?}");
+            assert!(
+                !args.iter().any(|a| a.contains("sugento.enabled")),
+                "{role:?}"
+            );
+            assert_eq!(args[0] == "-p", role.is_some(), "{role:?}: {args:?}");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #241: the live chat of every role gets the same switch-offs in the
+    /// config of its opening message, and Sugento's server only with a pass.
+    #[test]
+    fn codex_live_chats_of_every_role_start_with_only_sugentos_server() {
+        let folder = std::env::temp_dir().join(format!("sugento-241-live-{}", std::process::id()));
+        let (requests, _passes) = codex_requests(&folder);
+        for (role, request) in requests.clone() {
+            let config = codex_live_config_with(&request, &listed()).unwrap();
+            assert_eq!(config["features.plugins"], false, "{role:?}");
+            assert_eq!(config["mcp_servers.user_marker.enabled"], false, "{role:?}");
+            assert_eq!(config["mcp_servers.repo_marker.enabled"], false, "{role:?}");
+            assert!(config.get("mcp_servers.sugento.enabled").is_none());
+            let ours = config.get("mcp_servers.sugento");
+            assert_eq!(ours.is_some(), role.is_some(), "{role:?}: {config}");
+            // The command line holds nothing that `-c` would lose (#449).
+            let command = codex_live_command(&request);
+            let args: Vec<_> = command.as_std().get_args().collect();
+            assert_eq!(args, ["app-server"]);
+        }
+        // A server name a `-c` key cannot hold stops the chat from opening.
+        let (_, request) = requests.last().unwrap();
+        assert!(codex_live_config_with(request, &["a.b".to_owned()]).is_err());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #241: Gemini gets no MCP server at all, for every turn: only servers of
+    /// an allowed name start, and the one allowed name is new on every run, so
+    /// no config can take it. Extensions, which bring servers, are off.
+    #[test]
+    fn gemini_starts_with_no_mcp_server() {
+        let request = TurnRequest {
+            provider: Provider::Gemini,
+            model: String::new(),
+            effort: String::new(),
+            cwd: std::env::temp_dir(),
+            session: Some("3".to_owned()),
+            prompt: String::new(),
+            full_access: false,
+            mcp: None,
+            plugins: Vec::new(),
+        };
+        let args = || -> Vec<String> {
+            let (_, command) = command_for(&request);
+            let args = command.as_std().get_args();
+            args.map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let (first, second) = (args(), args());
+        let allowed = |args: &[String]| {
+            let at = args.iter().position(|a| a == "--allowed-mcp-server-names");
+            args[at.expect("no allow-list") + 1].clone()
+        };
+        let name = allowed(&first);
+        assert!(name.starts_with("sugento-none-") && name.len() == 13 + 32);
+        assert_ne!(name, allowed(&second));
+        assert!(first.windows(2).any(|p| p == ["-e", "none"]));
     }
 
     #[test]
