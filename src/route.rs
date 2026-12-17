@@ -40,7 +40,7 @@ pub enum Mail<'a> {
     Tell {
         text: &'a str,
         answers: bool,
-        tracked: bool,
+        tracked: Option<u64>,
     },
 }
 
@@ -61,8 +61,8 @@ pub fn route(from: &Role, to: &Role, own_lead: bool, mail: Mail) -> Route {
         Mail::Tell {
             text,
             answers: false,
-            tracked: true,
-        } if own_lead && is_routine(text) => Route::Quiet,
+            tracked: Some(number),
+        } if own_lead && is_routine(text, number) => Route::Quiet,
         Mail::Tell { .. } => Route::Wake,
     }
 }
@@ -131,40 +131,52 @@ fn contradicts_success(summary: &str) -> bool {
         })
 }
 
-/// Plain good news that needs nobody to act: it says the work is finished,
-/// open, pushed, green or merged, and names no trouble. Unsure is not
-/// routine.
-pub fn is_routine(text: &str) -> bool {
-    const GOOD: [&str; 12] = [
-        "done",
-        "finished",
-        "complete",
-        "completed",
-        "open",
-        "opened",
-        "pushed",
-        "green",
-        "passed",
-        "passing",
-        "merged",
-        "ready",
-    ];
-    // Word starts: "fail" also covers "failed" and "failing".
-    const TROUBLE: [&str; 24] = [
-        "fail", "block", "error", "stuck", "cannot", "can't", "cant", "couldn", "unable", "help",
-        "need", "wrong", "broke", "conflict", "deni", "refus", "limit", "problem", "not",
-        "missing", "red", "warn", "won't", "skip",
-    ];
-    let lower = text.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let good = words.iter().any(|w| GOOD.contains(w));
-    let trouble = words
-        .iter()
-        .any(|w| TROUBLE.iter().any(|t| w.starts_with(t)));
-    good && !trouble && !is_question(text)
+/// Only whole, known status phrases are quiet. A positive word somewhere
+/// in a longer message cannot rule out a negation, request or problem.
+fn is_routine(text: &str, number: u64) -> bool {
+    let lower = text
+        .trim()
+        .trim_end_matches('!')
+        .to_ascii_lowercase()
+        .replace(" and ", ",");
+    let mut clauses = lower
+        .split([',', '.', ':', ';', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .peekable();
+    clauses.peek().is_some() && clauses.all(|phrase| routine_clause(phrase, number))
+}
+
+fn routine_clause(clause: &str, number: u64) -> bool {
+    let clause = clause.strip_prefix("the ").unwrap_or(clause);
+    if let Some(pr) = clause.strip_prefix("pr ") {
+        let status = match pr.split_once(' ') {
+            Some((id, status))
+                if id.strip_prefix('#').and_then(|n| n.parse::<u64>().ok()) == Some(number) =>
+            {
+                status
+            }
+            _ => pr,
+        };
+        return matches!(
+            status.strip_prefix("is ").unwrap_or(status),
+            "open" | "opened" | "merged"
+        );
+    }
+    let clause = clause.strip_prefix("all ").unwrap_or(clause);
+    for subject in ["checks ", "tests ", "ci ", "build "] {
+        if let Some(status) = clause.strip_prefix(subject) {
+            let status = status
+                .strip_prefix("are ")
+                .or_else(|| status.strip_prefix("is "))
+                .unwrap_or(status);
+            return matches!(status, "green" | "passed" | "passing");
+        }
+    }
+    matches!(
+        clause,
+        "done" | "finished" | "complete" | "completed" | "pushed" | "merged" | "ready for review"
+    )
 }
 
 #[cfg(test)]
@@ -179,7 +191,7 @@ mod tests {
         Mail::Tell {
             text,
             answers: false,
-            tracked: true,
+            tracked: Some(12),
         }
     }
 
@@ -202,7 +214,7 @@ mod tests {
         let both = Mail::Tell {
             text: "Pushed it. Should I also rename the field?",
             answers: true,
-            tracked: false,
+            tracked: None,
         };
         assert_eq!(route(&WORKER, &LEAD, true, both), Route::Cut);
     }
@@ -218,7 +230,7 @@ mod tests {
         let untracked = Mail::Tell {
             text: "Finished.",
             answers: false,
-            tracked: false,
+            tracked: None,
         };
         assert_eq!(route(&WORKER, &LEAD, true, untracked), Route::Wake);
     }
@@ -228,7 +240,7 @@ mod tests {
         let answer = Mail::Tell {
             text: "Done, pushed.",
             answers: true,
-            tracked: true,
+            tracked: Some(12),
         };
         assert_eq!(route(&WORKER, &LEAD, true, answer), Route::Wake);
     }
@@ -241,6 +253,18 @@ mod tests {
             "Done, but tests were not run.",
             "I need the API key.",
             "Working on it.",
+            "Done but tests fail",
+            "PR open, checks red",
+            "Checks aren’t green",
+            "PR isn't open",
+            "Never merged",
+            "Done. CI timed out.",
+            "Done. فشل الاختبار",
+            "Done. Please review.",
+            "Open the file",
+            "PR open, checks green ❌",
+            "PR #13 is open",
+            "!done",
         ] {
             assert_eq!(
                 route(&WORKER, &LEAD, true, tell(text)),
@@ -280,10 +304,12 @@ mod tests {
 
     #[test]
     fn routine_needs_good_news_and_no_trouble() {
-        assert!(is_routine("Finished: PR #4 merged."));
-        assert!(is_routine("All checks passed, ready for review."));
-        assert!(!is_routine("Checks failing on Windows."));
-        assert!(!is_routine("Still working."));
-        assert!(!is_routine("Done? Not sure."));
+        assert!(is_routine("Finished: PR #4 merged.", 4));
+        assert!(is_routine("Done!", 4));
+        assert!(is_routine("PR open, checks green", 4));
+        assert!(is_routine("All checks passed, ready for review.", 4));
+        assert!(!is_routine("Checks failing on Windows.", 4));
+        assert!(!is_routine("Still working.", 4));
+        assert!(!is_routine("Done? Not sure.", 4));
     }
 }

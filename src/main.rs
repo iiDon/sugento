@@ -6886,16 +6886,26 @@ impl App {
                 }
                 let reply_to = answers(project, from, target);
                 let own_lead = project.parent_of(from) == Some(target);
-                let tracked = match *role {
-                    Role::Worker { card, .. } => {
-                        project.cards.iter().any(|c| c.id == card && c.pr.is_some())
-                    }
-                    _ => false,
+                let task = match *role {
+                    Role::Worker { card, .. } => project.cards.iter().find(|c| c.id == card),
+                    _ => None,
                 };
+                // spawn_worker delivers the assignment as the first mail.
+                // Keep its reply link, but only a later message from the
+                // lead makes a routine update an answer that needs a turn.
+                let assignment = project.agent(from).and_then(|worker| {
+                    let first = worker.transcript.first()?;
+                    (first.id == 1 && first.text.strip_prefix(&task?.title)?.starts_with("\n\n"))
+                        .then_some(first.mail?)
+                });
                 let mail = route::Mail::Tell {
                     text: &text,
-                    answers: reply_to.is_some(),
-                    tracked,
+                    answers: reply_to.is_some() && reply_to != assignment,
+                    tracked: task
+                        .filter(|card| !now && !card.is_over())
+                        .and_then(|card| card.pr.as_ref())
+                        .filter(|pr| pr.state == "OPEN")
+                        .map(|pr| pr.number),
                 };
                 let routed = route::route(role, &target_role, own_lead, mail);
                 if routed == Route::Quiet {
@@ -12303,6 +12313,66 @@ pub(crate) mod tests {
         let _ = app.apply_actions(0, worker, vec![ask]);
         let agent = app.state.projects[0].agent(lead).unwrap();
         assert!(agent.inbox.iter().any(|m| m.contains("Shall I")));
+    }
+
+    #[test]
+    fn tracked_news_survives_reload_once_and_a_follow_up_answer_wakes_the_lead() {
+        let mut app = queue_app(0);
+        let _ = app.start_queued(0);
+        let project = &mut app.state.projects[0];
+        let lead = project.lead_of(0).unwrap().id;
+        let to = project.agent(lead).unwrap().name.clone();
+        project.agent_mut(lead).unwrap().inbox.clear();
+        let card = &mut project.cards[0];
+        card.pr = Some(PrInfo {
+            number: 4,
+            branch: card.branch.clone(),
+            state: "OPEN".into(),
+            review: String::new(),
+            mergeable: "UNKNOWN".into(),
+            checks_total: 1,
+            checks_passed: 1,
+            checks_failed: 0,
+        });
+        let worker = card.worker;
+        let agent = project.agent_mut(worker).unwrap();
+        agent.turn_mail = agent.mail_ids(agent.inbox.iter());
+        agent.inbox.clear();
+        let assignment = answers(project, worker, lead).unwrap();
+        let news = Action::Tell {
+            to: to.clone(),
+            text: "PR open, checks green".into(),
+            now: false,
+        };
+        let _ = app.apply_actions(0, worker, vec![news.clone()]);
+        let saved = serde_json::to_vec(&app.state.projects[0]).unwrap();
+        let project = &mut app.state.projects[0];
+        *project = serde_json::from_slice(&saved).unwrap();
+        let index = project.agents.iter().position(|a| a.id == lead).unwrap();
+        let agent = &project.agents[index];
+        assert!(agent.inbox.is_empty());
+        let entry = agent.transcript.last().unwrap();
+        assert_eq!(entry.reply_to, Some(assignment));
+        let id = entry.mail.unwrap();
+        project.deliver(lead, "user", "next");
+        let (notes, mail) = thread_brief::take(project, index);
+        let prompt = turn_prompt(String::new(), false, &notes, &mail);
+        assert_eq!(prompt.matches("PR open, checks green").count(), 1);
+        assert!(project.agents[index].mail_ids(notes.iter()).contains(&id));
+        let (notes, mail) = thread_brief::take(project, index);
+        assert!(notes.is_empty() && mail.is_empty());
+
+        project.deliver(worker, &to, "How are checks?");
+        let agent = project.agent_mut(worker).unwrap();
+        agent.turn_mail = agent.mail_ids(agent.inbox.iter());
+        let _ = app.apply_actions(0, worker, vec![news]);
+        let agent = app.state.projects[0].agent(lead).unwrap();
+        assert!(
+            agent
+                .inbox
+                .iter()
+                .any(|m| m.contains("PR open, checks green"))
+        );
     }
 
     #[test]
