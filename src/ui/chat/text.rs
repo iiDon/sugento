@@ -289,7 +289,7 @@ fn selectable<'a>(
             look.background = Background::Color(Color::TRANSPARENT);
             look.border = Border::default();
             look.value = ink.color;
-            look.selection = BLUE.scale_alpha(alpha::STRONG);
+            look.selection = crate::style::CHAT_SELECTION;
             look
         })
 }

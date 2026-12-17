@@ -60,6 +60,9 @@ pub const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
 pub const TEAL: Color = Color::from_rgb(0.18, 0.78, 0.78);
 pub const GREY: Color = Color::from_rgb(0.62, 0.64, 0.68);
 pub const BROWN: Color = Color::from_rgb(0.70, 0.52, 0.38);
+/// An opaque highlight keeps selected chat text readable even on a violet
+/// message bubble. A translucent blue over that bubble was too light.
+pub const CHAT_SELECTION: Color = Color::from_rgb(0.02, 0.128, 0.35);
 /// What a dot or a card lights up towards for a moment, when it flashes.
 pub const LIGHT: Color = Color::WHITE;
 
@@ -665,6 +668,7 @@ mod tests {
             ("CARD_HOVER", CARD_HOVER),
             ("TASK", TASK),
             ("TASK_HOVER", TASK_HOVER),
+            ("CHAT_SELECTION", CHAT_SELECTION),
         ];
         let inks = [
             ("TEXT", TEXT),
@@ -681,6 +685,7 @@ mod tests {
             ("GREY", GREY),
             ("BROWN", BROWN),
         ];
+        assert_eq!(CHAT_SELECTION.a, 1.0);
         for (surface, under) in surfaces {
             for (ink, over) in inks {
                 let ratio = contrast(over, under);
@@ -800,6 +805,7 @@ mod tests {
         let Some(Background::Color(knob)) = switch_knob(false)(&Theme::Dark).background else {
             panic!("a knob is filled");
         };
+        assert!(track.border.width > 0.0);
         assert_eq!((knob.a, track.border.color.a), (1.0, 1.0));
         for (surface, under) in UNDER {
             for (part, color) in [("knob", knob), ("track edge", track.border.color)] {
