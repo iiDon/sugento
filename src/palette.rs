@@ -631,6 +631,7 @@ pub fn items(app: &App) -> Vec<Item> {
                 tint: MUTED,
                 title: name.to_owned(),
                 detail: format!("Settings: {}", page.name),
+                tool: None,
                 hint: "Open in settings",
                 number: None,
                 key: None,
