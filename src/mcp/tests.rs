@@ -2427,6 +2427,24 @@ fn a_change_the_full_door_refuses_to_mark_is_marked_once_there_is_room() {
     drop(holder);
 }
 
+/// How many connections the flood opens: 1500, or a quarter of what the
+/// process may hold open when that is less.
+fn flood_size() -> usize {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid, writable `rlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            let room = usize::try_from(limit.rlim_cur / 4).unwrap_or(usize::MAX);
+            return room.clamp(32, 1500);
+        }
+    }
+    1500
+}
+
 #[test]
 fn a_late_call_of_an_ended_turn_is_refused_after_a_flood_beyond_the_backlog() {
     let folder = folder("retired");
@@ -2467,9 +2485,14 @@ fn a_late_call_of_an_ended_turn_is_refused_after_a_flood_beyond_the_backlog() {
             call.len()
         )
     };
-    let flood: Vec<Client> = (0..1500)
+    // Every client holds a descriptor until the end, and a CI runner may allow
+    // few (macOS: 256): the flood is a fraction of the limit, so the test and
+    // the ones running beside it never run out. A connect that gets no room
+    // gives up quickly, as the door's refusal is what is being tested.
+    let flood: Vec<Client> = (0..flood_size())
         .filter_map(|_| {
-            let mut client = Client::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
+            let address: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+            let mut client = Client::connect_timeout(&address, Duration::from_millis(200)).ok()?;
             client.write_all(with(&old).as_bytes()).ok()?;
             Some(client)
         })
