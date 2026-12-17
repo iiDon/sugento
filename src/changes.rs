@@ -28,8 +28,20 @@ pub const MAX_FILES: usize = 100;
 const MAX_NEW: usize = 200;
 /// A new file larger than this is not read to count its lines.
 const MAX_NEW_BYTES: u64 = 8 * 1024 * 1024;
+/// All the new files of one look together are read up to this much to count
+/// their lines; past it they are listed with no count.
+const MAX_NEW_TOTAL: u64 = 32 * 1024 * 1024;
 /// Git reads this much of a file to tell whether it is binary.
 const SNIFF: usize = 8000;
+/// One git call gives up after this long (a huge folder), and the turn gets
+/// no list. Git runs beside the turn, never in front of it.
+const GIT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How often a running git is looked at.
+const GIT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+/// More output than this is not read.
+const GIT_MOST: usize = 64 * 1024 * 1024;
+/// A diff is read up to this much: far more than `MOST` lines.
+const DIFF_MOST: usize = 8 * 1024 * 1024;
 /// A diff shows this many lines until the user asks for all of them.
 pub const SHOWN: usize = 300;
 /// Even "Show all" stops here: more is too long to read in the chat.
@@ -179,11 +191,12 @@ fn changed(top: &Path, base: &str) -> Result<(Vec<File>, Vec<File>), String> {
     )?;
     let tracked = parse_numstat(&out);
     let out = git(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut budget = MAX_NEW_TOTAL;
     let new = split_z(&out)
         .enumerate()
         .map(|(at, path)| {
             let (added, binary) = if at < MAX_NEW {
-                count_new(&top.join(&path))
+                count_new(&top.join(&path), &mut budget)
             } else {
                 (0, false)
             };
@@ -224,13 +237,14 @@ fn split_z(out: &[u8]) -> impl Iterator<Item = String> + '_ {
 
 /// The lines of a new file, as git would count them, and whether it is
 /// binary. A file too large to read counts no lines.
-fn count_new(path: &Path) -> (u32, bool) {
+fn count_new(path: &Path, budget: &mut u64) -> (u32, bool) {
     let Ok(meta) = std::fs::metadata(path) else {
         return (0, false);
     };
-    if !meta.is_file() || meta.len() > MAX_NEW_BYTES {
+    if !meta.is_file() || meta.len() > MAX_NEW_BYTES || meta.len() > *budget {
         return (0, false);
     }
+    *budget -= meta.len();
     let Ok(bytes) = std::fs::read(path) else {
         return (0, false);
     };
@@ -255,20 +269,92 @@ fn is_binary(bytes: &[u8]) -> bool {
 }
 
 /// A git call in `folder` through `safe_git`, its output or what it said.
+/// More output than `GIT_MOST`, or more time than `GIT_WAIT`, is a failure:
+/// in a huge folder the list is left out rather than waited for.
 fn git(folder: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = crate::safe_git::command(folder)
+    match git_capped(folder, args, GIT_MOST)? {
+        (out, false) => Ok(out),
+        (_, true) => Err("git gave too much to read".to_owned()),
+    }
+}
+
+/// Like `git`, but output past `most` bytes is dropped (and git stopped)
+/// instead of failing: the second value says it was.
+fn git_capped(folder: &Path, args: &[&str], most: usize) -> Result<(Vec<u8>, bool), String> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Instant;
+
+    let mut child = crate::safe_git::command(folder)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|error| error.to_string())?;
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        return Err("git has no output".to_owned());
+    };
+    let cut = Arc::new(AtomicBool::new(false));
+    let (out_tx, out_rx) = mpsc::channel();
+    let flag = Arc::clone(&cut);
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = (&mut stdout).take(most as u64 + 1).read_to_end(&mut kept);
+        if kept.len() > most {
+            kept.truncate(most);
+            flag.store(true, Ordering::Relaxed);
+        }
+        let _ = out_tx.send(kept);
+    });
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = (&mut stderr).take(4096).read_to_end(&mut kept);
+        // Read on, so git never waits on a full pipe.
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        let _ = err_tx.send(kept);
+    });
+    let deadline = Instant::now() + GIT_WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                return Err(error.to_string());
+            }
+        }
+        if cut.load(Ordering::Relaxed) {
+            break None;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("git took too long".to_owned());
+        }
+        std::thread::sleep(GIT_POLL);
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // A helper that git started may keep the pipes open: do not wait for it.
+    let out = out_rx.recv_timeout(GIT_POLL * 100).unwrap_or_default();
+    // Git that fails to write to a pipe we closed is no failure.
+    if cut.load(Ordering::Relaxed) {
+        return Ok((out, true));
+    }
+    match status {
+        Some(status) if status.success() => Ok((out, false)),
+        _ => {
+            let said = err_rx.recv_timeout(GIT_POLL * 100).unwrap_or_default();
+            Err(String::from_utf8_lossy(&said).trim().to_owned())
+        }
     }
 }
 
@@ -381,21 +467,44 @@ fn load_now(wanted: &Wanted) -> Loaded {
     ];
     args.extend(wanted.to.as_deref());
     args.extend(["--", wanted.path.as_str()]);
-    let out = match git(&top, &args) {
-        Ok(out) => out,
+    // Past `DIFF_MOST` bytes the rest is cut: only `MOST` lines are kept.
+    let out = match git_capped(&top, &args, DIFF_MOST) {
+        Ok((out, _)) => out,
         Err(why) => return Loaded::Failed(why),
     };
     match parse_diff(&String::from_utf8_lossy(&out)) {
         // A new file git does not know yet has no diff: all of it is new.
-        Loaded::Diff(diff) if diff.lines.is_empty() && wanted.to.is_none() => {
-            match std::fs::read(top.join(&wanted.path)) {
-                Ok(bytes) => whole(&bytes),
-                Err(_) => Loaded::Same,
+        // (A file git knows, with no diff, was changed back.)
+        Loaded::Diff(diff)
+            if diff.lines.is_empty() && wanted.to.is_none() && is_new(&top, &wanted.path) =>
+        {
+            let path = top.join(&wanted.path);
+            // A file too large to read has no lines to show.
+            let small = std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= MAX_NEW_BYTES);
+            match small.then(|| std::fs::read(&path)) {
+                Some(Ok(bytes)) => whole(&bytes),
+                _ => Loaded::Same,
             }
         }
         Loaded::Diff(diff) if diff.lines.is_empty() => Loaded::Same,
         loaded => loaded,
     }
+}
+
+/// Whether git does not know the file yet (and does not ignore it).
+fn is_new(top: &Path, path: &str) -> bool {
+    git(
+        top,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            path,
+        ],
+    )
+    .is_ok_and(|out| !out.is_empty())
 }
 
 /// A new file as a diff: every line added.
@@ -636,6 +745,45 @@ mod tests {
             .map(|l| l.text.as_str())
             .collect();
         assert_eq!(removed, ["three"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_changed_back_is_not_shown_as_new() {
+        let dir = repo("back");
+        let start = block_on(start(dir.clone())).unwrap();
+        std::fs::write(dir.join("a.txt"), "other\n").unwrap();
+        let changes = block_on(finish(dir.clone(), start)).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let wanted = Wanted::new(dir.clone(), &changes, &changes.files[0]);
+        assert_eq!(block_on(load(wanted)), Loaded::Same);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_with_spaces_and_unicode_are_listed_and_read() {
+        let dir = repo("names");
+        let start = block_on(start(dir.clone())).unwrap();
+        std::fs::write(dir.join("my file é.txt"), "x\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "skipped.log\n").unwrap();
+        std::fs::write(dir.join("skipped.log"), "no\n").unwrap();
+        let changes = block_on(finish(dir.clone(), start)).unwrap();
+        let names: Vec<_> = changes.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names, [".gitignore", "a.txt", "my file é.txt"]);
+        let wanted = Wanted::new(dir.clone(), &changes, &changes.files[2]);
+        assert!(matches!(block_on(load(wanted)), Loaded::Diff(d) if d.total == 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_output_past_the_cap_is_cut() {
+        let dir = repo("cap");
+        let (out, cut) = git_capped(&dir, &["log"], 10).unwrap();
+        assert_eq!((out.len(), cut), (10, true));
+        let (out, cut) = git_capped(&dir, &["rev-parse", "HEAD"], 1000).unwrap();
+        assert_eq!((out.len(), cut), (41, false));
+        assert!(git(&dir, &["no-such-command"]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

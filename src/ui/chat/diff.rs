@@ -242,7 +242,11 @@ fn lines<'a>(diff: &'a Diff, all: bool, key: Key, as_now: bool) -> El<'a> {
                 .color(MUTED),
         );
     }
-    list = list.extend(shown.iter().map(|line| one(line, widest)));
+    list = list.extend(
+        shown
+            .chunk_by(|a, b| a.mark == b.mark)
+            .map(|run| one(run, widest)),
+    );
     if left > 0 && !all {
         let more = button(
             text(words::show_all_lines(diff.total))
@@ -274,27 +278,34 @@ fn ink(mark: Mark) -> (Color, Color) {
     }
 }
 
-/// One line: its old and new numbers, its sign, its words. One rich text,
-/// so a long diff stays one widget a line.
-fn one<'a>(line: &'a Line, widest: usize) -> El<'a> {
+/// A run of lines with the same mark: each one's old and new numbers, its
+/// sign, its words. One rich text for the whole run, so 3000 lines are a few
+/// hundred widgets at most (often a handful), and scrolling them stays light.
+fn one<'a>(lines: &'a [Line], widest: usize) -> El<'a> {
     let number = |n: u32| match n {
         0 => " ".repeat(widest),
         n => format!("{n:>widest$}"),
     };
-    let (fill, words) = ink(line.mark);
-    let sign = match line.mark {
+    let mark = lines.first().map_or(Mark::Same, |line| line.mark);
+    let (fill, words) = ink(mark);
+    let sign = match mark {
         Mark::Added => "+ ",
         Mark::Removed => "− ",
         Mark::Same => "  ",
         Mark::Hunk | Mark::Note => "",
     };
     let mut spans: Vec<Span<'a, (), Font>> = Vec::new();
-    if line.mark != Mark::Hunk {
-        let numbers = format!("{} {} ", number(line.old), number(line.new));
-        spans.push(span(numbers).color(MUTED));
-        spans.push(span(sign).color(words));
+    for (at, line) in lines.iter().enumerate() {
+        if at > 0 {
+            spans.push(span("\n"));
+        }
+        if line.mark != Mark::Hunk {
+            let numbers = format!("{} {} ", number(line.old), number(line.new));
+            spans.push(span(numbers).color(MUTED));
+            spans.push(span(sign).color(words));
+        }
+        spans.push(span(line.text.as_str()).color(words));
     }
-    spans.push(span(line.text.as_str()).color(words));
     container(
         rich_text(spans)
             .size(text_size::CAPTION)
