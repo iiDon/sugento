@@ -515,6 +515,11 @@ fn main() -> iced::Result {
         .theme(App::theme)
         .subscription(App::subscription)
         .window(iced::window::Settings {
+            // Windows guards physical sizes during creation. Elsewhere
+            // defer custom sizes until fit() knows the display scale.
+            #[cfg(windows)]
+            size: window_size::requested(),
+            #[cfg(not(windows))]
             size: window_size::START,
             // Closing goes through `Message::Quit`, which stops the agents.
             exit_on_close_request: false,
@@ -585,7 +590,7 @@ pub enum Side {
     Right,
 }
 
-/// The name of the scrolling area that holds the map and the boards.
+/// The name of the scrolling area that holds the boards.
 pub const BOARD: &str = "board";
 
 /// How a card left its column.
@@ -953,8 +958,7 @@ pub enum Message {
     Mouse(iced::mouse::Event),
     /// Ctrl was pressed or let go.
     Ctrl(bool),
-    /// The mouse wheel turned by this many lines. With Ctrl held it zooms
-    /// the map and the boards.
+    /// The mouse wheel turned by this many lines. With Ctrl held it zooms the boards.
     Wheel(f32),
     /// The cards of one column (repo, column) were scrolled this far down.
     LaneScrolled(usize, u64, f32),
@@ -1071,6 +1075,8 @@ pub enum Message {
     /// the user.
     OpenLink(u64, String),
     SelectAgent(AgentId),
+    /// A map lead, its repo and the width available before opening chat.
+    ShowLead(AgentId, usize, f32),
     /// Show one thread of the orchestrator chat.
     OpenThread(model::Thread),
     /// Start (or end) choosing a card for one message of the user.
@@ -3088,6 +3094,7 @@ impl App {
                 Message::Tick
                     | Message::Quit
                     | Message::SelectAgent(_)
+                    | Message::ShowLead(..)
                     | Message::OpenThread(_)
                     | Message::Select(..)
                     | Message::Input(_)
@@ -3409,7 +3416,7 @@ impl App {
                 Task::none()
             }
             Message::Wheel(lines) => {
-                // Ctrl + wheel makes the map and the boards bigger or
+                // Ctrl + wheel makes the boards bigger or
                 // smaller. The wheel also scrolled the area, so put it back.
                 if self.ctrl && lines != 0.0 {
                     let step = if lines > 0.0 { 10 } else { -10 };
@@ -4466,11 +4473,22 @@ impl App {
                 Task::none()
             }
             Message::FormCreate => self.create_project(),
-            Message::SelectAgent(id) => {
+            Message::SelectAgent(id) | Message::ShowLead(id, ..) => {
                 self.selected = Some(id);
                 // Bring the chat into view if it was tucked away.
                 self.state.chat_open = true;
-                Task::none()
+                let Message::ShowLead(_, repo, width) = message else {
+                    return Task::none();
+                };
+                if let Some(x) = ui::lead_target(self, repo, width) {
+                    self.board_at.x = x;
+                } else {
+                    // A different repo is focused, or this lead is beyond
+                    // the first three boards. Show its own board at home.
+                    self.focus = Some(repo);
+                    self.board_at = self.home();
+                }
+                iced::widget::operation::scroll_to(BOARD, self.board_at)
             }
             Message::OpenThread(thread) => {
                 let before = std::mem::replace(&mut self.thread, thread);

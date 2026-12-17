@@ -5776,6 +5776,9 @@ fn the_board_offset_survives_agent_updates_ticks_and_a_focus_change() {
     assert_eq!((app.board_x(), app.board_at.y), (700.0, 90.0));
 }
 
+/// Fit puts every column in view, unless that would make card text too
+/// small to read (#454): then it stops at the smallest readable zoom and the
+/// rest of the board scrolls.
 #[test]
 fn fit_puts_every_column_inside_the_view_at_any_size() {
     for chat in [true, false] {
@@ -5792,11 +5795,15 @@ fn fit_puts_every_column_inside_the_view_at_any_size() {
                 ));
                 let _ = app.update(Message::FitBoard);
                 draw(&app, size);
-                assert_eq!(
-                    app.edges.get(),
-                    (false, false),
-                    "{count} columns, chat {chat}, window {size:?}: zoom {}",
-                    app.state.board_zoom
+                let zoom = app.state.board_zoom;
+                assert!(
+                    zoom * crate::style::text_size::CAPTION >= crate::map::MIN_TEXT,
+                    "{count} columns, chat {chat}, window {size:?}: zoom {zoom} makes text too small"
+                );
+                assert!(
+                    app.edges.get() == (false, false) || zoom == crate::ui::min_fit(),
+                    "{count} columns, chat {chat}, window {size:?}: zoom {zoom} hides columns \
+                     though it could shrink more"
                 );
                 assert_eq!(app.board_at, app.home(), "Fit rests the board");
                 // Map and column headers: top and bottom edge inside the view.
