@@ -480,12 +480,17 @@ fn continue_cut(project: &mut Project, id: AgentId) {
         return;
     };
     agent.in_flight = false;
-    // Keep the provider's history, but don't assume the interrupted turn
-    // managed to record its card brief before the process died.
+    // Refresh the card after an interruption. A persisted block proves
+    // the chat received its prompt, so keep the shared brief baseline
+    // for recovery of the block and the next message.
     if let crate::model::Thread::Card(card) = agent.cut_thread
         && let Some(chat) = agent.chats.get_mut(&card)
     {
-        chat.told = Default::default();
+        if agent.outbox.waiting().next().is_some() {
+            chat.told.board.clear();
+        } else {
+            chat.told = Default::default();
+        }
     }
     // What it read with `check_mail` is waiting again.
     for message in std::mem::take(&mut agent.reading).into_iter().rev() {

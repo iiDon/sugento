@@ -131,6 +131,16 @@ pub enum Action {
     /// Orchestrator only: the user's latest message in General is about this
     /// card; it and its answer move to the card's thread.
     MoveToThread { card: u64 },
+    /// Orchestrator only: one line on a decision, which every thread is told.
+    /// `card` defaults to the card of the thread it is written in.
+    NoteDecision {
+        #[serde(default)]
+        card: Option<u64>,
+        text: String,
+    },
+    /// Orchestrator only: the project goal in one or two lines, which every
+    /// thread is told. Empty clears it.
+    SetGoal { text: String },
     /// Leads only: look at a card's pull request now, so a review starts as
     /// soon as the app's own rules allow one.
     RequestReview { card: u64 },
@@ -287,6 +297,8 @@ fn label(action: &Action) -> String {
         Action::ReopenCard { card, .. } => format!("reopened card {card}"),
         Action::MoveCard { card, column, .. } => format!("moved card {card} to {column}"),
         Action::MoveToThread { card } => format!("moved to card {card}"),
+        Action::NoteDecision { .. } => "noted a decision".into(),
+        Action::SetGoal { .. } => "set the project goal".into(),
         Action::RequestReview { card } => format!("asked for a review of card {card}"),
         Action::SubIssue {
             parent,

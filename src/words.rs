@@ -439,6 +439,18 @@ pub const ALL_PROJECTS: &str = "All projects";
 pub const AUTO_WORKERS: &str = "Auto (team lead decides)";
 
 pub const FREE_UP: &str = "Free up";
+
+/// The project brief in Settings: what every chat with the orchestrator is
+/// told.
+pub const PROJECT_BRIEF: &str = "PROJECT BRIEF";
+pub const PROJECT_GOAL: &str = "Project goal";
+pub const GOAL_HELP: &str =
+    "What the project is for, in one or two lines. Every chat with the orchestrator is told it.";
+pub const GOAL_HINT: &str = "For example: a shop app people can pay in";
+pub const DECISIONS_MADE: &str = "Decisions made";
+pub const DECISIONS_HELP: &str = "Decided in your chats, newest last. Every chat is told each one once. Only the newest 12 are kept. Your changes win.";
+pub const NO_DECISIONS: &str =
+    "None yet. When you decide something in a chat, the orchestrator writes it here.";
 pub const FASTER_REPLIES: &str = "Faster replies";
 pub const BOARD_ZOOM: &str = "Board zoom";
 

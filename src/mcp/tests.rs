@@ -242,6 +242,8 @@ fn the_who_may_call_table() {
         (Tool::FinishCard, true, true, false),
         (Tool::ReopenCard, true, true, false),
         (Tool::MoveToThread, true, false, false),
+        (Tool::NoteDecision, true, false, false),
+        (Tool::SetGoal, true, false, false),
         (Tool::Spawn, false, true, false),
         (Tool::Queue, false, true, false),
         (Tool::RequestReview, false, true, false),
@@ -295,7 +297,8 @@ fn listed_arguments_match_the_role_and_required_keys_exist() {
                 assert!(props.contains_key(key.as_str().unwrap()), "{entry}");
             }
             let full = tool.listing();
-            if full["inputSchema"]["properties"].get("card").is_some() {
+            if full["inputSchema"]["properties"].get("card").is_some() && tool != Tool::NoteDecision
+            {
                 assert_eq!(props.contains_key("card"), !worker);
                 assert_eq!(required.iter().any(|key| key == "card"), !worker);
             }
@@ -780,6 +783,46 @@ fn the_orchestrator_changes_columns_and_a_worker_its_steps_through_tools() {
     // Showing steps is no last word.
     end(&mut app, worker, "");
     assert!(app.state.projects[0].agent(worker).unwrap().silent);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn the_orchestrator_notes_a_decision_and_sets_the_goal_through_tools() {
+    let (mut app, folder) = app("brief");
+    let (lead, _, _) = team(&mut app);
+    let chief = app.state.projects[0].chief().unwrap().id;
+    let token = start(&mut app, chief);
+    let note = json!({"text": "Use Postgres"});
+    tool(&mut app, &token, "1", Tool::NoteDecision, note).unwrap();
+    let goal = json!({"text": "A shop app"});
+    tool(&mut app, &token, "2", Tool::SetGoal, goal).unwrap();
+    let project = &app.state.projects[0];
+    assert_eq!(project.decisions.last().unwrap(), "Use Postgres");
+    assert_eq!(project.goal, "A shop app");
+    // Empty text clears the goal; an empty decision is refused.
+    tool(&mut app, &token, "3", Tool::SetGoal, json!({"text": ""})).unwrap();
+    assert_eq!(app.state.projects[0].goal, "");
+    let empty = json!({"text": " "});
+    assert!(tool(&mut app, &token, "4", Tool::NoteDecision, empty).is_err());
+    // Only the orchestrator is shown them, and a lead is refused.
+    let names = |role: &Role| -> Vec<String> {
+        listed(role)
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(names(&Role::Chief).contains(&"note_decision".to_owned()));
+    assert!(!names(&Role::Lead { repo: 0 }).contains(&"set_goal".to_owned()));
+    let token = start(&mut app, lead);
+    let why = tool(
+        &mut app,
+        &token,
+        "5",
+        Tool::SetGoal,
+        json!({"text": "Mine"}),
+    )
+    .unwrap_err();
+    assert!(why.contains("Only the orchestrator"), "{why}");
     let _ = std::fs::remove_dir_all(folder);
 }
 
