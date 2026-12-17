@@ -1,13 +1,15 @@
 //! Windows fatal diagnostics. Reserve the log handle and dump thread up front:
 //! an exhausted stack or heap cannot reliably open files or start a thread.
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::SeqCst};
-use windows_sys::Win32::Foundation::{EXCEPTION_STACK_OVERFLOW, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, EXCEPTION_STACK_OVERFLOW, GENERIC_WRITE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::{Diagnostics::Debug::*, Threading::*};
 
 static LOG: OnceLock<(File, u64)> = OnceLock::new();
@@ -34,11 +36,29 @@ fn seconds() -> u64 {
         .as_secs()
 }
 
-pub fn finish() {
-    if let Some((log, offset)) = LOG.get()
-        && !BUSY.swap(true, SeqCst)
-    {
-        let _ = log.set_len(*offset);
+pub struct Recorder;
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some((mut log, offset)) = LOG.get().map(|(f, n)| (f, *n))
+            && !BUSY.swap(true, SeqCst)
+        {
+            // Only an unwind escaping main ends the session. Caught panics
+            // and worker panics must leave the native recorder armed.
+            if std::thread::panicking() {
+                let _ = writeln!(
+                    log,
+                    "{} pid={} panic: see exit.log",
+                    seconds(),
+                    std::process::id()
+                );
+                if let Ok(end) = log.stream_position() {
+                    let _ = log.set_len(end);
+                }
+            } else {
+                let _ = log.set_len(offset);
+            }
+        }
     }
 }
 
@@ -48,9 +68,9 @@ static DONE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static FAULT: AtomicPtr<EXCEPTION_POINTERS> = AtomicPtr::new(null_mut());
 
-pub fn install() {
+pub fn install() -> Recorder {
     let Some(folder) = crate::store::folder() else {
-        return;
+        return Recorder;
     };
     let _ = std::fs::create_dir_all(&folder);
     if let Ok(log) = OpenOptions::new()
@@ -62,6 +82,13 @@ pub fn install() {
     {
         let _ = LOG.set(log);
     }
+    // Convert before the fault, without truncating the previous dump.
+    let path: Vec<u16> = folder
+        .join("last-crash.dmp")
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
     // Process-lifetime events. Publish READY only after the receiver exists.
     unsafe {
         let ready = CreateEventW(null(), 1, 0, null());
@@ -72,7 +99,7 @@ pub fn install() {
             && !done.is_null()
             && std::thread::Builder::new()
                 .name("crash-dump".into())
-                .spawn(move || write_dump(handle, folder))
+                .spawn(move || write_dump(handle, &path))
                 .is_ok()
         {
             READY.store(ready, SeqCst);
@@ -82,9 +109,10 @@ pub fn install() {
         SetUnhandledExceptionFilter(Some(unhandled));
         signal(22, aborted); // UCRT SIGABRT
     }
+    Recorder
 }
 
-fn write_dump(handle: usize, folder: std::path::PathBuf) {
+fn write_dump(handle: usize, path: &[u16]) {
     // The faulting thread waits for DONE, keeping the exception record and
     // context alive throughout the dump. No other thread writes FAULT.
     unsafe {
@@ -97,16 +125,26 @@ fn write_dump(handle: usize, folder: std::path::PathBuf) {
             };
             // Keep only the last small dump. Even normal dumps can
             // contain private stack bytes and must stay local.
-            if let Ok(file) = File::create(folder.join("last-crash.dmp")) {
+            let file = CreateFileW(
+                path.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                null(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            );
+            if file != INVALID_HANDLE_VALUE {
                 MiniDumpWriteDump(
                     GetCurrentProcess(),
                     GetCurrentProcessId(),
-                    file.as_raw_handle(),
+                    file,
                     MiniDumpNormal,
                     if fault.is_null() { null() } else { &info },
                     null(),
                     null(),
                 );
+                CloseHandle(file);
             }
             SetEvent(DONE.load(SeqCst));
         }
@@ -171,35 +209,6 @@ fn record(reason: &str, fault: *mut EXCEPTION_POINTERS) {
         if WaitForSingleObject(DONE.load(SeqCst), 10000) != WAIT_OBJECT_0 && !fault.is_null() {
             TerminateProcess(GetCurrentProcess(), code);
         }
-    }
-}
-
-// Stable Rust has no stable allocation-error hook. Observe System returning
-// null without changing the caller's allocation or recovery semantics.
-struct TracedSystem;
-#[global_allocator]
-static ALLOC: TracedSystem = TracedSystem;
-
-fn checked(p: *mut u8) -> *mut u8 {
-    if p.is_null() {
-        record("out of memory", null_mut());
-    }
-    p
-}
-
-// SAFETY: all requests, including alignment and size, pass through unchanged.
-unsafe impl GlobalAlloc for TracedSystem {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        checked(unsafe { System.alloc(l) })
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        checked(unsafe { System.alloc_zeroed(l) })
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        checked(unsafe { System.realloc(p, l, n) })
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) }
     }
 }
 

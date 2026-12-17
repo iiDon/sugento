@@ -453,12 +453,13 @@ fn main() -> iced::Result {
         Some(Ok(taken)) => taken.lock(),
         None => None,
     };
+    // Drop before releasing the lock, including when main unwinds.
+    #[cfg(windows)]
+    let _recorder = _lock.as_ref().map(|_| crash::install());
     // Record each real launch before boot. A refused second instance or
     // a demo must not look like a session that died without an end line.
     if !demo {
         store::log_exit(concat!("start v", env!("CARGO_PKG_VERSION")));
-        #[cfg(windows)]
-        crash::install();
         slow::watch();
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -506,8 +507,6 @@ fn main() -> iced::Result {
                 iced::Error::GraphicsCreationFailed(_) => "event loop failed: graphics creation",
             }),
         }
-        #[cfg(windows)]
-        crash::finish();
     }
     result
 }
