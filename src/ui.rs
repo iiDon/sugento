@@ -1720,27 +1720,6 @@ fn life_h(item: &Card) -> f32 {
     if item.is_over() { 0.0 } else { LIFE_H }
 }
 
-/// `words` on one line of `room` pixels, cut with an ellipsis if they do
-/// not fit. Measured with the font they are shown in, so a wide letter
-/// cannot hide the ellipsis.
-pub(crate) fn fit_line(words: &str, size: f32, font: iced::Font, room: f32) -> String {
-    let fits = |s: &str| words_width(s, size, font, f32::INFINITY) <= room;
-    if fits(words) {
-        return words.to_owned();
-    }
-    let mut low = 0;
-    let mut high = words.chars().map(cells).sum::<usize>();
-    while low + 1 < high {
-        let mid = (low + high) / 2;
-        if fits(&cut_cells(words, mid)) {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    cut_cells(words, low).into_owned()
-}
-
 /// Give the label exactly the space left by its siblings. Measure it with
 /// its displayed font so that a wide letter cannot hide the ellipsis.
 fn fitted_line<'a>(words: String, size: f32, font: iced::Font, tint: Color) -> El<'a> {
@@ -3206,7 +3185,9 @@ fn flying_title(app: &App, card: u64, width: f32) -> Option<Arc<str>> {
     app.fly_title(card, map::fly_room(width), |title, room| {
         // Canvas text honours hard line breaks even with unlimited width.
         let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
-        fit_line(&line, text_size::BODY, semibold(), room)
+        fit::ellipsize(&line, |s| {
+            words_width(s, text_size::BODY, semibold(), f32::INFINITY) <= room
+        })
     })
 }
 
