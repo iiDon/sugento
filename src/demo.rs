@@ -461,6 +461,7 @@ pub fn state() -> State {
         last_column_id: 0,
         user_order: false,
         suggested: Vec::new(),
+        column_time: Default::default(),
         mode: Default::default(),
         queue: Vec::new(),
         decisions: Vec::new(),

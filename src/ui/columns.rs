@@ -153,11 +153,16 @@ pub(super) fn title<'a>(app: &App, column: &'a BoardColumn, wide: f32, color: Co
     };
     // The dot, the count badge, the buttons and the gaps take about 170 pixels.
     let shown = cut_title(&name, ((wide - 170.0) / 8.0).max(1.0) as usize).into_owned();
-    let hint = if shown == name {
+    let mut hint = if shown == name {
         column.meaning.clone()
     } else {
         format!("{name}: {}", column.meaning)
     };
+    if let Some(project) = app.project()
+        && let Some(secs) = crate::column_time::usual(project, column.id)
+    {
+        hint = format!("{hint}\n{}", words::usual_stay(&crate::metrics::span(secs)));
+    }
     let label = text(shown)
         .size(z(text_size::LABEL))
         .font(bold())

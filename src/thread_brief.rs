@@ -198,7 +198,7 @@ pub fn take(project: &mut Project, index: usize) -> (Vec<String>, Vec<String>) {
     } else {
         agent.inbox.front().map_or(Thread::General, of)
     };
-    let (mine, rest): (Vec<String>, Vec<String>) =
+    let (mut mine, rest): (Vec<String>, Vec<String>) =
         agent.notes.iter().cloned().partition(|n| of(n) == target);
     let (mail, rest_mail): (Vec<String>, Vec<String>) =
         agent.inbox.iter().cloned().partition(|m| of(m) == target);
@@ -206,5 +206,8 @@ pub fn take(project: &mut Project, index: usize) -> (Vec<String>, Vec<String>) {
     agent.notes = rest;
     agent.inbox = rest_mail.into();
     agent.reply_thread = target;
+    if target == Thread::General && !mail.is_empty() && !agent.resume.resent {
+        mine.extend(crate::column_time::take_note(project));
+    }
     (mine, mail)
 }

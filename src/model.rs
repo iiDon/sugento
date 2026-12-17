@@ -856,6 +856,9 @@ pub struct Project {
     /// The columns the leads asked for.
     #[serde(default)]
     pub suggested: Vec<Suggested>,
+    /// How long cards usually stay in each column.
+    #[serde(default)]
+    pub column_time: crate::column_time::Watch,
     /// Who makes the decisions: the user, or the agents themselves.
     #[serde(default)]
     pub mode: Mode,
@@ -1855,6 +1858,7 @@ pub(super) mod lane_tests {
             last_column_id: 0,
             user_order: false,
             suggested: Vec::new(),
+            column_time: Default::default(),
             mode: Mode::default(),
             queue: Vec::new(),
             decisions: Vec::new(),
