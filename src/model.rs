@@ -1587,6 +1587,15 @@ pub struct State {
     /// so the app says so once.
     #[serde(skip)]
     pub live_flip_said: bool,
+    /// Outside access (#130): the user's own tools may reach Sugento
+    /// through a second MCP endpoint. Off unless the user turns it on. Its
+    /// token is not here: it is in a file only the user can read.
+    #[serde(default)]
+    pub outside_access: bool,
+    /// The port outside access had last, so the address the user pasted
+    /// into their tools still works after a restart. 0 until it first runs.
+    #[serde(default)]
+    pub outside_port: u16,
 }
 
 impl State {
@@ -1631,6 +1640,8 @@ impl Default for State {
             // A fresh install starts with live sessions on: nothing to flip.
             live_default_applied: true,
             live_flip_said: false,
+            outside_access: false,
+            outside_port: 0,
         }
     }
 }

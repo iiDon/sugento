@@ -772,6 +772,7 @@ pub enum Row {
     BoardZoom,
     Profile,
     Motion,
+    Outside,
 }
 
 /// The field that was saved last.
@@ -810,6 +811,7 @@ fn saved_by(message: &Message, confirming_reset: bool) -> Option<Saved> {
         Message::BoardZoom(_) => Row::BoardZoom,
         Message::SetProfile(_) => Row::Profile,
         Message::ToggleMotion => Row::Motion,
+        Message::ToggleOutside => Row::Outside,
         _ => return None,
     };
     Some(Saved::Row(row))
@@ -1224,6 +1226,14 @@ pub enum Message {
     CancelCard(u64),
     /// An agent called a tool of the MCP server.
     Mcp(mcp::Call),
+    /// Turn outside access (#130) on or off.
+    ToggleOutside,
+    /// Make a new token for outside access; the old one stops working.
+    NewOutsideToken,
+    /// Resolve the secret only when clicked. Keep it out of widget state and Debug.
+    CopyOutsideToken,
+    /// One of the user's own tools called outside access.
+    Outside(mcp::outside::Call),
 }
 
 /// Words quoted for the next message, with the chat they were quoted in.
@@ -1507,6 +1517,8 @@ pub struct App {
     born_later: Vec<model::BoardColumn>,
     /// The MCP server, when it is switched on (`SUGENTO_MCP=1`).
     mcp: Option<mcp::Server>,
+    /// Outside access (#130), while it is on. Dropping it closes the port.
+    outside: Option<mcp::outside::Running>,
     /// The last save did not reach the disk.
     save_failed: std::cell::Cell<bool>,
     /// Hashes of long files whose whole text is shown.
@@ -1664,6 +1676,7 @@ impl App {
             demo,
             born_later: Vec::new(),
             mcp: None,
+            outside: None,
             save_failed: Default::default(),
             mcp_asks: Default::default(),
             claude_asks: Default::default(),
@@ -1685,7 +1698,7 @@ impl App {
             }
         }
         // Before any turn starts, so each one gets its tools.
-        let serving = app.start_mcp();
+        let serving = Task::batch([app.start_mcp(), app.start_outside()]);
         app.selected = app.project().and_then(Project::chief).map(|a| a.id);
         // The demo runs no checks; show what the line looks like.
         if demo {
@@ -5115,6 +5128,25 @@ impl App {
                 self.poll_project(pi)
             }
             Message::Mcp(call) => self.on_call(call),
+            Message::ToggleOutside => {
+                self.state.outside_access = !self.state.outside_access;
+                self.save();
+                // Off: the port closes as the server is dropped.
+                self.start_outside()
+            }
+            Message::NewOutsideToken => {
+                self.new_outside_token();
+                Task::none()
+            }
+            Message::CopyOutsideToken => {
+                let Some(running) = &self.outside else {
+                    return Task::none();
+                };
+                self.notice =
+                    Some("Token copied. Clear your clipboard after pasting it.".to_owned());
+                iced::clipboard::write(running.token_text())
+            }
+            Message::Outside(call) => self.on_outside(call),
             Message::Quit => {
                 let _ = EXIT_REASON.set("event loop ended: window close request");
                 store::log_exit("clean quit");
@@ -6503,6 +6535,7 @@ impl App {
     /// so no agent counts as stopped by the user.
     fn halt_all(&mut self) {
         self.closing = true;
+        self.outside = None;
         // Idle live processes too: nothing stays open after the app.
         let mut running: Vec<(usize, AgentId)> = self.turns.keys().copied().collect();
         running.extend(self.lives.keys().copied());

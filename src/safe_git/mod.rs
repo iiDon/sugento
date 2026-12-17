@@ -335,7 +335,7 @@ fn use_if_ours_checked(dir: &Path, mine: impl Fn(&Path) -> bool) -> bool {
 
 /// Does `dir` not exist yet, or belong to this user? Read from the folder's
 /// own metadata: no file is made anywhere.
-fn owned_by_me(dir: &Path) -> bool {
+pub(crate) fn owned_by_me(dir: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return true;
     };

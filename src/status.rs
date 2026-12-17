@@ -239,7 +239,7 @@ fn plain(error: &str) -> String {
 }
 
 /// Can the question be answered with "yes" or "no"?
-fn is_yes_no(question: &str) -> bool {
+pub(crate) fn is_yes_no(question: &str) -> bool {
     let text = question.trim().to_lowercase();
     let Some(text) = text.strip_suffix('?') else {
         return false;

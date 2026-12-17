@@ -105,6 +105,10 @@ For scripts: `sugento --new-project <repo folder>` creates a project, `sugento -
 
 Experimental: with `SUGENTO_MCP=1`, Sugento runs its own MCP server on this computer and Claude Code and Codex agents get it as their only MCP server (not Gemini). A worker with full access also gets the servers of the repo's `.mcp.json`, after you approve the file in the sidebar; a changed file is asked about again. Project settings can limit workers to Sugento's server only. So far its tools are `whoami`, `send`, `report_done`, `check_mail`, `ask`, the card tools (`move_card`, `finish_card`, `reopen_card`), the team tools for team leads (`spawn`, `queue`, `request_review`, which asks the app to look at a card's pull request now; the app's own rules then decide, including Autopilot merge), the column tools (`set_columns`, `add_column`, `rename_column`, `move_column`, `remove_column`, `suggest_column`) and the step tools (`set_steps`, `update_step`), `add_repo` (orchestrator only), each only for the roles that may use that action; calls are logged in `mcp/calls.log` in Sugento's data folder.
 
+**Outside access** is off by default in Settings → App. It lets trusted local MCP clients use `list_projects`, `list_cards`, `status`, `send_message` and `answer_question`. Clients can read all projects and direct agents that can edit files and run code. Messages identify the outside app. Questions marked `answer_in_sugento`, including repository creation and Allow/Deny prompts, require a response in Sugento.
+
+Copy the loopback address and token from Settings. Configure your client's protected secret store to send `Authorization: Bearer <token>`. Keep the token out of shell history, command arguments and shared configuration. Clear clipboard history after copying. Regenerate the token if exposed. If the saved port is busy, Sugento changes both the address and token. Turning outside access off closes the port.
+
 ## How it works
 
 ```

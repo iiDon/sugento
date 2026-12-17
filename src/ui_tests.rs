@@ -8313,6 +8313,38 @@ fn each_setting_is_drawn_on_exactly_one_settings_page() {
 }
 
 #[test]
+fn outside_access_shows_its_address_but_never_its_token() {
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    let texts = |app: &mut App| -> Vec<String> {
+        settings_texts(app, crate::ui::PAGE_APP)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    };
+    // Off by default, and nothing to paste.
+    assert!(!app.state.outside_access && app.outside.is_none());
+    assert!(
+        !texts(&mut app)
+            .iter()
+            .any(|t| t.starts_with("http://127.0.0.1:"))
+    );
+    let _ = app.update(Message::ToggleOutside);
+    let running = app.outside.as_ref().expect("on");
+    let (address, token) = (running.address(), running.token_text());
+    let shown = texts(&mut app);
+    assert!(shown.contains(&address), "{shown:?}");
+    assert!(
+        !shown.iter().any(|t| t.contains(&token)),
+        "the token is drawn"
+    );
+    let _ = app.update(Message::NewOutsideToken);
+    assert_ne!(app.outside.as_ref().unwrap().token_text(), token);
+    let _ = app.update(Message::ToggleOutside);
+    assert!(app.outside.is_none() && !app.state.outside_access);
+}
+
+#[test]
 fn storage_uses_the_same_decimal_units_before_and_after_cleanup() {
     let mut app = demo_app();
     let _ = app.update(Message::OpenSettings);

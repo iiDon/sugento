@@ -5411,10 +5411,14 @@ pub(crate) fn words_width(words: &str, size: f32, font: iced::Font, most: f32) -
 
 /// A small button that copies `words`.
 fn copy_button<'a>(words: &str) -> El<'a> {
+    copy_action(Message::Copy(words.to_owned()))
+}
+
+fn copy_action<'a>(message: Message) -> El<'a> {
     button(icon(Icon::Copy, icon_size::XS, MUTED))
         .padding(sp::CHIP)
         .style(ghost(false))
-        .on_press(Message::Copy(words.to_owned()))
+        .on_press(message)
         .into()
 }
 
@@ -6381,7 +6385,7 @@ pub(crate) const SETTINGS_PAGES: [SettingsPage; 6] = [
     SettingsPage {
         icon: Icon::Settings,
         name: "App",
-        about: "How Sugento looks, its updates and your plan usage.",
+        about: "How Sugento looks, its updates, your plan usage and access from other apps.",
         everywhere: true,
     },
 ];
@@ -6389,7 +6393,7 @@ pub(crate) const SETTINGS_PAGES: [SettingsPage; 6] = [
 /// Every setting that is always shown, by the page it is on. A setting
 /// has one home: the tests check each one is drawn on its page and on no
 /// other, and the command palette finds it by its name.
-pub(crate) const SETTINGS_ROWS: [(usize, &str); 28] = [
+pub(crate) const SETTINGS_ROWS: [(usize, &str); 29] = [
     (PAGE_PROJECT, "Name"),
     (PAGE_PROJECT, "Decisions"),
     (PAGE_PROJECT, "Add a repo"),
@@ -6418,6 +6422,7 @@ pub(crate) const SETTINGS_ROWS: [(usize, &str); 28] = [
     (PAGE_APP, "You are"),
     (PAGE_APP, "Updates"),
     (PAGE_APP, "Subscription usage"),
+    (PAGE_APP, "Outside access"),
 ];
 
 /// Shows switches that are only for testing the app, such as the old
@@ -6811,6 +6816,58 @@ fn update_control<'a>(app: &'a App) -> El<'a> {
         .into()
 }
 
+/// Outside access (#130): the switch and, while it is on, the address and
+/// the token to paste into the user's own tools. The token is not drawn, so
+/// a shared screen does not show it; Copy puts it on the clipboard.
+fn outside_access<'a>(app: &'a App, settings: &Settings) -> El<'a> {
+    let switch_row = setting(
+        "Outside access",
+        "Trusted local tools can read all projects and cards, message the orchestrator and answer questions. Agents can run code with your project permissions. Keep the token private.",
+        saved_row(
+            settings,
+            Setting::Outside,
+            switch(app.state.outside_access, Message::ToggleOutside),
+        ),
+    );
+    let Some(running) = &app.outside else {
+        return switch_row;
+    };
+    let line = |label: &'a str, value: String, actions: Vec<El<'a>>| -> El<'a> {
+        row![
+            text(label).size(text_size::CAPTION).color(MUTED).width(64),
+            text(value)
+                .size(text_size::CAPTION)
+                .font(iced::Font::MONOSPACE)
+                .width(Fill),
+        ]
+        .extend(actions)
+        .spacing(sp::S8)
+        .align_y(Center)
+        .into()
+    };
+    let hidden = running.masked_token();
+    let new_token = button(text("Regenerate").size(text_size::LABEL))
+        .padding(sp::BUTTON)
+        .style(ghost(true))
+        .on_press(Message::NewOutsideToken)
+        .into();
+    let address = running.address();
+    column![
+        switch_row,
+        line("Address", address.clone(), vec![copy_button(&address)]),
+        line(
+            "Token",
+            hidden,
+            vec![copy_action(Message::CopyOutsideToken), new_token]
+        ),
+        text("Send it as the header Authorization: Bearer <token>.")
+            .size(text_size::CAPTION)
+            .color(MUTED),
+    ]
+    .spacing(sp::S8)
+    .into()
+}
+
 fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project) -> El<'a> {
     // One page at a time; the list on the left moves between them.
     let page = settings.page.min(SETTINGS_PAGES.len() - 1);
@@ -7160,6 +7217,10 @@ fn settings_view<'a>(app: &'a App, settings: &'a Settings, project: &'a Project)
                         saved_row(settings, Setting::Usage, switch(app.state.show_usage, Message::ToggleUsage)),
                     ),
                 ],
+            ));
+            body.push(settings_group(
+                "OTHER APPS",
+                vec![outside_access(app, settings)],
             ));
             // An internal switch: shown only for testing, or to turn it
             // back off when it is on.

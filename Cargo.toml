@@ -36,6 +36,8 @@ png = "0.18"
 sha2 = { version = "0.11", default-features = false }
 # Random tokens for the MCP server.
 getrandom = "0.4"
+# Fixed-width bearer token comparisons.
+subtle = "2.6"
 # Marked unmaintained upstream, but it is the parser the header check was
 # written and tested against; it only reads a 64 KB header, never writes.
 serde_yaml = "0.9"

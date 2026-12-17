@@ -8,6 +8,123 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+/// Prepare only an app-owned subfolder. Never follow a link or junction
+/// when setting rights. Windows files made by WER inherit these rights too.
+pub fn folder(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)?;
+    if !std::fs::symlink_metadata(path)?.is_dir() || !crate::safe_git::owned_by_me(path) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
+        };
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut descriptor = null_mut();
+        // SAFETY: both strings are terminated. The descriptor stays alive
+        // for SetFileSecurityW and is freed on both success and error.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                windows_sys::core::w!("D:P(A;OICI;FA;;;OW)"),
+                1,
+                &mut descriptor,
+                null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let ok = SetFileSecurityW(
+                name.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            );
+            let error = io::Error::last_os_error();
+            LocalFree(descriptor);
+            if ok == 0 {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A long-lived token can be restored from a backup with broader rights.
+/// Reuse only the exact owner-only permissions we create.
+pub fn owner_only(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || !crate::safe_git::owned_by_me(path) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1 && meta.mode() & 0o777 == 0o600
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
+            IsWellKnownSid, SE_DACL_PROTECTED, WinCreatorOwnerRightsSid,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let (mut acl, mut descriptor, mut ace) = (null_mut(), null_mut(), null_mut());
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: the OS owns the layout of the returned descriptor. ACL
+        // and ACE pointers are used only on success and before LocalFree.
+        unsafe {
+            if GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor,
+            ) != 0
+            {
+                return false;
+            }
+            let private = !acl.is_null()
+                && GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                && control & SE_DACL_PROTECTED != 0
+                && (*acl).AceCount == 1
+                && GetAce(acl, 0, &mut ace) != 0
+                && !ace.is_null()
+                && *ace.cast::<u8>() == 0 // ACCESS_ALLOWED_ACE_TYPE
+                && {
+                    let allow = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    (*allow).Header.AceFlags == 0 && (*allow).Mask == FILE_ALL_ACCESS
+                        && IsWellKnownSid((&raw mut (*allow).SidStart).cast(), WinCreatorOwnerRightsSid) != 0
+                };
+            LocalFree(descriptor);
+            private
+        }
+    }
+}
+
 /// Creates the file; it must not exist yet.
 #[cfg(unix)]
 pub fn create(path: &Path) -> io::Result<File> {
