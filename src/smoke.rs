@@ -40,7 +40,17 @@ fn crash_probe(args: &[String]) -> Option<i32> {
     }
     crate::store::use_explicit_test_folder(std::path::Path::new(home));
     #[cfg(windows)]
-    crate::crash::install();
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        crate::crash::install();
+        // These deliberate faults test our filter and watcher. Do not
+        // wait for a system crash dialog or ask WER to collect a test dump.
+        unsafe {
+            SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX);
+        }
+    }
     #[cfg(unix)]
     crate::crash_unix::install();
     match kind.as_str() {
@@ -66,8 +76,8 @@ fn crash_probe(args: &[String]) -> Option<i32> {
             windows_sys::Win32::System::Diagnostics::Debug::RaiseException(
                 0xC0000005,
                 1,
-                0,
-                std::ptr::null(),
+                2,
+                [1usize, 16].as_ptr(), // write at address 16
             );
         },
         #[cfg(unix)]

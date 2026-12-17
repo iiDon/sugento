@@ -10,11 +10,23 @@ fn crash(kind: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!("sugento-crash-{kind}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    let status = Command::new(env!("CARGO_BIN_EXE_sugento"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sugento"))
         .args(["--crash-probe", kind])
         .arg(&home)
-        .status()
+        .spawn()
         .unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the {kind} probe did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert!(!status.success(), "the probe did not crash: {status}");
     #[cfg(unix)]
     {
