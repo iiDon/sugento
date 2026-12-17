@@ -518,9 +518,9 @@ mod tests {
     fn the_marker_points_at_the_column_that_holds_the_cards() {
         let mut project = project();
         let repos = [project.cards[0].repo];
-        assert_eq!(cards_in(&project, &repos, 6), 1);
-        assert_eq!(cards_in(&project, &repos, 3), 0);
-        assert_eq!(cards_in(&project, &[], 6), 0);
+        assert_eq!(crate::stage::in_column(&project, &repos, 6), 1);
+        assert_eq!(crate::stage::in_column(&project, &repos, 3), 0);
+        assert_eq!(crate::stage::in_column(&project, &[], 6), 0);
         assert_eq!(asking(&project, &repos, &lanes(&project.columns)), [6]);
         // Without cards, any column for questions will do.
         project.cards.clear();
